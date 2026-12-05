@@ -1,0 +1,12 @@
+{
+  "name": "Ask the codebase",
+  "description": "Answer a question about this project",
+  "accepts": "nothing",
+  "prompt": "In {{project}}, answer this question with references to the code: {{input}}",
+  "input_label": "Question",
+  "variants": [
+    {"provider": "Claude", "model": null, "reasoning_effort": null, "permission_mode": null}
+  ],
+  "accounts": "auto",
+  "session": "foreground"
+}

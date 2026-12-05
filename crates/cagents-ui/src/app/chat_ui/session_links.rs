@@ -31,7 +31,7 @@ impl Cagents {
     /// Brings forward the tab of the open agent whose ID starts with
     /// `prefix`, wherever its channel is. An agent whose session has not
     /// started yet has no tab to show, so its channel opens instead.
-    pub(super) fn open_agent_tab(&mut self, prefix: &str) -> Task<Message> {
+    pub(in crate::app) fn open_agent_tab(&mut self, prefix: &str) -> Task<Message> {
         let mut agents = self
             .workspace_model
             .agents

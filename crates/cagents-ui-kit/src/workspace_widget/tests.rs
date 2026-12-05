@@ -4245,3 +4245,58 @@ fn the_workspace_switcher_chord_never_reaches_a_focused_terminal() {
         "only the modifiers reach the terminal"
     );
 }
+
+/// Ctrl+P runs a saved command from any pane but a terminal, whose shell
+/// keeps it as previous-history.
+#[test]
+fn run_command_takes_ctrl_p_outside_a_terminal() {
+    use keyboard::key::Code;
+    let shortcuts = linux_shortcuts();
+    let press = key_press("p", Code::KeyP, keyboard::Modifiers::CTRL, false);
+    for focused in [FocusedPane::Other, FocusedPane::Chat, FocusedPane::Review] {
+        assert_eq!(
+            global_shortcut(&press, &shortcuts, focused),
+            Some(GlobalShortcut::RunSavedCommand),
+            "{focused:?}"
+        );
+    }
+    assert_eq!(
+        global_shortcut(&press, &shortcuts, FocusedPane::Terminal),
+        None
+    );
+    assert!(!is_global_shortcut_chord(
+        &keyboard::Key::Character("p".into()),
+        keyboard::key::Physical::Code(Code::KeyP),
+        keyboard::Modifiers::CTRL,
+        &shortcuts,
+        FocusedPane::Terminal,
+    ));
+    // The palette keeps Ctrl+Shift+P.
+    let shifted = key_press(
+        "p",
+        Code::KeyP,
+        keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT,
+        false,
+    );
+    assert_eq!(
+        global_shortcut(&shifted, &shortcuts, FocusedPane::Other),
+        Some(GlobalShortcut::CommandPalette)
+    );
+}
+
+/// macOS binds it to Command+P, which a terminal does not use either way.
+#[test]
+fn run_command_is_cmd_p_on_macos() {
+    use keyboard::key::Code;
+    let shortcuts = KeyboardShortcuts::for_platform(crate::settings::ShortcutPlatform::MacOs);
+    assert_eq!(shortcuts.run_command, ["Cmd+P"]);
+    let press = key_press("p", Code::KeyP, keyboard::Modifiers::LOGO, false);
+    assert_eq!(
+        global_shortcut(&press, &shortcuts, FocusedPane::Other),
+        Some(GlobalShortcut::RunSavedCommand)
+    );
+    assert_eq!(
+        global_shortcut(&press, &shortcuts, FocusedPane::Terminal),
+        None
+    );
+}

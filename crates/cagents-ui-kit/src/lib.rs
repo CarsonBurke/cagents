@@ -24,6 +24,7 @@ use cagents_window_store as persistence;
 pub mod automation_ui;
 pub mod capability;
 pub mod code_fence;
+pub mod command_ui;
 #[doc(hidden)]
 pub mod desktop_cursor_blink;
 pub mod dialog_ui;
@@ -47,6 +48,7 @@ pub mod inspector;
 pub mod interaction;
 #[cfg(feature = "latency-harness")]
 pub mod latency_fixture;
+pub mod launch_form;
 pub mod lifecycle;
 pub mod lsp;
 pub mod operation_recovery;

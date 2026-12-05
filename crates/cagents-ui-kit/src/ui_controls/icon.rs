@@ -81,6 +81,7 @@ icons! {
     Clear => "clear",
     Close => "close",
     ClosedPullRequest => "closed-pull-request",
+    Command => "command",
     Comment => "comment",
     Commit => "commit",
     Compress => "compress",

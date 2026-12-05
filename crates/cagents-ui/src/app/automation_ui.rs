@@ -66,6 +66,7 @@ impl Cagents {
     }
 
     pub(super) fn open_automations(&mut self) -> Task<Message> {
+        self.commands_hidden();
         self.refresh_automation_choices();
         let open = self.open_utility_card(CardKind::Automations);
         // A retained editor owns its choices and does not need a list read.
@@ -80,6 +81,9 @@ impl Cagents {
     }
 
     pub(super) fn update_automation_ui(&mut self, action: Action) -> Task<Message> {
+        if matches!(action, Action::ShowCommands) {
+            return self.show_commands();
+        }
         self.apply_automation_ui(action, None)
     }
 

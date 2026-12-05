@@ -536,6 +536,9 @@ pub struct KeyboardShortcuts {
     /// default: it changes a lasting preference rather than the moment's
     /// view.
     pub toggle_checkouts: Vec<String>,
+    /// Opens the palette on the saved commands, to run one. A focused
+    /// terminal keeps it, as its shell's previous-history.
+    pub run_command: Vec<String>,
 }
 
 impl Default for KeyboardShortcuts {
@@ -610,6 +613,7 @@ impl KeyboardShortcuts {
                 // workspace commands use.
                 open_project: chords(&["Ctrl+Shift+O"]),
                 toggle_checkouts: Vec::new(),
+                run_command: chords(&["Ctrl+P"]),
             },
             ShortcutPlatform::MacOs => Self {
                 new_terminal: chords(&["Cmd+Shift+T"]),
@@ -660,6 +664,7 @@ impl KeyboardShortcuts {
                 // Command+O is the platform's Open.
                 open_project: chords(&["Cmd+O"]),
                 toggle_checkouts: Vec::new(),
+                run_command: chords(&["Cmd+P"]),
             },
         }
     }
@@ -813,7 +818,7 @@ impl KeyboardShortcuts {
     }
 
     /// Every action's chord list, in the order the dialog presents them.
-    pub fn actions(&self) -> [&Vec<String>; 43] {
+    pub fn actions(&self) -> [&Vec<String>; 44] {
         [
             &self.new_terminal,
             &self.new_channel,
@@ -858,6 +863,7 @@ impl KeyboardShortcuts {
             &self.filter_attention,
             &self.open_project,
             &self.toggle_checkouts,
+            &self.run_command,
         ]
     }
 
@@ -907,6 +913,7 @@ impl KeyboardShortcuts {
             40 => self.filter_attention = chords,
             41 => self.open_project = chords,
             42 => self.toggle_checkouts = chords,
+            43 => self.run_command = chords,
             _ => panic!("unknown shortcut action"),
         }
     }
@@ -979,7 +986,7 @@ impl KeyboardShortcuts {
 }
 
 /// The serialized name of each action, in `KeyboardShortcuts::actions` order.
-const SHORTCUT_ACTIONS: [&str; 43] = [
+const SHORTCUT_ACTIONS: [&str; 44] = [
     "new_terminal",
     "new_channel",
     "clone_pane",
@@ -1023,6 +1030,7 @@ const SHORTCUT_ACTIONS: [&str; 43] = [
     "filter_attention",
     "open_project",
     "toggle_checkouts",
+    "run_command",
 ];
 
 /// An action a shortcut table cannot bind.
@@ -2849,7 +2857,7 @@ fn preserve_existing_shortcut(shortcuts: &mut toml::Table, action: &str) {
 
 /// The actions added after the shortcut table was introduced, each of which
 /// an older table may lack.
-const INTRODUCED_SHORTCUT_ACTIONS: [&str; 38] = [
+const INTRODUCED_SHORTCUT_ACTIONS: [&str; 39] = [
     "find_in_pane",
     "toggle_projects",
     "rename_pane",
@@ -2888,6 +2896,7 @@ const INTRODUCED_SHORTCUT_ACTIONS: [&str; 38] = [
     "filter_attention",
     "open_project",
     "toggle_checkouts",
+    "run_command",
 ];
 
 /// Introduced actions that every build writing a table at the paired
@@ -6256,6 +6265,36 @@ next_column = ["Alt+W", "Alt+Right"]
         assert!(shortcuts.filter_attention.is_empty());
         assert_eq!(shortcuts.new_channel, ["Ctrl+Shift+O"]);
         assert!(shortcuts.open_project.is_empty());
+    }
+
+    /// A table written before commands could be run from a shortcut gains
+    /// `Ctrl+P` for them, unless an action the user bound already holds it.
+    #[cfg(target_os = "linux")] // Linux's default chord
+    #[test]
+    fn a_table_without_the_run_command_shortcut_gains_it_where_free() {
+        let load_without = |listed: &[(&str, &[&str])]| {
+            let directory = tempfile::tempdir().unwrap();
+            let path = path_in(&directory);
+            let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+            let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+            shortcuts.remove("run_command");
+            for (action, chords) in listed {
+                shortcuts.insert((*action).into(), chords.to_vec().into());
+            }
+            fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
+            let loaded = load(&path).unwrap();
+            save(&path, &loaded).unwrap();
+            assert_eq!(load(&path).unwrap(), loaded);
+            loaded
+        };
+
+        let loaded = load_without(&[]);
+        assert_eq!(loaded.keyboard_shortcuts, KeyboardShortcuts::default());
+        assert_eq!(loaded.keyboard_shortcuts.run_command, ["Ctrl+P"]);
+
+        let loaded = load_without(&[("new_terminal", &["Ctrl+P"])]);
+        assert_eq!(loaded.keyboard_shortcuts.new_terminal, ["Ctrl+P"]);
+        assert!(loaded.keyboard_shortcuts.run_command.is_empty());
     }
 
     /// macOS's account picker moved off `Cmd+Shift+A` at revision 9, and the

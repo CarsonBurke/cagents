@@ -995,6 +995,9 @@ impl Cagents {
         if !typed || !opening {
             return None;
         }
+        if let Some(task) = self.command_run_type_ahead(text) {
+            return Some(task);
+        }
         if let Some(query) = self.palette.query() {
             let query = format!("{query}{text}");
             return Some(self.update_palette(super::palette_ui::Action::Query(query)));

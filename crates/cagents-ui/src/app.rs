@@ -19,6 +19,7 @@ mod chrome_popup;
 mod chrome_tip;
 mod chrome_ui;
 mod close_queue;
+mod command_ui;
 use cagents_terminal_client::{HostedTerminalHandle, TerminalSurface};
 use cagents_ui_terminal::TerminalWidget;
 use cagents_ui_transcript::command_text;
@@ -3471,6 +3472,7 @@ fn user_workspace_message_blocked_while_modal(message: &Message) -> bool {
         Message::SidebarSelection(_) => false,
         Message::AccountUi(action) => action.blocked_while_modal(),
         Message::AutomationUi(action) => !action.background() && !action.answers_draft_dialog(),
+        Message::Commands(action) => action.is_from_reader(),
         Message::WorkUi(action) => !action.background(),
         // Its actions open dialogs of their own, which a dialog already open
         // must refuse. A menu still closes: a dialog that opened over it
@@ -3556,6 +3558,8 @@ fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::ReturnToDeviceBeforeClose
                 | Message::ReturnToAutomationBeforeClose
                 | Message::DiscardAutomationAndClose(_)
+                | Message::ReturnToCommandBeforeClose
+                | Message::DiscardCommandAndClose(_)
                 | Message::CommitClose(_)
                 | Message::ConfirmTerminalClose
                 | Message::CancelTerminalClose
@@ -3955,6 +3959,8 @@ pub enum Message {
     ReturnToDeviceBeforeClose,
     ReturnToAutomationBeforeClose,
     DiscardAutomationAndClose(u64),
+    ReturnToCommandBeforeClose,
+    DiscardCommandAndClose(u64),
     /// iced has removed a window, and winit has queued its destruction.
     WindowClosed(window::Id),
     NewWindow,
@@ -4328,6 +4334,8 @@ pub enum Message {
     DaemonHealthUi(daemon_health_ui::Action),
     AccountUi(account_ui::Action),
     AutomationUi(crate::automation_ui::Action),
+    /// The saved commands: their cached list and the pane's Commands view.
+    Commands(command_ui::Action),
     AutomationReceived {
         sequence: u64,
         result: Arc<Result<crate::automations::Response, String>>,
@@ -5080,6 +5088,7 @@ pub struct Cagents {
     /// after every frame.
     sign_ins: account_ui::SignIns,
     automation_ui: crate::automation_ui::State,
+    commands: command_ui::Commands,
     work_ui: crate::work_ui::State,
     worktrees_ui: crate::worktrees_ui::State,
     automation_approval: automation_approval::State,
@@ -9308,6 +9317,10 @@ impl Cagents {
         if card.kind == CardKind::Work && self.work_ui.shows_worktrees() {
             return "Worktrees";
         }
+        // So is the Automations pane while it shows Commands.
+        if card.kind == CardKind::Automations && self.commands.shown() {
+            return "Commands";
+        }
         if let CardKind::Browser(session) = &card.kind {
             // An agent's page is named for its agent, as a delegated
             // agent's pane is.
@@ -10288,7 +10301,7 @@ impl Cagents {
         }
         // Modal key capture must not swallow the modifier release
         // that commits an already active navigation cycle.
-        if let Some(answer) = self.palette_key_event(&event) {
+        if let Some(answer) = self.palette_key_event_captured(&event, captured) {
             return answer;
         }
         if self.chrome_ui.workspace_preview.is_some() {
@@ -12425,6 +12438,7 @@ impl Cagents {
             Some(CardRuntime::PullRequests(pane)) => self.pull_request_card_view(id, pane),
             Some(CardRuntime::Settings) => self.settings_pane(),
             Some(CardRuntime::Accounts) => self.accounts_pane(),
+            Some(CardRuntime::Automations) if self.commands.shown() => self.command_pane_view(),
             Some(CardRuntime::Automations) => self.automation_ui.view().map(Message::AutomationUi),
             Some(CardRuntime::Work) if self.work_ui.shows_worktrees() => self
                 .worktrees_ui
@@ -15198,6 +15212,9 @@ impl Cagents {
         if let Some(blocker) = self.automation_ui.draft_close_blocker() {
             return Some(blocker);
         }
+        if let Some(blocker) = self.commands.pane.draft_close_blocker() {
+            return Some(blocker);
+        }
         if self.device_ui.dirty() {
             return Some(
                 "The device file has unsaved edits. Return to the file to save or discard them.",
@@ -16364,6 +16381,23 @@ impl Cagents {
                     );
                 }
             }
+            if self.commands.pane.draft_close_blocker().is_some() {
+                controls.push(
+                    crate::ui_controls::button::primary("Keep editing command")
+                        .on_press(Message::ReturnToCommandBeforeClose)
+                        .into(),
+                );
+                if self.commands.pane.can_discard_draft() {
+                    controls.push(
+                        crate::ui_controls::button::destructive("Discard command changes")
+                            .id(widget::Id::new(TRANSIENT_CLOSE_DISCARD))
+                            .on_press(Message::DiscardCommandAndClose(
+                                self.automation_close_generation,
+                            ))
+                            .into(),
+                    );
+                }
+            }
             return Some(dialog_ui::overlay(
                 dialog_ui::confirmation_surface(
                     dialog_ui::Question::CloseWithUnsavedWork,
@@ -17020,6 +17054,7 @@ impl Application for Cagents {
             account_ui: account_ui::State::installation().into(),
             sign_ins: account_ui::SignIns::default(),
             automation_ui: crate::automation_ui::State::default(),
+            commands: command_ui::Commands::default(),
             work_ui: crate::work_ui::State::default(),
             worktrees_ui: crate::worktrees_ui::State::default(),
             automation_approval: automation_approval::State::default(),
@@ -19254,6 +19289,8 @@ impl Cagents {
                     Some(crate::automation_ui::draft_dialog_focus_id())
                 } else if self.automation_ui.draft_close_blocker().is_some() {
                     Some(crate::automation_ui::draft_editor_focus_id())
+                } else if self.commands.pane.draft_close_blocker().is_some() {
+                    Some(crate::command_ui::name_id())
                 } else if self.device_ui.open && self.device_ui.dirty() {
                     Some(device_ui::file_editor_id())
                 } else {
@@ -19292,6 +19329,34 @@ impl Cagents {
                 };
                 if self.automation_ui.draft_close_blocker().is_none()
                     || !self.automation_ui.discard_draft_before_close()
+                {
+                    return Task::none();
+                }
+                self.transient_work_close = None;
+                cosmic::task::message(Message::WindowCloseRequested(window))
+            }
+            Message::ReturnToCommandBeforeClose => {
+                if self.transient_work_close.is_none()
+                    || self.commands.pane.draft_close_blocker().is_none()
+                {
+                    return Task::none();
+                }
+                self.transient_work_close = None;
+                Task::batch([
+                    self.show_commands(),
+                    iced::widget::operation::focus(crate::command_ui::name_id())
+                        .map(cosmic::Action::App),
+                ])
+            }
+            Message::DiscardCommandAndClose(generation) => {
+                if generation != self.automation_close_generation {
+                    return Task::none();
+                }
+                let Some(window) = self.transient_work_close else {
+                    return Task::none();
+                };
+                if self.commands.pane.draft_close_blocker().is_none()
+                    || !self.commands.pane.discard_draft_before_close()
                 {
                     return Task::none();
                 }
@@ -20439,6 +20504,7 @@ impl Cagents {
                 self.update_resume(action)
             }
             Message::AutomationUi(action) => self.update_automation_ui(action),
+            Message::Commands(action) => self.update_commands(action),
             Message::AutomationReceived { sequence, result, host } => {
                 self.apply_automation_ui(crate::automation_ui::Action::Received { sequence, result }, host)
             }

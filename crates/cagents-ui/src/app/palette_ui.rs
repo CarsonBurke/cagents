@@ -5,6 +5,7 @@ use sidebar::{
 };
 use workspace_widget::GlobalShortcut as Command;
 
+pub(super) mod command_run;
 mod row;
 
 #[derive(Debug, Default)]
@@ -26,6 +27,9 @@ pub(super) struct State {
     entries: Vec<Entry>,
     /// The entries the query matches, best first, as indices into `entries`.
     matches: Vec<usize>,
+    /// A saved command being run, which the palette shows instead of its
+    /// results.
+    command_run: Option<command_run::Flow>,
 }
 impl State {
     pub(super) fn pressed_key_filter(&self) -> Option<&keyboard::Event> {
@@ -119,6 +123,9 @@ pub enum Action {
     Reassign,
     FilterKey,
     Open,
+    /// Opens on the saved commands, as Ctrl+P and the header's Commands do.
+    OpenCommands,
+    SavedCommand(command_run::Action),
     MovePane(CardId),
     Close,
     Query(String),
@@ -140,6 +147,9 @@ enum EntryIdentity {
     Workboard,
     MovePane(CardId, crate::model::ChannelId),
     Diagnostic(CardId, bool),
+    SavedCommand(uuid::Uuid),
+    NewCommand,
+    ManageCommands,
 }
 
 impl EntryIdentity {
@@ -161,6 +171,13 @@ impl EntryIdentity {
                 card,
                 action: repository_widget::EditorLspAction::Diagnostic(forward),
             }) => Self::Diagnostic(*card, *forward),
+            Message::Palette(Action::SavedCommand(command_run::Action::Choose(id))) => {
+                Self::SavedCommand(*id)
+            }
+            Message::Palette(Action::SavedCommand(command_run::Action::New)) => Self::NewCommand,
+            Message::Palette(Action::SavedCommand(command_run::Action::Manage)) => {
+                Self::ManageCommands
+            }
             _ => return None,
         })
     }
@@ -189,6 +206,18 @@ impl EntryIdentity {
                     action: repository_widget::EditorLspAction::Diagnostic(forward),
                 }),
             ) => expected_card == card && expected_forward == forward,
+            (
+                Self::SavedCommand(expected),
+                Message::Palette(Action::SavedCommand(command_run::Action::Choose(actual))),
+            ) => expected == actual,
+            (
+                Self::NewCommand,
+                Message::Palette(Action::SavedCommand(command_run::Action::New)),
+            )
+            | (
+                Self::ManageCommands,
+                Message::Palette(Action::SavedCommand(command_run::Action::Manage)),
+            ) => true,
             _ => false,
         }
     }
@@ -204,7 +233,7 @@ const REASSIGN_BUTTON: &str = "palette.recording.reassign";
 fn palette_query(query: &str) -> (Option<char>, &str) {
     let query = query.trim();
     match query.chars().next() {
-        Some(prefix @ ('>' | '@' | '#')) => (Some(prefix), query[1..].trim_start()),
+        Some(prefix @ ('>' | '@' | '#' | '/')) => (Some(prefix), query[1..].trim_start()),
         _ => (None, query),
     }
 }
@@ -233,6 +262,7 @@ fn entry_category(message: &Message) -> char {
     match message {
         Message::Palette(Action::FocusPane(_)) => '@',
         Message::Sidebar(SidebarAction::ActivateRow(_)) => '#',
+        Message::Palette(Action::SavedCommand(_)) => '/',
         _ => '>',
     }
 }
@@ -250,6 +280,15 @@ fn entry_key(message: &Message) -> Option<String> {
             Some("command:resume_conversation".into())
         }
         Message::Sidebar(SidebarAction::OpenWork) => Some("command:open_work".into()),
+        Message::Palette(Action::SavedCommand(command_run::Action::Choose(id))) => {
+            Some(format!("saved-command:{id}"))
+        }
+        Message::Palette(Action::SavedCommand(command_run::Action::New)) => {
+            Some("command:new_saved_command".into())
+        }
+        Message::Palette(Action::SavedCommand(command_run::Action::Manage)) => {
+            Some("command:manage_saved_commands".into())
+        }
         _ => None,
     }
 }
@@ -307,6 +346,35 @@ fn highlighted_label(label: &str, query: &str, moving: bool) -> Element<'static,
     .into()
 }
 
+/// The palette's and the rename field's card. A `Card`'s fill is
+/// translucent, which let the pane beneath show through the overlay's text, so
+/// the same fill is laid over the window's own here.
+pub(super) fn overlay_card() -> cosmic::theme::Container<'static> {
+    cosmic::theme::Container::custom(|theme| {
+        let window: iced::Color = theme.cosmic().bg_color().into();
+        let component = &theme.current_container().component;
+        let fill: iced::Color = component.base.into();
+        let over = |under: f32, above: f32| under + (above - under) * fill.a;
+        widget::container::Style {
+            background: Some(iced::Background::Color(iced::Color {
+                r: over(window.r, fill.r),
+                g: over(window.g, fill.g),
+                b: over(window.b, fill.b),
+                a: 1.0,
+            })),
+            text_color: Some(component.on.into()),
+            icon_color: Some(component.on.into()),
+            border: iced::Border {
+                color: design::component_rule(theme),
+                width: design::BORDER_WIDTH,
+                radius: design::RADIUS_M.into(),
+            },
+            shadow: design::ELEVATION,
+            ..Default::default()
+        }
+    })
+}
+
 fn palette_row_style(selected: bool) -> cosmic::theme::Button {
     fn appearance(selected: bool, hover: bool, theme: &cosmic::Theme) -> widget::button::Style {
         let mut accent = design::accent_color(theme);
@@ -337,6 +405,7 @@ impl Cagents {
                 self.palette.focus_return = None;
                 self.palette.filtering_key = false;
                 self.palette.query = None;
+                self.palette.command_run = None;
                 self.palette.recording_error = None;
                 self.palette.reassign = None;
                 self.refresh_palette();
@@ -347,6 +416,7 @@ impl Cagents {
                 self.palette.focus_return = None;
                 self.palette.recording = None;
                 self.palette.query = None;
+                self.palette.command_run = None;
                 self.palette.reassign = None;
                 self.palette.recording_error = None;
                 self.refresh_palette();
@@ -437,6 +507,7 @@ impl Cagents {
                     return Task::none();
                 }
                 self.chrome_ui.close();
+                self.palette.command_run = None;
                 self.palette.query = Some(String::new());
                 self.palette.move_pane = None;
                 self.refresh_palette();
@@ -445,6 +516,37 @@ impl Cagents {
                     .map(cosmic::Action::App)
                     .chain(self.reveal_palette_selection())
             }
+            Action::OpenCommands => {
+                // Pressed again, the control that opened the commands closes
+                // them, as the other header toggles do.
+                if self.palette_shows_commands() {
+                    return self.update_palette(Action::Close);
+                }
+                // From another of the palette's modes, or a header popup, it
+                // goes to the commands; only a dialog holds it back.
+                if self.modal_is_open() {
+                    return Task::none();
+                }
+                self.chrome_ui.close();
+                self.palette.command_run = None;
+                self.palette.query = Some("/".into());
+                self.palette.move_pane = None;
+                self.refresh_palette();
+                self.capture_first_palette_entry();
+                // A window that could not read the list yet tries again.
+                let read = if self.commands.catalog == crate::command_ui::Catalog::Read {
+                    Task::none()
+                } else {
+                    self.update_commands(super::command_ui::Action::Changed)
+                };
+                let query = widget::Id::new("palette.query");
+                let focus = iced::widget::operation::focus(query.clone())
+                    .chain(widget::text_input::move_cursor_to_end(query))
+                    .map(cosmic::Action::App)
+                    .chain(self.reveal_palette_selection());
+                Task::batch([focus, read])
+            }
+            Action::SavedCommand(action) => self.update_command_run(action),
             Action::MovePane(card) => {
                 if self.workspace_inputs_blocked() || !self.pane_has_move_destination(card) {
                     return Task::none();
@@ -464,6 +566,7 @@ impl Cagents {
                 self.palette.recording_error = None;
                 self.palette.move_pane = None;
                 self.palette.selected = None;
+                self.palette.command_run = None;
                 self.refresh_palette();
                 self.workspace
                     .focused()
@@ -558,6 +661,12 @@ impl Cagents {
     }
 
     fn run_palette_command(&mut self, message: Message) -> Task<Message> {
+        // A saved command runs inside the palette, which shows how it went.
+        if let Message::Palette(Action::SavedCommand(action @ command_run::Action::Choose(_))) =
+            message
+        {
+            return self.update_command_run(action);
+        }
         if self.palette_workspace_hold_reason(&message).is_some() {
             self.refuse_workspace_write();
             return Task::none();
@@ -588,14 +697,20 @@ impl Cagents {
         self.finish_palette_command(task)
     }
 
+    /// Ranks `key` first among the palette's results from now on.
+    fn remember_palette_recent(&mut self, key: String) {
+        self.settings
+            .palette_recents
+            .retain(|recent| recent != &key);
+        self.settings.palette_recents.insert(0, key);
+        self.settings.palette_recents.truncate(24);
+    }
+
     fn close_palette_after_command(&mut self, key: Option<String>) {
         if let Some(key) = key {
-            self.settings
-                .palette_recents
-                .retain(|recent| recent != &key);
-            self.settings.palette_recents.insert(0, key);
-            self.settings.palette_recents.truncate(24);
+            self.remember_palette_recent(key);
         }
+        self.palette.command_run = None;
         self.palette.query = None;
         self.palette.move_pane = None;
         self.palette.selected = None;
@@ -642,9 +757,20 @@ impl Cagents {
     /// projection the answer needs: one that moves only the palette's own
     /// selection or focus, or changes nothing, projects nothing. `None`
     /// when the key is not the palette's.
+    #[cfg(test)]
     pub(super) fn palette_key_event(
         &mut self,
         event: &keyboard::Event,
+    ) -> Option<(Task<Message>, Projection)> {
+        self.palette_key_event_captured(event, false)
+    }
+
+    /// The palette's answer to a key, which a widget in the window may have
+    /// `captured` already, as a focused button captures Enter.
+    pub(super) fn palette_key_event_captured(
+        &mut self,
+        event: &keyboard::Event,
+        captured: bool,
     ) -> Option<(Task<Message>, Projection)> {
         if self.palette_records_keys() {
             // Recording is globally visible, but a real dialog owns its
@@ -757,8 +883,25 @@ impl Cagents {
             return Some((Task::none(), Projection::Unchanged));
         }
         self.palette.query.as_ref()?;
+        if let Some(answer) = self.command_run_key(event, captured) {
+            return Some(answer);
+        }
         if is_escape_press(event) {
             return Some((self.update_palette(Action::Close), Projection::Full));
+        }
+        // Shift+Enter edits the selected saved command, rather than run it.
+        if let keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Enter),
+            modifiers,
+            ..
+        } = event
+            && *modifiers == keyboard::Modifiers::SHIFT
+            && let Some(id) = self.selected_saved_command()
+        {
+            return Some((
+                self.update_command_run(command_run::Action::EditCommand(id)),
+                Projection::Full,
+            ));
         }
         if let keyboard::Event::KeyPressed {
             key: keyboard::Key::Named(key),
@@ -871,6 +1014,15 @@ impl Cagents {
     }
 
     /// Where the selection is among the results the palette shows.
+    /// The saved command the palette's selection runs, if it runs one.
+    fn selected_saved_command(&self) -> Option<uuid::Uuid> {
+        let index = self.selected_palette_index()?;
+        match self.palette.results().nth(index)?.identity {
+            Some(EntryIdentity::SavedCommand(id)) => Some(id),
+            _ => None,
+        }
+    }
+
     fn selected_palette_index(&self) -> Option<usize> {
         let selected = self.palette.selected.as_ref()?;
         self.palette
@@ -982,6 +1134,9 @@ impl Cagents {
     /// window had it: their surface, opening, had none to take it.
     #[cfg(feature = "integrated-browser")]
     pub(super) fn refocus_window_overlay(&self) -> Task<Message> {
+        if let Some(focus) = self.command_run_focus() {
+            return focus;
+        }
         if self.palette.query.is_some() {
             return iced::widget::operation::focus(widget::Id::new("palette.query"))
                 .map(cosmic::Action::App)
@@ -1190,7 +1345,14 @@ impl Cagents {
         }
         let mut entries: Vec<_> = workspace_widget::GLOBAL_SHORTCUT_DESCRIPTORS
             .iter()
-            .filter(|descriptor| descriptor.action != Command::CommandPalette)
+            // The palette is open already, and lists the saved commands
+            // themselves under `/`.
+            .filter(|descriptor| {
+                !matches!(
+                    descriptor.action,
+                    Command::CommandPalette | Command::RunSavedCommand
+                )
+            })
             .filter(|descriptor| descriptor.scope.applies_to(self.focused_pane()))
             .map(|descriptor| {
                 (
@@ -1231,6 +1393,26 @@ impl Cagents {
             "Open Work board".into(),
             "Every worktree and branch in progress".into(),
             Message::Sidebar(SidebarAction::OpenWork),
+        ));
+        let context = self.command_context();
+        entries.extend(self.commands.rows.iter().map(|command| {
+            (
+                command.name.clone(),
+                command_run::detail(command, &context).into(),
+                Message::Palette(Action::SavedCommand(command_run::Action::Choose(
+                    command.id,
+                ))),
+            )
+        }));
+        entries.push((
+            "New command…".into(),
+            "Save instructions to run again".into(),
+            Message::Palette(Action::SavedCommand(command_run::Action::New)),
+        ));
+        entries.push((
+            "Manage commands".into(),
+            "Edit, remove and approve commands".into(),
+            Message::Palette(Action::SavedCommand(command_run::Action::Manage)),
         ));
         entries.extend(self.palette_pane_entries());
         if let Some(card) = self.workspace.focused() {
@@ -1335,18 +1517,21 @@ impl Cagents {
             }
             return Some(
                 widget::container(widget::column::with_children(children).spacing(space::S))
-                    .class(cosmic::theme::Container::Card)
+                    .class(overlay_card())
                     .padding(20)
                     .width(RECORDER_WIDTH)
                     .into(),
             );
+        }
+        if self.palette.command_run.is_some() {
+            return self.command_run_surface();
         }
         let query = self.palette.query.as_ref()?;
         let input = crate::ui_controls::field::search(
             if self.palette.move_pane.is_some() {
                 "Move pane to channel…"
             } else {
-                "Search commands, @ panes, # workspaces, > commands"
+                "Search everything: / commands, > actions, @ panes, # workspaces"
             },
             query,
         )
@@ -1398,18 +1583,16 @@ impl Cagents {
                 Some(row::owned(identity, button))
             })
             .collect();
-        let rows = if rows.is_empty() {
-            widget::column::with_children(vec![
-                design::caption(if self.palette.move_pane.is_some() {
-                    "No matching channels"
-                } else {
-                    "No matching commands"
-                })
-                .into(),
-            ])
-        } else {
-            widget::column::with_children(rows)
-        };
+        let mut rows = rows;
+        if rows.is_empty() {
+            rows.push(design::caption(self.palette_empty_caption(query)).into());
+        }
+        // The saved commands' own state leads them: still being read, or
+        // unreadable, the list beneath is not all there is.
+        if let Some(status) = self.command_catalog_caption(query) {
+            rows.insert(0, design::caption(status).into());
+        }
+        let rows = widget::column::with_children(rows);
         Some(
             widget::container(
                 widget::column::with_children(vec![
@@ -1424,19 +1607,66 @@ impl Cagents {
                     ))
                     .max_height(360)
                     .into(),
-                    crate::interaction::key_hints([
-                        (&["Up", "Down"][..], "choose"),
-                        (&["Enter"][..], "run"),
-                        (&["Escape"][..], "close"),
-                    ]),
+                    if self.selected_saved_command().is_some() {
+                        crate::interaction::key_hints([
+                            (&["Up", "Down"][..], "choose"),
+                            (&["Enter"][..], "run"),
+                            (&["Shift+Enter"][..], "edit"),
+                            (&["Escape"][..], "close"),
+                        ])
+                    } else {
+                        crate::interaction::key_hints([
+                            (&["Up", "Down"][..], "choose"),
+                            (&["Enter"][..], "run"),
+                            (&["Escape"][..], "close"),
+                        ])
+                    },
                 ])
                 .spacing(space::S),
             )
             .padding(space::M)
             .width(PALETTE_WIDTH)
-            .class(cosmic::theme::Container::Card)
+            .class(overlay_card())
             .into(),
         )
+    }
+
+    /// Whether the palette is open on the saved commands, or running one.
+    pub(super) fn palette_shows_commands(&self) -> bool {
+        self.palette.command_run.is_some()
+            || self
+                .palette
+                .query
+                .as_deref()
+                .is_some_and(|query| palette_query(query).0 == Some('/'))
+                && self.palette.move_pane.is_none()
+    }
+
+    /// What the palette says when nothing matches.
+    fn palette_empty_caption(&self, query: &str) -> &'static str {
+        if self.palette.move_pane.is_some() {
+            "No matching channels"
+        } else if palette_query(query).0 == Some('/') {
+            "No matching commands"
+        } else {
+            "No matching results"
+        }
+    }
+
+    /// In `/` mode, a command list not read yet, or that could not be.
+    fn command_catalog_caption(&self, query: &str) -> Option<String> {
+        if self.palette.move_pane.is_some() || palette_query(query).0 != Some('/') {
+            return None;
+        }
+        match &self.commands.catalog {
+            crate::command_ui::Catalog::Reading if self.commands.rows.is_empty() => {
+                Some("Reading your commands…".into())
+            }
+            crate::command_ui::Catalog::Failed(error) => {
+                Some(format!("Your commands couldn't be read. {error}"))
+            }
+            _ => None,
+        }
     }
 
     /// Reopens this exact closed pane, including after its channel's retirement
@@ -1637,6 +1867,7 @@ impl Cagents {
             Command::ToggleInspector => self.dispatch(Message::ToggleContextInspector),
             Command::OpenSettings => self.dispatch(Message::Sidebar(SidebarAction::OpenSettings)),
             Command::OpenWorktrees => self.open_worktrees(),
+            Command::RunSavedCommand => self.update_palette(Action::OpenCommands),
             Command::NewTerminal => self.dispatch(Message::NewTerminal),
             Command::NewChannel => self.new_project_channel(),
             Command::ClonePane => self.clone_focused_pane(),

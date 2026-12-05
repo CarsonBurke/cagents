@@ -1,0 +1,1065 @@
+//! Running a saved command from the palette: in the selected project, on the
+//! open worktree's pull request when the command takes one, asking inline for
+//! anything else it needs, and saying where the run went or why it could not
+//! start, with the way forward.
+use super::super::command_ui::send;
+use super::*;
+use crate::{
+    account::AccountId,
+    command_ui::{account_label, routing_line},
+    commands::{
+        Accepts, Command, MAX_INPUT_BYTES, Request, Response, RunError, RunOutcome, RunRequest,
+        Session, Subject, SubjectKind, Summary,
+    },
+    model::AgentId,
+};
+use std::sync::Arc;
+use uuid::Uuid;
+
+const SUBJECT_FIELD: &str = "palette.command.subject";
+const INPUT_FIELD: &str = "palette.command.input";
+const PRIMARY: &str = "palette.command.primary";
+
+#[derive(Debug, Clone)]
+pub enum Action {
+    /// Runs the saved command, or asks first for what it needs.
+    Choose(Uuid),
+    New,
+    Manage,
+    Subject(String),
+    Input(String),
+    Submit,
+    /// Returns to the list of commands.
+    Back,
+    Finished {
+        key: Uuid,
+        result: Arc<Result<Response, String>>,
+    },
+    /// Runs again on an account the routing turned down, as the user chose.
+    RunAnyway(AccountId),
+    /// Runs again in one of the projects that share the repository.
+    InProject(PathBuf),
+    OpenProject,
+    OpenAccounts,
+    Edit,
+    /// Opens a saved command's page in the Commands view, from its row.
+    EditCommand(Uuid),
+    /// Runs the command as it is now, after it changed.
+    RunUpdated(u64),
+    /// The changed command, read to run it as it is now, for the run whose
+    /// request had `key`: a reply for an earlier run, or for one gone back
+    /// from, is ignored.
+    Reread {
+        key: Uuid,
+        result: Arc<Result<Response, String>>,
+    },
+    /// Closes the palette on a run that started.
+    Done,
+    /// Sends the same request again, which runs it at most once.
+    Retry,
+    OpenAgent(AgentId),
+}
+
+/// Where the palette was opened: the project the command runs in and the
+/// pull request of its worktree, if it has one.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(in crate::app) struct Context {
+    pub(in crate::app) project: Option<PathBuf>,
+    pub(in crate::app) label: Option<String>,
+    pub(in crate::app) pull_request: Option<u64>,
+}
+
+#[derive(Debug)]
+enum Stage {
+    Asking(Option<String>),
+    Running,
+    /// Started, with where it went and why, named when it arrived.
+    Done(Box<RunOutcome>, Option<String>),
+    Refused(RunError),
+    Failed(String),
+}
+
+/// What the palette needs of a command to run it, from the list or from a
+/// definition read in full. Kept apart from both, so that neither's other
+/// fields matter here.
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::app) struct Chosen {
+    id: Uuid,
+    revision: u64,
+    name: String,
+    accepts: Accepts,
+    input_label: Option<String>,
+}
+
+impl Chosen {
+    pub(in crate::app) fn from_summary(summary: &Summary) -> Self {
+        Self {
+            id: summary.id,
+            revision: summary.revision,
+            name: summary.name.clone(),
+            accepts: summary.accepts,
+            input_label: summary.input_label.clone(),
+        }
+    }
+
+    pub(in crate::app) fn from_command(command: &Command) -> Self {
+        Self {
+            id: command.id,
+            revision: command.revision,
+            name: command.definition.name.clone(),
+            accepts: command.definition.accepts,
+            input_label: command.definition.input_label.clone(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(in crate::app) struct Flow {
+    command: Chosen,
+    context: Context,
+    subject: String,
+    input: String,
+    account: Option<AccountId>,
+    project: Option<PathBuf>,
+    /// The request in flight, or last sent, with its idempotency key.
+    last: Option<RunRequest>,
+    stage: Stage,
+    /// Why Open agent did nothing yet.
+    note: Option<&'static str>,
+}
+
+impl Flow {
+    fn new(command: Chosen, context: Context) -> Self {
+        let subject = match (command.accepts, context.pull_request) {
+            (Accepts::PullRequest, Some(number)) => number.to_string(),
+            _ => String::new(),
+        };
+        // Nothing is sent yet: one that needs nothing more is sent at once,
+        // which takes it from here to Running.
+        Self {
+            command,
+            context,
+            subject,
+            input: String::new(),
+            account: None,
+            project: None,
+            last: None,
+            stage: Stage::Asking(None),
+            note: None,
+        }
+    }
+
+    /// Whether it needs anything the context does not give.
+    fn asks(&self) -> bool {
+        self.command.input_label.is_some()
+            || match self.command.accepts {
+                Accepts::Nothing => false,
+                Accepts::PullRequest => self.context.pull_request.is_none(),
+                Accepts::Issue => true,
+            }
+    }
+
+    fn subject_kind(&self) -> Option<SubjectKind> {
+        match self.command.accepts {
+            Accepts::Nothing => None,
+            Accepts::PullRequest => Some(SubjectKind::PullRequest),
+            Accepts::Issue => Some(SubjectKind::Issue),
+        }
+    }
+
+    /// The request for what was entered, with a new idempotency key.
+    fn request(&self) -> Result<RunRequest, String> {
+        let subject = self
+            .subject_kind()
+            .map(|kind| {
+                let value = self.subject.trim();
+                if value.is_empty() {
+                    return Err(match kind {
+                        SubjectKind::PullRequest => "Enter a pull request number or link",
+                        SubjectKind::Issue => "Enter an issue number or link",
+                    }
+                    .to_owned());
+                }
+                Subject::parse(kind, value)
+            })
+            .transpose()?;
+        let input = match &self.command.input_label {
+            Some(label) => {
+                let input = self.input.trim();
+                if input.is_empty() {
+                    return Err(format!("Enter {}", label.to_lowercase()));
+                }
+                if input.len() > MAX_INPUT_BYTES {
+                    return Err(format!("Keep it under {} KiB", MAX_INPUT_BYTES / 1024));
+                }
+                Some(input.to_owned())
+            }
+            None => None,
+        };
+        // A link names its own repository, whose project the daemon finds;
+        // sending the selected one with it would run it in, and remember,
+        // the wrong place. Only a project the reader chose goes with it.
+        let project = match &subject {
+            Some(subject) if subject.repository.is_some() => self.project.clone(),
+            _ => self
+                .project
+                .clone()
+                .or_else(|| self.context.project.clone()),
+        };
+        Ok(RunRequest {
+            command: self.command.id,
+            revision: self.command.revision,
+            subject,
+            input,
+            project,
+            agent: None,
+            idempotency_key: Uuid::new_v4(),
+            account: self.account.clone(),
+        })
+    }
+
+    /// The field it asks in first: the subject until one is entered.
+    fn field(&self) -> &'static str {
+        if self.subject_kind().is_some()
+            && (self.subject.is_empty() || self.command.input_label.is_none())
+        {
+            SUBJECT_FIELD
+        } else {
+            INPUT_FIELD
+        }
+    }
+
+    fn subject_phrase(&self) -> Option<String> {
+        let subject = self.last.as_ref()?.subject.as_ref()?;
+        Some(match subject.kind {
+            SubjectKind::PullRequest => format!("pull request #{}", subject.number),
+            SubjectKind::Issue => format!("issue #{}", subject.number),
+        })
+    }
+}
+
+fn run_of(outcome: &RunOutcome) -> &crate::commands::RunSummary {
+    match outcome {
+        RunOutcome::Started(run)
+        | RunOutcome::AlreadyRunning(run)
+        | RunOutcome::Replayed(run)
+        | RunOutcome::ContinuedInBackground(run)
+        | RunOutcome::AwaitingConfirmation(run) => run,
+    }
+}
+
+/// What the palette row says beside a saved command: what it will run on and
+/// what it will ask for, or else what it does.
+pub(super) fn detail(command: &Summary, context: &Context) -> String {
+    let target = match (command.accepts, context.pull_request) {
+        (Accepts::PullRequest, Some(number)) => Some(format!("PR #{number}")),
+        (Accepts::PullRequest, None) => Some("Needs a pull request".into()),
+        (Accepts::Issue, _) => Some("Needs an issue".into()),
+        (Accepts::Nothing, _) => context.label.clone(),
+    };
+    let asks = command
+        .input_label
+        .as_ref()
+        .map(|label| format!("Asks for \u{201c}{label}\u{201d}"));
+    match (target, asks) {
+        (Some(target), Some(asks)) => format!("{target} · {asks}"),
+        (Some(part), None) | (None, Some(part)) => part,
+        (None, None) => command.description.clone(),
+    }
+}
+
+/// What a refusal means to the reader, and the ways forward from it.
+fn refusal(
+    error: &RunError,
+    accounts: &[crate::automation_ui::AccountChoice],
+) -> (String, Option<String>, Vec<(String, Action)>) {
+    let back = || ("Back".to_owned(), Action::Back);
+    match error {
+        RunError::NoEligibleAccount { earliest } => {
+            // Running past an account's limit is a choice to make, not what
+            // Enter does: the accounts come first.
+            let mut options = vec![("Accounts".to_owned(), Action::OpenAccounts)];
+            let detail = earliest.as_ref().map(|reset| {
+                let label = account_label(accounts, &reset.account);
+                options.push((
+                    format!("Run on {label} anyway"),
+                    Action::RunAnyway(reset.account.clone()),
+                ));
+                let when = crate::ui_controls::timestamp_ms(reset.reset_ms).map_or_else(
+                    || "soon".to_owned(),
+                    |at| crate::ui_controls::Calendar::now().moment(at),
+                );
+                format!(
+                    "The first to free up is {} · {label}, {when}.",
+                    reset.provider.label()
+                )
+            });
+            options.push(back());
+            (
+                "None of its accounts has usage to spare right now.".into(),
+                detail,
+                options,
+            )
+        }
+        RunError::LoginNeeded { provider, .. } => (
+            format!("Sign in to {} to run this command.", provider.label()),
+            None,
+            vec![("Accounts".into(), Action::OpenAccounts), back()],
+        ),
+        RunError::ModelNotOffered { provider, model } => (
+            format!(
+                "{} doesn't offer {model}. Edit the command to choose another model.",
+                provider.label()
+            ),
+            None,
+            vec![("Edit command".into(), Action::Edit), back()],
+        ),
+        RunError::CommandChanged { current_revision } => (
+            "This command changed since the palette listed it.".into(),
+            None,
+            vec![
+                (
+                    "Run the updated command".into(),
+                    Action::RunUpdated(*current_revision),
+                ),
+                ("Edit command".into(), Action::Edit),
+                back(),
+            ],
+        ),
+        RunError::CommandUnavailable { .. } => (
+            "This command was removed or renamed.".into(),
+            None,
+            vec![back()],
+        ),
+        RunError::UnknownRepository { repository } => (
+            format!(
+                "Open a project for {}/{} to run this.",
+                repository.owner, repository.name
+            ),
+            None,
+            vec![("Open project…".into(), Action::OpenProject), back()],
+        ),
+        RunError::AmbiguousRepository {
+            repository,
+            projects,
+        } => (
+            format!(
+                "More than one open project is {}/{}. Choose where to run it.",
+                repository.owner, repository.name
+            ),
+            None,
+            projects
+                .iter()
+                .map(|project| {
+                    (
+                        crate::ui_controls::display_path(project).into_owned(),
+                        Action::InProject(project.clone()),
+                    )
+                })
+                .chain(std::iter::once(back()))
+                .collect(),
+        ),
+        RunError::ProjectClosed { project } => (
+            format!(
+                "{} isn't open in cagents.",
+                crate::ui_controls::display_path(project)
+            ),
+            None,
+            vec![("Open project…".into(), Action::OpenProject), back()],
+        ),
+        RunError::NoFocusedProject => (
+            "Select a project or worktree first, then run it again.".into(),
+            None,
+            vec![back()],
+        ),
+        RunError::ContextUnavailable(reason) => (
+            "Couldn't read it from GitHub.".into(),
+            Some(reason.clone()),
+            vec![("Try again".into(), Action::Submit), back()],
+        ),
+        RunError::Unsupported => (
+            "This cagents daemon can't run commands yet. Restart cagents after updating.".into(),
+            None,
+            vec![back()],
+        ),
+        RunError::Unavailable(reason) => (
+            "cagents couldn't start it.".into(),
+            Some(reason.clone()),
+            // The same request: it may have been recorded before it failed.
+            vec![("Try again".into(), Action::Retry), back()],
+        ),
+        RunError::InvalidRequest(reason) | RunError::PermissionDenied(reason) => {
+            (reason.clone(), None, vec![back()])
+        }
+        // A new attempt gets a new request, so this one is not repeated.
+        RunError::IdempotencyConflict => (
+            "This run was already sent with other details.".into(),
+            None,
+            vec![("Run again".into(), Action::Submit), back()],
+        ),
+        RunError::CommandNameTaken { .. } => (error.to_string(), None, vec![back()]),
+    }
+}
+
+impl Cagents {
+    /// Where a command run from here runs.
+    pub(in crate::app) fn command_context(&self) -> Context {
+        let path = match self.active_workspace_destination() {
+            Some(WorkspaceDestination::Channel(id)) => self.channel_directory(id),
+            _ => self.active_workspace.clone(),
+        };
+        let Some(path) = path else {
+            return Context::default();
+        };
+        for project in &self.sidebar_model.projects {
+            if let Some(worktree) = project.worktrees.iter().find(|row| row.path == path) {
+                return Context {
+                    label: Some(format!("{} · {}", project.name, worktree.label())),
+                    pull_request: worktree.pull_request().map(|pr| pr.number),
+                    project: Some(path),
+                };
+            }
+            if project.repository == path {
+                return Context {
+                    label: Some(project.name.clone()),
+                    pull_request: None,
+                    project: Some(path),
+                };
+            }
+        }
+        Context {
+            label: None,
+            pull_request: None,
+            project: Some(path),
+        }
+    }
+
+    /// Runs `command`, from the palette or the Commands pane, opening the
+    /// palette on the run.
+    pub(in crate::app) fn start_command_run(&mut self, command: Chosen) -> Task<Message> {
+        // The palette is where the run shows, so only a dialog over it holds
+        // the run back; a header popup closes for it.
+        if self.modal_is_open() {
+            return Task::none();
+        }
+        if self.palette.query.is_none() {
+            self.chrome_ui.close();
+            self.palette.query = Some("/".into());
+            self.palette.move_pane = None;
+            self.refresh_palette();
+        }
+        self.remember_palette_recent(format!("saved-command:{}", command.id));
+        let save = if self.settings_path.is_some() {
+            self.save_settings_task(false)
+        } else {
+            Task::none()
+        };
+        let flow = Flow::new(command, self.command_context());
+        let asking = flow.asks();
+        let focus = flow.field();
+        self.palette.command_run = Some(flow);
+        let next = if asking {
+            iced::widget::operation::focus(widget::Id::new(focus)).map(cosmic::Action::App)
+        } else {
+            self.submit_command_run()
+        };
+        Task::batch([next, save])
+    }
+
+    /// The field a run asks in, or its primary button, focused again as the
+    /// overlay that shows it opens.
+    #[cfg(feature = "integrated-browser")]
+    pub(super) fn command_run_focus(&self) -> Option<Task<Message>> {
+        let flow = self.palette.command_run.as_ref()?;
+        let id = match flow.stage {
+            Stage::Asking(_) => flow.field(),
+            Stage::Running => return Some(Task::none()),
+            _ => PRIMARY,
+        };
+        Some(iced::widget::operation::focus(widget::Id::new(id)).map(cosmic::Action::App))
+    }
+
+    /// Text typed before the overlay showing a run opened goes to the field
+    /// it asks in, rather than to the hidden search.
+    #[cfg(feature = "integrated-browser")]
+    pub(in crate::app) fn command_run_type_ahead(&mut self, text: &str) -> Option<Task<Message>> {
+        let flow = self.palette.command_run.as_mut()?;
+        if matches!(flow.stage, Stage::Asking(_)) {
+            if flow.field() == SUBJECT_FIELD {
+                flow.subject.push_str(text);
+            } else {
+                flow.input.push_str(text);
+            }
+        }
+        Some(Task::none())
+    }
+
+    /// Sends what was entered as a new run. Nothing is sent while one is
+    /// starting: its reply decides what comes next.
+    fn submit_command_run(&mut self) -> Task<Message> {
+        let Some(flow) = &mut self.palette.command_run else {
+            return Task::none();
+        };
+        if matches!(flow.stage, Stage::Running) {
+            return Task::none();
+        }
+        match flow.request() {
+            Ok(request) => {
+                flow.last = Some(request.clone());
+                flow.stage = Stage::Running;
+                self.send_command_run(request)
+            }
+            Err(error) => {
+                flow.stage = Stage::Asking(Some(error));
+                Task::none()
+            }
+        }
+    }
+
+    fn send_command_run(&mut self, request: RunRequest) -> Task<Message> {
+        if self.refuse_workspace_write() {
+            if let Some(flow) = &mut self.palette.command_run {
+                flow.stage = Stage::Asking(None);
+            }
+            return Task::none();
+        }
+        let key = request.idempotency_key;
+        send(Request::Run(request)).map(move |result| {
+            cosmic::Action::App(Message::Palette(super::Action::SavedCommand(
+                Action::Finished {
+                    key,
+                    result: Arc::new(result),
+                },
+            )))
+        })
+    }
+
+    pub(super) fn update_command_run(&mut self, action: Action) -> Task<Message> {
+        match action {
+            Action::Choose(id) => match self.commands.find(id).cloned() {
+                Some(command) => self.start_command_run(Chosen::from_summary(&command)),
+                None => self.unavailable_palette_result(),
+            },
+            Action::New => {
+                self.close_command_palette();
+                self.new_command()
+            }
+            Action::Manage => {
+                self.close_command_palette();
+                self.show_commands()
+            }
+            Action::Subject(value) => {
+                if let Some(flow) = &mut self.palette.command_run {
+                    flow.subject = value;
+                }
+                Task::none()
+            }
+            Action::Input(value) => {
+                if let Some(flow) = &mut self.palette.command_run {
+                    flow.input = value;
+                }
+                Task::none()
+            }
+            Action::Submit => self.submit_command_run(),
+            Action::Retry => {
+                let Some(flow) = &mut self.palette.command_run else {
+                    return Task::none();
+                };
+                if matches!(flow.stage, Stage::Running) {
+                    return Task::none();
+                }
+                let Some(request) = flow.last.clone() else {
+                    return Task::none();
+                };
+                flow.stage = Stage::Running;
+                self.send_command_run(request)
+            }
+            Action::RunAnyway(account) => {
+                if let Some(flow) = &mut self.palette.command_run {
+                    flow.account = Some(account);
+                }
+                self.submit_command_run()
+            }
+            Action::InProject(project) => {
+                if let Some(flow) = &mut self.palette.command_run {
+                    flow.project = Some(project);
+                }
+                self.submit_command_run()
+            }
+            Action::RunUpdated(revision) => {
+                let Some(flow) = &mut self.palette.command_run else {
+                    return Task::none();
+                };
+                if matches!(flow.stage, Stage::Running) {
+                    return Task::none();
+                }
+                let id = flow.command.id;
+                if let Some(current) = self
+                    .commands
+                    .find(id)
+                    .filter(|current| current.revision == revision)
+                    .map(Chosen::from_summary)
+                {
+                    return self.run_updated(current);
+                }
+                // What it takes may have changed with it: read it first.
+                let Some(key) = flow.last.as_ref().map(|last| last.idempotency_key) else {
+                    return Task::none();
+                };
+                flow.stage = Stage::Running;
+                send(Request::Show { id }).map(move |result| {
+                    cosmic::Action::App(Message::Palette(super::Action::SavedCommand(
+                        Action::Reread {
+                            key,
+                            result: Arc::new(result),
+                        },
+                    )))
+                })
+            }
+            Action::Reread { key, result } => {
+                let Some(flow) = &mut self.palette.command_run else {
+                    return Task::none();
+                };
+                if !matches!(flow.stage, Stage::Running)
+                    || flow.last.as_ref().map(|last| last.idempotency_key) != Some(key)
+                {
+                    return Task::none();
+                }
+                match &*result {
+                    Ok(Response::Command(command)) if command.id == flow.command.id => {
+                        self.run_updated(Chosen::from_command(command))
+                    }
+                    Ok(Response::Refused(error)) => {
+                        flow.stage = Stage::Refused(error.clone());
+                        Task::none()
+                    }
+                    Ok(_) => {
+                        flow.stage =
+                            Stage::Failed("The daemon answered with something unexpected.".into());
+                        Task::none()
+                    }
+                    Err(error) => {
+                        flow.stage = Stage::Failed(error.clone());
+                        Task::none()
+                    }
+                }
+            }
+            Action::Back => {
+                self.palette.command_run = None;
+                self.refresh_palette();
+                self.capture_first_palette_entry();
+                iced::widget::operation::focus(widget::Id::new("palette.query"))
+                    .map(cosmic::Action::App)
+            }
+            Action::Finished { key, result } => self.finish_command_run(key, &result),
+            Action::Done => {
+                self.close_command_palette();
+                Task::none()
+            }
+            Action::OpenProject => {
+                self.close_command_palette();
+                self.dispatch(Message::Sidebar(SidebarAction::OpenRepositoryPicker))
+            }
+            Action::OpenAccounts => {
+                self.close_command_palette();
+                self.dispatch(Message::AccountUi(account_ui::Action::OpenPane))
+            }
+            Action::Edit => {
+                let id = self
+                    .palette
+                    .command_run
+                    .as_ref()
+                    .map(|flow| flow.command.id);
+                self.close_command_palette();
+                id.map_or_else(Task::none, |id| self.edit_command(id))
+            }
+            Action::EditCommand(id) => {
+                self.close_command_palette();
+                self.edit_command(id)
+            }
+            Action::OpenAgent(agent) => {
+                // The daemon answers before this window hears of the agent;
+                // until it has, the palette stays to say so.
+                if !self
+                    .workspace_model
+                    .agents
+                    .iter()
+                    .any(|known| known.id == agent)
+                {
+                    if let Some(flow) = &mut self.palette.command_run {
+                        flow.note = Some("It's still opening. Try again in a moment.");
+                    }
+                    return Task::none();
+                }
+                self.close_command_palette();
+                self.open_agent_tab(&agent.to_string())
+            }
+        }
+    }
+
+    /// Runs the command as it now is, asking first if it now takes more.
+    fn run_updated(&mut self, current: Chosen) -> Task<Message> {
+        let Some(flow) = &mut self.palette.command_run else {
+            return Task::none();
+        };
+        flow.command = current;
+        flow.stage = Stage::Asking(None);
+        if flow.asks() {
+            let field = flow.field();
+            return iced::widget::operation::focus(widget::Id::new(field)).map(cosmic::Action::App);
+        }
+        self.submit_command_run()
+    }
+
+    fn close_command_palette(&mut self) {
+        self.palette.command_run = None;
+        self.palette.query = None;
+        self.palette.move_pane = None;
+        self.palette.selected = None;
+        self.refresh_palette();
+    }
+
+    fn finish_command_run(
+        &mut self,
+        key: Uuid,
+        result: &Result<Response, String>,
+    ) -> Task<Message> {
+        let accounts = self.automation_account_choices();
+        let history = match result {
+            Ok(Response::Run(outcome)) => self.command_ran(run_of(outcome).provenance.command),
+            _ => Task::none(),
+        };
+        Task::batch([history, self.settle_command_run(key, result, &accounts)])
+    }
+
+    fn settle_command_run(
+        &mut self,
+        key: Uuid,
+        result: &Result<Response, String>,
+        accounts: &[crate::automation_ui::AccountChoice],
+    ) -> Task<Message> {
+        let current = self.palette.command_run.as_mut().filter(|flow| {
+            matches!(flow.stage, Stage::Running)
+                && flow
+                    .last
+                    .as_ref()
+                    .is_some_and(|last| last.idempotency_key == key)
+        });
+        let Some(flow) = current else {
+            // The palette closed while it started: say how it went instead.
+            self.status = Some(match result {
+                Ok(Response::Run(_)) => TransientNotice::success("Command started."),
+                Ok(Response::Refused(error)) => {
+                    TransientNotice::warning(format!("The command didn't start. {error}"))
+                }
+                Ok(_) => TransientNotice::warning("The command's start couldn't be confirmed."),
+                Err(error) => TransientNotice::error(format!("The command didn't start. {error}")),
+            });
+            return Task::none();
+        };
+        flow.stage = match result {
+            Ok(Response::Run(outcome)) => {
+                let routing = run_of(outcome).routing.as_ref().map(|routing| {
+                    let account = account_label(accounts, &routing.account);
+                    routing_line(routing, &account)
+                });
+                Stage::Done(outcome.clone(), routing)
+            }
+            Ok(Response::Refused(RunError::InvalidRequest(reason))) if flow.asks() => {
+                Stage::Asking(Some(reason.clone()))
+            }
+            Ok(Response::Refused(error)) => Stage::Refused(error.clone()),
+            Ok(_) => Stage::Failed("The daemon answered with something unexpected.".into()),
+            Err(error) => Stage::Failed(error.clone()),
+        };
+        if matches!(flow.stage, Stage::Asking(_)) {
+            return Task::none();
+        }
+        iced::widget::operation::focus(widget::Id::new(PRIMARY)).map(cosmic::Action::App)
+    }
+
+    /// The action Enter takes in the run on screen.
+    fn command_run_primary(&self) -> Option<Action> {
+        let flow = self.palette.command_run.as_ref()?;
+        match &flow.stage {
+            Stage::Asking(_) => Some(Action::Submit),
+            Stage::Running => None,
+            Stage::Done(outcome, _) => Self::open_action(outcome),
+            Stage::Refused(error) => refusal(error, &[])
+                .2
+                .into_iter()
+                .next()
+                .map(|(_, action)| action),
+            Stage::Failed(_) => Some(Action::Retry),
+        }
+    }
+
+    /// Opening the agent: a new foreground run's, or the one already
+    /// running, which is what the reader came for either way.
+    fn open_action(outcome: &RunOutcome) -> Option<Action> {
+        match outcome {
+            RunOutcome::AlreadyRunning(run) => Some(Action::OpenAgent(run.agent)),
+            RunOutcome::Started(run) | RunOutcome::Replayed(run)
+                if run.session == Session::Foreground =>
+            {
+                Some(Action::OpenAgent(run.agent))
+            }
+            _ => None,
+        }
+    }
+
+    /// Answers a key while the palette shows a run: Escape steps back, or
+    /// closes once it started; Enter takes the primary action.
+    pub(super) fn command_run_key(
+        &mut self,
+        event: &keyboard::Event,
+        captured: bool,
+    ) -> Option<(Task<Message>, Projection)> {
+        let flow = self.palette.command_run.as_ref()?;
+        if is_escape_press(event) {
+            let task = match flow.stage {
+                Stage::Asking(_) | Stage::Refused(_) | Stage::Failed(_) => {
+                    self.update_command_run(Action::Back)
+                }
+                Stage::Running | Stage::Done(..) => self.update_palette(super::Action::Close),
+            };
+            return Some((task, Projection::Full));
+        }
+        // A focused button or field answers Enter itself; acting on it here
+        // as well would take a second action, on whatever the first left.
+        if let keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Enter),
+            modifiers,
+            ..
+        } = event
+            && modifiers.is_empty()
+            && !captured
+        {
+            let task = match self.command_run_primary() {
+                Some(action) => self.update_command_run(action),
+                None if matches!(flow.stage, Stage::Done(..)) => {
+                    self.update_palette(super::Action::Close)
+                }
+                None => Task::none(),
+            };
+            return Some((task, Projection::Full));
+        }
+        Some((Task::none(), Projection::Unchanged))
+    }
+
+    pub(super) fn command_run_surface(&self) -> Option<Element<'_, Message>> {
+        let flow = self.palette.command_run.as_ref()?;
+        let run = |action: Action| Message::Palette(super::Action::SavedCommand(action));
+        let mut heading = vec![design::heading(flow.command.name.as_str()).into()];
+        let place = flow
+            .project
+            .as_deref()
+            .map(|path| crate::ui_controls::display_path(path).into_owned())
+            .or_else(|| flow.context.label.clone());
+        if let Some(place) = place {
+            heading.push(design::caption(format!("In {place}")).into());
+        }
+        let mut column: Vec<Element<'_, Message>> = vec![
+            widget::column::with_children(heading)
+                .spacing(space::XXS)
+                .into(),
+        ];
+        let primary = |label: String, action: Option<Action>| -> Element<'_, Message> {
+            crate::ui_controls::button::primary(label)
+                .id(widget::Id::new(PRIMARY))
+                .on_press_maybe(action.map(run))
+                .into()
+        };
+        let secondary = |label: String, action: Action| -> Element<'_, Message> {
+            crate::ui_controls::button::secondary(label)
+                .on_press(run(action))
+                .into()
+        };
+        let error = |text: String| -> Element<'_, Message> {
+            design::body(text)
+                .class(cosmic::theme::Text::Custom(design::destructive_text))
+                .into()
+        };
+        let hints: Element<'_, Message> = match &flow.stage {
+            Stage::Asking(problem) => {
+                if let Some(kind) = flow.subject_kind() {
+                    let label = match kind {
+                        SubjectKind::PullRequest => "Pull request number or link",
+                        SubjectKind::Issue => "Issue number or link",
+                    };
+                    column.push(
+                        widget::column::with_children(vec![
+                            design::caption(label).into(),
+                            crate::ui_controls::field::text(label, &flow.subject)
+                                .id(widget::Id::new(SUBJECT_FIELD))
+                                .on_input(move |value| run(Action::Subject(value)))
+                                .on_submit(move |_| run(Action::Submit))
+                                .into(),
+                        ])
+                        .spacing(space::XS)
+                        .into(),
+                    );
+                }
+                if let Some(label) = &flow.command.input_label {
+                    column.push(
+                        widget::column::with_children(vec![
+                            design::caption(label.as_str()).into(),
+                            crate::ui_controls::field::text(label.as_str(), &flow.input)
+                                .id(widget::Id::new(INPUT_FIELD))
+                                .on_input(move |value| run(Action::Input(value)))
+                                .on_submit(move |_| run(Action::Submit))
+                                .into(),
+                        ])
+                        .spacing(space::XS)
+                        .into(),
+                    );
+                }
+                if let Some(problem) = problem {
+                    column.push(error(problem.clone()));
+                }
+                column.push(
+                    widget::row::with_children(vec![
+                        secondary("Back".into(), Action::Back),
+                        primary("Run".into(), Some(Action::Submit)),
+                    ])
+                    .spacing(space::S)
+                    .into(),
+                );
+                crate::interaction::key_hints([(&["Enter"][..], "run"), (&["Escape"][..], "back")])
+            }
+            Stage::Running => {
+                let what = match flow.subject_phrase() {
+                    Some(subject) => format!("Starting on {subject}…"),
+                    None => "Starting…".into(),
+                };
+                column.push(
+                    widget::row::with_children(vec![
+                        crate::ui_controls::activity_spinner(14.0, design::muted_color),
+                        design::body(what).into(),
+                    ])
+                    .spacing(space::S)
+                    .align_y(Alignment::Center)
+                    .into(),
+                );
+                crate::interaction::key_hints([(&["Escape"][..], "close")])
+            }
+            Stage::Done(outcome, routing) => {
+                let (headline, run) = match &**outcome {
+                    RunOutcome::Started(run) | RunOutcome::Replayed(run) => (
+                        match flow.subject_phrase() {
+                            Some(subject) => format!("Started on {subject}."),
+                            None => "Started.".to_owned(),
+                        },
+                        run,
+                    ),
+                    RunOutcome::AlreadyRunning(run) => (
+                        match flow.subject_phrase() {
+                            Some(subject) => format!("Already running on {subject}."),
+                            None => "Already running.".to_owned(),
+                        },
+                        run,
+                    ),
+                    RunOutcome::ContinuedInBackground(run) => (
+                        "Started in the background. You'll be notified when it finishes."
+                            .to_owned(),
+                        run,
+                    ),
+                    RunOutcome::AwaitingConfirmation(run) => {
+                        ("Waiting for your confirmation.".to_owned(), run)
+                    }
+                };
+                let headline = if run.session == Session::Background
+                    && matches!(&**outcome, RunOutcome::Started(_) | RunOutcome::Replayed(_))
+                {
+                    "Started in the background. You'll be notified when it finishes.".to_owned()
+                } else {
+                    headline
+                };
+                column.push(
+                    design::body(headline)
+                        .class(cosmic::theme::Text::Custom(design::success_text))
+                        .into(),
+                );
+                if let Some(routing) = routing {
+                    column.push(design::caption(routing.as_str()).into());
+                }
+                if let Some(note) = flow.note {
+                    column.push(design::caption(note).into());
+                }
+                let mut buttons = Vec::new();
+                match Self::open_action(outcome) {
+                    Some(open) => {
+                        buttons.push(secondary("Done".into(), Action::Done));
+                        buttons.push(primary("Open agent".into(), Some(open)));
+                    }
+                    None => buttons.push(primary("Done".into(), Some(Action::Done))),
+                }
+                column.push(widget::row::with_children(buttons).spacing(space::S).into());
+                crate::interaction::key_hints([
+                    (
+                        &["Enter"][..],
+                        if Self::open_action(outcome).is_some() {
+                            "open"
+                        } else {
+                            "done"
+                        },
+                    ),
+                    (&["Escape"][..], "close"),
+                ])
+            }
+            Stage::Refused(refused) => {
+                let accounts = self.automation_account_choices();
+                let (message, detail, options) = refusal(refused, &accounts);
+                column.push(error(message));
+                if let Some(detail) = detail {
+                    column.push(design::caption(detail).into());
+                }
+                let mut options = options.into_iter();
+                let mut buttons = Vec::new();
+                if let Some((label, action)) = options.next() {
+                    buttons.push(primary(label, Some(action)));
+                }
+                buttons.extend(options.map(|(label, action)| secondary(label, action)));
+                column.push(
+                    widget::row::with_children(buttons)
+                        .spacing(space::S)
+                        .wrap()
+                        .into(),
+                );
+                crate::interaction::key_hints([
+                    (&["Enter"][..], "choose"),
+                    (&["Escape"][..], "back"),
+                ])
+            }
+            Stage::Failed(reason) => {
+                column.push(error(
+                    "cagents couldn't confirm the command started.".into(),
+                ));
+                column.push(design::caption(reason.as_str()).into());
+                column.push(
+                    widget::row::with_children(vec![
+                        secondary("Back".into(), Action::Back),
+                        primary("Try again".into(), Some(Action::Retry)),
+                    ])
+                    .spacing(space::S)
+                    .into(),
+                );
+                crate::interaction::key_hints([
+                    (&["Enter"][..], "try again"),
+                    (&["Escape"][..], "back"),
+                ])
+            }
+        };
+        column.push(hints);
+        Some(
+            widget::container(widget::column::with_children(column).spacing(space::M))
+                .padding(space::L)
+                .width(PALETTE_WIDTH)
+                .class(super::overlay_card())
+                .into(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests;

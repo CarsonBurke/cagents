@@ -3875,9 +3875,13 @@ impl Cagents {
 
     fn attention_and_notice_controls(&self) -> Element<'_, Message> {
         widget::row::with_children(
-            [self.worktrees_control(), self.attention_control()]
-                .into_iter()
-                .chain(self.notice_control()),
+            [
+                self.commands_control(),
+                self.worktrees_control(),
+                self.attention_control(),
+            ]
+            .into_iter()
+            .chain(self.notice_control()),
         )
         .spacing(space::XXS)
         .into()
@@ -3902,6 +3906,23 @@ impl Cagents {
             .selected(shown)
             .on_press_maybe((!self.modal_is_open()).then_some(Message::RunCommand(
                 workspace_widget::GlobalShortcut::OpenWorktrees,
+            )))
+            .into()
+    }
+
+    /// Opens the palette on the saved commands, and says so while it shows
+    /// them.
+    fn commands_control(&self) -> Element<'_, Message> {
+        let label = workspace_widget::shortcut_tooltip_named(
+            workspace_widget::GlobalShortcut::RunSavedCommand,
+            &self.settings.keyboard_shortcuts,
+            "Commands",
+        );
+        crate::ui_controls::icon_button(Icon::Command, label)
+            .id(widget::Id::new("commands.control"))
+            .selected(self.palette_shows_commands())
+            .on_press_maybe((!self.modal_is_open()).then_some(Message::RunCommand(
+                workspace_widget::GlobalShortcut::RunSavedCommand,
             )))
             .into()
     }
@@ -4304,7 +4325,8 @@ impl Cagents {
         };
         let attention = design::PRIMARY_CONTROL_SIZE + 2.0;
         let worktrees = design::PRIMARY_CONTROL_SIZE + 2.0;
-        let width = controls + update + notice + attention + worktrees + 16.0;
+        let commands = design::PRIMARY_CONTROL_SIZE + 2.0;
+        let width = controls + update + notice + attention + worktrees + commands + 16.0;
         if self.workspace.viewport_width() > 0.0 {
             width.min(self.workspace.viewport_width())
         } else {
@@ -4643,7 +4665,7 @@ impl Cagents {
             )
             .padding(space::M)
             .width(RENAME_WIDTH)
-            .class(cosmic::theme::Container::Card)
+            .class(super::palette_ui::overlay_card())
             .into(),
         )
     }

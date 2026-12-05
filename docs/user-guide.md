@@ -90,6 +90,7 @@ Launch **cagents** from the application menu, or run `cagents ui`.
 | Choose native chat model | `Ctrl+M` |
 | Choose native chat permission mode | `Ctrl+O` |
 | Command palette | `Ctrl+Shift+P` |
+| Run a saved command | `Ctrl+P` outside a terminal, which keeps it for shell history |
 | Open settings | `Ctrl+Comma` |
 | Open worktrees | `Ctrl+Shift+E` |
 | New project | `Ctrl+Shift+O` |
@@ -143,7 +144,9 @@ determine which models and permission modes are available.
   enough to reveal the target pane.
 - **Ctrl+Tab** previews recently used panes. Release **Ctrl** to focus the
   highlighted pane, or press **Escape** to cancel.
-- Use the command palette to search commands, panes, channels and workspaces.
+- Use the command palette to search actions, saved commands, panes, channels
+  and workspaces. Start the search with `>` for actions only, `/` for saved
+  commands, `@` for panes, or `#` for workspaces.
   Keyboard settings let you record a chord, remove it, or reset a command;
   conflicts name the command that already uses the chord.
 - **Alt+W** cycles the focused pane through **1/3, 1/2, 2/3, and full**
@@ -861,6 +864,31 @@ same request ID returns the same definition and receipt; use a new ID for
 changed settings. After a wait ends, `cagents automation proposal UUID --wait`
 can resume reading that conversation's request. Neither approval nor inspection
 gives a delegated agent permission to change an active schedule.
+
+## Saved commands
+
+A saved command is instructions you start an agent on again and again, such as
+"review this pull request" or "triage this issue". Press **Ctrl+P**, or the
+**Commands** button beside **Worktrees** at the top right, to open the palette
+on them. Choose one and press **Enter**: it runs in the current project, on the
+pull request of the current worktree when it needs one. A command that needs
+something the palette cannot tell from where you are, such as an issue number
+or a note you type, asks for it in the palette first.
+
+Once started, the palette shows where the run went, as provider, account and
+model, with why that account was chosen, and **Open agent** focuses the new
+agent's pane. A command the daemon cannot start says why, with the way out it
+offers: open the project it needs, wait for the run already going, sign in,
+or run on the account whose usage resets soonest.
+
+**New command…** and **Manage commands** in the palette open the **Commands**
+view of the Automations pane. There you write a command's name, instructions
+and what it runs on, and choose its providers in order of preference, each
+with its own model, reasoning effort and permission mode. **Automatic**
+accounts lets the daemon pick the account with the most usage to spare for
+the time left in its window; you can pin it to chosen accounts instead.
+Commands an agent asks to save wait under **Waiting for approval** until you
+approve or decline them.
 
 ## Settings
 

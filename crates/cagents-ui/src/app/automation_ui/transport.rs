@@ -45,6 +45,14 @@ impl Connection {
         self.client.automation(self.authority.clone(), request)
     }
 
+    /// A saved-command request, with the captured caller's authority.
+    pub(in crate::app) fn command(
+        &mut self,
+        request: crate::commands::Request,
+    ) -> Result<crate::commands::Response, crate::control::ControlError> {
+        self.client.command(self.authority.clone(), request)
+    }
+
     /// Stable agent names, read on the same captured connection, so an
     /// explicit Open names its agent before adoption.
     pub(in crate::app) fn read_agent_labels(
@@ -90,9 +98,17 @@ impl Context {
     }
 
     /// Notification reads observe the selected host and never start one.
-    pub(in crate::app) fn connect_existing(mut self) -> Result<Connection, String> {
+    pub(in crate::app) fn connect_existing(self) -> Result<Connection, String> {
+        self.connect_existing_for(Activity::ViewLifecycle)
+    }
+
+    /// A background read for `activity`, from the selected host only.
+    pub(in crate::app) fn connect_existing_for(
+        mut self,
+        activity: Activity,
+    ) -> Result<Connection, String> {
         self.no_start = true;
-        self.connect(Activity::ViewLifecycle)
+        self.connect(activity)
     }
 
     #[cfg(test)]

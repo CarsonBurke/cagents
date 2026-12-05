@@ -73,6 +73,8 @@ pub enum GlobalShortcut {
     OpenProject,
     RenamePane,
     CommandPalette,
+    /// Opens the palette on the saved commands, to run one.
+    RunSavedCommand,
     NewThread,
     ChatAccount,
     ChatModel,
@@ -260,6 +262,13 @@ pub const GLOBAL_SHORTCUT_DESCRIPTORS: &[ShortcutDescriptor] = &[
         label: "Open command palette",
         repeatable: false,
         scope: ShortcutScope::Workspace,
+    },
+    ShortcutDescriptor {
+        action: GlobalShortcut::RunSavedCommand,
+        label: "Run a command",
+        repeatable: false,
+        // A shell keeps Ctrl+P as previous-history.
+        scope: ShortcutScope::OutsideTerminal,
     },
     ShortcutDescriptor {
         action: GlobalShortcut::NewThread,
@@ -477,6 +486,7 @@ pub fn shortcut_keys(action: GlobalShortcut, shortcuts: &KeyboardShortcuts) -> &
         GlobalShortcut::OpenProject => &shortcuts.open_project,
         GlobalShortcut::RenamePane => &shortcuts.rename_pane,
         GlobalShortcut::CommandPalette => &shortcuts.command_palette,
+        GlobalShortcut::RunSavedCommand => &shortcuts.run_command,
         GlobalShortcut::NewThread => &shortcuts.new_native_thread,
         GlobalShortcut::ChatPermissions => &shortcuts.chat_permissions,
         GlobalShortcut::ChatModel => &shortcuts.chat_model,

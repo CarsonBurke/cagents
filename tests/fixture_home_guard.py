@@ -113,6 +113,7 @@ NOT_APPLICABLE = {
     "delivery-notices-scene.sh": "all writes go through native-evidence env/cli",
     "pending-terminal-save-scene.sh": "all writes go through native-evidence env/cli",
     "usage-reset-scene.sh": "all writes go through native-evidence env/cli",
+    "saved-commands-scene.sh": "all writes go through native-evidence env",
     "model-picker-scene.sh": "all writes go through native-evidence env/cli",
     "composer-attachments-scene.sh": "all writes go through native-evidence env/nested",
     "notification-server.py": "notification recorder on the session bus; writes only the record, cursor and shot paths native-evidence gives it",

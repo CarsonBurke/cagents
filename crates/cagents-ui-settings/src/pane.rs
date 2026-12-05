@@ -1770,6 +1770,7 @@ fn shortcut_group(field: SettingsField) -> &'static str {
         | Action::ReviewPreviousChange => "Review",
         Action::CycleWorkspace(_)
         | Action::CommandPalette
+        | Action::RunSavedCommand
         | Action::FocusProjectSearch
         | Action::ToggleProjects
         | Action::FilterAttention
