@@ -233,7 +233,7 @@ if [ "$DISCARD_BUILD_OUTPUT" -eq 1 ]; then
     # sherpa-onnx libraries are linked into the dictation helper.
     discarded=$(du -sk "$BUILD_OUTPUT" | sed -n '1s/[[:space:]].*//p')
     rm -rf -- "$BUILD_OUTPUT" || fail "could not discard the Cargo target directory: $BUILD_OUTPUT"
-    printf '%s: discarded %s MiB of Cargo build output in %s\n' "$PROGRAM" "$((discarded / 1024))" \
+    printf '%s: discarded %s MiB of Cargo build output in %s\n' "$PROGRAM" "$((${discarded:-0} / 1024))" \
         "$BUILD_OUTPUT" >&2
 fi
 

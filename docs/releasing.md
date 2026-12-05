@@ -154,17 +154,17 @@ browser, and the dictation helper, linked against the pinned sherpa-onnx static
 libraries. The UI and the helper carry an embedded `Info.plist` section, so the
 microphone permission prompt names cagents and its purpose.
 
+`--discard-build-output` deletes the Cargo target directory once the four
+executables are staged, so the install check and disk image have its space.
+The Actions release passes it: it builds a throwaway copy of the source on a
+hosted runner whose release build nearly fills the free disk.
+
 Pass `--dmg` to build the drag-to-Applications installer alongside the
 archive. The release build enables that flag for sources that support it.
 The disk image bundles the archive and terminal installer, so first launch
 can install offline. Both disk image names go in the signed release metadata,
 and the stable name is available when
 [the latest release includes macOS](https://github.com/CarsonBurke/cagents/releases/latest/download/Cagents-arm64.dmg).
-
-`--discard-build-output` deletes the Cargo target directory once the four
-executables are staged, so the install check and disk image have its space.
-The Actions release passes it: it builds a throwaway copy of the source on a
-hosted runner whose release build nearly fills the free disk.
 
 1. Open the disk image and drag Cagents to `/Applications` or
    `~/Applications`.
