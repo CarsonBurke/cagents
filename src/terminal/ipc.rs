@@ -469,8 +469,16 @@ use crate::{
 /// Command runs have their own provenance receipt; agent run frames are unchanged.
 /// Command invalidations and approval requests go to notification subscribers.
 /// Version 272 appends the candidates request and response.
-pub const PROTOCOL_VERSION: u16 = 272;
+/// Version 273 lets a pane move to a channel of any open project, and appends
+/// `PaneDestination::NewChannelInProject`, a new channel in a named project.
+/// The messages an older client sends are unchanged; one that names another
+/// project's channel is now served instead of refused.
+pub const PROTOCOL_VERSION: u16 = 273;
 pub const CANDIDATES_PROTOCOL: u16 = 272;
+/// The first protocol whose daemon moves a pane to another project's channel,
+/// and places an agent in one, keeping it at work in its own checkout. A CLI
+/// checks it before asking an older daemon, which would refuse.
+pub const CROSS_PROJECT_PANE_MOVES: u16 = 273;
 pub const DAEMON_STATUS_PROTOCOL: u16 = 270;
 /// The first protocol whose daemon takes `Operation::SuspendForUpdate`. An
 /// update from an older source stops agent runs as an interrupt does.
@@ -994,8 +1002,9 @@ pub enum ClientRequest {
         command: crate::chat::Command,
         delivery: crate::chat::DeliveryKey,
     },
-    /// Moves a pane into a channel of its own project, or into a new channel
-    /// made there for it, and answers with where it now is. `pane: None` is
+    /// Moves a pane into a channel of any open project, or into a new channel
+    /// made for it, and answers with where it now is. The pane keeps working
+    /// where it did: only where it is shown changes. `pane: None` is
     /// the caller's own pane: the one showing the live session its agent
     /// authority was issued to. A connection acting for an agent moves only
     /// a session pane its lineage controls, so this is also the only way an

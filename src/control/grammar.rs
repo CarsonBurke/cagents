@@ -684,21 +684,26 @@ pub enum ProjectCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum ChannelCommand {
-    /// Move a live pane, hosted session or agent into another channel of its
-    /// project, or into a new channel made for it. From an agent session,
-    /// with no pane named, this moves the session's own pane.
+    /// Move a live pane, hosted session or agent into another channel of any
+    /// open project, or into a new channel made for it. The pane keeps
+    /// working in its own checkout; only where it is shown changes. From an
+    /// agent session, with no pane named, this moves the session's own pane.
     #[command(group(clap::ArgGroup::new("destination").required(true).args(["to", "new"])))]
     Move {
         /// Full pane/session ID, agent ID or unique prefix, or unique agent
         /// name. An agent session leaves it out to move its own pane.
         target: Option<String>,
-        /// Destination channel in the same project (`channel list` shows them).
+        /// Destination channel, in any open project (`channel list` shows
+        /// them).
         #[arg(long)]
         to: Option<ChannelId>,
-        /// Make a channel with this title in the pane's project and move the
-        /// pane into it.
+        /// Make a channel with this title and move the pane into it: in the
+        /// project the pane is shown in, or the one `--project` names.
         #[arg(long, value_name = "TITLE")]
         new: Option<String>,
+        /// Open project, or folder in one, to make the `--new` channel in.
+        #[arg(long, alias = "repository", requires = "new", value_name = "PATH")]
+        project: Option<PathBuf>,
     },
     /// Create a channel in a project, with or without a window running.
     Spawn {

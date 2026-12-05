@@ -146,17 +146,28 @@ fn created_checkout<'de, D: serde::Deserializer<'de>>(
     Option::deserialize(deserializer)
 }
 
-/// Where a `MovePane` request puts a pane: always a channel of the pane's
-/// own project.
+/// Where a `MovePane` request puts a pane: a channel of any open project. The
+/// pane keeps working in its own checkout wherever it is shown.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PaneDestination {
     Channel(ChannelId),
-    /// A channel made in the pane's project for this move, titled by the
-    /// caller. The id is minted by the client, as `CreateChannel`'s is, so a
-    /// resent request names the same channel.
+    /// A channel made for this move in the project the pane is shown in, or
+    /// for a conversation no saved pane shows, the project it works in;
+    /// titled by the caller. The id is minted by the client, as
+    /// `CreateChannel`'s is, so a resent request names the same channel.
     NewChannel {
         id: ChannelId,
         title: String,
+    },
+    /// A channel made for this move in `repository`, an open project's key,
+    /// as `NewChannel` makes one in the pane's. Appended in
+    /// [`CROSS_PROJECT_PANE_MOVES`]; an older daemon cannot read it.
+    ///
+    /// [`CROSS_PROJECT_PANE_MOVES`]: crate::terminal_ipc::CROSS_PROJECT_PANE_MOVES
+    NewChannelInProject {
+        id: ChannelId,
+        title: String,
+        repository: PathBuf,
     },
 }
 

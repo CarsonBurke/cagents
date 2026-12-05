@@ -4217,13 +4217,17 @@ pub(super) fn require_checkout(
         .map_err(|error| format!("The worktree cannot take an agent: {error}"))
 }
 
+/// Refuses a placement that is no longer open, so a removed channel or view
+/// is never resurrected. A channel may be any open project's: an agent works
+/// in its own project (`repository`) wherever its pane is shown. A worktree
+/// view is always one of the agent's own project.
 pub(super) fn require_placement(
     db: &Connection,
     placement: &Placement,
     repository: &std::path::Path,
 ) -> Result<(), String> {
     match placement {
-        Placement::Channel(channel) => require_channel(db, *channel, repository),
+        Placement::Channel(channel) => require_channel(db, *channel),
         Placement::Worktree {
             repository: owner,
             path,
@@ -4244,21 +4248,16 @@ pub(super) fn require_placement(
     }
 }
 
-fn require_channel(
-    db: &Connection,
-    channel: ChannelId,
-    repository: &std::path::Path,
-) -> Result<(), String> {
-    let owner: Option<String> = db
+fn require_channel(db: &Connection, channel: ChannelId) -> Result<(), String> {
+    let open: bool = db
         .query_row(
-            "SELECT repository FROM channels WHERE id = ?1",
+            "SELECT EXISTS(SELECT 1 FROM channels WHERE id = ?1)",
             [channel.to_string()],
             |row| row.get(0),
         )
-        .optional()
         .map_err(|error| error.to_string())?;
-    if owner.as_deref() != Some(repository_key(repository)?) {
-        return Err("The channel is absent or belongs to another project".into());
+    if !open {
+        return Err("The channel is no longer open".into());
     }
     Ok(())
 }
