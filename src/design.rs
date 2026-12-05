@@ -291,6 +291,23 @@ pub fn docked_primary(window_rounded: bool) -> cosmic::theme::Container<'static>
     })
 }
 
+/// A pane docked against the window's trailing side, such as an inspector,
+/// on the same Primary layer as the navigation pane: the window reads as
+/// navigation, content and inspector by fill alone, without a rule.
+///
+/// Unlike [`docked_primary`], it also draws its content on that layer, so
+/// every color mixed from [`base`], such as a hover, a selection, a
+/// hairline or an overflow fade, is mixed from the Primary fill it sits on
+/// rather than from the window's. Its corners are square: none of them is
+/// the window's own.
+pub fn docked_primary_layer<'a, Message: 'static>(
+    content: impl Into<cosmic::Element<'a, Message>>,
+) -> cosmic::widget::LayerContainer<'a, Message, cosmic::Renderer> {
+    cosmic::widget::layer_container(content)
+        .layer(cosmic::cosmic_theme::Layer::Primary)
+        .class(docked_primary(false))
+}
+
 /// The radius libcosmic gives a floating window's corners
 /// (`cosmic::app::Application::view_main`), so content painted into a window
 /// corner meets the window's outline instead of squaring it off.

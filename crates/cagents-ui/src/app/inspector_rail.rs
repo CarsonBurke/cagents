@@ -8,7 +8,7 @@
 
 use super::*;
 
-/// How wide the rail is, its rule included.
+/// How wide the rail is.
 pub(super) const RAIL_WIDTH: f32 = 40.0;
 
 /// What the rail says.
@@ -85,8 +85,8 @@ impl Cagents {
         }
     }
 
-    /// `card`'s rail: a rule against the pane's content, then one control
-    /// the rail's height that expands the inspector over the content.
+    /// `card`'s rail: one control the rail's height that expands the
+    /// inspector over the content, on the inspector's own surface.
     pub(super) fn inspector_rail(&self, card: CardId) -> Element<'_, Message> {
         let summary = self.inspector_rail_summary(card);
         let label = summary.label();
@@ -134,21 +134,10 @@ impl Cagents {
         // As tall as the pane, it shows its tooltip beside it, level with the
         // pointer, rather than above it at the window's top edge.
         let button = crate::interaction::tooltip_beside(button, tip);
-        widget::container(
-            widget::row::with_children(vec![
-                design::vertical_rule(),
-                widget::container(button)
-                    .padding(space::XXS)
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .into(),
-            ])
-            .width(Length::Fill)
-            .height(Length::Fill),
-        )
-        .class(cosmic::theme::Container::Background)
-        .width(RAIL_WIDTH)
-        .height(Length::Fill)
-        .into()
+        design::docked_primary_layer(button)
+            .padding(space::XXS)
+            .width(Length::Fixed(RAIL_WIDTH))
+            .height(Length::Fill)
+            .into()
     }
 }
