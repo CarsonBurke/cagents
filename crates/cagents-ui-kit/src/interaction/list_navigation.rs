@@ -51,6 +51,9 @@ impl UniformRows {
     /// the rows a wheel turn or a page step brings in are there before the
     /// offset it reports.
     pub fn built(self, scroll: f32, view: f32, count: usize) -> std::ops::Range<usize> {
+        // A list that shrank under a deep offset reports no new one once it
+        // fits its view, so the offset is held to what the content allows.
+        let scroll = scroll.min((self.content(count) - view).max(0.0));
         let top = scroll - self.padding - view;
         let bottom = scroll - self.padding + 2.0 * view;
         let first = (top / self.pitch()).floor().max(0.0) as usize;
@@ -192,6 +195,9 @@ mod tests {
         assert!(built.start <= 40 && built.end >= 60, "{built:?}");
         assert!(built.len() <= 32, "{built:?}");
         assert_eq!(ROWS.built(190.0 * ROWS.pitch(), view, 200).end, 200);
+        // A list that shrank to fit its view under a deep offset, which the
+        // scrollable no longer reports past, still builds every row.
+        assert_eq!(ROWS.built(150.0 * ROWS.pitch(), view, 6), 0..6);
         // Spacers either side, a gap apart, sum to the whole list.
         let spaced = ROWS.span(built.start)
             + ROWS.gap

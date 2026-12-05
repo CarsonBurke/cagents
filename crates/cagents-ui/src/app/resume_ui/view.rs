@@ -23,8 +23,12 @@ pub(super) const ROWS: UniformRows = UniformRows {
     gap: space::XXS,
     padding: space::XS,
 };
-/// The list beside a preview; without one it takes the panel's width.
+/// The list beside a preview: a share of the panel, so titles get the room a
+/// wide panel has, between these widths. Without a preview it takes the
+/// panel's width.
 const LIST_WIDTH: f32 = 400.0;
+const LIST_MAX_WIDTH: f32 = 520.0;
+const LIST_SHARE: f32 = 0.5;
 /// Narrower than this beside the list, the preview shows too little of a
 /// conversation to be worth the room it takes from the titles.
 const DETAIL_MIN_WIDTH: f32 = 360.0;
@@ -50,8 +54,11 @@ pub(super) fn header_height(places: bool) -> f32 {
         HEADER_HEIGHT - PLACES_HEIGHT
     }
 }
-/// The last exchange's two lines beneath a list too narrow for a preview.
-const EXCHANGE_HEIGHT: f32 = 2.0 * design::LINE_CAPTION + space::XXS + space::S;
+/// Beneath a list too narrow for a preview, the chosen conversation in four
+/// lines: who answered, where and when; whether it is open or may not resume
+/// as expected; and its last exchange. Kept whatever the chosen row holds, so
+/// the panel's edge stays put while the selection moves.
+const DETAILS_HEIGHT: f32 = 4.0 * design::LINE_CAPTION + 4.0 * space::XXS + space::S;
 /// Lines of a prompt the preview shows in its bubble.
 const PROMPT_LINES: usize = 4;
 
@@ -66,6 +73,8 @@ pub(in crate::app) struct Preview {
     summary: Arc<scan::Summary>,
     reply: Arc<[markdown::Item]>,
     fences: crate::code_fence::Fences,
+    /// The syntax theme its fences were highlighted in.
+    theme: crate::settings::EditorSyntaxTheme,
 }
 
 /// The panel's size in a window, for `rows` matches.
@@ -76,27 +85,27 @@ struct Geometry {
     /// How far below the window's top edge the panel starts.
     top: f32,
     detail: bool,
+    /// The list's width beside the preview.
+    list: f32,
 }
 
 impl Geometry {
-    fn new(window: iced::Size, rows: usize, header: f32, exchange: bool) -> Self {
+    fn new(window: iced::Size, rows: usize, header: f32) -> Self {
         let width = (window.width - 2.0 * space::XL).clamp(0.0, PANEL_MAX_WIDTH);
         let detail = width >= LIST_WIDTH + DETAIL_MIN_WIDTH;
+        let list = (width * LIST_SHARE)
+            .clamp(LIST_WIDTH, LIST_MAX_WIDTH)
+            .min(width - DETAIL_MIN_WIDTH);
         // Where a panel of the greatest height would start, centred, and no
         // nearer the top than the dialog's margin.
         let top = ((window.height - PANEL_MAX_HEIGHT) / 2.0).max(space::L);
         let available = (window.height - top - space::L).clamp(0.0, PANEL_MAX_HEIGHT);
-        let list = if rows == 0 {
+        let body = if rows == 0 {
             EMPTY_HEIGHT
+        } else if detail {
+            ROWS.content(rows).max(DETAIL_MIN_HEIGHT)
         } else {
-            ROWS.content(rows)
-        };
-        let body = if detail && rows > 0 {
-            list.max(DETAIL_MIN_HEIGHT)
-        } else if exchange && rows > 0 {
-            list + EXCHANGE_HEIGHT
-        } else {
-            list
+            ROWS.content(rows) + DETAILS_HEIGHT
         };
         let natural = header + body + workspace_switcher::FOOTER_HEIGHT;
         Self {
@@ -104,6 +113,7 @@ impl Geometry {
             height: natural.min(available),
             top,
             detail,
+            list,
         }
     }
 }
@@ -125,22 +135,24 @@ impl Cagents {
             state.preview = None;
             return;
         };
-        if state
-            .preview
-            .as_ref()
-            .is_some_and(|preview| preview.card == card && Arc::ptr_eq(&preview.summary, &summary))
-        {
+        let theme = self.settings.editor_syntax_theme;
+        if state.preview.as_ref().is_some_and(|preview| {
+            preview.card == card
+                && Arc::ptr_eq(&preview.summary, &summary)
+                && preview.theme == theme
+        }) {
             return;
         }
         let reply = shown(summary.last_reply.as_deref().unwrap_or_default());
         let reply = crate::code_fence::parse(&reply);
         let mut fences = crate::code_fence::Fences::default();
-        fences.sync(self.settings.editor_syntax_theme, [&reply]);
+        fences.sync(theme, [&reply]);
         self.resume_ui.preview = Some(Preview {
             card,
             summary,
             reply,
             fences,
+            theme,
         });
     }
 
@@ -151,9 +163,6 @@ impl Cagents {
             state.visible.len(),
             header_height(state.scope.is_some())
                 + self.resume_unlisted().len() as f32 * NOTICE_HEIGHT,
-            state
-                .selected_row()
-                .is_some_and(|row| row.summary.is_some()),
         )
     }
 
@@ -249,7 +258,7 @@ impl Cagents {
         let now = chat::now_ms().map_or(0, |now| now as i64);
         let list = widget::container(self.resume_list(now))
             .width(if geometry.detail {
-                Length::Fixed(LIST_WIDTH)
+                Length::Fixed(geometry.list)
             } else {
                 Length::Fill
             })
@@ -268,16 +277,23 @@ impl Cagents {
             .height(Length::Fill)
             .into();
         }
-        // Without room beside the list, the last exchange shows under it.
-        let mut column = widget::column::with_children(vec![list.into()]);
-        if let Some(exchange) = chosen.and_then(resume_exchange) {
-            column = column.push(
-                widget::container(exchange)
-                    .padding([space::XXS, space::M, space::S, space::M])
-                    .width(Length::Fill),
-            );
-        }
-        column.height(Length::Fill).into()
+        // Without room beside the list, what the preview would say about
+        // the chosen conversation shows under it, a line for each part.
+        let details: Element<'_, Message> = match chosen {
+            Some(row) => self.resume_details(row, now),
+            None => iced::widget::Space::new().into(),
+        };
+        widget::column::with_children(vec![
+            list.into(),
+            workspace_switcher::rule(Length::Fill, Length::Fixed(design::BORDER_WIDTH)),
+            widget::container(details)
+                .padding([space::XXS, space::M, space::S, space::M])
+                .width(Length::Fill)
+                .height(Length::Fixed(DETAILS_HEIGHT - design::BORDER_WIDTH))
+                .into(),
+        ])
+        .height(Length::Fill)
+        .into()
     }
 
     /// The rows in and near view, each one line for what the conversation
@@ -408,6 +424,46 @@ impl Cagents {
         }
     }
 
+    /// That the chosen conversation is open already, or what may stop it
+    /// from resuming as the reader expects.
+    fn resume_notice(
+        &self,
+        row: &Row,
+        now: i64,
+    ) -> Option<(String, fn(&cosmic::Theme) -> iced::widget::text::Style)> {
+        if row.open {
+            return Some((
+                "Already open. Resuming switches to it.".to_owned(),
+                design::accent_text,
+            ));
+        }
+        resume_warning(row, now, self.resume_ui.missing.contains(&row.directory))
+            .map(|text| (text, design::warning_text as fn(&_) -> _))
+    }
+
+    /// The preview's account of the chosen conversation, a line each, for a
+    /// panel too narrow to show it beside the list.
+    fn resume_details<'a>(&'a self, row: &'a Row, now: i64) -> Element<'a, Message> {
+        let mut about = resume_identity(row);
+        about.extend(resume_facts(row, now));
+        let mut lines: Vec<Element<'a, Message>> = vec![
+            FadeText::caption(about.join(" · "))
+                .width(Length::Fill)
+                .class(cosmic::theme::Text::Custom(design::muted_text))
+                .into(),
+        ];
+        lines.extend(self.resume_notice(row, now).map(|(text, style)| {
+            FadeText::caption(text)
+                .width(Length::Fill)
+                .class(cosmic::theme::Text::Custom(style))
+                .into()
+        }));
+        lines.extend(resume_exchange(row));
+        widget::column::with_children(lines)
+            .spacing(space::XXS)
+            .into()
+    }
+
     /// Why nothing is listed, and where else to look.
     fn resume_empty(&self) -> Element<'_, Message> {
         let state = &self.resume_ui;
@@ -492,29 +548,12 @@ impl Cagents {
 
     fn resume_preview_heading<'a>(&'a self, row: &'a Row, now: i64) -> Element<'a, Message> {
         let muted = cosmic::theme::Text::Custom(design::muted_text);
-        let mut identity = vec![row.provider.label().to_owned()];
-        identity.extend(row.model().map(str::to_owned));
-        if !row.account.is_empty() {
-            identity.push(row.account.clone());
-        }
-        let mut facts = vec![row.place.clone()];
-        if let Some(summary) = &row.summary {
-            facts.push(messages(summary.messages()));
-        }
-        facts.extend(row.bytes.map(chat::approximate_size));
-        if row.updated_at_unix_ms > 0 {
-            facts.push(match age(now, row.updated_at_unix_ms).as_str() {
-                "Just now" => "active just now".to_owned(),
-                "Yesterday" => "active yesterday".to_owned(),
-                when => format!("active {when}"),
-            });
-        }
         let mut lines: Vec<Element<'a, Message>> = vec![
             FadeText::heading(&row.title).lines(2).into(),
-            FadeText::caption(identity.join(" · "))
+            FadeText::caption(resume_identity(row).join(" · "))
                 .width(Length::Fill)
                 .into(),
-            FadeText::caption(facts.join(" · "))
+            FadeText::caption(resume_facts(row, now).join(" · "))
                 .width(Length::Fill)
                 .into(),
             // The path, where two checkouts of a project are told apart, by
@@ -525,21 +564,11 @@ impl Cagents {
                 .class(muted)
                 .into(),
         ];
-        if row.open {
-            lines.push(
-                design::caption("Already open. Resuming switches to it.")
-                    .class(cosmic::theme::Text::Custom(design::accent_text))
-                    .into(),
-            );
-        } else if let Some(text) =
-            resume_warning(row, now, self.resume_ui.missing.contains(&row.directory))
-        {
-            lines.push(
-                design::caption(text)
-                    .class(cosmic::theme::Text::Custom(design::warning_text))
-                    .into(),
-            );
-        }
+        lines.extend(self.resume_notice(row, now).map(|(text, style)| {
+            design::caption(text)
+                .class(cosmic::theme::Text::Custom(style))
+                .into()
+        }));
         widget::container(
             widget::row::with_children(vec![
                 widget::container(crate::ui_controls::passive_icon(
@@ -658,19 +687,23 @@ impl Cagents {
                 .into()
         } else if state.loading {
             design::caption("Opening the conversation…").into()
-        } else if state.visible.is_empty() {
-            // With nothing listed there is nothing to choose or resume.
-            crate::interaction::key_hints([
-                (&["Tab"][..], "where to look"),
-                (&["Escape"][..], "close"),
-            ])
         } else {
-            crate::interaction::key_hints([
-                (&["Up", "Down"][..], "choose"),
-                (&["Enter"][..], "resume"),
-                (&["Tab"][..], "where to look"),
-                (&["Escape"][..], "close"),
-            ])
+            // Only the keys that do something now: nothing listed is
+            // nothing to choose or resume, and without places to look Tab
+            // has nowhere to go.
+            let listed = !state.visible.is_empty();
+            let hints: [(&[&str], &str, bool); 4] = [
+                (&["Up", "Down"], "choose", listed),
+                (&["Enter"], "resume", listed),
+                (&["Tab"], "where to look", state.scope.is_some()),
+                (&["Escape"], "close", true),
+            ];
+            crate::interaction::key_hints(
+                hints
+                    .into_iter()
+                    .filter(|(_, _, offered)| *offered)
+                    .map(|(keys, what, _)| (keys, what)),
+            )
         };
         workspace_switcher::panel_footer(
             status,
@@ -743,32 +776,51 @@ pub(super) fn resume_warning(row: &Row, now: i64, missing: bool) -> Option<Strin
     })
 }
 
+/// Who answered a conversation: the agent, its model and the account.
+fn resume_identity(row: &Row) -> Vec<String> {
+    let mut identity = vec![row.provider.label().to_owned()];
+    identity.extend(row.model().map(str::to_owned));
+    if !row.account.is_empty() {
+        identity.push(row.account.clone());
+    }
+    identity
+}
+
+/// Where a conversation ran, how long it is and when it was last active.
+fn resume_facts(row: &Row, now: i64) -> Vec<String> {
+    let mut facts = vec![row.place.clone()];
+    if let Some(summary) = &row.summary {
+        facts.push(messages(summary.messages()));
+    }
+    facts.extend(row.bytes.map(chat::approximate_size));
+    if row.updated_at_unix_ms > 0 {
+        facts.push(match age(now, row.updated_at_unix_ms).as_str() {
+            "Just now" => "active just now".to_owned(),
+            "Yesterday" => "active yesterday".to_owned(),
+            when => format!("active {when}"),
+        });
+    }
+    facts
+}
+
 /// The last exchange, in a line each, for a picker too narrow for a preview.
-fn resume_exchange(row: &Row) -> Option<Element<'_, Message>> {
-    let summary = row.summary.as_deref()?;
+fn resume_exchange(row: &Row) -> impl Iterator<Item = Element<'_, Message>> {
+    let summary = row.summary.as_deref();
     let line = |label: &str, text: &str| -> Element<'static, Message> {
         FadeText::caption(format!("{label}: {text}"))
             .width(Length::Fill)
             .into()
     };
-    let lines = [
+    [
         summary
-            .last_prompt
-            .as_deref()
+            .and_then(|summary| summary.last_prompt.as_deref())
             .map(|text| line("Asked", text)),
         summary
-            .last_reply
-            .as_deref()
+            .and_then(|summary| summary.last_reply.as_deref())
             .map(|text| line("Replied", text)),
     ]
     .into_iter()
     .flatten()
-    .collect::<Vec<Element<'_, Message>>>();
-    (!lines.is_empty()).then(|| {
-        widget::column::with_children(lines)
-            .spacing(space::XXS)
-            .into()
-    })
 }
 
 /// Where the picker looks, with how many conversations each place holds.
@@ -835,8 +887,8 @@ mod tests {
     #[test]
     fn the_panel_is_as_tall_as_what_it_lists_and_keeps_its_top_edge() {
         let window = iced::Size::new(1_600.0, 1_000.0);
-        let few = Geometry::new(window, 2, HEADER_HEIGHT, true);
-        let many = Geometry::new(window, 600, HEADER_HEIGHT, true);
+        let few = Geometry::new(window, 2, HEADER_HEIGHT);
+        let many = Geometry::new(window, 600, HEADER_HEIGHT);
         assert!(few.detail && many.detail);
         assert_eq!(many.height, PANEL_MAX_HEIGHT);
         // A couple of matches keep only the room the preview needs.
@@ -849,31 +901,30 @@ mod tests {
         assert_eq!(few.top, many.top);
         assert_eq!(many.top, (1_000.0 - PANEL_MAX_HEIGHT) / 2.0);
         // Nothing listed: a short panel saying why.
-        let none = Geometry::new(window, 0, HEADER_HEIGHT, false);
+        let none = Geometry::new(window, 0, HEADER_HEIGHT);
         assert!(none.height < few.height);
         assert_eq!(none.top, many.top);
         // An agent's notice takes its own line from the list.
         assert_eq!(
-            Geometry::new(window, 2, HEADER_HEIGHT + NOTICE_HEIGHT, true).height,
+            Geometry::new(window, 2, HEADER_HEIGHT + NOTICE_HEIGHT).height,
             few.height + NOTICE_HEIGHT
         );
     }
 
     #[test]
     fn a_narrow_or_short_window_keeps_the_panel_inside_it() {
-        let narrow = Geometry::new(iced::Size::new(640.0, 900.0), 3, HEADER_HEIGHT, true);
+        let narrow = Geometry::new(iced::Size::new(640.0, 900.0), 3, HEADER_HEIGHT);
         assert!(!narrow.detail);
         assert_eq!(narrow.width, 640.0 - 2.0 * space::XL);
         assert_eq!(
             narrow.height,
-            HEADER_HEIGHT + ROWS.content(3) + EXCHANGE_HEIGHT + workspace_switcher::FOOTER_HEIGHT
+            HEADER_HEIGHT + ROWS.content(3) + DETAILS_HEIGHT + workspace_switcher::FOOTER_HEIGHT
         );
         for (width, height) in [(1_100.0, 600.0), (880.0, 480.0), (400.0, 300.0)] {
             let geometry = Geometry::new(
                 iced::Size::new(width, height),
                 600,
                 HEADER_HEIGHT + 2.0 * NOTICE_HEIGHT,
-                true,
             );
             assert!(
                 geometry.top + geometry.height + space::L <= height,
@@ -881,6 +932,20 @@ mod tests {
             );
             assert!(geometry.width <= width);
         }
+    }
+
+    #[test]
+    fn a_wide_panel_gives_its_list_more_room_for_titles() {
+        let list = |width: f32| Geometry::new(iced::Size::new(width, 900.0), 40, HEADER_HEIGHT);
+        // The narrowest panel that keeps a preview gives the list its least.
+        let least = LIST_WIDTH + DETAIL_MIN_WIDTH + 2.0 * space::XL;
+        assert!(list(least).detail);
+        assert_eq!(list(least).list, LIST_WIDTH);
+        // Wider, the list takes its share, then stops growing.
+        let wide = list(1_400.0);
+        assert!(wide.list > LIST_WIDTH && wide.list <= LIST_MAX_WIDTH);
+        assert!(wide.width - wide.list >= DETAIL_MIN_WIDTH);
+        assert_eq!(list(4_000.0).list, LIST_MAX_WIDTH);
     }
 
     #[test]
