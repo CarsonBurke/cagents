@@ -2886,7 +2886,6 @@ impl From<String> for ReadFailure {
 
 /// Whether `error` means the connection ended rather than the daemon
 /// answering: a closed or reset stream, or a bridge socket nothing accepts on.
-#[cfg(feature = "ui")]
 fn connection_lost(error: &crate::control::ControlError) -> bool {
     error.is_connection_closed() || matches!(error, crate::control::ControlError::Connect(_))
 }
@@ -2967,6 +2966,11 @@ fn ready_error(error: crate::terminal::HostedTerminalStartError, remote: bool) -
     match error {
         // Transparent, so a caller that only words the error sees the same.
         HostedTerminalStartError::Connect(error) => ReadyError::Control(error),
+        // An existing-only window checks the bridge with a readiness handshake.
+        // If the bridge dropped during it, the reader still needs to see the loss.
+        HostedTerminalStartError::HostProtocol(error) if remote && connection_lost(&error) => {
+            ReadyError::Control(error)
+        }
         HostedTerminalStartError::HostIncompatible { actual } if remote => {
             ReadyError::Control(crate::control::ControlError::UnsupportedVersion { actual })
         }
@@ -2974,8 +2978,8 @@ fn ready_error(error: crate::terminal::HostedTerminalStartError, remote: bool) -
     }
 }
 
-/// Why no ready connection was made. A protocol mismatch keeps its type, so
-/// a caller can say which side is older; everything else is its message.
+/// Why no ready connection was made. Keep the control error when a caller may
+/// need to distinguish a device connection loss or say which side is older.
 enum ReadyError {
     Control(crate::control::ControlError),
     Other(String),

@@ -3471,6 +3471,9 @@ fn sentence(reason: &str) -> String {
         first.to_uppercase().chain(characters).collect()
     })
 }
+#[cfg(all(test, target_os = "linux"))]
+mod restore_read_integration;
+
 #[cfg(test)]
 mod tests {
     use super::*;
