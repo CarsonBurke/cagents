@@ -1249,7 +1249,7 @@ dependencies = [
 
 [[package]]
 name = "cagents"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "accesskit_unix",
  "arc-swap",
@@ -1368,7 +1368,7 @@ dependencies = [
 
 [[package]]
 name = "cagents-cli"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "base64 0.22.1",
  "cagents",
@@ -1402,7 +1402,7 @@ dependencies = [
 
 [[package]]
 name = "cagents-dictate"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "clap",
  "cpal",
@@ -1442,7 +1442,7 @@ dependencies = [
 
 [[package]]
 name = "cagents-host"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "ashpd 0.12.3",
  "cagents",
@@ -1559,7 +1559,7 @@ dependencies = [
 
 [[package]]
 name = "cagents-ui"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "async-channel",
  "base64 0.22.1",
@@ -1849,7 +1849,7 @@ dependencies = [
 
 [[package]]
 name = "ceditor"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "cagents",
  "cagents-source-control",
