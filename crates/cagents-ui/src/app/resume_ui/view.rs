@@ -1,0 +1,888 @@
+//! The picker as it is drawn: a panel like the workspace switcher's, with
+//! the search and where it looks above, compact rows of one height beside a
+//! preview of the chosen conversation, and the keys and Cancel beneath.
+//!
+//! The rows are built only in and near view, so thousands of conversations
+//! cost no more to draw than ten. The panel is as tall as what it lists, up
+//! to a limit, and hangs from a fixed top edge, so the search the reader is
+//! typing in stays where it is while the matches change under it.
+//!
+//! The preview reads as the conversation does: what was first asked and
+//! the last exchange, the reader's messages in the chat pane's bubbles and
+//! the reply set as Markdown, with its facts in a short heading above.
+
+use super::*;
+use crate::interaction::UniformRows;
+use crate::ui_controls::{FadeEdge, FadeText};
+use cosmic::widget::markdown;
+
+/// One row each: the conversation's title, then where it ran, with when
+/// and its state at the trailing edge. The switcher's rows are as tall.
+pub(super) const ROWS: UniformRows = UniformRows {
+    height: 52.0,
+    gap: space::XXS,
+    padding: space::XS,
+};
+/// The list beside a preview; without one it takes the panel's width.
+const LIST_WIDTH: f32 = 400.0;
+/// Narrower than this beside the list, the preview shows too little of a
+/// conversation to be worth the room it takes from the titles.
+const DETAIL_MIN_WIDTH: f32 = 360.0;
+const PANEL_MAX_WIDTH: f32 = 1040.0;
+const PANEL_MAX_HEIGHT: f32 = 720.0;
+/// The room beneath the header the preview keeps however few rows there
+/// are, so a single match still shows how its conversation went.
+const DETAIL_MIN_HEIGHT: f32 = 360.0;
+/// The room an empty list keeps for saying why, and where else to look.
+const EMPTY_HEIGHT: f32 = 3.0 * 52.0;
+/// The header above the list: the title and the search, then the places to
+/// look when there is a choice of them. Each line an agent adds, saying why
+/// it listed nothing, adds one [`NOTICE_HEIGHT`].
+const HEADER_HEIGHT: f32 = 113.0;
+const PLACES_HEIGHT: f32 = 34.0;
+const NOTICE_HEIGHT: f32 = design::LINE_CAPTION + space::S;
+
+/// How tall the header is laid out, with or without the places to look.
+pub(super) fn header_height(places: bool) -> f32 {
+    if places {
+        HEADER_HEIGHT
+    } else {
+        HEADER_HEIGHT - PLACES_HEIGHT
+    }
+}
+/// The last exchange's two lines beneath a list too narrow for a preview.
+const EXCHANGE_HEIGHT: f32 = 2.0 * design::LINE_CAPTION + space::XXS + space::S;
+/// Lines of a prompt the preview shows in its bubble.
+const PROMPT_LINES: usize = 4;
+
+pub(super) fn results_id() -> widget::Id {
+    widget::Id::new("conversation-resume.results")
+}
+
+/// The chosen conversation's last reply, parsed and with its fences
+/// highlighted, for as long as it stays chosen and its transcript unchanged.
+pub(in crate::app) struct Preview {
+    card: CardId,
+    summary: Arc<scan::Summary>,
+    reply: Arc<[markdown::Item]>,
+    fences: crate::code_fence::Fences,
+}
+
+/// The panel's size in a window, for `rows` matches.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Geometry {
+    width: f32,
+    height: f32,
+    /// How far below the window's top edge the panel starts.
+    top: f32,
+    detail: bool,
+}
+
+impl Geometry {
+    fn new(window: iced::Size, rows: usize, header: f32, exchange: bool) -> Self {
+        let width = (window.width - 2.0 * space::XL).clamp(0.0, PANEL_MAX_WIDTH);
+        let detail = width >= LIST_WIDTH + DETAIL_MIN_WIDTH;
+        // Where a panel of the greatest height would start, centred, and no
+        // nearer the top than the dialog's margin.
+        let top = ((window.height - PANEL_MAX_HEIGHT) / 2.0).max(space::L);
+        let available = (window.height - top - space::L).clamp(0.0, PANEL_MAX_HEIGHT);
+        let list = if rows == 0 {
+            EMPTY_HEIGHT
+        } else {
+            ROWS.content(rows)
+        };
+        let body = if detail && rows > 0 {
+            list.max(DETAIL_MIN_HEIGHT)
+        } else if exchange && rows > 0 {
+            list + EXCHANGE_HEIGHT
+        } else {
+            list
+        };
+        let natural = header + body + workspace_switcher::FOOTER_HEIGHT;
+        Self {
+            width,
+            height: natural.min(available),
+            top,
+            detail,
+        }
+    }
+}
+
+impl Cagents {
+    /// Brings the preview's parsed reply in line with the chosen row, after
+    /// every update: whatever moved the selection or changed its transcript,
+    /// the preview follows it, and parses the reply once rather than every
+    /// frame.
+    pub(in crate::app) fn settle_resume_preview(&mut self) {
+        let state = &mut self.resume_ui;
+        let wanted = state
+            .open
+            .then(|| state.selected_row())
+            .flatten()
+            .and_then(|row| Some((row.card, row.summary.clone()?)))
+            .filter(|(_, summary)| summary.last_reply.is_some());
+        let Some((card, summary)) = wanted else {
+            state.preview = None;
+            return;
+        };
+        if state
+            .preview
+            .as_ref()
+            .is_some_and(|preview| preview.card == card && Arc::ptr_eq(&preview.summary, &summary))
+        {
+            return;
+        }
+        let reply = shown(summary.last_reply.as_deref().unwrap_or_default());
+        let reply = crate::code_fence::parse(&reply);
+        let mut fences = crate::code_fence::Fences::default();
+        fences.sync(self.settings.editor_syntax_theme, [&reply]);
+        self.resume_ui.preview = Some(Preview {
+            card,
+            summary,
+            reply,
+            fences,
+        });
+    }
+
+    fn resume_geometry(&self) -> Geometry {
+        let state = &self.resume_ui;
+        Geometry::new(
+            iced::Size::new(self.window_width, self.window_height),
+            state.visible.len(),
+            header_height(state.scope.is_some())
+                + self.resume_unlisted().len() as f32 * NOTICE_HEIGHT,
+            state
+                .selected_row()
+                .is_some_and(|row| row.summary.is_some()),
+        )
+    }
+
+    pub(in crate::app) fn resume_dialog(&self) -> Option<Element<'_, Message>> {
+        if !self.resume_ui.open {
+            return None;
+        }
+        let geometry = self.resume_geometry();
+        let panel = widget::container(
+            widget::column::with_children(vec![
+                self.resume_header(),
+                widget::container(self.resume_body(geometry))
+                    .height(Length::Fill)
+                    .into(),
+                self.resume_footer(),
+            ])
+            .width(Length::Fixed(geometry.width))
+            .height(Length::Fixed(geometry.height)),
+        )
+        .class(design::elevated());
+        Some(dialog_ui::overlay_from_top(
+            panel.into(),
+            Some(Message::ResumeConversation(Action::Close)),
+            geometry.top,
+        ))
+    }
+
+    /// The title and how the search is going, the search, and where it
+    /// looks, with why an agent listed nothing.
+    fn resume_header(&self) -> Element<'_, Message> {
+        let state = &self.resume_ui;
+        let progress = match (state.indexing, self.resume_asking()) {
+            (Some((_, 0)), _) => "Looking for conversations…".to_owned(),
+            (Some((read, total)), _) => format!("Reading {read} of {total} transcripts…"),
+            (None, Some(agents)) => format!("Asking {agents}…"),
+            (None, None) => match state.visible.len() {
+                1 => "1 conversation".to_owned(),
+                count => format!("{count} conversations"),
+            },
+        };
+        let chosen = state.selected_row();
+        let search = crate::ui_controls::field::search(
+            "Search titles, prompts, replies, branches…",
+            &state.query,
+        )
+        .id(focus_id())
+        .on_input(|query| Message::ResumeConversation(Action::Query(query)))
+        .on_submit_maybe(
+            chosen
+                .is_some_and(|row| self.resume_row_admitted(row))
+                .then_some(|_| Message::ResumeConversation(Action::Submit)),
+        );
+        let mut header = widget::column::with_children(vec![
+            widget::row::with_children(vec![
+                design::title("Resume conversation")
+                    .width(Length::Fill)
+                    .into(),
+                design::caption(progress)
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .into(),
+            ])
+            .align_y(Alignment::Center)
+            .spacing(space::S)
+            .into(),
+            search.into(),
+        ])
+        .spacing(space::S);
+        if let Some(scope) = &state.scope {
+            header = header.push(resume_reaches(scope, &state.counts));
+        }
+        for unlisted in self.resume_unlisted() {
+            header = header.push(
+                design::caption(unlisted).class(cosmic::theme::Text::Custom(design::warning_text)),
+            );
+        }
+        widget::column::with_children(vec![
+            widget::container(header)
+                .padding([space::M, space::M, space::S, space::M])
+                .width(Length::Fill)
+                .into(),
+            workspace_switcher::rule(Length::Fill, Length::Fixed(design::BORDER_WIDTH)),
+        ])
+        .into()
+    }
+
+    /// The matches and, when there is room, the chosen one's preview beside
+    /// them; or, with no matches, why, across the whole panel.
+    fn resume_body(&self, geometry: Geometry) -> Element<'_, Message> {
+        let state = &self.resume_ui;
+        if state.visible.is_empty() {
+            return self.resume_empty();
+        }
+        let now = chat::now_ms().map_or(0, |now| now as i64);
+        let list = widget::container(self.resume_list(now))
+            .width(if geometry.detail {
+                Length::Fixed(LIST_WIDTH)
+            } else {
+                Length::Fill
+            })
+            .height(Length::Fill);
+        let chosen = state.selected_row();
+        if geometry.detail {
+            let preview: Element<'_, Message> = match chosen {
+                Some(row) => self.resume_preview(row, now),
+                None => iced::widget::Space::new().into(),
+            };
+            return widget::row::with_children(vec![
+                list.into(),
+                workspace_switcher::rule(Length::Fixed(design::BORDER_WIDTH), Length::Fill),
+                preview,
+            ])
+            .height(Length::Fill)
+            .into();
+        }
+        // Without room beside the list, the last exchange shows under it.
+        let mut column = widget::column::with_children(vec![list.into()]);
+        if let Some(exchange) = chosen.and_then(resume_exchange) {
+            column = column.push(
+                widget::container(exchange)
+                    .padding([space::XXS, space::M, space::S, space::M])
+                    .width(Length::Fill),
+            );
+        }
+        column.height(Length::Fill).into()
+    }
+
+    /// The rows in and near view, each one line for what the conversation
+    /// is and one for where it ran.
+    fn resume_list(&self, now: i64) -> Element<'_, Message> {
+        let state = &self.resume_ui;
+        let selected = state.selected_index();
+        let rows = ROWS.column(
+            state.scroll,
+            // Before the list first reports its view, build what the
+            // tallest one could show.
+            if state.viewport > 0.0 {
+                state.viewport
+            } else {
+                PANEL_MAX_HEIGHT
+            },
+            state.visible.len(),
+            |index| {
+                let row = &state.rows[state.visible[index]];
+                self.resume_row(index, row, index == selected, now)
+            },
+        );
+        crate::interaction::overflow_fade_y(
+            widget::scrollable(rows)
+                .id(results_id())
+                .direction(iced::widget::scrollable::Direction::Vertical(
+                    design::scrollbar(),
+                ))
+                .class(cosmic::style::iced::Scrollable::Minimal)
+                .on_scroll(|viewport| {
+                    Message::ResumeConversation(Action::Scrolled {
+                        offset: viewport.absolute_offset().y,
+                        viewport: viewport.bounds().height,
+                    })
+                })
+                .width(Length::Fill)
+                .height(Length::Fill),
+            workspace_switcher::panel_color,
+        )
+    }
+
+    fn resume_row<'a>(
+        &'a self,
+        index: usize,
+        row: &'a Row,
+        selected: bool,
+        now: i64,
+    ) -> Element<'a, Message> {
+        let mark = widget::container(crate::ui_controls::passive_icon(
+            crate::ui_controls::provider_icon(row.provider),
+            design::ROW_ICON_SIZE,
+        ))
+        .center_x(Length::Fixed(design::ROW_ICON_SIZE as f32 + space::XS));
+        let caption = |text: String| FadeText::caption(text).width(Length::Fill);
+        // An agent need not say when a conversation was last active.
+        let when: Option<Element<'a, Message>> = (row.updated_at_unix_ms > 0).then(|| {
+            design::caption(age(now, row.updated_at_unix_ms))
+                .class(cosmic::theme::Text::Custom(design::muted_text))
+                .into()
+        });
+        let state: Option<Element<'a, Message>> = self.row_state(row).map(|(label, tone)| {
+            design::caption(label)
+                .class(cosmic::theme::Text::Custom(tone))
+                .into()
+        });
+        let line = |text: Element<'a, Message>, trailing: Option<Element<'a, Message>>| {
+            let mut line = vec![text];
+            line.extend(trailing);
+            widget::row::with_children(line)
+                .spacing(space::S)
+                .align_y(Alignment::Center)
+        };
+        let text = widget::column::with_children(vec![
+            line(
+                crate::ui_controls::fade_text(row.title.as_str())
+                    .width(Length::Fill)
+                    .into(),
+                when,
+            )
+            .into(),
+            line(caption(row.place.clone()).into(), state).into(),
+        ])
+        .spacing(space::XXS)
+        .width(Length::Fill);
+        let content = widget::container(
+            widget::row::with_children(vec![mark.into(), text.into()])
+                .spacing(space::S)
+                .align_y(Alignment::Center),
+        )
+        .padding([0.0, space::S])
+        .height(ROWS.height)
+        .width(Length::Fill)
+        .align_y(Alignment::Center);
+        let button = widget::button::custom(content)
+            .name(format!("Resume {}", row.title))
+            .selected(selected)
+            .class(sidebar::navigation_row_style(selected))
+            .padding(0)
+            .width(Length::Fill)
+            .on_press_maybe(
+                self.resume_row_admitted(row)
+                    .then_some(Message::ResumeConversation(Action::Resume(row.card))),
+            );
+        // Pointing at a row selects it, so the preview always describes
+        // the highlighted row. A row does not hear the pointer leave the
+        // list, so a pointer-only preview could outlive the pointer.
+        iced::widget::mouse_area(button)
+            .on_enter(Message::ResumeConversation(Action::Point(index, row.card)))
+            .into()
+    }
+
+    /// What a row says of the conversation's state, in the tone it says it.
+    fn row_state(
+        &self,
+        row: &Row,
+    ) -> Option<(
+        &'static str,
+        fn(&cosmic::Theme) -> iced::widget::text::Style,
+    )> {
+        if row.open {
+            Some(("Open", design::accent_text))
+        } else if self.resume_ui.missing.contains(&row.directory) {
+            Some(("Folder missing", design::warning_text))
+        } else if row.held {
+            Some(("Open elsewhere", design::warning_text))
+        } else {
+            None
+        }
+    }
+
+    /// Why nothing is listed, and where else to look.
+    fn resume_empty(&self) -> Element<'_, Message> {
+        let state = &self.resume_ui;
+        // The nearest place, in the order Tab visits them, that has matches.
+        let elsewhere = state.scope.as_ref().and_then(|scope| {
+            let order: Vec<Reach> = scope.reaches().collect();
+            let at = order.iter().position(|reach| *reach == scope.reach)?;
+            (1..order.len()).find_map(|presses| {
+                let reach = order[(at + presses) % order.len()];
+                let count = state.counts[reach.index()];
+                (count > 0).then(|| {
+                    let place = match reach {
+                        Reach::Everywhere => "other projects".to_owned(),
+                        reach => scope.label(reach),
+                    };
+                    (place, count, presses)
+                })
+            })
+        });
+        let here = state.scope.as_ref().map(|scope| scope.label(scope.reach));
+        let mut lines = vec![if state.rows.is_empty()
+            && (state.indexing.is_some() || !state.asking.is_empty())
+        {
+            "Looking for conversations…".to_owned()
+        } else if state.rows.is_empty() {
+            "No conversations yet. Conversations with your agents appear here once they have started.".to_owned()
+        } else if !state.query.trim().is_empty() {
+            format!("No conversations match “{}”.", state.query.trim())
+        } else if let Some(here) = here {
+            format!("No conversations in {here} yet.")
+        } else {
+            "No conversations yet.".to_owned()
+        }];
+        if let Some((place, count, presses)) = elsewhere {
+            lines.push(format!(
+                "{} in {place}. Press Tab{} to look there.",
+                match count {
+                    1 => "1 conversation".to_owned(),
+                    count => format!("{count} conversations"),
+                },
+                if presses == 1 { "" } else { " twice" }
+            ));
+        }
+        let mut lines = lines.into_iter();
+        let mut column = widget::column::with_children(vec![
+            design::body(lines.next().unwrap_or_default()).into(),
+        ]);
+        for line in lines {
+            column = column
+                .push(design::caption(line).class(cosmic::theme::Text::Custom(design::muted_text)));
+        }
+        widget::container(column.spacing(space::XS).align_x(Alignment::Center))
+            .padding(space::M)
+            .center(Length::Fill)
+            .into()
+    }
+
+    /// The chosen conversation: a heading saying what it is, who answered
+    /// and where and when it ran, then how it went.
+    fn resume_preview<'a>(&'a self, row: &'a Row, now: i64) -> Element<'a, Message> {
+        widget::column::with_children(vec![
+            self.resume_preview_heading(row, now),
+            workspace_switcher::rule(Length::Fill, Length::Fixed(design::BORDER_WIDTH)),
+            crate::interaction::overflow_fade_y(
+                widget::scrollable(
+                    widget::container(self.resume_conversation(row))
+                        .padding(design::with_vertical_rail(Padding::new(space::M)))
+                        .width(Length::Fill),
+                )
+                .direction(iced::widget::scrollable::Direction::Vertical(
+                    design::scrollbar(),
+                ))
+                .class(cosmic::style::iced::Scrollable::Minimal)
+                .height(Length::Fill),
+                workspace_switcher::panel_color,
+            ),
+        ])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    }
+
+    fn resume_preview_heading<'a>(&'a self, row: &'a Row, now: i64) -> Element<'a, Message> {
+        let muted = cosmic::theme::Text::Custom(design::muted_text);
+        let mut identity = vec![row.provider.label().to_owned()];
+        identity.extend(row.model().map(str::to_owned));
+        if !row.account.is_empty() {
+            identity.push(row.account.clone());
+        }
+        let mut facts = vec![row.place.clone()];
+        if let Some(summary) = &row.summary {
+            facts.push(messages(summary.messages()));
+        }
+        facts.extend(row.bytes.map(chat::approximate_size));
+        if row.updated_at_unix_ms > 0 {
+            facts.push(match age(now, row.updated_at_unix_ms).as_str() {
+                "Just now" => "active just now".to_owned(),
+                "Yesterday" => "active yesterday".to_owned(),
+                when => format!("active {when}"),
+            });
+        }
+        let mut lines: Vec<Element<'a, Message>> = vec![
+            FadeText::heading(&row.title).lines(2).into(),
+            FadeText::caption(identity.join(" · "))
+                .width(Length::Fill)
+                .into(),
+            FadeText::caption(facts.join(" · "))
+                .width(Length::Fill)
+                .into(),
+            // The path, where two checkouts of a project are told apart, by
+            // its end.
+            FadeText::caption(row.directory.display().to_string())
+                .edge(FadeEdge::Start)
+                .width(Length::Fill)
+                .class(muted)
+                .into(),
+        ];
+        if row.open {
+            lines.push(
+                design::caption("Already open. Resuming switches to it.")
+                    .class(cosmic::theme::Text::Custom(design::accent_text))
+                    .into(),
+            );
+        } else if let Some(text) =
+            resume_warning(row, now, self.resume_ui.missing.contains(&row.directory))
+        {
+            lines.push(
+                design::caption(text)
+                    .class(cosmic::theme::Text::Custom(design::warning_text))
+                    .into(),
+            );
+        }
+        widget::container(
+            widget::row::with_children(vec![
+                widget::container(crate::ui_controls::passive_icon(
+                    crate::ui_controls::provider_icon(row.provider),
+                    design::ROW_ICON_SIZE,
+                ))
+                .padding([space::XXS, 0.0])
+                .into(),
+                widget::column::with_children(lines)
+                    .spacing(space::XXS)
+                    .width(Length::Fill)
+                    .into(),
+            ])
+            .spacing(space::S),
+        )
+        .padding([space::S, space::M])
+        .width(Length::Fill)
+        .into()
+    }
+
+    /// How the conversation went, as its pane shows it: the reader's first
+    /// message, how many came between, and the last exchange, its reply set
+    /// as Markdown.
+    fn resume_conversation<'a>(&'a self, row: &'a Row) -> Element<'a, Message> {
+        let state = &self.resume_ui;
+        let notice = |text: String| -> Element<'a, Message> {
+            widget::container(
+                design::caption(text).class(cosmic::theme::Text::Custom(design::muted_text)),
+            )
+            .padding(space::M)
+            .center_x(Length::Fill)
+            .into()
+        };
+        let Some(summary) = row.summary.as_deref() else {
+            return notice(if row.provider.speaks_acp() {
+                format!(
+                    "{} keeps this conversation's messages. Resuming loads them.",
+                    row.provider.label()
+                )
+            } else if state.indexing.is_some() {
+                "Reading its transcript…".to_owned()
+            } else {
+                "Its transcript was not found, so only its saved details are shown.".to_owned()
+            });
+        };
+        let first = summary.first_prompt.as_deref();
+        let last = summary.last_prompt.as_deref();
+        let mut shown = 0;
+        let mut parts: Vec<Element<'a, Message>> = Vec::new();
+        if let Some(first) = first.filter(|first| Some(*first) != last) {
+            parts.push(prompt_bubble(first));
+            shown += 1;
+        }
+        let reply = summary.last_reply.as_deref();
+        shown += usize::from(last.is_some()) + usize::from(reply.is_some());
+        let between = (summary.messages() as usize).saturating_sub(shown);
+        if between > 0 && !parts.is_empty() {
+            parts.push(
+                widget::container(
+                    design::caption(match between {
+                        1 => "1 more message".to_owned(),
+                        count => format!("{count} more messages"),
+                    })
+                    .class(cosmic::theme::Text::Custom(design::muted_text)),
+                )
+                .center_x(Length::Fill)
+                .into(),
+            );
+        }
+        if let Some(last) = last {
+            parts.push(prompt_bubble(last));
+        }
+        if let Some(reply) = reply {
+            let theme = cosmic::theme::active();
+            let settings = design::markdown_settings(&theme, design::TEXT_BODY);
+            parts.push(
+                match state
+                    .preview
+                    .as_ref()
+                    .filter(|preview| preview.card == row.card)
+                {
+                    // A picture of the reply, as the switcher's preview is:
+                    // a press on it is the row's, so its links open nothing.
+                    Some(preview) => crate::interaction::inert(
+                        crate::code_fence::view(&preview.reply, settings, &preview.fences)
+                            .map(|_| Message::ResumeConversation(Action::Submit)),
+                    ),
+                    // Until the update that chose it parses the reply.
+                    None => {
+                        let (text, limit) = scan::shown_excerpt(reply);
+                        crate::ui_controls::fade_text(text)
+                            .lines(8)
+                            .limit(limit)
+                            .into()
+                    }
+                },
+            );
+        }
+        if parts.is_empty() {
+            return notice("Nothing was said in it yet.".to_owned());
+        }
+        widget::column::with_children(parts)
+            .spacing(space::M)
+            .width(Length::Fill)
+            .into()
+    }
+
+    fn resume_footer(&self) -> Element<'_, Message> {
+        let state = &self.resume_ui;
+        let status: Element<'_, Message> = if let Some(reason) = self.workspace_write_hold_reason()
+        {
+            design::caption(reason).into()
+        } else if let Some(error) = &state.error {
+            design::caption(error.as_str())
+                .class(cosmic::theme::Text::Custom(design::destructive_text))
+                .into()
+        } else if state.loading {
+            design::caption("Opening the conversation…").into()
+        } else {
+            crate::interaction::key_hints([
+                (&["Up", "Down"][..], "choose"),
+                (&["Enter"][..], "resume"),
+                (&["Tab"][..], "where to look"),
+                (&["Escape"][..], "close"),
+            ])
+        };
+        workspace_switcher::panel_footer(
+            status,
+            Some(
+                crate::ui_controls::button::secondary("Cancel")
+                    .id(widget::Id::new("conversation-resume.cancel"))
+                    .on_press(Message::ResumeConversation(Action::Close))
+                    .into(),
+            ),
+        )
+    }
+}
+
+/// An excerpt as the preview shows it: one cut short ends on an ellipsis,
+/// which rendered Markdown cannot fade into.
+fn shown(excerpt: &str) -> String {
+    let (text, limit) = scan::shown_excerpt(excerpt);
+    let mut chars = text.char_indices();
+    match chars.nth(limit) {
+        Some((end, _)) => format!("{}…", text[..end].trim_end()),
+        None => text.to_owned(),
+    }
+}
+
+/// One of the reader's messages, in the chat pane's bubble on its right.
+fn prompt_bubble(text: &str) -> Element<'_, Message> {
+    let (text, limit) = scan::shown_excerpt(text);
+    widget::container(
+        widget::container(
+            crate::ui_controls::fade_text(text)
+                .lines(PROMPT_LINES)
+                .limit(limit),
+        )
+        .class(design::surface(
+            Some(design::accent_wash),
+            [design::RADIUS_M; 4],
+            false,
+        ))
+        .padding([space::S, space::M])
+        .max_width(design::READABLE_MEASURE * 0.75),
+    )
+    .align_x(Alignment::End)
+    .width(Length::Fill)
+    .into()
+}
+
+/// What may stop a conversation that is not open here from resuming as
+/// the reader expects: its folder is gone, or it may be running elsewhere.
+pub(super) fn resume_warning(row: &Row, now: i64, missing: bool) -> Option<String> {
+    if missing {
+        return Some(if row.provider == Provider::Claude {
+            "Its folder no longer exists, so it opens read-only. Restore the folder to continue it."
+                .to_owned()
+        } else {
+            "Its folder no longer exists. Restore the folder to resume it.".to_owned()
+        });
+    }
+    if row.provider.speaks_acp() {
+        // Its agent's lock says whether it runs elsewhere, so recent
+        // activity alone does not.
+        return row.held.then(|| {
+            format!(
+                "{} has it open in another window or terminal now.",
+                row.provider.label()
+            )
+        });
+    }
+    (now - row.updated_at_unix_ms < RECENT_MS).then(|| {
+        "Active moments ago. It may still be running in another window or terminal.".to_owned()
+    })
+}
+
+/// The last exchange, in a line each, for a picker too narrow for a preview.
+fn resume_exchange(row: &Row) -> Option<Element<'_, Message>> {
+    let summary = row.summary.as_deref()?;
+    let line = |label: &str, text: &str| -> Element<'static, Message> {
+        FadeText::caption(format!("{label}: {text}"))
+            .width(Length::Fill)
+            .into()
+    };
+    let lines = [
+        summary
+            .last_prompt
+            .as_deref()
+            .map(|text| line("Asked", text)),
+        summary
+            .last_reply
+            .as_deref()
+            .map(|text| line("Replied", text)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<Element<'_, Message>>>();
+    (!lines.is_empty()).then(|| {
+        widget::column::with_children(lines)
+            .spacing(space::XXS)
+            .into()
+    })
+}
+
+/// Where the picker looks, with how many conversations each place holds.
+pub(super) fn resume_reaches<'a>(scope: &Scope, counts: &[usize; 3]) -> Element<'a, Message> {
+    crate::ui_controls::segmented_controls(
+        scope
+            .reaches()
+            .map(|reach| {
+                let count = counts[reach.index()].to_string();
+                // As a scan finds conversations, the counts climb; each
+                // segment keeps room for three digits, so the others don't
+                // shuffle along the bar while it does.
+                let room = "0".repeat(count.len().max(3));
+                let counted = |count: String| -> Element<'a, Message> {
+                    widget::row::with_children(vec![
+                        design::body(scope.label(reach)).into(),
+                        crate::ui_controls::count_badge(count, Default::default()),
+                    ])
+                    .spacing(space::XS)
+                    .align_y(Alignment::Center)
+                    .into()
+                };
+                // The sidebar's icons: its worktree glyph for a worktree, a
+                // folder for a project.
+                let icon = match reach {
+                    Reach::Worktree => Some(crate::ui_controls::Icon::Worktree),
+                    Reach::Project => Some(crate::ui_controls::Icon::Folder),
+                    Reach::Everywhere => None,
+                };
+                let mut contents: Vec<Element<'_, Message>> = Vec::new();
+                if let Some(icon) = icon {
+                    contents.push(crate::ui_controls::passive_icon(
+                        icon,
+                        design::COMPACT_ICON_SIZE + 2,
+                    ));
+                }
+                contents.push(crate::ui_controls::reserved(
+                    counted(count),
+                    [counted(room)],
+                    iced::alignment::Horizontal::Left,
+                ));
+                widget::button::custom(
+                    widget::row::with_children(contents)
+                        .spacing(space::XXS)
+                        .align_y(Alignment::Center),
+                )
+                .name(format!("Show conversations from {}", scope.label(reach)))
+                .padding([space::XXS, space::S])
+                .class(crate::ui_controls::control_style(
+                    reach == scope.reach,
+                    None,
+                ))
+                .on_press(Message::ResumeConversation(Action::Reach(reach)))
+                .into()
+            })
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_panel_is_as_tall_as_what_it_lists_and_keeps_its_top_edge() {
+        let window = iced::Size::new(1_600.0, 1_000.0);
+        let few = Geometry::new(window, 2, HEADER_HEIGHT, true);
+        let many = Geometry::new(window, 600, HEADER_HEIGHT, true);
+        assert!(few.detail && many.detail);
+        assert_eq!(many.height, PANEL_MAX_HEIGHT);
+        // A couple of matches keep only the room the preview needs.
+        assert_eq!(
+            few.height,
+            HEADER_HEIGHT + DETAIL_MIN_HEIGHT + workspace_switcher::FOOTER_HEIGHT
+        );
+        assert!(few.height < many.height);
+        // Both hang from the same top edge, so the search never moves.
+        assert_eq!(few.top, many.top);
+        assert_eq!(many.top, (1_000.0 - PANEL_MAX_HEIGHT) / 2.0);
+        // Nothing listed: a short panel saying why.
+        let none = Geometry::new(window, 0, HEADER_HEIGHT, false);
+        assert!(none.height < few.height);
+        assert_eq!(none.top, many.top);
+        // An agent's notice takes its own line from the list.
+        assert_eq!(
+            Geometry::new(window, 2, HEADER_HEIGHT + NOTICE_HEIGHT, true).height,
+            few.height + NOTICE_HEIGHT
+        );
+    }
+
+    #[test]
+    fn a_narrow_or_short_window_keeps_the_panel_inside_it() {
+        let narrow = Geometry::new(iced::Size::new(640.0, 900.0), 3, HEADER_HEIGHT, true);
+        assert!(!narrow.detail);
+        assert_eq!(narrow.width, 640.0 - 2.0 * space::XL);
+        assert_eq!(
+            narrow.height,
+            HEADER_HEIGHT + ROWS.content(3) + EXCHANGE_HEIGHT + workspace_switcher::FOOTER_HEIGHT
+        );
+        for (width, height) in [(1_100.0, 600.0), (880.0, 480.0), (400.0, 300.0)] {
+            let geometry = Geometry::new(
+                iced::Size::new(width, height),
+                600,
+                HEADER_HEIGHT + 2.0 * NOTICE_HEIGHT,
+                true,
+            );
+            assert!(
+                geometry.top + geometry.height + space::L <= height,
+                "{width}x{height}: {geometry:?}"
+            );
+            assert!(geometry.width <= width);
+        }
+    }
+
+    #[test]
+    fn a_cut_reply_ends_on_an_ellipsis() {
+        assert_eq!(shown("**Done.** All green."), "**Done.** All green.");
+        let long = "word ".repeat(400);
+        let cut = shown(&long);
+        assert!(cut.ends_with("word…"), "{cut:?}");
+        assert!(cut.chars().count() <= 601);
+    }
+}

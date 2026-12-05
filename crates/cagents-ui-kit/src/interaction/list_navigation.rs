@@ -1,8 +1,104 @@
-//! Reveal keyboard selection in a uniformly sized native result list.
-use cosmic::iced::{
-    self,
-    advanced::widget::{Id, Operation, operation},
+//! Reveal keyboard selection in a uniformly sized native result list, and
+//! build only the rows of such a list that are in and near view.
+use crate::design;
+use cosmic::{
+    Element,
+    iced::{
+        self,
+        advanced::widget::{Id, Operation, operation},
+    },
+    widget,
 };
+
+/// A scrolled list of rows of one height, `gap` apart, held `padding` in from
+/// its scrollable's edges (and off the scrollbar's rail).
+///
+/// One height lets the list find a row by its index, so it scrolls to a row
+/// without measuring, and builds only the rows in and near view: a list of
+/// thousands then costs no more to draw than a list of ten.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UniformRows {
+    pub height: f32,
+    pub gap: f32,
+    pub padding: f32,
+}
+
+impl UniformRows {
+    /// From the top of one row to the top of the next.
+    pub fn pitch(self) -> f32 {
+        self.height + self.gap
+    }
+
+    /// How tall `rows` rows are, with the gaps between them.
+    pub fn span(self, rows: usize) -> f32 {
+        let rows = rows as f32;
+        rows * self.pitch() - self.gap.min(rows * self.gap)
+    }
+
+    /// How tall the scrolled content is: the rows, and the padding around
+    /// them.
+    pub fn content(self, rows: usize) -> f32 {
+        self.span(rows) + 2.0 * self.padding
+    }
+
+    /// Where row `index` starts in the scrolled content.
+    pub fn top(self, index: usize) -> f32 {
+        self.padding + index as f32 * self.pitch()
+    }
+
+    /// The rows worth building for a list of `count` scrolled to `scroll` in
+    /// a view `view` tall: those in view, and a view's worth either side, so
+    /// the rows a wheel turn or a page step brings in are there before the
+    /// offset it reports.
+    pub fn built(self, scroll: f32, view: f32, count: usize) -> std::ops::Range<usize> {
+        let top = scroll - self.padding - view;
+        let bottom = scroll - self.padding + 2.0 * view;
+        let first = (top / self.pitch()).floor().max(0.0) as usize;
+        let end = ((bottom / self.pitch()).ceil().max(0.0) as usize).min(count);
+        first.min(end)..end
+    }
+
+    /// The scrolled content of a list of `count` rows: the rows
+    /// [`Self::built`] names, drawn by `row` from their index, and the room
+    /// the others would take, so the list scrolls as far and every built row
+    /// sits where it would.
+    pub fn column<'a, Message: 'a>(
+        self,
+        scroll: f32,
+        view: f32,
+        count: usize,
+        mut row: impl FnMut(usize) -> Element<'a, Message>,
+    ) -> Element<'a, Message> {
+        let built = self.built(scroll, view, count);
+        let room = |rows: usize| -> Element<'a, Message> {
+            iced::widget::Space::new().height(self.span(rows)).into()
+        };
+        let mut rows = Vec::with_capacity(built.len() + 2);
+        if built.start > 0 {
+            rows.push(room(built.start));
+        }
+        rows.extend(built.clone().map(&mut row));
+        if built.end < count {
+            rows.push(room(count - built.end));
+        }
+        widget::column::with_children(rows)
+            .spacing(self.gap)
+            .padding(design::with_vertical_rail(iced::Padding::new(self.padding)))
+            .into()
+    }
+
+    /// The scroll offset that reveals row `index` from `current`, in a view
+    /// `view` tall over `count` rows: see [`selection_offset`].
+    pub fn reveal(self, index: usize, view: f32, count: usize, current: f32) -> f32 {
+        selection_offset(
+            self.top(index),
+            self.height,
+            view,
+            self.content(count),
+            current,
+        )
+    }
+}
 
 /// Keeps a selected row visible without moving rows already in view. The
 /// mounted scrollable supplies its actual viewport, content and current offset.
@@ -80,6 +176,42 @@ pub fn selection_offset(top: f32, height: f32, viewport: f32, content: f32, curr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ROWS: UniformRows = UniformRows {
+        height: 52.0,
+        gap: 4.0,
+        padding: 8.0,
+    };
+
+    #[test]
+    fn only_the_rows_in_and_near_view_are_built_and_the_rest_keep_their_room() {
+        let view = 10.0 * ROWS.pitch();
+        assert_eq!(ROWS.built(0.0, view, 200), 0..20);
+        assert_eq!(ROWS.built(0.0, view, 6), 0..6);
+        let built = ROWS.built(50.0 * ROWS.pitch(), view, 200);
+        assert!(built.start <= 40 && built.end >= 60, "{built:?}");
+        assert!(built.len() <= 32, "{built:?}");
+        assert_eq!(ROWS.built(190.0 * ROWS.pitch(), view, 200).end, 200);
+        // Spacers either side, a gap apart, sum to the whole list.
+        let spaced = ROWS.span(built.start)
+            + ROWS.gap
+            + ROWS.span(built.len())
+            + ROWS.gap
+            + ROWS.span(200 - built.end);
+        assert_eq!(spaced, ROWS.span(200));
+        assert_eq!(ROWS.span(0), 0.0);
+        assert_eq!(ROWS.content(1), 52.0 + 16.0);
+    }
+
+    #[test]
+    fn a_row_is_revealed_by_its_index() {
+        // Row 9 starts at 8 + 9 * 56 = 512 and is revealed clear of the
+        // fade below a 300 px view.
+        let offset = ROWS.reveal(9, 300.0, 200, 0.0);
+        assert_eq!(offset, 512.0 + 52.0 + super::super::OVERFLOW_FADE - 300.0);
+        assert_eq!(ROWS.reveal(9, 300.0, 200, offset), offset);
+        assert_eq!(ROWS.reveal(0, 300.0, 200, offset), 0.0);
+    }
     #[test]
     fn a_short_viewport_shares_the_margin_and_settles() {
         // 40 px of room around a 30 px row: 5 px a side, and a second reveal
