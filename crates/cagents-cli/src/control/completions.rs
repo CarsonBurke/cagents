@@ -146,4 +146,22 @@ mod tests {
             assert!(help.contains(text), "missing {text}: {help}");
         }
     }
+
+    #[test]
+    fn permission_reviewer_help_explains_session_ids_and_history_limits() {
+        let help = |subcommand| {
+            let error =
+                Cli::try_parse_from(["cagents", "permission-reviewer", subcommand, "--help"])
+                    .unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::DisplayHelp);
+            error.to_string()
+        };
+        let session = help("session");
+        assert!(session.contains("cagents sessions --json --fields id"));
+        assert!(session.contains("[possible values: on, off]"));
+
+        let history = help("history");
+        assert!(history.contains("1 through 200"));
+        assert!(history.contains("[default: 20]"));
+    }
 }
