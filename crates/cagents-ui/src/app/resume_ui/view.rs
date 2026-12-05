@@ -658,6 +658,12 @@ impl Cagents {
                 .into()
         } else if state.loading {
             design::caption("Opening the conversation…").into()
+        } else if state.visible.is_empty() {
+            // With nothing listed there is nothing to choose or resume.
+            crate::interaction::key_hints([
+                (&["Tab"][..], "where to look"),
+                (&["Escape"][..], "close"),
+            ])
         } else {
             crate::interaction::key_hints([
                 (&["Up", "Down"][..], "choose"),
