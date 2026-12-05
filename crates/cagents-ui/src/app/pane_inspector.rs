@@ -772,6 +772,14 @@ impl Cagents {
         )
     }
 
+    /// Whether the pane against the strip's trailing edge ends in its
+    /// inspector or rail, which the window's resize border then continues.
+    pub(super) fn inspector_at_window_edge(&self) -> bool {
+        self.workspace.card_at_viewport_edge().is_some_and(|card| {
+            self.pane_inspector_layout(card).is_some() || self.pane_inspectors.is_railed(card)
+        })
+    }
+
     pub(super) fn pane_inspector_progress(&self, card: CardId) -> f32 {
         self.pane_inspectors
             .progress(card, self.frame_clock.frame())
@@ -1179,6 +1187,8 @@ impl Cagents {
             || Message::ContextInspector(InspectorAction::ResizeFinished),
         )
         .default_width(design::INSPECTOR_DEFAULT_WIDTH)
+        // The inspector's own surface sets it apart from the content.
+        .quiet()
         .into()
     }
 
@@ -2402,6 +2412,36 @@ mod tests {
                 "activity {activity}: the toggle ends the row at the gutter: {toggle:?} in {panel:?}"
             );
         }
+    }
+
+    /// The window's resize border beside the strip takes the inspector's
+    /// surface while the pane against it ends in its inspector or rail, and
+    /// the window's background otherwise, so no seam shows either way.
+    #[test]
+    fn the_resize_border_continues_an_inspector_at_the_strips_edge() {
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().unwrap();
+        let resize = |app: &mut Cagents, width: f32| {
+            drop(app.update(Message::Viewport {
+                generation: app.workspace_view_generation,
+                event: WorkspaceViewportEvent::Resized(width),
+            }));
+        };
+        resize(&mut app, 1200.0);
+        assert_eq!(app.workspace.card_at_viewport_edge(), Some(card));
+        assert!(!app.inspector_at_window_edge(), "nothing docked yet");
+        app.open_pane_inspector_now(card);
+        assert!(app.inspector_at_window_edge(), "docked");
+
+        resize(&mut app, 600.0);
+        assert!(app.pane_inspectors.is_railed(card));
+        assert!(app.inspector_at_window_edge(), "railed");
+
+        resize(&mut app, 1200.0);
+        drop(app.update(Message::TogglePaneInspector(card)));
+        app.settle_pane_inspectors();
+        assert!(!app.pane_inspectors.is_open(card));
+        assert!(!app.inspector_at_window_edge(), "closed");
     }
 
     #[test]

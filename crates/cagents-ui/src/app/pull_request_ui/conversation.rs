@@ -824,10 +824,14 @@ pub(super) fn view<'a>(
 pub(crate) struct Height {
     pub content: f32,
     pub expanded: f32,
+    /// What the list's note may add to `content` in a narrow panel, where
+    /// each of its lines can wrap once.
+    pub wrap: f32,
 }
 
 /// The height [`view`] gives the same arguments, from the row heights it
-/// draws. Each note line is counted once; a note that wraps scrolls.
+/// draws. Each note line is counted once in `content`, and once more in
+/// `wrap`, for the panel to make room for it if it wraps.
 pub(super) fn height(
     state: &State,
     choices: &Choices,
@@ -858,6 +862,7 @@ pub(super) fn height(
     Height {
         content: rows + between + expanded,
         expanded,
+        wrap: notes as f32 * list::CAPTION_LINE,
     }
 }
 

@@ -6414,8 +6414,8 @@ impl Cagents {
     ///
     /// Surfaces, rules and backgrounds still run flush to the window edge;
     /// only what a press could land on is inset. The window controls' header,
-    /// the status bar, the workspace strip while nothing is docked beside it
-    /// and the docked inspector each apply it themselves.
+    /// the status bar and the workspace strip each apply it themselves; the
+    /// strip continues an inspector ending at its trailing edge through it.
     pub(super) fn trailing_edge_inset(&self) -> f32 {
         self.window_edge_inset()
     }
@@ -17858,12 +17858,28 @@ impl Application for Cagents {
         };
 
         // The strip keeps its scrollbars and trailing controls out of the
-        // window's resize border, as the rightmost surface.
-        let workspace: Element<'_, Message> = widget::container(workspace)
-            .padding(Padding::ZERO.right(self.trailing_edge_inset()))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into();
+        // window's resize border, as the rightmost surface. The border
+        // continues the surface at the strip's trailing edge, so an
+        // inspector there runs to the window's edge as its pane does.
+        let edge_surface = if self.inspector_at_window_edge() {
+            design::docked_primary(false)
+        } else {
+            design::transparent()
+        };
+        let workspace: Element<'_, Message> = widget::row::with_children(vec![
+            widget::container(workspace)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+            widget::container(iced::widget::Space::new())
+                .class(edge_surface)
+                .width(self.trailing_edge_inset())
+                .height(Length::Fill)
+                .into(),
+        ])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into();
         // The notice about the shown channel's removed worktree heads the
         // panes it concerns. Always present, as the bars below are, so its
         // coming and going does not shift the strip's widget state.
