@@ -1166,6 +1166,7 @@ does not sandbox the real executable's network access.
 | A pane Close the registry refuses and keeps the pane through | [`.cagents-fixture-refuse-close`](#a-refused-pane-close) |
 | A terminal that keeps its selection and Find results after a refused Clear scrollback | [`refuse-clear-scrollback`](#a-refused-scrollback-clear) |
 | Saved Claude terminals after a reboot, one of them cleared with `/clear` | [`tests/fixtures/cleared-terminal-recovery.py`](#saved-claude-terminals-after-a-reboot) |
+| A saved terminal whose conversation another terminal holds, after the daemon restarted | [A saved terminal another pane resumed](#a-saved-terminal-another-pane-resumed) |
 
 ### A refused pane close
 
@@ -1322,6 +1323,29 @@ scripts/native-evidence --task "$TASK" cli terminal write THIRD_TERMINAL_ID $'/c
 version 3, which confirms the conversation the command names, and **Retry**
 runs the command again from the beginning, as it does for the same option
 without `--resume`.
+
+### A saved terminal another pane resumed
+
+A pane whose terminal is gone, while another terminal runs its conversation
+under a daemon that adopted that terminal after a restart, as after an update
+handoff or a crash. Start from a seed holding a saved Claude terminal that
+resumed the Ordinary conversation of
+[`cleared-terminal-recovery.py`](#saved-claude-terminals-after-a-reboot),
+then, in a session of either side, with `TASK` the task's directory on the
+build host:
+
+```sh
+scripts/native-evidence --task "$TASK" drive click main --settle 3   # the saved pane
+scripts/native-evidence --task "$TASK" cli terminal spawn --cwd "$TASK/fixture/project" -- \
+    claude --resume a1b2c3d4-2222-4111-8111-000000003390
+pkill -KILL -f "^$TASK/target-$SIDE/dev-runtime/cagentsd"
+scripts/native-evidence --task "$TASK" cli terminal list   # a new daemon lists the spawned terminal
+```
+
+Killing only the daemon leaves the spawned terminal's holder running outside
+the new daemon's process tree, which adopts it. **Resume session** on the
+saved pane is refused while that terminal runs its conversation, and
+**Close** removes the pane and leaves that terminal running.
 
 ### A permanent first-start refusal
 
