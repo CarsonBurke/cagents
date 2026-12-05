@@ -239,6 +239,7 @@ impl Runtime {
                 None,
                 enabled,
                 view::RequestSurface::Permissions,
+                None,
             ));
         }
         self.denial_inputs.borrow_mut().retain(|id, _| {

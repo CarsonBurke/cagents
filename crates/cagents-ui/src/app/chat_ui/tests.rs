@@ -8684,6 +8684,7 @@ fn permission_approval_popup_and_transcript_keep_distinct_named_widget_state() {
                 None,
                 true,
                 view::RequestSurface::Transcript,
+                None,
             ),
             runtime.permissions_view(true, 520.0),
         ])

@@ -2354,6 +2354,9 @@ class Evidence(unittest.TestCase):
         self.assertIn("usage-resets", self.fixture_shell("codex --version").stdout)
         self.assertTrue((fixture / "libexec/codex/usage-reset-fixture.py").is_file())
         self.run_tool("stop")
+        self.run_tool("start", "after", "--codex", "permission-review")
+        self.assertIn("permission-review", self.fixture_shell("codex --version").stdout)
+        self.run_tool("stop")
         self.run_tool("start", "after")
         self.assertFalse((fixture / "bin" / "codex").exists())
         self.assertFalse((fixture / "libexec" / "codex").exists())
@@ -2372,7 +2375,7 @@ class Evidence(unittest.TestCase):
         self.built()
         result = self.run_tool("start", "after", "--codex", "codex", check=False)
         self.assertEqual(result.returncode, 2)
-        self.assertIn("unknown Codex peer: codex; use tool-rows, child-errors, terminal-escape or usage-resets", result.stderr)
+        self.assertIn("unknown Codex peer: codex; use tool-rows, child-errors, terminal-escape, usage-resets or permission-review", result.stderr)
         self.assertTrue(self.lock_is_free(self.native_lock))
 
     def codex_elf(self, name: str = "real codex") -> Path:

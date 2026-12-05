@@ -12357,6 +12357,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         account_ui: account_ui::Accounts::default(),
         sign_ins: account_ui::SignIns::default(),
         automation_ui: crate::automation_ui::State::default(),
+        permission_reviewer: crate::permission_review_ui::State::default(),
         work_ui: crate::work_ui::State::default(),
         worktrees_ui: crate::worktrees_ui::State::default(),
         candidates_ui: crate::candidates_ui::State::default(),

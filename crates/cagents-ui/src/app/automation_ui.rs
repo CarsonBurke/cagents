@@ -84,7 +84,13 @@ impl Cagents {
         if matches!(action, Action::ShowCommands) {
             return self.show_commands();
         }
-        self.apply_automation_ui(action, None)
+        // The pane's reviewer card reads along with the automations.
+        let reviewer = if matches!(action, Action::Refresh | Action::Tick) {
+            self.update_permission_reviewer(crate::permission_review_ui::Action::Refresh)
+        } else {
+            Task::none()
+        };
+        Task::batch([self.apply_automation_ui(action, None), reviewer])
     }
 
     pub(super) fn apply_automation_ui(

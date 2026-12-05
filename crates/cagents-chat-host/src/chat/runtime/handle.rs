@@ -1230,6 +1230,14 @@ impl Handle {
             Owner::Remote(remote) => remote.close(),
         }
     }
+    /// Answers in the person's place, only while the exact request is still
+    /// pending; see [`crate::chat::ReviewedAnswer`].
+    pub fn answer_reviewed(&self, review: crate::chat::ReviewedAnswer) -> Result<(), Rejection> {
+        match &self.0 {
+            Owner::Local(local) => local.answer_reviewed(review),
+            Owner::Remote(remote) => remote.answer_reviewed(review),
+        }
+    }
     pub fn decline_answer(&self, command: Command) -> Result<(), String> {
         match &self.0 {
             Owner::Local(local) => local.decline_answer(command),

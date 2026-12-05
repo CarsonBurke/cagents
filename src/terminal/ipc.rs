@@ -469,11 +469,9 @@ use crate::{
 /// Command runs have their own provenance receipt; agent run frames are unchanged.
 /// Command invalidations and approval requests go to notification subscribers.
 /// Version 272 appends the candidates request and response.
-/// Version 273 lets a pane move to a channel of any open project, and appends
-/// `PaneDestination::NewChannelInProject`, a new channel in a named project.
-/// The messages an older client sends are unchanged; one that names another
-/// project's channel is now served instead of refused.
-pub const PROTOCOL_VERSION: u16 = 273;
+/// Version 274 appends `ClientRequest::PermissionReviewer` and its reply for
+/// the built-in Permission reviewer. An older daemon refuses the request.
+pub const PROTOCOL_VERSION: u16 = 274;
 pub const CANDIDATES_PROTOCOL: u16 = 272;
 /// The first protocol whose daemon moves a pane to another project's channel,
 /// and places an agent in one, keeping it at work in its own checkout. A CLI
@@ -1159,6 +1157,13 @@ pub enum ClientRequest {
         authority: crate::agent_execution::Authority,
         request: crate::candidates::Request,
     },
+    /// Reads or changes the built-in Permission reviewer: see
+    /// [`crate::permission_review`]. Answered with
+    /// [`ServerResponse::PermissionReviewer`].
+    PermissionReviewer {
+        authority: crate::agent_execution::Authority,
+        operation: crate::permission_review::Request,
+    },
 }
 
 /// Read-only invalidations for the SSH bridge and the desktop's phone control. They do not confer window
@@ -1752,6 +1757,7 @@ pub enum ServerResponse {
     DaemonStatus(DaemonStatus),
     Command(crate::commands::Response),
     Candidates(Box<crate::candidates::Response>),
+    PermissionReviewer(crate::permission_review::Response),
 }
 
 /// Part of the immutable inventory captured by the first ChatList request.

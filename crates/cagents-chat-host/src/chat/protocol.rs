@@ -849,6 +849,15 @@ pub trait Adapter: Send {
     fn answer_declines(&self, _request_id: &str, action: &str) -> bool {
         super::declines(action)
     }
+    /// Whether this exact pending answer grants or refuses more than this
+    /// one request, as a choice remembered for the session or later does.
+    /// Providers with opaque action IDs must inspect their retained decision.
+    fn answer_lasts(&self, _request_id: &str, action: &str) -> bool {
+        matches!(
+            action,
+            "allow_session" | "acceptForSession" | "grant-session"
+        )
+    }
     fn command_for_run(
         &mut self,
         _run: crate::model::RunId,

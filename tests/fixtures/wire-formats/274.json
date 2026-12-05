@@ -11756,6 +11756,250 @@
         ]
       ]
     },
+    "cagents::permission_review::Decision": {
+      "Struct": [
+        [
+          "id",
+          "Bytes"
+        ],
+        [
+          "session",
+          "Bytes"
+        ],
+        [
+          "request_id",
+          "Str"
+        ],
+        [
+          "prompt",
+          "Str"
+        ],
+        [
+          "outcome",
+          {
+            "Container": "cagents::permission_review::Outcome"
+          }
+        ],
+        [
+          "action",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "reason",
+          "Str"
+        ],
+        [
+          "at_ms",
+          "U64"
+        ],
+        [
+          "reviewer",
+          {
+            "Option": "Bytes"
+          }
+        ]
+      ]
+    },
+    "cagents::permission_review::Left": {
+      "Struct": [
+        [
+          "session",
+          "Bytes"
+        ],
+        [
+          "request_id",
+          "Str"
+        ]
+      ]
+    },
+    "cagents::permission_review::Outcome": {
+      "Enum": [
+        [
+          "Approved",
+          "Unit"
+        ],
+        [
+          "Denied",
+          "Unit"
+        ],
+        [
+          "Answered",
+          "Unit"
+        ],
+        [
+          "Deferred",
+          "Unit"
+        ],
+        [
+          "Superseded",
+          "Unit"
+        ],
+        [
+          "TimedOut",
+          "Unit"
+        ],
+        [
+          "Failed",
+          "Unit"
+        ],
+        [
+          "Withdrawn",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::permission_review::Request": {
+      "Enum": [
+        [
+          "Status",
+          "Unit"
+        ],
+        [
+          "SetEnabled",
+          {
+            "Struct": [
+              [
+                "enabled",
+                "Bool"
+              ]
+            ]
+          }
+        ],
+        [
+          "SetSession",
+          {
+            "Struct": [
+              [
+                "session",
+                "Bytes"
+              ],
+              [
+                "enabled",
+                "Bool"
+              ]
+            ]
+          }
+        ],
+        [
+          "Configure",
+          {
+            "Struct": [
+              [
+                "provider",
+                {
+                  "Container": "cagents::agent::Provider"
+                }
+              ],
+              [
+                "ttl_ms",
+                "U64"
+              ]
+            ]
+          }
+        ],
+        [
+          "History",
+          {
+            "Struct": [
+              [
+                "session",
+                {
+                  "Option": "Bytes"
+                }
+              ],
+              [
+                "limit",
+                "U64"
+              ]
+            ]
+          }
+        ]
+      ]
+    },
+    "cagents::permission_review::Response": {
+      "Enum": [
+        [
+          "Status",
+          {
+            "Newtype": {
+              "Container": "cagents::permission_review::Status"
+            }
+          }
+        ],
+        [
+          "History",
+          {
+            "Newtype": {
+              "Seq": {
+                "Container": "cagents::permission_review::Decision"
+              }
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::permission_review::Reviewer": {
+      "Struct": [
+        [
+          "agent",
+          "Bytes"
+        ],
+        [
+          "last_decision_ms",
+          "U64"
+        ]
+      ]
+    },
+    "cagents::permission_review::Status": {
+      "Struct": [
+        [
+          "enabled",
+          "Bool"
+        ],
+        [
+          "provider",
+          {
+            "Container": "cagents::agent::Provider"
+          }
+        ],
+        [
+          "ttl_ms",
+          "U64"
+        ],
+        [
+          "reviewer",
+          {
+            "Option": {
+              "Container": "cagents::permission_review::Reviewer"
+            }
+          }
+        ],
+        [
+          "disabled_sessions",
+          {
+            "Seq": "Bytes"
+          }
+        ],
+        [
+          "recent",
+          {
+            "Seq": {
+              "Container": "cagents::permission_review::Decision"
+            }
+          }
+        ],
+        [
+          "left",
+          {
+            "Seq": {
+              "Container": "cagents::permission_review::Left"
+            }
+          }
+        ]
+      ]
+    },
     "cagents::project_sessions::ProjectSessionClosure": {
       "Struct": [
         [
@@ -13750,6 +13994,25 @@
               ]
             ]
           }
+        ],
+        [
+          "PermissionReviewer",
+          {
+            "Struct": [
+              [
+                "authority",
+                {
+                  "Option": "Str"
+                }
+              ],
+              [
+                "operation",
+                {
+                  "Container": "cagents::permission_review::Request"
+                }
+              ]
+            ]
+          }
         ]
       ]
     },
@@ -15549,6 +15812,14 @@
           {
             "Newtype": {
               "Container": "cagents::candidates::Response"
+            }
+          }
+        ],
+        [
+          "permission_reviewer",
+          {
+            "Newtype": {
+              "Container": "cagents::permission_review::Response"
             }
           }
         ]

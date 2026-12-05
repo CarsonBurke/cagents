@@ -873,6 +873,38 @@ changed settings. After a wait ends, `cagents automation proposal UUID --wait`
 can resume reading that conversation's request. Neither approval nor inspection
 gives a delegated agent permission to change an active schedule.
 
+### Permission reviewer
+
+The Permission reviewer is a built-in automation, off until you turn it on at
+the top of the Automations pane or with `cagents permission-reviewer enable`.
+While it is on, an agent answers the permission prompts and questions your
+sessions stop on, as you would: it approves what the session's task clearly
+needs, denies destructive or irreversible actions the task doesn't call for,
+and leaves a prompt for you, with a note, when it can't tell. It only picks one
+of the answers the prompt offers; cagents adds no rules or policy of its own.
+
+It never races you. If you answer first, its answer is dropped, and a prompt it
+hasn't decided within about a minute stays for you, as does whatever was already
+waiting when you turned it on. Each decision appears in the session's
+transcript, such as "Approved by Permission reviewer: …", and in the reviewer's
+history. It never grants a lasting permission, such as "Allow for this
+session", and approves a plan only into a mode that asks before each edit;
+those choices stay yours. The reviewer runs on Codex, read-only, and one
+reviewer session is reused until 30 minutes pass without a decision.
+
+```sh
+cagents permission-reviewer status
+cagents permission-reviewer session SESSION_ID off
+cagents permission-reviewer configure --reuse-minutes 30
+cagents permission-reviewer history --session SESSION_ID
+cagents permission-reviewer disable
+```
+
+While it is on, a waiting prompt says whether the reviewer is still deciding
+it or has left it for you, and offers **Turn off for this session**, which
+holds for the sessions that resume it. Only you can change these settings; an agent's
+request is refused.
+
 ## Saved commands
 
 A saved command is instructions you start an agent on again and again, such as

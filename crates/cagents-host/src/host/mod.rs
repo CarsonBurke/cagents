@@ -36,6 +36,7 @@ mod lifecycle;
 mod lock;
 mod model;
 mod notifications;
+mod permission_review;
 #[cfg(all(test, target_os = "linux"))]
 mod provider_shutdown_tests;
 mod provider_status;
@@ -1819,6 +1820,13 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             Err(error) => tracing::warn!(%error, "candidates are unavailable"),
         }
     }
+    let mut permission_reviewer = if recovery_only || workspace_reopening(&host) {
+        None
+    } else {
+        permission_review::start(&host)
+            .inspect_err(|error| tracing::warn!(%error, "the Permission reviewer is unavailable"))
+            .ok()
+    };
     #[cfg(all(test, target_os = "linux"))]
     observe_fixture_startup("starting Work board", None);
     let mut work_board = if recovery_only {
@@ -1987,6 +1995,11 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                         |error| tracing::warn!(%error, "scheduled automations are unavailable"),
                     )
                     .ok();
+                permission_reviewer = permission_review::start(&host)
+                    .inspect_err(
+                        |error| tracing::warn!(%error, "the Permission reviewer is unavailable"),
+                    )
+                    .ok();
                 courier = agent_execution::mailbox::Courier::start_with_update_fence(&host)
                     .inspect_err(
                         |error| tracing::warn!(%error, "messages between sessions are unavailable"),
@@ -2070,6 +2083,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                     drop(workspace_retry.take());
                     drop(stall_watch.take());
                     drop(automation_broker.take());
+                    drop(permission_reviewer.take());
                     drop(courier.take());
                     host.lock().unwrap_or_else(|p| p.into_inner()).work = None;
                     drop(work_board.take());
@@ -2186,6 +2200,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         // behavior and never seals absence or closes reaper admission.
         drop(stall_watch);
         drop(automation_broker);
+        drop(permission_reviewer);
         drop(courier);
         host.lock().unwrap_or_else(|p| p.into_inner()).work = None;
         drop(work_board);

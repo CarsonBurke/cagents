@@ -803,6 +803,9 @@ impl Cagents {
             self.accounts_focus_changed(focused, true),
             self.installation_focus_regained(),
             self.review_requests_focus_regained(),
+            // What the Permission reviewer did while away shows on the
+            // prompts it left at once, not at its next poll.
+            self.update_permission_reviewer(crate::permission_review_ui::Action::Refresh),
         ])
     }
 

@@ -873,6 +873,9 @@ pub enum Action {
     PlanFeedback(Target, String, String, text_editor::Action),
     Choice(Target, String, String, String),
     Answer(Target, String, String),
+    /// Turns the Permission reviewer off, or back on, for the conversation
+    /// `Target` shows.
+    PermissionReviewerSession(Target, bool),
     /// Chooses a drawn row for its draft and token. Enter can still do its
     /// ordinary action if that same token has already been spelled out.
     Complete(Target, completion::Choice, Option<Box<Action>>),
@@ -1361,6 +1364,7 @@ impl Action {
             Self::PlanFeedback(..) => "PlanFeedback",
             Self::Choice(..) => "Choice",
             Self::Answer(..) => "Answer",
+            Self::PermissionReviewerSession(..) => "PermissionReviewerSession",
             Self::Complete(..) => "Complete",
             Self::AcceptSuggestion(..) => "AcceptSuggestion",
             Self::CompletionMove(..) => "CompletionMove",
@@ -1550,6 +1554,7 @@ impl Action {
             | Self::PlanFeedback(target, _, _, _)
             | Self::Choice(target, _, _, _)
             | Self::Answer(target, _, _)
+            | Self::PermissionReviewerSession(target, _)
             | Self::Complete(target, _, _)
             | Self::Scrolled(target, _, _, _)
             | Self::ModelPicker(target, _)
@@ -2607,6 +2612,14 @@ fn copy_text(part: CopyPart, content: &ItemContent) -> Option<String> {
 }
 
 impl Runtime {
+    /// The IDs of the prompts the conversation waits on.
+    pub(super) fn waiting_requests(&self) -> impl Iterator<Item = &str> {
+        self.snapshot
+            .requests
+            .iter()
+            .map(|request| request.id.as_str())
+    }
+
     /// What a copy control hands the reader for `content`, as [`copy_text`]
     /// says it, except that a delivery's heading is the one its row shows,
     /// naming its sender by name rather than by the provider's ID.
@@ -22209,6 +22222,15 @@ impl Cagents {
                         answers,
                     },
                     false,
+                );
+            }
+            Action::PermissionReviewerSession(target, enabled) => {
+                let Some(runtime) = self.chat_runtime(target) else {
+                    return Task::none();
+                };
+                let session = runtime.session.id;
+                return self.update_permission_reviewer(
+                    crate::permission_review_ui::Action::Session { session, enabled },
                 );
             }
             Action::AcceptSuggestion(target, suggestion) => {

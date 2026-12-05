@@ -73,6 +73,7 @@ CASES = (
     Case("codex-child-errors.py", "CODEX_HOME", "version"),
     Case("codex-tool-rows.py", "CODEX_HOME", "version"),
     Case("codex-usage-resets.py", "CODEX_HOME", "version"),
+    Case("codex-permission-review.py", "CODEX_HOME", "version"),
     Case("rehearsal-codex.py", "CODEX_HOME", "version"),
     Case("terminal-escape-codex.py", "CODEX_HOME", "version"),
     Case("fake-acp-agent.py", "HOME"),

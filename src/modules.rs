@@ -101,6 +101,7 @@ pub mod notifications;
 #[doc(hidden)]
 pub mod path_watch;
 pub mod performance;
+pub mod permission_review;
 // UI unit tests that exercise private repository and review-cache paths use
 // the window store source directly to avoid a dependency back to this crate.
 #[cfg(all(test, feature = "ui"))]

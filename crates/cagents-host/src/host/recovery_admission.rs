@@ -138,6 +138,9 @@ fn access(request: &ClientRequest) -> Access<'_> {
         // A browser pane names no hosted process; opening and closing one are
         // view changes, open as edits.
         R::Browser(_) => Access::Open,
+        // The reviewer keeps its own store and answers nothing during the
+        // hold, when it is not running.
+        R::PermissionReviewer { .. } => Access::Open,
         // Closing an original the reader is still attached to, as when the
         // hold is raised while it runs, is the Close the refusal offers.
         R::ChatClose { chat_id } => Access::Close(Some(*chat_id)),

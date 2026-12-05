@@ -687,6 +687,17 @@ fn changed_for_instance(
     let Some(host) = host.upgrade() else {
         return;
     };
+    // A prompt that appears or goes is announced by the session's attention
+    // and activity, including an automation's, whose attention stops below.
+    if matches!(
+        &update,
+        Update::Attention(_)
+            | Update::AttentionContext { .. }
+            | Update::Activity { .. }
+            | Update::PromptAvailable
+    ) {
+        super::permission_review::wake(&host);
+    }
     if matches!(
         &update,
         Update::Attention(_) | Update::AttentionContext { .. }

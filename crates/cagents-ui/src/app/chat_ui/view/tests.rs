@@ -997,6 +997,7 @@ fn review_artifact_button_retains_exact_uri_and_rendered_origin_without_answerin
             None,
             true,
             RequestSurface::Transcript,
+            None,
         )
         .map(move |message| capture_document_link(message, target, &document));
         let renderer = crate::app::tests::headless_renderer();
@@ -1139,6 +1140,7 @@ fn a_question_offers_a_box_to_type_in_only_where_the_agent_takes_typed_text() {
         None,
         true,
         RequestSurface::Transcript,
+        None,
     );
     let renderer = crate::app::tests::headless_renderer();
     let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(520.0, 1000.0));

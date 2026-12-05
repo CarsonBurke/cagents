@@ -192,6 +192,8 @@ enum ActorCommand {
     },
     /// Boxed: rare, and several times the size of every other command.
     UpdateSource(Box<SourceUpdate>),
+    /// An answer given in the person's place; see [`crate::chat::ReviewedAnswer`].
+    Reviewed(Box<crate::chat::ReviewedAnswer>),
     Provider {
         run: Option<crate::model::RunId>,
         command: Command,
@@ -1673,6 +1675,21 @@ impl LocalHandle {
     pub(crate) fn decline_answer(&self, command: Command) -> Result<(), String> {
         self.submit_command(None, command, true)
             .map_err(String::from)
+    }
+
+    /// Answers in the person's place only while the exact request is still
+    /// pending, checked by the provider actor itself, in the same order as
+    /// the person's own answers.
+    pub(crate) fn answer_reviewed(
+        &self,
+        review: crate::chat::ReviewedAnswer,
+    ) -> Result<(), Rejection> {
+        if !review.is_consistent() {
+            return Err(Rejection::Refused(
+                "A reviewed answer must answer its own request".into(),
+            ));
+        }
+        self.submit_actor_command(ActorCommand::Reviewed(Box::new(review)))
     }
 
     fn submit_command(
@@ -4796,9 +4813,58 @@ impl Actor {
                 }
             );
             let mut written = None;
+            let mut review_note = None;
             let (run, command) = match command {
                 ActorCommand::RetainedProvider { .. } => {
                     unreachable!("retained inputs normalized above")
+                }
+                ActorCommand::Reviewed(review) => {
+                    let crate::chat::ReviewedAnswer {
+                        expected,
+                        answer,
+                        declines,
+                        note,
+                        expires_at_ms,
+                    } = *review;
+                    if crate::chat::now_ms().is_none_or(|now| now >= expires_at_ms) {
+                        let _ = refuse(crate::chat::REVIEW_LATE.into());
+                        continue;
+                    }
+                    // Checked here, in the order the actor takes answers, so
+                    // an answer the person gave first always wins.
+                    let pending = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .requests
+                        .contains(&expected);
+                    if !pending {
+                        let _ = refuse(crate::chat::REVIEW_SUPERSEDED.into());
+                        continue;
+                    }
+                    // The provider's reading of the answer is the one that
+                    // counts: the reviewer gives no lasting permission, and
+                    // its note says what the answer does.
+                    if let Some(Command::Answer { action, .. }) = &answer {
+                        if self.adapter.answer_lasts(&expected.id, action) {
+                            let _ = refuse(crate::chat::REVIEW_LASTING.into());
+                            continue;
+                        }
+                        if self.adapter.answer_declines(&expected.id, action) != declines {
+                            let _ = refuse(crate::chat::REVIEW_DECLINES_OTHERWISE.into());
+                            continue;
+                        }
+                    }
+                    match answer {
+                        Some(answer) => {
+                            review_note = Some(note);
+                            (None, answer)
+                        }
+                        None => {
+                            let _ = reply.send(self.record_note(note).map_err(Rejection::Refused));
+                            continue;
+                        }
+                    }
                 }
                 ActorCommand::PinnedLaunchDirectory(response) => {
                     let result = if let Some(holder) = self.native_holder.as_mut() {
@@ -5161,6 +5227,13 @@ impl Actor {
                         self.tracked_compaction = Some(request);
                     }
                     let result = self.step(step);
+                    // The note says who answered only once the answer went.
+                    if result.is_ok()
+                        && let Some(note) = review_note.take()
+                        && let Err(error) = self.record_note(note)
+                    {
+                        tracing::warn!(%error, "cannot note who answered a prompt");
+                    }
                     // Busy before the caller hears back, so whoever checks
                     // for an idle conversation next sees this turn.
                     let started = starts_turn && result.is_ok();
@@ -6095,6 +6168,20 @@ impl Actor {
     }
     fn apply(&mut self, event: Event) {
         self.apply_with_attention(event, None, false);
+    }
+    /// Adds an item the daemon wrote itself, such as who answered a prompt,
+    /// to the transcript: kept in the store, as the provider's items are, so
+    /// it outlives the resident window.
+    fn record_note(&mut self, item: super::Item) -> Result<(), String> {
+        let events = self
+            .store
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .apply(Event::Item(item))?;
+        for event in events {
+            self.apply_with_attention(event, None, true);
+        }
+        Ok(())
     }
     fn apply_with_attention(
         &mut self,

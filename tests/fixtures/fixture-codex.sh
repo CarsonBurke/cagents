@@ -10,6 +10,8 @@
 #   child-errors     codex-child-errors.py: subagent diagnostics and failed turns.
 #   terminal-escape  terminal-escape-codex.py: streamed terminal escapes.
 #   usage-resets     codex-usage-resets.py: invented reset inventory/consumes.
+#   permission-review codex-permission-review.py: a prompt that waits on a
+#                    command approval, and the Permission reviewer's verdicts.
 #
 # On a terminal, any of them runs codex-terminal.js instead, Codex's
 # interactive CLI as a terminal pane shows it.
@@ -57,8 +59,9 @@ case $peer in
     child-errors) script=codex-child-errors.py root=CAGENTS_CHILD_ERROR_FIXTURE_ROOT ;;
     terminal-escape) script=terminal-escape-codex.py root=CAGENTS_ESCAPE_FIXTURE_ROOT ;;
     usage-resets) script=codex-usage-resets.py root=CAGENTS_USAGE_RESETS_FIXTURE_ROOT ;;
+    permission-review) script=codex-permission-review.py root=CAGENTS_PERMISSION_REVIEW_FIXTURE_ROOT ;;
     *)
-        echo "codex: the fixture has no Codex peer; start the session with --codex tool-rows, child-errors, terminal-escape or usage-resets" >&2
+        echo "codex: the fixture has no Codex peer; start the session with --codex tool-rows, child-errors, terminal-escape, usage-resets or permission-review" >&2
         exit 127
         ;;
 esac

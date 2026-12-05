@@ -62,6 +62,7 @@ pub(super) use mailbox::{ClaimOutcome, ConversationClaim, MESSAGE_RUN_KEY, Messa
 mod native_actor;
 mod native_actor_retirement;
 mod pane_chat_starts;
+mod permission_review;
 pub(super) use native_actor::NativeActorEvent;
 pub(super) use native_actor_retirement::{NativeActorOwnership, NativeActorRetirement};
 pub(crate) use pane_chat_starts::Succession;

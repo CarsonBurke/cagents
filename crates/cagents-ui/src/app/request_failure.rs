@@ -21,6 +21,8 @@ pub(super) enum Activity {
     ViewCommands,
     ChangeCommands,
     RunCommands,
+    /// Turning the Permission reviewer on or off, or reading its decisions.
+    ReviewPermissions,
 }
 
 impl Activity {
@@ -78,6 +80,7 @@ impl Activity {
             Self::ViewCommands => "view saved commands",
             Self::ChangeCommands => "change saved commands",
             Self::RunCommands => "run saved commands",
+            Self::ReviewPermissions => "manage the Permission reviewer",
         }
     }
 
@@ -141,7 +144,8 @@ impl Failure {
                 | Activity::ControlBrowser
                 | Activity::ViewCommands
                 | Activity::ChangeCommands
-                | Activity::RunCommands => error.reason(),
+                | Activity::RunCommands
+                | Activity::ReviewPermissions => error.reason(),
                 _ => error.to_string(),
             };
             Self {

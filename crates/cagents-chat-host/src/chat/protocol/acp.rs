@@ -3549,6 +3549,18 @@ impl Adapter for Acp {
             })
     }
 
+    fn answer_lasts(&self, request_id: &str, action: &str) -> bool {
+        // An option remembered from now on, either way, by its kind.
+        self.permissions
+            .get(request_id)
+            .is_some_and(|permission| match &permission.asks {
+                Asks::Approval(options) => options
+                    .iter()
+                    .any(|(option, kind)| option == action && kind.ends_with("_always")),
+                Asks::Form { .. } => false,
+            })
+    }
+
     fn command_for_run(
         &mut self,
         run: crate::model::RunId,

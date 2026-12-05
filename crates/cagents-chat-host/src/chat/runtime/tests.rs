@@ -6362,6 +6362,164 @@ fn an_acp_agent_works_answers_stops_and_resumes_through_the_real_pipe() {
     assert!(handle.failure().is_none());
 }
 
+#[test]
+fn a_reviewed_answer_goes_only_to_the_request_it_read_and_notes_who_gave_it() {
+    use crate::permission_review::{Decision, NOTE_ID_PREFIX, Outcome, note};
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    prepare_python_provider_fixture(directory.path());
+    let agent = directory.path().join("fake-acp-agent");
+    std::fs::write(
+        &agent,
+        include_str!("../../../../../tests/fixtures/fake-acp-agent.py"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let launch = super::super::Launch {
+        provider: crate::agent::Provider::Omp,
+        recipe: crate::model::LaunchRecipe {
+            program: agent.to_string_lossy().into_owned(),
+            arguments: vec!["--model".into(), "gemini-3.8-flash".into()],
+            working_directory: directory.path().into(),
+            environment: BTreeMap::from([
+                (
+                    "HOME".into(),
+                    directory.path().to_string_lossy().into_owned(),
+                ),
+                (
+                    "FAKE_ACP_STATE".into(),
+                    directory
+                        .path()
+                        .join("state")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+            ]),
+            unset_environment: Default::default(),
+        },
+        session_id: None,
+        draft_model: None,
+    };
+    let (spec, mut adapter) =
+        super::super::protocol::acp::create(&super::super::protocol::acp::TEST_PROFILE, &launch)
+            .unwrap();
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
+    until(&handle, |snapshot| snapshot.ready);
+    handle
+        .command(Command::Prompt {
+            text: "Ask permission".into(),
+            attachments: Vec::new(),
+            mode: super::super::PromptMode::Send,
+        })
+        .unwrap();
+    let snapshot = until(&handle, |snapshot| {
+        snapshot.waiting && !snapshot.requests.is_empty()
+    });
+    let request = snapshot.requests[0].clone();
+    let decision = |reason: &str| Decision {
+        id: uuid::Uuid::new_v4(),
+        session: crate::model::TerminalId::new(),
+        request_id: request.id.clone(),
+        prompt: request.title.clone(),
+        outcome: Outcome::Approved,
+        action: Some("Proceed once".into()),
+        reason: reason.into(),
+        at_ms: 1,
+        reviewer: None,
+    };
+    let review = |expected: super::super::Request, reason: &str| crate::chat::ReviewedAnswer {
+        answer: Some(Command::Answer {
+            request_id: expected.id.clone(),
+            action: "proceed_once".into(),
+            answers: Vec::new(),
+        }),
+        expected,
+        declines: false,
+        note: note(&decision(reason)),
+        expires_at_ms: crate::chat::now_ms().unwrap() + 60_000,
+    };
+    let notes = |snapshot: &Snapshot| {
+        snapshot
+            .items
+            .iter()
+            .filter(|item| item.id.starts_with(NOTE_ID_PREFIX))
+            .count()
+    };
+
+    // The reviewer read a request that has since changed: refused, and the
+    // prompt still waits for the person.
+    let mut changed = request.clone();
+    changed.title = "Edit another file".into();
+    assert!(matches!(
+        handle.answer_reviewed(review(changed, "stale")),
+        Err(Rejection::Refused(reason)) if reason == crate::chat::REVIEW_SUPERSEDED
+    ));
+    // An answer to anything but its own request is refused outright.
+    let mut mismatched = review(request.clone(), "mismatched");
+    mismatched.answer = Some(Command::Answer {
+        request_id: "another".into(),
+        action: "proceed_once".into(),
+        answers: Vec::new(),
+    });
+    assert!(handle.answer_reviewed(mismatched).is_err());
+    // A lasting permission is the person's to give, whatever the reviewer
+    // chose.
+    let mut lasting = review(request.clone(), "lasting");
+    lasting.answer = Some(Command::Answer {
+        request_id: request.id.clone(),
+        action: "proceed_always".into(),
+        answers: Vec::new(),
+    });
+    assert!(matches!(
+        handle.answer_reviewed(lasting),
+        Err(Rejection::Refused(reason)) if reason == crate::chat::REVIEW_LASTING
+    ));
+    // A note that would call a refusal an approval is refused too.
+    let mut mislabeled = review(request.clone(), "mislabeled");
+    mislabeled.answer = Some(Command::Answer {
+        request_id: request.id.clone(),
+        action: "cancel".into(),
+        answers: Vec::new(),
+    });
+    assert!(matches!(
+        handle.answer_reviewed(mislabeled),
+        Err(Rejection::Refused(reason)) if reason == crate::chat::REVIEW_DECLINES_OTHERWISE
+    ));
+    // One its sender stopped waiting for is refused, whoever is asked.
+    let mut late = review(request.clone(), "late");
+    late.expires_at_ms = 1;
+    assert!(matches!(
+        handle.answer_reviewed(late),
+        Err(Rejection::Refused(reason)) if reason == crate::chat::REVIEW_LATE
+    ));
+    let snapshot = handle.snapshot(None).unwrap();
+    assert_eq!(snapshot.requests, std::slice::from_ref(&request));
+    assert_eq!(notes(&snapshot), 0);
+
+    // The request as read answers it, and the note joins the transcript.
+    handle
+        .answer_reviewed(review(request.clone(), "the task edits config"))
+        .unwrap();
+    let snapshot = until(&handle, |snapshot| {
+        !snapshot.busy && snapshot.requests.is_empty() && notes(snapshot) == 1
+    });
+    assert!(snapshot.items.iter().any(|item| matches!(
+        &item.content,
+        ItemContent::Delivery { summary, .. }
+            if summary == "Approved by Permission reviewer: the task edits config"
+    )));
+
+    // A second answer to the same request, as when the person answered
+    // first, is refused and adds nothing.
+    assert!(matches!(
+        handle.answer_reviewed(review(request.clone(), "again")),
+        Err(Rejection::Refused(reason)) if reason == crate::chat::REVIEW_SUPERSEDED
+    ));
+    assert_eq!(notes(&handle.snapshot(None).unwrap()), 1);
+}
+
 fn json_lines_spec(arguments: Vec<String>, program: &str) -> ProcessSpec {
     ProcessSpec {
         stdout_noise: None,
