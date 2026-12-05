@@ -765,6 +765,30 @@ it first, the app reads the item again before the store answers; the unit
 tests in `text_copy::tests` cover that order. The fault is absent from builds
 without the `development` feature, and contacts no provider.
 
+## An interrupted chat cache read
+
+Start a native-evidence session with the offline Claude fixture. Open a chat
+and its **Files changed** panel, then arm either refusal before choosing
+**Refresh files**, **More files**, or a file's edit history:
+
+```sh
+# Refuse a read as though the requesting view was hidden.
+scripts/native-evidence env touch '{fixture}/refuse-chat-cache-read-hidden'
+
+# On a separate attempt, refuse a read as though its attachment changed.
+scripts/native-evidence env touch '{fixture}/refuse-chat-cache-read-attachment-changed'
+```
+
+The development daemon consumes the marker on the next visible, attached
+cache read. A text copy can also consume it. Capture the notice with the chat
+still visible. Choose **Reload files**, **Reload more files**, or **Reload edits**
+to retry. The fixture leaves the cached data, visibility, and attachment in
+place.
+
+To give the offline chat a file to review, configure a successful `Edit` in
+the synthetic provider's `fixture-tools.jsonl` and send a prompt before opening
+the panel. [Scripted tool calls](chat-composer-fixture.md)
+
 ## A copy whose text is unavailable
 
 While `home/.config/fixture-text-copy-unavailable` exists, the same store

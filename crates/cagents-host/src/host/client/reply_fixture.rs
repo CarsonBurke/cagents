@@ -9,6 +9,17 @@ const DROP_RUN_NOW: &str = "drop-automation-run-now-reply";
 #[cfg(feature = "development")]
 const REFUSE_CLEAR_SCROLLBACK: &str = "refuse-clear-scrollback";
 
+const CACHE_READ_REFUSALS: [(&str, &str); 2] = [
+    (
+        "refuse-chat-cache-read-hidden",
+        crate::chat::failure::cache_read::HIDDEN,
+    ),
+    (
+        "refuse-chat-cache-read-attachment-changed",
+        crate::chat::failure::cache_read::ATTACHMENT_CHANGED,
+    ),
+];
+
 fn regular_file(path: &Path) -> bool {
     path.symlink_metadata()
         .is_ok_and(|metadata| metadata.is_file())
@@ -38,6 +49,14 @@ fn claim(marker: &Path) -> bool {
     fs::remove_file(marker).is_ok()
 }
 
+fn take_cache_read_refusal(marker: impl Fn(&str) -> Option<PathBuf>) -> Option<&'static str> {
+    CACHE_READ_REFUSALS.into_iter().find_map(|(name, reason)| {
+        marker(name)
+            .is_some_and(|marker| claim(&marker))
+            .then_some(reason)
+    })
+}
+
 #[cfg(feature = "development")]
 fn fixture_marker(name: &str) -> Option<PathBuf> {
     let fixture = std::env::var_os("CAGENTS_EVIDENCE_FIXTURE")?;
@@ -54,6 +73,11 @@ fn fixture_marker(name: &str) -> Option<PathBuf> {
 #[cfg(feature = "development")]
 pub(super) fn refuse_clear_scrollback() -> bool {
     fixture_marker(REFUSE_CLEAR_SCROLLBACK).is_some_and(|marker| claim(&marker))
+}
+
+#[cfg(feature = "development")]
+pub(in crate::host) fn refuse_chat_cache_read() -> Option<&'static str> {
+    take_cache_read_refusal(fixture_marker)
 }
 
 #[cfg(feature = "development")]
@@ -102,5 +126,37 @@ mod tests {
 
         std::os::unix::fs::symlink(task.join(".native-evidence"), &marker).unwrap();
         assert!(armed_marker(&fixture, &home, &runtime, DROP_RUN_NOW).is_none());
+    }
+
+    #[test]
+    fn cache_read_refusal_markers_each_refuse_one_read() {
+        use crate::chat::failure::cache_read;
+
+        let directory = tempfile::tempdir().unwrap();
+        let task = directory.path().canonicalize().unwrap();
+        let fixture = task.join("fixture");
+        let home = fixture.join("home");
+        let runtime = task.join("rt");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir(&runtime).unwrap();
+        fs::write(task.join(".native-evidence"), []).unwrap();
+        fs::write(task.join(".cagents-fixture-root"), []).unwrap();
+
+        let refusal =
+            || take_cache_read_refusal(|name| armed_marker(&fixture, &home, &runtime, name));
+        assert_eq!(refusal(), None);
+        for (name, expected) in [
+            ("refuse-chat-cache-read-hidden", cache_read::HIDDEN),
+            (
+                "refuse-chat-cache-read-attachment-changed",
+                cache_read::ATTACHMENT_CHANGED,
+            ),
+        ] {
+            let marker = fixture.join(name);
+            fs::write(&marker, []).unwrap();
+            assert_eq!(refusal(), Some(expected));
+            assert!(!marker.exists());
+            assert_eq!(refusal(), None);
+        }
     }
 }
