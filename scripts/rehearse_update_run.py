@@ -851,17 +851,18 @@ def selected_chat(root, slot, card_id, channel_id, expected, required_thread=Non
         proof = expected.get('proof')
         thread = launch.get('session_id')
         thread_source = database.name
-        # The 0.2.4 and 0.2.7 source builds, local builds of 0.2.7 included
-        # (main at 9b007edb25 still does it), can save a window copy before
-        # Codex names the thread. The shared pane must independently match
-        # daemon status for that exact card and channel before we fill the
-        # missing ID.
+        # A source build can save a window's Codex card before Codex names
+        # the thread and keep that copy: seen on 0.2.4, 0.2.6 and 0.2.7, and
+        # the code doing it predates v0.2.8 (#5607). The rehearsal does not
+        # test a shipped source's window cache, so for any source build the
+        # shared pane must independently match daemon status for that exact
+        # card and channel before we fill the missing ID. The build under
+        # test (no source_version) must save the thread in its own window.
         expected_thread = expected['launch'].get('session_id')
         codex = expected['launch'].get('provider') == 'Codex'
         if required_thread is not None and codex and expected_thread != required_thread:
             return None
-        release = source_version.split('+',1)[0] if source_version else None
-        if release in ('0.2.4', '0.2.7') and thread is None and codex and expected_thread:
+        if source_version and thread is None and codex and expected_thread:
             shared = shared_chat_descriptor(root,card_id,channel_id)
             if shared and records.as_printed(shared,expected)==expected:
                 thread = launch['session_id'] = expected_thread
