@@ -892,8 +892,9 @@ cagents permission-reviewer history --session SESSION_ID
 cagents permission-reviewer disable
 ```
 
-A session's prompt also offers **Turn off for this session**, which holds for
-the sessions that resume it. Only you can change these settings; an agent's
+While it is on, a waiting prompt says whether the reviewer is still deciding
+it or has left it for you, and offers **Turn off for this session**, which
+holds for the sessions that resume it. Only you can change these settings; an agent's
 request is refused.
 
 ## Saved commands

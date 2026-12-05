@@ -356,7 +356,11 @@ fn exercise_app(role: &str) {
 /// Starts the owning task for `operation`.
 fn start(app: &mut Cagents, operation: Operation) -> Task<Message> {
     match operation {
-        Operation::Automation => app.update_automation_ui(crate::automation_ui::Action::Refresh),
+        // Only the automations' own read: the pane's refresh also reads the
+        // Permission reviewer over a connection of its own.
+        Operation::Automation => {
+            app.apply_automation_ui(crate::automation_ui::Action::Refresh, None)
+        }
         Operation::Pin { .. } => {
             drop(app.update_work_ui(crate::work_ui::Action::Watched(
                 app.work_ui.pane(),

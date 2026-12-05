@@ -26,7 +26,7 @@ use std::{
 use uuid::Uuid;
 
 use self::{
-    ledger::{Claim, Key, Ledger, Turn},
+    ledger::{Claim, Key, Ledger, Settled, Turn},
     store::{Config, Store},
 };
 use super::{
@@ -319,13 +319,7 @@ impl Handle {
             reviewer: config.fresh_reviewer(now).cloned(),
             disabled_sessions: disabled_sessions(host, opt_outs)?,
             recent,
-            left: left
-                .into_iter()
-                .map(|settled| review::Left {
-                    session: settled.key.0,
-                    request_id: settled.key.1,
-                })
-                .collect(),
+            left: still_shown(host, left),
         })
     }
 
@@ -428,18 +422,9 @@ impl Handle {
         } else {
             let observed = work.ledger.observe(pending, withheld, now);
             self.keep_settled(&observed.settled, now);
-            for ((session, _), request) in observed.expired {
-                self.record(&Decision {
-                    id: Uuid::new_v4(),
-                    session,
-                    request_id: request.id.clone(),
-                    prompt: request.title.clone(),
-                    outcome: Outcome::TimedOut,
-                    action: None,
-                    reason: "No decision within a minute, so the prompt was left for you".into(),
-                    at_ms: now,
-                    reviewer: work.ledger.turn().map(|turn| turn.agent),
-                });
+            let reviewer = work.ledger.turn().map(|turn| turn.agent);
+            for (key, request) in observed.expired {
+                self.record(&timed_out(&key, &request, reviewer, now));
             }
         }
         if let Some(turn) = work.ledger.turn().cloned() {
@@ -722,8 +707,15 @@ impl Handle {
         }
         let mut decided = false;
         for (reference, key, expected) in &turn.prompts {
+            // Read again for each: sending the answers before it takes time.
+            let now = self::now().unwrap_or(now);
             match work.ledger.claim(key, expected, now) {
                 Claim::Current => self.keep_settled(&[(key.clone(), expected.clone())], now),
+                Claim::Late => {
+                    self.keep_settled(&[(key.clone(), expected.clone())], now);
+                    self.record(&timed_out(key, expected, Some(turn.agent), now));
+                    continue;
+                }
                 Claim::Expired => continue,
                 Claim::Gone => {
                     self.record(&superseded(key, expected, Some(turn.agent), now));
@@ -791,7 +783,7 @@ impl Handle {
         key: &Key,
         expected: &chat::Request,
         answer: Option<chat::Command>,
-        mut decision: Decision,
+        decision: Decision,
     ) -> Decision {
         let lineage = registry
             .lock()
@@ -869,14 +861,17 @@ impl Handle {
                 )
             }
             Err(chat::runtime::Rejection::Unacknowledged(error)) => {
-                // The session may have taken it all the same, and then shows
-                // its note; the history says it is unconfirmed.
+                // Its answer expired before the wait for the reply ended, so
+                // the session all but surely refused it: the prompt is the
+                // person's. Had it landed, its note says so.
                 tracing::warn!(%error, session = %key.0, "a Permission reviewer answer is unconfirmed");
-                decision.reason = format!(
-                    "{} (the session didn't confirm the answer in time)",
-                    decision.reason
-                );
-                decision
+                failed(
+                    key,
+                    expected,
+                    "The session didn't confirm the answer in time, so the prompt was left for you",
+                    decision.reviewer,
+                    decision.at_ms,
+                )
             }
             Err(error) => {
                 let error = String::from(error);
@@ -1012,6 +1007,53 @@ fn failed(
     now: u64,
 ) -> Decision {
     unanswered(key, request, Outcome::Failed, error, reviewer, now)
+}
+
+/// The settled prompts their sessions still show, unchanged: those the
+/// reviewer leaves for the person now. A prompt answered since, or another
+/// one that took its ID, is not among them.
+fn still_shown(host: &SharedHost, settled: Vec<Settled>) -> Vec<review::Left> {
+    let mut sessions: BTreeMap<TerminalId, Vec<Settled>> = BTreeMap::new();
+    for prompt in settled {
+        sessions.entry(prompt.key.0).or_default().push(prompt);
+    }
+    // Read the actors outside the host lock, as `scan` does.
+    let handles: Vec<_> = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        sessions
+            .keys()
+            .filter_map(|session| Some((*session, state.chats.get(session)?.handle.clone())))
+            .collect()
+    };
+    handles
+        .into_iter()
+        .flat_map(|(session, handle)| {
+            let shown = handle.requests();
+            sessions
+                .remove(&session)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(move |prompt| shown.contains(&prompt.request))
+                .map(move |prompt| review::Left {
+                    session,
+                    request_id: prompt.key.1,
+                })
+        })
+        .collect()
+}
+
+fn timed_out(key: &Key, request: &chat::Request, reviewer: Option<AgentId>, now: u64) -> Decision {
+    Decision {
+        id: Uuid::new_v4(),
+        session: key.0,
+        request_id: request.id.clone(),
+        prompt: request.title.clone(),
+        outcome: Outcome::TimedOut,
+        action: None,
+        reason: "No decision within a minute, so the prompt was left for you".into(),
+        at_ms: now,
+        reviewer,
+    }
 }
 
 fn superseded(key: &Key, request: &chat::Request, reviewer: Option<AgentId>, now: u64) -> Decision {

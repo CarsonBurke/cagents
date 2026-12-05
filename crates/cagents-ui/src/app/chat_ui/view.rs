@@ -9749,7 +9749,7 @@ fn permission_reviewer_view<'a>(
     use crate::permission_review_ui::PromptReview;
     let (note, switch, enabled) = match review {
         PromptReview::Answers => (
-            "Permission reviewer answers this if you don't within a minute",
+            "Permission reviewer is deciding this; after a minute it stays for you",
             "Turn off for this session",
             false,
         ),

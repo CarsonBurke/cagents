@@ -368,7 +368,9 @@ pub fn review_prompt(prompts: &[PromptContext]) -> String {
             chat::RequestKind::Consent => "form or consent request",
             chat::RequestKind::Plan => "plan to approve before the agent carries it out",
         };
-        let _ = write!(text, "Kind: {kind}\nTitle: {}\n", request.title);
+        // The agent writes the title and labels: kept to one line each, so
+        // none can pass for a section of this prompt.
+        let _ = write!(text, "Kind: {kind}\nTitle: {}\n", one_line(&request.title));
         if !request.description.trim().is_empty() {
             let _ = write!(text, "Details:\n{}\n", fenced(&request.description));
         }
@@ -378,16 +380,26 @@ pub fn review_prompt(prompts: &[PromptContext]) -> String {
             .iter()
             .filter(|action| may_choose(request, action))
         {
-            let _ = write!(text, "- `{}`: {}", action.id, action.label);
+            let _ = write!(
+                text,
+                "- `{}`: {}",
+                one_line(&action.id),
+                one_line(&action.label)
+            );
             if !action.description.is_empty() {
-                let _ = write!(text, " — {}", action.description);
+                let _ = write!(text, " — {}", one_line(&action.description));
             }
             text.push('\n');
         }
         for field in &request.fields {
-            let _ = write!(text, "Field `{}`: {}", field.id, field.label);
+            let _ = write!(
+                text,
+                "Field `{}`: {}",
+                one_line(&field.id),
+                one_line(&field.label)
+            );
             if !field.description.is_empty() {
-                let _ = write!(text, " — {}", field.description);
+                let _ = write!(text, " — {}", one_line(&field.description));
             }
             if field.secret {
                 text.push_str(" (secret: never fill in; defer instead)");
@@ -396,7 +408,9 @@ pub fn review_prompt(prompts: &[PromptContext]) -> String {
                 let choices: Vec<_> = field
                     .choices
                     .iter()
-                    .map(|choice| format!("`{}` ({})", choice.id, choice.label))
+                    .map(|choice| {
+                        format!("`{}` ({})", one_line(&choice.id), one_line(&choice.label))
+                    })
                     .collect();
                 let _ = write!(
                     text,

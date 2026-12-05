@@ -114,6 +114,32 @@ fn a_prompt_not_decided_within_the_window_stays_for_the_person() {
 }
 
 #[test]
+fn an_answer_whose_time_ran_out_while_others_were_sent_is_not_sent() {
+    let session = TerminalId::new();
+    let (first, second) = (request("r1", "Push"), request("r2", "Tag"));
+    let mut ledger = Ledger::default();
+    ledger.observe(
+        [(session, first.clone()), (session, second.clone())],
+        none(),
+        0,
+    );
+    let turn = start(&mut ledger, 0);
+    ledger.end_turn();
+    let (_, key, expected) = &turn.prompts[0];
+    assert_eq!(
+        ledger.claim(key, expected, ANSWER_WINDOW_MS - 1),
+        Claim::Current
+    );
+    // Sending the first answer took the rest of the window.
+    let (_, key, expected) = &turn.prompts[1];
+    assert_eq!(ledger.claim(key, expected, ANSWER_WINDOW_MS), Claim::Late);
+    assert_eq!(
+        ledger.claim(key, expected, ANSWER_WINDOW_MS),
+        Claim::Expired
+    );
+}
+
+#[test]
 fn a_prompt_left_for_the_person_stays_theirs_when_it_reappears() {
     let session = TerminalId::new();
     let prompt = request("r1", "Push");
