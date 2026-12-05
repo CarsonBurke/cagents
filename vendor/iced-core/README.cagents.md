@@ -90,6 +90,15 @@ covers it. Inline code uses it to keep its chip clear of the letters and
 punctuation beside it. It maps to cosmic-text's `Attrs::inline_padding`
 (`vendor/cosmic-text/LOCAL_CHANGES.md`).
 
+`Span::inline_box` lays a span out as one atomic box, a width in EM of the
+span's size, like a CSS inline replaced element (cagents#6610). The span's
+text keeps its glyphs and source ranges for hit testing, selection and Find,
+but never wraps inside and takes exactly that width, all of it in its first
+glyph's bounds. Inline math in chat draws its typeset formula over the box
+from `span_bounds` and keeps its LaTeX source as the span's invisible text.
+It maps to cosmic-text's `Attrs::inline_box` and takes part in `Span`
+equality, since it changes what is shaped.
+
 ```sh
 cargo test --manifest-path vendor/iced-core/Cargo.toml text::span_metrics_tests
 ```

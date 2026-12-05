@@ -18,7 +18,8 @@ The application regression compares native plain/rich paragraph bounds at narrow
 is shaped with. It takes the span's font size and line height from
 `Span::metrics` (`vendor/iced-core/README.cagents.md`), so a span with a
 relative size is shaped at that size on the paragraph's line height, and it
-converts `Span::inline_padding` to EM at the span's size.
+converts `Span::inline_padding` to EM at the span's size. `Span::inline_box`
+is already in EM and passes through as cosmic-text's `Attrs::inline_box`.
 `Paragraph::with_spans` and the app's own shaping for long paragraphs both use
 it, so they agree. Spans without these are shaped as upstream shapes them.
 

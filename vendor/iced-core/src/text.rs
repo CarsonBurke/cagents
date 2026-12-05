@@ -468,6 +468,19 @@ pub struct Span<'a, Link = (), Font = crate::Font> {
     ///
     /// [`padding`]: Self::padding
     pub inline_padding: f32,
+    /// The width, in EM of the [`Span`]'s font size, of the one atomic box
+    /// the [`Span`] is laid out as, like a CSS inline replaced element.
+    ///
+    /// Its text keeps its glyphs and source ranges, for hit testing and
+    /// selection, but never wraps inside and takes exactly this width, all
+    /// of it in the first glyph's bounds. The caller draws what fills the box
+    /// over [`Paragraph::span_bounds`] and usually makes the text invisible.
+    /// The box does not change the line's height; set [`line_height`] for
+    /// that.
+    ///
+    /// [`Paragraph::span_bounds`]: crate::text::Paragraph::span_bounds
+    /// [`line_height`]: Self::line_height
+    pub inline_box: Option<f32>,
     /// Whether the [`Span`] should be underlined or not.
     pub underline: bool,
     /// Whether the [`Span`] should be struck through or not.
@@ -647,6 +660,14 @@ impl<'a, Link, Font> Span<'a, Link, Font> {
         self
     }
 
+    /// Lays the [`Span`] out as one box `width` EM wide; see [`inline_box`].
+    ///
+    /// [`inline_box`]: Self::inline_box
+    pub fn inline_box(mut self, width: f32) -> Self {
+        self.inline_box = Some(width);
+        self
+    }
+
     /// Sets whether the [`Span`] should be underlined or not.
     pub fn underline(mut self, underline: bool) -> Self {
         self.underline = underline;
@@ -672,6 +693,7 @@ impl<'a, Link, Font> Span<'a, Link, Font> {
             highlight: self.highlight,
             padding: self.padding,
             inline_padding: self.inline_padding,
+            inline_box: self.inline_box,
             underline: self.underline,
             strikethrough: self.strikethrough,
         }
@@ -691,6 +713,7 @@ impl<Link, Font> Default for Span<'_, Link, Font> {
             highlight: None,
             padding: Padding::default(),
             inline_padding: 0.0,
+            inline_box: None,
             underline: false,
             strikethrough: false,
         }
@@ -710,6 +733,7 @@ impl<Link, Font: PartialEq> PartialEq for Span<'_, Link, Font> {
             && self.line_height == other.line_height
             && self.relative_size == other.relative_size
             && self.inline_padding == other.inline_padding
+            && self.inline_box == other.inline_box
             && self.font == other.font
             && self.color == other.color
     }
