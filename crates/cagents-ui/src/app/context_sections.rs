@@ -305,10 +305,10 @@ impl Cagents {
         let mut panes = Vec::with_capacity(6);
         let work = self.work_summary(card);
         if self.work_shown(card, &work) {
-            panes.push(self.work_pane(card, &work));
+            panes.push(self.work_pane(card, width, &work));
         }
         if self.mentions_shown(card, &work) {
-            panes.push(self.mentioned_pane(card, &work));
+            panes.push(self.mentioned_pane(card, width, &work));
         }
         panes.push(self.workspace_pane(card, width, work.scope.clone()));
         panes.extend(self.language_server_panes(card, width));
@@ -553,7 +553,7 @@ impl Cagents {
 
     /// `card`'s Work section, which [`Self::work_shown`] includes only once
     /// its conversation's list holds work.
-    fn work_pane(&self, card: CardId, work: &pull_request_ui::WorkSummary) -> Pane<'_> {
+    fn work_pane(&self, card: CardId, width: f32, work: &pull_request_ui::WorkSummary) -> Pane<'_> {
         let open = self.context_sections.is_open(Section::Work);
         let count = work.count;
         Pane {
@@ -566,7 +566,7 @@ impl Cagents {
             // Unfolding the shown work's details is asked for, so it makes
             // room for itself even where the rows after it then scroll.
             height: Height::Content {
-                content: work.height.content + 2.0 * pull_request_ui::WORK_LIST_PADDING,
+                content: work.height.content(width) + 2.0 * pull_request_ui::WORK_LIST_PADDING,
                 floor: list_height(WORK_ROWS)
                     + work.height.expanded
                     + 2.0 * pull_request_ui::WORK_LIST_PADDING,
@@ -577,7 +577,12 @@ impl Cagents {
 
     /// `card`'s Mentioned section, which [`Self::mentions_shown`] includes
     /// only once its conversation names pull requests.
-    fn mentioned_pane(&self, card: CardId, work: &pull_request_ui::WorkSummary) -> Pane<'_> {
+    fn mentioned_pane(
+        &self,
+        card: CardId,
+        width: f32,
+        work: &pull_request_ui::WorkSummary,
+    ) -> Pane<'_> {
         let open = self.context_sections.is_open(Section::Mentioned);
         let count = work.mentioned;
         Pane {
@@ -591,7 +596,8 @@ impl Cagents {
             )),
             controls: Vec::new(),
             height: Height::Content {
-                content: work.mentioned_height.content + 2.0 * pull_request_ui::WORK_LIST_PADDING,
+                content: work.mentioned_height.content(width)
+                    + 2.0 * pull_request_ui::WORK_LIST_PADDING,
                 floor: list_height(MENTIONED_ROWS)
                     + work.mentioned_height.expanded
                     + 2.0 * pull_request_ui::WORK_LIST_PADDING,

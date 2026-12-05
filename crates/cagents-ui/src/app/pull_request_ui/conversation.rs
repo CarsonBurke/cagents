@@ -820,18 +820,35 @@ pub(super) fn view<'a>(
 
 /// How tall [`view`] draws the list, and how much of that the shown work's
 /// expansion adds.
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub(crate) struct Height {
-    pub content: f32,
+    /// The rows', with the spacing between them and the expansion.
+    rows: f32,
+    /// Whether the list has rows, which space the note from them.
+    has_rows: bool,
     pub expanded: f32,
-    /// What the list's note may add to `content` in a narrow panel, where
-    /// each of its lines can wrap once.
-    pub wrap: f32,
+    /// The note's lines, which wrap to the width the list is drawn at.
+    note: Vec<String>,
+}
+
+impl Height {
+    /// How tall the list draws in a section `width` wide: its rows, and its
+    /// note with each line wrapped as the panel wraps it.
+    pub fn content(&self, width: f32) -> f32 {
+        if self.note.is_empty() {
+            return self.rows;
+        }
+        // The note's text runs between the list's gutters and its own inset.
+        let text = width - 2.0 * (list::GUTTER + list::INSET);
+        let lines: usize = self.note.iter().map(|line| wrapped_lines(line, text)).sum();
+        let between = if self.has_rows { ROW_SPACING } else { 0.0 };
+        self.rows + between + lines as f32 * list::CAPTION_LINE + 2.0 * NOTE_PADDING
+    }
 }
 
 /// The height [`view`] gives the same arguments, from the row heights it
-/// draws. Each note line is counted once in `content`, and once more in
-/// `wrap`, for the panel to make room for it if it wraps.
+/// draws. Its note is measured at the width it is drawn,
+/// [`Height::content`].
 pub(super) fn height(
     state: &State,
     choices: &Choices,
@@ -848,22 +865,65 @@ pub(super) fn height(
         .map_or(0.0, |rows| {
             ROW_SPACING + rows as f32 * design::DENSE_ROW_HEIGHT
         });
-    let mut heights: Vec<f32> = work.iter().map(row_height).collect();
-    let notes = if with_note {
-        state.list.as_deref().map_or(0, note_lines)
+    let heights = work.iter().map(row_height);
+    let between = work.len().saturating_sub(1) as f32 * ROW_SPACING;
+    let note = if with_note {
+        state.list.as_deref().map_or_else(Vec::new, note_lines)
     } else {
-        0
+        Vec::new()
     };
-    if notes > 0 {
-        heights.push(notes as f32 * list::CAPTION_LINE + 2.0 * NOTE_PADDING);
-    }
-    let rows: f32 = heights.iter().sum();
-    let between = heights.len().saturating_sub(1) as f32 * ROW_SPACING;
     Height {
-        content: rows + between + expanded,
+        rows: heights.sum::<f32>() + between + expanded,
+        has_rows: !work.is_empty(),
         expanded,
-        wrap: notes as f32 * list::CAPTION_LINE,
+        note,
     }
+}
+
+/// How many lines `line` takes, in the note's type, wrapped to `width`.
+///
+/// Shaped once per text and width, as a view asks on every frame.
+fn wrapped_lines(line: &str, width: f32) -> usize {
+    use cosmic::iced::{
+        Pixels, Size,
+        advanced::text::{self, Paragraph as _},
+    };
+    thread_local! {
+        static MEASURED: std::cell::RefCell<Vec<(String, u32, usize)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    /// A few notes, in the few inspectors on screen, at their widths.
+    const KEPT: usize = 8;
+    let width = width.max(1.0);
+    let key = width.to_bits();
+    if let Some(lines) = MEASURED.with_borrow(|measured| {
+        measured
+            .iter()
+            .find(|(text, at, _)| *at == key && text == line)
+            .map(|(_, _, lines)| *lines)
+    }) {
+        return lines;
+    }
+    let paragraph = <cosmic::Renderer as text::Renderer>::Paragraph::with_text(text::Text {
+        content: line,
+        bounds: Size::new(width, f32::INFINITY),
+        size: Pixels(design::TEXT_CAPTION),
+        line_height: text::LineHeight::Absolute(Pixels(list::CAPTION_LINE)),
+        font: cosmic::font::default(),
+        align_x: text::Alignment::Left,
+        align_y: cosmic::iced::alignment::Vertical::Top,
+        shaping: text::Shaping::default(),
+        wrapping: text::Wrapping::Word,
+        ellipsize: text::Ellipsize::None,
+    });
+    let lines = ((paragraph.min_bounds().height / list::CAPTION_LINE).round() as usize).max(1);
+    MEASURED.with_borrow_mut(|measured| {
+        if measured.len() == KEPT {
+            measured.remove(0);
+        }
+        measured.push((line.to_owned(), key, lines));
+    });
+    lines
 }
 
 /// Why the list may be incomplete or out of date, when it may be.
@@ -879,7 +939,7 @@ fn note<'a>(list: &ConversationPullRequests) -> Option<Element<'a, Action>> {
     let mut lines = Vec::new();
     if let Some(error) = &list.forge_error {
         lines.push(crate::interaction::tooltip(
-            line("GitHub could not be read; states may be out of date.".to_owned()),
+            line(FORGE_ERROR_NOTE.to_owned()),
             error.clone(),
         ));
     }
@@ -893,10 +953,18 @@ fn note<'a>(list: &ConversationPullRequests) -> Option<Element<'a, Action>> {
     })
 }
 
-/// How many lines [`note`] draws, unwrapped.
-fn note_lines(list: &ConversationPullRequests) -> usize {
-    usize::from(list.forge_error.is_some()) + usize::from(coverage_note(&list.transcript).is_some())
+/// The lines [`note`] draws, each of which may wrap.
+fn note_lines(list: &ConversationPullRequests) -> Vec<String> {
+    list.forge_error
+        .is_some()
+        .then(|| FORGE_ERROR_NOTE.to_owned())
+        .into_iter()
+        .chain(coverage_note(&list.transcript))
+        .collect()
 }
+
+/// The note's line while GitHub could not be read.
+const FORGE_ERROR_NOTE: &str = "GitHub could not be read; states may be out of date.";
 
 /// What the list says about how much of the conversation it was read from,
 /// when not all of it.
@@ -2487,13 +2555,91 @@ mod tests {
                     cosmic::iced::Size::new(280.0, 2000.0),
                 ),
             );
-            let height = height(&state, &choices, rows, shown, true);
+            // The section's width, with the list's gutters either side.
+            let height =
+                height(&state, &choices, rows, shown, true).content(280.0 + 2.0 * list::GUTTER);
             assert!(
-                (node.size().height - height.content).abs() < 0.5,
+                (node.size().height - height).abs() < 0.5,
                 "{key:?} chosen {chosen} in mentions {mentions}: laid out {} but reported {height:?}",
                 node.size().height,
             );
         }
+    }
+
+    /// The list's note wraps to the panel's width, and the height reported
+    /// for it is the wrapped height, so its last line is never clipped.
+    #[test]
+    fn a_wrapped_note_reports_its_wrapped_height() {
+        use cosmic::iced::advanced::{layout, widget::Tree};
+
+        let mut state = State::default();
+        let conversation = TerminalId::new();
+        state.retarget(Some(conversation));
+        let Watch::Listed { list, .. } =
+            listed(conversation, 1, vec![row(1, Relation::Created)], true)
+        else {
+            unreachable!()
+        };
+        state.update(
+            Watch::Listed {
+                conversation,
+                revision: 1,
+                list: Arc::new(ConversationPullRequests {
+                    transcript: TranscriptCoverage::Partial,
+                    forge_error: Some("GitHub is unreachable".into()),
+                    ..(*list).clone()
+                }),
+                first: true,
+            },
+            &Observations::default(),
+        );
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let choices = Choices::default();
+        let work = state.work(None, &|_| true);
+        let mut reported = Vec::new();
+        // A list of work and the note beneath it, and a note alone, as the
+        // Mentioned section shows it when there is no work.
+        for (rows, width) in [
+            (&work[..], 120.0),
+            (&work[..], 280.0),
+            (&work[..], 900.0),
+            (&[][..], 120.0),
+        ] {
+            let mut element = view(
+                CardId::new(),
+                &state,
+                &choices,
+                rows,
+                None,
+                true,
+                true,
+                &|_| true,
+                &|_, _| false,
+                &|_| None,
+            );
+            let mut tree = Tree::new(&element);
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(
+                    cosmic::iced::Size::ZERO,
+                    cosmic::iced::Size::new(width, 2000.0),
+                ),
+            );
+            let height =
+                height(&state, &choices, rows, None, true).content(width + 2.0 * list::GUTTER);
+            assert!(
+                (node.size().height - height).abs() < 0.5,
+                "{} rows {width} wide: laid out {} but reported {height}",
+                rows.len(),
+                node.size().height,
+            );
+            reported.push(height);
+        }
+        assert!(
+            reported[0] >= reported[2] + 2.0 * list::CAPTION_LINE,
+            "a narrow panel wraps both of the note's lines: {reported:?}"
+        );
     }
 
     /// Returning to a conversation shows the work chosen in it, not the

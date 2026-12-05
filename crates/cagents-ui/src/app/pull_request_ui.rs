@@ -894,23 +894,23 @@ mod tests {
         // are listed in their own section rather than counted with the work.
         assert!(!app.settings.show_mentioned_pull_requests);
         assert!(!app.tracks_mentions(chat));
-        let unexpanded = |height: conversation::Height| height.content - height.expanded;
+        let unexpanded = |height: &conversation::Height| height.content(400.0) - height.expanded;
         // Pull requests whose state is not read yet are named by their
         // number alone, in one line.
         let row = design::ROW_HEIGHT;
         let summary = app.work_summary(chat);
         assert_eq!((summary.count, summary.mentioned), (1, 0));
-        assert_eq!(unexpanded(summary.height), row);
+        assert_eq!(unexpanded(&summary.height), row);
         app.settings.show_mentioned_pull_requests = true;
         assert!(app.tracks_mentions(chat));
         let summary = app.work_summary(chat);
         assert_eq!((summary.count, summary.mentioned), (1, 1));
         assert_eq!(
-            unexpanded(summary.height),
+            unexpanded(&summary.height),
             row,
             "the work list is unchanged"
         );
-        assert_eq!(unexpanded(summary.mentioned_height), row);
+        assert_eq!(unexpanded(&summary.mentioned_height), row);
         assert_eq!(
             app.context_section_order(chat),
             [Section::Work, Section::Mentioned, Section::Workspace]
