@@ -462,6 +462,10 @@ mod tests {
         drop(original);
         assert!(validate_inherited(&inherited, &paths).is_ok());
         assert!(LeaseHandoff::try_acquire(&paths).unwrap().is_none());
+        // A sibling test that forks meanwhile holds its own copy of this
+        // description until exec, so release it as an owner does, by unlocking
+        // the description rather than only closing this descriptor.
+        inherited.unlock().unwrap();
         drop(inherited);
         assert!(LeaseHandoff::try_acquire(&paths).unwrap().is_some());
     }
