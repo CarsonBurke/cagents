@@ -11802,6 +11802,18 @@
         ]
       ]
     },
+    "cagents::permission_review::Left": {
+      "Struct": [
+        [
+          "session",
+          "Bytes"
+        ],
+        [
+          "request_id",
+          "Str"
+        ]
+      ]
+    },
     "cagents::permission_review::Outcome": {
       "Enum": [
         [
@@ -11975,6 +11987,14 @@
           {
             "Seq": {
               "Container": "cagents::permission_review::Decision"
+            }
+          }
+        ],
+        [
+          "left",
+          {
+            "Seq": {
+              "Container": "cagents::permission_review::Left"
             }
           }
         ]

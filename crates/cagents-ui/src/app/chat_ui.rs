@@ -2611,6 +2611,14 @@ fn copy_text(part: CopyPart, content: &ItemContent) -> Option<String> {
 }
 
 impl Runtime {
+    /// The IDs of the prompts the conversation waits on.
+    pub(super) fn waiting_requests(&self) -> impl Iterator<Item = &str> {
+        self.snapshot
+            .requests
+            .iter()
+            .map(|request| request.id.as_str())
+    }
+
     /// What a copy control hands the reader for `content`, as [`copy_text`]
     /// says it, except that a delivery's heading is the one its row shows,
     /// naming its sender by name rather than by the provider's ID.

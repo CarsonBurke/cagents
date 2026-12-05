@@ -17403,6 +17403,10 @@ impl Application for Cagents {
             part!("git", self.git_subscription()),
             part!("account", self.account_subscription()),
             part!("automation", self.automation_subscription()),
+            part!(
+                "permission reviewer",
+                self.permission_reviewer_subscription()
+            ),
             part!("work", self.work_subscription()),
             part!("candidates", self.candidates_subscription()),
             part!("device load", self.device_load_subscription()),

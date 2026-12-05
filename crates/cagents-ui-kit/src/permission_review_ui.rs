@@ -38,6 +38,39 @@ pub struct Effect {
     pub request: Request,
 }
 
+/// How the reviewer stands toward one session's prompts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionReview {
+    /// It isn't turned off for the session.
+    pub on: bool,
+    /// The IDs of the session's prompts it won't answer.
+    left: Vec<String>,
+}
+
+/// What a prompt says about the reviewer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptReview {
+    /// It answers the prompt unless the person does first.
+    Answers,
+    /// It won't answer this prompt: it left it for the person, didn't decide
+    /// it in time, or found it waiting when it was turned on.
+    Left,
+    /// It is turned off for the session.
+    Off,
+}
+
+impl SessionReview {
+    pub fn prompt(&self, request_id: &str) -> PromptReview {
+        if !self.on {
+            PromptReview::Off
+        } else if self.left.iter().any(|left| left == request_id) {
+            PromptReview::Left
+        } else {
+            PromptReview::Answers
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct State {
     status: Option<Status>,
@@ -99,11 +132,32 @@ impl State {
 
     /// Whether the reviewer answers `session`'s prompts: `None` while it is
     /// off, or not yet known, so the prompt says nothing about it.
-    pub fn reviews(&self, session: TerminalId) -> Option<bool> {
+    pub fn reviews(&self, session: TerminalId) -> Option<SessionReview> {
         self.status
             .as_ref()
             .filter(|status| status.enabled)
-            .map(|status| status.reviews(session))
+            .map(|status| SessionReview {
+                on: status.reviews(session),
+                left: status.left_in(session).map(str::to_owned).collect(),
+            })
+    }
+
+    /// Whether a prompt the reviewer may still answer is waiting in one of
+    /// `sessions`, given as each session and its prompts' IDs. Its status is
+    /// read again while one is, so the prompt says when it was left.
+    pub fn deciding<'a>(
+        &self,
+        sessions: impl IntoIterator<Item = (TerminalId, impl IntoIterator<Item = &'a str>)>,
+    ) -> bool {
+        let Some(status) = self.status.as_ref().filter(|status| status.enabled) else {
+            return false;
+        };
+        sessions.into_iter().any(|(session, prompts)| {
+            status.reviews(session)
+                && prompts
+                    .into_iter()
+                    .any(|prompt| !status.left_in(session).any(|left| left == prompt))
+        })
     }
 
     /// The reviewer's card at the top of the Automations pane.
@@ -198,7 +252,13 @@ mod tests {
             reviewer: None,
             disabled_sessions: disabled,
             recent: Vec::new(),
+            left: Vec::new(),
         }
+    }
+
+    /// What the prompt `P1` in `session` says.
+    fn answers(state: &State, session: TerminalId) -> Option<PromptReview> {
+        state.reviews(session).map(|review| review.prompt("P1"))
     }
 
     fn receive(state: &mut State, effect: &Effect, status: Status) {
@@ -218,9 +278,13 @@ mod tests {
         assert_eq!(state.reviews(session), None);
         let on = state.update(Action::Toggle(true)).unwrap();
         assert_eq!(on.request, Request::SetEnabled { enabled: true });
-        assert_eq!(state.reviews(session), Some(true), "shown at once");
+        assert_eq!(
+            answers(&state, session),
+            Some(PromptReview::Answers),
+            "shown at once"
+        );
         receive(&mut state, &on, status(true, vec![session]));
-        assert_eq!(state.reviews(session), Some(false));
+        assert_eq!(answers(&state, session), Some(PromptReview::Off));
     }
 
     #[test]
@@ -235,13 +299,45 @@ mod tests {
                 enabled: false,
             })
             .unwrap();
-        assert_eq!(state.reviews(session), Some(false));
+        assert_eq!(answers(&state, session), Some(PromptReview::Off));
         // The reply to the earlier read arrives late.
         receive(&mut state, &first, status(true, Vec::new()));
-        assert_eq!(state.reviews(session), Some(false));
+        assert_eq!(answers(&state, session), Some(PromptReview::Off));
         // A refresh waits for the change's own reply.
         assert!(state.update(Action::Refresh).is_none());
         receive(&mut state, &off, status(true, vec![session]));
-        assert_eq!(state.reviews(session), Some(false));
+        assert_eq!(answers(&state, session), Some(PromptReview::Off));
+    }
+
+    #[test]
+    fn a_prompt_it_left_says_so_and_is_no_longer_watched() {
+        let (session, other) = (TerminalId::new(), TerminalId::new());
+        let mut state = State::default();
+        let read = state.update(Action::Refresh).unwrap();
+        let mut on = status(true, Vec::new());
+        on.left.push(crate::permission_review::Left {
+            session,
+            request_id: "P1".into(),
+        });
+        receive(&mut state, &read, on);
+        let review = state.reviews(session).unwrap();
+        assert_eq!(review.prompt("P1"), PromptReview::Left);
+        assert_eq!(review.prompt("P2"), PromptReview::Answers);
+        assert_eq!(
+            state.reviews(other).unwrap().prompt("P1"),
+            PromptReview::Answers
+        );
+        // Only a prompt it may still answer keeps its status being read.
+        assert!(!state.deciding([(session, ["P1"])]));
+        assert!(state.deciding([(session, ["P1", "P2"])]));
+        assert!(state.deciding([(other, ["P1"])]));
+        let off = state
+            .update(Action::Session {
+                session: other,
+                enabled: false,
+            })
+            .unwrap();
+        receive(&mut state, &off, status(true, vec![other]));
+        assert!(!state.deciding([(other, ["P1"])]));
     }
 }

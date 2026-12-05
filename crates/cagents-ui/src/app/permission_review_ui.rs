@@ -34,7 +34,28 @@ impl Cagents {
     pub(super) fn permission_reviewer_for(
         &self,
         session: crate::model::TerminalId,
-    ) -> Option<bool> {
+    ) -> Option<crate::permission_review_ui::SessionReview> {
         self.permission_reviewer.reviews(session)
     }
+
+    /// Reads the reviewer's status again while an open conversation waits
+    /// on a prompt it may answer, so the prompt says when it was left for
+    /// the person, and the status stays current while it decides.
+    pub(super) fn permission_reviewer_subscription(&self) -> Subscription<Message> {
+        if !self.refresh_ui.focused {
+            return Subscription::none();
+        }
+        let waiting = self.cards.values().filter_map(|runtime| match runtime {
+            CardRuntime::Chat(runtime) => Some((runtime.session.id, runtime.waiting_requests())),
+            _ => None,
+        });
+        if !self.permission_reviewer.deciding(waiting) {
+            return Subscription::none();
+        }
+        cosmic::iced::time::every(REFRESH).map(|_| Message::PermissionReviewer(Action::Refresh))
+    }
 }
+
+/// How often a waiting prompt's reviewer status is read again: well within
+/// the minute the reviewer has to decide it.
+const REFRESH: Duration = Duration::from_secs(5);

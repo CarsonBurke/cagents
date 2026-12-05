@@ -89,12 +89,31 @@ pub struct Status {
     pub disabled_sessions: Vec<TerminalId>,
     /// The latest decisions, newest first.
     pub recent: Vec<Decision>,
+    /// The prompts it won't answer, which stay the person's: those it left
+    /// for them or didn't decide in time, and those already waiting when it
+    /// was turned on. Kept for a day after each was last seen.
+    pub left: Vec<Left>,
+}
+
+/// A prompt the reviewer won't answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Left {
+    pub session: TerminalId,
+    pub request_id: String,
 }
 
 impl Status {
     /// Whether the reviewer answers `session`'s prompts.
     pub fn reviews(&self, session: TerminalId) -> bool {
         self.enabled && !self.disabled_sessions.contains(&session)
+    }
+
+    /// The IDs of `session`'s prompts that it won't answer.
+    pub fn left_in(&self, session: TerminalId) -> impl Iterator<Item = &str> {
+        self.left
+            .iter()
+            .filter(move |left| left.session == session)
+            .map(|left| left.request_id.as_str())
     }
 }
 

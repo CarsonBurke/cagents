@@ -302,15 +302,16 @@ impl Handle {
     }
 
     fn status(&self, host: &SharedHost) -> Result<Status, String> {
-        let (config, opt_outs, recent) = {
+        let now = now()?;
+        let (config, opt_outs, recent, left) = {
             let store = self.store();
             (
                 store.config()?,
                 store.opt_outs()?,
                 store.history(None, review::RECENT)?,
+                store.settled(now)?,
             )
         };
-        let now = now()?;
         Ok(Status {
             enabled: config.enabled,
             provider: config.provider,
@@ -318,6 +319,13 @@ impl Handle {
             reviewer: config.fresh_reviewer(now).cloned(),
             disabled_sessions: disabled_sessions(host, opt_outs)?,
             recent,
+            left: left
+                .into_iter()
+                .map(|settled| review::Left {
+                    session: settled.key.0,
+                    request_id: settled.key.1,
+                })
+                .collect(),
         })
     }
 
