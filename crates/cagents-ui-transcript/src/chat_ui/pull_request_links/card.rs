@@ -242,6 +242,8 @@ pub struct PlacePane {
 pub(crate) struct Window {
     work: HashMap<Id, Arc<[Place]>>,
     polled: Vec<(Repository, u64)>,
+    /// Which of the window's states this is, for a [`Stamp`].
+    generation: u64,
 }
 
 impl Window {
@@ -268,7 +270,10 @@ impl Shared {
     }
 
     fn set(&self, window: Window) {
-        *self.0.lock().unwrap_or_else(|poison| poison.into_inner()) = Arc::new(window);
+        *self.0.lock().unwrap_or_else(|poison| poison.into_inner()) = Arc::new(Window {
+            generation: next_generation(),
+            ..window
+        });
     }
 
     /// Records when each repository was polled, unless that is unchanged.
@@ -278,6 +283,7 @@ impl Shared {
             self.set(Window {
                 work: current.work.clone(),
                 polled,
+                generation: 0,
             });
         }
     }
@@ -290,6 +296,7 @@ impl Shared {
             self.set(Window {
                 work,
                 polled: current.polled.clone(),
+                generation: 0,
             });
         }
     }
@@ -397,20 +404,27 @@ fn work(projects: &[SidebarProject]) -> HashMap<Id, Arc<[Place]>> {
 /// laid out with. It holds them weakly: the labels hold this handle, and the
 /// chat holds the labels.
 #[derive(Clone, Default)]
-pub struct Live(Arc<Mutex<Weak<Labels>>>);
+pub struct Live(Arc<Mutex<(Weak<Labels>, u64)>>);
 
 impl Live {
     /// The chat reads its links with `labels` from now on.
     pub fn publish(&self, labels: &Arc<Labels>) {
-        *self.0.lock().unwrap_or_else(|poison| poison.into_inner()) = Arc::downgrade(labels);
+        *self.0.lock().unwrap_or_else(|poison| poison.into_inner()) =
+            (Arc::downgrade(labels), next_generation());
     }
 
-    fn current(&self) -> Option<Arc<Labels>> {
-        self.0
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .upgrade()
+    /// The chat's labels, and which of them they are.
+    fn current(&self) -> (Option<Arc<Labels>>, u64) {
+        let current = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
+        (current.0.upgrade(), current.1)
     }
+}
+
+/// A number no earlier state was given, so a [`Stamp`] never mistakes a new
+/// state for one freed before it.
+fn next_generation() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 impl std::fmt::Debug for Live {
@@ -444,8 +458,8 @@ pub struct LinkTip {
 /// tell it is out of date without reading it again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stamp {
-    labels: usize,
-    window: usize,
+    labels: u64,
+    window: u64,
 }
 
 impl LinkTip {
@@ -475,21 +489,24 @@ impl LinkTip {
         &self.address
     }
 
+    /// The pull request it links to.
+    pub fn key(&self) -> &PullRequestKey {
+        &self.key
+    }
+
     /// What the card reads now.
     pub fn stamp(&self) -> Stamp {
-        let labels = self.live.current();
+        let (labels, generation) = self.live.current();
         Stamp {
-            labels: labels
-                .as_ref()
-                .map_or(0, |labels| Arc::as_ptr(labels) as usize),
-            window: labels.map_or(0, |labels| Arc::as_ptr(&labels.window.get()) as usize),
+            labels: generation,
+            window: labels.map_or(0, |labels| labels.window.get().generation),
         }
     }
 
     /// The card, from the chat's labels as they are now, or from what the
     /// label said where the chat has none.
     pub fn card(&self) -> Card {
-        match self.live.current() {
+        match self.live.current().0 {
             Some(labels) => labels.card(&self.key),
             None => Card {
                 title: self.title.clone(),

@@ -98,6 +98,22 @@ struct LinkCard {
     shows: Option<(pull_request_links::Stamp, u64)>,
 }
 
+impl LinkCard {
+    /// Builds the card's content again when what it reads, or the minute its
+    /// relative times count from, changed since it was built. Returns
+    /// whether it did, which changes the card's layout.
+    fn refresh(&mut self, now_ms: u64) -> bool {
+        let reads = (self.tip.stamp(), now_ms / 60_000);
+        if self.shows == Some(reads) {
+            return false;
+        }
+        self.card
+            .show(super::pull_request_card::view(&self.tip.card(), now_ms));
+        self.shows = Some(reads);
+        true
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// Paragraphs shaped synchronously on this thread, for frame measurements.
@@ -295,52 +311,64 @@ impl State {
                 let tip = self.inlines.as_ref()?.tip(span)?.clone();
                 Some((span, position, tip))
             });
+        // The same pull request, however often its message was laid out
+        // again since, as a streamed answer is.
+        let same = match (&self.link, &hovered) {
+            (Some(link), Some((.., tip))) => link.tip.key() == tip.key(),
+            _ => false,
+        };
+        let anchor = hovered
+            .as_ref()
+            .map(|(span, position, _)| self.anchor(*span, *position, line));
+        let mut shown = false;
         if let Some(link) = &mut self.link {
-            match &hovered {
-                Some((.., tip)) if Arc::ptr_eq(&link.tip, tip) => {
-                    link.card.pointer_returned();
-                    return false;
-                }
+            if let (true, Some((.., tip)), Some(anchor)) = (same, &hovered, anchor) {
+                link.card.pointer_returned();
+                link.tip = tip.clone();
+                link.anchor = anchor;
+            } else {
                 // A shown card stays a moment for the pointer crossing to
                 // it, even over another link, which opens its own card once
                 // this one has closed.
-                Some(_) if link.card.is_open(now) => {
-                    link.card.pointer_left(now);
-                    return false;
-                }
-                Some(_) => {}
-                None => {
-                    link.card.pointer_left(now);
-                    if !link.card.closes(now) {
-                        return false;
-                    }
-                }
+                link.card.pointer_left(now);
             }
+            if !link.card.closes(now) {
+                return false;
+            }
+            // Escape closed it: it stays closed while the pointer stays on
+            // its link.
+            if same && link.card.is_dismissed() {
+                return false;
+            }
+            shown = link.card.is_open(now) && !link.card.is_dismissed();
+            self.link = None;
         }
-        let shown = self.link.take().is_some_and(|link| link.card.is_open(now));
-        let Some((span, position, tip)) = hovered else {
-            return shown;
-        };
+        if let (Some((_, _, tip)), Some(anchor)) = (hovered, anchor) {
+            self.link = Some(LinkCard {
+                tip,
+                anchor,
+                card: crate::interaction::HoverCard::new(now),
+                shows: None,
+            });
+        }
+        shown
+    }
+
+    /// The bounds of the part of a link at `position` in `span`, in the
+    /// text's frame: the run of its line under the pointer.
+    fn anchor(&self, span: usize, position: Point, line: f32) -> Rectangle {
         let line = Rectangle::new(
             Point::new(position.x, position.y - line / 2.0),
             Size::new(1.0, line),
         );
-        let anchor = if self.flow.is_none() {
-            self.paragraph()
-                .span_bounds(span)
-                .into_iter()
-                .find(|bounds| bounds.y <= position.y && position.y < bounds.y + bounds.height)
-                .unwrap_or(line)
-        } else {
-            line
-        };
-        self.link = Some(LinkCard {
-            tip,
-            anchor,
-            card: crate::interaction::HoverCard::new(now),
-            shows: None,
-        });
-        shown
+        if self.flow.is_some() {
+            return line;
+        }
+        self.paragraph()
+            .span_bounds(span)
+            .into_iter()
+            .find(|bounds| bounds.y <= position.y && position.y < bounds.y + bounds.height)
+            .unwrap_or(line)
     }
 
     fn validate_selection(&mut self, plain: &str) {
@@ -1368,42 +1396,44 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
             | Event::Window(iced::window::Event::Unfocused) => {
                 state.pressed = matches!(event, Event::Mouse(mouse::Event::ButtonPressed(_)))
                     && cursor.is_over(layout.bounds());
-                // A press on the card is for one of its controls.
-                let on_card = matches!(event, Event::Mouse(mouse::Event::ButtonPressed(_)))
-                    && state
-                        .link
-                        .as_ref()
-                        .is_some_and(|link| link.card.holds_pointer());
-                if !on_card && state.link.take().is_some() {
+                // The card takes what lands on it, so this landed elsewhere.
+                if state.link.take().is_some() {
                     shell.request_redraw();
                 }
             }
             Event::Mouse(mouse::Event::ButtonReleased(_)) => state.pressed = false,
-            Event::Window(iced::window::Event::RedrawRequested(now)) => {
-                // Text that moves from under a still pointer, as a streamed
-                // answer scrolls, leaves its card behind as the pointer
-                // leaving it would.
-                if let Some(link) = &mut state.link {
-                    if !link.card.holds_pointer()
-                        && (!cursor.is_over(*viewport) || !cursor.is_over(layout.bounds()))
-                    {
-                        link.card.pointer_left(*now);
+            Event::Window(iced::window::Event::RedrawRequested(now)) if state.link.is_some() => {
+                // Text that moves under a still pointer, as a streamed
+                // answer scrolls, is followed as the pointer moving would be.
+                let position = cursor
+                    .position_in(layout.bounds())
+                    .filter(|_| !state.pressed && cursor.is_over(*viewport));
+                let line = iced::widget::text::LineHeight::default()
+                    .to_absolute(self.size)
+                    .0;
+                if state.hover(position, line, *now) {
+                    shell.request_redraw();
+                }
+                if let Some(link) = &mut state.link
+                    && link.card.is_open(*now)
+                    && !link.card.is_dismissed()
+                {
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |since| {
+                            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+                        });
+                    // Built here rather than where the card is drawn, and
+                    // laid out again with the window, so the card is never
+                    // drawn with another content's layout.
+                    if link.refresh(now_ms) {
+                        shell.invalidate_layout();
+                        shell.request_redraw();
                     }
-                    if link.card.closes(*now) {
-                        let shown = link.card.is_open(*now);
-                        state.link = None;
-                        // The pointer may rest on another link by now.
-                        let position = cursor
-                            .position_in(layout.bounds())
-                            .filter(|_| !state.pressed && cursor.is_over(*viewport));
-                        let line = iced::widget::text::LineHeight::default()
-                            .to_absolute(self.size)
-                            .0;
-                        state.hover(position, line, *now);
-                        if shown {
-                            shell.request_redraw();
-                        }
-                    }
+                    // Its relative times move on with the minute.
+                    shell.request_redraw_at(
+                        *now + std::time::Duration::from_millis(60_000 - now_ms % 60_000),
+                    );
                 }
                 if let Some(at) = state
                     .link
@@ -1525,24 +1555,9 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
     ) -> Option<iced::advanced::overlay::Element<'a, Message, cosmic::Theme, cosmic::Renderer>>
     {
         let link = tree.state.downcast_mut::<State>().link.as_mut()?;
-        let now = iced::time::Instant::now();
-        if !link.card.is_open(now) {
-            return None;
-        }
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |since| {
-                u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-            });
-        let shows = (link.tip.stamp(), now_ms / 60_000);
-        if link.shows != Some(shows) || !link.card.has_content() {
-            link.card
-                .show(super::pull_request_card::view(&link.tip.card(), now_ms));
-            link.shows = Some(shows);
-        }
         link.card.overlay(
             link.anchor + (layout.position() - Point::ORIGIN) + translation,
-            now,
+            iced::time::Instant::now(),
         )
     }
 }

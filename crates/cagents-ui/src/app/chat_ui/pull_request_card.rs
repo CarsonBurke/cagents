@@ -118,13 +118,10 @@ fn state_chip(state: Option<WorktreePullRequestState>) -> Element<'static, Messa
     let label = state.map_or("Pull request", WorktreePullRequestState::label);
     let chip = widget::row::with_children(vec![
         crate::ui_controls::pull_request_state_glyph(state, design::COMPACT_ICON_SIZE),
+        // Inked by the chip, in its state's tone.
         design::caption(label)
             .font(design::heading_font())
-            .class(theme::Text::Custom(move |theme| {
-                iced::widget::text::Style {
-                    color: Some(tone(theme)),
-                }
-            }))
+            .class(theme::Text::Default)
             .wrapping(iced::widget::text::Wrapping::None)
             .into(),
     ])
@@ -135,6 +132,7 @@ fn state_chip(state: Option<WorktreePullRequestState>) -> Element<'static, Messa
         .class(theme::Container::custom(move |theme| {
             let ink = tone(theme);
             widget::container::Style {
+                text_color: Some(ink),
                 background: Some(iced::Background::Color(iced::Color { a: 0.14, ..ink })),
                 border: iced::Border {
                     radius: design::RADIUS_S.into(),

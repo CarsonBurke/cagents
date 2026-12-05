@@ -7,8 +7,10 @@
 //! a little longer than a tooltip waits, and stays while the pointer is on
 //! the part or on the card. Crossing the gap between them, or briefly
 //! overshooting the card's edge, does not close it: it closes only once the
-//! pointer has been away from both for [`LEAVE_GRACE`]. Escape closes it from
-//! anywhere, and Tab reaches its controls.
+//! pointer has been away from both for [`LEAVE_GRACE`]. Escape closes it, as
+//! it would any layer above the window, and it stays closed while the pointer
+//! stays on the part. The card takes the presses and wheel turns over it, so
+//! nothing beneath it, such as the text it explains, reacts to them.
 //!
 //! The owner, the widget whose part it is, keeps the card in its state while
 //! the pointer is on the part: it tells the card when the pointer leaves the
@@ -89,6 +91,11 @@ impl<Message: 'static> HoverCard<Message> {
 
     pub fn has_content(&self) -> bool {
         self.content.is_some()
+    }
+
+    /// Whether Escape closed it.
+    pub fn is_dismissed(&self) -> bool {
+        self.dismissed
     }
 
     /// Whether the pointer is on the card, which a press there must not
@@ -244,6 +251,19 @@ impl<Message> overlay::Overlay<Message, Theme, Renderer> for CardOverlay<'_, Mes
             shell,
             &layout.bounds(),
         );
+        // What lands on the card is the card's, whether or not a control
+        // took it.
+        if matches!(
+            event,
+            Event::Mouse(
+                mouse::Event::ButtonPressed(_)
+                    | mouse::Event::ButtonReleased(_)
+                    | mouse::Event::WheelScrolled { .. }
+            )
+        ) && cursor.is_over(layout.bounds())
+        {
+            shell.capture_event();
+        }
     }
 
     fn mouse_interaction(
