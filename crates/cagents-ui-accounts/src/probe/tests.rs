@@ -302,6 +302,7 @@ fn a_codex_plan_report_can_be_verified_by_its_in_flight_forced_read() {
     };
     let snapshot = |plan: &str, at| UsageSnapshot {
         plan: Some(plan.into()),
+        codex_partial_observations: Default::default(),
         codex_plan_observed_at: Some(at),
         ..ok(at)
     };

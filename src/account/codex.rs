@@ -7,6 +7,8 @@
 //! window reported as a whole-number percentage used, a length in minutes and
 //! a reset in Unix seconds.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -101,6 +103,7 @@ pub fn parse_rate_limits(result: &Value, observed_at: u64) -> UsageSnapshot {
         ordinary_usage_allowed,
         observed_at,
         source: UsageSource::Probe,
+        codex_partial_observations: Default::default(),
         codex_plan_observed_at: plan.as_ref().map(|_| observed_at),
         plan,
         plan_display_name: None,
@@ -257,6 +260,22 @@ impl LimitsUpdate {
     }
 }
 
+/// The portions of a Codex reading that live notifications can update
+/// separately from the account verdict. A full probe starts a new reading.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartialObservations {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) windows: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    credits: Option<u64>,
+}
+
+impl PartialObservations {
+    pub(super) fn is_empty(&self) -> bool {
+        self.windows.is_empty() && self.credits.is_none()
+    }
+}
+
 /// Whether the named Codex plan supersedes the other observation. Plans
 /// restored from older caches have no known observation time.
 pub fn plan_is_newer(snapshot: &UsageSnapshot, observed_at: Option<u64>, now: u64) -> bool {
@@ -318,21 +337,35 @@ pub(super) fn merge_update(
         snapshot.plan = Some(plan);
         snapshot.codex_plan_observed_at = Some(observed_at);
     }
-    if !update.has_usage()
-        || snapshot.observed_at > observed_at
-            && snapshot.observed_at <= now.saturating_add(super::schedule::CLOCK_SLACK)
-    {
+    let latest = now.saturating_add(super::schedule::CLOCK_SLACK);
+    let supersedes = |seen| seen > observed_at && seen <= latest;
+    if supersedes(snapshot.observed_at) {
+        update.windows.clear();
+        update.limited = false;
+    }
+    let credits_at = snapshot
+        .codex_partial_observations
+        .credits
+        .unwrap_or(snapshot.observed_at);
+    if supersedes(credits_at) {
+        update.credits = None;
+    }
+    if !update.has_usage() {
         return false;
     }
 
-    let account_limits_changed = update.limited
-        || update
-            .windows
-            .iter()
-            .any(|window| window.key.starts_with("codex:"));
-    let eligibility_observed =
-        update.limited || (account_limits_changed && snapshot.ordinary_usage_allowed.is_none());
+    let mut account_limits_changed = update.limited;
+    let mut usage_changed = update.limited || update.credits.is_some();
     for window in update.windows {
+        if supersedes(snapshot.window_observed_at(&window)) {
+            continue;
+        }
+        account_limits_changed |= window.key.starts_with("codex:");
+        usage_changed = true;
+        snapshot
+            .codex_partial_observations
+            .windows
+            .insert(window.key.clone(), observed_at);
         match snapshot
             .windows
             .iter_mut()
@@ -344,8 +377,24 @@ pub(super) fn merge_update(
     }
     if let Some(credits) = update.credits {
         snapshot.credits = Some(credits);
+        snapshot.codex_partial_observations.credits = Some(observed_at);
     }
-    if eligibility_observed {
+    if !usage_changed {
+        return false;
+    }
+    if update.limited || (account_limits_changed && snapshot.ordinary_usage_allowed.is_none()) {
+        // A newer verdict does not re-observe windows the event left out.
+        for window in &snapshot.windows {
+            snapshot
+                .codex_partial_observations
+                .windows
+                .entry(window.key.clone())
+                .or_insert(snapshot.observed_at);
+        }
+        snapshot
+            .codex_partial_observations
+            .credits
+            .get_or_insert(snapshot.observed_at);
         snapshot.observed_at = observed_at;
     }
     snapshot.source = UsageSource::Live;
@@ -763,6 +812,71 @@ mod tests {
             None,
             "an update naming nothing states nothing"
         );
+    }
+
+    #[test]
+    fn partial_codex_updates_preserve_an_omitted_windows_reset() {
+        use super::super::{LiveReport, routing};
+
+        let probe = parse_rate_limits(
+            &json!({"rateLimits": {
+                "primary": {"usedPercent": 30, "resetsAt": 40},
+                "secondary": {"usedPercent": 99, "resetsAt": 15},
+            }}),
+            10_000,
+        );
+        let cached = serde_json::to_value(probe).unwrap();
+        assert!(cached.get("codex_partial_observations").is_none());
+        let mut usage: UsageSnapshot = serde_json::from_value(cached).unwrap();
+        let report =
+            |limits| LiveReport::CodexLimits(parse_update(&json!({"rateLimits": limits})).unwrap());
+
+        assert!(
+            report(json!({
+                "primary": {"usedPercent": 35, "resetsAt": 40}
+            }))
+            .apply(&mut usage, 20_000, 20_000)
+        );
+        assert_eq!(usage.observed_at, 20_000);
+        assert_eq!(usage.window_observed_at(&usage.windows[0]), 20_000);
+        assert_eq!(usage.window_observed_at(&usage.windows[1]), 10_000);
+        assert!(usage.window_has_reset(&usage.windows[1], 20_000));
+        assert!(!routing::available(&usage, 20_000));
+
+        let mut restored: UsageSnapshot =
+            serde_json::from_value(serde_json::to_value(&usage).unwrap()).unwrap();
+        assert!(restored.window_has_reset(&restored.windows[1], 20_000));
+        assert!(
+            report(json!({
+                "primary": {"usedPercent": 40, "resetsAt": 40},
+                "secondary": {"usedPercent": 5, "resetsAt": 80},
+            }))
+            .apply(&mut restored, 21_000, 21_000)
+        );
+        assert_eq!(restored.window_observed_at(&restored.windows[1]), 21_000);
+        assert!(!restored.window_has_reset(&restored.windows[1], 21_000));
+        assert!(routing::available(&restored, 21_000));
+    }
+
+    #[test]
+    fn codex_credit_order_is_independent_of_windows_and_rejections() {
+        let mut usage = parse_rate_limits(
+            &json!({"rateLimits": {"credits": {"hasCredits": false}}}),
+            10_000,
+        );
+        let report = |limits| parse_update(&json!({"rateLimits": limits})).unwrap();
+
+        let rejected = report(json!({"rateLimitReachedType": "primary"}));
+        assert!(merge_update(&mut usage, rejected, 30_000, 30_000));
+        let credits = report(json!({"credits": {"hasCredits": true}}));
+        assert!(merge_update(&mut usage, credits, 20_000, 30_000));
+        assert_eq!(usage.observed_at, 30_000);
+        assert_eq!(usage.ordinary_usage_allowed, Some(false));
+        assert!(usage.credits.as_ref().unwrap().enabled);
+
+        let older_credits = report(json!({"credits": {"hasCredits": false}}));
+        assert!(!merge_update(&mut usage, older_credits, 15_000, 30_000));
+        assert!(usage.credits.as_ref().unwrap().enabled);
     }
 
     #[test]

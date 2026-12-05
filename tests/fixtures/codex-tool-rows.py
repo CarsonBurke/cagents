@@ -46,6 +46,8 @@ With CODEX_HOME/fixture-adopted-idle present, the first attachment sees an
 active turn in history. The server then reports idle without a turn receipt.
 With CODEX_HOME/fixture-user-items present, each prompt and steer is reported
 as a userMessage item of its turn, as Codex reports them.
+With CODEX_HOME/fixture-rate-limits-update.json present, a normal turn also
+reports its contents as the params of an account/rateLimits/updated event.
 With CODEX_HOME/fixture-turn.json present, the thread takes its "name" and
 each prompt instead plays that file's "items", completed app-server items such
 as commandExecution and fileChange, then answers with its "answer" text, with
@@ -960,6 +962,10 @@ class Scenario:
                                        unnamed_child=(Path(codex_home) / "fixture-unnamed-child").is_file(),
                                        user=params.get("input", []) if echoes(codex_home) else None,
                                        script=script)
+            update = Path(codex_home) / "fixture-rate-limits-update.json"
+            if update.is_file():
+                after.insert(1, {"method": "account/rateLimits/updated",
+                                 "params": json.loads(update.read_text())})
             if (Path(codex_home) / "fixture-stale-idle").is_file():
                 pause_index = next(index for index, frame in enumerate(after) if "_sleep" in frame)
                 after.insert(pause_index, {"_stale_status": True, "method": "thread/status/changed",

@@ -1109,6 +1109,19 @@ impl UsageWindow {
     pub fn left(&self) -> f32 {
         (1.0 - self.used).clamp(0.0, 1.0)
     }
+
+    /// The reported reset in Unix milliseconds.
+    pub fn reset_ms(&self) -> Option<u64> {
+        self.resets_at
+            .and_then(|seconds| u64::try_from(seconds).ok())
+            .filter(|seconds| *seconds > 0)
+            .map(|seconds| seconds.saturating_mul(1_000))
+    }
+
+    pub fn reset_since(&self, observed_at: u64, now: u64) -> bool {
+        self.reset_ms()
+            .is_some_and(|reset| reset > observed_at && reset <= now)
+    }
 }
 
 /// An amount of money in a currency's minor units, `exponent` places below
@@ -1262,6 +1275,9 @@ pub struct UsageSnapshot {
     pub source: UsageSource,
     /// The plan the usage response named, where it named one.
     pub plan: Option<String>,
+    /// When partial Codex updates observed individual windows and credits.
+    #[serde(default, skip_serializing_if = "codex::PartialObservations::is_empty")]
+    pub codex_partial_observations: codex::PartialObservations,
     /// When Codex named this plan, independently of its usage figures.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_plan_observed_at: Option<u64>,
@@ -1291,11 +1307,25 @@ impl UsageSnapshot {
             observed_at,
             source: UsageSource::Probe,
             plan: None,
+            codex_partial_observations: Default::default(),
             codex_plan_observed_at: None,
             plan_display_name: None,
             rate_limit_tier: None,
             detail: Some(detail.into()),
         }
+    }
+
+    /// When the provider supplied this window's occupancy.
+    pub fn window_observed_at(&self, window: &UsageWindow) -> u64 {
+        self.codex_partial_observations
+            .windows
+            .get(&window.key)
+            .copied()
+            .unwrap_or(self.observed_at)
+    }
+
+    pub fn window_has_reset(&self, window: &UsageWindow, now: u64) -> bool {
+        window.reset_since(self.window_observed_at(window), now)
     }
 
     /// The window that decides when this account next runs out.
@@ -1795,6 +1825,7 @@ mod tests {
             observed_at: 0,
             source: UsageSource::Probe,
             plan: None,
+            codex_partial_observations: Default::default(),
             codex_plan_observed_at: None,
             plan_display_name: None,
             rate_limit_tier: None,
@@ -2531,6 +2562,7 @@ mod tests {
             observed_at,
             source: UsageSource::Probe,
             plan: Some("max".into()),
+            codex_partial_observations: Default::default(),
             codex_plan_observed_at: None,
             plan_display_name: None,
             rate_limit_tier: None,
