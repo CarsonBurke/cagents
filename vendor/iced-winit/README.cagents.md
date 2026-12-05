@@ -192,9 +192,10 @@ focus has moved to it, so no key typed meanwhile is lost. `platform_specific::po
 application whether the shell bound xdg_wm_base, and so can show popups at
 all. Remove this when the pinned dependency offers equivalent routing.
 
-The runner records when the application's `run_instance` future completes and
-then ignores further events. An event delivered between that completion and
-the event loop's own exit, as during shutdown, otherwise polled the finished
+The runner drops the application's `run_instance` future when it completes and
+then ignores further events, including those `process_event` delivers to
+itself while polling. An event delivered between that completion and the event
+loop's own exit, as during shutdown, otherwise polled the finished
 `async fn` again and aborted the process with "`async fn` resumed after
 completion" after the session had already been saved. Remove this backport
 when the pinned dependency fuses the instance future.
