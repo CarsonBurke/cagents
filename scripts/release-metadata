@@ -393,7 +393,7 @@ HEADINGS = {"feat": "New", "fix": "Fixed", "perf": "Faster"}
 # forbids deleting or moving them, so notes for the next release must not start
 # there. v0.2.5's Linux build ran Ghostty code compiled for the build host's CPU
 # and crashed with SIGILL on the draft job's runner.
-ABANDONED_TAGS = frozenset({"v0.2.5"})
+ABANDONED_TAGS = frozenset({"v0.2.5", "v0.2.7"})
 
 
 def previous_release(repository: Path, version: str, advertised_tags: str | None) -> str | None:
