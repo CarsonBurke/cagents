@@ -1037,7 +1037,13 @@ impl Handle {
         &self,
     ) -> Option<super::super::protocol::acp::antigravity::StartupPermissionPolicy> {
         match &self.0 {
-            Owner::Local(local) => local.0.antigravity_startup_policy.clone(),
+            Owner::Local(local) => local
+                .0
+                .provider_policy
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .antigravity_startup
+                .clone(),
             Owner::Remote(_) => None,
         }
     }
@@ -1056,10 +1062,18 @@ impl Handle {
         }
     }
     /// Launch-time restrictions on a local conversation's delegation, which
-    /// do not change with later account settings edits or provider mode events.
+    /// do not change with later account settings edits or provider mode
+    /// events, only when the provider restarts in a new permission mode.
     pub fn delegation_restriction(&self) -> Option<&'static str> {
         match &self.0 {
-            Owner::Local(local) => local.0.delegation_restriction,
+            Owner::Local(local) => {
+                local
+                    .0
+                    .provider_policy
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .delegation_restriction
+            }
             // Retained remote actors currently run only Claude.
             Owner::Remote(_) => None,
         }
