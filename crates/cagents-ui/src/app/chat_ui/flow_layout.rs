@@ -1441,6 +1441,7 @@ pub(super) fn paint(
     projection: &Projection,
     spans: &[Span<'static, markdown::Uri>],
     inlines: Option<&markdown::Inlines>,
+    room: f32,
     matches: &[std::ops::Range<usize>],
     selection: std::ops::Range<usize>,
     size: iced::Pixels,
@@ -1469,6 +1470,7 @@ pub(super) fn paint(
             );
         }
     });
+    let formulas = super::selectable_prose::formula_bytes(spans, inlines);
     for (ranges, color) in [
         (matches, design::accent_wash(theme)),
         (
@@ -1476,7 +1478,8 @@ pub(super) fn paint(
             design::selection_wash(theme),
         ),
     ] {
-        visit_range_bounds(projection, ranges, |bounds| {
+        let ranges = super::selectable_prose::whole_formulas(ranges, &formulas);
+        visit_range_bounds(projection, &ranges, |bounds| {
             renderer.fill_quad(
                 iced::advanced::renderer::Quad {
                     bounds: bounds + translation,
@@ -1543,6 +1546,19 @@ pub(super) fn paint(
                 *viewport,
             );
         });
+    }
+    if let Some(inlines) = inlines {
+        super::selectable_prose::draw_formulas(
+            renderer,
+            &projection.buffer,
+            spans,
+            inlines,
+            translation,
+            room,
+            size,
+            defaults.text_color,
+            *viewport,
+        );
     }
     renderer.fill_raw(graphics_text::Raw {
         buffer: Arc::downgrade(&projection.buffer),
@@ -2057,6 +2073,7 @@ fn projected_selection_and_find_keep_native_ligature_caret_regions() {
                 &projection,
                 &prepared.spans,
                 None,
+                f32::INFINITY,
                 if find { &ranges } else { &[] },
                 if find { 0..0 } else { start..end },
                 iced::Pixels(32.0),
@@ -2131,6 +2148,7 @@ fn projected_decorations_stay_above_selection_and_find() {
                 &projection,
                 &prepared.spans,
                 None,
+                f32::INFINITY,
                 if mode == 2 { &ranges } else { &[] },
                 if mode == 1 {
                     0..prepared.plain.len()
