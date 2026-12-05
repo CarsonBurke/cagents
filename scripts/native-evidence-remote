@@ -275,6 +275,17 @@ if [ "\$owner" = "\$(uname -n):\$task" ]; then
     echo "native-evidence-remote: this task directory is the host's own, so the host would overwrite and clean it; run scripts/native-evidence here without --remote" >&2
     exit 3
 fi
+# A client may disconnect before its host command stops. Keep the lock
+# outside the task so clean cannot remove a held lock.
+if [ "\${lock_task:-}" = true ]; then
+    lock_dir=\$HOME/.local/state/cev-locks
+    mkdir -p -- "\$lock_dir"
+    exec 9>>"\$lock_dir/\$name"
+    if ! flock -n 9; then
+        printf 'native-evidence-remote: task %s is still in use on the host; try again when that operation finishes\\n' "\$name" >&2
+        exit 1
+    fi
+fi
 # Only build takes a name, so a mistyped status or fetch leaves none taken.
 # The record is created exclusively: of two first builds, one gets it.
 if [ "\${claim:-}" = true ] && [ ! -e "\$owner_record" ] && [ ! -e "\$task" ]; then
@@ -303,10 +314,28 @@ evidence() {
     esac
     "\$tool/scripts/native-evidence" --task "\$task" "\$command" "\$@"
 }
+verify_build_revision() {
+    local side=\$1 expected=\$2 built
+    built=\$(sed -n '4p' "\$task/target-\$side/evidence-source" 2>/dev/null) || built=
+    if [ -z "\$expected" ] || [ "\$built" != "\$expected" ]; then
+        printf 'native-evidence-remote: %s revision on the host is %s; expected %s. Run build %s again.\\n' \
+            "\$side" "\${built:-unrecorded}" "\${expected:-a revision in the local sources.tsv}" "\$side" >&2
+        return 1
+    fi
+}
 PRELUDE
 )
+locked_prelude="lock_task=true
+$remote_prelude"
 
 mkdir -p -- "$task/shots"
+
+# The host gives a task one owner, identified by this machine and directory.
+# Hold its lock across the separate SSH transfers and local receipt update.
+lock_task() {
+    exec {task_lock}>>"$task/.operation.lock"
+    flock -n "$task_lock" || die "another build, pair, start or clean is using $task; try again when it finishes"
+}
 
 # A commit holding exactly what a checkout's working tree holds, tracked or
 # not, without touching its index, branch or files. A clean checkout is its HEAD.
@@ -369,7 +398,7 @@ sync_checkout() {
         git -C "$checkout" -c core.sshCommand="$ssh_command_line" push --quiet --force --no-verify "ssh://$host$repository" \
         "$commit:refs/native-evidence/$name/$role" ||
         die "could not copy $commit to $host:$repository"
-    on_host "$remote_prelude"'
+    on_host "$locked_prelude"'
         role=$1 commit=$2
         checkout=$repository/.worktrees/cev-$name-$role
         if [ -e "$checkout/.git" ]; then
@@ -385,10 +414,6 @@ sync_checkout() {
         fi
         printf "%s\n" "$checkout"
     ' "$role" "$commit"
-}
-
-sync_tool() {
-    tool_checkout=$(sync_checkout tool "$tool_source" "$tool_commit")
 }
 
 # What a checkout's working tree holds, as a Git tree.
@@ -457,16 +482,18 @@ build_in_checkout() {
 # earlier executables, or the other side's, are the basis for sending only
 # what differs.
 send_executables() {
-    local side=$1 directory=$2 answer remote_task executables=() bases=() base
-    answer=$(retry_transfer '124 255' 'executable upload preparation' read_on_host "$remote_prelude"'
+    local side=$1 directory=$2 answer upload executables=() bases=() base
+    answer=$(retry_transfer '124 255' 'executable upload preparation' read_on_host "$locked_prelude"'
         # Made a task first, which only native-evidence does.
         "$tool/scripts/native-evidence" --task "$task" status >/dev/null
-        printf "%s\n" "$task"
+        # An abandoned transfer may still be writing. Use a fresh destination.
+        rm -rf -- "$task/upload-$1."*
+        mktemp -d -- "$task/upload-$1.XXXXXXXX"
         for side in "$1" before after; do
             [ ! -d "$task/target-$side/dev-runtime" ] || printf "%s\n" "$task/target-$side/dev-runtime"
         done
     ' "$side") || die "could not prepare the task on $host"
-    remote_task=$(head -n 1 <<<"$answer")
+    upload=$(head -n 1 <<<"$answer")
     while IFS= read -r base; do
         [[ " ${bases[*]} " == *" --copy-dest=$base "* ]] || bases+=("--copy-dest=$base")
     done < <(tail -n +2 <<<"$answer")
@@ -480,9 +507,17 @@ send_executables() {
     executables+=("$task/upload/arguments")
     retry_transfer '10 12 30 35 124 255' 'executable upload' transfer \
         rsync --perms --compress --mkpath -e "$ssh_command_line" "${bases[@]}" \
-        -- "${executables[@]}" "$host:$remote_task/upload-$side/" ||
+        -- "${executables[@]}" "$host:$upload/" || {
+        discard_upload "$upload"
         die "could not send the executables to $host"
-    printf '%s\n' "$remote_task/upload-$side"
+    }
+    printf '%s\n' "$upload"
+}
+
+discard_upload() {
+    on_host "$locked_prelude"'
+        rm -rf -- "$1"
+    ' "$1" || :
 }
 
 receive_shots() {
@@ -539,15 +574,42 @@ app_settings() {
     [ -z "${WGPU_BACKEND+x}" ] || printf 'export WGPU_BACKEND=%q\n' "$WGPU_BACKEND"
 }
 
-# forward, with the caller's compiler settings, which a fresh login on HOST
-# would otherwise lack when it compiles a revision or the integrated lane.
-forward_compiling() {
-    on_host --long "$remote_prelude
+# A fresh login needs the caller's compiler settings when it compiles a
+# revision or the integrated lane. Verify the source before taking executables
+# and check the build receipt before recording the revision locally.
+build_on_host() {
+    on_host --long "$locked_prelude
 $(compiler_settings)"'
-        [ -x "$tool/scripts/native-evidence" ] ||
-            { echo "native-evidence-remote: nothing is built for this task on this host yet; run build first" >&2; exit 1; }
-        evidence "$@"
-    ' "$@"
+        command=$1 side=$2 checkout=$3 expected=$4
+        shift 4
+        if [ "$(git -C "$checkout" rev-parse HEAD)" != "$expected" ]; then
+            printf "native-evidence-remote: %s checkout on the host changed; run build %s again.\n" "$side" "$side" >&2
+            exit 1
+        fi
+        evidence "$command" "$side" "$checkout" "$@"
+        verify_build_revision "$side" "$expected"
+    ' build "$@"
+}
+
+recorded_revision() {
+    local side=$1
+    if [ -f "$task/sources.tsv" ]; then
+        awk -F '\t' -v side="$side" '$1 == side { print $NF; exit }' "$task/sources.tsv"
+    fi
+}
+
+cmd_start() {
+    local side=${1:-}
+    case $side in before | after) ;; *) die 'side must be before or after' 2 ;; esac
+    shift
+    on_host --long "$locked_prelude
+$(app_settings)"'
+        side=$1 expected=$2
+        shift 2
+        verify_build_revision "$side" "$expected"
+        # The detached session must not keep this lock after start returns.
+        evidence start "$side" "$@" 9>&-
+    ' "$side" "$(recorded_revision "$side")" "$@"
 }
 
 record_source() {
@@ -576,7 +638,7 @@ cmd_build() {
     # sent there; and not while a session runs from what would be rewritten.
     local running=0 prebuilt=false answer
     answer=$(retry_transfer '124 255' 'task ownership check' read_on_host "claim=true
-$remote_prelude"'
+$locked_prelude"'
         # Executables the sentinel here built of a main commit, which
         # native-evidence here takes instead of building.
         [ ! -f "$HOME/.local/state/cagents-main-sentinel/builds/$2/arguments" ] || echo prebuilt
@@ -601,31 +663,24 @@ $remote_prelude"'
         255) die "could not reach $host over ssh, or it lost the connection" 255 ;;
         *) exit "$running" ;;
     esac
-    sync_tool
-    local options=()
+    sync_checkout tool "$tool_source" "$tool_commit" >/dev/null
+    local upload= options=()
     # Built here and main's prebuilt executables are browserless; the
     # integrated and CEF lanes compile on HOST.
     if [ -d "$source" ] && [ "$prebuilt" = false ] && [ "${#build_options[@]}" -eq 0 ]; then
         build_in_checkout "$source_checkout" "$(git -C "$source_checkout" rev-parse "$source_commit^{tree}")"
-        options=(--executables "$(send_executables "$side" "$built_executables")")
+        upload=$(send_executables "$side" "$built_executables")
+        options=(--executables "$upload")
     fi
-    if [ -d "$source" ] && [ "$source_checkout" = "$(cd -- "$tool_source" && pwd -P)" ] &&
-        [ "$(git -C "$source_checkout" rev-parse "$source_commit^{tree}")" = "$(git -C "$source_checkout" rev-parse "$tool_commit^{tree}")" ]; then
-        # The tool's own checkout already holds this source.
-        checkout=$tool_checkout
-        source_commit=$tool_commit
-    else
-        checkout=$(sync_checkout "$side" "$source_checkout" "$source_commit")
-    fi
+    checkout=$(sync_checkout "$side" "$source_checkout" "$source_commit")
     if [ "$source_commit" != "$source_head" ]; then
         printf 'copied %s with its uncommitted changes as %s\n' "$source_checkout" "$source_commit"
     fi
     local built=0
-    forward_compiling build "$side" "$checkout" "${options[@]}" "${build_options[@]}" || built=$?
+    build_on_host "$side" "$checkout" "$source_commit" "${options[@]}" "${build_options[@]}" || built=$?
     if [ "$built" -ne 0 ]; then
         # What was sent for it is no use to the next build.
-        [ "${#options[@]}" -eq 0 ] || on_host "$remote_prelude"'
-            rm -rf -- "$task/upload-$1"' "$side" || :
+        [ -z "$upload" ] || discard_upload "$upload"
         exit "$built"
     fi
     record_source "$side"
@@ -635,7 +690,7 @@ $remote_prelude"'
 # checkouts, the refs that pinned their commits, and its task directory. The
 # screenshots here stay.
 cmd_clean() {
-    on_host "$remote_prelude"'
+    on_host "$locked_prelude"'
         if [ -x "$tool/scripts/native-evidence" ] && ! evidence stop >/dev/null; then
             echo "native-evidence-remote: the session did not stop, so nothing was removed" >&2
             exit 1
@@ -684,13 +739,14 @@ cmd_pair() {
     local side status=0
     for side in before after; do
         printf 'running %s on %s\n' "$side" "$host"
-        on_host --long "$remote_prelude"'
-            side=$1 body=$2
-            shift 2
+        on_host --long "$locked_prelude"'
+            side=$1 expected=$2 body=$3
+            shift 3
+            verify_build_revision "$side" "$expected"
             # A lost connection sends TERM; the session still stops.
             trap "evidence stop >/dev/null 2>&1 || :" EXIT
             trap "exit 143" TERM HUP
-            evidence start "$side" "$@"
+            evidence start "$side" "$@" 9>&-
             steps=$task/steps-$side.sh
             printf "%s\n" "$body" >"$steps"
             # Its own Bash, so -e holds in it; a failed step still stops the
@@ -698,14 +754,14 @@ cmd_pair() {
             export -f evidence
             export tool task
             status=0
-            SIDE=$side bash -euo pipefail "$steps" || status=$?
+            SIDE=$side bash -euo pipefail "$steps" 9>&- || status=$?
             trap - EXIT
             if ! stopped=$(evidence stop 2>&1); then
                 printf "%s\n" "$stopped" >&2
                 [ "$status" -ne 0 ] || status=1
             fi
             exit "$status"
-        ' "$side" "$(cat -- "$steps")" "${options[@]}" || status=$?
+        ' "$side" "$(recorded_revision "$side")" "$(cat -- "$steps")" "${options[@]}" || status=$?
         fetch_shots
         [ "$status" -eq 0 ] || die "the steps failed on the $side side (status $status); the shots taken so far are in $task/shots" "$status"
     done
@@ -713,9 +769,14 @@ cmd_pair() {
 }
 
 case $command in
+    pair | clean | build | start) lock_task ;;
+esac
+
+case $command in
     pair) cmd_pair "$@" ;;
     clean) cmd_clean ;;
     build) cmd_build "$@" ;;
+    start) cmd_start "$@" ;;
     shot)
         [ "$#" -ge 1 ] || die 'shot needs a name' 2
         # The host's native-evidence checks the name and any options.
@@ -742,7 +803,7 @@ case $command in
             :
         '
         ;;
-    start | relaunch | open-window | stop | status | cli | env | drive | nested | notification | save-seed | seed) forward "$command" "$@" ;;
+    relaunch | open-window | stop | status | cli | env | drive | nested | notification | save-seed | seed) forward "$command" "$@" ;;
     *) usage >&2; exit 2 ;;
 esac
 exit
