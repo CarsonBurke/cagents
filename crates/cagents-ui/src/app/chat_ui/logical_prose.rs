@@ -1474,8 +1474,7 @@ mod tests {
         assert_eq!(continuation, tail);
 
         let fenced = layout.fences[&1].add_opener(continuation);
-        let (markdown_source::Step::Append(source) | markdown_source::Step::Restart(source)) =
-            markdown_source::Source::default().advance(&fenced, false);
+        let source = markdown_source::rewrite(&fenced);
         assert!(matches!(
             markdown::Content::parse(&source).items(),
             [markdown::Item::CodeBlock { code: text, language: Some(language), .. }, markdown::Item::Paragraph(prose)]

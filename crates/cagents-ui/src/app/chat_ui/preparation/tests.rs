@@ -2474,14 +2474,7 @@ fn owned_parser_moves_across_thread_and_matches_whole_document() {
         "# Owned\n\n[ref]: https://example.com\n\n```rust\n{}\n```\n\n| a | b |\n| - | - |\n| [reference][ref] | 🦀 |\n",
         "let value = 42;\n".repeat(24_000)
     );
-    let expected = {
-        let mut source = markdown_source::Source::default();
-        match source.advance(&body, false) {
-            markdown_source::Step::Append(text) | markdown_source::Step::Restart(text) => {
-                markdown::Content::parse(&text)
-            }
-        }
-    };
+    let expected = markdown::Content::parse(&markdown_source::rewrite(&body));
     let parsed = std::thread::spawn(move || {
         let mut parsed = Parsed::default();
         parse_publication(

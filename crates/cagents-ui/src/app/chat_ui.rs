@@ -3384,15 +3384,12 @@ impl CachedItem {
                 self.markdown = restarted;
                 self.source = markdown_source::Source::default();
             }
-            match self.source.advance_append(body, growing) {
-                markdown_source::Step::Append(text) => self.markdown.push_str(&text),
-                markdown_source::Step::Restart(text) => {
-                    self.markdown = markdown::Content::parse_scoped(
-                        &text,
-                        self.markdown.labels().clone(),
-                        self.markdown.scope().clone(),
-                    );
-                }
+            if let Some(text) = self.source.advance_into(body, growing, &mut self.markdown) {
+                self.markdown = markdown::Content::parse_scoped(
+                    &text,
+                    self.markdown.labels().clone(),
+                    self.markdown.scope().clone(),
+                );
             }
         }
         // Snapshot the inline cache input once per cache change, including

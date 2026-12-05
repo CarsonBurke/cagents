@@ -85,10 +85,7 @@ impl Row {
         let (item, fence) = &self.candidate;
         let (body, ..) = text(item).expect("a Markdown row holds only text");
         let fenced = fence.map(|fence| fence.rewrite(body).0);
-        let normalized =
-            markdown_source::Source::default().advance(fenced.as_deref().unwrap_or(body), false);
-        let (markdown_source::Step::Append(text) | markdown_source::Step::Restart(text)) =
-            normalized;
+        let text = markdown_source::rewrite(fenced.as_deref().unwrap_or(body));
         markdown::ReferenceDefinitions::scan(&text)
     }
 }
