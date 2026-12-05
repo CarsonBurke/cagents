@@ -1,5 +1,5 @@
 //! Production probe/consume code against isolated provider peers only.
-use super::super::resets::ConsumeStatus;
+use super::super::resets::{ConsumeStatus, ResetActor, ResetAttemptResult, ResetScope};
 use super::*;
 use std::{os::unix::fs::PermissionsExt, process::Command as StdCommand};
 
@@ -155,7 +155,12 @@ for line in sys.stdin:
     drop(publication_lock);
     let first = first.await;
 
-    let Outcome::Answered { snapshot, .. } = first else {
+    let Outcome::Answered {
+        identity: Some(claude_reported),
+        snapshot,
+        ..
+    } = first
+    else {
         panic!("fake Claude usage read failed: {first:?}")
     };
     let published = cache
@@ -265,13 +270,25 @@ for line in sys.stdin:
         matches!(timed_out, Outcome::Failed(_)),
         "a held read lock must respect the explicit-refresh deadline"
     );
+    let session = crate::model::TerminalId::new();
+    let submitter = ResetActor {
+        lineage: crate::agent_execution::Lineage(session),
+        session: Some(session),
+    };
+    let logins = std::collections::BTreeMap::from([(claude.id(), &claude_reported)]);
+    let activity = || {
+        reset_activity(&logins)
+            .unwrap()
+            .remove(&claude.id())
+            .unwrap_or_default()
+    };
     let mut pending_reset = Box::pin(consume(
         claude.clone(),
         "cedar_ember/fable-fixture".into(),
         "claude-success".into(),
         claude_identity.clone(),
         cache.clone(),
-        None,
+        Some(submitter),
     ));
     assert!(
         tokio::time::timeout(Duration::from_millis(75), &mut pending_reset)
@@ -290,6 +307,15 @@ for line in sys.stdin:
         response.status,
         ConsumeStatus::Unconfirmed,
         "HTTP 200 can still be ambiguous: {response:?}"
+    );
+    let pending_activity = activity();
+    assert_eq!(pending_activity.len(), 1);
+    assert_eq!(pending_activity[0].actor, Some(submitter));
+    assert_eq!(pending_activity[0].result, ResetAttemptResult::Unconfirmed);
+    assert!(pending_activity[0].retry_with_same_key);
+    assert_eq!(
+        pending_activity[0].scopes,
+        [ResetScope::Model("Fable".into())]
     );
     let snapshot = response.snapshot.unwrap();
     assert_eq!(
@@ -338,6 +364,7 @@ for line in sys.stdin:
     )
     .await;
     assert_eq!(fresh.status, ConsumeStatus::Unavailable);
+    assert_eq!(activity(), pending_activity);
     assert_eq!(state(&root, "claude")["consume_count"], 1);
     std::fs::write(&marker, saved_marker).unwrap();
     let replay = consume(
@@ -354,6 +381,11 @@ for line in sys.stdin:
         ConsumeStatus::Reset,
         "the replay confirms the original reset was applied"
     );
+    let confirmed = activity();
+    assert_eq!(confirmed.len(), 1);
+    assert_eq!(confirmed[0].actor, Some(submitter));
+    assert_eq!(confirmed[0].result, ResetAttemptResult::Confirmed);
+    assert!(!confirmed[0].retry_with_same_key);
     assert_eq!(
         replay.message.as_deref(),
         Some("The original reset was already applied. Usage refreshed.")
@@ -398,6 +430,10 @@ for line in sys.stdin:
         2,
         "disconnect must not trigger an automatic retry"
     );
+    let next = activity();
+    assert_eq!(next.len(), 2);
+    assert_eq!(next[0].result, ResetAttemptResult::Unconfirmed);
+    assert_eq!(next[1], confirmed[0]);
     let response = consume(
         claude.clone(),
         "cedar_ember/fable-fixture".into(),
@@ -412,6 +448,9 @@ for line in sys.stdin:
         ConsumeStatus::Reset,
         "same original key/reset is replayed"
     );
+    let next = activity();
+    assert_eq!(next[0].actor, None);
+    assert_eq!(next[0].result, ResetAttemptResult::Confirmed);
     assert_eq!(state(&root, "claude")["consume_count"], 2);
     change_state(&root, "claude", |state| {
         state["mode"] = "success".into();
@@ -673,6 +712,13 @@ for line in sys.stdin:
             .iter()
             .all(|window| window.used == 0.0)
     );
+    let codex_logins = std::collections::BTreeMap::from([(codex.id(), &codex_reported)]);
+    let codex_activity = || {
+        reset_activity(&codex_logins)
+            .unwrap()
+            .remove(&codex.id())
+            .unwrap()
+    };
     change_state(&root, "codex", |state| state["mode"] = "disconnect".into());
     let response = consume(
         codex.clone(),
@@ -680,12 +726,13 @@ for line in sys.stdin:
         "codex-lost-reply".into(),
         codex_identity.clone(),
         cache.clone(),
-        None,
+        Some(submitter),
     )
     .await;
     assert_eq!(response.status, ConsumeStatus::Unconfirmed, "{response:?}");
     assert!(response.snapshot.is_some());
     assert_eq!(state(&root, "codex")["consume_count"], 2);
+    assert_eq!(codex_activity()[0].result, ResetAttemptResult::Unconfirmed);
     let response = consume(
         codex.clone(),
         two.into(),
@@ -697,6 +744,10 @@ for line in sys.stdin:
     .await;
     assert_eq!(response.status, ConsumeStatus::Reset, "{response:?}");
     assert_eq!(state(&root, "codex")["consume_count"], 2);
+    let audited = codex_activity();
+    assert_eq!(audited[0].result, ResetAttemptResult::Confirmed);
+    assert_eq!(audited[0].actor, Some(submitter));
+    assert_eq!(audited[0].scopes, [ResetScope::Account]);
     let response = consume(
         codex.clone(),
         two.into(),
@@ -717,7 +768,7 @@ for line in sys.stdin:
     )
     .await
     .unwrap();
-    assert_eq!(response, ConsumeStatus::NoCredit);
+    assert_eq!(response.status, ConsumeStatus::NoCredit);
     // Exercise the production transport's guard against the same shared
     // eligibility rules used before dispatch. Missing credit cannot spend.
     for (expected, eligible) in [
@@ -773,7 +824,7 @@ for line in sys.stdin:
         .await
         .unwrap();
         assert_eq!(
-            response,
+            response.status,
             if eligible {
                 ConsumeStatus::NoCredit
             } else {

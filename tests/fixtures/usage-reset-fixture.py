@@ -318,7 +318,7 @@ def consume_codex(home, params):
             prior = state["claims"][key]
             if prior["credit_id"] != credit_id:
                 raise ValueError("idempotency key belongs to another fixture credit")
-            return prior["response"], False
+            return {"outcome": "alreadyRedeemed"}, False
         if state["mode"] == "error":
             raise ValueError("fixture consume unavailable")
         inventory = state["limits"]["rateLimitResetCredits"]
@@ -333,7 +333,7 @@ def consume_codex(home, params):
         for window in ("primary", "secondary"):
             state["limits"]["rateLimits"][window]["usedPercent"] = 0
         response = {"outcome": "reset"}
-        state["claims"][key] = {"credit_id": credit_id, "response": response}
+        state["claims"][key] = {"credit_id": credit_id}
         return response, state["mode"] == "disconnect"
 
 
