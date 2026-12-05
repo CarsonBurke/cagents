@@ -131,14 +131,16 @@ fn legacy_omp_model_invocations_keep_the_terminal_and_idle_fallback() {
         json!({"type": "response", "command": "get_available_commands", "success": true,
         "data": {"commands": [
             {"name": "skill:review", "source": "skill"},
-            {"name": "review-template", "source": "file"},
             {"name": "model-extension", "source": "extension"}
         ]}}),
     );
 
+    // A legacy peer's bare ACK cannot attribute a slash command's turn, since
+    // the catalog may be stale; that path ends Interrupted, as in
+    // `stale_legacy_catalog_cannot_attach_an_independent_reply_to_a_run`.
+    // A prompt that starts with a path is not a command.
     for (index, (input, ack, late_ack)) in [
         ("/skill:review", json!({"agentInvoked": true}), false),
-        ("/review-template", json!({}), false),
         ("/tmp/log.txt summarize this", json!({}), false),
         ("/model-extension", json!({"agentInvoked": true}), true),
     ]

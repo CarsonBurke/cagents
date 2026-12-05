@@ -2942,7 +2942,11 @@ impl Adapter for Omp {
 fn slash_name(prompt: &str) -> Option<&str> {
     // OMP splits command arguments at the first literal space.
     let command = prompt.strip_prefix('/')?;
-    Some(command.split_once(' ').map_or(command, |(name, _)| name))
+    let name = command.split_once(' ').map_or(command, |(name, _)| name);
+    // OMP matches that whole word against command names, so a prompt that
+    // starts with a path such as `/tmp/log.txt` reaches the model as written.
+    // MCP prompt commands are named `server:prompt` and may contain a slash.
+    (!name.contains('/') || name.contains(':')).then_some(name)
 }
 
 fn has_diagnostic(reason: &str) -> bool {
@@ -8362,6 +8366,55 @@ mod tests {
         );
         adapter.receive(json!({"type":"agent_start"})).unwrap();
         assert!(adapter.execution.as_ref().is_some_and(Execution::capturing));
+    }
+
+    #[test]
+    fn legacy_managed_prompt_starting_with_a_path_is_not_a_slash_command() {
+        assert_eq!(slash_name("/tmp/log.txt summarize this"), None);
+        assert_eq!(
+            slash_name("/github:pr/review now"),
+            Some("github:pr/review")
+        );
+        assert_eq!(slash_name("/review files"), Some("review"));
+
+        // Before the catalog loads, a path prompt is admitted and its bare
+        // ACK leaves the turn attributable; a command name is still pending.
+        for (text, pending) in [("/tmp/log.txt summarize this", false), ("/fetch", true)] {
+            let mut adapter = Omp {
+                ready: true,
+                started: true,
+                session_id: Some("session".into()),
+                ..Omp::default()
+            };
+            if pending {
+                adapter
+                    .receive(json!({"type":"available_commands_update","commands":[]}))
+                    .unwrap();
+            }
+            let prompt = adapter
+                .command_for_run(
+                    RunId::new(),
+                    Command::Prompt {
+                        text: text.into(),
+                        attachments: vec![],
+                        mode: PromptMode::Send,
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                matches!(
+                    prompt.execution_capture,
+                    Some(ExecutionCapture::Provisional)
+                ),
+                pending,
+                "{text}"
+            );
+            assert_eq!(
+                adapter.execution.as_ref().unwrap().slash_receipt_pending,
+                pending,
+                "{text}"
+            );
+        }
     }
 
     #[test]
