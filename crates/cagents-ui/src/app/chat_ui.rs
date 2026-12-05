@@ -4181,6 +4181,9 @@ pub(super) struct Runtime {
     composer_actions_query: String,
     /// The permission mode plan mode replaced, which leaving it restores.
     mode_before_plan: Option<String>,
+    /// The mode chosen in the mode menu while the conversation takes it,
+    /// which new conversations of its provider start in once it does.
+    mode_to_remember: Option<String>,
     branch_picker: bool,
     changes: changes::State,
     /// Joins the parts of a long message back into one before presentation.
@@ -5926,6 +5929,7 @@ impl Runtime {
             composer_actions: false,
             composer_actions_query: String::new(),
             mode_before_plan: None,
+            mode_to_remember: None,
             branch_picker: false,
             changes: changes::State::default(),
             logical_prose: logical_prose::State::default(),
@@ -20781,6 +20785,20 @@ impl Cagents {
                     return Task::none();
                 };
                 let provider = runtime.session.launch.provider;
+                let mode = match &pending.choice {
+                    Some(commands::Choice::PermissionMode(mode))
+                        if runtime.mode_to_remember.as_ref() == Some(mode) =>
+                    {
+                        runtime.mode_to_remember.take()
+                    }
+                    _ => None,
+                };
+                let remember = match mode {
+                    Some(mode) if result.is_ok() => {
+                        self.remember_chat_permission_mode(provider, &mode)
+                    }
+                    _ => Task::none(),
+                };
                 if result.is_ok()
                     && let Some(commands::Choice::Model { model, reasoning }) =
                         pending.choice.clone()
@@ -20789,13 +20807,14 @@ impl Cagents {
                 }
                 if let Some(step) = pending.queued {
                     return Task::batch([
+                        remember,
                         self.queued_step_finished(target, step, pending.first_prompt, result),
                         self.next_chat_command(target),
                         self.resume_history_navigation(target),
                     ]);
                 }
                 let Some(runtime) = self.chat_runtime_mut(target) else {
-                    return Task::none();
+                    return remember;
                 };
                 let mut followups_sent = false;
                 let mut due = Task::none();
@@ -20863,6 +20882,7 @@ impl Cagents {
                                 self.persist();
                             }
                             return Task::batch([
+                                remember,
                                 snap,
                                 due,
                                 self.next_chat_command(target),
@@ -21000,6 +21020,7 @@ impl Cagents {
                 // acknowledgement. No later provider event is guaranteed to
                 // wake the follow-up again once the command releases it.
                 return Task::batch([
+                    remember,
                     due,
                     self.next_chat_command(target),
                     self.dispatch_queued(target),
@@ -21934,8 +21955,10 @@ impl Cagents {
                     return Task::none();
                 };
                 // Closed whether or not the choice is taken, so a refusal's
-                // note shows.
-                runtime.permission_picker = false;
+                // note shows. Only the mode menu chooses where new
+                // conversations start: the `+` menu's plan row enters plan
+                // mode or returns to the mode it replaced, no new choice.
+                let chosen = std::mem::take(&mut runtime.permission_picker);
                 runtime.composer_actions = false;
                 if !runtime
                     .snapshot
@@ -21994,17 +22017,19 @@ impl Cagents {
                     Arc::make_mut(&mut runtime.snapshot).permission_mode = Some(mode.clone());
                     let session = runtime.session.clone();
                     self.replace_chat_conversation(target.card, session);
-                    let remember = self.remember_chat_permission_mode(provider, &mode);
+                    let remember = if chosen {
+                        self.remember_chat_permission_mode(provider, &mode)
+                    } else {
+                        Task::none()
+                    };
                     // Skills found for the earlier launch are not accepted for
                     // this one, so a discovery under way would be dropped.
                     return Task::batch([self.load_draft_details(target), remember]);
                 }
-                let provider = runtime.session.launch.provider;
-                let remember = self.remember_chat_permission_mode(provider, &mode);
-                return Task::batch([
-                    self.chat_send(target, Command::SetPermissionMode { mode }, false),
-                    remember,
-                ]);
+                // A running conversation's choice is remembered once it takes
+                // it, as a mode its account refuses is no place to start.
+                runtime.mode_to_remember = chosen.then(|| mode.clone());
+                return self.chat_send(target, Command::SetPermissionMode { mode }, false);
             }
             Action::Field(target, request, field, value) => {
                 if let Some(runtime) = self.chat_runtime_mut(target)

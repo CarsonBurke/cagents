@@ -1,11 +1,33 @@
 //! A new conversation starts in the permission mode last chosen for its
 //! provider, as it starts on the model last chosen (#6600).
-use super::tests::{chat_runtime, draft_chat_for_provider, live_chat_for_provider};
+use super::tests::{chat_runtime, draft_chat_for_provider, live_chat_for_provider, settle};
 use super::*;
 
+/// Chooses `mode` in `card`'s mode menu.
 fn choose_mode(app: &mut Cagents, card: CardId, mode: &str) {
     let target = chat_runtime(app, card).target;
+    drop(app.update(Message::ChatUi(Action::PermissionPicker(target, true))));
+    assert!(chat_runtime(app, card).permission_picker);
     drop(app.update(Message::ChatUi(Action::PermissionMode(target, mode.into()))));
+}
+
+/// Presses the `+` menu's plan row, which enters plan mode or leaves it.
+fn toggle_plan(app: &mut Cagents, card: CardId) {
+    let action = chat_runtime(app, card).composer_row_action(ComposerRow::Plan);
+    drop(app.update(Message::ChatUi(action)));
+}
+
+/// A running Codex conversation in `mode`, offering Codex's modes.
+fn live_codex(app: &mut Cagents, session: &str, mode: &str) -> CardId {
+    let card = live_chat_for_provider(app, Provider::Codex, Some(session));
+    let target = chat_runtime(app, card).target;
+    let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
+    snapshot.ready = true;
+    snapshot.capabilities.permission_modes = ["readOnly", "workspaceWrite", "yolo"]
+        .map(String::from)
+        .to_vec();
+    snapshot.permission_mode = Some(mode.into());
+    card
 }
 
 /// The mode a draft's composer shows, and the mode its launch will start in.
@@ -54,18 +76,21 @@ fn a_mode_chosen_in_a_draft_starts_the_next_draft_of_its_provider_only() {
     assert_eq!(draft_mode(&app, latest), both("acceptEdits"));
 }
 
+/// A running conversation's choice counts once the conversation takes it;
+/// one it refuses, as its account may, is not where new ones start.
 #[test]
-fn a_mode_chosen_in_a_running_conversation_starts_new_drafts() {
+fn a_mode_a_running_conversation_takes_starts_new_drafts() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat_for_provider(&mut app, Provider::Codex, Some("remembered-mode"));
-    let target = chat_runtime(&app, card).target;
-    let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
-    snapshot.ready = true;
-    snapshot.capabilities.permission_modes = ["readOnly", "workspaceWrite", "yolo"]
-        .map(String::from)
-        .to_vec();
-    snapshot.permission_mode = Some("workspaceWrite".into());
+    let refused = live_codex(&mut app, "refused-mode", "workspaceWrite");
+    choose_mode(&mut app, refused, "readOnly");
+    assert_eq!(app.settings.chat_permission_mode(Provider::Codex), None);
+    settle(&mut app, refused, Err("not allowed by requirements".into()));
+    assert_eq!(app.settings.chat_permission_mode(Provider::Codex), None);
+
+    let card = live_codex(&mut app, "remembered-mode", "workspaceWrite");
     choose_mode(&mut app, card, "yolo");
+    assert_eq!(app.settings.chat_permission_mode(Provider::Codex), None);
+    settle(&mut app, card, Ok(()));
     assert_eq!(
         app.settings.chat_permission_mode(Provider::Codex),
         Some("yolo")
@@ -85,9 +110,9 @@ fn a_mode_chosen_in_a_running_conversation_starts_new_drafts() {
 }
 
 /// Plan mode is taken for one task; leaving it returns to the mode it
-/// replaced, so it is never where a new conversation starts.
+/// replaced, so neither is where a new conversation starts.
 #[test]
-fn plan_mode_is_not_remembered() {
+fn plan_mode_and_leaving_it_are_not_remembered() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let card = draft_chat_for_provider(&mut app, Provider::Claude);
     choose_mode(&mut app, card, "acceptEdits");
@@ -99,6 +124,30 @@ fn plan_mode_is_not_remembered() {
     );
     let next = draft_chat_for_provider(&mut app, Provider::Claude);
     assert_eq!(draft_mode(&app, next), both("acceptEdits"));
+
+    // A chat put in plan mode with no record of the mode it replaced, as
+    // the provider can, leaves it for the default without making that
+    // where new chats start.
+    toggle_plan(&mut app, next);
+    assert_eq!(draft_mode(&app, next), both(PLAN_MODE));
+    let target = chat_runtime(&app, next).target;
+    app.chat_runtime_mut(target).unwrap().mode_before_plan = None;
+    toggle_plan(&mut app, next);
+    assert_eq!(draft_mode(&app, next), both("manual"));
+    assert_eq!(
+        app.settings.chat_permission_mode(Provider::Claude),
+        Some("acceptEdits")
+    );
+
+    // A running chat's plan row is no choice either.
+    let live = live_codex(&mut app, "plan-row", "workspaceWrite");
+    let target = chat_runtime(&app, live).target;
+    drop(app.update(Message::ChatUi(Action::PermissionMode(
+        target,
+        "readOnly".into(),
+    ))));
+    settle(&mut app, live, Ok(()));
+    assert_eq!(app.settings.chat_permission_mode(Provider::Codex), None);
 }
 
 #[test]
@@ -160,19 +209,37 @@ fn a_draft_with_its_own_mode_keeps_it() {
     assert_eq!(draft_mode(&app, other), both("readOnly"));
 }
 
-/// The choice lives in the settings file, so it outlasts the window and
-/// reaches the others.
+/// The choice is saved with the settings, so it outlasts the window, and
+/// another window's choice reaches this one.
 #[test]
-fn a_remembered_mode_survives_a_restart() {
+fn a_remembered_mode_is_saved_and_shared() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = draft_chat_for_provider(&mut app, Provider::Claude);
-    choose_mode(&mut app, card, "dontAsk");
-
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("settings.toml");
+    app.settings_path = Some(path.clone());
+    app.settings_write_blocked = false;
+    let card = draft_chat_for_provider(&mut app, Provider::Claude);
+    let saves = app.settings_save_generation;
+    choose_mode(&mut app, card, "dontAsk");
+    assert_eq!(app.settings_save_generation, saves + 1, "choosing saves");
+    // Choosing it again changes nothing to save.
+    choose_mode(&mut app, card, "dontAsk");
+    assert_eq!(app.settings_save_generation, saves + 1);
+
     crate::settings::save(&path, &app.settings).unwrap();
     let mut restarted = crate::app::tests::context_inspector_test_app(false);
     restarted.settings = crate::settings::load(&path).unwrap();
     let next = draft_chat_for_provider(&mut restarted, Provider::Claude);
     assert_eq!(draft_mode(&restarted, next), both("dontAsk"));
+
+    // Another window chose for Codex; this one starts there too.
+    let mut shared = restarted.settings.clone();
+    shared.set_chat_permission_mode(Provider::Codex, "readOnly");
+    let generation = restarted.settings_ack_generation;
+    drop(restarted.update(Message::SharedPreferencesObserved {
+        generation,
+        settings: shared,
+    }));
+    let codex = draft_chat_for_provider(&mut restarted, Provider::Codex);
+    assert_eq!(draft_mode(&restarted, codex), both("readOnly"));
 }
