@@ -6436,6 +6436,7 @@ fn a_reviewed_answer_goes_only_to_the_request_it_read_and_notes_who_gave_it() {
             answers: Vec::new(),
         }),
         expected,
+        declines: false,
         note: note(&decision(reason)),
     };
     let notes = |snapshot: &Snapshot| {
@@ -6462,6 +6463,29 @@ fn a_reviewed_answer_goes_only_to_the_request_it_read_and_notes_who_gave_it() {
         answers: Vec::new(),
     });
     assert!(handle.answer_reviewed(mismatched).is_err());
+    // A lasting permission is the person's to give, whatever the reviewer
+    // chose.
+    let mut lasting = review(request.clone(), "lasting");
+    lasting.answer = Some(Command::Answer {
+        request_id: request.id.clone(),
+        action: "proceed_always".into(),
+        answers: Vec::new(),
+    });
+    assert!(matches!(
+        handle.answer_reviewed(lasting),
+        Err(Rejection::Refused(reason)) if reason == crate::chat::REVIEW_LASTING
+    ));
+    // A note that would call a refusal an approval is refused too.
+    let mut mislabeled = review(request.clone(), "mislabeled");
+    mislabeled.answer = Some(Command::Answer {
+        request_id: request.id.clone(),
+        action: "cancel".into(),
+        answers: Vec::new(),
+    });
+    assert!(matches!(
+        handle.answer_reviewed(mislabeled),
+        Err(Rejection::Refused(reason)) if reason == crate::chat::REVIEW_DECLINES_OTHERWISE
+    ));
     let snapshot = handle.snapshot(None).unwrap();
     assert_eq!(snapshot.requests, std::slice::from_ref(&request));
     assert_eq!(notes(&snapshot), 0);

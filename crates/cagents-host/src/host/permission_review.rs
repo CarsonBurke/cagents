@@ -15,7 +15,10 @@ mod store;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
-    sync::{Arc, Condvar, Mutex, Weak},
+    sync::{
+        Arc, Condvar, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::JoinHandle,
     time::Duration,
 };
@@ -55,8 +58,10 @@ pub(super) fn start(host: &SharedHost) -> Result<Reviewer, String> {
     let directories =
         crate::instance::project_dirs().ok_or("The application data directory is unavailable")?;
     let store = Store::open(&directories.data_dir().join(FILE_NAME))?;
+    let enabled = store.config()?.enabled;
     let handle = Handle(Arc::new(Inner {
         host: Arc::downgrade(host),
+        enabled: AtomicBool::new(enabled),
         store: Mutex::new(store),
         wake: Wake::default(),
         work: Mutex::default(),
@@ -76,13 +81,14 @@ pub(super) fn start(host: &SharedHost) -> Result<Reviewer, String> {
 }
 
 /// Tells the reviewer a session's prompts or activity may have changed.
+/// Nothing while it is off: it has nothing to watch.
 pub(super) fn wake(host: &SharedHost) {
     let handle = host
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .permission_reviewer
         .clone();
-    if let Some(handle) = handle {
+    if let Some(handle) = handle.filter(|handle| handle.0.enabled.load(Ordering::Acquire)) {
         handle.wake();
     }
 }
@@ -163,6 +169,9 @@ impl Wake {
 
 struct Inner {
     host: Weak<HostLock>,
+    /// Whether the person has it on, as last stored; lets a wake while it
+    /// is off cost nothing.
+    enabled: AtomicBool,
     store: Mutex<Store>,
     wake: Wake,
     work: Mutex<Work>,
@@ -171,6 +180,9 @@ struct Inner {
 #[derive(Default)]
 struct Work {
     ledger: Ledger,
+    /// Whether it watched the sessions at its last look. A look that finds
+    /// it newly on settles what already waits, which stays the person's.
+    armed: bool,
     /// Providers that could not run a reviewer, until when they are passed
     /// over for another.
     failed_providers: BTreeMap<Provider, u64>,
@@ -178,12 +190,6 @@ struct Work {
 
 #[derive(Clone)]
 pub(in crate::host) struct Handle(Arc<Inner>);
-
-/// A prompt a session waits on, with what the reviewer is told about it.
-struct Pending {
-    session: TerminalId,
-    request: chat::Request,
-}
 
 /// What the host knows about a session with prompts, read under its lock.
 struct Candidate {
@@ -232,6 +238,7 @@ impl Handle {
                 self.store()
                     .update_config(|config| config.enabled = enabled)
                     .map_err(invalid)?;
+                self.0.enabled.store(enabled, Ordering::Release);
             }
             Request::SetSession { session, enabled } => {
                 // Keyed by the session's lineage, so the choice holds for the
@@ -306,6 +313,18 @@ impl Handle {
     }
 
     fn run(&self) {
+        match now().and_then(|now| self.store().settled(now)) {
+            Ok(settled) => self
+                .0
+                .work
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .ledger
+                .restore(settled),
+            Err(error) => {
+                tracing::warn!(%error, "the Permission reviewer cannot read the prompts it settled");
+            }
+        }
         loop {
             let Some(observed) = self.0.wake.generation() else {
                 return;
@@ -355,34 +374,48 @@ impl Handle {
             let store = self.store();
             (store.config()?, store.opt_outs()?)
         };
+        self.0.enabled.store(config.enabled, Ordering::Release);
         let mut work = self.0.work.lock().unwrap_or_else(|p| p.into_inner());
         if !config.enabled {
-            if let Some(turn) = work.ledger.clear() {
-                self.cancel(host, &registry, &turn);
+            if work.armed {
+                work.armed = false;
+                if let Some(turn) = work.ledger.clear() {
+                    self.withdraw(&turn, now);
+                }
             }
+            // Off, it keeps no reviewer, even one kept from before a restart.
             if let Some(reviewer) = config.reviewer {
                 self.retire(host, &registry, reviewer.agent);
             }
-            return Ok(None);
+            let retiring = self.close_retiring(host, &registry)?;
+            return Ok(retiring.then_some(IDLE_RECHECK));
         }
-        let pending = scan(host, &registry, &opt_outs)?;
-        for ((session, _), request) in work.ledger.observe(
-            pending
-                .into_iter()
-                .map(|pending| (pending.session, pending.request)),
-            now,
-        ) {
-            self.record(&Decision {
-                id: Uuid::new_v4(),
-                session,
-                request_id: request.id.clone(),
-                prompt: request.title.clone(),
-                outcome: Outcome::TimedOut,
-                action: None,
-                reason: "No decision within a minute, so the prompt was left for you".into(),
-                at_ms: now,
-                reviewer: work.ledger.turn().map(|turn| turn.agent),
-            });
+        let (pending, withheld) = scan(host, &registry, &opt_outs)?;
+        if !work.armed {
+            // Whatever already waits when it is turned on, or when the
+            // daemon starts, is the person's: the reviewer only answers
+            // prompts that arrive while it watches.
+            work.armed = true;
+            let settled = work
+                .ledger
+                .settle_all(pending.into_iter().chain(withheld), now);
+            self.keep_settled(&settled, now);
+        } else {
+            let observed = work.ledger.observe(pending, withheld, now);
+            self.keep_settled(&observed.settled, now);
+            for ((session, _), request) in observed.expired {
+                self.record(&Decision {
+                    id: Uuid::new_v4(),
+                    session,
+                    request_id: request.id.clone(),
+                    prompt: request.title.clone(),
+                    outcome: Outcome::TimedOut,
+                    action: None,
+                    reason: "No decision within a minute, so the prompt was left for you".into(),
+                    at_ms: now,
+                    reviewer: work.ledger.turn().map(|turn| turn.agent),
+                });
+            }
         }
         if let Some(turn) = work.ledger.turn().cloned() {
             let run = registry
@@ -393,13 +426,16 @@ impl Handle {
                 work.ledger.end_turn();
                 self.finish(host, &registry, &mut work, &turn, &run, now);
             } else if !work.ledger.turn_is_live() {
-                // Every prompt it was deciding was answered or left for the
-                // person; its answer could no longer be used.
+                // Every prompt it was deciding was answered, or left for the
+                // person; its answer could no longer be used. Closing the
+                // reviewer stops the turn, and the next prompt gets a fresh
+                // one at once.
                 work.ledger.end_turn();
-                self.cancel(host, &registry, &turn);
+                self.abandon(&mut work, &turn, now);
+                self.retire(host, &registry, turn.agent);
             }
         }
-        // Re-read: finishing a turn renews the reviewer.
+        // Re-read: finishing a turn renews or retires the reviewer.
         let config = self.store().config()?;
         if work.ledger.turn().is_none()
             && let Some(reviewer) = &config.reviewer
@@ -407,15 +443,19 @@ impl Handle {
         {
             self.retire(host, &registry, reviewer.agent);
         }
+        let retiring = self.close_retiring(host, &registry)?;
         if work.ledger.turn().is_none() {
             let due = work.ledger.due(now);
             if !due.is_empty() {
+                let config = self.store().config()?;
                 match self.begin(host, &registry, &config, &mut work, due.clone(), now) {
-                    Ok(turn) => work.ledger.begin(turn),
+                    Ok(Some(turn)) => work.ledger.begin(turn),
+                    Ok(None) => {}
                     Err(error) => {
                         tracing::warn!(%error, "the Permission reviewer could not start");
                         for (key, request) in due {
-                            if work.ledger.claim(&key, &request) == Claim::Current {
+                            if work.ledger.settle(&key, &request, now) {
+                                self.keep_settled(&[(key.clone(), request.clone())], now);
                                 self.record(&failed(&key, &request, &error, None, now));
                             }
                         }
@@ -425,6 +465,8 @@ impl Handle {
         }
         Ok(Some(if work.ledger.is_active() {
             ACTIVE_RECHECK
+        } else if retiring {
+            IDLE_RECHECK
         } else {
             // Retire the reviewer when it goes stale, or look for prompts
             // that arrived without a wake.
@@ -440,7 +482,8 @@ impl Handle {
         }))
     }
 
-    /// Starts a reviewer turn deciding `due`.
+    /// Starts a reviewer turn deciding `due`, or none when no prompt in it
+    /// can be described any more.
     fn begin(
         &self,
         host: &SharedHost,
@@ -449,20 +492,43 @@ impl Handle {
         work: &mut Work,
         due: Vec<(Key, chat::Request)>,
         now: u64,
-    ) -> Result<Turn, String> {
-        let contexts: Vec<review::PromptContext> = due
-            .iter()
-            .enumerate()
-            .map(|(index, ((session, _), request))| {
-                context(host, registry, *session, request, format!("P{}", index + 1))
+    ) -> Result<Option<Turn>, String> {
+        // A session that closed since it was looked at drops out alone; its
+        // prompt goes with it.
+        let described: Vec<((Key, chat::Request), review::PromptContext)> = due
+            .into_iter()
+            .filter_map(|(key, request)| {
+                let reference = String::new();
+                match context(host, registry, key.0, &request, reference) {
+                    Ok(context) => Some(((key, request), context)),
+                    Err(error) => {
+                        tracing::debug!(%error, session = %key.0, "a prompt is no longer reviewable");
+                        None
+                    }
+                }
             })
-            .collect::<Result<_, String>>()?;
+            .enumerate()
+            .map(|(index, (prompt, mut context))| {
+                context.reference = format!("P{}", index + 1);
+                (prompt, context)
+            })
+            .collect();
+        if described.is_empty() {
+            return Ok(None);
+        }
+        let contexts: Vec<_> = described
+            .iter()
+            .map(|(_, context)| context.clone())
+            .collect();
         let prompt = review::review_prompt(&contexts);
         let reused = config.fresh_reviewer(now).and_then(|reviewer| {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
             let agent = registry.agent(reviewer.agent).ok()?;
             let run = registry.latest_agent_run(reviewer.agent).ok()?;
-            (!agent.closed && agent.spec.provider == config.provider && run.state.is_terminal())
+            (!agent.closed
+                && agent.spec.provider == config.provider
+                && run.state.is_terminal()
+                && run.state != State::Interrupted)
                 .then_some(agent.id)
         });
         let destination = match reused {
@@ -504,31 +570,23 @@ impl Handle {
             })?;
         }
         if let Err(error) = agent_execution::dispatch_accepted(host, accepted) {
-            // Leave no accepted turn behind for prompts it will never answer.
-            let turn = Turn {
-                run,
-                agent,
-                prompts: Vec::new(),
-            };
-            self.cancel(host, registry, &turn);
-            if reused.is_none() {
-                self.retire(host, registry, agent);
-            }
+            // Leave no reviewer behind with a turn for prompts it will never
+            // answer.
+            self.retire(host, registry, agent);
             return Err(error);
         }
-        Ok(Turn {
+        Ok(Some(Turn {
             run,
             agent,
-            prompts: due
+            prompts: described
                 .into_iter()
-                .zip(contexts)
                 .map(|((key, request), context)| (context.reference, key, request))
                 .collect(),
-        })
+        }))
     }
 
     /// A new reviewer's settings: the configured provider unless it failed
-    /// lately, read-only, and never asking anyone.
+    /// lately, in a mode that only reads and never asks anyone.
     fn reviewer_spec(
         &self,
         config: &Config,
@@ -546,6 +604,12 @@ impl Handle {
         providers
             .find_map(|provider| {
                 if work.failed_providers.contains_key(&provider) {
+                    refusal.get_or_insert_with(|| {
+                        format!(
+                            "{} could not run the Permission reviewer lately",
+                            provider.label()
+                        )
+                    });
                     return None;
                 }
                 let spec = Spec {
@@ -558,7 +622,7 @@ impl Handle {
                     },
                     surface: Surface::Chat,
                     model: None,
-                    permission_mode: review::reviewer_permission_mode(provider).map(Into::into),
+                    permission_mode: Some(review::reviewer_permission_mode(provider)?.into()),
                     reasoning_effort: None,
                 };
                 match agent_execution::selected_account(&spec) {
@@ -611,21 +675,11 @@ impl Handle {
         }
         let mut decided = false;
         for (reference, key, expected) in &turn.prompts {
-            match work.ledger.claim(key, expected) {
-                Claim::Current => {}
+            match work.ledger.claim(key, expected, now) {
+                Claim::Current => self.keep_settled(&[(key.clone(), expected.clone())], now),
                 Claim::Expired => continue,
                 Claim::Gone => {
-                    self.record(&Decision {
-                        id: Uuid::new_v4(),
-                        session: key.0,
-                        request_id: expected.id.clone(),
-                        prompt: expected.title.clone(),
-                        outcome: Outcome::Superseded,
-                        action: None,
-                        reason: "The prompt was answered before the reviewer decided".into(),
-                        at_ms: now,
-                        reviewer: Some(turn.agent),
-                    });
+                    self.record(&superseded(key, expected, Some(turn.agent), now));
                     continue;
                 }
             }
@@ -647,7 +701,7 @@ impl Handle {
                 }
             };
             decided = true;
-            let mut decision = Decision {
+            let decision = Decision {
                 id: Uuid::new_v4(),
                 session: key.0,
                 request_id: expected.id.clone(),
@@ -658,27 +712,8 @@ impl Handle {
                 at_ms: now,
                 reviewer: Some(turn.agent),
             };
-            let review = chat::ReviewedAnswer {
-                expected: expected.clone(),
-                answer: resolution.answer,
-                note: review::note(&decision),
-            };
-            match answer(host, key.0, review) {
-                Ok(()) => {}
-                Err(chat::runtime::Rejection::Refused(reason))
-                    if reason == chat::REVIEW_SUPERSEDED =>
-                {
-                    decision.outcome = Outcome::Superseded;
-                    decision.reason =
-                        "The prompt was answered before the reviewer's answer reached it".into();
-                    decision.action = None;
-                }
-                Err(error) => {
-                    let error = String::from(error);
-                    tracing::warn!(%error, session = %key.0, "the Permission reviewer could not answer");
-                    decision = failed(key, expected, &error, Some(turn.agent), now);
-                }
-            }
+            let decision =
+                self.answer_if_still_on(host, registry, key, expected, resolution.answer, decision);
             self.record(&decision);
         }
         if decided && verdicts.is_ok() {
@@ -694,63 +729,186 @@ impl Handle {
         }
     }
 
+    /// Sends `decision` to its session, unless the reviewer was turned off,
+    /// there or everywhere, since it began. Decided under the store's lock,
+    /// which turning it off takes too, so an answer never follows a switch
+    /// that has been acknowledged. Returns the decision as it ended.
+    fn answer_if_still_on(
+        &self,
+        host: &SharedHost,
+        registry: &agent_execution::SharedRegistry,
+        key: &Key,
+        expected: &chat::Request,
+        answer: Option<chat::Command>,
+        mut decision: Decision,
+    ) -> Decision {
+        let lineage = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .session_lineage(key.0)
+            .ok()
+            .flatten()
+            .map_or(key.0, |lineage| lineage.0);
+        let store = self.store();
+        let still_on = store.config().is_ok_and(|config| config.enabled)
+            && store
+                .opt_outs()
+                .is_ok_and(|opt_outs| !opt_outs.contains(&key.0) && !opt_outs.contains(&lineage));
+        if !still_on {
+            return withdrawn(key, expected, decision.reviewer, decision.at_ms);
+        }
+        let review = |decision: &Decision| chat::ReviewedAnswer {
+            expected: expected.clone(),
+            answer: answer.clone(),
+            declines: decision.outcome == Outcome::Denied,
+            note: review::note(decision),
+        };
+        let mut result = answer_session(host, key.0, review(&decision));
+        if matches!(&result, Err(chat::runtime::Rejection::Refused(reason))
+            if reason == chat::REVIEW_DECLINES_OTHERWISE)
+        {
+            // The provider's reading of its own option names it.
+            decision.outcome = match decision.outcome {
+                Outcome::Denied => match expected.kind {
+                    chat::RequestKind::Approval | chat::RequestKind::Plan => Outcome::Approved,
+                    chat::RequestKind::Question | chat::RequestKind::Consent => Outcome::Answered,
+                },
+                _ => Outcome::Denied,
+            };
+            result = answer_session(host, key.0, review(&decision));
+        }
+        drop(store);
+        match result {
+            Ok(()) => decision,
+            Err(chat::runtime::Rejection::Refused(reason)) if reason == chat::REVIEW_SUPERSEDED => {
+                superseded(key, expected, decision.reviewer, decision.at_ms)
+            }
+            Err(chat::runtime::Rejection::Refused(reason)) if reason == chat::REVIEW_LASTING => {
+                failed(
+                    key,
+                    expected,
+                    "It chose a lasting permission, which only you can give",
+                    decision.reviewer,
+                    decision.at_ms,
+                )
+            }
+            Err(chat::runtime::Rejection::Unacknowledged(error)) => {
+                // The session may have taken it all the same, and then shows
+                // its note; the history says it is unconfirmed.
+                tracing::warn!(%error, session = %key.0, "a Permission reviewer answer is unconfirmed");
+                decision.reason = format!(
+                    "{} (the session didn't confirm the answer in time)",
+                    decision.reason
+                );
+                decision
+            }
+            Err(error) => {
+                let error = String::from(error);
+                tracing::warn!(%error, session = %key.0, "the Permission reviewer could not answer");
+                failed(key, expected, &error, decision.reviewer, decision.at_ms)
+            }
+        }
+    }
+
+    /// Records what became of a turn's prompts when its answer could no
+    /// longer be used.
+    fn abandon(&self, work: &mut Work, turn: &Turn, now: u64) {
+        for (_, key, expected) in &turn.prompts {
+            if work.ledger.claim(key, expected, now) == Claim::Gone {
+                self.record(&superseded(key, expected, Some(turn.agent), now));
+            }
+        }
+    }
+
+    /// Records that a turn in flight when the reviewer was turned off
+    /// answered nothing.
+    fn withdraw(&self, turn: &Turn, now: u64) {
+        for (_, key, expected) in &turn.prompts {
+            self.record(&withdrawn(key, expected, Some(turn.agent), now));
+        }
+    }
+
     fn record(&self, decision: &Decision) {
         if let Err(error) = self.store().record(decision) {
             tracing::warn!(%error, "cannot record a Permission reviewer decision");
         }
     }
 
-    /// Stops a turn whose answer can no longer be used.
-    fn cancel(&self, host: &SharedHost, registry: &agent_execution::SharedRegistry, turn: &Turn) {
-        let run = registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .agent_run(turn.run);
-        let result = run.and_then(|run| {
-            if run.state.is_terminal() {
-                Ok(())
-            } else {
-                agent_execution::cancel_agent_run_under_control(host, &run)
+    fn keep_settled(&self, settled: &[(Key, chat::Request)], now: u64) {
+        let store = self.store();
+        for (key, request) in settled {
+            if let Err(error) = store.settle(key, request, now) {
+                tracing::warn!(%error, "cannot keep a prompt the Permission reviewer settled");
             }
-        });
-        if let Err(error) = result {
-            tracing::debug!(%error, "cannot stop a Permission reviewer turn");
         }
     }
 
-    /// Closes a reviewer that is no longer reused, and forgets it.
+    /// Closes a reviewer that is no longer reused, stopping any turn it is
+    /// in. One that cannot be closed yet is kept for a later attempt, so no
+    /// reviewer is left running.
     fn retire(
         &self,
         host: &SharedHost,
         registry: &agent_execution::SharedRegistry,
         agent: AgentId,
     ) {
-        let run = registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .latest_agent_run(agent);
-        let result = run.and_then(|run| {
-            if run.state.is_terminal() && run.state != State::Interrupted {
-                agent_execution::reconcile_agent_run_under_control(host, &run, true).map(drop)
-            } else {
-                // A turn still running ends on its own, or on cancellation;
-                // the reviewer is closed when it is next found stale.
-                Err(format!("its turn is {}", run.state.key()))
-            }
-        });
-        match result {
-            Ok(()) => {}
-            Err(error) => {
-                tracing::debug!(%error, %agent, "the Permission reviewer's session stays open");
-            }
-        }
+        let closed = close_reviewer(host, registry, agent);
         let forgotten = self.store().update_config(|config| {
             if config.reviewer.as_ref().is_some_and(|r| r.agent == agent) {
                 config.reviewer = None;
             }
+            if !closed && !config.retiring.contains(&agent) {
+                config.retiring.push(agent);
+            }
         });
         if let Err(error) = forgotten {
             tracing::warn!(%error, "cannot forget a retired Permission reviewer");
+        }
+    }
+
+    /// Tries again to close the reviewers that could not be closed before.
+    /// True while some remain.
+    fn close_retiring(
+        &self,
+        host: &SharedHost,
+        registry: &agent_execution::SharedRegistry,
+    ) -> Result<bool, String> {
+        let retiring = self.store().config()?.retiring;
+        if retiring.is_empty() {
+            return Ok(false);
+        }
+        let closed: Vec<AgentId> = retiring
+            .into_iter()
+            .filter(|agent| close_reviewer(host, registry, *agent))
+            .collect();
+        let config = self.store().update_config(|config| {
+            config.retiring.retain(|agent| !closed.contains(agent));
+        })?;
+        Ok(!config.retiring.is_empty())
+    }
+}
+
+/// Closes a reviewer agent, whatever its turn is doing. True once it is
+/// closed, or gone.
+fn close_reviewer(
+    host: &SharedHost,
+    registry: &agent_execution::SharedRegistry,
+    agent: AgentId,
+) -> bool {
+    let open = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .agent(agent)
+        .is_ok_and(|agent| !agent.closed);
+    if !open {
+        return true;
+    }
+    let origin = Origin::Automation { id: AUTOMATION_ID };
+    match agent_execution::close_owned(host, &origin, agent, None) {
+        Ok(_) => true,
+        Err(error) => {
+            tracing::debug!(%error, %agent, "the Permission reviewer's session stays open for now");
+            false
         }
     }
 }
@@ -762,26 +920,62 @@ fn failed(
     reviewer: Option<AgentId>,
     now: u64,
 ) -> Decision {
+    unanswered(key, request, Outcome::Failed, error, reviewer, now)
+}
+
+fn superseded(key: &Key, request: &chat::Request, reviewer: Option<AgentId>, now: u64) -> Decision {
+    unanswered(
+        key,
+        request,
+        Outcome::Superseded,
+        "The prompt was answered before the reviewer's answer reached it",
+        reviewer,
+        now,
+    )
+}
+
+fn withdrawn(key: &Key, request: &chat::Request, reviewer: Option<AgentId>, now: u64) -> Decision {
+    unanswered(
+        key,
+        request,
+        Outcome::Withdrawn,
+        "The reviewer was turned off before it answered",
+        reviewer,
+        now,
+    )
+}
+
+fn unanswered(
+    key: &Key,
+    request: &chat::Request,
+    outcome: Outcome,
+    reason: &str,
+    reviewer: Option<AgentId>,
+    now: u64,
+) -> Decision {
     Decision {
         id: Uuid::new_v4(),
         session: key.0,
         request_id: request.id.clone(),
         prompt: request.title.clone(),
-        outcome: Outcome::Failed,
+        outcome,
         action: None,
-        reason: error.into(),
+        reason: reason.into(),
         at_ms: now,
         reviewer,
     }
 }
 
-/// Every prompt the reviewer may answer now: those of live sessions it is
-/// on for, other than its own.
+/// A prompt as the session that waits on it shows it.
+type Shown = (TerminalId, chat::Request);
+
+/// Every prompt live sessions wait on, other than the reviewer's own: those
+/// it may answer, and those of sessions it is turned off for.
 fn scan(
     host: &SharedHost,
     registry: &agent_execution::SharedRegistry,
     opt_outs: &[TerminalId],
-) -> Result<Vec<Pending>, String> {
+) -> Result<(Vec<Shown>, Vec<Shown>), String> {
     // Read the actors outside the host lock: an actor publishing an update
     // takes it.
     let candidates: Vec<Candidate> = {
@@ -808,31 +1002,29 @@ fn scan(
         })
         .collect();
     if waiting.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     let opt_outs: BTreeSet<TerminalId> = opt_outs.iter().copied().collect();
     let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-    let mut pending = Vec::new();
+    let (mut pending, mut withheld) = (Vec::new(), Vec::new());
     for (session, requests) in waiting {
         let lineage = registry
             .session_lineage(session)?
             .map_or(session, |lineage| lineage.0);
-        if opt_outs.contains(&session) || opt_outs.contains(&lineage) {
-            continue;
-        }
         let own = registry
             .agent_for_session(session)?
             .is_some_and(|agent| agent.origin == (Origin::Automation { id: AUTOMATION_ID }));
         if own {
             continue;
         }
-        pending.extend(
-            requests
-                .into_iter()
-                .map(|request| Pending { session, request }),
-        );
+        let shown = requests.into_iter().map(|request| (session, request));
+        if opt_outs.contains(&session) || opt_outs.contains(&lineage) {
+            withheld.extend(shown);
+        } else {
+            pending.extend(shown);
+        }
     }
-    Ok(pending)
+    Ok((pending, withheld))
 }
 
 /// What the reviewer is told about `request`, which `session` waits on.
@@ -859,7 +1051,14 @@ fn context(
     let agent_task = {
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         match registry.agent_for_session(session)? {
-            Some(agent) => registry.first_agent_prompt(agent.id)?,
+            // Only a task the person gave says what they want; another
+            // agent's is context, since that agent may be wrong.
+            Some(agent) => registry
+                .first_agent_prompt(agent.id)?
+                .map(|text| review::Task {
+                    text,
+                    by_person: !matches!(agent.origin, Origin::Child { .. }),
+                }),
             None => None,
         }
     };
@@ -867,7 +1066,10 @@ fn context(
         snapshot
             .as_ref()
             .and_then(|snapshot| match &snapshot.opening_title {
-                Some(chat::OpeningTitle::Prompt(prompt)) => Some(prompt.clone()),
+                Some(chat::OpeningTitle::Prompt(prompt)) => Some(review::Task {
+                    text: prompt.clone(),
+                    by_person: true,
+                }),
                 _ => None,
             })
     });
@@ -898,7 +1100,7 @@ fn context(
 
 /// Sends the reviewer's answer to `session`'s actor, which applies it only
 /// while the prompt it decided still waits.
-fn answer(
+fn answer_session(
     host: &SharedHost,
     session: TerminalId,
     review: chat::ReviewedAnswer,

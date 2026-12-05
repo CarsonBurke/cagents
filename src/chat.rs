@@ -3622,12 +3622,22 @@ pub struct ReviewedAnswer {
     pub expected: Request,
     /// A [`Command::Answer`] to `expected`, or none to leave it pending.
     pub answer: Option<Command>,
+    /// Whether the reviewer reads its answer as refusing the work, as its
+    /// note says. The provider's own reading must agree.
+    pub declines: bool,
     pub note: Item,
 }
 
 /// Why a [`ReviewedAnswer`] was refused: its request is no longer pending
 /// as it was read.
 pub const REVIEW_SUPERSEDED: &str = "The request was already answered or has changed";
+/// Why a [`ReviewedAnswer`] was refused: its action grants or refuses more
+/// than this one request, which only the person may do.
+pub const REVIEW_LASTING: &str = "Only the person can give a lasting permission";
+/// Why a [`ReviewedAnswer`] was refused: the provider reads its action the
+/// other way from [`ReviewedAnswer::declines`], so its note would mislabel
+/// it.
+pub const REVIEW_DECLINES_OTHERWISE: &str = "The provider reads this answer the other way";
 
 impl ReviewedAnswer {
     /// Whether the answer, if any, answers `expected` and nothing else.

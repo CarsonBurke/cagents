@@ -4822,6 +4822,7 @@ impl Actor {
                     let crate::chat::ReviewedAnswer {
                         expected,
                         answer,
+                        declines,
                         note,
                     } = *review;
                     // Checked here, in the order the actor takes answers, so
@@ -4836,14 +4837,26 @@ impl Actor {
                         let _ = refuse(crate::chat::REVIEW_SUPERSEDED.into());
                         continue;
                     }
+                    // The provider's reading of the answer is the one that
+                    // counts: the reviewer gives no lasting permission, and
+                    // its note says what the answer does.
+                    if let Some(Command::Answer { action, .. }) = &answer {
+                        if self.adapter.answer_lasts(&expected.id, action) {
+                            let _ = refuse(crate::chat::REVIEW_LASTING.into());
+                            continue;
+                        }
+                        if self.adapter.answer_declines(&expected.id, action) != declines {
+                            let _ = refuse(crate::chat::REVIEW_DECLINES_OTHERWISE.into());
+                            continue;
+                        }
+                    }
                     match answer {
                         Some(answer) => {
                             review_note = Some(note);
                             (None, answer)
                         }
                         None => {
-                            self.apply(Event::Item(note));
-                            let _ = reply.send(Ok(()));
+                            let _ = reply.send(self.record_note(note).map_err(Rejection::Refused));
                             continue;
                         }
                     }
@@ -5212,8 +5225,9 @@ impl Actor {
                     // The note says who answered only once the answer went.
                     if result.is_ok()
                         && let Some(note) = review_note.take()
+                        && let Err(error) = self.record_note(note)
                     {
-                        self.apply(Event::Item(note));
+                        tracing::warn!(%error, "cannot note who answered a prompt");
                     }
                     // Busy before the caller hears back, so whoever checks
                     // for an idle conversation next sees this turn.
@@ -6149,6 +6163,20 @@ impl Actor {
     }
     fn apply(&mut self, event: Event) {
         self.apply_with_attention(event, None, false);
+    }
+    /// Adds an item the daemon wrote itself, such as who answered a prompt,
+    /// to the transcript: kept in the store, as the provider's items are, so
+    /// it outlives the resident window.
+    fn record_note(&mut self, item: super::Item) -> Result<(), String> {
+        let events = self
+            .store
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .apply(Event::Item(item))?;
+        for event in events {
+            self.apply_with_attention(event, None, true);
+        }
+        Ok(())
     }
     fn apply_with_attention(
         &mut self,

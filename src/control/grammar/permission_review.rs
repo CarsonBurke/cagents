@@ -22,7 +22,7 @@ pub enum PermissionReviewerCommand {
     /// Choose the reviewer's provider and how long one reviewer session is reused.
     Configure {
         #[arg(long, value_parser = super::agents::parse_provider)]
-        #[arg(help = "codex (the default) or claude.")]
+        #[arg(help = "codex, the only provider that can review unattended for now.")]
         provider: Option<Provider>,
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..=1440))]
         #[arg(

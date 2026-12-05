@@ -2384,6 +2384,19 @@ fn close_with_condition(
     interrupted: Option<RunId>,
 ) -> Result<Agent, String> {
     let origin = origin(host, authority)?;
+    close_owned(host, &origin, id, interrupted)
+}
+
+/// Closes an agent `origin` owns, as its owner's own close would, whatever
+/// its run is doing. For a daemon service that owns its agents directly; its
+/// caller holds the daemon control gate.
+pub(super) fn close_owned(
+    host: &SharedHost,
+    origin: &Origin,
+    id: AgentId,
+    interrupted: Option<RunId>,
+) -> Result<Agent, String> {
+    let origin = origin.clone();
     let gate = agent_gate(host, id);
     let _dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
     let registry = registry(host)?;

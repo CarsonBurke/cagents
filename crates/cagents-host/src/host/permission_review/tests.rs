@@ -81,3 +81,51 @@ fn a_config_written_by_a_later_version_reads_as_off() {
     store.overwrite_config_record("{\"enabled\": true, \"provider\": \"Future\"}");
     assert!(!store.config().unwrap().enabled);
 }
+
+#[test]
+fn settled_prompts_survive_a_restart_for_a_day() {
+    let store = Store::in_memory();
+    let session = TerminalId::new();
+    let request = chat::Request {
+        kind: chat::RequestKind::Approval,
+        id: "r1".into(),
+        title: "Push".into(),
+        description: String::new(),
+        fields: Vec::new(),
+        actions: Vec::new(),
+    };
+    let key = (session, "r1".to_string());
+    store.settle(&key, &request, 1_000).unwrap();
+    // Settling again keeps one entry, at its latest time.
+    store.settle(&key, &request, 2_000).unwrap();
+    let settled = store.settled(2_000).unwrap();
+    assert_eq!(
+        settled,
+        vec![ledger::Settled {
+            key: key.clone(),
+            request,
+            at_ms: 2_000,
+        }]
+    );
+    assert!(
+        store
+            .settled(2_000 + ledger::SETTLED_RETENTION_MS)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_config_from_before_retiring_reviewers_still_reads() {
+    let store = Store::in_memory();
+    let mut record = serde_json::to_value(Config {
+        enabled: true,
+        ..Config::default()
+    })
+    .unwrap();
+    record.as_object_mut().unwrap().remove("retiring");
+    store.overwrite_config_record(&record.to_string());
+    let config = store.config().unwrap();
+    assert!(config.enabled);
+    assert!(config.retiring.is_empty());
+}

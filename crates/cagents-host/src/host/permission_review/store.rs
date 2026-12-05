@@ -6,9 +6,11 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+use super::ledger::{Key, SETTLED_RETENTION_MS, Settled};
 use crate::{
     agent::Provider,
-    model::TerminalId,
+    chat,
+    model::{AgentId, TerminalId},
     permission_review::{DEFAULT_TTL_MS, Decision, Reviewer},
 };
 
@@ -22,6 +24,10 @@ pub(super) struct Config {
     pub(super) ttl_ms: u64,
     /// The reviewer session to reuse while it is fresh.
     pub(super) reviewer: Option<Reviewer>,
+    /// Reviewer sessions no longer reused that could not be closed yet.
+    /// Each is closed when it can be, so none is left running.
+    #[serde(default)]
+    pub(super) retiring: Vec<AgentId>,
 }
 
 impl Default for Config {
@@ -32,6 +38,7 @@ impl Default for Config {
             provider: Provider::Codex,
             ttl_ms: DEFAULT_TTL_MS,
             reviewer: None,
+            retiring: Vec::new(),
         }
     }
 }
@@ -97,7 +104,14 @@ impl Store {
                  record TEXT NOT NULL
              ) STRICT;
              CREATE INDEX IF NOT EXISTS decisions_by_time ON decisions(at_ms DESC);
-             CREATE INDEX IF NOT EXISTS decisions_by_session ON decisions(session, at_ms DESC);",
+             CREATE INDEX IF NOT EXISTS decisions_by_session ON decisions(session, at_ms DESC);
+             CREATE TABLE IF NOT EXISTS settled(
+                 session TEXT NOT NULL,
+                 request_id TEXT NOT NULL,
+                 at_ms INTEGER NOT NULL,
+                 record TEXT NOT NULL,
+                 PRIMARY KEY(session, request_id)
+             ) STRICT;",
         )
         .map_err(|error| error.to_string())?;
         Ok(Self { db })
@@ -191,6 +205,54 @@ impl Store {
             )
             .map_err(|error| error.to_string())?;
         Ok(())
+    }
+
+    /// Keeps that the reviewer is done with `request`, so that it is not
+    /// taken up again after a restart.
+    pub(super) fn settle(
+        &self,
+        key: &Key,
+        request: &chat::Request,
+        at_ms: u64,
+    ) -> Result<(), String> {
+        let record = serde_json::to_string(request).map_err(|error| error.to_string())?;
+        self.db
+            .execute(
+                "INSERT OR REPLACE INTO settled(session, request_id, at_ms, record)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![key.0.to_string(), key.1, at_ms as i64, record],
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    /// The prompts settled within [`SETTLED_RETENTION_MS`] of `now_ms`;
+    /// older ones are dropped.
+    pub(super) fn settled(&self, now_ms: u64) -> Result<Vec<Settled>, String> {
+        let oldest = now_ms.saturating_sub(SETTLED_RETENTION_MS) as i64;
+        self.db
+            .execute("DELETE FROM settled WHERE at_ms <= ?1", [oldest])
+            .map_err(|error| error.to_string())?;
+        let rows: Vec<(String, String, i64, String)> = self
+            .db
+            .prepare("SELECT session, request_id, at_ms, record FROM settled")
+            .map_err(|error| error.to_string())?
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .map_err(|error| error.to_string())?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(|error| error.to_string())?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(session, request_id, at_ms, record)| {
+                Some(Settled {
+                    key: (session.parse().ok()?, request_id),
+                    request: serde_json::from_str(&record).ok()?,
+                    at_ms: u64::try_from(at_ms).ok()?,
+                })
+            })
+            .collect())
     }
 
     /// Newest first.

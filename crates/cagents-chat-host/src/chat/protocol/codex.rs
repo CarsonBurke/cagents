@@ -3215,6 +3215,24 @@ impl Adapter for Codex {
         }
     }
 
+    fn answer_lasts(&self, request_id: &str, action: &str) -> bool {
+        let Some(request) = self.requests.get(request_id) else {
+            return false;
+        };
+        let Some(choice) = request.actions.get(action) else {
+            return false;
+        };
+        match request.kind {
+            // Only a plain decision for this one request; any other, such as
+            // one for the session or one amending a policy, lasts.
+            RequestKind::Decision => {
+                !matches!(choice.as_str(), Some("accept" | "decline" | "cancel"))
+            }
+            RequestKind::Permissions => choice["scope"] != "turn",
+            RequestKind::Elicitation | RequestKind::Questions => false,
+        }
+    }
+
     fn compaction_pending(&self) -> bool {
         self.compaction_starting
             || self

@@ -16,11 +16,21 @@ pub(super) type Key = (TerminalId, String);
 /// A turn starts only for prompts with at least this long left to answer.
 pub(super) const LEAST_TIME_TO_DECIDE_MS: u64 = 20_000;
 
+/// How long a prompt the reviewer is done with stays settled. One that
+/// still waits after this is left for the person all the same: it is never
+/// taken up again before then, and nobody leaves a prompt that long and then
+/// expects it to be answered for them.
+pub(super) const SETTLED_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
+
 #[derive(Debug, Clone)]
 struct Tracked {
     request: chat::Request,
     seen_ms: u64,
     reviewing: bool,
+    /// Whether its session showed it when last looked at. A prompt that
+    /// disappears is kept until its window closes, so one that reappears,
+    /// as across a session's handover, keeps its first window.
+    present: bool,
 }
 
 /// One reviewer turn deciding some prompts.
@@ -44,72 +54,131 @@ pub(super) enum Claim {
     Expired,
 }
 
+/// A prompt the reviewer is done with, as the store keeps it.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Settled {
+    pub(super) key: Key,
+    pub(super) request: chat::Request,
+    pub(super) at_ms: u64,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Ledger {
     prompts: BTreeMap<Key, Tracked>,
-    /// Prompts the reviewer is done with that still wait for the person. It
-    /// never takes one up again, so whatever it left stays the person's.
-    settled: BTreeMap<Key, chat::Request>,
+    /// Prompts the reviewer is done with, and when. It never takes one up
+    /// again, so whatever it left stays the person's. Kept whether or not
+    /// the session shows it, until [`SETTLED_RETENTION_MS`].
+    settled: BTreeMap<Key, (chat::Request, u64)>,
     turn: Option<Turn>,
 }
 
 impl Ledger {
-    /// Takes in every prompt the reviewed sessions wait on now. A prompt no
-    /// longer among them was answered, by the person or the provider, and is
-    /// forgotten; one seen for the first time starts its answer window.
-    /// Returns the prompts whose window just closed, which are left for the
-    /// person.
+    /// Starts from prompts settled before, as the store kept them.
+    pub(super) fn restore(&mut self, settled: impl IntoIterator<Item = Settled>) {
+        for settled in settled {
+            self.settled
+                .insert(settled.key, (settled.request, settled.at_ms));
+        }
+    }
+
+    /// Takes in every prompt the sessions wait on now: those the reviewer
+    /// may answer in `pending`, and those it must leave alone in
+    /// `withheld`, such as a session it is turned off for, which are
+    /// settled at once. A prompt seen for the first time starts its answer
+    /// window. Returns the prompts settled by this look: those whose window
+    /// just closed, which are left for the person, and the withheld ones.
     pub(super) fn observe(
         &mut self,
         pending: impl IntoIterator<Item = (TerminalId, chat::Request)>,
+        withheld: impl IntoIterator<Item = (TerminalId, chat::Request)>,
         now_ms: u64,
-    ) -> Vec<(Key, chat::Request)> {
-        let pending: BTreeMap<Key, chat::Request> = pending
-            .into_iter()
-            .map(|(session, request)| ((session, request.id.clone()), request))
-            .collect();
-        // A provider may reuse an ID for a later request, as a restarted
-        // adapter can; that is a new prompt.
+    ) -> Observed {
+        let keyed = |(session, request): (TerminalId, chat::Request)| {
+            ((session, request.id.clone()), request)
+        };
+        let pending: BTreeMap<Key, chat::Request> = pending.into_iter().map(keyed).collect();
+        let withheld: BTreeMap<Key, chat::Request> = withheld.into_iter().map(keyed).collect();
         self.settled
-            .retain(|key, request| pending.get(key) == Some(request));
-        self.prompts
-            .retain(|key, tracked| pending.get(key) == Some(&tracked.request));
-        for (key, request) in pending {
-            if !self.settled.contains_key(&key) && !self.prompts.contains_key(&key) {
-                self.prompts.insert(
-                    key,
-                    Tracked {
-                        request,
-                        seen_ms: now_ms,
-                        reviewing: false,
-                    },
-                );
-            }
+            .retain(|_, (_, at_ms)| now_ms.saturating_sub(*at_ms) < SETTLED_RETENTION_MS);
+        let mut newly_settled = Vec::new();
+        // A provider may reuse an ID for a later request, as a restarted
+        // adapter can; that is a new prompt, so only the same request stays
+        // what it was.
+        let shown = |key: &Key| pending.get(key).or_else(|| withheld.get(key));
+        self.settled
+            .retain(|key, (request, _)| shown(key).is_none_or(|current| current == request));
+        self.prompts.retain(|key, tracked| match shown(key) {
+            Some(current) => *current == tracked.request,
+            None => true,
+        });
+        for tracked in self.prompts.values_mut() {
+            tracked.present = false;
         }
-        let expired: Vec<Key> = self
+        for (key, request) in withheld {
+            if self.settled.contains_key(&key) {
+                continue;
+            }
+            self.prompts.remove(&key);
+            self.settled.insert(key.clone(), (request.clone(), now_ms));
+            newly_settled.push((key, request));
+        }
+        for (key, request) in pending {
+            if self.settled.contains_key(&key) {
+                continue;
+            }
+            self.prompts
+                .entry(key)
+                .and_modify(|tracked| tracked.present = true)
+                .or_insert(Tracked {
+                    request,
+                    seen_ms: now_ms,
+                    reviewing: false,
+                    present: true,
+                });
+        }
+        let closed: Vec<Key> = self
             .prompts
             .iter()
             .filter(|(_, tracked)| now_ms.saturating_sub(tracked.seen_ms) >= ANSWER_WINDOW_MS)
             .map(|(key, _)| key.clone())
             .collect();
-        expired
-            .into_iter()
-            .map(|key| {
-                let request = self.prompts.remove(&key).expect("listed above").request;
-                self.settled.insert(key.clone(), request.clone());
-                (key, request)
-            })
-            .collect()
+        let mut expired = Vec::new();
+        for key in closed {
+            let tracked = self.prompts.remove(&key).expect("listed above");
+            // One that is gone was answered; only one still waiting is left
+            // for the person.
+            if tracked.present {
+                self.settled
+                    .insert(key.clone(), (tracked.request.clone(), now_ms));
+                newly_settled.push((key.clone(), tracked.request.clone()));
+                expired.push((key, tracked.request));
+            }
+        }
+        Observed {
+            expired,
+            settled: newly_settled,
+        }
     }
 
-    /// The prompts a new turn should decide, oldest first: those not being
-    /// decided already with enough of their window left.
+    /// Settles every prompt the sessions show now without deciding it, as
+    /// when the reviewer is turned on: what already waits is the person's.
+    pub(super) fn settle_all(
+        &mut self,
+        pending: impl IntoIterator<Item = (TerminalId, chat::Request)>,
+        now_ms: u64,
+    ) -> Vec<(Key, chat::Request)> {
+        self.observe(std::iter::empty(), pending, now_ms).settled
+    }
+
+    /// The prompts a new turn should decide, oldest first: those still
+    /// shown, not being decided already, with enough of their window left.
     pub(super) fn due(&self, now_ms: u64) -> Vec<(Key, chat::Request)> {
         let mut due: Vec<_> = self
             .prompts
             .iter()
             .filter(|(_, tracked)| {
-                !tracked.reviewing
+                tracked.present
+                    && !tracked.reviewing
                     && (tracked.seen_ms + ANSWER_WINDOW_MS).saturating_sub(now_ms)
                         >= LEAST_TIME_TO_DECIDE_MS
             })
@@ -152,30 +221,48 @@ impl Ledger {
     }
 
     fn is_current(&self, key: &Key, request: &chat::Request) -> bool {
-        self.prompts
-            .get(key)
-            .is_some_and(|tracked| tracked.reviewing && tracked.request == *request)
+        self.prompts.get(key).is_some_and(|tracked| {
+            tracked.present && tracked.reviewing && tracked.request == *request
+        })
     }
 
     /// Whether the reviewer may answer `expected` now, its turn having
     /// ended. A current prompt is settled by this claim, whatever comes of
     /// the answer: the reviewer never takes a prompt up twice.
-    pub(super) fn claim(&mut self, key: &Key, expected: &chat::Request) -> Claim {
+    pub(super) fn claim(&mut self, key: &Key, expected: &chat::Request, now_ms: u64) -> Claim {
         if self.is_current(key, expected) {
             let tracked = self.prompts.remove(key).expect("current");
-            self.settled.insert(key.clone(), tracked.request);
+            self.settled.insert(key.clone(), (tracked.request, now_ms));
             Claim::Current
-        } else if self.settled.get(key) == Some(expected) {
+        } else if self
+            .settled
+            .get(key)
+            .is_some_and(|(request, _)| request == expected)
+        {
             Claim::Expired
         } else {
             Claim::Gone
         }
     }
 
-    /// Forgets everything, as when the reviewer is turned off.
+    /// Settles a prompt no turn could be started for, so that it is not
+    /// taken up again. True when it was still waiting.
+    pub(super) fn settle(&mut self, key: &Key, expected: &chat::Request, now_ms: u64) -> bool {
+        let waiting = self
+            .prompts
+            .get(key)
+            .is_some_and(|tracked| tracked.present && tracked.request == *expected);
+        if waiting {
+            self.prompts.remove(key);
+            self.settled.insert(key.clone(), (expected.clone(), now_ms));
+        }
+        waiting
+    }
+
+    /// Forgets the prompts in flight and the turn, as when the reviewer is
+    /// turned off. What it settled stays settled.
     pub(super) fn clear(&mut self) -> Option<Turn> {
         self.prompts.clear();
-        self.settled.clear();
         self.turn.take()
     }
 
@@ -183,6 +270,16 @@ impl Ledger {
     pub(super) fn is_active(&self) -> bool {
         self.turn.is_some() || !self.prompts.is_empty()
     }
+}
+
+/// What one look at the sessions settled.
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct Observed {
+    /// Prompts whose answer window closed while they still waited.
+    pub(super) expired: Vec<(Key, chat::Request)>,
+    /// Every prompt this look settled, those expired included, for the
+    /// store to keep.
+    pub(super) settled: Vec<(Key, chat::Request)>,
 }
 
 #[cfg(test)]

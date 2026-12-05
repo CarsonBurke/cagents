@@ -876,15 +876,18 @@ and leaves a prompt for you, with a note, when it can't tell. It only picks one
 of the answers the prompt offers; cagents adds no rules or policy of its own.
 
 It never races you. If you answer first, its answer is dropped, and a prompt it
-hasn't decided within about a minute stays for you. Each decision appears in the
-session's transcript, such as "Approved by Permission reviewer: …", and in the
-reviewer's history. One reviewer session, Codex by default, is reused until 30
-minutes pass without a decision.
+hasn't decided within about a minute stays for you, as does whatever was already
+waiting when you turned it on. Each decision appears in the session's
+transcript, such as "Approved by Permission reviewer: …", and in the reviewer's
+history. It never grants a lasting permission, such as "Allow for this
+session", and approves a plan only into a mode that asks before each edit;
+those choices stay yours. The reviewer runs on Codex, read-only, and one
+reviewer session is reused until 30 minutes pass without a decision.
 
 ```sh
 cagents permission-reviewer status
 cagents permission-reviewer session SESSION_ID off
-cagents permission-reviewer configure --provider claude --reuse-minutes 30
+cagents permission-reviewer configure --reuse-minutes 30
 cagents permission-reviewer history --session SESSION_ID
 cagents permission-reviewer disable
 ```

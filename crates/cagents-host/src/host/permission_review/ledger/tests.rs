@@ -15,6 +15,10 @@ fn request(id: &str, title: &str) -> chat::Request {
     }
 }
 
+fn none() -> std::iter::Empty<(TerminalId, chat::Request)> {
+    std::iter::empty()
+}
+
 fn start(ledger: &mut Ledger, now_ms: u64) -> Turn {
     let prompts = ledger
         .due(now_ms)
@@ -36,32 +40,41 @@ fn the_persons_answer_first_drops_the_reviewers() {
     let session = TerminalId::new();
     let prompt = request("r1", "Run tests");
     let mut ledger = Ledger::default();
-    ledger.observe([(session, prompt.clone())], 0);
+    ledger.observe([(session, prompt.clone())], none(), 0);
     let turn = start(&mut ledger, 0);
     assert_eq!(turn.prompts.len(), 1);
     // The person answers while the reviewer thinks: the prompt is gone
     // from the session before the reviewer's turn ends.
-    ledger.observe([], 5_000);
+    ledger.observe(none(), none(), 5_000);
     assert!(
         !ledger.turn_is_live(),
         "nothing left for the turn to answer"
     );
     ledger.end_turn();
     let (_, key, expected) = &turn.prompts[0];
-    assert_eq!(ledger.claim(key, expected), Claim::Gone);
+    assert_eq!(ledger.claim(key, expected, 6_000), Claim::Gone);
+    // An answered prompt is not reported as left for the person.
+    assert_eq!(
+        ledger.observe(none(), none(), ANSWER_WINDOW_MS),
+        Observed::default()
+    );
 }
 
 #[test]
 fn a_replaced_prompt_with_the_same_id_is_not_answered_with_the_old_decision() {
     let session = TerminalId::new();
     let mut ledger = Ledger::default();
-    ledger.observe([(session, request("1", "Read a file"))], 0);
+    ledger.observe([(session, request("1", "Read a file"))], none(), 0);
     let turn = start(&mut ledger, 0);
     // The provider restarted and reused the ID for another request.
-    ledger.observe([(session, request("1", "Delete the branch"))], 1_000);
+    ledger.observe(
+        [(session, request("1", "Delete the branch"))],
+        none(),
+        1_000,
+    );
     ledger.end_turn();
     let (_, key, expected) = &turn.prompts[0];
-    assert_eq!(ledger.claim(key, expected), Claim::Gone);
+    assert_eq!(ledger.claim(key, expected, 1_000), Claim::Gone);
     // The new request is a prompt of its own, decided afresh.
     let due = ledger.due(1_000);
     assert_eq!(due.len(), 1);
@@ -73,24 +86,128 @@ fn a_prompt_not_decided_within_the_window_stays_for_the_person() {
     let session = TerminalId::new();
     let prompt = request("r1", "Push");
     let mut ledger = Ledger::default();
-    assert!(ledger.observe([(session, prompt.clone())], 0).is_empty());
+    let shown = || [(session, prompt.clone())];
+    assert_eq!(ledger.observe(shown(), none(), 0), Observed::default());
     let turn = start(&mut ledger, 0);
-    assert!(
-        ledger
-            .observe([(session, prompt.clone())], ANSWER_WINDOW_MS - 1)
-            .is_empty()
+    assert_eq!(
+        ledger.observe(shown(), none(), ANSWER_WINDOW_MS - 1),
+        Observed::default()
     );
-    let expired = ledger.observe([(session, prompt.clone())], ANSWER_WINDOW_MS);
-    assert_eq!(expired, vec![((session, "r1".into()), prompt.clone())]);
+    let observed = ledger.observe(shown(), none(), ANSWER_WINDOW_MS);
+    assert_eq!(
+        observed.expired,
+        vec![((session, "r1".into()), prompt.clone())]
+    );
+    assert_eq!(observed.settled, observed.expired);
     assert!(!ledger.turn_is_live());
     // A late verdict finds it already left for the person.
     ledger.end_turn();
     let (_, key, expected) = &turn.prompts[0];
-    assert_eq!(ledger.claim(key, expected), Claim::Expired);
+    assert_eq!(
+        ledger.claim(key, expected, ANSWER_WINDOW_MS),
+        Claim::Expired
+    );
     // It is never taken up again while it waits.
-    ledger.observe([(session, prompt.clone())], ANSWER_WINDOW_MS * 3);
+    ledger.observe(shown(), none(), ANSWER_WINDOW_MS * 3);
     assert!(ledger.due(ANSWER_WINDOW_MS * 3).is_empty());
     assert!(!ledger.is_active());
+}
+
+#[test]
+fn a_prompt_left_for_the_person_stays_theirs_when_it_reappears() {
+    let session = TerminalId::new();
+    let prompt = request("r1", "Push");
+    let mut ledger = Ledger::default();
+    ledger.observe([(session, prompt.clone())], none(), 0);
+    ledger.observe([(session, prompt.clone())], none(), ANSWER_WINDOW_MS);
+    // The session drops out for a moment, as across a handover, or the
+    // reviewer is turned off and on: the prompt it left is not reviewed.
+    ledger.observe(none(), none(), ANSWER_WINDOW_MS + 1_000);
+    ledger.clear();
+    ledger.observe(
+        [(session, prompt.clone())],
+        none(),
+        ANSWER_WINDOW_MS + 2_000,
+    );
+    assert!(ledger.due(ANSWER_WINDOW_MS + 2_000).is_empty());
+    // Nor after the daemon restarts, from what the store kept.
+    let mut restarted = Ledger::default();
+    restarted.restore([Settled {
+        key: (session, "r1".into()),
+        request: prompt.clone(),
+        at_ms: ANSWER_WINDOW_MS,
+    }]);
+    restarted.observe([(session, prompt.clone())], none(), ANSWER_WINDOW_MS * 5);
+    assert!(restarted.due(ANSWER_WINDOW_MS * 5).is_empty());
+}
+
+#[test]
+fn a_prompt_that_reappears_keeps_its_first_window() {
+    let session = TerminalId::new();
+    let prompt = request("r1", "Push");
+    let mut ledger = Ledger::default();
+    ledger.observe([(session, prompt.clone())], none(), 0);
+    ledger.observe(none(), none(), 10_000);
+    assert!(
+        ledger.due(10_000).is_empty(),
+        "only a prompt shown is decided"
+    );
+    ledger.observe([(session, prompt.clone())], none(), 30_000);
+    assert_eq!(ledger.due(30_000).len(), 1);
+    let observed = ledger.observe([(session, prompt.clone())], none(), ANSWER_WINDOW_MS);
+    assert_eq!(
+        observed.expired.len(),
+        1,
+        "its window began when first seen"
+    );
+}
+
+#[test]
+fn what_waits_when_the_reviewer_is_turned_on_stays_for_the_person() {
+    let session = TerminalId::new();
+    let mut ledger = Ledger::default();
+    let settled = ledger.settle_all([(session, request("old", "a"))], 0);
+    assert_eq!(settled.len(), 1);
+    ledger.observe(
+        [
+            (session, request("old", "a")),
+            (session, request("new", "b")),
+        ],
+        none(),
+        1_000,
+    );
+    let due = ledger.due(1_000);
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].0.1, "new");
+}
+
+#[test]
+fn a_session_the_reviewer_is_off_for_keeps_its_prompts_when_turned_back_on() {
+    let session = TerminalId::new();
+    let prompt = request("r1", "Push");
+    let mut ledger = Ledger::default();
+    let observed = ledger.observe(none(), [(session, prompt.clone())], 0);
+    assert_eq!(observed.settled.len(), 1);
+    assert!(observed.expired.is_empty());
+    // Turned back on for the session: the prompt that waited stays.
+    ledger.observe([(session, prompt.clone())], none(), 1_000);
+    assert!(ledger.due(1_000).is_empty());
+    // A new one is reviewed.
+    ledger.observe(
+        [(session, prompt), (session, request("r2", "Test"))],
+        none(),
+        2_000,
+    );
+    assert_eq!(ledger.due(2_000).len(), 1);
+}
+
+#[test]
+fn settled_prompts_are_forgotten_after_a_day() {
+    let session = TerminalId::new();
+    let mut ledger = Ledger::default();
+    ledger.settle_all([(session, request("r1", "a"))], 0);
+    ledger.observe(none(), none(), SETTLED_RETENTION_MS);
+    assert!(ledger.settled.is_empty());
 }
 
 #[test]
@@ -98,29 +215,44 @@ fn a_claimed_prompt_is_decided_once() {
     let session = TerminalId::new();
     let prompt = request("r1", "Run tests");
     let mut ledger = Ledger::default();
-    ledger.observe([(session, prompt.clone())], 0);
+    ledger.observe([(session, prompt.clone())], none(), 0);
     let turn = start(&mut ledger, 0);
     assert!(ledger.turn_is_live());
     ledger.end_turn();
     let (_, key, expected) = &turn.prompts[0];
-    assert_eq!(ledger.claim(key, expected), Claim::Current);
+    assert_eq!(ledger.claim(key, expected, 1_000), Claim::Current);
     // The answer was refused, so the prompt still waits: it stays the
     // person's rather than going to the reviewer again.
-    ledger.observe([(session, prompt.clone())], 2_000);
+    ledger.observe([(session, prompt.clone())], none(), 2_000);
     assert!(ledger.due(2_000).is_empty());
-    assert_ne!(ledger.claim(key, expected), Claim::Current);
+    assert_ne!(ledger.claim(key, expected, 2_000), Claim::Current);
+}
+
+#[test]
+fn a_prompt_no_turn_could_start_for_is_not_retried() {
+    let session = TerminalId::new();
+    let prompt = request("r1", "Run tests");
+    let mut ledger = Ledger::default();
+    ledger.observe([(session, prompt.clone())], none(), 0);
+    let due = ledger.due(0);
+    let (key, expected) = &due[0];
+    assert!(ledger.settle(key, expected, 0));
+    assert!(ledger.due(1_000).is_empty());
+    assert!(!ledger.settle(key, expected, 1_000), "settled once");
+    assert!(!ledger.is_active());
 }
 
 #[test]
 fn a_turn_starts_only_with_time_left_and_takes_the_oldest_first() {
     let session = TerminalId::new();
     let mut ledger = Ledger::default();
-    ledger.observe([(session, request("old", "a"))], 0);
+    ledger.observe([(session, request("old", "a"))], none(), 0);
     ledger.observe(
         [
             (session, request("old", "a")),
             (session, request("new", "b")),
         ],
+        none(),
         10_000,
     );
     let due = ledger.due(10_000);
@@ -149,20 +281,20 @@ fn a_turn_decides_a_bounded_number_and_leaves_the_rest_for_the_next() {
     let pending: Vec<_> = (0..MAX_PROMPTS_PER_TURN + 3)
         .map(|index| (session, request(&format!("r{index:02}"), "x")))
         .collect();
-    ledger.observe(pending.clone(), 0);
+    ledger.observe(pending, none(), 0);
     let turn = start(&mut ledger, 0);
     assert_eq!(turn.prompts.len(), MAX_PROMPTS_PER_TURN);
     assert_eq!(ledger.due(0).len(), 3, "the rest wait for the next turn");
 }
 
 #[test]
-fn turning_off_forgets_every_prompt_and_the_turn() {
+fn turning_off_forgets_the_prompts_in_flight_and_the_turn() {
     let session = TerminalId::new();
     let mut ledger = Ledger::default();
-    ledger.observe([(session, request("r1", "x"))], 0);
+    ledger.observe([(session, request("r1", "x"))], none(), 0);
     let turn = start(&mut ledger, 0);
     assert_eq!(ledger.clear(), Some(turn.clone()));
     assert!(!ledger.is_active());
     let (_, key, expected) = &turn.prompts[0];
-    assert_eq!(ledger.claim(key, expected), Claim::Gone);
+    assert_eq!(ledger.claim(key, expected, 0), Claim::Gone);
 }
