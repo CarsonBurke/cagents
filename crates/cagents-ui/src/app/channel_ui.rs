@@ -3272,15 +3272,18 @@ impl Cagents {
                     // A live agent shows as its provider; an open shell with no
                     // agent as a terminal. A chat whose provider has not
                     // started, or has ended, has no one to show.
-                    match (state.card_activity(*id), &card.kind) {
+                    let member = match (state.card_activity(*id), &card.kind) {
                         // A native chat reports an unknown state once its
                         // provider has exited, and before it has started.
                         (Some(activity), CardKind::Chat(_))
-                            if activity.state == crate::agent::ActivityState::Unknown => {}
-                        (Some(activity), _) => members.add_agent(
+                            if activity.state == crate::agent::ActivityState::Unknown =>
+                        {
+                            None
+                        }
+                        (Some(activity), _) => Some(sidebar::ChannelMember::Agent(
                             activity.provider,
                             sidebar::ChannelMemberState::of(activity.state, attention.limited != 0),
-                        ),
+                        )),
                         // A shell that ended, or whose runtime failed, has
                         // nobody in it.
                         (None, CardKind::Terminal(session))
@@ -3290,15 +3293,32 @@ impl Cagents {
                                     TerminalContinuity::Failed { .. }
                                 ) =>
                         {
-                            match crate::agent::Provider::recognize_launch(&session.launch) {
-                                // An agent launched in the terminal that has
-                                // yet to report what it is doing.
-                                Some(provider) => members
-                                    .add_agent(provider, sidebar::ChannelMemberState::Running),
-                                None => members.add_terminal(),
-                            }
+                            Some(
+                                match crate::agent::Provider::recognize_launch(&session.launch) {
+                                    // An agent launched in the terminal that has
+                                    // yet to report what it is doing.
+                                    Some(provider) => sidebar::ChannelMember::Agent(
+                                        provider,
+                                        sidebar::ChannelMemberState::Running,
+                                    ),
+                                    None => sidebar::ChannelMember::Terminal,
+                                },
+                            )
                         }
-                        (None, _) => {}
+                        (None, _) => None,
+                    };
+                    // The row's mark is the leftmost agent pane, the one the
+                    // user reads the channel by in its pane strip; the cards
+                    // are in pane order. Who needs the user is still told
+                    // at the row's end, and the badge still counts everyone.
+                    match member {
+                        Some(member @ sidebar::ChannelMember::Agent(..))
+                            if members.agents() == 0 =>
+                        {
+                            members.add_lead(member);
+                        }
+                        Some(member) => members.add(member),
+                        None => {}
                     }
                     if attention != sidebar::AttentionSummary::default() {
                         let resource = match &card.kind {
@@ -4483,6 +4503,96 @@ pub(in crate::app) mod tests {
         app.refresh_sidebar_channels();
         let row = &app.sidebar_model.projects[0].channels[0];
         assert!(row.members.is_empty(), "the channel keeps its glyph");
+    }
+
+    /// The row's mark is the leftmost agent pane, whatever the others are
+    /// doing: it is the pane the user reads the channel by in its strip. A
+    /// plain shell before it does not lead, and moving another agent's pane
+    /// to the left hands it the mark. The badge still counts everyone and
+    /// the row's end still says who is working.
+    #[test]
+    fn a_channel_row_is_led_by_its_leftmost_agent_pane() {
+        use crate::agent::{Activity, ActivityState, Provider};
+        use crate::sidebar::{ChannelMember, ChannelMemberState};
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let project = ProjectId::new();
+        let durable = Arc::make_mut(&mut app.durable);
+        let shell = durable.cards[0].id;
+        let [terminal_agent, chat] = [CardId::new(), CardId::new()];
+        let mut agent_terminal = durable.cards[0].clone();
+        agent_terminal.id = terminal_agent;
+        durable.cards.push(agent_terminal);
+        let mut claude = durable.cards[0].clone();
+        claude.kind = crate::model::CardKind::Chat(chat_session());
+        claude.id = chat;
+        durable.cards.push(claude);
+        durable.channels.push(ProjectChannel {
+            title_source: Default::default(),
+            id: ChannelId::new(),
+            project_id: project,
+            title: "halfcheetah".into(),
+            ordinal: 0,
+            shared: false,
+            cards: vec![shell, terminal_agent, chat],
+            focused: Some(chat),
+            checkout: None,
+        });
+        app.sidebar_model.projects.push(SidebarProject::new(
+            project,
+            RepositoryId::new(),
+            "project".into(),
+            "/repo".into(),
+            Vec::new(),
+            Vec::new(),
+        ));
+        app.sidebar_state.set_card_activity(
+            terminal_agent,
+            Activity {
+                provider: Provider::Antigravity,
+                state: ActivityState::Idle,
+            },
+        );
+        app.sidebar_state.set_card_activity(
+            chat,
+            Activity {
+                provider: Provider::Claude,
+                state: ActivityState::Working,
+            },
+        );
+
+        app.refresh_sidebar_channels();
+        let row = &app.sidebar_model.projects[0].channels[0];
+        assert_eq!(
+            row.members.lead(),
+            Some(ChannelMember::Agent(
+                Provider::Antigravity,
+                ChannelMemberState::Idle
+            )),
+            "the leftmost agent leads though another works and a shell is further left"
+        );
+        assert_eq!(row.members.len(), 3, "the badge counts every member");
+        assert_eq!(row.attention.working, 1, "the row's end says who works");
+
+        // Dragging the chat's tab to the front hands it the mark.
+        Arc::make_mut(&mut app.durable).channels[0].cards = vec![chat, shell, terminal_agent];
+        app.refresh_sidebar_channels();
+        assert_eq!(
+            app.sidebar_model.projects[0].channels[0].members.lead(),
+            Some(ChannelMember::Agent(
+                Provider::Claude,
+                ChannelMemberState::Working
+            ))
+        );
+
+        // With no agent left, the shell is all there is to show.
+        app.sidebar_state.clear_agent_activity(chat);
+        app.sidebar_state.clear_agent_activity(terminal_agent);
+        Arc::make_mut(&mut app.durable).channels[0].cards = vec![chat, shell];
+        app.refresh_sidebar_channels();
+        assert_eq!(
+            app.sidebar_model.projects[0].channels[0].members.lead(),
+            Some(ChannelMember::Terminal)
+        );
     }
 
     /// The tooltip lists the members its badge counts, followed by the

@@ -1,6 +1,6 @@
 //! Who is at work in a channel: its live agents and its open plain
-//! terminals, drawn in place of the channel glyph as the mark of the one most
-//! worth seeing, with how many there are.
+//! terminals, drawn in place of the channel glyph as one member's mark, with
+//! how many there are.
 //!
 //! The row model keeps a [`Members`] tally rather than a list of sessions.
 //! It is a few counters, so the navigation cache compares it as cheaply as the
@@ -8,6 +8,12 @@
 //! working agents, then those waiting for input, stopped by a usage limit or
 //! idle, then terminals. Within one state, providers keep their declaration
 //! order, so a row does not reshuffle when an unrelated card moves.
+//!
+//! Which member the mark stands for is the caller's to name with
+//! [`Members::add_lead`]: a channel row names its leftmost agent pane, the
+//! one the user reads the channel by in its pane strip, and a Work card the
+//! session pressing its mark focuses. Unnamed, it is the first in display
+//! order.
 //!
 //! The row draws one mark, not one per member: at 1x a mark small enough to
 //! share the glyph column with others is a smudge, and faces repeated after
@@ -358,7 +364,7 @@ pub fn view<Message: 'static>(
     let width = badge
         .as_deref()
         .map(|label| BADGE_WIDTHS[usize::from(label.len() > 1)]);
-    let opacity = if ink == RowInk::Muted { 0.55 } else { 1.0 };
+    let opacity = if ink.quiet_glyph() { 0.55 } else { 1.0 };
     // Only the rail has room beside its lead for a second provider.
     let peek = members.peek().filter(|_| ground == Ground::Rail);
     let lone = badge.is_none() && peek.is_none();

@@ -4543,15 +4543,18 @@ fn project_hover_commands_preserve_disclosure_position_and_reserve_only_visible_
     assert_eq!(hovered.1.x + hovered.1.width, width);
 }
 
-/// Rows with open panes keep full strength and the rest recede. Channel
-/// activity never colors the identity glyph; pull requests retain their
-/// meaningful state colors.
+/// Rows with open panes keep a full-strength glyph and idle rows quiet
+/// theirs. Channel activity never colors the identity glyph; pull requests
+/// retain their meaningful state colors.
 #[test]
-fn rows_without_panes_mute_and_channel_glyphs_stay_neutral() {
+fn rows_without_panes_quiet_their_glyph_and_channel_glyphs_stay_neutral() {
     use crate::agent::ActivityState;
     assert_eq!(RowInk::of(true, false), RowInk::Full);
     assert_eq!(RowInk::of(false, true), RowInk::Full);
-    assert_eq!(RowInk::of(false, false), RowInk::Muted);
+    assert_eq!(RowInk::of(false, false), RowInk::Idle);
+    assert!(!RowInk::Full.quiet_glyph());
+    assert!(RowInk::Idle.quiet_glyph());
+    assert!(RowInk::Muted.quiet_glyph());
 
     let channel = |activity, unread, has_panes| {
         SidebarChannel::new(
@@ -4574,7 +4577,7 @@ fn rows_without_panes_mute_and_channel_glyphs_stay_neutral() {
     );
     assert_eq!(
         tone(&channel(None, false, false), Listing::Live),
-        GlyphTone::Ink(RowInk::Muted)
+        GlyphTone::Ink(RowInk::Idle)
     );
     assert_eq!(
         tone(
@@ -4620,7 +4623,7 @@ fn rows_without_panes_mute_and_channel_glyphs_stay_neutral() {
     );
     assert_eq!(
         worktree_glyph_tone(None, RowInk::of(false, false)),
-        GlyphTone::Ink(RowInk::Muted)
+        GlyphTone::Ink(RowInk::Idle)
     );
     assert_eq!(
         worktree_glyph_tone(None, RowInk::of(false, true)),
@@ -4634,7 +4637,7 @@ fn rows_without_panes_mute_and_channel_glyphs_stay_neutral() {
     );
     assert_eq!(
         worktree_glyph_tone(Some(PullRequestTone::Neutral), RowInk::of(false, false)),
-        GlyphTone::Ink(RowInk::Muted),
+        GlyphTone::Ink(RowInk::Idle),
         "a neutral pull request carries no news"
     );
     assert_eq!(
@@ -4644,12 +4647,124 @@ fn rows_without_panes_mute_and_channel_glyphs_stay_neutral() {
     );
     assert_eq!(
         worktree_glyph_tone(Some(PullRequestTone::Draft), RowInk::of(false, false)),
-        GlyphTone::Draft(RowInk::Muted)
+        GlyphTone::Draft(RowInk::Idle)
     );
     for tone in [PullRequestTone::Merged, PullRequestTone::Danger] {
         assert_eq!(
             worktree_glyph_tone(Some(tone), RowInk::of(false, false)),
             GlyphTone::PullRequest(tone)
+        );
+    }
+}
+
+/// An idle row, with nothing open and nothing new, paints its name as
+/// strongly as a row with work open: in a long-lived workspace most rows are
+/// idle, and greying all their names made ordinary content read as disabled.
+/// Only a row receding as a whole, here one read under Attention, paints its
+/// name in another ink. Checked on the drawn pixels in both themes.
+#[test]
+fn idle_rows_keep_full_strength_names() {
+    use cosmic::iced::{
+        Color, Rectangle,
+        advanced::{
+            mouse,
+            renderer::{Headless, Style},
+        },
+    };
+    const TITLE: &str = "Investigate login";
+    const WIDTH: f32 = 260.0;
+    let row = |has_panes, listing| {
+        let channel = SidebarChannel::new(
+            ChannelId::from_uuid(Uuid::from_u128(21)),
+            TITLE.into(),
+            false,
+            None,
+            false,
+            1,
+            has_panes,
+            1,
+        );
+        channel_view(
+            &project(),
+            &channel,
+            listing,
+            channel.attention,
+            false,
+            false,
+            None,
+            "",
+        )
+    };
+    // How much ink the name lays down: its pixels' departure from the
+    // ground, summed over its bounds.
+    let name_ink = |theme: &cosmic::Theme, has_panes, listing| {
+        let bounds = drawn_texts(row(has_panes, listing), WIDTH)
+            .into_iter()
+            .find(|(text, _)| text == TITLE)
+            .expect("the row draws its name")
+            .1;
+        let mut renderer = headless_renderer();
+        let mut element = row(has_panes, listing);
+        let mut tree = Tree::new(&element);
+        let viewport = Rectangle::with_size(Size::new(WIDTH, WORKTREE_ROW_HEIGHT));
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        element.as_widget().draw(
+            &tree,
+            &mut renderer,
+            theme,
+            &Style {
+                // What the sidebar's container passes down to unstyled text.
+                text_color: theme.current_container().on.into(),
+                ..Style::default()
+            },
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &viewport,
+        );
+        let ground: Color = theme.current_container().base.into();
+        let ground = ground.into_rgba8();
+        let width = WIDTH as usize;
+        let pixels = renderer.screenshot(
+            Size::new(width as u32, WORKTREE_ROW_HEIGHT as u32),
+            1.0,
+            Color::from_rgba8(ground[0], ground[1], ground[2], 1.0),
+        );
+        let (left, right) = (bounds.x as usize, (bounds.x + bounds.width) as usize);
+        let (top, bottom) = (bounds.y as usize, (bounds.y + bounds.height) as usize);
+        (top..bottom.min(WORKTREE_ROW_HEIGHT as usize))
+            .flat_map(|y| (left..right.min(width)).map(move |x| (y * width + x) * 4))
+            .map(|offset| {
+                pixels[offset..offset + 3]
+                    .iter()
+                    .zip(ground)
+                    .map(|(value, ground)| value.abs_diff(ground))
+                    .max()
+                    .unwrap_or(0)
+            })
+            .map(u32::from)
+            .sum::<u32>()
+    };
+    for (label, theme) in [
+        ("light", cosmic::Theme::light()),
+        ("dark", cosmic::Theme::dark()),
+    ] {
+        let open = name_ink(&theme, true, Listing::Live);
+        let idle = name_ink(&theme, false, Listing::Live);
+        let read = name_ink(&theme, true, Listing::Read);
+        assert!(open > 1_000, "{label}: the name is drawn at all ({open})");
+        assert!(
+            idle.abs_diff(open) <= open / 100,
+            "{label}: an idle row's name keeps full strength (open {open}, idle {idle})"
+        );
+        // The measure can tell the two inks apart: a row read under
+        // Attention, which does recede, draws its name differently.
+        assert!(
+            read.abs_diff(open) > open / 100,
+            "{label}: a row read under Attention recedes (open {open}, read {read})"
         );
     }
 }

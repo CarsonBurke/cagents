@@ -9045,15 +9045,23 @@ fn compact_project<'a>(
 
 /// How strongly a navigation row draws where no state color claims it.
 ///
-/// A worktree or channel with an open pane is somewhere the user has work in
-/// front of them, so it keeps full strength; one with nothing open recedes,
-/// which is what lets the rows that deserve focus stand out in a long list.
-/// Unread news keeps a row at full strength too: it is a reason to go back
-/// even when nothing is open there. The glyph and the label follow the same
-/// rule, so a row reads as one strength rather than two.
+/// A worktree or channel with an open pane, or with unread news, is
+/// somewhere the user has a reason to be, so its glyph keeps full strength;
+/// one with nothing open is idle, and only its glyph recedes. The label is
+/// what the user reads and navigates by, so an idle row keeps it at full
+/// contrast: in a long-lived workspace most rows are idle, and greying every
+/// one of their names made ordinary content look disabled. Live work is
+/// told by the provider mark, the spinner and the badges, not by the name.
+///
+/// A row receding as a whole, label too, says something transient about it:
+/// it is being deleted, or the Attention list keeps it after it was dealt
+/// with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowInk {
     Full,
+    /// Nothing open and nothing new: a quieter glyph, a full-strength label.
+    Idle,
+    /// Receding as a whole, glyph and label.
     Muted,
 }
 
@@ -9062,7 +9070,7 @@ impl RowInk {
         if has_panes || unread {
             Self::Full
         } else {
-            Self::Muted
+            Self::Idle
         }
     }
 
@@ -9073,23 +9081,29 @@ impl RowInk {
         }
     }
 
+    /// Whether the glyph steps back from the label's full strength.
+    fn quiet_glyph(self) -> bool {
+        self != Self::Full
+    }
+
     fn icon_color(self, theme: &cosmic::Theme) -> cosmic::iced::Color {
-        match self {
-            Self::Full => theme.current_container().on.into(),
-            Self::Muted => design::muted_icon_color(theme),
+        if self.quiet_glyph() {
+            design::muted_icon_color(theme)
+        } else {
+            theme.current_container().on.into()
         }
     }
 
     fn text_class(self) -> theme::Text {
         match self {
-            Self::Full => theme::Text::default(),
+            Self::Full | Self::Idle => theme::Text::default(),
             Self::Muted => theme::Text::Custom(design::muted_text),
         }
     }
 }
 
 /// How the Attention filter lists a row. A row kept because it was dealt
-/// with under Attention holds its place but recedes like an idle row, since
+/// with under Attention holds its place but recedes, label and glyph, since
 /// it is no longer news.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Listing {
@@ -9138,8 +9152,8 @@ impl WorktreeRowState {
 enum GlyphTone {
     Ink(RowInk),
     /// A draft pull request. Its cue is being quieter than its neighbours,
-    /// which no fixed color can say beside rows that are themselves either
-    /// full or muted, so it stays one step below whatever the row's ink is.
+    /// which no fixed color can say beside glyphs that are themselves either
+    /// full or quiet, so it stays one step below whatever the row's glyph is.
     Draft(RowInk),
     PullRequest(PullRequestTone),
 }
@@ -9148,8 +9162,8 @@ impl GlyphTone {
     fn color(self, theme: &cosmic::Theme) -> cosmic::iced::Color {
         match self {
             Self::Ink(ink) => ink.icon_color(theme),
-            Self::Draft(RowInk::Full) => design::muted_icon_color(theme),
-            Self::Draft(RowInk::Muted) => PullRequestTone::Draft.color(theme),
+            Self::Draft(ink) if ink.quiet_glyph() => PullRequestTone::Draft.color(theme),
+            Self::Draft(_) => design::muted_icon_color(theme),
             Self::PullRequest(tone) => tone.color(theme),
         }
     }
