@@ -7176,28 +7176,31 @@ impl Cagents {
                 }
                 // The login has the row's whole width, and its origin and
                 // usage share the line under it: an address has no spaces
-                // to wrap at, so beside the usage it ran under it.
-                let origin = match &conflict {
-                    Some(_) => state.account_origin(account).to_owned(),
-                    None if !account.usage().present => {
-                        format!("{} · Unavailable", state.account_origin(account))
-                    }
-                    None => state.account_origin(account).to_owned(),
+                // to wrap at, so beside the usage it ran under it. A long
+                // login gives way in the middle, keeping the domain that
+                // often tells two addresses apart.
+                let (usage, tone) = match &conflict {
+                    Some(conflict) => (conflict.label().to_owned(), summary.tone),
+                    // Figures for a home that has gone are stale; the state
+                    // takes the usage's place rather than fading off the
+                    // origin beside it.
+                    None if !account.usage().present => ("Unavailable".to_owned(), ChipTone::Stale),
+                    None => (summary.text, summary.tone),
                 };
-                let usage = conflict
-                    .as_ref()
-                    .map_or_else(|| summary.text, |conflict| conflict.label().to_owned());
                 items.push(
                     widget::column::with_children(vec![
                         crate::ui_controls::fade_text(state.display_name(account).to_owned())
+                            .edge(crate::ui_controls::FadeEdge::Middle)
                             .width(Length::Fill)
                             .into(),
                         widget::row::with_children(vec![
-                            crate::ui_controls::FadeText::caption(origin)
-                                .width(Length::Fill)
-                                .into(),
+                            crate::ui_controls::FadeText::caption(
+                                state.account_origin(account).to_owned(),
+                            )
+                            .width(Length::Fill)
+                            .into(),
                             design::caption(usage)
-                                .class(summary.tone.text_class())
+                                .class(tone.text_class())
                                 .wrapping(cosmic::iced::widget::text::Wrapping::None)
                                 .into(),
                         ])

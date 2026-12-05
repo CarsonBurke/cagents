@@ -57,16 +57,16 @@ fixture=$CAGENTS_EVIDENCE_TASK/fixture
 # restoring the session's panes, refuses with daemon_busy. That refusal comes
 # before the link is made, so asking again cannot link the home twice.
 link() {
-    local reply attempt
-    for attempt in $(seq 30); do
-        if reply=$(evidence cli --json account link claude "$1"); then
-            printf '%s\n' "$reply"
+    local reply error
+    for _ in $(seq 30); do
+        # The reply is on stdout; a refusal's JSON on stderr.
+        if { error=$(evidence cli --json account link claude "$1" 2>&1 >&3); } 3>&1; then
             return
         fi
-        jq -e '.error.details.code == "daemon_busy"' <<<"$reply" >/dev/null 2>&1 || break
+        jq -e '.error.details.code == "daemon_busy"' <<<"$error" >/dev/null 2>&1 || break
         sleep 1
     done
-    printf '%s\n' "$reply" >&2
+    printf '%s\n' "$error" >&2
     return 1
 }
 scene=$here/tests/fixtures/website-scene.py
