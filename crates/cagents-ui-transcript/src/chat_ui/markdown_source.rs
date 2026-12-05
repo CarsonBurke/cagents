@@ -195,6 +195,8 @@ impl Source {
         self.literal_tail = body.get(self.consumed..).is_some_and(|raw| {
             raw == self.tail
                 && !raw.contains('\n')
+                // A backslash may yet open math in TeX's delimiters.
+                && !raw.ends_with('\\')
                 && raw.chars().next().is_some_and(char::is_alphabetic)
         });
         match step {
@@ -321,6 +323,9 @@ struct Blocks {
     span: usize,
     /// Display math the paragraph's last line opened and left open.
     display: Option<Display>,
+    /// Whether the paragraph so far has a dollar sign that math written in
+    /// TeX's delimiters, handed over in dollar signs, could pair with.
+    dollars: bool,
 }
 
 /// Display math that runs on over the lines after the one that opened it.
@@ -356,6 +361,7 @@ impl Default for Blocks {
             quote: 0,
             span: 0,
             display: None,
+            dollars: false,
         }
     }
 }
@@ -415,6 +421,7 @@ impl Blocks {
             }
             self.blank = true;
             self.span = 0;
+            self.dollars = false;
             return Read::Final;
         }
         let indent = indentation(text);
@@ -483,6 +490,7 @@ impl Blocks {
         }
         if !continues(text) {
             self.span = 0;
+            self.dollars = false;
         }
         let trailing_indent = if quoted > 0 && text.as_bytes().get(content) == Some(&b'\t') {
             // A quote marker can consume the first column of a tab, with
@@ -544,6 +552,7 @@ impl Blocks {
             inline(
                 rest,
                 &mut self.span,
+                &mut self.dollars,
                 &mut self.display,
                 Prose {
                     content_start: None,
@@ -552,7 +561,14 @@ impl Blocks {
                 out,
             )
         } else {
-            inline(text, &mut self.span, &mut self.display, prose, out)
+            inline(
+                text,
+                &mut self.span,
+                &mut self.dollars,
+                &mut self.display,
+                prose,
+                out,
+            )
         };
         self.end_line(ending, out);
         read
@@ -606,16 +622,23 @@ impl Blocks {
             if let Some(at) = block_marker(inner) {
                 out.push_str(&inner[..at]);
                 out.push('\\');
-                inline(&inner[at..], &mut 0, &mut None, prose, out);
+                inline(&inner[at..], &mut 0, &mut true, &mut None, prose, out);
             } else {
-                inline(inner, &mut 0, &mut None, prose, out);
+                inline(inner, &mut 0, &mut true, &mut None, prose, out);
             }
             self.display = Some(display);
             out.push_str(ending);
             return Some(Read::Open);
         }
         // Its end was found ahead, so this line is in it, as far as the
-        // closing delimiter if it holds it.
+        // closing delimiter if it holds it. Only the markers of the quotes
+        // and the list item it is in are the Markdown's: its indentation
+        // past them is the TeX's, which Copy gives back.
+        let container = match quote {
+            0 => self.items.last().copied().unwrap_or(0),
+            _ => 0,
+        };
+        let inner = past_columns(&text[quoted..], container);
         let Some(end) = Tex::default().read(inner, display.closer, true) else {
             out.push_str(inner);
             self.display = Some(display);
@@ -631,10 +654,34 @@ impl Blocks {
         if display.closer == Closer::Bracket {
             out.push_str("$$");
         }
-        let read = inline(&inner[end..], &mut self.span, &mut self.display, prose, out);
+        let read = inline(
+            &inner[end..],
+            &mut self.span,
+            &mut self.dollars,
+            &mut self.display,
+            prose,
+            out,
+        );
         self.end_line(ending, out);
         Some(read)
     }
+}
+
+/// `line` less up to `columns` columns of its indentation.
+fn past_columns(line: &str, columns: usize) -> &str {
+    let mut column = 0;
+    for (index, byte) in line.bytes().enumerate() {
+        let next = match byte {
+            b' ' => column + 1,
+            b'\t' => column + 4 - column % 4,
+            _ => return &line[index..],
+        };
+        if next > columns {
+            return &line[index..];
+        }
+        column = next;
+    }
+    ""
 }
 
 /// What stands for `ending`, a line end inside display math.
@@ -867,6 +914,7 @@ struct Prose<'a> {
 fn inline(
     text: &str,
     span: &mut usize,
+    dollars: &mut bool,
     display: &mut Option<Display>,
     prose: Prose<'_>,
     out: &mut String,
@@ -894,7 +942,7 @@ fn inline(
                 } else {
                     Closer::Bracket
                 };
-                match math(text, at, closer, prose) {
+                match math(text, at, closer, prose, *dollars) {
                     Math::Inline(end) => {
                         // `$\(…\)$` or `$$\[…\]$$`: math, which the parser
                         // knows was written in TeX's delimiters.
@@ -938,7 +986,7 @@ fn inline(
                 && bytes.get(at + 1) == Some(&b'$')
                 && bytes.get(at + 2) != Some(&b'$') =>
             {
-                match math(text, at, Closer::Dollars, prose) {
+                match math(text, at, Closer::Dollars, prose, *dollars) {
                     Math::Lines => {
                         out.push_str(&text[copied..]);
                         *display = Some(Display {
@@ -961,6 +1009,10 @@ fn inline(
                 }
             }
             b'\\' if bytes.get(at + 1).is_some_and(u8::is_ascii_punctuation) => at += 2,
+            b'$' => {
+                *dollars = !*dollars;
+                at += 1;
+            }
             b'`' => {
                 let run = run_length(&bytes[at..], b'`');
                 if let Some(end) = closing_run(bytes, at + run, run) {
@@ -1049,11 +1101,8 @@ enum Math {
 /// a word on the outside, hold balanced TeX that typesets, and, for `\[`
 /// in one line, have what makes it math rather than a word in brackets. `\(`
 /// holding nothing but words, as in "\( and \)", is not math either.
-fn math(text: &str, at: usize, closer: Closer, prose: Prose<'_>) -> Math {
-    let before = text[..at].chars().next_back();
-    if closer != Closer::Dollars
-        && before.is_some_and(|before| before.is_alphanumeric() || matches!(before, ']' | '!'))
-    {
+fn math(text: &str, at: usize, closer: Closer, prose: Prose<'_>, dollars: bool) -> Math {
+    if closer != Closer::Dollars && (dollars || !free(&text[..at])) {
         return Math::Not;
     }
     let start = at + 2;
@@ -1096,11 +1145,40 @@ fn math(text: &str, at: usize, closer: Closer, prose: Prose<'_>) -> Math {
         // A table's cells are split at `|` before math is read.
         && (prose.following.is_some() || !source.contains('|'))
         && match closer {
-            Closer::Parenthesis => !words(source),
-            _ => source.contains(['\\', '^', '_', '=', '+', '<', '>']),
+            Closer::Parenthesis => !words(source) && !pattern(source),
+            // Alone on its line, it is display math whatever it holds.
+            _ => {
+                source.contains(['\\', '^', '_', '=', '+', '<', '>'])
+                    || (prose.content_start == Some(at) && text[end..].trim().is_empty())
+            }
         }
         && super::math::typeset(source, closer == Closer::Bracket).is_some();
     if math { Math::Inline(end) } else { Math::Not }
+}
+
+/// Whether a delimiter after `before` stands apart from what precedes it:
+/// at the start of the line, or after white space or opening punctuation,
+/// and not in a web address or a link's destination, which escape their
+/// parentheses as `Avatar_\(2009_film\)`.
+fn free(before: &str) -> bool {
+    let Some(last) = before.chars().next_back() else {
+        return true;
+    };
+    let word = before
+        .rsplit(char::is_whitespace)
+        .next()
+        .unwrap_or_default();
+    (last.is_whitespace() || matches!(last, '(' | '[' | '{' | '"' | '\'' | '*' | '“' | '‘'))
+        && !word.contains("](")
+        && !word.contains("]:")
+        && !word.contains("://")
+}
+
+/// Whether `source` reads as a regular expression rather than TeX.
+fn pattern(source: &str) -> bool {
+    ["[^", ".*", ".+", "]+", "]*", "]?", ")+", ")*"]
+        .iter()
+        .any(|pattern| source.contains(pattern))
 }
 
 /// Whether `source` is nothing but words, at least one of them longer than
@@ -1874,6 +1952,13 @@ mod tests {
                 "- item\n  $$\\[\u{2028}- x \\\\\u{2028}+ y\u{2028}\\]$$ done\n",
             ),
             ("$$\n- x\n# y\n$$\n", "$$\u{2028}- x\u{2028}# y\u{2028}$$\n"),
+            // Indentation inside the math is the TeX's, past the list item's.
+            (
+                "- \\[\n    a &= b\n  \\]\n",
+                "- $$\\[\u{2028}  a &= b\u{2028}\\]$$\n",
+            ),
+            ("\\[ x \\]\n", "$$\\[ x \\]$$\n"),
+            ("$5 and $6, then \\(x\\).", "$5 and $6, then $\\(x\\)$."),
         ] {
             assert_eq!(rewrite(body), expected, "{body:?}");
         }
@@ -1893,6 +1978,12 @@ mod tests {
             "\\[\nnever\n\nclosed \\]\n",
             "\\[\nstill open",
             "\\[ x^2\nsplit \\]\n",
+            // Escaped in addresses, and where a price's dollar sign could
+            // pair with the one math is handed over in.
+            "See [Avatar](https://en.wikipedia.org/wiki/Avatar_\\(2009_film\\)) now",
+            "Open https://x.org/wiki/F_\\(2009_film\\) or [a](\\(x_1\\)).",
+            "Costs $5 (\\(x\\)) and more",
+            "Match \\([a-z]+\\) or \\(a.*b\\).",
         ] {
             assert_eq!(rewrite(body), body, "{body:?}");
         }
@@ -1940,6 +2031,14 @@ mod tests {
         take(source.advance("\\[\nx\n", true), &mut given);
         take(source.advance("\\[\nx\n\nnext", true), &mut given);
         assert_eq!(given, "\\[\nx\n\nnext");
+
+        // A backslash at the end of a delta may yet open math, so the
+        // letters after it are not taken as plain text.
+        let mut source = Source::default();
+        let mut given = String::new();
+        take(source.advance_append("Intro \\", true), &mut given);
+        take(source.advance_append("Intro \\(x + y", true), &mut given);
+        assert_eq!(given, unfinished("Intro \\(x + y"));
 
         // No restart for any cut of the math corpus.
         for body in &CORPUS[CORPUS.len() - 4..] {
