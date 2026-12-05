@@ -373,7 +373,11 @@ fn add_saved_consoles(
                 title: agent.name,
                 channel,
                 view_scope: Some(agent.placement),
-                channel_repository: channel.map(|_| agent.spec.target.repository.clone()),
+                // The channel's own project, which a moved agent's is not.
+                channel_repository: match channel {
+                    Some(id) => store.channel(id)?.map(|channel| channel.repository),
+                    None => None,
+                },
                 lineage_channel: None,
                 state: crate::agent::ActivityState::Idle,
                 directory: Some(session.launch.recipe.working_directory.clone()),

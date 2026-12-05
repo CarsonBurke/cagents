@@ -453,7 +453,10 @@ impl Pane {
                 &self.shortcuts,
                 720.0,
                 0.0,
-                Place { branch: None },
+                Place {
+                    branch: None,
+                    works_in: None,
+                },
                 true,
                 None,
                 Vec::new(),
@@ -592,7 +595,10 @@ impl Pane {
             &self.shortcuts,
             720.0,
             0.0,
-            Place { branch: None },
+            Place {
+                branch: None,
+                works_in: None,
+            },
             true,
             None,
             Vec::new(),

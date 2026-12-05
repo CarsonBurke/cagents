@@ -19076,6 +19076,25 @@
               ]
             ]
           }
+        ],
+        [
+          "NewChannelInProject",
+          {
+            "Struct": [
+              [
+                "id",
+                "Bytes"
+              ],
+              [
+                "title",
+                "Str"
+              ],
+              [
+                "repository",
+                "Str"
+              ]
+            ]
+          }
         ]
       ]
     },

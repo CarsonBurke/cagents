@@ -384,7 +384,17 @@ pub(super) fn list(
             Relation::Peer
         };
         let related = relation != Relation::Peer;
-        if !related && wanted.is_some() && project != wanted {
+        let channel_repository = channel
+            .and_then(|id| model.channel(id))
+            .map(|channel| channel.repository.clone());
+        // A project's sessions are those working in it and those shown in its
+        // channels: a moved pane can be shown in one project and work in
+        // another.
+        if !related
+            && wanted.is_some()
+            && project != wanted
+            && channel_repository.as_ref() != wanted.as_ref()
+        {
             placement.remove(&live.id);
             continue;
         }
@@ -393,9 +403,7 @@ pub(super) fn list(
             surface: live.surface,
             channel,
             view_scope,
-            channel_repository: channel
-                .and_then(|id| model.channel(id))
-                .map(|channel| channel.repository.clone()),
+            channel_repository,
             lineage_channel: (Some(live.id) == caller)
                 .then(|| lineage_channel.clone())
                 .flatten(),

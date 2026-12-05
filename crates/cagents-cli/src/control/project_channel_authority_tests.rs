@@ -913,13 +913,12 @@ fn selected_readiness_and_connection_failures_keep_original_error_and_never_retr
     assert_eq!(attempts.get(), 1);
 }
 
-/// The daemon owns the same-project rule since #3708
-/// (`host::agent_execution::tests::pane_move` covers it). The CLI sends the
-/// one move it resolved, never a workspace edit, and keeps the daemon's
-/// refusal as its sentence.
+/// The daemon owns what a move may do (`host::agent_execution::tests::
+/// pane_move` covers it). The CLI sends the one move it resolved, never a
+/// workspace edit, and keeps the daemon's refusal as its sentence.
 #[test]
-fn public_move_reports_the_daemons_cross_project_refusal_without_editing() {
-    const REFUSAL: &str = "Channel \"channel 1\" is in /inert-other-project, and this pane works in the fixture folder. A pane moves only between channels of its own project";
+fn public_move_reports_the_daemons_refusal_without_editing() {
+    const REFUSAL: &str = "The destination view is no longer open";
     let fixture = Fixture::new();
     let mut model = fixture.model.clone();
     model

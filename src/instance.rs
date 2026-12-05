@@ -5329,6 +5329,15 @@ mod tests {
         }
     }
 
+    /// The exact successor's copy of the guard's launch fence. It releases by
+    /// unlocking the shared description, not merely closing this descriptor:
+    /// a sibling test that forks meanwhile holds its own copy until exec, and
+    /// a bare close would leave the fence locked for that child.
+    #[cfg(target_os = "linux")]
+    fn successor_copy(guard: &UiUpdateGuard) -> OwnedLock {
+        OwnedLock(Some(guard.lock.as_ref().unwrap().try_clone().unwrap()))
+    }
+
     /// A process that holds a window slot lease the way a closing window
     /// does, optionally ignoring SIGTERM like a window stuck in teardown.
     struct LingeringWindow(process::Child);
@@ -5993,7 +6002,7 @@ mod tests {
             .path()
             .join(format!("{APPLICATION_LOCK_FILE}.update"));
         let mut guard = guard_in(runtime.path());
-        let inherited = guard.lock.as_ref().unwrap().try_clone().unwrap();
+        let inherited = successor_copy(&guard);
         guard.leave_launch_fence_with_successor();
         drop(guard);
         assert!(owned_lock(&path, libc::LOCK_EX | libc::LOCK_NB).is_err());
@@ -6008,7 +6017,7 @@ mod tests {
         let path = daemon_admission::fence_path_in(runtime.path());
         let mut guard = guard_in(runtime.path());
         guard.closed.push(PRIMARY_WINDOW.into());
-        let inherited = guard.lock.as_ref().unwrap().try_clone().unwrap();
+        let inherited = successor_copy(&guard);
         assert!(matches!(
             guard.wait_after_successor(Duration::ZERO),
             Err(error) if error.kind() == io::ErrorKind::TimedOut
@@ -6020,7 +6029,7 @@ mod tests {
         assert!(!private_lock_is_held(&path).unwrap());
         let mut guard = guard_in(runtime.path());
         guard.closed.push(PRIMARY_WINDOW.into());
-        let inherited = guard.lock.as_ref().unwrap().try_clone().unwrap();
+        let inherited = successor_copy(&guard);
         let (guard, slots) = std::thread::scope(|scope| {
             let (started, waiting) = std::sync::mpsc::sync_channel(0);
             let waiter = scope.spawn(move || {
@@ -6052,7 +6061,7 @@ mod tests {
                 guard.set_fallback_executable(executable.clone());
                 guard.set_recovery_restore_only();
                 guard.closed.push(PRIMARY_WINDOW.into());
-                let inherited = guard.lock.as_ref().unwrap().try_clone().unwrap();
+                let inherited = successor_copy(&guard);
                 let fence = daemon_admission::fence_path_in(&guard.runtime);
                 assert!(matches!(
                     guard.wait_after_successor(Duration::ZERO),

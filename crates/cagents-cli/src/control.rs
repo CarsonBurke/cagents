@@ -3002,15 +3002,32 @@ impl ResolveChannel for ChannelCommand {
         model: Option<&WorkspaceModel>,
     ) -> Result<ResolvedChannel, AppError> {
         Ok(match self {
-            Self::Move { target, to, new } => ResolvedChannel::Move {
+            Self::Move {
+                target,
+                to,
+                new,
+                project,
+            } => ResolvedChannel::Move {
                 target,
                 to: match (to, new) {
                     (Some(channel), _) => {
                         cagents::workspace_model::PaneDestination::Channel(channel)
                     }
-                    (None, Some(title)) => cagents::workspace_model::PaneDestination::NewChannel {
-                        id: ChannelId::new(),
-                        title,
+                    (None, Some(title)) => match project {
+                        // The daemon finds the open project holding this
+                        // folder; here it only becomes the absolute path the
+                        // caller meant, which the daemon cannot know.
+                        Some(project) => {
+                            cagents::workspace_model::PaneDestination::NewChannelInProject {
+                                id: ChannelId::new(),
+                                title,
+                                repository: project_directory(Some(project))?,
+                            }
+                        }
+                        None => cagents::workspace_model::PaneDestination::NewChannel {
+                            id: ChannelId::new(),
+                            title,
+                        },
                     },
                     (None, None) => {
                         return Err(AppError::new(

@@ -76,7 +76,8 @@ impl Page {
         &'a self,
         context: Context<'a>,
     ) -> Element<'a, Action> {
-        let back = icon_button(Icon::ChevronLeft, "Back to candidates (Escape)")
+        let back = icon_button(Icon::ChevronLeft, "Back to candidates")
+            .chord(Some("Escape"))
             .id(widget::Id::new(BACK_ID))
             .on_press_maybe(self.gated(context, Action::Back));
         let Some(candidate) = &self.candidate else {
@@ -875,7 +876,10 @@ impl Page {
                 .into(),
             );
         }
-        footer.push(crate::interaction::tooltip(send, "Send (Ctrl+Enter)"));
+        footer.push(crate::interaction::tooltip(
+            send,
+            crate::interaction::RichTip::new("Send").shortcut("Ctrl+Enter"),
+        ));
         let mut rows = vec![
             editor.into(),
             widget::row::with_children(footer)

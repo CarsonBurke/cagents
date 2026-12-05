@@ -438,8 +438,22 @@ impl WorkspaceReopening {
     }
 }
 
+/// A pane going back to the project it works in, waiting for the channel
+/// made for it there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct AwaitedMove {
+    pub(super) card: CardId,
+    pub(super) channel: crate::model::ChannelId,
+    /// Where the pane was shown when the person chose to move it back. Moved
+    /// anywhere else since, it stays where they put it.
+    pub(super) from: Scope,
+}
+
 #[derive(Default)]
 pub(super) struct State {
+    /// Panes going back to the project they work in, each waiting for the
+    /// channel made for it there to be published (#6630).
+    pub(super) moves_awaiting_channel: Vec<AwaitedMove>,
     pub(super) removals: HashMap<CardId, Option<removal::RemovalSource>>,
     // Full snapshots advance view/agent authority. Metadata-only folds advance
     // the outer model sequence without supplying either of these collections.
@@ -817,6 +831,7 @@ impl State {
             pending,
             source_bases,
             requested_transfers,
+            moves_awaiting_channel,
             deferred_transfer_updates,
             deferred_transfer_receipts,
             deferred_view_conflicts,
@@ -873,6 +888,7 @@ impl State {
             pending: pending.clone(),
             source_bases: source_bases.clone(),
             requested_transfers: requested_transfers.clone(),
+            moves_awaiting_channel: moves_awaiting_channel.clone(),
             deferred_transfer_updates: deferred_transfer_updates.clone(),
             deferred_transfer_receipts: deferred_transfer_receipts.clone(),
             deferred_view_conflicts: deferred_view_conflicts.clone(),
@@ -2525,14 +2541,28 @@ impl Cagents {
         Some((source, repository))
     }
 
+    /// Any open channel but the pane's own: in any open project for a
+    /// session or page, which keeps working where it did wherever it is
+    /// shown, and in its own project for a view of that project's files.
     fn pane_move_destination_allowed(
         &self,
         source: &Scope,
-        repository: &Path,
+        shown_in: &Path,
+        crosses: bool,
         destination: &crate::workspace_model::ModelChannel,
     ) -> bool {
         *source != Scope::Channel(destination.id)
-            && repository == destination.repository.as_path()
+            && (crosses || destination.repository == shown_in)
+            && self
+                .workspace_model
+                .projects
+                .iter()
+                .any(|project| project.repository == destination.repository)
+            && !self.project_ui.closed.contains(&destination.repository)
+            && !self
+                .workspace_model
+                .closed_projects
+                .contains(&destination.repository)
             && !self
                 .shared_views
                 .blocked
@@ -2550,44 +2580,88 @@ impl Cagents {
         card: CardId,
         channel: crate::model::ChannelId,
     ) -> Option<(Scope, u64)> {
-        let (source, repository) = self.pane_transfer_source(card)?;
+        let (source, shown_in) = self.pane_transfer_source(card)?;
         let destination = self.workspace_model.channel(channel)?;
-        self.pane_move_destination_allowed(&source.scope, repository, destination)
+        let crosses = self.pane_moves_across_projects(card);
+        self.pane_move_destination_allowed(&source.scope, shown_in, crosses, destination)
             .then(|| (source.scope.clone(), source.revision))
     }
 
     pub(super) fn pane_has_move_destination(&self, card: CardId) -> bool {
+        let crosses = self.pane_moves_across_projects(card);
         self.pane_transfer_source(card)
-            .is_some_and(|(source, repository)| {
+            .is_some_and(|(source, shown_in)| {
                 self.workspace_model.channels.iter().any(|channel| {
-                    self.pane_move_destination_allowed(&source.scope, repository, channel)
+                    self.pane_move_destination_allowed(&source.scope, shown_in, crosses, channel)
                 })
             })
     }
 
+    fn pane_moves_across_projects(&self, card: CardId) -> bool {
+        self.card_state(card)
+            .is_some_and(|card| card.kind.moves_across_projects())
+    }
+
     /// Authoritative channel metadata includes destinations this window has
-    /// never opened. The pane can originate in either kind of shared view.
+    /// never opened. The pane can originate in either kind of shared view,
+    /// and go to any project's channel (#6630): first those of the project
+    /// it is shown in, then of the project it works in, so moving it back is
+    /// near the top, then the others in Projects' order.
     pub(super) fn pane_move_destinations(
         &self,
         card: CardId,
     ) -> Vec<&crate::workspace_model::ModelChannel> {
-        let Some((source, repository)) = self.pane_transfer_source(card) else {
+        let Some((source, shown_in)) = self.pane_transfer_source(card) else {
             return Vec::new();
+        };
+        let crosses = self.pane_moves_across_projects(card);
+        let works_in = self
+            .card_state(card)
+            .and_then(worktree_ui::card_directory)
+            .and_then(|directory| self.worktree_paths.project_of(directory))
+            .and_then(|project| self.sidebar_model.project(project))
+            .map(|project| project.repository.as_path());
+        let rank = |repository: &Path| {
+            if repository == shown_in {
+                (0, 0)
+            } else if Some(repository) == works_in {
+                (1, 0)
+            } else {
+                let order = self
+                    .sidebar_model
+                    .projects
+                    .iter()
+                    .position(|project| project.repository == repository);
+                (2, order.unwrap_or(usize::MAX))
+            }
         };
         let mut channels: Vec<_> = self
             .workspace_model
             .channels
             .iter()
             .filter(|channel| {
-                self.pane_move_destination_allowed(&source.scope, repository, channel)
+                self.pane_move_destination_allowed(&source.scope, shown_in, crosses, channel)
             })
+            .map(|channel| (rank(&channel.repository), channel))
             .collect();
-        channels.sort_by_key(|channel| (std::cmp::Reverse(channel.ordinal), channel.id));
         channels
+            .sort_by_key(|(rank, channel)| (*rank, std::cmp::Reverse(channel.ordinal), channel.id));
+        channels.into_iter().map(|(_, channel)| channel).collect()
     }
 
+    /// The project a movable pane is shown in: its destinations there are
+    /// named by channel alone.
+    pub(super) fn pane_move_shown_in(&self, card: CardId) -> Option<&Path> {
+        self.pane_transfer_source(card)
+            .map(|(_, repository)| repository)
+    }
+
+    /// A destination's name in a move menu or picker: its title, numbered
+    /// when another channel of its project shares it, and "in" its project
+    /// when that is another than the one the pane is shown in.
     pub(super) fn pane_move_destination_label<'a>(
         &self,
+        card: CardId,
         channel: &'a crate::workspace_model::ModelChannel,
     ) -> Cow<'a, str> {
         let title = if channel.title.is_empty() {
@@ -2595,7 +2669,7 @@ impl Cagents {
         } else {
             &channel.title
         };
-        if self.workspace_model.channels.iter().any(|other| {
+        let mut label = if self.workspace_model.channels.iter().any(|other| {
             other.id != channel.id
                 && other.repository == channel.repository
                 && other.title == channel.title
@@ -2603,7 +2677,148 @@ impl Cagents {
             Cow::Owned(format!("{title} · {}", channel.ordinal))
         } else {
             Cow::Borrowed(title)
+        };
+        if self.pane_move_shown_in(card) != Some(channel.repository.as_path())
+            && let Some(project) = self
+                .workspace_model
+                .projects
+                .iter()
+                .find(|project| project.repository == channel.repository)
+        {
+            label = Cow::Owned(format!("{label} in {}", project.name));
         }
+        label
+    }
+
+    /// The project a session or page works in, when it is shown in another
+    /// open project's channel and its own is open too: where "Move back"
+    /// takes it.
+    pub(super) fn pane_move_back_project(&self, card: CardId) -> Option<ProjectId> {
+        self.pane_move_back_target(card).map(|(project, _)| project)
+    }
+
+    /// The project and listed checkout `card` works in, when "Move back" can
+    /// take it there.
+    fn pane_move_back_target(&self, card: CardId) -> Option<(ProjectId, PathBuf)> {
+        if !self.pane_moves_across_projects(card)
+            || self.pane_transfer_pending(card)
+            || self
+                .shared_views
+                .moves_awaiting_channel
+                .iter()
+                .any(|awaited| awaited.card == card)
+        {
+            return None;
+        }
+        let shown_in = self.pane_move_shown_in(card)?;
+        let (works_in, checkout) = self
+            .card_state(card)
+            .and_then(worktree_ui::card_directory)
+            .and_then(|directory| self.worktree_paths.checkout_of(directory))?;
+        let repository = &self.sidebar_model.project(works_in)?.repository;
+        (repository != shown_in
+            && !self.project_ui.closed.contains(repository)
+            && !self.workspace_model.closed_projects.contains(repository)
+            && self
+                .workspace_model
+                .projects
+                .iter()
+                .any(|project| &project.repository == repository))
+        .then(|| (works_in, checkout.to_path_buf()))
+    }
+
+    /// Moves `card` back to the project it works in: into a channel there on
+    /// its checkout, or into one made for it, named after it, once the
+    /// registry has that. Its channel there may have closed when the pane
+    /// moved away, as an emptied one does.
+    pub(super) fn move_pane_back(&mut self, card: CardId, project: ProjectId) -> Task<Message> {
+        if self.workspace_inputs_blocked() {
+            return Task::none();
+        }
+        let Some((works_in, checkout)) = self.pane_move_back_target(card) else {
+            return Task::none();
+        };
+        if works_in != project {
+            return Task::none();
+        }
+        let existing = self
+            .durable
+            .channels
+            .iter()
+            .filter(|channel| channel.project_id == project)
+            .filter(|channel| self.channel_directory(channel.id).as_ref() == Some(&checkout))
+            .filter(|channel| self.can_move_pane_to_channel(card, channel.id))
+            .min_by_key(|channel| channel.ordinal)
+            .map(|channel| channel.id);
+        if let Some(channel) = existing {
+            return self.move_pane_to_channel(card, channel);
+        }
+        let Some((from, _)) = self.pane_transfer_source(card) else {
+            return Task::none();
+        };
+        let from = from.scope.clone();
+        let main = self
+            .sidebar_model
+            .project(project)
+            .map(worktree_ui::project_main_checkout);
+        let title = self
+            .card_state(card)
+            .map(|card| card.title.clone())
+            .unwrap_or_default();
+        let Some(channel) = self.create_channel(
+            project,
+            title,
+            crate::model::ChannelTitleSource::Prompt,
+            (main.as_ref() != Some(&checkout)).then_some(checkout),
+        ) else {
+            return Task::none();
+        };
+        self.shared_views.moves_awaiting_channel.push(AwaitedMove {
+            card,
+            channel,
+            from,
+        });
+        self.settle_moves_awaiting_channel()
+            .unwrap_or_else(Task::none)
+    }
+
+    /// Moves each pane waiting for its channel once the registry publishes
+    /// it. A channel the pane can no longer take, because it closed, moved
+    /// elsewhere meanwhile or refuses the move, is retired again rather
+    /// than left empty.
+    fn settle_moves_awaiting_channel(&mut self) -> Option<Task<Message>> {
+        if self.shared_views.moves_awaiting_channel.is_empty() {
+            return None;
+        }
+        let mut moves = Vec::new();
+        for awaited in std::mem::take(&mut self.shared_views.moves_awaiting_channel) {
+            let AwaitedMove {
+                card,
+                channel,
+                ref from,
+            } = awaited;
+            if !self.durable.channels.iter().any(|made| made.id == channel) {
+                continue;
+            }
+            // Wait out what holds every move for a moment.
+            if self.workspace_model.channel(channel).is_none()
+                || self.workspace_write_held()
+                || self.pane_move_lifecycle_pending(card)
+            {
+                self.shared_views.moves_awaiting_channel.push(awaited);
+                continue;
+            }
+            let still_there = self
+                .pane_transfer_source(card)
+                .is_some_and(|(source, _)| &source.scope == from);
+            if still_there {
+                moves.push(self.start_pane_transfer(card, channel));
+            }
+            if !self.pane_transfer_pending(card) {
+                self.retire_left_channel(Some(channel));
+            }
+        }
+        Some(Task::batch(moves))
     }
 
     pub(super) fn pane_transfer_pending(&self, card: CardId) -> bool {
@@ -2633,7 +2848,20 @@ impl Cagents {
         card: CardId,
         channel: crate::model::ChannelId,
     ) -> Task<Message> {
-        if self.workspace_inputs_blocked() || self.refuse_workspace_write() {
+        if self.workspace_inputs_blocked() {
+            return Task::none();
+        }
+        self.start_pane_transfer(card, channel)
+    }
+
+    /// Asks the registry to move `card` into `channel`, the person having
+    /// chosen it already.
+    fn start_pane_transfer(
+        &mut self,
+        card: CardId,
+        channel: crate::model::ChannelId,
+    ) -> Task<Message> {
+        if self.refuse_workspace_write() {
             return Task::none();
         }
         if self.pane_move_lifecycle_pending(card) {
@@ -2650,7 +2878,7 @@ impl Cagents {
         }
         let Some((scope, expected_revision)) = self.pane_channel_transfer(card, channel) else {
             self.status = Some(TransientNotice::warning(
-                "Choose another channel in the pane's project",
+                "That channel can't take this pane right now; choose another",
             ));
             return Task::none();
         };
@@ -3576,7 +3804,11 @@ impl Cagents {
                 |(identity, repository)| {
                     *identity == self.workspace_model.identity
                         && repository_for(scope).as_deref() == Some(repository.as_path())
-                        && repository_for(&owner.scope).as_deref() == Some(repository.as_path())
+                        // A session or page may have moved to another
+                        // project's channel (#6630) and is still this pane.
+                        && (pane.kind.moves_across_projects()
+                            || repository_for(&owner.scope).as_deref()
+                                == Some(repository.as_path()))
                 },
             );
             if !source_verified {
@@ -4034,12 +4266,16 @@ impl Cagents {
         let selected = repository.map(|(repository, adopted)| {
             self.repository_view_scopes_with_topology(repository, adopted, &topology)
         });
-        self.reconcile_shared_views_with(
+        let projected = self.reconcile_shared_views_with(
             selected
                 .as_ref()
                 .map_or(ViewProjection::All, ViewProjection::Structural),
             Some(&topology),
-        )
+        );
+        match self.settle_moves_awaiting_channel() {
+            Some(moved) => Task::batch([projected, moved]),
+            None => projected,
+        }
     }
 
     fn resume_deferred_view_publications(

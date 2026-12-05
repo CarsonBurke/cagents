@@ -604,7 +604,7 @@ under the next patch version and add the tag to `ABANDONED_TAGS` in
 published release. Publication already reads earlier releases from GitHub, so
 an abandoned tag is no one's build and no bridge. `v0.2.5` is abandoned: its
 Linux build crashed with SIGILL on CPUs that lacked its build host's
-instructions, so 0.2.6 is the first release after 0.2.4.
+instructions, so 0.2.6 is the first release after 0.2.4. `v0.2.7` is abandoned: its Apple Silicon disk image could not be built because `hdiutil` sized the image too small for its payload, so 0.2.8 is the first release after 0.2.6.
 
 ## Signing
 

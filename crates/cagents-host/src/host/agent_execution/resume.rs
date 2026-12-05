@@ -247,7 +247,7 @@ fn listed(
             continue;
         };
         if hosted.contains(&session.id)
-            || !in_scope(&agent.placement)
+            || !in_scope(&agent.placement, &agent.spec.target.repository)
             || !resumable(host, session)
             || needs_saved_console(host, session, agent)
             || !may_resume(&origin, Some(agent))
@@ -347,13 +347,15 @@ fn candidate(
     }
 }
 
-/// Whether an agent placed at a given placement is in the scope a listing
-/// served: anywhere for every project; its channel, or a view of the
-/// project's own, for a project; that channel alone for a channel.
+/// Whether an agent placed at a given placement, working in a given
+/// project, is in the scope a listing served: anywhere for every project; a
+/// project's channel or view, or work in that project, for a project, since a
+/// moved agent shows in one project and works in another; that channel alone
+/// for a channel.
 fn placed_in(
     registry: &super::SharedRegistry,
     served: &directory::Wanted,
-) -> Result<impl Fn(&Placement) -> bool, String> {
+) -> Result<impl Fn(&Placement, &std::path::Path) -> bool, String> {
     let channels: std::collections::HashMap<ChannelId, std::path::PathBuf> = match served {
         directory::Wanted::Scope(Sessions::Project(_)) => registry
             .lock()
@@ -373,15 +375,20 @@ fn placed_in(
         // caller's channel by its ID; nothing else is left to match.
         _ => Served::Nothing,
     };
-    Ok(move |placement: &Placement| match (&served, placement) {
-        (Served::All, _) => true,
-        (Served::Project(project), Placement::Worktree { repository, .. }) => repository == project,
-        (Served::Project(project), Placement::Channel(channel)) => {
-            channels.get(channel) == Some(project)
-        }
-        (Served::Channel(served), Placement::Channel(channel)) => served == channel,
-        _ => false,
-    })
+    Ok(
+        move |placement: &Placement, works_in: &std::path::Path| match (&served, placement) {
+            (Served::All, _) => true,
+            (Served::Project(project), _) if works_in == project => true,
+            (Served::Project(project), Placement::Worktree { repository, .. }) => {
+                repository == project
+            }
+            (Served::Project(project), Placement::Channel(channel)) => {
+                channels.get(channel) == Some(project)
+            }
+            (Served::Channel(served), Placement::Channel(channel)) => served == channel,
+            _ => false,
+        },
+    )
 }
 
 enum Served {

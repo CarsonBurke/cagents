@@ -660,6 +660,12 @@ impl ControlClient {
         self.protocol
     }
 
+    /// Whether the daemon shows a pane or agent in another project's channel
+    /// than the one it works in; an older one refuses such a placement.
+    pub fn places_across_projects(&self) -> bool {
+        self.protocol >= terminal::ipc::CROSS_PROJECT_PANE_MOVES
+    }
+
     /// Release a native-to-terminal replay receipt after its replacement is durable.
     #[cfg(any(
         feature = "ui",
@@ -1388,13 +1394,23 @@ impl ControlClient {
         }
     }
 
-    /// Moves a pane into a channel of its project, or into a new one made for
-    /// it; `pane: None` is the authenticated agent session's own pane.
+    /// Moves a pane into a channel of any open project, or into a new one
+    /// made for it; `pane: None` is the authenticated agent session's own
+    /// pane. A pane moved to another project keeps working where it did.
     pub fn move_pane(
         &mut self,
         pane: Option<crate::model::CardId>,
         destination: crate::workspace_model::PaneDestination,
     ) -> Result<crate::workspace_model::PaneMove, ControlError> {
+        if matches!(
+            destination,
+            crate::workspace_model::PaneDestination::NewChannelInProject { .. }
+        ) && self.protocol() < terminal::ipc::CROSS_PROJECT_PANE_MOVES
+        {
+            return Err(ControlError::UnsupportedVersion {
+                actual: self.protocol(),
+            });
+        }
         match self.request_strict(ClientRequest::MovePane {
             pane,
             destination,

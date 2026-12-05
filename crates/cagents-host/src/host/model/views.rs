@@ -303,21 +303,26 @@ pub(super) fn refusal(
     let Some(pane) = view.panes.iter().find(|pane| pane.id == *id) else {
         return Ok(Some(format!("Pane {id} is not in the source view")));
     };
-    if let Some(agent) = pane_agent(db, pane)? {
-        if !current_agent_process(&agent, pane) {
-            return Ok(Some(
-                "The agent pane changed process; refresh before moving it".into(),
-            ));
-        }
-        if agent.spec.target.repository != project(db, scope)? {
-            return Ok(Some("The agent pane belongs to another project".into()));
-        }
+    if let Some(agent) = pane_agent(db, pane)?
+        && !current_agent_process(&agent, pane)
+    {
+        return Ok(Some(
+            "The agent pane changed process; refresh before moving it".into(),
+        ));
     }
     if !exists(db, destination)? {
         return Ok(Some("The destination view is no longer open".into()));
     }
-    Ok((project(db, scope)? != project(db, destination)?)
-        .then(|| "Panes can only move between views of the same project".into()))
+    // A session or page may move to any open project's channel (#6630): a
+    // session keeps working in its own checkout, which its pane and agent
+    // record still name, so only where it is shown changes. A view of a
+    // project's files or pull requests stays among that project's channels.
+    Ok(
+        (!pane.kind.moves_across_projects() && project(db, scope)? != project(db, destination)?)
+            .then(|| {
+                "This pane shows its project's files, so it stays in that project's channels".into()
+            }),
+    )
 }
 
 /// The session index finds the owner, but does not authenticate a process:
@@ -369,20 +374,17 @@ fn current_agent_process(
 
 /// Pane ownership and agent adoption must agree after both commit and restart.
 /// Keep the original launch spec unchanged: it also identifies an idempotent
-/// submission, whereas placement is the agent's current durable location.
+/// submission, whereas placement is the agent's current durable location,
+/// which may be a channel of another project than the one it works in.
 fn transfer_agent(
     db: &Connection,
     pane: &crate::workspace_model::views::Pane,
     destination: &Scope,
-    repository: &Path,
     recorder: &mut Recorder,
 ) -> Result<(), String> {
     if let Some(mut agent) = pane_agent(db, pane)? {
         if !current_agent_process(&agent, pane) {
             return Err("The agent pane changed process; refresh before moving it".into());
-        }
-        if agent.spec.target.repository != repository {
-            return Err("The agent pane belongs to another project".into());
         }
         // A native agent can also own a separately saved console pane. Its
         // current display is the canonical agent card; moving another proved
@@ -752,7 +754,6 @@ pub(super) fn apply_with_resumed_chat(
                         }));
                     }
                     let pane = current.clone();
-                    let repository = project(transaction, scope)?;
                     if destination == scope {
                         resumed.is_some()
                     } else {
@@ -770,7 +771,7 @@ pub(super) fn apply_with_resumed_chat(
                         // Publish only after the source relinquishes its
                         // active placement, inside this same transaction.
                         deferred_target = Some((target_before, target, destination_existed));
-                        transfer_agent(transaction, &pane, destination, &repository, recorder)?;
+                        transfer_agent(transaction, &pane, destination, recorder)?;
                         // The row moves, so what hangs off the pane moves with it.
                         if resumed.is_some() {
                             store::move_pane_with_source(transaction, &pane, destination_row)?;
@@ -3001,10 +3002,17 @@ mod tests {
     }
 
     #[test]
-    fn transfer_rejects_missing_targets_and_foreign_projects_without_any_mutation() {
+    fn transfer_rejects_missing_targets_and_foreign_file_views_without_any_mutation() {
         let (mut r, _, a, b) = setup();
         let p = pane();
-        seed(&mut r, a, vec![p.clone()]);
+        let mut files = pane();
+        files.kind = CardKind::Repository(crate::model::RepositoryView {
+            project: crate::model::ProjectId::new(),
+            repository: "/repo".into(),
+            worktree: "/repo".into(),
+            selected_file: None,
+        });
+        seed(&mut r, a, vec![p.clone(), files.clone()]);
         let foreign = ChannelId::new();
         r.apply(&ModelEdit::OpenProject {
             repository: "/other".into(),
@@ -3022,7 +3030,7 @@ mod tests {
         .unwrap();
         for (source, id, destination) in [
             (a, p.id, Scope::Channel(ChannelId::new())),
-            (a, p.id, Scope::Channel(foreign)),
+            (a, files.id, Scope::Channel(foreign)),
             (a, CardId::new(), Scope::Channel(b)),
             (a, CardId::new(), Scope::Channel(a)),
             (ChannelId::new(), p.id, Scope::Channel(b)),
@@ -3067,6 +3075,27 @@ mod tests {
         let before = r.model().unwrap();
         assert!(!r.apply(&same).unwrap().changed);
         assert_eq!(r.model().unwrap(), before);
+        // A page belongs to no project, so another project's channel takes
+        // it (#6630), and it can come back.
+        for (from, to) in [(a, foreign), (foreign, a)] {
+            let transfer = edit(
+                &mut r,
+                from,
+                Change::Transfer {
+                    id: p.id,
+                    destination: Scope::Channel(to),
+                    before: None,
+                },
+            );
+            assert!(r.apply(&transfer).unwrap().changed);
+            assert!(
+                read(&r.db, &Scope::Channel(to))
+                    .unwrap()
+                    .panes
+                    .iter()
+                    .any(|held| held.id == p.id)
+            );
+        }
     }
 
     #[test]

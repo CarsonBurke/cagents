@@ -2242,7 +2242,6 @@ fn active_native_chat_moves_without_restarting_and_accepts_followups() {
             CardId::new(),
             destination.parse().unwrap(),
         ),
-        (placement.clone(), pane.id, foreign),
     ] {
         let error = client
             .edit_workspace_model(ModelEdit::ChangeView {
@@ -2326,6 +2325,27 @@ fn active_native_chat_moves_without_restarting_and_accepts_followups() {
             .panes,
         vec![pane]
     );
+    assert_eq!(client.list_chats().unwrap(), vec![session.clone()]);
+    // Another project's channel takes it too (#6630): it keeps working in
+    // its own checkout, and its run and follow-ups carry on there.
+    let elsewhere = fixture.cli(&[
+        "channel",
+        "move",
+        &session.id.to_string(),
+        "--to",
+        &foreign.to_string(),
+    ]);
+    assert_eq!(
+        elsewhere["placement"],
+        serde_json::to_value(Scope::Channel(foreign)).unwrap()
+    );
+    assert_eq!(elsewhere["works_in"], project, "{elsewhere}");
+    let moved_away = fixture.cli(&["agent", "status", agent]);
+    assert_eq!(
+        moved_away["agent"]["spec"], waiting["agent"]["spec"],
+        "the agent still works where it was started"
+    );
+    assert_eq!(moved_away["run"], waiting["run"]);
     assert_eq!(client.list_chats().unwrap(), vec![session]);
     fixture.cli(&["agent", "answer", agent, "console-approval", "allow"]);
     let completed = fixture.wait(&["agent", "wait", run, "--timeout", "10"], 0);

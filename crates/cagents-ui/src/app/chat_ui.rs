@@ -149,6 +149,7 @@ mod prompt;
 mod prose;
 #[cfg(test)]
 mod prose_document_cost;
+mod pull_request_card;
 pub(super) use pull_request_links::Board as PullRequestBoard;
 mod reattach;
 pub(super) use closed_draft::closed_draft_source_matches;
@@ -4232,6 +4233,9 @@ pub(super) struct Runtime {
     /// How the conversation's pull request links read, from what the window
     /// already holds of the pull requests it mentions.
     pull_request_labels: Arc<pull_request_links::Labels>,
+    /// Where the link cards of messages laid out with older labels read the
+    /// current ones.
+    pull_request_live: pull_request_links::Live,
     /// What the inspector last listed for this conversation.
     pull_request_inspected: pull_request_links::Inspected,
     /// The pull requests the conversation's tool calls named, which say what
@@ -5972,6 +5976,7 @@ impl Runtime {
             preview_gallery: Vec::new(),
             syntax_theme,
             pull_request_labels: Arc::default(),
+            pull_request_live: pull_request_links::Live::default(),
             pull_request_inspected: Default::default(),
             pull_request_tooled: Default::default(),
             pull_request_labels_built_from: None,
@@ -6069,6 +6074,13 @@ impl Runtime {
             completion_typing: None,
             suggestion_dismissed: None,
         };
+        // Messages laid out before the chat has labels of its own read their
+        // cards through the chat's handle too.
+        let labels =
+            Arc::new(pull_request_links::Labels::default().live_in(&runtime.pull_request_live));
+        runtime.pull_request_live.publish(&labels);
+        runtime.pull_request_labels = labels.clone();
+        runtime.preparation.set_labels(labels);
         runtime.refresh();
         runtime
     }
@@ -6797,9 +6809,12 @@ impl Runtime {
     /// only the messages whose links now read otherwise; the rest keep their
     /// parsed text and their place.
     fn set_pull_request_labels(&mut self, labels: Arc<pull_request_links::Labels>) {
+        // Equal labels hold the same facts for the cards too.
         if *self.pull_request_labels == *labels {
             return;
         }
+        // Cards read the newest labels even where no link reads otherwise.
+        self.pull_request_live.publish(&labels);
         let previous = std::mem::replace(&mut self.pull_request_labels, labels.clone());
         self.preparation.set_labels(labels.clone());
         let mut changed = false;
@@ -9713,6 +9728,10 @@ impl Cagents {
             |project| refresh.listed_at(project),
             now,
         );
+        // Where each pull request is checked out, for the link cards; it
+        // reads the sidebar again only when the projects changed.
+        self.pull_request_board
+            .observe_work(&self.sidebar_model.projects);
         let (board, worktrees) = (
             self.pull_request_board.generation(),
             self.worktree_paths.generation(),
@@ -9797,12 +9816,15 @@ impl Cagents {
                 .accept(conversation, list, now);
         }
         runtime.pull_request_inspected.lapse(now);
-        let labels = self.pull_request_board.labels(
-            project,
-            &runtime.pull_request_inspected,
-            &runtime.pull_request_tooled,
-            built_from.watched,
-        );
+        let labels = self
+            .pull_request_board
+            .labels(
+                project,
+                &runtime.pull_request_inspected,
+                &runtime.pull_request_tooled,
+                built_from.watched,
+            )
+            .live_in(&runtime.pull_request_live);
         runtime.pull_request_labels_built_from = Some(built_from);
         runtime.set_pull_request_labels(Arc::new(labels));
     }

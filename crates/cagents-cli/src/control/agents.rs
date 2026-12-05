@@ -585,10 +585,15 @@ impl WaitAgents for ControlClient {
 /// caller's exact view or, where that is missing or ambiguous, the channel the
 /// caller's lineage last belonged to. Only an agent for another project, or a
 /// caller whose lineage never belonged to a channel, gets a new channel.
+///
+/// A caller moved to another project's channel keeps working in its own, and
+/// an agent for that project still joins it there when the daemon
+/// `places_across_projects`; an older one would refuse the placement.
 fn spawn_placement(
     explicit: Option<cagents::agent_execution::Placement>,
     caller: Option<&cagents::agent_execution::directory::Entry>,
     repository: &std::path::Path,
+    places_across_projects: bool,
 ) -> (
     Option<cagents::agent_execution::Placement>,
     Option<&'static str>,
@@ -617,7 +622,10 @@ fn spawn_placement(
             );
         }
     };
-    if owner == Some(repository) {
+    let beside_moved_caller = places_across_projects
+        && matches!(placement, Placement::Channel(_))
+        && caller.project.as_deref() == Some(repository);
+    if owner == Some(repository) || beside_moved_caller {
         (Some(placement), None)
     } else {
         (None, Some(ELSEWHERE))
@@ -1134,7 +1142,9 @@ pub(super) fn execute_with_context(
                         path,
                     })
                 });
-            let (placement, placement_warning) = spawn_placement(explicit, caller.as_ref(), owner);
+            let across = session.client()?.places_across_projects();
+            let (placement, placement_warning) =
+                spawn_placement(explicit, caller.as_ref(), owner, across);
             let caller_view = caller.as_ref().and_then(|caller| caller.view_scope.clone());
             // The agent runs as a native conversation, so a provider cagents
             // has no native chat for, named or the caller's own, is refused.
@@ -5212,23 +5222,35 @@ mod tests {
         };
         let repository = std::path::Path::new("/repo");
         assert_eq!(
-            spawn_placement(None, Some(&caller), repository),
+            spawn_placement(None, Some(&caller), repository, true),
             (Some(Placement::Channel(channel)), None)
         );
         assert_eq!(
             spawn_placement(
                 Some(Placement::Channel(explicit)),
                 Some(&caller),
-                repository
+                repository,
+                true
             ),
             (Some(Placement::Channel(explicit)), None)
         );
         caller.project = Some("/other-cwd-project".into());
         assert_eq!(
-            spawn_placement(None, Some(&caller), repository).0,
+            spawn_placement(None, Some(&caller), repository, true).0,
             Some(Placement::Channel(channel)),
             "view ownership is independent of cwd"
         );
+        // #6630: a caller moved to /repo's channel while it works in
+        // /other-cwd-project keeps an agent for its own project beside it,
+        // unless the daemon is too old to place one there.
+        let moved = std::path::Path::new("/other-cwd-project");
+        assert_eq!(
+            spawn_placement(None, Some(&caller), moved, true),
+            (Some(Placement::Channel(channel)), None)
+        );
+        let (scope, warning) = spawn_placement(None, Some(&caller), moved, false);
+        assert!(scope.is_none());
+        assert!(warning.unwrap().contains("another project"));
         let strip = Placement::Worktree {
             repository: repository.into(),
             path: "/repo/linked-view".into(),
@@ -5237,14 +5259,15 @@ mod tests {
         caller.channel_repository = None;
         caller.view_scope = Some(strip.clone());
         assert_eq!(
-            spawn_placement(None, Some(&caller), repository),
+            spawn_placement(None, Some(&caller), repository, true),
             (Some(strip), None)
         );
         assert_eq!(
             spawn_placement(
                 Some(Placement::Channel(explicit)),
                 Some(&caller),
-                repository
+                repository,
+                true
             )
             .0,
             Some(Placement::Channel(explicit))
@@ -5255,15 +5278,16 @@ mod tests {
             path: "/repo".into(),
         };
         assert_eq!(
-            spawn_placement(Some(named.clone()), Some(&caller), repository),
+            spawn_placement(Some(named.clone()), Some(&caller), repository, true),
             (Some(named.clone()), None)
         );
         assert_eq!(
-            spawn_placement(Some(named.clone()), None, repository),
+            spawn_placement(Some(named.clone()), None, repository, true),
             (Some(named), None),
             "an external caller can name a checkout as it names a channel"
         );
-        let (scope, warning) = spawn_placement(None, Some(&caller), std::path::Path::new("/other"));
+        let (scope, warning) =
+            spawn_placement(None, Some(&caller), std::path::Path::new("/other"), true);
         assert!(scope.is_none());
         assert!(warning.unwrap().contains("another project"));
         // A missing or ambiguous view falls back to the lineage's channel.
@@ -5274,26 +5298,28 @@ mod tests {
             repository: repository.into(),
         });
         assert_eq!(
-            spawn_placement(None, Some(&caller), repository),
+            spawn_placement(None, Some(&caller), repository, true),
             (Some(Placement::Channel(lineage)), None)
         );
         assert_eq!(
             spawn_placement(
                 Some(Placement::Channel(explicit)),
                 Some(&caller),
-                repository
+                repository,
+                true
             )
             .0,
             Some(Placement::Channel(explicit)),
             "an explicit channel still wins over the lineage's"
         );
         // Another project's lineage channel is no home for this one's agent.
-        let (scope, warning) = spawn_placement(None, Some(&caller), std::path::Path::new("/other"));
+        let (scope, warning) =
+            spawn_placement(None, Some(&caller), std::path::Path::new("/other"), true);
         assert!(scope.is_none());
         assert!(warning.unwrap().contains("another project"));
         // Only a lineage that never belonged to a channel gets a new one.
         caller.lineage_channel = None;
-        let (scope, warning) = spawn_placement(None, Some(&caller), repository);
+        let (scope, warning) = spawn_placement(None, Some(&caller), repository, true);
         assert!(scope.is_none());
         assert!(warning.unwrap().contains("belongs to no channel"));
         let mut legacy = serde_json::to_value(&caller).unwrap();

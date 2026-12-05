@@ -53,14 +53,22 @@ Launch **cagents** from the application menu, or run `cagents ui`.
   insertion line previews its new position; releasing the mouse saves the
   order without changing the active pane. Scroll the wheel while dragging to
   reach offscreen panes, or press **Escape** to cancel.
-- Drag a pane's tab title onto a channel in the same project to move it there.
+- Drag a pane's tab title onto a channel to move it there. A chat, terminal
+  or browser pane can go to any project's channel; a file or pull request view
+  stays among its project's channels.
   Eligible channel rows highlight while dragging. The existing terminal or chat
   session keeps running; opening the destination channel shows the same pane.
   The pane stays in its source until the move succeeds. If the destination no
   longer exists, the source stays open and the app shows the refusal.
-  The tab's context menu also lists eligible channels; with many destinations,
-  **Move to channel…** opens a searchable picker. The command palette lists
-  the focused pane's channel destinations too.
+  The tab's context menu also lists its project's channels; with many,
+  **Move to channel…** opens a searchable picker, and **Move to another
+  project's channel…** opens it on the other projects' channels, named
+  "Channel in Project". The command palette lists the focused pane's channel
+  destinations too.
+- A pane moved to another project's channel keeps working where it did: the
+  agent's files, checkout and branch don't change, only where it is shown. Its
+  tab then carries a project mark, and its tooltip and the chat's footer say
+  where it works, such as "Works in api · main". Move it back the same way.
 - Drag a project header to reorder projects; every window on the device, and a device window viewing it, shows the same order, and it survives restarts.
   Project headers stay visible while scrolling. The primary worktree stays
   first; **Settings → General → Worktrees** orders the rest by newest, oldest,
