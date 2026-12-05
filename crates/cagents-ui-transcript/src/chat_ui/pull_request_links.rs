@@ -72,6 +72,11 @@ use std::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+mod card;
+pub use card::{
+    Card, Checks, FailingCheck, LinkTip, Live, Place, PlaceChannel, PlacePane, Size, Stamp, Status,
+};
+
 /// The most of a title a link shows, in characters. About a third of a
 /// reading column: enough to tell pull requests apart, short enough that a
 /// sentence naming three of them still reads as a sentence.
@@ -124,6 +129,8 @@ pub struct Label {
     pub text: String,
     /// The reference and the whole title, which the label may shorten.
     summary: String,
+    /// The whole title, when it is known.
+    title: Option<String>,
 }
 
 impl Label {
@@ -166,6 +173,10 @@ pub struct Labels {
     /// say it before the inspector has listed the conversation, or when it
     /// never does.
     tooled: Arc<Numbered>,
+    /// What the window holds beyond the labels, for hover cards.
+    window: card::Shared,
+    /// Where the chat's link tips read these labels' successors.
+    live: Live,
 }
 
 /// Each number a conversation names a pull request by, with the
@@ -445,6 +456,7 @@ impl Facts {
                             glyph: listed_state(row)
                                 .and_then(|(state, until)| (until > now).then_some(state)),
                             address: Arc::from(pull_request.url.as_str()),
+                            details: card::Details::of_conversation(row, read_at(row)),
                         },
                     ))
                 })
@@ -467,6 +479,7 @@ impl Facts {
                             title: displayable(&row.title),
                             glyph: row.state.filter(|state| holds.shows(*state)),
                             address: Arc::from(row.url.as_str()),
+                            details: card::Details::of_project(row),
                         },
                     ))
                 })
@@ -485,9 +498,14 @@ fn listed_state(
 ) -> Option<(WorktreePullRequestState, u64)> {
     let pull_request = row.pull_request.as_ref()?;
     let state = WorktreePullRequestState::from_work(pull_request);
+    Some((state, holds_until(state, read_at(row))))
+}
+
+/// When a conversation's list last confirmed what it says of `row`.
+fn read_at(row: &crate::work::ConversationPullRequest) -> Option<u64> {
+    let pull_request = row.pull_request.as_ref()?;
     // A listing GitHub says is unchanged is confirmed later than it was read.
-    let read_at = (pull_request.read.map(|read| read.at_unix_ms)).max(row.observed_at_unix_ms);
-    Some((state, holds_until(state, read_at)))
+    (pull_request.read.map(|read| read.at_unix_ms)).max(row.observed_at_unix_ms)
 }
 
 /// Which of a project's states still hold, all read by one poll.
@@ -529,6 +547,12 @@ pub struct Board {
     generation: u64,
     /// When time alone next changes what the index says.
     lapses_at: Option<u64>,
+    /// When each project was last polled, as the window's cards were told.
+    polled: Vec<(ProjectId, Option<u64>)>,
+    /// Where the projects have each pull request checked out.
+    work: card::WorkIndex,
+    /// What the window holds beyond the labels, shared by every chat's.
+    window: card::Shared,
 }
 
 /// What one project lists, and what it was built from.
@@ -555,6 +579,7 @@ impl Board {
         now: u64,
     ) -> bool {
         let holds = |project| Holds::at(now, polled_at(project));
+        self.observe_polls(projects, &repository, &polled_at);
         self.lapses_at = projects
             .iter()
             .filter_map(|project| polled_at(project.id))
@@ -637,6 +662,47 @@ impl Board {
         true
     }
 
+    /// Tells the window's cards when each repository was last polled, when
+    /// any project's poll moved.
+    fn observe_polls<'a>(
+        &mut self,
+        projects: &[SidebarProject],
+        repository: &impl Fn(ProjectId) -> Option<&'a GitHubRepoKey>,
+        polled_at: &impl Fn(ProjectId) -> Option<u64>,
+    ) {
+        let unchanged = self.polled.len() == projects.len()
+            && projects
+                .iter()
+                .zip(&self.polled)
+                .all(|(project, (id, at))| project.id == *id && polled_at(project.id) == *at);
+        if unchanged {
+            return;
+        }
+        self.polled = projects
+            .iter()
+            .map(|project| (project.id, polled_at(project.id)))
+            .collect();
+        self.window.polled(
+            projects
+                .iter()
+                .filter_map(|project| {
+                    Some((
+                        Repository::of(repository(project.id)?),
+                        polled_at(project.id)?,
+                    ))
+                })
+                .collect(),
+        );
+    }
+
+    /// Indexes where `projects` have each pull request checked out, for the
+    /// window's cards, when the projects changed since it last looked. Their
+    /// channels' and panes' states change far more often than their pull
+    /// requests, and change no label, so this is apart from [`Self::refresh`].
+    pub fn observe_work(&mut self, projects: &crate::sidebar::Revisioned<Vec<SidebarProject>>) {
+        self.work.observe(projects, &self.window);
+    }
+
     /// Counts the rebuilds that changed what the index says.
     pub fn generation(&self) -> u64 {
         self.generation
@@ -672,6 +738,8 @@ impl Board {
             conversation: inspected.facts.clone(),
             watched,
             numbered: inspected.numbered.clone(),
+            window: self.window.clone(),
+            live: Live::default(),
         }
     }
 }
@@ -806,6 +874,9 @@ struct Fact {
     glyph: Glyph,
     /// Where the pull request is, which a reference by number opens.
     address: Arc<str>,
+    /// What else the source says, for the pull request's hover card. A
+    /// label reads none of it.
+    details: card::Details,
 }
 
 impl Labels {
@@ -1037,6 +1108,17 @@ impl Labels {
         Some((key, Arc::from(address)))
     }
 
+    /// What hovering a link to `key`, labelled `label` and going to
+    /// `destination`, opens.
+    pub(crate) fn link_tip(
+        &self,
+        key: PullRequestKey,
+        label: &Label,
+        destination: &str,
+    ) -> Arc<LinkTip> {
+        Arc::new(LinkTip::new(key, destination, label, self))
+    }
+
     /// How a link to `key` reads: `#20 Retry stalled daemon handshakes`, or
     /// `acme/tools#20 …` from another repository, or the reference alone
     /// while its title is unknown.
@@ -1095,6 +1177,9 @@ impl Labels {
             glyph: fact.and_then(|fact| fact.glyph),
             text: unbroken(&text) + &rest,
             summary,
+            title: fact
+                .map(|fact| fact.title.split_whitespace().collect::<Vec<_>>().join(" "))
+                .filter(|title| !title.is_empty()),
         }
     }
 }
@@ -1592,6 +1677,8 @@ pub mod fixture {
             watched: true,
             numbered: Arc::new(Numbered::of_conversation(list)),
             tooled: Arc::default(),
+            window: card::Shared::default(),
+            live: Live::default(),
         }
     }
 
@@ -2166,7 +2253,13 @@ mod tests {
         assert_eq!(inlines.glyphs[0].1, WorktreePullRequestState::Open);
         // The glyph is drawn over its own room.
         assert_eq!(spans[inlines.glyphs[0].0].text.as_ref(), GLYPH_SPACE);
-        assert!(inlines.tip(inlines.glyphs[1].0).unwrap().contains("Closed"));
+        assert!(
+            inlines
+                .tip(inlines.glyphs[1].0)
+                .unwrap()
+                .text()
+                .contains("Closed")
+        );
         // Copy gives the source's addresses back, whole even when only part
         // of a label is selected.
         assert_eq!(
@@ -2204,6 +2297,7 @@ mod tests {
             inlines
                 .tip(inlines.glyphs[0].0)
                 .unwrap()
+                .text()
                 .starts_with("#20 Retry")
         );
     }
@@ -2454,7 +2548,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            &**inlines.tip(inlines.glyphs[0].0).unwrap(),
+            inlines.tip(inlines.glyphs[0].0).unwrap().text(),
             format!("#20 Retry stalled daemon handshakes\nOpen · {OPEN}")
         );
         // Copy gives back what the agent wrote, whole even when only part of
@@ -3127,7 +3221,7 @@ mod tests {
             let inlines = text.inlines().unwrap();
             // The tip names it in full.
             assert_eq!(
-                &**inlines.tip(inlines.glyphs[0].0).unwrap(),
+                inlines.tip(inlines.glyphs[0].0).unwrap().text(),
                 format!("#20 Retry stalled daemon handshakes\nOpen · {OPEN}")
             );
             assert_eq!(copied(&text, 0..plain.len()), source.replace("**", ""));

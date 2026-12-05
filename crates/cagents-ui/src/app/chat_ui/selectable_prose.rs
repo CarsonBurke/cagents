@@ -49,9 +49,8 @@ pub(super) struct State {
     pub(super) end: usize,
     dragging: bool,
     focused: bool,
-    /// The pull request link the pointer rests on: the bounds of the part
-    /// of it under the pointer, and its tooltip.
-    tip: Option<(Rectangle, crate::interaction::PartTip<Message>)>,
+    /// The pull request link the pointer rests on, and its hover card.
+    link: Option<LinkCard>,
     /// Whether a button is held over the text, as while a selection is
     /// dragged, whoever draws the selection.
     pressed: bool,
@@ -81,10 +80,22 @@ impl Default for State {
             end: 0,
             dragging: false,
             focused: false,
-            tip: None,
+            link: None,
             pressed: false,
         }
     }
+}
+
+/// A pull request link the pointer rests on and the card it opens.
+struct LinkCard {
+    tip: Arc<pull_request_links::LinkTip>,
+    /// The bounds of the part of the link under the pointer, in the text's
+    /// frame.
+    anchor: Rectangle,
+    card: crate::interaction::HoverCard<Message>,
+    /// What the card's content was read from, and the minute it was built
+    /// in, so it is built again only when a fact or a relative time changes.
+    shows: Option<(pull_request_links::Stamp, u64)>,
 }
 
 #[cfg(test)]
@@ -268,8 +279,9 @@ impl State {
         Some(index)
     }
 
-    /// Follows the pointer onto and off a pull request link, whose tooltip
-    /// opens after the pointer rests on it.
+    /// Follows the pointer onto and off a pull request link, whose card
+    /// opens once the pointer rests on it. Returns whether a shown card
+    /// closed.
     fn hover(&mut self, position: Option<Point>, line: f32, now: iced::time::Instant) -> bool {
         // Text without pull request links never looks up what is hovered.
         let hovered = position
@@ -283,16 +295,32 @@ impl State {
                 let tip = self.inlines.as_ref()?.tip(span)?.clone();
                 Some((span, position, tip))
             });
-        let Some((span, position, tip)) = hovered else {
-            return self.tip.take().is_some();
-        };
-        if self
-            .tip
-            .as_ref()
-            .is_some_and(|(_, shown)| Arc::ptr_eq(shown.label(), &tip))
-        {
-            return false;
+        if let Some(link) = &mut self.link {
+            match &hovered {
+                Some((.., tip)) if Arc::ptr_eq(&link.tip, tip) => {
+                    link.card.pointer_returned();
+                    return false;
+                }
+                // A shown card stays a moment for the pointer crossing to
+                // it, even over another link, which opens its own card once
+                // this one has closed.
+                Some(_) if link.card.is_open(now) => {
+                    link.card.pointer_left(now);
+                    return false;
+                }
+                Some(_) => {}
+                None => {
+                    link.card.pointer_left(now);
+                    if !link.card.closes(now) {
+                        return false;
+                    }
+                }
+            }
         }
+        let shown = self.link.take().is_some_and(|link| link.card.is_open(now));
+        let Some((span, position, tip)) = hovered else {
+            return shown;
+        };
         let line = Rectangle::new(
             Point::new(position.x, position.y - line / 2.0),
             Size::new(1.0, line),
@@ -306,8 +334,13 @@ impl State {
         } else {
             line
         };
-        self.tip = Some((anchor, crate::interaction::PartTip::new(tip, now)));
-        true
+        self.link = Some(LinkCard {
+            tip,
+            anchor,
+            card: crate::interaction::HoverCard::new(now),
+            shows: None,
+        });
+        shown
     }
 
     fn validate_selection(&mut self, plain: &str) {
@@ -1320,18 +1353,11 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
                     .to_absolute(self.size)
                     .0;
                 let now = iced::time::Instant::now();
-                let shown = state
-                    .tip
-                    .as_ref()
-                    .is_some_and(|(_, tip)| now >= tip.opens_at());
                 if state.hover(position, line, now) {
-                    // A tip already shown goes at once, even for another.
-                    if shown || state.tip.is_none() {
-                        shell.request_redraw();
-                    }
-                    if let Some((_, tip)) = &state.tip {
-                        shell.request_redraw_at(tip.opens_at());
-                    }
+                    shell.request_redraw();
+                }
+                if let Some(at) = state.link.as_ref().and_then(|link| link.card.wakes_at(now)) {
+                    shell.request_redraw_at(at);
                 }
             }
             Event::Mouse(
@@ -1342,25 +1368,49 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
             | Event::Window(iced::window::Event::Unfocused) => {
                 state.pressed = matches!(event, Event::Mouse(mouse::Event::ButtonPressed(_)))
                     && cursor.is_over(layout.bounds());
-                if state.tip.take().is_some() {
+                // A press on the card is for one of its controls.
+                let on_card = matches!(event, Event::Mouse(mouse::Event::ButtonPressed(_)))
+                    && state
+                        .link
+                        .as_ref()
+                        .is_some_and(|link| link.card.holds_pointer());
+                if !on_card && state.link.take().is_some() {
                     shell.request_redraw();
                 }
             }
             Event::Mouse(mouse::Event::ButtonReleased(_)) => state.pressed = false,
             Event::Window(iced::window::Event::RedrawRequested(now)) => {
-                // Text that moves under a still pointer, as a streamed answer
-                // scrolls, takes its tip along only while the pointer is on it.
-                if state.tip.is_some()
-                    && (!cursor.is_over(*viewport) || !cursor.is_over(layout.bounds()))
-                {
-                    state.tip = None;
-                    shell.request_redraw();
-                } else if let Some((_, tip)) = &state.tip {
-                    if *now < tip.opens_at() {
-                        shell.request_redraw_at(tip.opens_at());
-                    } else if *now < tip.settles_at() {
-                        shell.request_redraw();
+                // Text that moves from under a still pointer, as a streamed
+                // answer scrolls, leaves its card behind as the pointer
+                // leaving it would.
+                if let Some(link) = &mut state.link {
+                    if !link.card.holds_pointer()
+                        && (!cursor.is_over(*viewport) || !cursor.is_over(layout.bounds()))
+                    {
+                        link.card.pointer_left(*now);
                     }
+                    if link.card.closes(*now) {
+                        let shown = link.card.is_open(*now);
+                        state.link = None;
+                        // The pointer may rest on another link by now.
+                        let position = cursor
+                            .position_in(layout.bounds())
+                            .filter(|_| !state.pressed && cursor.is_over(*viewport));
+                        let line = iced::widget::text::LineHeight::default()
+                            .to_absolute(self.size)
+                            .0;
+                        state.hover(position, line, *now);
+                        if shown {
+                            shell.request_redraw();
+                        }
+                    }
+                }
+                if let Some(at) = state
+                    .link
+                    .as_ref()
+                    .and_then(|link| link.card.wakes_at(*now))
+                {
+                    shell.request_redraw_at(at);
                 }
             }
             _ => {}
@@ -1474,10 +1524,25 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
         translation: iced::Vector,
     ) -> Option<iced::advanced::overlay::Element<'a, Message, cosmic::Theme, cosmic::Renderer>>
     {
-        let (anchor, tip) = tree.state.downcast_mut::<State>().tip.as_mut()?;
-        tip.overlay(
-            *anchor + (layout.position() - Point::ORIGIN) + translation,
-            iced::time::Instant::now(),
+        let link = tree.state.downcast_mut::<State>().link.as_mut()?;
+        let now = iced::time::Instant::now();
+        if !link.card.is_open(now) {
+            return None;
+        }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| {
+                u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+            });
+        let shows = (link.tip.stamp(), now_ms / 60_000);
+        if link.shows != Some(shows) || !link.card.has_content() {
+            link.card
+                .show(super::pull_request_card::view(&link.tip.card(), now_ms));
+            link.shows = Some(shows);
+        }
+        link.card.overlay(
+            link.anchor + (layout.position() - Point::ORIGIN) + translation,
+            now,
         )
     }
 }

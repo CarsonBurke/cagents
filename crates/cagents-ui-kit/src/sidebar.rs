@@ -1656,6 +1656,25 @@ pub struct SidebarPullRequest {
     pub head_oid: Option<String>,
     /// Whose credentials read it, when known.
     pub reader: Option<u64>,
+    /// The branch it merges into; empty where the listing did not say.
+    pub base_ref: String,
+    /// When GitHub last saw it change, as Unix milliseconds.
+    pub updated_at_unix_ms: Option<u64>,
+    /// What its reviewers decided, where the listing asked.
+    pub review: Option<crate::work::Review>,
+    /// Whether it merges without conflicts; `None` while GitHub has not
+    /// worked that out, or the listing did not ask.
+    pub merges_cleanly: Option<bool>,
+    /// The lines it adds and removes, and the files it changes.
+    pub size: Option<PullRequestSize>,
+}
+
+/// How much a pull request changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PullRequestSize {
+    pub additions: u64,
+    pub deletions: u64,
+    pub files: Option<u64>,
 }
 
 impl SidebarPullRequest {
@@ -1692,6 +1711,11 @@ impl SidebarPullRequest {
             review_requested_again: false,
             head_oid: None,
             reader: None,
+            base_ref: String::new(),
+            updated_at_unix_ms: None,
+            review: None,
+            merges_cleanly: None,
+            size: None,
         }
     }
 
@@ -1720,6 +1744,19 @@ impl SidebarPullRequest {
         row.state = WorktreePullRequestState::from_github(pull_request);
         row.head_repository = pull_request.head_repository_key();
         row.head_oid = Some(pull_request.head_ref_oid.clone());
+        row.base_ref = pull_request.base_ref_name.clone();
+        row.updated_at_unix_ms = pull_request
+            .updated_at
+            .parse::<jiff::Timestamp>()
+            .ok()
+            .and_then(|at| u64::try_from(at.as_millisecond()).ok());
+        row.review = pull_request.work_review();
+        row.merges_cleanly = pull_request.merges_cleanly();
+        row.size = pull_request.work_diff().map(|diff| PullRequestSize {
+            additions: diff.additions,
+            deletions: diff.deletions,
+            files: pull_request.changed_files,
+        });
         // REVIEW_REQUIRED is branch policy, not a request for the current viewer.
         // The authenticated request scanner supplies viewer-specific authority.
         row

@@ -791,13 +791,13 @@ pub struct Inlines {
     /// copies as what the source wrote, its address or its reference, and a
     /// glyph's room as nothing.
     pub(crate) copies: Box<[(Range<usize>, Uri)]>,
-    /// The spans of each link and what hovering it says, in span order.
-    pub tips: Box<[(Range<usize>, Arc<str>)]>,
+    /// The spans of each link and what hovering it opens, in span order.
+    pub tips: Box<[(Range<usize>, Arc<pull_request_links::LinkTip>)]>,
 }
 
 impl Inlines {
-    /// What hovering the link drawn by span `index` says.
-    pub fn tip(&self, index: usize) -> Option<&Arc<str>> {
+    /// What hovering the link drawn by span `index` opens.
+    pub fn tip(&self, index: usize) -> Option<&Arc<pull_request_links::LinkTip>> {
         let at = self.tips.partition_point(|(spans, _)| spans.end <= index);
         self.tips
             .get(at)
@@ -1725,7 +1725,8 @@ fn labelled(
                 let end = echoed(range.end, &key, run.attributes).unwrap_or(range.end);
                 let copy = Uri::from(&text[range.start..end]);
                 let label = labels.reference_label(&key, &text[range]);
-                shown.label(&label, address, run.attributes, copy);
+                let tip = labels.link_tip(key, &label, &address);
+                shown.label(&label, tip, address, run.attributes, copy);
                 from = end;
             }
             if from < run.end || from == start {
@@ -1765,7 +1766,8 @@ fn labelled(
                 }
                 None => destination.clone(),
             };
-            shown.label(&label, destination, run.attributes, copy);
+            let tip = labels.link_tip(key, &label, &destination);
+            shown.label(&label, tip, destination, run.attributes, copy);
         } else {
             let first = shown.runs.len();
             let glyph_start = shown.text.len();
@@ -1777,9 +1779,10 @@ fn labelled(
                 shown.push(&text[start..run.end], run);
                 start = run.end;
             }
-            shown
-                .tips
-                .push((first..shown.runs.len(), Arc::from(label.tip(&destination))));
+            shown.tips.push((
+                first..shown.runs.len(),
+                labels.link_tip(key, &label, &destination),
+            ));
         }
         start = end;
         index = last + 1;
@@ -1799,7 +1802,7 @@ struct Relabelled {
     runs: Vec<Run>,
     glyphs: Vec<(usize, WorktreePullRequestState)>,
     copies: Vec<(Range<usize>, Uri)>,
-    tips: Vec<(Range<usize>, Arc<str>)>,
+    tips: Vec<(Range<usize>, Arc<pull_request_links::LinkTip>)>,
 }
 
 impl Relabelled {
@@ -1840,10 +1843,11 @@ impl Relabelled {
     }
 
     /// `label`'s glyph and text in place of what the source wrote, linked to
-    /// `destination`, copying as `copy`.
+    /// `destination`, copying as `copy`, opening `tip` on hover.
     fn label(
         &mut self,
         label: &pull_request_links::Label,
+        tip: Arc<pull_request_links::LinkTip>,
         destination: Uri,
         attributes: Attributes,
         copy: Uri,
@@ -1859,8 +1863,7 @@ impl Relabelled {
             inline: Some(Inline::Label),
         });
         self.copies.push((start..self.text.len(), copy));
-        self.tips
-            .push((first..self.runs.len(), Arc::from(label.tip(&destination))));
+        self.tips.push((first..self.runs.len(), tip));
     }
 }
 

@@ -70,15 +70,7 @@ impl PullRequest {
             }
             checks
         });
-        let review = self
-            .review_decision
-            .as_ref()
-            .and_then(|decision| match decision.0.as_str() {
-                "APPROVED" => Some(Review::Approved),
-                "CHANGES_REQUESTED" => Some(Review::ChangesRequested),
-                "REVIEW_REQUIRED" => Some(Review::Required),
-                _ => None,
-            });
+        let review = self.work_review();
         work::PullRequest {
             number: self.number,
             title: self.title.clone(),
@@ -91,6 +83,28 @@ impl PullRequest {
             review,
             updated_at: self.updated_at.clone(),
             read: None,
+        }
+    }
+
+    /// What its reviewers decided, when GitHub says.
+    pub fn work_review(&self) -> Option<Review> {
+        self.review_decision
+            .as_ref()
+            .and_then(|decision| match decision.0.as_str() {
+                "APPROVED" => Some(Review::Approved),
+                "CHANGES_REQUESTED" => Some(Review::ChangesRequested),
+                "REVIEW_REQUIRED" => Some(Review::Required),
+                _ => None,
+            })
+    }
+
+    /// Whether it merges into its base without conflicts: `None` while
+    /// GitHub is still working that out, or where a listing did not ask.
+    pub fn merges_cleanly(&self) -> Option<bool> {
+        match self.mergeable.as_ref()?.0.as_str() {
+            "MERGEABLE" => Some(true),
+            "CONFLICTING" => Some(false),
+            _ => None,
         }
     }
 
