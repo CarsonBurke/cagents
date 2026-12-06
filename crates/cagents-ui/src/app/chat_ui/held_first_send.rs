@@ -135,6 +135,10 @@ impl Cagents {
                 self.chat_ui.admission_holds.remove(&card);
                 continue;
             };
+            if self.shared_views.registry_unavailable {
+                tasks.push(self.unhold_first_send(target, FIRST_SEND_WORKSPACE_UNAVAILABLE));
+                continue;
+            }
             // A message sent while the registry was still connecting was
             // bound to none, and starts in whichever registry this window
             // then joined; one bound to a registry this window has since left
@@ -159,9 +163,7 @@ impl Cagents {
             }
             // The reconcile publishes a scope's new panes; this only covers a
             // pane whose scope was admitted without its projection changing.
-            if !self.shared_views.registry_unavailable
-                && !self.shared_views.attached.contains(&card)
-            {
+            if !self.shared_views.attached.contains(&card) {
                 self.publish_new_managed_pane(scope.clone(), card);
             }
             match self.first_send_admission(card, &scope) {

@@ -2923,8 +2923,7 @@ impl Cagents {
                 self.shared_views.registry_unavailable = true;
                 let attach = self.attach_next_restored_agent();
                 let release = self.release_held_terminals();
-                // A first message that waited for its scope starts as a local
-                // chat would: this daemon has no registry to admit it.
+                // First messages need a workspace writer even for local panes.
                 let sends = self.release_admitted_first_sends();
                 // No shared panes are coming for a scope that waited on them.
                 let default = self.run_deferred_default_pane();

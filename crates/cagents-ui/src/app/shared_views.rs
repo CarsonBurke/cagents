@@ -3030,10 +3030,6 @@ impl Cagents {
         {
             return FirstSendAdmission::Refused;
         }
-        // Without a registry there is no shared view to wait for.
-        if self.shared_views.registry_unavailable {
-            return FirstSendAdmission::Admitted;
-        }
         // A retried seed keeps its refusal's reason until its receipt.
         if self.shared_views.seed_failures.contains_key(scope)
             && !self.shared_views.seeding.contains(scope)
