@@ -1,4 +1,4 @@
-//! Durable proof that an exact terminal root/PTY owner was explicitly released.
+//! Same-boot proof that an exact terminal root/PTY owner was explicitly released.
 //! Active close first stops its inspected process family; natural completion
 //! requires root exit and PTY drain. Neither case claims ownership of previously
 //! disowned processes outside that terminal family. Native provider holders
@@ -12,8 +12,9 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::{Read, Write},
+    io::Read,
     os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
 };
 
 #[derive(Serialize, Deserialize)]
@@ -44,6 +45,13 @@ pub(super) fn digest(source: &TerminalSession) -> Result<[u8; 32], String> {
     Ok(Sha256::digest(serde_json::to_vec(&source).map_err(|e| e.to_string())?).into())
 }
 
+fn receipt_path(directory: &Path, record: &Record) -> PathBuf {
+    directory.join(format!(
+        "{}-{}-{}.closed",
+        record.terminal, record.holder.pid, record.holder.start
+    ))
+}
+
 pub fn publish(record: &Record, recovery: &Recovery) -> Result<(), String> {
     if record.root.is_current() {
         return Err("Terminal root has not been reaped".into());
@@ -60,10 +68,7 @@ pub fn publish(record: &Record, recovery: &Recovery) -> Result<(), String> {
         history: recovery.archived_history.clone(),
     };
     let directory = super::directory()?;
-    let destination = directory.join(format!(
-        "{}-{}-{}.closed",
-        record.terminal, record.holder.pid, record.holder.start
-    ));
+    let destination = receipt_path(&directory, record);
     let temporary = directory.join(format!(".cleanup-{}", uuid::Uuid::new_v4()));
     let result = (|| {
         let mut file = fs::OpenOptions::new()
@@ -74,13 +79,9 @@ pub fn publish(record: &Record, recovery: &Recovery) -> Result<(), String> {
             .open(&temporary)
             .map_err(|e| e.to_string())?;
         serde_json::to_writer(&mut file, &receipt).map_err(|e| e.to_string())?;
-        file.flush()
-            .and_then(|()| file.sync_all())
-            .map_err(|e| e.to_string())?;
-        fs::rename(&temporary, &destination).map_err(|e| e.to_string())?;
-        fs::File::open(&directory)
-            .and_then(|f| f.sync_all())
-            .map_err(|e| e.to_string())
+        // Readers require the current boot. Atomic rename publishes the
+        // whole receipt in this boot without making holder exit wait for disk.
+        fs::rename(&temporary, &destination).map_err(|e| e.to_string())
     })();
     if result.is_err() {
         let _ = fs::remove_file(temporary);
@@ -203,10 +204,7 @@ fn confirmed_receipt(
     {
         return Ok(false);
     }
-    let path = directory.join(format!(
-        "{}-{}-{}.closed",
-        expected.terminal, expected.holder.pid, expected.holder.start
-    ));
+    let path = receipt_path(&directory, expected);
     let file = match crate::secure_file::open_existing_private_file(&path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -303,6 +301,7 @@ mod tests {
         use crate::daemon::{HostLease, RuntimePaths, holder_registry::Process};
         use std::{
             fs::File,
+            io::Write,
             os::unix::fs::PermissionsExt,
             process::{Child, Command, Stdio},
             time::{Duration, Instant},
@@ -448,6 +447,9 @@ mod tests {
             "a receipt cannot certify a live holder"
         );
         holder.finish();
+        let path = receipt_path(&directory, &record);
+        let initial = crate::secure_file::open_existing_private_file(&path).unwrap();
+        assert_eq!(initial.metadata().unwrap().mode() & 0o777, 0o600);
         for (version, accepted) in [(4, true), (5, true), (3, false), (6, false)] {
             record.version = version;
             publish(&record, &recovery).unwrap();
@@ -457,6 +459,27 @@ mod tests {
                 "actual written receipt version {version}"
             );
         }
+        assert_eq!(
+            serde_json::from_reader::<_, Receipt>(initial)
+                .unwrap()
+                .record
+                .version,
+            5,
+            "a reader that opened the receipt before replacement gets the original"
+        );
+        let mut prior_boot = record.clone();
+        prior_boot.version = 5;
+        prior_boot.boot = crate::model::BootId::new("different-boot");
+        let mut prior_source = recovery.clone();
+        let crate::model::TerminalContinuity::DetachedSameBoot { boot_id, .. } =
+            &mut prior_source.source.continuity
+        else {
+            unreachable!("the source is detached");
+        };
+        boot_id.clone_from(&prior_boot.boot);
+        publish(&prior_boot, &prior_source).unwrap();
+        assert!(!confirmed(&prior_source.source, &prior_boot, &proof).unwrap());
+
         record.version = 5;
         publish(&record, &recovery).unwrap();
         let mut wrong_source = source.clone();
