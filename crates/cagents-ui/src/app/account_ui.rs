@@ -16643,7 +16643,9 @@ mod app_tests {
         app.refresh_ui.focused = true;
         app.account_ui.set_cli_for_test(provider, true);
         let mut registry = app.account_ui.registry.clone();
-        registry.set_default(&Account::system(provider));
+        for provider in Account::PROVIDERS {
+            registry.set_default(&Account::system(provider));
+        }
         registry
             .link(provider, key, directory.path().to_path_buf(), None, None, 0)
             .unwrap();
