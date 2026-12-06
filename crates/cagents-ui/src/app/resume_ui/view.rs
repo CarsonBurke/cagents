@@ -194,13 +194,18 @@ impl Cagents {
     /// looks, with why an agent listed nothing.
     fn resume_header(&self) -> Element<'_, Message> {
         let state = &self.resume_ui;
+        // A device window lists the device's conversations, not this
+        // computer's, and says whose they are.
+        let place = crate::device::selected()
+            .map(|device| format!(" on {}", device.name))
+            .unwrap_or_default();
         let progress = match (state.indexing, self.resume_asking()) {
-            (Some((_, 0)), _) => "Looking for conversations…".to_owned(),
-            (Some((read, total)), _) => format!("Reading {read} of {total} transcripts…"),
-            (None, Some(agents)) => format!("Asking {agents}…"),
+            (Some((_, 0)), _) => format!("Looking for conversations{place}…"),
+            (Some((read, total)), _) => format!("Reading {read} of {total} transcripts{place}…"),
+            (None, Some(agents)) => format!("Asking {agents}{place}…"),
             (None, None) => match state.visible.len() {
-                1 => "1 conversation".to_owned(),
-                count => format!("{count} conversations"),
+                1 => format!("1 conversation{place}"),
+                count => format!("{count} conversations{place}"),
             },
         };
         let chosen = state.selected_row();

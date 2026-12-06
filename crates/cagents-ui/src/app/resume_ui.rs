@@ -1056,6 +1056,20 @@ impl Cagents {
         }
     }
 
+    /// Whether `launch` resumes as its read-only history, which a Claude
+    /// conversation does once its folder is gone, judged where it runs.
+    pub(super) fn reads_history_only(&self, launch: &chat::Launch) -> bool {
+        if crate::device::is_remote() {
+            launch.reads_history_once_gone()
+                && self
+                    .resume_ui
+                    .missing
+                    .contains(&launch.recipe.working_directory)
+        } else {
+            launch.needs_read_only_history()
+        }
+    }
+
     pub(super) fn resume_key_event(&mut self, event: &keyboard::Event) -> Option<Task<Message>> {
         if !self.resume_ui.open {
             return None;
@@ -2090,8 +2104,11 @@ impl Cagents {
                 })
             })
             .fold(Vec::new(), |mut lines, line| {
-                // An unreachable device is said once, not once per agent.
-                if !lines.contains(&line) {
+                // An unreachable device is said once, not once per agent,
+                // nor again beside the listing's own failure.
+                if !lines.contains(&line)
+                    && !state.error.as_ref().is_some_and(|error| error.contains(&line))
+                {
                     lines.push(line);
                 }
                 lines
@@ -2371,7 +2388,7 @@ impl Cagents {
         }
         let session = &entry.session;
         if self.directory_gone(&session.launch.recipe.working_directory)
-            && !session.launch.needs_read_only_history()
+            && !self.reads_history_only(&session.launch)
         {
             if self.kept_chat_entry(entry.card).is_some() {
                 return self.recover_kept_chat_in_active_workspace(entry);
@@ -2385,7 +2402,7 @@ impl Cagents {
             && self.session.is_some()
             && session.proof.is_some()
             && session.terminal.is_none()
-            && !session.launch.needs_read_only_history();
+            && !self.reads_history_only(&session.launch);
         if prepare || direct_history {
             return self.reopen_before_preparation(entry, direct_history);
         }
@@ -2921,7 +2938,7 @@ impl Cagents {
             return self.fail_reopening(card, reason);
         }
         if self.directory_gone(&session.launch.recipe.working_directory)
-            && !session.launch.needs_read_only_history()
+            && !self.reads_history_only(&session.launch)
         {
             let error = missing_directory(&session);
             return self.fail_reopening(card, &error);
@@ -6322,6 +6339,9 @@ mod tests {
         assert_eq!(app.resume_ui.rows.len(), 1);
         assert_eq!(app.resume_unlisted(), [unreached]);
         assert!(!app.resume_ui.in_flight.contains(&account));
+        // Nor is it said twice when the listing failed the same way.
+        app.resume_ui.error = Some(unreached.into());
+        assert!(app.resume_unlisted().is_empty());
     }
 
     fn found(directory: &Path, title: &str, updated_at_unix_ms: i64) -> catalog::Found {

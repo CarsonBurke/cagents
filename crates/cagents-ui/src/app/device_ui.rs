@@ -5553,9 +5553,22 @@ mod tests {
         );
         // A device's folder exists there, not here: it is gone only once the
         // device says so.
+        let mut recipe = super::super::tests::launch_recipe("/var/tmp");
+        recipe.working_directory = device_only.to_path_buf();
+        let launch = crate::chat::Launch {
+            provider: crate::agent::Provider::Claude,
+            recipe,
+            session_id: Some("a1b2c3d4-1111-4111-8111-123456789abc".into()),
+            draft_model: None,
+        };
+        // Missing here too, yet its Claude history stays live until the
+        // device reports the folder gone.
+        assert!(launch.needs_read_only_history());
         assert!(!app.directory_gone(device_only));
+        assert!(!app.reads_history_only(&launch));
         app.resume_ui.missing.insert(device_only.to_path_buf());
         assert!(app.directory_gone(device_only));
+        assert!(app.reads_history_only(&launch));
     }
 
     #[test]

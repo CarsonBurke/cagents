@@ -8,7 +8,7 @@ use crate::wire::{self, Reply, Request};
 use crate::{Cache, Listing};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 /// Listings kept at once; opening another drops the least recently read.
@@ -30,18 +30,33 @@ fn kept() -> &'static Mutex<Vec<Kept>> {
 }
 
 /// What every listing has read, shared, as a window's picker shares it
-/// between openings.
+/// between openings. The listings hold it, so the daemon lets it go once it
+/// keeps none, and the next listing reads it back from the store.
 fn cache() -> Arc<Cache> {
-    static CACHE: OnceLock<Arc<Cache>> = OnceLock::new();
-    CACHE.get_or_init(Default::default).clone()
+    static CACHE: Mutex<Weak<Cache>> = Mutex::new(Weak::new());
+    let mut cache = CACHE.lock().unwrap_or_else(|poison| poison.into_inner());
+    cache.upgrade().unwrap_or_else(|| {
+        let shared = Arc::<Cache>::default();
+        *cache = Arc::downgrade(&shared);
+        shared
+    })
+}
+
+/// Where the daemon keeps what its listings read. It is apart from the
+/// device's own windows' [`crate::store_path`]: neither then saves over
+/// what the other read since, and it holds only what device windows asked for.
+pub fn store_path() -> Option<PathBuf> {
+    crate::instance::project_dirs().map(|dirs| dirs.cache_dir().join("resume-catalog-device"))
 }
 
 /// Answers `request`, a [`Request`] as JSON, with a [`Reply`] as JSON.
 /// `admit` is called once before anything is read, with the account whose
 /// agent would be asked, if any, and may refuse it; what it returns is held
-/// until the answer is ready.
+/// until the answer is ready. What a listing reads is kept in `store`,
+/// normally [`store_path`], for the next.
 pub fn execute<Admitted>(
     request: &str,
+    store: Option<PathBuf>,
     admit: impl FnOnce(Option<&crate::account::Account>) -> Result<Admitted, String>,
 ) -> Result<String, String> {
     let request: Request = serde_json::from_str(request).map_err(|error| {
@@ -62,7 +77,7 @@ pub fn execute<Admitted>(
         } => {
             check.truncate(wire::MAX_PATHS);
             resolve.truncate(wire::MAX_PATHS);
-            open(seeds, &check, &resolve)
+            open(seeds, store, &check, &resolve)
         }
         Request::Read {
             listing,
@@ -89,10 +104,13 @@ pub fn execute<Admitted>(
     })
 }
 
-fn open(seeds: Vec<crate::chat::Launch>, check: &[PathBuf], resolve: &[PathBuf]) -> Reply {
+fn open(
+    seeds: Vec<crate::chat::Launch>,
+    store: Option<PathBuf>,
+    check: &[PathBuf],
+    resolve: &[PathBuf],
+) -> Reply {
     let cancel = Arc::new(AtomicBool::new(false));
-    // A test keeps nothing beside the app's real caches.
-    let store = (!cfg!(test)).then(crate::store_path).flatten();
     let (listing, mut missing) = Listing::open(seeds, cache(), store, check, &cancel);
     // Windows share the cache, each reading its own accounts' histories.
     let listing = listing.shared();

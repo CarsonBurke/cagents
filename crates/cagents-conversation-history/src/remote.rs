@@ -36,9 +36,20 @@ fn failure(failure: ReadFailure) -> String {
     }
 }
 
+/// A connection to ask on; one that can't be made has listed nothing yet.
 fn connect() -> Result<ReadConnection, String> {
-    ReadConnection::open(crate::terminal_ipc::CONVERSATION_HISTORY_PROTOCOL, outdated)
-        .map_err(failure)
+    ReadConnection::open(crate::terminal_ipc::CONVERSATION_HISTORY_PROTOCOL, outdated).map_err(
+        |failure| match failure {
+            ReadFailure::Disconnected { device, detail } => {
+                tracing::warn!(%detail, "could not reach the device to list its conversations");
+                format!(
+                    "Couldn't reach {device} to list its conversations. Open Resume again once \
+                     {device} is back."
+                )
+            }
+            ReadFailure::Failed(message) => message,
+        },
+    )
 }
 
 fn ask(connection: &mut ReadConnection, request: &Request) -> Result<Reply, String> {

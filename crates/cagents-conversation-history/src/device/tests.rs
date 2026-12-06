@@ -48,7 +48,7 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
 }
 
 fn ask(request: &Request) -> Result<Reply, String> {
-    let reply = execute(&serde_json::to_string(request).unwrap(), |_| Ok(()))?;
+    let reply = execute(&serde_json::to_string(request).unwrap(), None, |_| Ok(()))?;
     Ok(serde_json::from_str(&reply).unwrap())
 }
 
@@ -167,14 +167,14 @@ fn a_refused_or_unreadable_request_reads_nothing() {
     })
     .unwrap();
     assert_eq!(
-        execute(&request, |_| Err::<(), _>("refused".into())).unwrap_err(),
+        execute(&request, None, |_| Err::<(), _>("refused".into())).unwrap_err(),
         "refused"
     );
-    assert!(execute("{", |_| -> Result<(), String> { panic!("admitted") }).is_err());
+    assert!(execute("{", None, |_| -> Result<(), String> { panic!("admitted") }).is_err());
     // A newer window's field this daemon doesn't know is no error.
     let newer = json!({"Open": {"seeds": [], "check": [], "resolve": [], "later": 1}});
     let _serial = serial();
-    assert!(execute(&newer.to_string(), |_| Ok(())).is_ok());
+    assert!(execute(&newer.to_string(), None, |_| Ok(())).is_ok());
 }
 
 #[test]
@@ -185,6 +185,23 @@ fn the_daemon_keeps_only_a_few_listings() {
         .collect::<Vec<_>>();
     assert!(read(&ids[LISTINGS], 0, 1).is_ok());
     assert_eq!(read(&ids[0], 0, 1).unwrap_err(), wire::EXPIRED);
+}
+
+#[test]
+fn the_daemon_lets_the_cache_go_with_its_last_listing() {
+    let _serial = serial();
+    let ids = (0..LISTINGS)
+        .map(|_| open(Vec::new(), Vec::new()).0)
+        .collect::<Vec<_>>();
+    let shared = Arc::downgrade(&cache());
+    assert!(shared.upgrade().is_some());
+    for listing in ids {
+        assert!(matches!(
+            ask(&Request::Close { listing }),
+            Ok(Reply::Closed)
+        ));
+    }
+    assert!(shared.upgrade().is_none());
 }
 
 #[test]
@@ -202,7 +219,7 @@ fn an_agent_not_asked_again_still_says_which_folders_are_gone() {
         ],
     };
     let mut admitted = None;
-    let reply = execute(&serde_json::to_string(&request).unwrap(), |asked| {
+    let reply = execute(&serde_json::to_string(&request).unwrap(), None, |asked| {
         admitted = asked.cloned();
         Ok(())
     })
