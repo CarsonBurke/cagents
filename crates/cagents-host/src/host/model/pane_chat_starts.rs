@@ -132,6 +132,15 @@ pub(super) fn migrate(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
     .map_err(|error| error.to_string())
 }
 
+pub(super) fn migrate_allocation_index(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
+    tx.execute_batch(
+        "CREATE INDEX pane_chat_allocations_by_pane ON pane_chat_allocations(pane, allocation);",
+    )
+    .map_err(|error| error.to_string())
+}
+
+const ALLOCATIONS_FOR_PANE: &str = "SELECT allocation FROM pane_chat_allocations WHERE pane=?1";
+
 impl Registry {
     /// Read the live owner or a retained tombstone in one SQLite snapshot.
     pub(in crate::host) fn pane_chat_start_view(&self, pane: CardId) -> Result<StartView, String> {
@@ -176,7 +185,7 @@ impl Registry {
     ) -> Result<Vec<TerminalId>, String> {
         let mut statement = self
             .db
-            .prepare_cached("SELECT allocation FROM pane_chat_allocations WHERE pane=?1")
+            .prepare_cached(ALLOCATIONS_FOR_PANE)
             .map_err(|error| error.to_string())?;
         statement
             .query_map([pane.to_string()], |row| row.get::<_, String>(0))
@@ -759,6 +768,47 @@ mod tests {
         let mut registry = Registry::at(&path).unwrap();
         assert!(registry.bind_pane_chat_start(card, None, &source).unwrap());
         (directory, registry, card, source)
+    }
+
+    #[test]
+    fn upgrading_existing_bindings_uses_a_covering_index_for_pane_history() {
+        let (directory, mut registry, pane, source) = fixture();
+        let mut unrelated = source.clone();
+        unrelated.id = TerminalId::new();
+        assert!(
+            registry
+                .bind_pane_chat_start(CardId::new(), None, &unrelated)
+                .unwrap()
+        );
+        let successor = TerminalId::new();
+        drop(
+            registry
+                .succeed(successor, source.id, None, |_| false)
+                .unwrap(),
+        );
+        drop(registry);
+
+        let path = directory.path().join("model.sqlite3");
+        assert_eq!(schema::downgrade(&path, 47).unwrap(), Some(SCHEMA_VERSION));
+        let registry = Registry::at(&path).unwrap();
+        let mut expected = [source.id, successor];
+        expected.sort_unstable();
+        let mut allocations = registry.pane_chat_allocations(pane).unwrap();
+        allocations.sort_unstable();
+        assert_eq!(allocations, expected);
+        let plan: String = registry
+            .db
+            .query_row(
+                &format!("EXPLAIN QUERY PLAN {ALLOCATIONS_FOR_PANE}"),
+                [pane.to_string()],
+                |row| row.get(3),
+            )
+            .unwrap();
+        assert!(
+            plan.starts_with("SEARCH ")
+                && plan.contains("USING COVERING INDEX pane_chat_allocations_by_pane (pane=?)"),
+            "{plan}"
+        );
     }
 
     #[test]
