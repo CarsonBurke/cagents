@@ -340,8 +340,8 @@ def lacks_change(root, base, head, path, history):
         for commit, subject, changes in history:
             if len(changes) != 1 or changes[0][4] != "M":
                 continue
-            patch = git(root, "--literal-pathspecs", "diff", "--no-renames", f"{commit}^", commit,
-                        "--", path).stdout
+            patch = git(root, "--literal-pathspecs", "diff", "--no-color", "--no-ext-diff", "--no-renames",
+                        f"{commit}^", commit, "--", path).stdout
             applies = {name: subprocess.run(["git", "apply", "--check", "-"], cwd=tree, input=patch,
                                             capture_output=True, text=True, env=outside).returncode == 0
                        for name, tree in trees.items()}
