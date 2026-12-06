@@ -499,8 +499,14 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// chat's first pending request asks, which a phone's Attention list shows.
 /// Every reply carrying a `Member` is already refused to the candidate line's
 /// CLI, so no older client decodes it.
-pub const PROTOCOL_VERSION: u16 = 282;
+///
+/// Version 285 appends the `ImageStamps` device operation and its reply, which
+/// tell a device window which images its transcript shows have changed, so
+/// it reads only those again. A window doesn't ask an older device, and
+/// reads its images as before.
+pub const PROTOCOL_VERSION: u16 = 285;
 pub const FILE_DOWNLOAD_PROTOCOL: u16 = 281;
+pub const IMAGE_STAMPS_PROTOCOL: u16 = 285;
 pub const CANDIDATES_PROTOCOL: u16 = 272;
 /// The first protocol whose daemon moves a pane to another project's channel,
 /// and places an agent in one, keeping it at work in its own checkout. A CLI
