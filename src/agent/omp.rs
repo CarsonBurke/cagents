@@ -158,9 +158,11 @@ pub(crate) fn prompt_namespace(launch: &LaunchRecipe) -> Option<[u8; 32]> {
         explicit("XDG_STATE_HOME").map(String::as_str),
     ];
     let encoded = serde_json::to_vec(&settings).expect("storage settings contain only strings");
-    let mut hasher = blake3::Hasher::new_derive_key("cagents Oh My Pi recovered prompt storage v1");
-    hasher.update(&encoded);
-    Some(*hasher.finalize().as_bytes())
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"cagents Oh My Pi recovered prompt storage v1\0");
+    hasher.update(encoded);
+    Some(hasher.finalize().into())
 }
 
 fn storage_root(launch: &LaunchRecipe, home: &Path, category: &str) -> Option<PathBuf> {
