@@ -1173,9 +1173,21 @@ impl Cagents {
                 )
             }
         };
-        let row = widget::row::with_children(vec![content, docked])
-            .width(Length::Fill)
-            .height(Length::Fill);
+        // A docked card floats on the pane's own surface, as the content
+        // beside it does, rather than on whatever the window draws beneath.
+        let row = widget::container(
+            widget::row::with_children(vec![content, docked])
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .class(cosmic::theme::Container::custom(|theme| {
+            iced::widget::container::Style {
+                background: Some(iced::Background::Color(theme.cosmic().bg_color().into())),
+                ..Default::default()
+            }
+        }))
+        .width(Length::Fill)
+        .height(Length::Fill);
         let front = crate::interaction::layer(splitter, front);
         if layout == Some(InspectorLayout::Overlay) {
             crate::interaction::covering_layer(row.into(), front)
