@@ -70,7 +70,8 @@ pub fn icon_button<'a, Message>(
 
 /// An icon target whose glyph is an activity spinner in `tone`, for a control
 /// that stands for work still under way. The spinner keeps its own clock, so
-/// the control asks nothing of the application while it turns.
+/// the control asks nothing of the application while it turns. Without a
+/// press message it dims as a disabled icon does.
 pub fn activity_button<'a, Message>(
     tone: fn(&cosmic::Theme) -> iced::Color,
     label: impl Into<TipBody<'a>>,
@@ -174,7 +175,12 @@ impl<'a, Message: Clone + 'a> From<IconButton<'a, Message>> for Element<'a, Mess
         let selected = selected && enabled;
         let glyph: Element<'a, Message> = match glyph {
             Glyph::Icon(icon) => widget::icon(icon).size(scale.glyph()).into(),
-            Glyph::Activity(tone) => super::activity_spinner(f32::from(scale.glyph()), tone),
+            // The spinner draws its own colour, so it takes the disabled
+            // glyph's dimming here rather than from the button's style.
+            Glyph::Activity(tone) => super::activity_spinner(
+                f32::from(scale.glyph()),
+                if enabled { tone } else { disabled_icon_color },
+            ),
         };
         let content = widget::container(glyph)
             .class(design::transparent())
