@@ -47,43 +47,6 @@ pub(super) fn retry_draft(denial: &chat::PermissionDenial) -> Option<String> {
     ))
 }
 
-fn mode_description(provider: Provider, mode: &str) -> &str {
-    match (provider, mode) {
-        // Antigravity's own descriptions of its modes.
-        (Provider::Antigravity, "default") => "Ask before edits and commands",
-        (Provider::Antigravity, "acceptEdits") => {
-            "Approve file edits in the workspace without asking"
-        }
-        (Provider::Antigravity, "auto") => {
-            "Approve edits and safe commands; ask before irreversible actions"
-        }
-        (Provider::Antigravity, "plan") => "Plan carefully before carrying out a task",
-        (Provider::Antigravity, "bypassPermissions") => {
-            "Run every action without asking for approval"
-        }
-        // Muse's.
-        (Provider::Muse, "manual") => "Ask for approval when no permission rule covers the action",
-        (Provider::Muse, "auto") => "Ask for approval only when the action requires it",
-        (Provider::Muse, "bypassPermissions") => "Run every action without asking for approval",
-        (Provider::Muse, "dontAsk") => "Refuse any action no permission rule covers",
-        _ => generic_mode_description(mode),
-    }
-}
-
-fn generic_mode_description(mode: &str) -> &str {
-    match mode {
-        "manual" | "default" => "Review tool requests before allowing them",
-        "acceptEdits" => "Allow file edits; review other tool requests",
-        "auto" => "Claude reviews actions; explicit intent can clear soft blocks",
-        "plan" => "Explore and plan before making changes",
-        "dontAsk" => "Block actions that are not already allowed",
-        "bypassPermissions" | "yolo" => "Skip approval checks",
-        "readOnly" => "Read files without changing the workspace",
-        "workspaceWrite" => "Allow changes inside the workspace",
-        _ => "Provider permission policy",
-    }
-}
-
 pub(super) fn notice(snapshot: &Snapshot) -> Option<String> {
     let approvals = snapshot
         .requests
@@ -326,14 +289,17 @@ impl Runtime {
                 content.push(
                     widget::button::custom(
                         widget::column::with_children(vec![
-                            design::body(view::permission_mode_label(
+                            design::body(chat::permission_mode::label(
                                 self.session.launch.provider,
                                 mode,
                             ))
                             .into(),
-                            design::caption(mode_description(self.session.launch.provider, mode))
-                                .class(cosmic::theme::Text::Custom(design::muted_text))
-                                .into(),
+                            design::caption(chat::permission_mode::description(
+                                self.session.launch.provider,
+                                mode,
+                            ))
+                            .class(cosmic::theme::Text::Custom(design::muted_text))
+                            .into(),
                         ])
                         .spacing(step::GAP_XS),
                     )

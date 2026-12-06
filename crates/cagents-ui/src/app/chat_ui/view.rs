@@ -3356,10 +3356,7 @@ impl Runtime {
     /// their way back to the composer. Messages this app still holds, such
     /// as follow-ups for a provider without a queue, cannot go early.
     pub(super) fn send_now_count(&self) -> usize {
-        let caps = &self.snapshot.capabilities;
-        let into_turn = caps.send_queued_now && self.snapshot.busy;
-        let held = caps.queue_holds && !self.snapshot.busy;
-        if !into_turn && !held {
+        if !self.snapshot.queue_can_go_early() {
             return 0;
         }
         self.snapshot
@@ -3380,7 +3377,7 @@ impl Runtime {
     /// the queue changes, and a turn being stopped takes nothing until it
     /// has.
     pub(super) fn can_send_now(&self) -> bool {
-        self.send_now_offered() && self.snapshot.send_now.is_none() && !self.snapshot.stopping()
+        self.send_now_offered() && self.snapshot.send_now_askable()
     }
 
     /// Whether the conversation can take what is queued at all: it is
@@ -6354,7 +6351,7 @@ impl Runtime {
                                         "Leave plan mode".into(),
                                         format!(
                                             "Return to {}",
-                                            permission_mode_label(
+                                            chat::permission_mode::label(
                                                 self.session.launch.provider,
                                                 back,
                                             )
@@ -6530,11 +6527,12 @@ impl Runtime {
             let chosen = self.chosen_permission_mode();
             let selected = modes.iter().position(|mode| Some(mode.as_str()) == chosen);
             if transitioning || self.permission_change_waits_for_turn() {
-                controls.push(footer_cell(design::caption(
-                    selected.map_or("Permissions", |index| {
-                        permission_mode_label(self.session.launch.provider, &modes[index])
-                    }),
-                )));
+                controls.push(footer_cell(design::caption(selected.map_or(
+                    "Permissions",
+                    |index| {
+                        chat::permission_mode::label(self.session.launch.provider, &modes[index])
+                    },
+                ))));
             } else {
                 let open = self.permission_picker;
                 let anchor = widget::button::custom(
@@ -6545,7 +6543,10 @@ impl Runtime {
                         crate::ui_controls::FadeText::caption(selected.map_or(
                             "Permissions",
                             |index| {
-                                permission_mode_label(self.session.launch.provider, &modes[index])
+                                chat::permission_mode::label(
+                                    self.session.launch.provider,
+                                    &modes[index],
+                                )
                             },
                         )),
                         widget::icon(Icon::ChevronDown.handle()).size(design::COMPACT_ICON_SIZE),
@@ -9579,35 +9580,6 @@ fn pause_line(millis: u64) -> Element<'static, Message> {
         .into()
 }
 
-/// The name of `provider`'s permission mode `mode`, which cagents knows by
-/// what it means. Muse's modes correspond only roughly to Claude's: they
-/// work by Muse's permission rules, so they keep Muse's own names, shortened.
-pub(super) fn permission_mode_label(provider: Provider, mode: &str) -> &str {
-    match (provider, mode) {
-        (Provider::Muse, "manual") => "Ask before unmatched",
-        (Provider::Muse, "auto") => "Ask on request",
-        (Provider::Muse, "dontAsk") => "Deny unmatched",
-        (Provider::Muse, "bypassPermissions") => "Allow all",
-        // Antigravity's own name for its bypass, `always-proceed`.
-        (Provider::Antigravity, "bypassPermissions") => "Always proceed",
-        _ => generic_permission_mode_label(mode),
-    }
-}
-
-fn generic_permission_mode_label(mode: &str) -> &str {
-    match mode {
-        "default" | "manual" => "Ask before edits",
-        "readOnly" => "Read only",
-        "workspaceWrite" => "Workspace write",
-        "acceptEdits" => "Auto-accept edits",
-        "auto" => "Auto",
-        "plan" => "Plan",
-        "dontAsk" => "Don't ask",
-        "bypassPermissions" | "yolo" => "YOLO",
-        _ => mode,
-    }
-}
-
 /// What sits at the start of the loaded window while the provider still
 /// holds earlier history and cannot say how much.
 ///
@@ -10119,15 +10091,16 @@ fn field_view<'a>(
 }
 
 fn fast_mode_tooltip(mode: &crate::chat::FastMode) -> String {
-    match mode.disabled_reason.as_deref() {
-        Some("preference" | "sdk_opt_in_required") => "Enable faster responses for subsequent turns. This can use more allowance or cost more.".into(),
-        Some("model" | "unsupported_model") => "Fast mode is unavailable for the selected model.".into(),
-        Some("organization" | "org_disabled") => "Fast mode is disabled by the organization.".into(),
-        Some("subscription" | "subscription_required") => "Fast mode is unavailable on this account's plan.".into(),
-        Some(reason) if reason.contains(' ') => reason.to_owned(),
-        Some(_) => "The provider has disabled fast mode for this chat.".into(),
-        None if mode.state == crate::chat::FastModeState::Cooldown => "Fast mode is temporarily cooling down. The provider will resume it when available; click to turn it off.".into(),
-        None => "Use the provider's faster mode for subsequent turns. It can use more allowance or cost more.".into(),
+    if let Some(reason) = mode.unavailable_reason() {
+        return reason;
+    }
+    if mode.disabled_reason.is_some() {
+        "Enable faster responses for subsequent turns. This can use more allowance or cost more."
+            .into()
+    } else if mode.state == crate::chat::FastModeState::Cooldown {
+        "Fast mode is temporarily cooling down. The provider will resume it when available; click to turn it off.".into()
+    } else {
+        "Use the provider's faster mode for subsequent turns. It can use more allowance or cost more.".into()
     }
 }
 

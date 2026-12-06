@@ -273,6 +273,101 @@ pub fn conversation_state(snapshot: &chat::Snapshot) -> api::ConversationState {
                 waiting: agent.waiting,
             })
             .collect(),
+        controls: Some(controls(snapshot)),
+        send_now: snapshot.send_now.map(send_now),
+        reasoning: snapshot.reasoning.clone(),
+        permission_mode: snapshot.permission_mode.clone(),
+        fast_mode: snapshot
+            .capabilities
+            .fast_mode
+            .then(|| fast_mode(snapshot.fast_mode.as_ref())),
+    }
+}
+
+fn controls(snapshot: &chat::Snapshot) -> api::Controls {
+    let capabilities = &snapshot.capabilities;
+    api::Controls {
+        steer: capabilities.steer,
+        queue: capabilities.queue,
+        remove_queued: capabilities.queue_remove,
+        send_queued_now: snapshot.send_now_askable(),
+        compact: capabilities.compact,
+    }
+}
+
+fn send_now(state: chat::SendNow) -> api::SendNow {
+    match state {
+        chat::SendNow::Requested => api::SendNow::Requested,
+        chat::SendNow::Delivering => api::SendNow::Delivering,
+        chat::SendNow::Stopped => api::SendNow::Stopped,
+        chat::SendNow::Declined => api::SendNow::Declined,
+    }
+}
+
+/// A provider with a fast mode that hasn't reported it yet has it off. A
+/// reason is given only where the person can't turn it on: one that means
+/// they have only to ask for it is no reason.
+fn fast_mode(mode: Option<&chat::FastMode>) -> api::FastMode {
+    let off = chat::FastMode::default();
+    let mode = mode.unwrap_or(&off);
+    api::FastMode {
+        state: match mode.state {
+            chat::FastModeState::Off => api::FastModeState::Off,
+            chat::FastModeState::On => api::FastModeState::On,
+            chat::FastModeState::Cooldown => api::FastModeState::Cooldown,
+        },
+        disabled_reason: (!mode.changeable())
+            .then(|| mode.unavailable_reason())
+            .flatten(),
+    }
+}
+
+/// What the conversation offers to switch to and run. A list the provider
+/// doesn't let the person choose from is left empty.
+pub fn catalog(snapshot: &chat::Snapshot, provider: Provider) -> api::Catalog {
+    let capabilities = &snapshot.capabilities;
+    api::Catalog {
+        models: if capabilities.model_selection {
+            snapshot
+                .models
+                .iter()
+                .map(|model| api::ModelChoice {
+                    id: model.id.clone(),
+                    label: model.label.clone(),
+                    // Each model's own levels: whether the current model
+                    // has any says nothing of another's.
+                    reasoning: model.reasoning.clone(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        },
+        permission_modes: capabilities
+            .permission_modes
+            .iter()
+            .map(|mode| api::PermissionMode {
+                id: mode.clone(),
+                label: chat::permission_mode::label(provider, mode).into(),
+                description: chat::permission_mode::description(provider, mode).into(),
+            })
+            .collect(),
+        commands: snapshot
+            .commands
+            .iter()
+            .map(|command| api::SlashCommand {
+                name: command.name.trim_start_matches('/').into(),
+                description: command.description.clone(),
+            })
+            .collect(),
+        skills: snapshot
+            .skills
+            .iter()
+            .map(|skill| api::Skill {
+                name: skill.name.clone(),
+                description: skill.description.clone(),
+                invocation: skill.invocation.clone(),
+            })
+            .collect(),
     }
 }
 
@@ -573,14 +668,30 @@ fn notice(notice: &notifications::Notice) -> api::Notice {
 
 /// What a phone holds of one conversation, so that each publication becomes
 /// the smallest update that brings it up to date.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Mirror {
+    /// Names the conversation's permission modes.
+    provider: Provider,
     state: Option<api::ConversationState>,
+    /// What the phone's catalog was made from, compared on each update
+    /// rather than the catalog, which would be rebuilt for every streamed
+    /// word.
+    catalog: Option<CatalogSource>,
     order: Vec<String>,
     items: HashMap<String, api::Item>,
 }
 
 impl Mirror {
+    pub fn new(provider: Provider) -> Self {
+        Self {
+            provider,
+            state: None,
+            catalog: None,
+            order: Vec::new(),
+            items: HashMap::new(),
+        }
+    }
+
     /// The update that takes the phone from what it holds to `snapshot`.
     /// `reset` sends everything, as the first update of a watch must.
     /// `None` when nothing the phone shows changed.
@@ -591,6 +702,11 @@ impl Mirror {
         reset: bool,
     ) -> Option<api::ConversationUpdate> {
         let state = conversation_state(snapshot);
+        let catalog_changed = reset
+            || !self
+                .catalog
+                .as_ref()
+                .is_some_and(|held| held.made(snapshot));
         let order: Vec<String> = snapshot.items.iter().map(|item| item.id.clone()).collect();
         let mut items = Vec::new();
         let mut appends = Vec::new();
@@ -612,11 +728,15 @@ impl Mirror {
         let order_changed = reset || order != self.order;
         self.items = next;
         if !order_changed
+            && !catalog_changed
             && items.is_empty()
             && appends.is_empty()
             && self.state.as_ref() == Some(&state)
         {
             return None;
+        }
+        if catalog_changed {
+            self.catalog = Some(CatalogSource::of(snapshot));
         }
         if order_changed {
             self.order = order.clone();
@@ -630,7 +750,39 @@ impl Mirror {
             order: order_changed.then_some(order),
             items,
             appends,
+            catalog: catalog_changed.then(|| catalog(snapshot, self.provider)),
         })
+    }
+}
+
+/// The parts of a snapshot [`catalog`] reads.
+#[derive(Debug)]
+struct CatalogSource {
+    model_selection: bool,
+    models: Vec<chat::Model>,
+    permission_modes: Vec<String>,
+    commands: Vec<chat::SlashCommand>,
+    skills: Vec<chat::Skill>,
+}
+
+impl CatalogSource {
+    fn of(snapshot: &chat::Snapshot) -> Self {
+        Self {
+            model_selection: snapshot.capabilities.model_selection,
+            models: snapshot.models.clone(),
+            permission_modes: snapshot.capabilities.permission_modes.clone(),
+            commands: snapshot.commands.clone(),
+            skills: snapshot.skills.clone(),
+        }
+    }
+
+    /// Whether `snapshot` makes the catalog this was taken for.
+    fn made(&self, snapshot: &chat::Snapshot) -> bool {
+        self.model_selection == snapshot.capabilities.model_selection
+            && self.models == snapshot.models
+            && self.permission_modes == snapshot.capabilities.permission_modes
+            && self.commands == snapshot.commands
+            && self.skills == snapshot.skills
     }
 }
 

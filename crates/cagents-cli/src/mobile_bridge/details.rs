@@ -452,6 +452,9 @@ pub fn upload(
             ));
         }
     };
+    // What the message would be refused for with its image is refused
+    // before the image is staged, so a refusal leaves nothing behind.
+    super::conversation::submission(snapshot, &text, &[chat::Attachment::file(&name)], mode)?;
     let bytes = decode_upload(encoded)?;
     let attachment = chat::attachment_assets::stage_validated(
         &bytes,

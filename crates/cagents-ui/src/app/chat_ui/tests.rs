@@ -18579,11 +18579,11 @@ fn an_antigravity_draft_follows_its_settings_until_the_person_chooses() {
             .contains(&"bypassPermissions".to_owned())
     );
     assert_eq!(
-        view::permission_mode_label(provider, "bypassPermissions"),
+        chat::permission_mode::label(provider, "bypassPermissions"),
         "Always proceed"
     );
     assert_eq!(
-        view::permission_mode_label(provider, "default"),
+        chat::permission_mode::label(provider, "default"),
         "Ask before edits"
     );
 

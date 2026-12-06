@@ -1,9 +1,11 @@
 package dev.cagents.mobile
 
 import dev.cagents.mobile.client.Conversation
+import dev.cagents.mobile.protocol.Catalog
 import dev.cagents.mobile.protocol.ConversationUpdate
 import dev.cagents.mobile.protocol.Item
 import dev.cagents.mobile.protocol.ItemBody
+import dev.cagents.mobile.protocol.PermissionMode
 import dev.cagents.mobile.protocol.Role
 import dev.cagents.mobile.protocol.TextAppend
 import kotlin.test.Test
@@ -86,5 +88,19 @@ class ConversationTest {
             assertSame(held, applied.conversation)
         }
         assertFalse(held.apply(ConversationUpdate(s, appends = listOf(TextAppend("a", 5, "!")))).desynced)
+    }
+
+    @Test
+    fun theCatalogOutlivesUpdatesThatDontResendItAndAResetReplacesIt() {
+        val modes = Catalog(permissionModes = listOf(PermissionMode("plan", "Plan")))
+        var held = Conversation("s").apply(ConversationUpdate("s", reset = true, items = listOf(text("a", "Hi")), catalog = modes)).conversation
+        assertEquals(modes, held.catalog)
+        held = held.apply(ConversationUpdate("s", appends = listOf(TextAppend("a", 2, "!")))).conversation
+        assertEquals(modes, held.catalog, "streaming keeps it")
+        held = held.apply(ConversationUpdate("s", order = listOf("a"))).conversation
+        assertEquals(modes, held.catalog, "a reorder keeps it")
+        // A computer that sends none starts the watch with none.
+        held = held.apply(ConversationUpdate("s", reset = true, items = listOf(text("a", "Hi")))).conversation
+        assertEquals(Catalog(), held.catalog)
     }
 }

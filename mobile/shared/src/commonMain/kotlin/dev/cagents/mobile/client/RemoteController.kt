@@ -409,6 +409,13 @@ class RemoteController(
     }
 
     suspend fun interrupt(session: String) = call(Call.Interrupt(session))
+    suspend fun removeQueued(session: String, id: String) = call(Call.RemoveQueued(session, id))
+    suspend fun sendQueuedNow(session: String) = call(Call.SendQueuedNow(session))
+    suspend fun setModel(session: String, model: String, reasoning: String? = null) =
+        call(Call.SetModel(session, model, reasoning))
+    suspend fun setPermissionMode(session: String, mode: String) = call(Call.SetPermissionMode(session, mode))
+    suspend fun setFastMode(session: String, enabled: Boolean) = call(Call.SetFastMode(session, enabled))
+    suspend fun compact(session: String) = call(Call.Compact(session))
     suspend fun loadEarlier(session: String) = call(Call.LoadEarlier(session))
     suspend fun answer(session: String, request: String, action: String, answers: List<FieldAnswer>, note: String = "") =
         call(Call.Answer(session, request, action, answers, note))
