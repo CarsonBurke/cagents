@@ -20589,7 +20589,7 @@ fn saved_draft_model_is_restored_through_shared_startup() {
         restored.workspace = Cagents::rebuild_workspace(&loaded);
         restored.durable = Arc::new(loaded);
         drop(restored.initialize_runtimes());
-        assert!(restored.chat_ui.last_models.is_empty());
+        assert!(restored.settings.chat_model_preferences.is_empty());
         assert!(restored.chat_awaiting_admission(card));
         assert!(restored.chat_awaiting_admission(started));
         if save_while_awaiting {
@@ -20665,11 +20665,11 @@ fn saved_draft_model_automatic_picks_keep_the_empty_draft() {
             None,
         ));
         if pick == 1 {
-            app.remember_chat_model(
+            drop(app.remember_chat_model(
                 Provider::Claude,
                 Some("other-model".into()),
                 Some("high".into()),
-            );
+            ));
         }
         drop(app.select_worktree(EMPTY_WORKTREE.into(), true));
         let card = app.workspace.focused().unwrap();
@@ -20850,10 +20850,10 @@ fn a_model_chosen_in_one_window_is_shown_in_the_other() {
     );
     assert_eq!(runtime.snapshot.reasoning.as_deref(), Some("low"));
     assert!(runtime.draft_model_chosen);
-    // The peer's own preference for new drafts is its own.
+    // A draft edit alone does not change the shared preference for new drafts.
     assert_ne!(
-        peer.chat_ui.last_models.get(&Provider::Claude),
-        Some(&("other-model".to_owned(), Some("low".to_owned())))
+        peer.settings.chat_model_preference(Provider::Claude),
+        Some(("other-model", Some("low")))
     );
 }
 
@@ -21084,7 +21084,7 @@ fn a_drafts_model_and_effort_survive_reopening_the_window() {
         saved.chat_draft_attachments.clone(),
     )
     .with_draft_models(saved.chat_draft_models.clone());
-    assert!(app.chat_ui.last_models.is_empty());
+    assert!(app.settings.chat_model_preferences.is_empty());
     drop(app.open_chat_draft(card, session));
     let runtime = chat_runtime(&app, card);
     assert_eq!(
@@ -21107,8 +21107,8 @@ fn a_dropped_draft_runtime_comes_back_on_its_own_model() {
     let b = reasoning_action_draft(&mut app, Provider::Claude);
     assert_ne!(a, b);
     assert_eq!(
-        app.chat_ui.last_models[&Provider::Claude],
-        ("fixture-model".into(), Some("high".into()))
+        app.settings.chat_model_preference(Provider::Claude),
+        Some(("fixture-model", Some("high")))
     );
     app.chat_forget(a);
     let CardRuntime::Chat(runtime) = app.cards.remove(&a).unwrap() else {
@@ -21133,8 +21133,8 @@ fn a_draft_back_from_a_lost_start_keeps_its_own_model() {
     let other = reasoning_action_draft(&mut app, Provider::Codex);
     assert_ne!(card, other);
     assert_eq!(
-        app.chat_ui.last_models[&Provider::Codex],
-        ("fixture-model".into(), Some("high".into()))
+        app.settings.chat_model_preference(Provider::Codex),
+        Some(("fixture-model", Some("high")))
     );
     write(&mut app, card, "hello");
     submit(&mut app, card);
@@ -21222,8 +21222,8 @@ fn reasoning_action_default_clears_the_draft_and_its_next_draft_preference() {
         ))));
         assert!(chat_runtime(&app, card).snapshot.reasoning.is_none());
         assert_eq!(
-            app.chat_ui.last_models.get(&provider),
-            Some(&("fixture-model".into(), None))
+            app.settings.chat_model_preference(provider),
+            Some(("fixture-model", None))
         );
         drop(app.update(Message::ChatUi(Action::DraftModel(
             target,
@@ -21285,8 +21285,8 @@ fn reasoning_action_implicit_default_alias_preserves_high_and_reset_for_first_su
             assert_eq!(next.selected_model.as_deref(), Some("default"));
             assert_eq!(next.reasoning, effort);
             assert_eq!(
-                app.chat_ui.last_models.get(&provider),
-                Some(&("default".into(), effort.clone()))
+                app.settings.chat_model_preference(provider),
+                Some(("default", effort.as_deref()))
             );
             write(&mut app, card, "hello");
             submit(&mut app, card);
@@ -21329,7 +21329,7 @@ fn reasoning_action_default_targets_the_staged_live_model_and_is_remembered_on_a
                 default_reasoning: Some("low".into()),
                 aliases: Vec::new(),
             });
-        app.remember_chat_model(provider, Some("staged".into()), Some("high".into()));
+        drop(app.remember_chat_model(provider, Some("staged".into()), Some("high".into())));
         drop(app.update(Message::ChatUi(Action::Reasoning(
             target,
             "staged".into(),
@@ -21351,13 +21351,13 @@ fn reasoning_action_default_targets_the_staged_live_model_and_is_remembered_on_a
             "running"
         );
         assert_eq!(
-            app.chat_ui.last_models.get(&provider),
-            Some(&("staged".into(), Some("high".into())))
+            app.settings.chat_model_preference(provider),
+            Some(("staged", Some("high")))
         );
         settle(&mut app, card, Ok(()));
         assert_eq!(
-            app.chat_ui.last_models.get(&provider),
-            Some(&("staged".into(), None))
+            app.settings.chat_model_preference(provider),
+            Some(("staged", None))
         );
     }
 }
@@ -21379,8 +21379,8 @@ fn reasoning_action_rejects_stale_models_and_unlisted_efforts() {
         assert_eq!(runtime.snapshot.reasoning.as_deref(), Some("high"));
         assert!(runtime.commands.is_idle());
         assert_eq!(
-            app.chat_ui.last_models.get(&Provider::Codex),
-            Some(&("fixture-model".into(), Some("high".into())))
+            app.settings.chat_model_preference(Provider::Codex),
+            Some(("fixture-model", Some("high")))
         );
     }
 }
@@ -21652,9 +21652,93 @@ fn a_first_message_returns_to_its_acp_draft_when_a_model_only_choice_fails() {
 }
 
 #[test]
+fn new_chats_use_the_model_and_effort_saved_by_another_window() {
+    let (mut app, chosen, target) = reasoning_app(Provider::Claude);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    app.settings_path = Some(path.clone());
+    app.settings_write_blocked = false;
+    let mut peer = crate::app::tests::context_inspector_test_app(false);
+    let open = draft_chat_for_provider(&mut peer, Provider::Claude);
+
+    let generation = app.settings_save_generation;
+    drop(app.update(Message::ChatUi(Action::Reasoning(
+        target,
+        "fixture-model".into(),
+        Some("low".into()),
+    ))));
+    assert_eq!(app.settings_save_generation, generation + 1);
+    app.save_settings_now().unwrap();
+    let saved = crate::settings::load(&path).unwrap();
+
+    let mut restarted = crate::app::tests::context_inspector_test_app(false);
+    restarted.settings = saved.clone();
+    drop(peer.update(Message::SharedPreferencesObserved {
+        generation: peer.settings_ack_generation,
+        settings: saved,
+    }));
+    assert!(chat_runtime(&peer, open).snapshot.selected_model.is_none());
+    for window in [&mut restarted, &mut peer] {
+        let new = draft_chat_for_provider(window, Provider::Claude);
+        let runtime = chat_runtime(window, new);
+        assert_eq!(
+            runtime.snapshot.selected_model.as_deref(),
+            Some("fixture-model")
+        );
+        assert_eq!(runtime.snapshot.reasoning.as_deref(), Some("low"));
+        let other = draft_chat_for_provider(window, Provider::Codex);
+        assert!(
+            chat_runtime(window, other)
+                .snapshot
+                .selected_model
+                .is_none()
+        );
+    }
+
+    let inherited = draft_chat_for_provider(&mut peer, Provider::Claude);
+    let updated = vec![fixture_model("available", &[])];
+    drop(peer.observe_listed_models(Provider::Claude, updated.clone(), None));
+    assert!(
+        chat_runtime(&peer, inherited)
+            .snapshot
+            .selected_model
+            .is_none()
+    );
+    drop(app.observe_listed_models(Provider::Claude, updated, None));
+    assert_eq!(
+        chat_runtime(&app, chosen)
+            .snapshot
+            .selected_model
+            .as_deref(),
+        Some("fixture-model")
+    );
+    let draft = draft_chat_for_provider(&mut peer, Provider::Claude);
+    assert!(chat_runtime(&peer, draft).snapshot.selected_model.is_none());
+    assert!(chat_runtime(&peer, draft).snapshot.reasoning.is_none());
+    assert_eq!(
+        peer.settings.chat_model_preference(Provider::Claude),
+        Some(("fixture-model", Some("low")))
+    );
+}
+
+#[test]
+fn new_chat_preference_survives_an_older_drafts_first_send() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let old = queued_on(&mut app, "gpt-b", vec![fixture_model("gpt-b", &[])]);
+    assert_eq!(pending_step(&app, old), Some(QueuedStep::Model));
+    drop(app.remember_chat_model(Provider::Codex, Some("newer-choice".into()), None));
+    settle(&mut app, old, Ok(()));
+    assert_eq!(pending_step(&app, old), Some(QueuedStep::Prompt));
+    assert_eq!(
+        app.settings.chat_model_preference(Provider::Codex),
+        Some(("newer-choice", None))
+    );
+}
+
+#[test]
 fn a_new_acp_draft_filters_remembered_effort_only_after_a_reasoning_report() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
-    app.remember_chat_model(Provider::Muse, Some("spark".into()), Some("xhigh".into()));
+    drop(app.remember_chat_model(Provider::Muse, Some("spark".into()), Some("xhigh".into())));
     let mut snapshot = Snapshot {
         models: vec![fixture_model("spark", &[])],
         reasoning_observed_at: Some(Arc::default()),
@@ -21713,8 +21797,10 @@ fn an_undelivered_model_switch_is_reported_and_the_model_kept() {
         let listed = vec![fixture_model("gpt-a", &[]), fixture_model("gpt-b", &[])];
         let card = queued_on(&mut app, "gpt-b", listed);
         assert_eq!(pending_step(&app, card), Some(QueuedStep::Model));
-        let remembered = app.chat_ui.last_models.get(&Provider::Codex).cloned();
-        assert!(remembered.is_some());
+        assert_eq!(
+            app.settings.chat_model_preference(Provider::Codex),
+            Some(("gpt-b", None))
+        );
         settle(&mut app, card, Err(outcome.into()));
         assert_eq!(pending_step(&app, card), Some(QueuedStep::Prompt));
         let notes = &chat_runtime(&app, card).failures;
@@ -21727,8 +21813,8 @@ fn an_undelivered_model_switch_is_reported_and_the_model_kept() {
             "{notes:?}"
         );
         assert_eq!(
-            app.chat_ui.last_models.get(&Provider::Codex).cloned(),
-            remembered
+            app.settings.chat_model_preference(Provider::Codex),
+            Some(("gpt-b", None))
         );
         // The model may be fine, so a draft this returns to keeps offering it.
         assert_eq!(
@@ -21762,7 +21848,15 @@ fn an_undelivered_model_switch_is_reported_and_the_model_kept() {
         notes.iter().all(|note| !note.text.contains("another plan")),
         "{notes:?}"
     );
-    assert!(!app.chat_ui.last_models.contains_key(&Provider::Codex));
+    assert_eq!(
+        app.settings.chat_model_preference(Provider::Codex),
+        Some(("gpt-b", None))
+    );
+    assert!(
+        app.chat_draft_snapshot(Provider::Codex)
+            .selected_model
+            .is_none()
+    );
     // A draft this returns to shows the default the message went out on.
     assert_eq!(
         chat_runtime(&app, card)
@@ -22098,14 +22192,22 @@ fn a_model_is_remembered_once_its_conversation_takes_it() {
     );
     let target = chat_runtime(&app, card).target;
     let _ = app.update(Message::ChatUi(Action::Model(target, "gpt-b".into())));
-    assert!(!app.chat_ui.last_models.contains_key(&Provider::Codex));
+    assert!(
+        app.settings
+            .chat_model_preference(Provider::Codex)
+            .is_none()
+    );
     settle(&mut app, card, Err("fixture: refused".into()));
-    assert!(!app.chat_ui.last_models.contains_key(&Provider::Codex));
+    assert!(
+        app.settings
+            .chat_model_preference(Provider::Codex)
+            .is_none()
+    );
     let _ = app.update(Message::ChatUi(Action::Model(target, "gpt-b".into())));
     settle(&mut app, card, Ok(()));
     assert_eq!(
-        app.chat_ui.last_models.get(&Provider::Codex),
-        Some(&("gpt-b".to_owned(), None))
+        app.settings.chat_model_preference(Provider::Codex),
+        Some(("gpt-b", None))
     );
 }
 

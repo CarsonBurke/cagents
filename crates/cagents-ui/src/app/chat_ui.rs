@@ -1,5 +1,6 @@
 mod session_links;
 use super::*;
+use crate::account::cache::CatalogObservation;
 use crate::account::{Account, AccountId};
 use crate::agent::{Activity, Provider};
 use crate::app::account_ui::ChatAccounts;
@@ -2007,9 +2008,8 @@ pub(super) struct State {
     /// Cards refused because the account list does not name their account,
     /// whose home is still on the device and can be restored.
     restorable_accounts: HashMap<CardId, RestorableAccount>,
-    /// The model last chosen for each provider, and its effort, which a new
-    /// conversation of that provider starts on.
-    last_models: HashMap<Provider, (String, Option<String>)>,
+    /// Remembered models that a launch refused in this window.
+    rejected_draft_models: HashMap<Provider, String>,
     /// What the reader last copied or cut from a composer, when it named the
     /// draft's images, which pasting it into another draft brings along.
     copied_images: Option<draft_images::Copied>,
@@ -2074,7 +2074,7 @@ impl Default for State {
             blocked_details: HashMap::new(),
             removed_accounts: HashSet::new(),
             restorable_accounts: HashMap::new(),
-            last_models: HashMap::new(),
+            rejected_draft_models: HashMap::new(),
             copied_images: None,
             dictation: dictation::Shared::default(),
         }
@@ -9303,6 +9303,29 @@ fn draft_snapshot(
     }
 }
 
+/// A catalog can arrive after the draft opened. Keep a remembered choice
+/// while availability is unknown, and use the provider default if a list
+/// arrives without that model.
+fn supported_draft_preference<'a>(
+    provider: Provider,
+    catalog: Option<&CatalogObservation>,
+    model: &'a str,
+    reasoning: Option<&'a str>,
+) -> (Option<&'a str>, Option<&'a str>) {
+    if catalog.is_some_and(|catalog| {
+        !catalog.models.is_empty() && !catalog.models.iter().any(|listed| listed.id == model)
+    }) {
+        return (None, None);
+    }
+    let reasoning = reasoning.filter(|effort| {
+        !provider.speaks_acp()
+            || catalog
+                .and_then(|catalog| catalog.reported_reasoning(model))
+                .is_none_or(|levels| levels.iter().any(|level| level.as_str() == *effort))
+    });
+    (Some(model), reasoning)
+}
+
 /// The permission modes a draft for `provider` offers before its
 /// conversation lists its own.
 fn draft_permission_modes(provider: Provider) -> Vec<String> {
@@ -10352,7 +10375,7 @@ impl Cagents {
             // The refusal answered the previous launch; this one was never tried.
             runtime.release_start_block();
         }
-        self.remember_chat_model(provider, model, reasoning);
+        let remember = self.remember_chat_model(provider, model, reasoning);
         if moved.is_some() {
             self.clear_chat_account_recovery(target.card);
         }
@@ -10363,6 +10386,7 @@ impl Cagents {
             Task::none()
         };
         Task::batch([
+            remember,
             skills,
             self.save_snapshot_soon(),
             iced::widget::operation::focus(card_control_id(target.card, "chat-composer"))
@@ -10377,17 +10401,24 @@ impl Cagents {
         provider: Provider,
         model: Option<String>,
         reasoning: Option<String>,
-    ) {
-        match model {
-            Some(model) => {
-                self.chat_ui
-                    .last_models
-                    .insert(provider, (model, reasoning));
-            }
-            None => {
-                self.chat_ui.last_models.remove(&provider);
-            }
+    ) -> Task<Message> {
+        self.chat_ui.rejected_draft_models.remove(&provider);
+        if !self
+            .settings
+            .set_chat_model_preference(provider, model, reasoning)
+            || self.settings_path.is_none()
+            || self.settings_write_blocked
+        {
+            return Task::none();
         }
+        self.save_settings_task(false)
+    }
+
+    pub(super) fn observe_chat_model_preferences(&mut self, settings: &AppSettings) {
+        self.chat_ui.rejected_draft_models.retain(|provider, _| {
+            self.settings.chat_model_preference(*provider)
+                == settings.chat_model_preference(*provider)
+        });
     }
 
     /// Starts new conversations of `provider` in `mode`, which the reader
@@ -10422,31 +10453,36 @@ impl Cagents {
             .map(|catalog| catalog.models.clone())
             .unwrap_or_default();
         let (model, reasoning) = self
-            .chat_ui
-            .last_models
-            .get(&provider)
-            .cloned()
-            .map_or((None, None), |(model, reasoning)| (Some(model), reasoning));
-        let reasoning = reasoning.filter(|effort| {
-            !provider.speaks_acp()
-                || model
-                    .as_deref()
-                    .and_then(|model| catalog?.reported_reasoning(model))
-                    .is_none_or(|levels| levels.contains(effort))
-        });
-        draft_snapshot(provider, models, model, reasoning)
+            .settings
+            .chat_model_preference(provider)
+            .filter(|(model, _)| {
+                self.chat_ui
+                    .rejected_draft_models
+                    .get(&provider)
+                    .is_none_or(|rejected| rejected.as_str() != *model)
+            })
+            .map_or((None, None), |(model, reasoning)| {
+                supported_draft_preference(provider, catalog, model, reasoning)
+            });
+        draft_snapshot(
+            provider,
+            models,
+            model.map(str::to_owned),
+            reasoning.map(str::to_owned),
+        )
     }
 
-    /// Stops offering `model` to new drafts of `provider`, as a conversation
-    /// of that provider would not take it.
-    fn forget_chat_model(&mut self, provider: Provider, model: &str) {
+    /// A specific launch can refuse a model its provider offers elsewhere.
+    /// Suppress it here without clearing the person's shared preference.
+    fn reject_draft_model(&mut self, provider: Provider, model: &str) {
         if self
-            .chat_ui
-            .last_models
-            .get(&provider)
+            .settings
+            .chat_model_preference(provider)
             .is_some_and(|(remembered, _)| remembered == model)
         {
-            self.chat_ui.last_models.remove(&provider);
+            self.chat_ui
+                .rejected_draft_models
+                .insert(provider, model.to_owned());
         }
     }
 
@@ -11546,11 +11582,32 @@ impl Cagents {
                 continue;
             }
             let provider = runtime.session.launch.provider;
-            let Some(catalog) = catalogs.catalog(provider) else {
+            let Some(catalog) = catalogs.catalog_observation(provider) else {
                 continue;
             };
+            let current = (
+                runtime.snapshot.selected_model.as_deref(),
+                runtime.snapshot.reasoning.as_deref(),
+            );
+            let available = match current {
+                (Some(model), reasoning) if !runtime.draft_model_chosen => {
+                    supported_draft_preference(provider, Some(catalog), model, reasoning)
+                }
+                _ => current,
+            };
+            if available != current {
+                let (model, reasoning) = (
+                    available.0.map(str::to_owned),
+                    available.1.map(str::to_owned),
+                );
+                let snapshot = Arc::make_mut(&mut runtime.snapshot);
+                snapshot.selected_model = model;
+                snapshot.reasoning = reasoning;
+            }
             if runtime.snapshot.models != catalog.models {
-                Arc::make_mut(&mut runtime.snapshot).models = catalog.models.clone();
+                Arc::make_mut(&mut runtime.snapshot)
+                    .models
+                    .clone_from(&catalog.models);
             }
         }
     }
@@ -16278,7 +16335,7 @@ impl Cagents {
                 runtime.note(format!(
                     "This conversation does not offer {model}, so this message will use its default model."
                 ));
-                self.forget_chat_model(provider, &model);
+                self.reject_draft_model(provider, &model);
             } else {
                 // The models it lists arrive in a later snapshot, which
                 // brings this back; this is for the one that never comes.
@@ -16358,7 +16415,7 @@ impl Cagents {
                             queued.chosen = (None, None);
                         }
                         if let Some(model) = model {
-                            self.forget_chat_model(provider, &model);
+                            self.reject_draft_model(provider, &model);
                         }
                     }
                 }
@@ -20919,12 +20976,15 @@ impl Cagents {
                     }
                     _ => Task::none(),
                 };
-                if result.is_ok()
-                    && let Some(commands::Choice::Model { model, reasoning }) =
-                        pending.choice.clone()
-                {
-                    self.remember_chat_model(provider, Some(model), reasoning);
-                }
+                // A first send applies the draft's existing choice. An older
+                // draft sent now must not replace the latest model preference.
+                let remember_model = match (result.is_ok(), pending.queued, &pending.choice) {
+                    (true, None, Some(commands::Choice::Model { model, reasoning })) => {
+                        self.remember_chat_model(provider, Some(model.clone()), reasoning.clone())
+                    }
+                    _ => Task::none(),
+                };
+                let remember = Task::batch([remember, remember_model]);
                 if let Some(step) = pending.queued {
                     return Task::batch([
                         remember,
@@ -22056,9 +22116,9 @@ impl Cagents {
                         &(Some(model.clone()), reasoning.clone()),
                     );
                     let session = runtime.session.clone();
-                    self.remember_chat_model(provider, Some(model), reasoning);
+                    let remember = self.remember_chat_model(provider, Some(model), reasoning);
                     self.replace_chat_conversation(target.card, session);
-                    return Task::batch([self.save_snapshot_soon(), refocus]);
+                    return Task::batch([self.save_snapshot_soon(), remember, refocus]);
                 }
                 let command = Command::SetModel { model, reasoning };
                 if let Some(refusal) = self.chat_choice_refusal(target, &command) {
