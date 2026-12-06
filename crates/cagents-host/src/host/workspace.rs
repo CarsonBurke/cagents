@@ -1,7 +1,7 @@
 //! Workspace SQL owns its own serialized connection. HostState is borrowed only
 //! for resident admission, subscription and publication, never for layout SQL.
 use super::{
-    model::{DeltaApplied, EditError, Registry},
+    model::{ChatSourceEdit, DeltaApplied, EditError, Registry},
     state::{ClientId, SharedHost},
 };
 use crate::{
@@ -344,7 +344,7 @@ fn edit_then_guarded<T, G>(
             &mut registry,
             &edit,
             Some(&serving),
-            resumed.map(|(_, session)| session),
+            resumed.map(|(_, session)| ChatSourceEdit::Resume(session)),
             guard,
         )?
     };
@@ -430,11 +430,24 @@ pub(super) fn apply_delta(
     apply_delta_guarded(registry, edit, None, None, |_, _| Ok(()))
 }
 
+pub(super) fn apply_first_send_delta(
+    registry: &mut Registry,
+    edit: &ModelEdit,
+) -> Result<DeltaApplied, ProtocolError> {
+    apply_delta_guarded(
+        registry,
+        edit,
+        None,
+        Some(ChatSourceEdit::FirstSend),
+        |_, _| Ok(()),
+    )
+}
+
 fn apply_delta_guarded<G>(
     registry: &mut Registry,
     edit: &ModelEdit,
     serving: Option<&HostSessionProof>,
-    resumed: Option<&crate::chat::Session>,
+    chat_source: Option<ChatSourceEdit<'_>>,
     guard: impl FnOnce(bool, &rusqlite::Connection) -> Result<G, EditError>,
 ) -> Result<DeltaApplied, ProtocolError> {
     if let ModelEdit::ChangeView {
@@ -477,7 +490,7 @@ fn apply_delta_guarded<G>(
         }
     }
     registry
-        .apply_delta_guarded(edit, serving, resumed, guard)
+        .apply_delta_guarded(edit, serving, chat_source, guard)
         .map_err(|error| {
             match error {
                 EditError::RemovalConflict

@@ -161,6 +161,13 @@ pub(crate) struct DeltaApplied {
     pub(crate) receipt: crate::workspace_model::delta::EditReceipt,
 }
 
+/// A source change already admitted by the host. A client view edit alone
+/// cannot establish which allocations belong to the same draft.
+pub(super) enum ChatSourceEdit<'a> {
+    FirstSend,
+    Resume(&'a crate::chat::Session),
+}
+
 pub(crate) struct Registry {
     db: Connection,
     path: PathBuf,
@@ -716,13 +723,13 @@ impl Registry {
         &mut self,
         edit: &ModelEdit,
         serving: Option<&crate::model::HostSessionProof>,
-        resumed: Option<&crate::chat::Session>,
+        chat_source: Option<ChatSourceEdit<'_>>,
         guard: impl FnOnce(bool, &rusqlite::Connection) -> Result<G, EditError>,
     ) -> Result<DeltaApplied, EditError> {
         self.commit_delta(
             edit,
             serving,
-            resumed,
+            chat_source,
             |seen, sql| guard(seen, sql).map(|guard| (guard, false)),
             true,
         )
@@ -758,7 +765,7 @@ impl Registry {
         &mut self,
         edit: &ModelEdit,
         serving: Option<&crate::model::HostSessionProof>,
-        resumed: Option<&crate::chat::Session>,
+        chat_source: Option<ChatSourceEdit<'_>>,
         guard: impl FnOnce(bool, &rusqlite::Connection) -> Result<(G, bool), E>,
         check_schema: bool,
     ) -> Result<DeltaApplied, E>
@@ -782,7 +789,7 @@ impl Registry {
         let mut recorder = views::Recorder::default();
         let mut removed_channels = Vec::new();
         let changed = match edit {
-            ModelEdit::SeedView { .. } | ModelEdit::ChangeView { .. } => views::apply_with_resumed_chat(&transaction, edit, &mut recorder, serving, resumed)?,
+            ModelEdit::SeedView { .. } | ModelEdit::ChangeView { .. } => views::apply_with_chat_source(&transaction, edit, &mut recorder, serving, chat_source)?,
             ModelEdit::ResetNavigation { .. } | ModelEdit::ReorderNavigation { .. } => navigation::apply(&transaction, edit)?,
             ModelEdit::ReorderProjects { .. } | ModelEdit::SeedProjectOrder { .. } => project_order::apply(&transaction, edit)?,
             ModelEdit::AgentsChanged => {
