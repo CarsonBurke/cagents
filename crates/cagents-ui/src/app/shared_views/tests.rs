@@ -7693,6 +7693,131 @@ fn terminal_inventory_alias_is_adopted_before_scope_removal_and_keeps_draft() {
 }
 
 #[test]
+fn a_reorder_waiting_for_seed_follows_only_adopted_canonical_panes() {
+    for (alias_is_anchor, block_adoption) in [(false, false), (true, false), (true, true)] {
+        let (mut app, channel, _, _) = fixture();
+        let scope = Scope::Channel(channel);
+        let checkout = PathBuf::from("/repo");
+        app.active_workspace = Some(checkout.clone());
+        let make_card = |title: &str| CardState {
+            id: CardId::new(),
+            generation: 0,
+            title: title.to_owned(),
+            width_fraction: 0.5,
+            existence: Existence::Open,
+            kind: CardKind::Terminal(fresh_terminal_session(
+                LaunchRecipe::shell(checkout.clone()).unwrap(),
+            )),
+        };
+        let first = make_card("First");
+        let next = make_card("Next");
+        let alias = make_card("Alias");
+        let mut canonical = Pane::from_card(&alias, None).unwrap();
+        canonical.id = CardId::new();
+        let local = if alias_is_anchor {
+            [&alias, &first, &next]
+        } else {
+            [&first, &next, &alias]
+        };
+        let durable = Arc::make_mut(&mut app.durable);
+        durable.workspace_model_identity = Some(app.workspace_model.identity);
+        durable.active_channel = Some(channel);
+        durable
+            .cards
+            .extend(local.iter().map(|card| (*card).clone()));
+        durable.channels[0].cards = local.iter().map(|card| card.id).collect();
+        durable.focused = Some(first.id);
+        app.workspace = Cagents::rebuild_workspace(durable);
+        app.workspace.resize_viewport(1250.0);
+        app.shared_views.initialized.remove(&scope);
+
+        let (tx, requests) = test_model_channel();
+        app.workspace_model_tx = tx;
+        app.persist();
+        let seed = queued_seed_requests(&requests).remove(&scope).unwrap();
+        let ModelEdit::SeedView { panes, .. } = &seed.edit else {
+            panic!("expected entry through the window's persistence producer");
+        };
+        assert_eq!(
+            panes.iter().map(|pane| pane.id).collect::<Vec<_>>(),
+            local.map(|card| card.id)
+        );
+        let (card, before) = if alias_is_anchor {
+            (first.id, alias.id)
+        } else {
+            (alias.id, next.id)
+        };
+        drop(app.update(Message::Viewport {
+            generation: app.workspace_view_generation,
+            event: WorkspaceViewportEvent::Reordered {
+                card,
+                before: Some(before),
+            },
+        }));
+        assert_eq!(
+            app.workspace.order().collect::<Vec<_>>(),
+            vec![first.id, alias.id, next.id]
+        );
+        assert!(requests.try_recv_request().is_err());
+
+        let before = app.workspace_model.clone();
+        let mut accepted = before.clone();
+        let mut view = View::empty(channel);
+        view.panes = panes
+            .iter()
+            .map(|pane| {
+                if pane.id == alias.id {
+                    canonical.clone()
+                } else {
+                    pane.clone()
+                }
+            })
+            .collect();
+        accepted.views.push(view);
+        advance_views(&mut accepted, std::slice::from_ref(&scope));
+        if block_adoption {
+            app.chat_ui = chat_ui::State::with_drafts(HashMap::from([(
+                canonical.id,
+                "a draft on the canonical pane".into(),
+            )]));
+        }
+        drop(app.apply_workspace_model_update(seeded_view(seed, &before, &accepted)));
+
+        let mut published = Vec::new();
+        while let Ok(request) = requests.try_recv_request() {
+            if let ModelEdit::ChangeView {
+                scope: reported,
+                change: Change::Move { id, before },
+                ..
+            } = &request.edit
+            {
+                assert_eq!(reported, &scope);
+                assert!(
+                    !block_adoption,
+                    "a blocked adoption grants no canonical placement authority"
+                );
+                assert_ne!(*id, alias.id);
+                assert_ne!(*before, Some(alias.id));
+                published.push(request);
+            }
+        }
+        if block_adoption {
+            assert!(app.shared_views.blocked.contains(&scope));
+            assert!(app.card_state(alias.id).unwrap().existence.is_open());
+            continue;
+        }
+        assert_eq!(published.len(), 1);
+        let order = [first.id, canonical.id, next.id];
+        assert_eq!(app.workspace.order().collect::<Vec<_>>(), order);
+        let reply = commit_fixture_view_edit(&mut accepted, published.pop().unwrap());
+        drop(app.apply_workspace_model_update(reply));
+        app.persist();
+        assert_eq!(app.workspace.order().collect::<Vec<_>>(), order);
+        assert!(requests.try_recv_request().is_err());
+    }
+}
+
+#[test]
 fn blocked_view_does_not_partially_retire_terminal_aliases() {
     let (mut app, a, _, _) = fixture();
     app.active_workspace = Some(PathBuf::from("/repo"));
