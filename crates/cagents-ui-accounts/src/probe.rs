@@ -5,7 +5,7 @@
 use std::{fmt, sync::Arc};
 
 use cagents::account::{
-    Account, AccountId, Identity, UsageSnapshot, UsageWindow,
+    Account, AccountId, Identity, UsageSnapshot,
     observations::Outcome,
     resets::may_act_for,
     schedule::{self, Millis, Schedule, Trigger},
@@ -452,15 +452,7 @@ pub fn reset_since(snapshot: &UsageSnapshot, now: Millis) -> bool {
     snapshot
         .windows
         .iter()
-        .any(|window| window_reset_since(window, snapshot.observed_at, now))
-}
-
-pub fn window_reset_since(window: &UsageWindow, observed_at: Millis, now: Millis) -> bool {
-    window
-        .resets_at
-        .and_then(|seconds| u64::try_from(seconds).ok())
-        .map(|seconds| seconds.saturating_mul(1_000))
-        .is_some_and(|reset| reset > observed_at && reset <= now)
+        .any(|window| snapshot.window_has_reset(window, now))
 }
 
 #[cfg(test)]

@@ -134,12 +134,10 @@ pub(super) fn sigils(snapshot: &Snapshot) -> Vec<char> {
 }
 
 pub(super) fn candidates<'a>(snapshot: &'a Snapshot, token: &Token) -> Vec<Candidate<'a>> {
-    completion::candidates(&snapshot.skills, token, || {
-        commands(snapshot, super::super::resume_ui::available())
-    })
+    completion::candidates(&snapshot.skills, token, || commands(snapshot))
 }
 
-fn commands(snapshot: &Snapshot, can_resume: bool) -> impl Iterator<Item = (&str, &str)> {
+fn commands(snapshot: &Snapshot) -> impl Iterator<Item = (&str, &str)> {
     let permissions = permissions_available(snapshot);
     let provider_commands = snapshot
         .commands
@@ -165,7 +163,7 @@ fn commands(snapshot: &Snapshot, can_resume: bool) -> impl Iterator<Item = (&str
     .then_some((COMPACT_COMMAND, "Summarize earlier turns to free context"));
 
     provider_commands
-        .chain(can_resume.then_some((RESUME_COMMAND, "Return to a saved conversation")))
+        .chain([(RESUME_COMMAND, "Return to a saved conversation")])
         .chain(compact)
         .chain(permissions.then_some((
             PERMISSIONS_COMMAND,
@@ -206,7 +204,7 @@ mod tests {
         };
 
         assert_eq!(
-            commands(&snapshot, true).collect::<Vec<_>>(),
+            commands(&snapshot).collect::<Vec<_>>(),
             [
                 ("review", "Review the diff"),
                 ("resume", "Return to a saved conversation"),
@@ -224,7 +222,7 @@ mod tests {
     }
 
     #[test]
-    fn a_device_window_reserves_resume_and_unavailable_permissions_stay_with_provider() {
+    fn resume_is_reserved_and_unavailable_permissions_stay_with_provider() {
         let snapshot = Snapshot {
             commands: [
                 ("/resume", "Provider's picker"),
@@ -244,10 +242,11 @@ mod tests {
         };
 
         assert_eq!(
-            commands(&snapshot, false).collect::<Vec<_>>(),
+            commands(&snapshot).collect::<Vec<_>>(),
             [
                 ("permissions", "Provider's permissions"),
                 ("compact", "Provider's compaction"),
+                ("resume", "Return to a saved conversation"),
             ]
         );
     }

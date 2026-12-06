@@ -2231,6 +2231,41 @@ class Evidence(unittest.TestCase):
         self.assertTrue((fixture / "home" / "seeded").exists())
         self.assertFalse((fixture / "home" / "changed-during-after").exists())
 
+    def test_seed_device_gives_one_device_a_workspace_and_keeps_the_rest(self) -> None:
+        checkout = self.checkout("after")
+        # The generator's arguments, and a history where the device's home is.
+        write_executable(
+            checkout / "scripts" / "fixture-workspace",
+            """
+            #!/bin/bash
+            printf '%s\\n' "$*" >> "$STUB_LOG/fixture-workspace"
+            root=${@: -1}
+            mkdir -p "$root/home/.claude/projects/p"
+            printf '{}\\n' > "$root/home/.claude/projects/p/s.jsonl"
+            """,
+            self.logs,
+        )
+        self.run_tool("build", "after", str(checkout))
+        self.run_tool("start", "after")
+        self.run_tool("stop")
+        fixture = self.task / "fixture"
+        (fixture / "devices" / "fixture-device" / "home" / "stale").write_text("old")
+        (fixture / "home" / "kept").write_text("data")
+        refused = self.run_tool("seed-device", "../x", "--profile", "small", check=False)
+        self.assertEqual(refused.returncode, 2)
+
+        self.run_tool("seed-device", "fixture-device", "--profile", "website", "--seed", "3")
+        device = fixture / "devices" / "fixture-device"
+        self.assertEqual((self.logs / "fixture-workspace").read_text().split(),
+                         ["generate", "--profile", "website", "--seed", "3", "--root", str(device)])
+        self.assertTrue((device / "home" / ".claude" / "projects" / "p" / "s.jsonl").exists())
+        self.assertFalse((device / "home" / "stale").exists())
+        self.assertTrue((fixture / "home" / "kept").exists())
+        # Saved as the seed, so every later start restores the device's histories.
+        self.run_tool("start", "after")
+        self.assertTrue((device / "home" / ".claude" / "projects" / "p" / "s.jsonl").exists())
+        self.run_tool("stop")
+
     def test_a_seeded_chat_keeps_the_provider_home_it_recorded(self) -> None:
         # A chat records its provider home's device and inode and refuses to
         # reopen once that directory is replaced, so restoring a seed must
@@ -3875,6 +3910,12 @@ class RemoteEvidence(unittest.TestCase):
         self.run_tool("build", "after", str(checkout))
         self.run_tool("seed", "--profile", "small", "--seed", "2")
         self.assertIn("seed --profile small --seed 2", self.tool_calls())
+
+    def test_seed_device_is_forwarded_to_the_owned_remote_task(self) -> None:
+        checkout = self.checkout("after", {"src.rs": "new\n"})
+        self.run_tool("build", "after", str(checkout))
+        self.run_tool("seed-device", "fixture-device", "--profile", "website", "--seed", "5")
+        self.assertIn("seed-device fixture-device --profile website --seed 5", self.tool_calls())
 
     def test_pair_refuses_a_missing_startup_timeout_before_remote_work(self) -> None:
         result = self.run_tool("pair", "--startup-timeout", check=False)

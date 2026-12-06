@@ -1,0 +1,172 @@
+#!/bin/bash
+# What a phone shows of a busy computer, for native evidence of the Android
+# app (mobile/) against a real bridge and daemon: chats waiting on an
+# approval and a question, one at work that streams its answer when asked,
+# finished and failed ones, terminal agents working and waiting, across the
+# projects and channels of tests/fixtures/sidebar-rail-scene.sh.
+#
+# Run on the build host, with CAGENTS_EVIDENCE_TASK naming a
+# scripts/native-evidence task (see "Native evidence" in docs/development.md)
+# and its session running:
+#
+#   tests/fixtures/sidebar-rail-scene.sh seed   # once: the projects and channels
+#   tests/fixtures/mobile-scene.sh live         # each session: the agents
+#   tests/fixtures/mobile-scene.sh stream       # the working chat streams its answer
+#
+# Then pair the phone with scripts/mobile-pair-fixture start ...
+# --evidence-task "$CAGENTS_EVIDENCE_TASK", which runs its bridge in this
+# fixture, and drive the emulator with scripts/mobile-emulator.
+#
+# The working chat, "Fix the invoice rounding drift", plans, runs the tests,
+# reads and edits a file, then holds until `stream` (or five minutes) and
+# streams its answer slowly enough to capture. It is spawned last, so the
+# other agents' frames are settled before the provider's reply files change.
+set -euo pipefail
+fixture_guard=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh
+if [ ! -f "$fixture_guard" ] && [ -n "${CAGENTS_EVIDENCE_TASK:-}" ]; then
+    fixture_guard=$CAGENTS_EVIDENCE_TASK/fixture/bin/lib/fixture-home.sh
+fi
+. "$fixture_guard"
+require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixture/home}"
+require_fixture_home CLAUDE_CONFIG_DIR "$CAGENTS_EVIDENCE_TASK/fixture/home/.claude"
+: "${CAGENTS_EVIDENCE_TASK:?name the native-evidence task}"
+
+here=$(cd -- "$(dirname -- "$0")/../.." && pwd)
+evidence() { "${CAGENTS_EVIDENCE_TOOL:-$here/scripts/native-evidence}" "$@"; }
+fixture=$CAGENTS_EVIDENCE_TASK/fixture
+config=$fixture/home/.claude
+frames=$config/fixture-frames.jsonl
+projects=$fixture/projects
+
+channel_id() {
+    evidence cli --json channel list --repository "$1" |
+        jq -r --arg title "$2" '[.. | objects | select(.title? == $title) | (.id // .channel_id)] | first // empty'
+}
+
+# chat PROJECT CHANNEL PROMPT: a chat agent that reads the frames written
+# just before it, which its first turn opens as it starts.
+chat() {
+    local project=$projects/$1 channel
+    channel=$(channel_id "$project" "$2")
+    [ -n "$channel" ] || { printf 'mobile-scene: no channel %s in %s; run sidebar-rail-scene.sh seed\n' "$2" "$1" >&2; return 1; }
+    evidence cli agent spawn --provider claude --model haiku --surface chat \
+        --repository "$project" --channel "$channel" --prompt "$3" >/dev/null
+    sleep 4
+}
+
+# terminal PROJECT PROMPT: Claude Code's interactive CLI in a terminal of
+# its own, which the daemon adopts as a terminal agent. (`agent spawn
+# --surface terminal` would start a chat with a console view instead.) An
+# adopted terminal belongs to no channel; the fixture's interactive claude
+# plays the prompt's turns from fixture-terminal-turns.json.
+terminal() {
+    evidence cli terminal spawn --cwd "$projects/$1" -- claude "$2" >/dev/null
+}
+
+cmd_live() {
+    # Finished: tests run, one file edited, a short answer.
+    cat >"$frames" <<'JSON'
+{"type":"assistant","uuid":"m-done-@TURN@-a","message":{"id":"m-done-@TURN@-a","role":"assistant","content":[{"type":"text","text":"The export drops the last row when the report ends on a page boundary. I'll check the paging."}]}}
+{"type":"assistant","uuid":"m-done-@TURN@-b","message":{"id":"m-done-@TURN@-b","role":"assistant","content":[{"type":"tool_use","id":"m-done-@TURN@-edit","name":"Edit","input":{"file_path":"src/export.rs","old_string":"for page in 0..pages - 1 {","new_string":"for page in 0..pages {"}}]}}
+{"type":"user","uuid":"m-done-@TURN@-c","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"m-done-@TURN@-edit","is_error":false,"content":"The file src/export.rs has been updated successfully."}]}}
+{"type":"assistant","uuid":"m-done-@TURN@-d","message":{"id":"m-done-@TURN@-d","role":"assistant","content":[{"type":"text","text":"Fixed: the loop stopped one page early. `cargo test export` passes, including a new test for a report of exactly 50 rows."}]}}
+{"type":"result","uuid":"m-done-@TURN@-r","subtype":"success","is_error":false,"result":"Fixed the export's last page."}
+{"_end":true}
+JSON
+    chat journal "Markdown export" "Fix the Markdown export dropping its last row"
+
+    cat >"$frames" <<'JSON'
+{"type":"result","uuid":"m-failed-@TURN@","subtype":"error_during_execution","is_error":true,"errors":["The test runner crashed: signal 9 (out of memory)."]}
+{"_end":true}
+JSON
+    chat glacier-ml "Eval harness" "Run the full evaluation suite against the new tokenizer"
+
+    cat >"$frames" <<'JSON'
+{"type":"assistant","uuid":"m-approve-@TURN@-a","message":{"id":"m-approve-@TURN@-a","role":"assistant","content":[{"type":"text","text":"The rail badges are drawn twice when a channel has both unread and waiting agents. I've fixed the count; now I need to clear the stale build output before the snapshot tests will pass."}]}}
+{"type":"control_request","request_id":"m-permission-@TURN@","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"m-tool-@TURN@","input":{"command":"rm -rf target/snapshots && cargo test -p cagents-ui-kit rail::","description":"Clear stale snapshots and rerun the rail tests"}}}
+{"_sleep":3600}
+JSON
+    chat cagents "Sidebar rail" "Fix the rail badge counting waiting agents twice"
+
+    cat >"$frames" <<'JSON'
+{"type":"assistant","uuid":"m-question-@TURN@-a","message":{"id":"m-question-@TURN@-a","role":"assistant","content":[{"type":"text","text":"I found three crash reports for resume on iOS 18. They have different stacks, so I'd like to start with the one that matters most to you."}]}}
+{"type":"control_request","request_id":"m-question-@TURN@","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","tool_use_id":"m-qtool-@TURN@","input":{"questions":[{"question":"Which crash report should I start with?","header":"Report","multiSelect":false,"options":[{"label":"Newest","description":"From this morning's TestFlight build"},{"label":"Most frequent","description":"Seen 40 times this week"},{"label":"Oldest open","description":"Reported by a customer in October"}]}]}}}
+{"_sleep":3600}
+JSON
+    chat ferry "Crash on resume" "Find why the app crashes when resuming from the background"
+
+    # Terminal agents: one at work, one stopped at a permission prompt.
+    cat >"$config/fixture-terminal-turns.json" <<'JSON'
+{
+  "Renew the staging TLS certificates": {
+    "title": "Renew staging TLS",
+    "steps": [
+      {"tool": "Bash", "args": "certbot certificates --config-dir ./staging", "result": ["Found 3 certificates", "staging.example.test expires in 6 days"]},
+      {"text": "The staging certificate expires in six days. Renewing it now."}
+    ],
+    "spinner": "Renewing…",
+    "elapsed": "1m 12s"
+  },
+  "Clean up the offline-mode branch": {
+    "title": "Offline-mode cleanup",
+    "steps": [
+      {"tool": "Bash", "args": "git status --short", "result": [" M src/sync.rs", "?? NOTES.md"]},
+      {"text": "Two files changed. I'll commit the sync fix and drop the scratch notes."}
+    ],
+    "permission": {"title": "Bash command", "command": "git clean -fd && git commit -am 'Resolve sync conflicts offline'", "description": "Remove untracked files and commit", "always": "git commands in this project"}
+  }
+}
+JSON
+    terminal edge-proxy "Renew the staging TLS certificates"
+    terminal journal "Clean up the offline-mode branch"
+
+    # The working chat: a plan, a command and an edit, then it waits for
+    # `stream` and streams a long answer.
+    cat >"$frames" <<'JSON'
+{"type":"assistant","uuid":"m-work-@TURN@-a","message":{"id":"m-work-@TURN@-a","role":"assistant","content":[{"type":"text","text":"Invoices drift by a cent when a line has more than two decimal places. I'll find where the rounding happens."}]}}
+{"type":"assistant","uuid":"m-work-@TURN@-plan","message":{"id":"m-work-@TURN@-plan","role":"assistant","content":[{"type":"tool_use","id":"m-work-@TURN@-todo","name":"TodoWrite","input":{"todos":[{"content":"Reproduce the drift with a failing test","status":"completed","activeForm":"Reproducing the drift"},{"content":"Round once, at the invoice total","status":"in_progress","activeForm":"Rounding once at the total"},{"content":"Check the tax export still matches","status":"pending","activeForm":"Checking the tax export"}]}}]}}
+{"type":"user","uuid":"m-work-@TURN@-plan-r","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"m-work-@TURN@-todo","is_error":false,"content":"Todos have been modified successfully."}]}}
+{"type":"assistant","uuid":"m-work-@TURN@-b","message":{"id":"m-work-@TURN@-b","role":"assistant","content":[{"type":"tool_use","id":"m-work-@TURN@-test","name":"Bash","input":{"command":"cargo test -p billing rounding","description":"Run the rounding tests"}}]}}
+{"type":"user","uuid":"m-work-@TURN@-c","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"m-work-@TURN@-test","is_error":true,"content":"running 4 tests\ntest rounding::single_line ... ok\ntest rounding::many_lines ... FAILED\ntest rounding::zero ... ok\ntest rounding::negative ... ok\n\nfailures:\n---- rounding::many_lines stdout ----\nassertion `left == right` failed\n  left: 10001\n right: 10000\n\ntest result: FAILED. 3 passed; 1 failed"}]}}
+{"type":"assistant","uuid":"m-work-@TURN@-d","message":{"id":"m-work-@TURN@-d","role":"assistant","content":[{"type":"tool_use","id":"m-work-@TURN@-edit","name":"Edit","input":{"file_path":"src/invoice.rs","old_string":"lines.iter().map(|l| l.amount.round_dp(2)).sum()","new_string":"lines.iter().map(|l| l.amount).sum::<Decimal>().round_dp(2)"}}]}}
+{"type":"user","uuid":"m-work-@TURN@-e","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"m-work-@TURN@-edit","is_error":false,"content":"The file src/invoice.rs has been updated successfully."}]}}
+{"_await":"mobile-stream"}
+JSON
+    cat >"$config/fixture-reply.md" <<'MD'
+The drift came from rounding **each line** to cents before summing. With many
+lines of three-decimal amounts, the per-line rounding errors add up, and a
+100-line invoice can be off by a cent or two.
+
+## What I changed
+
+- `src/invoice.rs`: the total now sums the exact amounts and rounds **once**,
+  at the end, with banker's rounding as the tax export expects.
+- `tests/rounding.rs`: `many_lines` builds 100 lines of `0.333` and checks the
+  total is `33.30`.
+
+```rust
+pub fn total(lines: &[Line]) -> Decimal {
+    lines.iter().map(|l| l.amount).sum::<Decimal>().round_dp(2)
+}
+```
+
+## Still to check
+
+1. The tax export reads per-line amounts, so it may now disagree with the
+   total by a cent. I'll compare both on last month's invoices.
+2. Stripe receives the rounded total; nothing changes there.
+
+All four rounding tests pass now. Next I'll run the tax export comparison and
+report any invoice whose total moved.
+MD
+    printf '0.25\n6\n' >"$config/fixture-stream-reply"
+    rm -f -- "$config/fixture-release.mobile-stream"
+    chat billing-service "Invoice rounding" "Fix the invoice rounding drift on large invoices"
+    rm -f -- "$frames"
+}
+
+case ${1:-} in
+    live) cmd_live ;;
+    stream) touch "$config/fixture-release.mobile-stream" ;;
+    *) sed -n '2,24p' "$0" >&2; exit 2 ;;
+esac

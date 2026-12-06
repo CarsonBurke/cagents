@@ -1628,6 +1628,8 @@ mod tests {
     /// process takes the lease instead, as maintenance does.
     #[cfg(all(feature = "host", target_os = "linux"))]
     fn crashed_daemon_copies(paths: &RuntimePaths, taker_alive: bool) -> (File, UnixListener) {
+        use std::{os::unix::process::CommandExt, process::Command};
+
         prepare_runtime_directory(&paths.directory).unwrap();
         let lock = OpenOptions::new()
             .create(true)
@@ -1639,27 +1641,33 @@ mod tests {
             .open(&paths.lock)
             .unwrap();
         let fd = lock.as_raw_fd();
-        let owner = if taker_alive {
+        let mut owner = Command::new("true");
+        if taker_alive {
             // SAFETY: flock receives a live file descriptor and scalar flags.
-            assert_eq!(unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) }, 0);
-            let mut ended = std::process::Command::new("true").spawn().unwrap();
-            ended.wait().unwrap();
-            ended.id()
+            let result = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+            assert_eq!(
+                result,
+                0,
+                "take fixture lease: {}",
+                io::Error::last_os_error()
+            );
         } else {
-            // SAFETY: the child only takes the lock on the shared description
-            // and exits, both async-signal-safe.
-            let child = unsafe { libc::fork() };
-            if child == 0 {
-                let status = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
-                unsafe { libc::_exit(status) };
+            // SAFETY: flock runs on the inherited description, whose CLOEXEC
+            // copy in the child closes at exec. The fixture holds its copy
+            // until the scenario releases it.
+            unsafe {
+                owner.pre_exec(move || {
+                    if libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
             }
-            let mut status = 0;
-            // SAFETY: status is writable and the pid names this test's child.
-            assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
-            assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
-            child as u32
-        };
-        write_lock_owner_bytes(&lock, &lock_owner_bytes(owner, &proof()).unwrap()).unwrap();
+        }
+        let mut owner = owner.spawn().expect("start fixture lease owner");
+        let status = owner.wait().expect("wait for fixture lease owner");
+        assert!(status.success(), "fixture lease owner ended with {status}");
+        write_lock_owner_bytes(&lock, &lock_owner_bytes(owner.id(), &proof()).unwrap()).unwrap();
         // An earlier refusal leaves the previous copies' socket behind.
         let _ = fs::remove_file(&paths.socket);
         (lock, crate::descriptor::bind(&paths.socket).unwrap())
@@ -1700,6 +1708,11 @@ mod tests {
     #[test]
     fn a_crashed_daemons_forked_copies_delay_its_successor_instead_of_refusing_it() {
         use std::time::Duration;
+        // A fork from another test could inherit the live maintenance lease
+        // and retain it into the next scenario before closing it at exec.
+        if !isolated_handoff_coordinator() {
+            return;
+        }
         let root = tempdir().unwrap();
         let paths = paths(root.path().join("runtime"));
         fn close_after<T: Send + 'static>(
@@ -1713,11 +1726,9 @@ mod tests {
         }
 
         // Both copies close together, as at the child's exec.
-        let exec = close_after(
-            crashed_daemon_copies(&paths, false),
-            Duration::from_millis(300),
-        );
+        let copies = crashed_daemon_copies(&paths, false);
         let started = Instant::now();
+        let exec = close_after(copies, Duration::from_millis(300));
         let lease = HostLease::acquire(&paths, &proof()).unwrap();
         assert!(started.elapsed() >= Duration::from_millis(300));
         exec.join().unwrap();
@@ -1726,8 +1737,8 @@ mod tests {
         // The lease's copy closes first; the listener's still accepts.
         let (lock, listener) = crashed_daemon_copies(&paths, false);
         drop(lock);
-        let exec = close_after(listener, Duration::from_millis(200));
         let started = Instant::now();
+        let exec = close_after(listener, Duration::from_millis(200));
         let lease = HostLease::acquire(&paths, &proof()).unwrap();
         assert!(started.elapsed() >= Duration::from_millis(200));
         exec.join().unwrap();

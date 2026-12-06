@@ -87,17 +87,15 @@ fn execute_on(
                         }
                         selected
                     };
-                    keys.prepare_notification_phone(&selected.key)?;
+                    settings.phone_generation =
+                        Some(keys.prepare_notification_phone(&selected.key)?);
                     settings.phone = Some(selected.key.fingerprint());
                 }
                 if settings.enabled {
-                    let fingerprint = settings
-                        .phone
-                        .as_deref()
-                        .ok_or("Choose a paired phone with --phone before enabling delivery")?;
+                    let (fingerprint, generation) = settings.selected_phone()?;
                     keys()
                         .map_err(|_| "Could not find your phone pairings")?
-                        .notification_topic(fingerprint, &settings.server)?;
+                        .notification_topic(fingerprint, generation, &settings.server)?;
                 }
                 Ok(())
             })
@@ -111,12 +109,9 @@ fn execute_on(
                 ));
             }
             let settings = Settings::load(path).map_err(error)?;
-            let phone = settings
-                .phone
-                .as_deref()
-                .ok_or_else(|| error("Choose a paired phone with --phone"))?;
+            let (phone, generation) = settings.selected_phone().map_err(error)?;
             let topic = keys()?
-                .notification_topic(phone, &settings.server)
+                .notification_topic(phone, generation, &settings.server)
                 .map_err(error)?;
             Ok(CommandOutput {
                 command: "mobile.notify.subscribe",
@@ -222,9 +217,7 @@ mod tests {
             "/fixture/cagents daemon bridge --mobile",
         )
         .unwrap();
-        let fingerprint = key.fingerprint();
         let server = notify::relay_origin("https://ntfy.sh").unwrap();
-        assert!(keys.notification_topic(&fingerprint, &server).is_err());
         let selected = cli(&[
             "set",
             "--phone",
@@ -235,7 +228,9 @@ mod tests {
             "titles",
         ])
         .unwrap();
-        let topic = keys.notification_topic(&fingerprint, &server).unwrap();
+        let settings = Settings::load(&path).unwrap();
+        let (phone, generation) = settings.selected_phone().unwrap();
+        let topic = keys.notification_topic(phone, generation, &server).unwrap();
         assert_eq!(selected.data["enabled"], true);
         assert_eq!(selected.data["detail"], "titles");
         assert_eq!(selected.data["phone_selected"], true);
@@ -243,7 +238,7 @@ mod tests {
         let excessive_server = format!("https://{}.org", "x".repeat(5000));
         assert!(cli(&["set", "--server", &excessive_server]).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), saved);
-        for secret in [&topic, &fingerprint] {
+        for secret in [topic.as_str(), phone] {
             assert!(!selected.human.contains(secret));
             assert!(!selected.data.to_string().contains(secret));
             assert!(!std::fs::read_to_string(&path).unwrap().contains(&topic));
@@ -254,6 +249,31 @@ mod tests {
             cli(&["set", "--enabled", "false"]).unwrap().data["enabled"],
             false
         );
+    }
+
+    #[test]
+    fn legacy_enabled_settings_require_phone_reselection() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("mobile-notify.json");
+        let keys = AuthorizedKeys::in_home(root.path());
+        let key = PublicKey::ed25519(&[3; 32]);
+        keys.add_phone(
+            &key,
+            "Fixture phone",
+            "/fixture/cagents daemon bridge --mobile",
+        )
+        .unwrap();
+        Settings::update(&path, |settings| {
+            settings.enabled = true;
+            settings.phone = Some(key.fingerprint());
+            Ok(())
+        })
+        .unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        assert!(cli(&["set", "--enabled", "true"], &path, &keys).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        cli(&["set", "--phone", "Fixture phone"], &path, &keys).unwrap();
+        assert!(Settings::load(&path).unwrap().selected_phone().is_ok());
     }
 
     #[test]

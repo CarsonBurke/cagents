@@ -3378,6 +3378,59 @@ fn terminal_search_results_are_delivered_only_to_the_requesting_window_and_never
 }
 
 #[test]
+fn the_phone_hears_a_terminal_agent_renamed_by_its_title_but_not_each_spinner_frame() {
+    use crate::terminal_ipc::MobileWatch;
+    let shared = Arc::new(crate::host::state::HostLock::new(test_host()));
+    let id = TerminalId::new();
+    let stream = crate::terminal::RenderStreamFixture::new(|_| {});
+    {
+        let mut state = shared.lock().unwrap();
+        state.register_client(1);
+        state.reserve_spawn(id).unwrap();
+        let recipe = crate::model::LaunchRecipe::shell("/repo/journal".into()).unwrap();
+        state
+            .finish_spawn(
+                1,
+                crate::terminal_ipc::TerminalDescriptor::relaunchable(id, recipe, None).session,
+                stream.handle.clone(),
+                false,
+            )
+            .unwrap();
+        state.register_client(2);
+        state.watch_mobile(2, MobileWatch::Sessions).unwrap();
+    }
+    let weak = Arc::downgrade(&shared);
+    // Whether the phone was told the session list changed since last asked.
+    let told = || {
+        let state = shared.lock().unwrap();
+        let told = state.mobile_watchers[&2].pending.get();
+        state.mobile_snapshot_started(2, MobileWatch::Sessions);
+        told
+    };
+    let title = |title: &str| {
+        record_event(&weak, id, TerminalEvent::TitleChanged(title.into()));
+        told()
+    };
+
+    // fish titles the command it starts, before the agent sets a title.
+    assert!(!title("claude ~/repo/journal"));
+    record_event(
+        &weak,
+        id,
+        TerminalEvent::AgentActivityChanged(Some(crate::agent::Activity {
+            provider: crate::agent::Provider::Claude,
+            state: crate::agent::ActivityState::Working,
+        })),
+    );
+    assert!(told());
+    assert!(!title("✳ Claude Code"), "the default title names nothing");
+    assert!(title("⠂ Offline-mode cleanup"));
+    assert!(!title("⠐ Offline-mode cleanup"));
+    assert!(!title("✳ Offline-mode cleanup"));
+    assert!(title("✳ Offline-mode sync"));
+}
+
+#[test]
 fn terminal_descriptor_retains_only_native_display_title_after_event_eviction() {
     let shared = Arc::new(crate::host::state::HostLock::new(test_host()));
     let recipe = crate::model::LaunchRecipe {

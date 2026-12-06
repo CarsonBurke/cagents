@@ -174,7 +174,8 @@ impl Drop for WorkspaceDaemon {
         if let Err(error) = daemon::terminate_daemon_from_lock(Duration::from_secs(5)) {
             assert!(
                 std::thread::panicking(),
-                "could not stop the fixture daemon: {error}"
+                "could not stop the fixture daemon: {error}\n{}",
+                daemon_log()
             );
         }
     }
@@ -287,32 +288,36 @@ fn a_managed_replacement_with_a_locked_workspace_is_unresolved() {
     let candidate_proof = client.proof().clone();
     wait_for_workspace(&mut client, identity);
     assert_eq!(client.proof(), &candidate_proof);
-    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
     let candidate_pid = daemon::lease_owner(&paths.lock, client.proof()).unwrap();
     drop(client);
     drop(candidate);
 
     // The released worker already passes both descriptors without the marker.
     let lease = LeaseHandoff::wait(&paths, candidate_pid).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
     let (inherited, mut client) = WorkspaceDaemon::start(Some(&guard), false, Some(&lease));
     assert_eq!(client.startup_state().unwrap(), StartupState::Ready);
     assert_workspace_unavailable(&mut client, ProtocolErrorCode::StoreBusy);
     let (outcome, receipt) = verify_census(&census_path, &outcome_path);
     assert!(!outcome.status.success(), "{outcome:?}");
     assert_eq!(receipt["outcome"]["state"], "unverified");
+    // Shutdown joins the reopen worker. Release its SQLite writer before
+    // stopping this fixture so an in-flight reopen can finish.
+    lock.execute_batch("ROLLBACK").unwrap();
     drop(lease);
     drop(client);
     drop(inherited);
 
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
     let (previous, mut client) = WorkspaceDaemon::start(Some(&guard), false, None);
     assert_eq!(client.startup_state().unwrap(), StartupState::Ready);
     assert_workspace_unavailable(&mut client, ProtocolErrorCode::Internal);
     let (outcome, receipt) = verify_census(&census_path, &outcome_path);
     assert!(outcome.status.success(), "{outcome:?}: {receipt}");
     assert_eq!(receipt["outcome"]["state"], "usable");
+    lock.execute_batch("ROLLBACK").unwrap();
     drop(client);
     drop(previous);
-    lock.execute_batch("ROLLBACK").unwrap();
 
     let (_candidate, mut client) = WorkspaceDaemon::start(Some(&guard), true, None);
     assert_eq!(client.startup_state().unwrap(), StartupState::Ready);

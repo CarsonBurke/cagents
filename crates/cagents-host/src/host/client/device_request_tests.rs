@@ -524,3 +524,89 @@ fn authenticated_agent_cannot_ask_the_device_to_prove_a_terminal_gone() {
     let error = process_request(&host, AGENT, request).unwrap_err();
     assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
 }
+
+fn conversation_history(request: &cagents_conversation_history::wire::Request) -> ClientRequest {
+    ClientRequest::DeviceOperation {
+        operation: Operation::ConversationHistory(serde_json::to_string(request).unwrap()),
+    }
+}
+
+fn conversation_reply(response: ServerResponse) -> cagents_conversation_history::wire::Reply {
+    let ServerResponse::DeviceOperation {
+        reply: Reply::ConversationHistory(reply),
+    } = response
+    else {
+        panic!("not a conversation history reply: {response:?}");
+    };
+    serde_json::from_str(&reply).unwrap()
+}
+
+#[test]
+fn a_device_window_lists_the_devices_conversations_and_an_agent_cannot() {
+    use cagents_conversation_history::wire::{self, Reply as History, Request};
+    let root = tempfile::tempdir().unwrap();
+    let host = fixture();
+    let open = conversation_history(&Request::Open {
+        seeds: Vec::new(),
+        check: vec![root.path().to_owned(), root.path().join("gone")],
+        resolve: Vec::new(),
+    });
+    let error = process_request(&host, AGENT, open.clone())
+        .expect_err("an agent may not read the device's conversation histories");
+    assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
+
+    let (response, _, _) = process_request(&host, USER, open).unwrap();
+    let History::Opened {
+        listing,
+        total,
+        missing,
+        ..
+    } = conversation_reply(response)
+    else {
+        panic!("the listing was not opened");
+    };
+    assert_eq!((total, missing), (0, vec![root.path().join("gone")]));
+    let (response, _, _) = process_request(
+        &host,
+        USER,
+        conversation_history(&Request::Close {
+            listing: listing.clone(),
+        }),
+    )
+    .unwrap();
+    assert!(matches!(conversation_reply(response), History::Closed));
+    // A listing the daemon no longer has is said to be out of date.
+    let error = process_request(
+        &host,
+        USER,
+        conversation_history(&Request::Read {
+            listing,
+            from: 0,
+            limit: 1,
+        }),
+    )
+    .expect_err("a closed listing was read");
+    assert_eq!(error.message, wire::EXPIRED);
+
+    // An agent's listing goes through the account admission an account
+    // operation waits for, and still says which folders are gone.
+    let (response, _, _) = process_request(
+        &host,
+        USER,
+        conversation_history(&Request::Agent {
+            account: crate::account::Account::system(crate::agent::Provider::Antigravity),
+            home: None,
+            list: false,
+            known: vec![("lost".into(), root.path().join("gone"))],
+        }),
+    )
+    .unwrap();
+    let History::Agent {
+        listed, missing, ..
+    } = conversation_reply(response)
+    else {
+        panic!("the agent's conversations were not answered");
+    };
+    assert!(listed.is_none());
+    assert_eq!(missing, vec![root.path().join("gone")]);
+}

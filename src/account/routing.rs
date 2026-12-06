@@ -319,7 +319,7 @@ fn command_basis(
         let Some(kind) = command_window_kind(variant, pool_group, window) else {
             continue;
         };
-        let reset_ms = window_reset_ms(window);
+        let reset_ms = window.reset_ms();
         if reset_ms.is_some_and(|reset| reset <= now) {
             stale = true;
             expired_limit |=
@@ -651,15 +651,25 @@ pub const AUTOMATIC_MARKER: &str = "CAGENTS_AUTO_ACCOUNT";
 /// A recently reported exhausted account cannot admit another turn. A reset
 /// invalidates the observation; it does not prove a fresh allowance.
 pub fn exhausted(snapshot: &UsageSnapshot, now: u64) -> bool {
-    fresh(snapshot, now) && snapshot.status == UsageStatus::Limited
+    if snapshot.status != UsageStatus::Limited {
+        return false;
+    }
+    if snapshot.ordinary_usage_allowed.is_none()
+        && !snapshot.codex_partial_observations.windows.is_empty()
+    {
+        // A current account-wide window can establish exhaustion even if
+        // another window's reading is too old to establish remaining usage.
+        return snapshot.windows.iter().any(|window| {
+            window.kind != WindowKind::Scoped
+                && window.used >= 1.0
+                && window_is_current(snapshot, window, now)
+        });
+    }
+    fresh(snapshot, now)
 }
 
 pub fn needs_alternate(snapshot: &UsageSnapshot, now: u64) -> bool {
-    fresh(snapshot, now)
-        && matches!(
-            snapshot.status,
-            UsageStatus::Limited | UsageStatus::NeedsLogin
-        )
+    exhausted(snapshot, now) || (snapshot.status == UsageStatus::NeedsLogin && fresh(snapshot, now))
 }
 
 /// A missing system home is distinct from an unknown provider failure: cagents
@@ -746,10 +756,8 @@ fn resets_after_exhaustion<'a>(
     // All exhausted windows of this account or model must reset. A window
     // with no known reset prevents advertising an exact recovery time.
     windows
-        .filter(|window| window.used >= 1.0 && !window_reset_ms(window).is_some_and(|at| at <= now))
-        .try_fold(0, |last, window| {
-            window_reset_ms(window).map(|at| last.max(at))
-        })
+        .filter(|window| window.used >= 1.0 && !window.reset_ms().is_some_and(|at| at <= now))
+        .try_fold(0, |last, window| window.reset_ms().map(|at| last.max(at)))
         .filter(|reset_ms| *reset_ms != 0)
 }
 
@@ -910,7 +918,7 @@ impl AntigravityPool {
         let mut remaining: f32 = 1.0;
         let mut complete = true;
         for window in self.windows(snapshot)? {
-            if window_reset_ms(window).is_some_and(|reset| reset <= now)
+            if window.reset_ms().is_some_and(|reset| reset <= now)
                 || !(0.0..=1.0).contains(&window.used)
             {
                 complete = false;
@@ -949,28 +957,35 @@ impl AntigravityPool {
 }
 
 fn fresh(snapshot: &UsageSnapshot, now: u64) -> bool {
-    report_is_current(snapshot, now)
-        && !snapshot
+    if !report_is_current(snapshot, now) {
+        return false;
+    }
+    match snapshot.ordinary_usage_allowed {
+        Some(false) => !snapshot.account_limit_has_reset(now),
+        Some(true) => !snapshot
             .windows
             .iter()
-            .any(|window| window_has_reset(snapshot, now, window))
+            .filter(|window| window.kind != WindowKind::Scoped)
+            .any(|window| window.reset_since(snapshot.observed_at, now)),
+        None => snapshot
+            .windows
+            .iter()
+            .all(|window| window_is_current(snapshot, window, now)),
+    }
+}
+
+fn window_is_current(snapshot: &UsageSnapshot, window: &super::UsageWindow, now: u64) -> bool {
+    let observed_at = snapshot.window_observed_at(window);
+    observation_is_current(observed_at, now) && !window.reset_since(observed_at, now)
 }
 
 fn report_is_current(snapshot: &UsageSnapshot, now: u64) -> bool {
-    snapshot.observed_at <= now.saturating_add(schedule::CLOCK_SLACK)
-        && now.saturating_sub(snapshot.observed_at) <= schedule::DISPLAY_STALE_AFTER
+    observation_is_current(snapshot.observed_at, now)
 }
 
-fn window_has_reset(snapshot: &UsageSnapshot, now: u64, window: &super::UsageWindow) -> bool {
-    window_reset_ms(window).is_some_and(|reset| reset > snapshot.observed_at && reset <= now)
-}
-
-fn window_reset_ms(window: &super::UsageWindow) -> Option<u64> {
-    window
-        .resets_at
-        .and_then(|reset| u64::try_from(reset).ok())
-        .filter(|reset| *reset > 0)
-        .map(|reset| reset.saturating_mul(1_000))
+fn observation_is_current(observed_at: u64, now: u64) -> bool {
+    observed_at <= now.saturating_add(schedule::CLOCK_SLACK)
+        && now.saturating_sub(observed_at) <= schedule::DISPLAY_STALE_AFTER
 }
 
 #[cfg(test)]

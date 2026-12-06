@@ -321,6 +321,11 @@ impl Cagents {
                 let Some(missing) = self.missing_checkout(id).filter(Missing::recreatable) else {
                     return Task::none();
                 };
+                // A device's worktree is on the device: neither this
+                // computer's Git records nor its worktree dialog reach it.
+                if crate::device::is_remote() {
+                    return self.recreate_device_worktree(missing);
+                }
                 // A folder deleted without Git still names its branch in
                 // Git's records; one Git removed does not, and then the
                 // dialog asks for it rather than guess.
