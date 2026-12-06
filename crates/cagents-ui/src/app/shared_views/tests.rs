@@ -7692,14 +7692,16 @@ fn terminal_inventory_alias_is_adopted_before_scope_removal_and_keeps_draft() {
     );
 }
 
-#[test]
-fn a_reorder_waiting_for_seed_follows_only_adopted_canonical_panes() {
-    for (alias_is_anchor, block_adoption) in [(false, false), (true, false), (true, true)] {
-        let (mut app, channel, _, _) = fixture();
-        let scope = Scope::Channel(channel);
-        let checkout = PathBuf::from("/repo");
-        app.active_workspace = Some(checkout.clone());
-        let make_card = |title: &str| CardState {
+fn seeded_terminal_layout<'a>(
+    app: &mut Cagents,
+    channel: ChannelId,
+    titles: impl IntoIterator<Item = &'a str>,
+) -> Vec<CardState> {
+    let checkout = PathBuf::from("/repo");
+    app.active_workspace = Some(checkout.clone());
+    let cards = titles
+        .into_iter()
+        .map(|title| CardState {
             id: CardId::new(),
             generation: 0,
             title: title.to_owned(),
@@ -7708,28 +7710,40 @@ fn a_reorder_waiting_for_seed_follows_only_adopted_canonical_panes() {
             kind: CardKind::Terminal(fresh_terminal_session(
                 LaunchRecipe::shell(checkout.clone()).unwrap(),
             )),
-        };
-        let first = make_card("First");
-        let next = make_card("Next");
-        let alias = make_card("Alias");
-        let mut canonical = Pane::from_card(&alias, None).unwrap();
-        canonical.id = CardId::new();
-        let local = if alias_is_anchor {
-            [&alias, &first, &next]
+        })
+        .collect::<Vec<_>>();
+    let durable = Arc::make_mut(&mut app.durable);
+    durable.workspace_model_identity = Some(app.workspace_model.identity);
+    durable.active_channel = Some(channel);
+    durable.cards.extend(cards.iter().cloned());
+    durable.channels[0].cards = cards.iter().map(|card| card.id).collect();
+    durable.focused = durable.channels[0].cards.first().copied();
+    app.workspace = Cagents::rebuild_workspace(durable);
+    app.workspace.resize_viewport(1250.0);
+    app.shared_views
+        .initialized
+        .remove(&Scope::Channel(channel));
+    cards
+}
+
+#[test]
+fn a_reorder_waiting_for_seed_follows_only_adopted_canonical_panes() {
+    for (alias_is_anchor, block_adoption) in [(false, false), (true, false), (true, true)] {
+        let (mut app, channel, _, _) = fixture();
+        let scope = Scope::Channel(channel);
+        let titles = if alias_is_anchor {
+            ["Alias", "First", "Next"]
         } else {
-            [&first, &next, &alias]
+            ["First", "Next", "Alias"]
         };
-        let durable = Arc::make_mut(&mut app.durable);
-        durable.workspace_model_identity = Some(app.workspace_model.identity);
-        durable.active_channel = Some(channel);
-        durable
-            .cards
-            .extend(local.iter().map(|card| (*card).clone()));
-        durable.channels[0].cards = local.iter().map(|card| card.id).collect();
-        durable.focused = Some(first.id);
-        app.workspace = Cagents::rebuild_workspace(durable);
-        app.workspace.resize_viewport(1250.0);
-        app.shared_views.initialized.remove(&scope);
+        let local = seeded_terminal_layout(&mut app, channel, titles);
+        let (first, next, alias) = if alias_is_anchor {
+            (&local[1], &local[2], &local[0])
+        } else {
+            (&local[0], &local[1], &local[2])
+        };
+        let mut canonical = Pane::from_card(alias, None).unwrap();
+        canonical.id = CardId::new();
 
         let (tx, requests) = test_model_channel();
         app.workspace_model_tx = tx;
@@ -7740,7 +7754,7 @@ fn a_reorder_waiting_for_seed_follows_only_adopted_canonical_panes() {
         };
         assert_eq!(
             panes.iter().map(|pane| pane.id).collect::<Vec<_>>(),
-            local.map(|card| card.id)
+            local.iter().map(|card| card.id).collect::<Vec<_>>()
         );
         let (card, before) = if alias_is_anchor {
             (first.id, alias.id)
@@ -7853,6 +7867,109 @@ fn a_reorder_waiting_for_seed_follows_only_adopted_canonical_panes() {
         }
         app.persist();
         assert_eq!(app.workspace.order().collect::<Vec<_>>(), order);
+        assert!(requests.try_recv_request().is_err());
+    }
+}
+
+#[test]
+fn seeded_moves_and_inserts_keep_their_order_even_if_an_unrelated_alias_is_blocked() {
+    for blocked in [false, true] {
+        let (mut app, channel, _, _) = fixture();
+        let scope = Scope::Channel(channel);
+        let initial = seeded_terminal_layout(&mut app, channel, ["Alias", "First", "Next", "Last"]);
+        let [alias, first, next, last] = initial.as_slice() else {
+            unreachable!();
+        };
+        let canonical = CardId::new();
+        let inserted = CardState {
+            id: CardId::new(),
+            title: "Inserted".into(),
+            kind: CardKind::Terminal(fresh_terminal_session(
+                LaunchRecipe::shell("/repo".into()).unwrap(),
+            )),
+            ..last.clone()
+        };
+        let (tx, requests) = test_model_channel();
+        app.workspace_model_tx = tx;
+        app.persist();
+        let seed = queued_seed_requests(&requests).remove(&scope).unwrap();
+        let ModelEdit::SeedView { panes, .. } = &seed.edit else {
+            panic!("expected a seed");
+        };
+
+        drop(app.update(Message::Viewport {
+            generation: app.workspace_view_generation,
+            event: WorkspaceViewportEvent::Reordered {
+                card: last.id,
+                before: Some(next.id),
+            },
+        }));
+        let durable = Arc::make_mut(&mut app.durable);
+        durable.cards.push(inserted.clone());
+        durable.channels[0].cards.insert(3, inserted.id);
+        app.workspace
+            .add_card(
+                WorkspaceCard::new(
+                    inserted.id,
+                    inserted.title.clone(),
+                    CardWidth::Fraction(0.5),
+                )
+                .unwrap(),
+                3,
+                false,
+            )
+            .unwrap();
+        app.persist();
+        assert!(requests.try_recv_request().is_err());
+        let final_order = vec![canonical, first.id, last.id, inserted.id, next.id];
+        assert_eq!(
+            app.workspace.order().collect::<Vec<_>>(),
+            vec![alias.id, first.id, last.id, inserted.id, next.id]
+        );
+
+        let before = app.workspace_model.clone();
+        let mut accepted = before.clone();
+        let mut view = View::empty(channel);
+        view.panes = panes.clone();
+        view.panes[0].id = canonical;
+        accepted.views.push(view);
+        advance_views(&mut accepted, std::slice::from_ref(&scope));
+        if blocked {
+            app.chat_ui = chat_ui::State::with_drafts(HashMap::from([(
+                canonical,
+                "keep the canonical draft".into(),
+            )]));
+        }
+        drop(app.apply_workspace_model_update(seeded_view(seed, &before, &accepted)));
+        assert_eq!(app.shared_views.blocked.contains(&scope), blocked);
+        let move_last = requests.try_recv_request().unwrap();
+        assert!(matches!(
+            &move_last.edit,
+            ModelEdit::ChangeView { change: Change::Move { id, before }, .. }
+                if *id == last.id && *before == Some(next.id)
+        ));
+        let insert = requests.try_recv_request().unwrap();
+        assert!(matches!(
+            &insert.edit,
+            ModelEdit::ChangeView { change: Change::Insert { pane, before }, .. }
+                if pane.id == inserted.id && *before == Some(next.id)
+        ));
+        for request in [move_last, insert] {
+            let reply = commit_fixture_view_edit(&mut accepted, request);
+            drop(app.apply_workspace_model_update(reply));
+        }
+        assert_eq!(
+            accepted.views[0]
+                .panes
+                .iter()
+                .map(|pane| pane.id)
+                .collect::<Vec<_>>(),
+            final_order
+        );
+        if !blocked {
+            assert_eq!(app.workspace.order().collect::<Vec<_>>(), final_order);
+        }
+        app.persist();
         assert!(requests.try_recv_request().is_err());
     }
 }

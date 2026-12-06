@@ -624,8 +624,9 @@ struct SeededAliasLayout {
 
 impl SeededAliasLayout {
     fn defers(&self, change: &Change) -> bool {
-        // Keep relative moves in order even when only some refer to an alias.
-        matches!(change, Change::Move { .. })
+        // Moves and insertions share an order, even when the alias is only
+        // one of their anchors.
+        matches!(change, Change::Move { .. } | Change::Insert { .. })
             || matches!(change, Change::Update { pane, .. } if self.aliases.contains(&pane.id))
     }
 
@@ -635,20 +636,32 @@ impl SeededAliasLayout {
         view: &View,
         adoptions: Option<&HashMap<CardId, CardId>>,
     ) -> Option<Change> {
-        let pane = |id| {
-            let id = if self.aliases.contains(&id) {
-                *adoptions?.get(&id)?
+        let canonical_id = |id| {
+            if self.aliases.contains(&id) {
+                adoptions?.get(&id).copied()
             } else {
-                id
-            };
+                Some(id)
+            }
+        };
+        let pane = |id| {
+            let id = canonical_id(id)?;
             view.panes.iter().find(|pane| pane.id == id)
         };
         match change {
+            Change::Insert { pane, before } if !self.aliases.contains(&pane.id) => {
+                Some(Change::Insert {
+                    pane: pane.clone(),
+                    // An independent creation still gets its ordinary
+                    // append fallback if its proposed anchor cannot adopt.
+                    before: before.map(|id| canonical_id(id).unwrap_or(id)),
+                })
+            }
+            Change::InsertIfEmpty { .. } => Some(change.clone()),
             Change::Move { id, before } => Some(Change::Move {
                 id: pane(*id)?.id,
                 before: match before {
-                    Some(anchor) => Some(pane(*anchor)?.id),
-                    None => None,
+                    Some(anchor) if self.aliases.contains(anchor) => Some(pane(*anchor)?.id),
+                    _ => *before,
                 },
             }),
             Change::Update {
@@ -3653,49 +3666,8 @@ impl Cagents {
                     }
                     change => change,
                 };
-                if let Change::Insert { pane, .. } = &change
-                    && matches!(pane.kind, CardKind::Chat(_))
-                {
-                    self.shared_views.attached.insert(pane.id);
-                }
-                let creation = match &change {
-                    Change::Insert { pane, .. }
-                        if self.durable.pending_terminal_creations.contains(&pane.id) =>
-                    {
-                        Some(pane.id)
-                    }
-                    _ => None,
-                };
-                let operation = creation.map_or_else(uuid::Uuid::new_v4, |card| card.as_uuid());
-                self.shared_views
-                    .pending
-                    .push((operation, scope.clone(), change.clone()));
-                let queued = self.publish_admitted_model_edit(
-                    admission,
-                    ModelEdit::ChangeView {
-                        scope: scope.clone(),
-                        expected_revision: revision,
-                        operation,
-                        change,
-                    },
-                );
-                // A new terminal counts as sent only once its Insert is
-                // queued: until then no view has been asked to hold it, so
-                // none that lacks it closes it, and the next reconciliation
-                // derives its Insert again (#4490).
-                match creation {
-                    Some(card) if queued => {
-                        self.shared_views.sent_creations.insert(card);
-                        self.shared_views.unqueued_creations.remove(&card);
-                    }
-                    Some(card) => {
-                        self.shared_views
-                            .pending
-                            .retain(|(id, _, _)| *id != operation);
-                        self.shared_views.unqueued_creations.insert(card);
-                        unqueued.push(card);
-                    }
-                    None => {}
+                if let Err(card) = self.enqueue_view_change(admission, &scope, revision, change) {
+                    unqueued.push(card);
                 }
             }
             if !settled {
@@ -3714,21 +3686,13 @@ impl Cagents {
                         Pane::from_card(card, self.durable.card_scopes.get(&id).cloned())
                     })
                 {
-                    let operation = uuid::Uuid::new_v4();
                     pane.pending_terminal_start = true;
                     let change = Change::InsertIfEmpty { pane };
-                    self.shared_views
-                        .pending
-                        .push((operation, scope.clone(), change.clone()));
-                    self.publish_admitted_model_edit(
-                        admission,
-                        ModelEdit::ChangeView {
-                            scope: scope.clone(),
-                            expected_revision: revision,
-                            operation,
-                            change,
-                        },
-                    );
+                    if let Some(layout) = self.shared_views.seeded_alias_layouts.get_mut(&scope) {
+                        layout.changes.push(change);
+                    } else {
+                        let _ = self.enqueue_view_change(admission, &scope, revision, change);
+                    }
                 }
             }
         }
@@ -3766,6 +3730,55 @@ impl Cagents {
                 self.shared_views.deferred_seed_publications.insert(scope);
             }
         }
+    }
+
+    fn enqueue_view_change(
+        &mut self,
+        admission: &super::workspace_model_sync::WorkspaceWriteAdmission,
+        scope: &Scope,
+        revision: u64,
+        change: Change,
+    ) -> Result<bool, CardId> {
+        if let Change::Insert { pane, .. } = &change
+            && matches!(pane.kind, CardKind::Chat(_))
+        {
+            self.shared_views.attached.insert(pane.id);
+        }
+        let creation = match &change {
+            Change::Insert { pane, .. }
+                if self.durable.pending_terminal_creations.contains(&pane.id) =>
+            {
+                Some(pane.id)
+            }
+            _ => None,
+        };
+        let operation = creation.map_or_else(uuid::Uuid::new_v4, |card| card.as_uuid());
+        self.shared_views
+            .pending
+            .push((operation, scope.clone(), change.clone()));
+        let queued = self.publish_admitted_model_edit(
+            admission,
+            ModelEdit::ChangeView {
+                scope: scope.clone(),
+                expected_revision: revision,
+                operation,
+                change,
+            },
+        );
+        // A new terminal counts as sent only once its Insert is queued. An
+        // unqueued creation keeps its pending reservation so it can retry.
+        if let Some(card) = creation {
+            if !queued {
+                self.shared_views
+                    .pending
+                    .retain(|(id, _, _)| *id != operation);
+                self.shared_views.unqueued_creations.insert(card);
+                return Err(card);
+            }
+            self.shared_views.sent_creations.insert(card);
+            self.shared_views.unqueued_creations.remove(&card);
+        }
+        Ok(queued)
     }
 
     fn publish_seeded_view_changes(
@@ -4864,7 +4877,7 @@ impl Cagents {
                 }
             }
         }
-        let owned = if !presentation {
+        let mut owned = if !presentation {
             views
                 .iter()
                 .flat_map(|view| view.panes.iter().map(|pane| pane.id))
@@ -4878,7 +4891,7 @@ impl Cagents {
         };
         if let Some(topology) = topology {
             let adoptions = self.prepare_shared_aliases_in(&views, &owned, selected, topology);
-            self.publish_adopted_seed_layouts(&mut views, selected, &adoptions);
+            self.publish_adopted_seed_layouts(&mut views, &mut owned, selected, &adoptions);
         }
         if !presentation {
             phase.mark("shared_aliases");
@@ -5252,6 +5265,7 @@ impl Cagents {
     fn publish_adopted_seed_layouts(
         &mut self,
         views: &mut [View],
+        owned: &mut HashSet<CardId>,
         selected: Option<&HashSet<Scope>>,
         adoptions: &HashMap<Scope, HashMap<CardId, CardId>>,
     ) {
@@ -5268,9 +5282,6 @@ impl Cagents {
             let Some(layout) = self.shared_views.seeded_alias_layouts.remove(&view.scope) else {
                 continue;
             };
-            if self.shared_views.blocked.contains(&view.scope) {
-                continue;
-            }
             for change in &layout.changes {
                 let Some(change) =
                     layout.canonical_change(change, view, adoptions.get(&view.scope))
@@ -5278,23 +5289,35 @@ impl Cagents {
                     continue;
                 };
                 let mut projected = view.clone();
-                if !projected.apply(&change).is_ok_and(|changed| changed) {
+                let Ok(changed) = projected.apply(&change) else {
+                    continue;
+                };
+                // Even an insertion already reflected by the view needs its
+                // ordinary receipt to settle a pending creation or default.
+                if !changed
+                    && !matches!(change, Change::Insert { .. } | Change::InsertIfEmpty { .. })
+                {
                     continue;
                 }
-                let operation = uuid::Uuid::new_v4();
-                if self.publish_admitted_model_edit(
-                    &admission,
-                    ModelEdit::ChangeView {
-                        scope: view.scope.clone(),
-                        expected_revision: view.revision,
-                        operation,
-                        change: change.clone(),
-                    },
-                ) {
-                    self.shared_views
-                        .pending
-                        .push((operation, view.scope.clone(), change));
-                    *view = projected;
+                let inserted = match &change {
+                    Change::Insert { pane, .. } | Change::InsertIfEmpty { pane } if changed => {
+                        Some(pane.id)
+                    }
+                    _ => None,
+                };
+                match self.enqueue_view_change(&admission, &view.scope, view.revision, change) {
+                    Ok(true) => {
+                        if let Some(card) = inserted {
+                            owned.insert(card);
+                        }
+                        *view = projected;
+                    }
+                    Ok(false) => {}
+                    Err(card) => {
+                        if let Some(panes) = self.shared_views.baseline.get_mut(&view.scope) {
+                            panes.retain(|pane| pane.id != card);
+                        }
+                    }
                 }
             }
         }
