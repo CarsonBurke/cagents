@@ -107,12 +107,7 @@ fn serve(socket: &Path, input: &mut impl BufRead, outbox: &Outbox) -> Result<(),
             .register_mobile_bridge(endpoints)
             .map_err(|error| format!("Could not register the phone connection: {error}"))?;
     }
-    outbox.send(api::ServerLine::Welcome(api::Welcome {
-        api: api_version,
-        server_version: cagents::version().into(),
-        host: cagents::mobile::host_name(),
-        conversation_details: true,
-    }));
+    outbox.send(api::ServerLine::Welcome(welcome(api_version)));
     let mut bridge = Bridge::new(socket.to_owned(), control, outbox.clone());
     loop {
         let line = match read_line(input) {
@@ -162,6 +157,20 @@ fn read_hello(input: &mut impl BufRead, outbox: &Outbox) -> Result<Option<api::H
             outbox.error(None, bad_request("Expected hello first."));
             Ok(None)
         }
+    }
+}
+
+/// The optional capabilities this bridge serves. A feature goes here in the
+/// change that makes the bridge serve all of it.
+const FEATURES: &[api::Feature] = &[api::Feature::ConversationDetails];
+
+fn welcome(api_version: u32) -> api::Welcome {
+    api::Welcome {
+        api: api_version,
+        server_version: cagents::version().into(),
+        host: cagents::mobile::host_name(),
+        conversation_details: FEATURES.contains(&api::Feature::ConversationDetails),
+        features: FEATURES.to_vec(),
     }
 }
 

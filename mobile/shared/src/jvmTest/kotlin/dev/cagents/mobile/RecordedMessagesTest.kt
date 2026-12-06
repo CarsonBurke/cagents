@@ -10,6 +10,7 @@ import dev.cagents.mobile.protocol.DetailKind
 import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.ErrorCode
 import dev.cagents.mobile.protocol.Event
+import dev.cagents.mobile.protocol.Feature
 import dev.cagents.mobile.protocol.FieldAnswer
 import dev.cagents.mobile.protocol.ItemBody
 import dev.cagents.mobile.protocol.NoticeKind
@@ -24,6 +25,8 @@ import dev.cagents.mobile.protocol.ToolStatus
 import dev.cagents.mobile.protocol.decodeServerLine
 import dev.cagents.mobile.protocol.encodeHello
 import dev.cagents.mobile.protocol.encodeRequest
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
@@ -231,11 +234,34 @@ class RecordedMessagesTest {
     }
 
     @Test
+    fun featuresDecodeAndAnInstalledAppStillReadsDetails() {
+        val welcome = assertIs<ServerLine.WelcomeLine>(server("welcome features")).welcome
+        assertEquals(setOf("conversation_details"), welcome.features)
+        assertTrue(welcome.supports(Feature.ConversationDetails))
+        // An app from before features knew only the flag, and ignores the list.
+        val recording = recordings.single { it.name == "welcome features" }
+        val installed = LenientJson.decodeFromJsonElement(InstalledWelcome.serializer(), recording.message)
+        assertTrue(installed.conversationDetails)
+        val old = assertIs<ServerLine.WelcomeLine>(server("welcome")).welcome
+        assertEquals(emptySet(), old.features)
+        assertFalse(old.supports(Feature.ConversationDetails))
+    }
+
+    @Test
+    fun aFeatureFromANewerComputerIsKeptButSupportsNothingKnown() {
+        val line = """{"type":"welcome","api":1,"server_version":"9","features":["teleport"]}"""
+        val welcome = assertIs<ServerLine.WelcomeLine>(decodeServerLine(line)).welcome
+        assertEquals(setOf("teleport"), welcome.features)
+        Feature.entries.forEach { assertFalse(welcome.supports(it)) }
+    }
+
+    @Test
     fun detailPagesKeepTheRequestIdAndPayload() {
         val old = assertIs<ServerLine.WelcomeLine>(server("welcome")).welcome
         assertEquals(false, old.conversationDetails)
         val current = assertIs<ServerLine.WelcomeLine>(server("welcome conversation details")).welcome
         assertTrue(current.conversationDetails)
+        assertTrue(current.supports(Feature.ConversationDetails))
         val output = assertIs<ServerLine.Ok>(server("ok output page"))
         assertEquals(20L, output.id)
         assertEquals("Done\n", output.page?.text)
@@ -295,3 +321,12 @@ class RecordedMessagesTest {
         assertEquals(calls.keys + "hello", encoded, "every op the app sends has a recording")
     }
 }
+
+private val LenientJson = Json { ignoreUnknownKeys = true }
+
+/** The welcome as the app read it before `features`. */
+@Serializable
+private data class InstalledWelcome(
+    val api: Int,
+    @SerialName("conversation_details") val conversationDetails: Boolean = false,
+)
