@@ -268,6 +268,10 @@ pub enum ModelUpdate {
         attempt: uuid::Uuid,
         error: String,
     },
+    ChannelCreationRefused {
+        channel: ChannelId,
+        error: String,
+    },
     SavedCheckoutRefused {
         channel: ChannelId,
         attempt: uuid::Uuid,
@@ -1392,14 +1396,19 @@ fn publish_with_mirror(
                             error: message.clone(),
                         });
                     }
-                    if let (ModelEdit::CreateChannel { id, .. }, Some(attempt)) =
-                        (&request, saved_checkout_attempt)
-                    {
-                        let _ = updates.send_blocking(ModelUpdate::SavedCheckoutRefused {
-                            channel: *id,
-                            attempt,
-                            error: error.to_string(),
-                        });
+                    if let ModelEdit::CreateChannel { id, .. } = &request {
+                        let update = match saved_checkout_attempt {
+                            Some(attempt) => ModelUpdate::SavedCheckoutRefused {
+                                channel: *id,
+                                attempt,
+                                error: error.to_string(),
+                            },
+                            None => ModelUpdate::ChannelCreationRefused {
+                                channel: *id,
+                                error: error.to_string(),
+                            },
+                        };
+                        let _ = updates.send_blocking(update);
                     }
                     if let (
                         ModelEdit::RetitleChannel { id, .. },
@@ -2723,7 +2732,17 @@ impl Cagents {
                         self.retarget_transferred_pane_updates(transferred);
                     }
                     ModelEdit::SeedView { scope, .. } => {
-                        self.acknowledge_view_edit(scope.clone(), None)
+                        self.acknowledge_view_edit(scope.clone(), None);
+                        self.retire_settled_empty_channels();
+                    }
+                    ModelEdit::CreateChannel { id, .. }
+                        if self.workspace_model.channel(*id).is_none() =>
+                    {
+                        self.reject_move_back_channel(
+                            *id,
+                            "The destination channel was removed before the move could start"
+                                .into(),
+                        );
                     }
                     ModelEdit::RetireEmptyChannel { home, .. } => {
                         self.channel_ui.retiring.remove(&home.channel);
@@ -2800,6 +2819,10 @@ impl Cagents {
                 }
                 tracing::warn!(?scope, %error, "the registry refused a view seed");
                 self.reconcile_shared_views()
+            }
+            ModelUpdate::ChannelCreationRefused { channel, error } => {
+                self.reject_move_back_channel(channel, error);
+                Task::none()
             }
             ModelUpdate::SavedCheckoutRefused {
                 channel,

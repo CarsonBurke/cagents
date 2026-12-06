@@ -449,6 +449,12 @@ pub(super) struct AwaitedMove {
     pub(super) from: Scope,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RequestedTransfer {
+    card: CardId,
+    created_channel: Option<crate::model::ChannelId>,
+}
+
 #[derive(Default)]
 pub(super) struct State {
     /// Panes going back to the project they work in, each waiting for the
@@ -541,7 +547,7 @@ pub(super) struct State {
     /// A later watcher snapshot must not redefine the origin of a stale edit.
     source_bases: HashMap<uuid::Uuid, (uuid::Uuid, PathBuf)>,
     /// Explicit moves wait for host acceptance before changing local membership.
-    requested_transfers: HashMap<uuid::Uuid, CardId>,
+    requested_transfers: HashMap<uuid::Uuid, RequestedTransfer>,
     /// Acknowledged moves whose outstanding edits still need the writable owner.
     deferred_transfer_updates: HashSet<CardId>,
     /// Old-scope receipts that cannot settle a retry against the destination.
@@ -736,7 +742,9 @@ impl State {
     }
 
     pub(super) fn requested_transfer_card(&self, operation: uuid::Uuid) -> Option<CardId> {
-        self.requested_transfers.get(&operation).copied()
+        self.requested_transfers
+            .get(&operation)
+            .map(|transfer| transfer.card)
     }
 
     pub(super) fn is_requested_transfer(&self, operation: uuid::Uuid) -> bool {
@@ -2511,7 +2519,7 @@ impl Cagents {
                 .shared_views
                 .requested_transfers
                 .values()
-                .any(|pending| *pending == card)
+                .any(|pending| pending.card == card)
             || self
                 .shared_views
                 .pending
@@ -2757,22 +2765,38 @@ impl Cagents {
             return Task::none();
         };
         let from = from.scope.clone();
-        let main = self
-            .sidebar_model
-            .project(project)
-            .map(worktree_ui::project_main_checkout);
+        let Some(home) = self.sidebar_model.project(project) else {
+            return Task::none();
+        };
+        let repository = home.repository.clone();
+        let checkout = (worktree_ui::project_main_checkout(home) != checkout).then_some(checkout);
+        if self
+            .protect_channel_creation(project, checkout.as_deref())
+            .is_none()
+        {
+            return Task::none();
+        }
         let title = self
             .card_state(card)
             .map(|card| card.title.clone())
             .unwrap_or_default();
-        let Some(channel) = self.create_channel(
-            project,
+        let channel = crate::model::ChannelId::new();
+        // The destination is only useful after the registry accepts it. Keep
+        // the intent here without persisting an unpublished local channel.
+        if !self.publish_model_edit(ModelEdit::CreateChannel {
+            id: channel,
+            repository,
             title,
-            crate::model::ChannelTitleSource::Prompt,
-            (main.as_ref() != Some(&checkout)).then_some(checkout),
-        ) else {
+            title_source: crate::model::ChannelTitleSource::Prompt,
+            checkout,
+        }) {
+            self.report_move_refusal(
+                "The workspace connection is unavailable. Try again once cagents reconnects."
+                    .into(),
+            );
             return Task::none();
-        };
+        }
+        self.sidebar_state.reveal_project(project);
         self.shared_views.moves_awaiting_channel.push(AwaitedMove {
             card,
             channel,
@@ -2780,6 +2804,20 @@ impl Cagents {
         });
         self.settle_moves_awaiting_channel()
             .unwrap_or_else(Task::none)
+    }
+
+    pub(super) fn reject_move_back_channel(
+        &mut self,
+        channel: crate::model::ChannelId,
+        error: String,
+    ) {
+        let previous = self.shared_views.moves_awaiting_channel.len();
+        self.shared_views
+            .moves_awaiting_channel
+            .retain(|awaited| awaited.channel != channel);
+        if self.shared_views.moves_awaiting_channel.len() != previous {
+            self.report_move_refusal(error);
+        }
     }
 
     /// Moves each pane waiting for its channel once the registry publishes
@@ -2797,9 +2835,6 @@ impl Cagents {
                 channel,
                 ref from,
             } = awaited;
-            if !self.durable.channels.iter().any(|made| made.id == channel) {
-                continue;
-            }
             // Wait out what holds every move for a moment.
             if self.workspace_model.channel(channel).is_none()
                 || self.workspace_write_held()
@@ -2812,10 +2847,15 @@ impl Cagents {
                 .pane_transfer_source(card)
                 .is_some_and(|(source, _)| &source.scope == from);
             if still_there {
-                moves.push(self.start_pane_transfer(card, channel));
+                moves.push(self.start_pane_transfer(card, channel, Some(channel)));
             }
-            if !self.pane_transfer_pending(card) {
-                self.retire_left_channel(Some(channel));
+            if !self
+                .shared_views
+                .requested_transfers
+                .values()
+                .any(|transfer| transfer.created_channel == Some(channel))
+            {
+                self.retire_failed_move_channel(channel);
             }
         }
         Some(Task::batch(moves))
@@ -2825,14 +2865,18 @@ impl Cagents {
         self.shared_views
             .requested_transfers
             .values()
-            .any(|pending| *pending == card)
+            .any(|pending| pending.card == card)
     }
 
     #[cfg(test)]
     pub(super) fn mark_pane_moving(&mut self, card: CardId) {
-        self.shared_views
-            .requested_transfers
-            .insert(uuid::Uuid::new_v4(), card);
+        self.shared_views.requested_transfers.insert(
+            uuid::Uuid::new_v4(),
+            RequestedTransfer {
+                card,
+                created_channel: None,
+            },
+        );
     }
 
     pub(super) fn can_move_pane_to_channel(
@@ -2851,7 +2895,7 @@ impl Cagents {
         if self.workspace_inputs_blocked() {
             return Task::none();
         }
-        self.start_pane_transfer(card, channel)
+        self.start_pane_transfer(card, channel, None)
     }
 
     /// Asks the registry to move `card` into `channel`, the person having
@@ -2860,6 +2904,7 @@ impl Cagents {
         &mut self,
         card: CardId,
         channel: crate::model::ChannelId,
+        created_channel: Option<crate::model::ChannelId>,
     ) -> Task<Message> {
         if self.refuse_workspace_write() {
             return Task::none();
@@ -2888,9 +2933,13 @@ impl Cagents {
             destination: Scope::Channel(channel),
             before: None,
         };
-        self.shared_views
-            .requested_transfers
-            .insert(operation, card);
+        self.shared_views.requested_transfers.insert(
+            operation,
+            RequestedTransfer {
+                card,
+                created_channel,
+            },
+        );
         if !self.publish_model_edit(ModelEdit::ChangeView {
             scope,
             expected_revision,
@@ -2909,10 +2958,22 @@ impl Cagents {
     }
 
     pub(super) fn reject_pane_transfer(&mut self, operation: uuid::Uuid, error: String) {
-        if !self.shared_views.is_requested_transfer(operation) {
+        let Some(transfer) = self
+            .shared_views
+            .requested_transfers
+            .get(&operation)
+            .copied()
+        else {
             return;
-        }
+        };
         self.shared_views.refused(operation);
+        if let Some(channel) = transfer.created_channel {
+            self.retire_failed_move_channel(channel);
+        }
+        self.report_move_refusal(error);
+    }
+
+    fn report_move_refusal(&mut self, error: String) {
         self.report_notice(
             TransientNotice::warning("Could not move pane")
                 .with_workspace_error(error)
@@ -3590,7 +3651,7 @@ impl Cagents {
                     *id == operation
                         && matches!(change, Change::Update { pane, .. } | Change::UpdateTerminalSource { pane, .. }
                             if self.shared_views.deferred_transfer_updates.contains(&pane.id)
-                                || self.shared_views.requested_transfers.values().any(|card| *card == pane.id))
+                                || self.shared_views.requested_transfers.values().any(|transfer| transfer.card == pane.id))
                 })
             {
                 self.shared_views.deferred_transfer_receipts.insert(operation);
@@ -3743,7 +3804,7 @@ impl Cagents {
             .shared_views
             .requested_transfers
             .values()
-            .copied()
+            .map(|transfer| transfer.card)
             .chain(acknowledged)
             .chain(std::mem::take(
                 &mut self.shared_views.deferred_transfer_updates,
