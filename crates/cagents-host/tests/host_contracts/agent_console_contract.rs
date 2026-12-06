@@ -1014,6 +1014,122 @@ fn chat_delivery_survives_daemon_restart() {
     );
 }
 
+#[cfg(all(target_os = "linux", debug_assertions))]
+#[test]
+fn dead_terminal_close_leaves_the_adopted_native_provider_running() {
+    use cagents::{
+        close_proof::{CloseProofReply, CloseProofRequest},
+        control::ControlClient,
+        daemon::holder_registry::Record,
+        device_service::{Operation, Reply},
+        model::{TerminalContinuity, TerminalExit, TerminalId, TerminalSession},
+        workspace_model::removal::TerminalCleanupAuthority,
+    };
+
+    if retained_fixture::run_isolated() {
+        return;
+    }
+    let mut fixture = Fixture::with_claude();
+    let root = fixture.root.path().to_owned();
+    let project = root.join("project");
+    let project = project.to_str().unwrap();
+    fixture.cli(&["project", "open", project]);
+    let accepted = fixture.cli(&[
+        "agent",
+        "spawn",
+        "--provider",
+        "claude",
+        "--repository",
+        project,
+        "--surface",
+        "chat",
+        "--prompt",
+        "Initialize the fixture conversation",
+    ]);
+    let agent = accepted["agent"]["id"].as_str().unwrap();
+    let run = accepted["run"]["id"].as_str().unwrap();
+    fixture.wait(&["agent", "wait", run, "--timeout", "10"], 5);
+    fixture.cli(&["agent", "answer", agent, "console-approval", "allow"]);
+    fixture.wait(&["agent", "wait", run, "--timeout", "10"], 0);
+
+    let status = fixture.cli(&["daemon", "status"]);
+    let socket = Path::new(status["socket"].as_str().unwrap());
+    let mut original = ControlClient::connect(socket).unwrap();
+    let [chat]: [Session; 1] = original.list_chats().unwrap().try_into().unwrap();
+    let thread = chat.launch.session_id.as_deref().unwrap();
+    let holder_file = socket
+        .parent()
+        .unwrap()
+        .join("native-holders")
+        .join(format!("{}.json", chat.id));
+    let holder: Record = serde_json::from_reader(fs::File::open(holder_file).unwrap()).unwrap();
+    assert!(holder.root.is_current());
+
+    // The offline peer is a shell script. Present the actual provider's
+    // kernel identity with the image and invocation of the Claude CLI it
+    // stands in for, through the daemon's private process-table fixture.
+    fs::write(root.join(".native-evidence"), "").unwrap();
+    let process = root
+        .join("home/.cagents-fixture-close-proc")
+        .join(holder.root.pid.to_string());
+    fs::create_dir_all(&process).unwrap();
+    fs::copy(
+        format!("/proc/{}/stat", holder.root.pid),
+        process.join("stat"),
+    )
+    .unwrap();
+    fs::write(process.join("environ"), b"PATH=/bin\0").unwrap();
+    fs::write(
+        process.join("cmdline"),
+        format!("claude\0--resume={thread}\0"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("/usr/bin/claude", process.join("exe")).unwrap();
+
+    fixture.restart_daemon();
+    let mut current = ControlClient::connect(socket).unwrap();
+    assert_ne!(original.proof(), current.proof());
+    let [adopted]: [Session; 1] = current.list_chats().unwrap().try_into().unwrap();
+    assert_eq!(adopted.id, chat.id);
+    assert_eq!(adopted.launch.session_id.as_deref(), Some(thread));
+    assert!(holder.root.is_current());
+
+    let source = TerminalSession {
+        id: TerminalId::new(),
+        launch: cagents::model::LaunchRecipe {
+            program: "claude".into(),
+            arguments: vec!["--resume".into(), thread.into()],
+            ..chat.launch.recipe.clone()
+        },
+        continuity: TerminalContinuity::Exited {
+            last_exit: TerminalExit {
+                code: Some(0),
+                signal: None,
+                occurred_at_unix_ms: 1,
+            },
+        },
+        owned_codex_listener: None,
+        predecessor: None,
+        recovery_origin: None,
+        transcript_path: None,
+        resume_hint: None,
+    };
+    let reply = current
+        .device_operation(Operation::CloseTerminalProof(Box::new(CloseProofRequest {
+            session: source,
+            leave: vec![],
+            authority: TerminalCleanupAuthority::Local,
+        })))
+        .unwrap();
+    assert!(
+        matches!(reply, Reply::TerminalCloseProof(CloseProofReply::Proven(_))),
+        "{reply:?}"
+    );
+    assert!(holder.root.is_current());
+    assert_eq!(current.list_chats().unwrap(), [adopted]);
+    fixture.cli(&["agent", "close", agent]);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn closed_direct_chat_input_survives_daemon_replacement_until_acknowledged() {

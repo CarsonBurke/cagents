@@ -5,14 +5,13 @@ use std::{
 
 pub(super) use crate::close_proof::KeptPane;
 #[cfg(test)]
-use crate::close_proof::prove_not_hosted_with;
+use crate::close_proof::{Evidence, UNREACHABLE, prove_not_hosted_with};
 #[cfg(test)]
 use crate::upgrade::ensure_no_surviving_process;
 use crate::{
     close_proof::{
-        CloseProofReply, CloseProofRequest, Evidence, LEASE_WAIT, NOTHING_STARTED, STILL_HOSTED,
-        UNREACHABLE, holder_of_kind, registered_holder, survivor_refusal, unfinished_check_refusal,
-        unreadable_retry_refusal,
+        CloseProofReply, CloseProofRequest, NOTHING_STARTED, STILL_HOSTED, holder_of_kind,
+        survivor_refusal, unfinished_check_refusal, unreadable_retry_refusal,
     },
     control::ControlClient,
     model::{HostSessionProof, TerminalSession, agent_recovery::reopens_unconfirmed_conversation},
@@ -643,46 +642,21 @@ fn reconcile_on<'a>(
 /// agent as the conversation's own Close would, and only once every check has
 /// let the pane go.
 ///
-/// The proof reads the lease, holder registry and process table of the
-/// computer that runs the terminal. A window on a device shows another
-/// computer's terminals, so it asks that device's daemon, which runs this same
-/// proof there ([`crate::close_proof::answer`]).
+/// Ask the terminal's daemon for the proof, where it can confirm its exact
+/// hosted providers alongside the recovery lease and process table.
 pub(super) fn prove_not_hosted_for(
     session: &TerminalSession,
     leave: &[UnreadableProcess],
     authority: &super::shared_views::TerminalCleanupAuthority,
 ) -> Result<super::shared_views::TerminalRemovalReceipt, KeptPane> {
-    prove_removal_where(
+    prove_removal_with(
         session,
         leave,
         authority,
-        Where {
-            remote: crate::device::is_remote(),
-            agent_scoped: crate::agent_execution::Authority::from_environment()
-                .token()
-                .is_some(),
-        },
-        || {
-            let socket = crate::terminal::ipc::daemon_socket_path().map_err(|_| UNREACHABLE)?;
-            let reply = crate::close_proof::answer(
-                CloseProofRequest {
-                    session: session.clone(),
-                    leave: leave.to_vec(),
-                    authority: authority.clone(),
-                },
-                Evidence {
-                    socket: &socket,
-                    proc_root: Path::new("/proc"),
-                    holder: registered_holder,
-                    lease_wait: LEASE_WAIT,
-                },
-            );
-            finish_terminal_close_proof(session, authority, reply)
-        },
-        |request| {
-            let reply = crate::device_service::prove_terminal_gone(request)?;
-            finish_terminal_close_proof(session, authority, reply).map(CloseProofReply::Proven)
-        },
+        crate::agent_execution::Authority::from_environment()
+            .token()
+            .is_some(),
+        |request| crate::device_service::prove_terminal_gone(request).map_err(KeptPane::from),
     )
 }
 
@@ -702,7 +676,10 @@ fn finish_terminal_close_proof(
             conversation,
         } => (basis, conversation),
     };
-    if conversation.id != session.id || !authority.permits_resolved(&basis) {
+    if conversation.id != session.id
+        || !matches!(basis, TerminalRemovalBasis::Absent { .. })
+        || !authority.permits_resolved(&basis)
+    {
         return Err(STILL_HOSTED.into());
     }
     crate::device_service::close_retained_terminal(RetainedCloseRequest {
@@ -715,54 +692,31 @@ fn finish_terminal_close_proof(
     Ok(basis)
 }
 
-/// What a Close can tell about where it runs.
-#[derive(Clone, Copy)]
-struct Where {
-    /// A device window, whose daemon is another computer's.
-    remote: bool,
-    /// A session's own capability, which the daemon never lets prove anything.
-    agent_scoped: bool,
-}
-
-/// [`prove_not_hosted_for`] given the proof for each place it can run.
-fn prove_removal_where(
+fn prove_removal_with(
     session: &TerminalSession,
     leave: &[UnreadableProcess],
     authority: &super::shared_views::TerminalCleanupAuthority,
-    place: Where,
-    here: impl FnOnce() -> Result<TerminalRemovalBasis, KeptPane>,
-    device: impl FnOnce(CloseProofRequest) -> Result<CloseProofReply, KeptPane>,
+    agent_scoped: bool,
+    prove: impl FnOnce(CloseProofRequest) -> Result<CloseProofReply, KeptPane>,
 ) -> Result<super::shared_views::TerminalRemovalReceipt, KeptPane> {
     // A session's window of its own reads neither the lease nor the processes
     // behind it as the person would, and the daemon refuses it the proof.
-    if place.agent_scoped {
+    if agent_scoped {
         return Err(
             "This window can't check whether the terminal is still running, so the pane was kept. Close it from a local Cagents window."
                 .into(),
         );
     }
-    let basis = if place.remote {
-        match device(CloseProofRequest {
-            session: session.clone(),
-            leave: leave.to_vec(),
-            authority: authority.clone(),
-        })? {
-            // The device read this basis before it checked anything. Whatever
-            // answered, what Close may remove stays this window's to decide.
-            CloseProofReply::Proven(basis)
-                if matches!(basis, TerminalRemovalBasis::Absent { .. })
-                    && authority.permits_resolved(&basis) =>
-            {
-                basis
-            }
-            CloseProofReply::Proven(_) | CloseProofReply::Retained { .. } => {
-                return Err(STILL_HOSTED.into());
-            }
-            CloseProofReply::Kept(kept) => return Err(kept),
-        }
-    } else {
-        here()?
-    };
+    let reply = prove(CloseProofRequest {
+        session: session.clone(),
+        leave: leave.to_vec(),
+        authority: authority.clone(),
+    })?;
+    let basis = finish_terminal_close_proof(session, authority, reply)?;
+    if !matches!(basis, TerminalRemovalBasis::Absent { .. }) || !authority.permits_resolved(&basis)
+    {
+        return Err(STILL_HOSTED.into());
+    }
     Ok(authority.receipt(basis))
 }
 
@@ -776,11 +730,14 @@ fn prove_not_hosted_at(
 ) -> Result<(), KeptPane> {
     prove_not_hosted_with(
         session,
-        socket,
-        proc_root,
-        holder,
+        Evidence {
+            socket,
+            proc_root,
+            holder,
+            lease_wait: TEST_LEASE_WAIT,
+            hosted_native: &|_, _| false,
+        },
         leave,
-        TEST_LEASE_WAIT,
         |_| Ok(()),
     )
     .map(|_| ())
@@ -2793,6 +2750,7 @@ os.execl(sys.argv[1], 'codex', 'resume', sys.argv[2], sys.argv[3])
                 proc_root: root,
                 holder: |_| panic!("the supplied terminal did not match the captured source"),
                 lease_wait: TEST_LEASE_WAIT,
+                hosted_native: &|_, _| false,
             },
         );
         server.join().unwrap();
@@ -3382,6 +3340,7 @@ os.execl(sys.argv[1], 'codex', 'resume', sys.argv[2], sys.argv[3])
                 proc_root: directory.path(),
                 holder: no_holder,
                 lease_wait: TEST_LEASE_WAIT,
+                hosted_native: &|_, _| false,
             },
         );
         server.join().unwrap();
@@ -3628,36 +3587,18 @@ os.execl(sys.argv[1], 'codex', 'resume', sys.argv[2], sys.argv[3])
         }
     }
 
-    const HERE: Where = Where {
-        remote: false,
-        agent_scoped: false,
-    };
-    const ON_A_DEVICE: Where = Where {
-        remote: true,
-        agent_scoped: false,
-    };
-
-    fn unused_here() -> Result<TerminalRemovalBasis, KeptPane> {
-        panic!("this computer's lease, holders and processes say nothing of a device's terminal")
-    }
-
-    fn unused_device(_: CloseProofRequest) -> Result<CloseProofReply, KeptPane> {
-        panic!("a window on this computer asks no device")
-    }
-
     #[test]
-    fn a_device_window_asks_its_devices_daemon_for_the_proof() {
+    fn a_window_asks_the_daemon_for_the_exact_close_proof() {
         let directory = tempfile::tempdir().unwrap();
         let saved = session(directory.path(), &other_boot("old"));
         let authority = super::super::shared_views::TerminalCleanupAuthority::Local;
         let left = UnreadableProcess::fixture(7, 70, "ssh-agent");
         let mut asked = None;
-        let receipt = prove_removal_where(
+        let receipt = prove_removal_with(
             &saved,
             std::slice::from_ref(&left),
             &authority,
-            ON_A_DEVICE,
-            unused_here,
+            false,
             |request| {
                 asked = Some(request);
                 Ok(CloseProofReply::Proven(absent_basis()))
@@ -3672,23 +3613,6 @@ os.execl(sys.argv[1], 'codex', 'resume', sys.argv[2], sys.argv[3])
     }
 
     #[test]
-    fn a_window_on_this_computer_proves_it_here_and_asks_no_device() {
-        let directory = tempfile::tempdir().unwrap();
-        let saved = session(directory.path(), &other_boot("old"));
-        let authority = super::super::shared_views::TerminalCleanupAuthority::Local;
-        let receipt = prove_removal_where(
-            &saved,
-            &[],
-            &authority,
-            HERE,
-            || Ok(absent_basis()),
-            unused_device,
-        )
-        .expect("proven here");
-        assert_eq!(receipt.basis, absent_basis());
-    }
-
-    #[test]
     fn what_a_device_keeps_a_device_window_keeps_with_the_processes_to_leave() {
         let directory = tempfile::tempdir().unwrap();
         let saved = session(directory.path(), &other_boot("old"));
@@ -3697,18 +3621,16 @@ os.execl(sys.argv[1], 'codex', 'resume', sys.argv[2], sys.argv[3])
             reason: "Cagents can't check whether ssh-agent came from this terminal".into(),
             unreadable: vec![UnreadableProcess::fixture(7, 70, "ssh-agent")],
         };
-        let refusal =
-            prove_removal_where(&saved, &[], &authority, ON_A_DEVICE, unused_here, |_| {
-                Ok(CloseProofReply::Kept(kept.clone()))
-            })
-            .unwrap_err();
+        let refusal = prove_removal_with(&saved, &[], &authority, false, |_| {
+            Ok(CloseProofReply::Kept(kept.clone()))
+        })
+        .unwrap_err();
         assert_eq!(refusal, kept, "Close anyway still names what to leave");
         // The device couldn't be asked at all: the pane stays, in its words.
-        let refusal =
-            prove_removal_where(&saved, &[], &authority, ON_A_DEVICE, unused_here, |_| {
-                Err(KeptPane::from("Update that device."))
-            })
-            .unwrap_err();
+        let refusal = prove_removal_with(&saved, &[], &authority, false, |_| {
+            Err(KeptPane::from("Update that device."))
+        })
+        .unwrap_err();
         assert_eq!(refusal.reason, "Update that device.");
     }
 
@@ -3732,10 +3654,7 @@ os.execl(sys.argv[1], 'codex', 'resume', sys.argv[2], sys.argv[3])
                 instance: uuid::Uuid::new_v4(),
             }),
         ] {
-            let refusal =
-                prove_removal_where(&saved, &[], &authority, ON_A_DEVICE, unused_here, |_| {
-                    Ok(reply.clone())
-                })
+            let refusal = prove_removal_with(&saved, &[], &authority, false, |_| Ok(reply.clone()))
                 .unwrap_err();
             assert_eq!(refusal.reason, STILL_HOSTED);
         }
@@ -3746,23 +3665,13 @@ os.execl(sys.argv[1], 'codex', 'resume', sys.argv[2], sys.argv[3])
         let directory = tempfile::tempdir().unwrap();
         let saved = session(directory.path(), &other_boot("old"));
         let authority = super::super::shared_views::TerminalCleanupAuthority::Local;
-        for remote in [false, true] {
-            let refusal = prove_removal_where(
-                &saved,
-                &[],
-                &authority,
-                Where {
-                    remote,
-                    agent_scoped: true,
-                },
-                unused_here,
-                unused_device,
-            )
-            .unwrap_err();
-            assert!(
-                refusal.reason.contains("can't check whether the terminal"),
-                "{refusal:?}"
-            );
-        }
+        let refusal = prove_removal_with(&saved, &[], &authority, true, |_| {
+            panic!("an agent-scoped Close cannot request proof")
+        })
+        .unwrap_err();
+        assert!(
+            refusal.reason.contains("can't check whether the terminal"),
+            "{refusal:?}"
+        );
     }
 }

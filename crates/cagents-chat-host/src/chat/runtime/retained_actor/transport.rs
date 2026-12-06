@@ -1119,6 +1119,21 @@ impl RemoteActor {
     pub fn owns_work(&self) -> bool {
         !self.0.preserved.load(Ordering::Acquire) && self.state().owns_work
     }
+    /// An installed live attachment can account for this exact provider.
+    /// An unavailable proxy deliberately retains ownership evidence for cleanup.
+    pub(in crate::chat::runtime) fn hosts_live_provider(&self, provider: &Process) -> bool {
+        let state = self.state();
+        state.provider_process.as_ref() == Some(provider)
+            && state.installed
+            && state.ready
+            && state.owns_work
+            && !state.completed
+            && !state.close.closing
+            && !self.0.close_only
+            && !self.0.identity.record.holder.exited()
+            && !self.0.stop.load(Ordering::Acquire)
+            && !self.0.preserved.load(Ordering::Acquire)
+    }
     pub fn exited_recovery_queue(&self) -> Option<Vec<chat::QueuedMessage>> {
         if !self.state().completed {
             return None;

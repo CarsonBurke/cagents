@@ -4323,6 +4323,8 @@ fn lost_retirement_reply_keeps_bounded_ack_metadata_and_never_resends_input() {
 #[test]
 fn unavailable_proxy_settles_pending_input_and_stops_reporting_healthy_metadata() {
     let actor = RemoteActor::fixture();
+    let provider = actor.state().provider_process.clone().unwrap();
+    assert!(actor.hosts_live_provider(&provider));
     let response = actor.enqueue(None, Command::Interrupt).unwrap();
     actor.publish_unavailable("Retained actor attachment was superseded");
     let state = actor.state();
@@ -4334,11 +4336,24 @@ fn unavailable_proxy_settles_pending_input_and_stops_reporting_healthy_metadata(
         state.owns_work,
         "disconnection is not provider cleanup proof"
     );
+    assert_eq!(state.provider_process.as_ref(), Some(&provider));
+    assert!(!actor.hosts_live_provider(&provider));
     assert!(matches!(
         response.try_recv().unwrap(),
         Err(Rejection::Unacknowledged(error)) if error == STOPPED_INPUT
     ));
 }
+
+#[test]
+fn a_provider_with_a_stale_holder_lifetime_is_not_hosted() {
+    let mut actor = RemoteActor::fixture();
+    let provider = actor.state().provider_process.clone().unwrap();
+    let remote = Arc::get_mut(&mut actor.0).unwrap();
+    remote.identity.record.holder.start += 1;
+    assert!(actor.owns_work());
+    assert!(!actor.hosts_live_provider(&provider));
+}
+
 #[test]
 fn connection_loss_requires_death_or_positive_authority_loss_evidence() {
     assert!(terminal_endpoint_error("connection reset", false));

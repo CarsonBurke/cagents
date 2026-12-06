@@ -6,7 +6,7 @@ use crate::process::{inspect, table};
 use std::{collections::BTreeMap, ffi::OsStr, io, os::unix::ffi::OsStrExt, path::Path};
 
 pub(super) fn scan(
-    evidence: SurvivorEvidence,
+    evidence: SurvivorEvidence<'_>,
     session: &TerminalSession,
     owner: u32,
     leave: &[UnreadableProcess],
@@ -22,7 +22,7 @@ pub(super) fn scan(
 /// A reused or changing PID cannot turn an unreadable scan into proof of
 /// absence. The caller keeps its existing admission fence around the scan.
 fn scan_pids(
-    evidence: SurvivorEvidence,
+    evidence: SurvivorEvidence<'_>,
     session: &TerminalSession,
     owner: u32,
     leave: &[UnreadableProcess],
@@ -71,7 +71,11 @@ fn scan_pids(
         };
         let name = process_name(&after);
         if let Some(invocation) = invocation {
-            if invocation.conversation {
+            if invocation.conversation
+                && !after
+                    .start
+                    .is_some_and(|start| evidence.hosted_native_process(pid, start))
+            {
                 return Ok(Some(SurvivingProcess {
                     pid,
                     name,
@@ -133,7 +137,7 @@ struct Invocation {
     environment_visible: bool,
 }
 
-fn read_invocation(record: &[u8], evidence: &SurvivorEvidence) -> Option<Invocation> {
+fn read_invocation(record: &[u8], evidence: &SurvivorEvidence<'_>) -> Option<Invocation> {
     // The ordinary parser ends the environment at the first empty entry.
     // Search the returned bytes for exact markers even when argv is empty.
     let mut entries = record.get(4..)?.split(|byte| *byte == 0);
@@ -170,7 +174,7 @@ fn observe(
     pid: u32,
     uid: u32,
     captured: &table::Record,
-    evidence: &SurvivorEvidence,
+    evidence: &SurvivorEvidence<'_>,
 ) -> Result<Option<(table::Record, Invocation)>, ObservationError> {
     let identity_changed = || {
         ObservationError::Incomplete(format!(
