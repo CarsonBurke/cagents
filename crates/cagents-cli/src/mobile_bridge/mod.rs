@@ -162,7 +162,7 @@ fn read_hello(input: &mut impl BufRead, outbox: &Outbox) -> Result<Option<api::H
 
 /// The optional capabilities this bridge serves. A feature goes here in the
 /// change that makes the bridge serve all of it.
-const FEATURES: &[api::Feature] = &[api::Feature::ConversationDetails];
+const FEATURES: &[api::Feature] = &[api::Feature::ConversationDetails, api::Feature::Sidebar];
 
 fn welcome(api_version: u32) -> api::Welcome {
     api::Welcome {

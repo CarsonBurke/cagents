@@ -43,7 +43,7 @@ fn a_phone_from_before_features_still_connects_and_keeps_its_details() {
     assert!(installed.conversation_details);
     assert_eq!(
         line["features"],
-        serde_json::json!(["conversation_details"])
+        serde_json::json!(["conversation_details", "sidebar"])
     );
 }
 

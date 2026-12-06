@@ -342,6 +342,10 @@ pub enum Feature {
     /// `conversation.output`, `conversation.diff`, `conversation.image`
     /// and `conversation.send_image`.
     ConversationDetails,
+    /// The `sessions` event's `projects`, and each session's `project_id`,
+    /// `channel`, `worktree` and `waiting_for`: the desktop sidebar's
+    /// arrangement of sessions.
+    Sidebar,
     /// A feature from a newer server.
     #[serde(other)]
     Unknown,
@@ -489,6 +493,36 @@ pub enum CommandAccepts {
 pub struct Sessions {
     /// Every session the daemon hosts, whoever started it.
     pub sessions: Vec<Session>,
+    /// The computer's open projects and their channels, in the order its
+    /// desktop sidebar lists them. A session names its channel in `channel`
+    /// and its project in `project_id`. Absent from a server that predates
+    /// it, which an app tells apart from a computer with no projects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects: Option<Vec<Project>>,
+}
+
+/// A project open on the computer, as its desktop sidebar lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Project {
+    /// Stable for the project; sessions name it in `project_id`.
+    pub id: String,
+    pub name: String,
+    /// In the sidebar's order: the person's arrangement, else newest first.
+    pub channels: Vec<Channel>,
+}
+
+/// A channel of a project: a named place its sessions are grouped in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Channel {
+    /// Sessions in the channel name it in `channel`.
+    pub id: String,
+    /// Empty until the channel is named.
+    pub title: String,
+    /// The linked worktree the channel works in, by its branch, or by its
+    /// directory's name when no branch is checked out there. Absent for the
+    /// project's main checkout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
 }
 
 /// A provider conversation: a native chat, or a provider CLI in a terminal.
@@ -510,9 +544,24 @@ pub struct Session {
     /// The open project's display name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// The project the session works in, as [`Project::id`] names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    /// The channel the session is shown in, as [`Channel::id`] names it.
+    /// Its project may differ from `project_id` when a session was moved
+    /// to another project's channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    /// The linked worktree containing `directory`, named as
+    /// [`Channel::worktree`] is. Absent in the project's main checkout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directory: Option<String>,
     pub activity: Activity,
+    /// What a `waiting` session waits for, when its provider says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_for: Option<WaitingFor>,
     /// The provider has exited; its conversation may still be readable.
     pub exited: bool,
     /// The provider's last reported failure, such as a usage limit.
@@ -549,6 +598,20 @@ pub enum Activity {
     /// It needs the person: an approval, a question, or its turn ended
     /// waiting for an answer.
     Waiting,
+    #[serde(other)]
+    Unknown,
+}
+
+/// What a waiting session needs from the person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitingFor {
+    /// To allow or refuse an action.
+    Approval,
+    /// To answer a question.
+    Question,
+    /// To review the plan it made.
+    Plan,
     #[serde(other)]
     Unknown,
 }

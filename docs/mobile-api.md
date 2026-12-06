@@ -161,6 +161,7 @@ Decide by features, never by comparing `server_version`.
 | Feature | Capability |
 | --- | --- |
 | `conversation_details` | `conversation.output`, `conversation.diff`, `conversation.image` and `conversation.send_image`. |
+| `sidebar` | The `sessions` event's `projects`, and each session's `project_id`, `channel`, `worktree` and `waiting_for`. See [Sessions](#sessions). |
 
 - An absent `features` means the computer predates the list and has no
   feature beyond what `conversation_details` says.
@@ -298,6 +299,24 @@ or `automation`), the owning session's `owner_lineage`, and `run`, its run
 state. On a listed terminal agent, `terminal_watchable: true` advertises
 `terminal.watch`. The existing `watchable` field describes
 `conversation.watch`.
+
+On a computer with the `sidebar` feature, a session also says where it is: `project_id`, the project it works in;
+`channel`, the channel it is shown in; and `worktree`, the linked worktree
+it works in, by branch, or by directory name when no branch is checked out
+there (absent in the project's main checkout). A `waiting` session whose
+provider says what it waits for has `waiting_for`: `approval`, `question`
+or `plan`.
+
+The event's `projects` lists the computer's open projects in the order its
+desktop sidebar does, each with an `id` (what sessions name in
+`project_id`), a `name` and its `channels`, in the sidebar's order. A
+channel has an `id` (what sessions name in `channel`), a `title`, empty
+until it is named, and the `worktree` it works in, named as a session's
+is. A session's channel can belong to a project other than its own when it
+was moved there. A computer with nothing open sends an empty list. One
+that couldn't read its projects for this snapshot leaves `projects` out, as
+a computer without `sidebar` does; show the sessions grouped by `project`
+then.
 
 A watch sends a complete snapshot first. Changes on the computer trigger
 fresh snapshots, and several changes may be reflected in one event. The
