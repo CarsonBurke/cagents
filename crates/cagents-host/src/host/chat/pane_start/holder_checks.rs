@@ -130,6 +130,35 @@ mod tests {
     }
 
     #[test]
+    fn roster_matches_a_case_folded_allocation_before_exact_lookup() {
+        let directory = crate::fixture_tempdir().unwrap();
+        let directory = directory.path();
+        crate::secure_file::prepare_private_directory(directory).unwrap();
+        let allocations: Vec<_> = (0..16)
+            .map(|offset| TerminalId::from_uuid(uuid::Uuid::from_u128(0xabcdef00 + offset)))
+            .collect();
+        let old = allocations[0];
+        let canonical = holders::socket(directory, old).with_extension("json");
+        let uppercase = directory.join(
+            canonical
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap()
+                .to_ascii_uppercase(),
+        );
+        assert_ne!(uppercase, canonical);
+        fs::write(&uppercase, b"{").unwrap();
+
+        assert_eq!(matching_records(directory, &allocations), Some(vec![old]));
+        let retained = any_retained(directory, Kind::Native, &allocations);
+        if canonical.try_exists().unwrap() {
+            assert!(retained.is_err(), "the aliased record is malformed");
+        } else {
+            assert!(!retained.unwrap(), "the exact path has no entry");
+        }
+    }
+
+    #[test]
     fn a_crowded_roster_falls_back_to_the_exact_paths() {
         let directory = crate::fixture_tempdir().unwrap();
         let directory = directory.path();
