@@ -18,13 +18,29 @@ pub(super) fn read(arguments: TranscriptArgs) -> Result<CommandOutput, AppError>
         full: arguments.full,
     };
     let mut client = control_daemon_client()?;
-    let page = match client
-        .agent(
-            Authority::from_environment(),
-            Operation::Transcript(query.clone()),
-        )
-        .map_err(protocol_error)?
-    {
+    let reply = match client.agent(
+        Authority::from_environment(),
+        Operation::Transcript(query.clone()),
+    ) {
+        Ok(reply) => reply,
+        Err(error) => {
+            let refused = matches!(error, ControlError::Remote { .. });
+            let mut error = protocol_error(error);
+            // A daemon still running an earlier build may lack what this
+            // command expects of it, such as finding a conversation it can't.
+            if refused
+                && let Ok(daemon) = client.daemon_version()
+                && let Some(note) = daemon_mismatch(&daemon, cagents::version())
+            {
+                let message = &mut error.message;
+                let ended = message.ends_with(['.', '!', '?']);
+                message.push_str(if ended { " " } else { ". " });
+                message.push_str(&note);
+            }
+            return Err(error);
+        }
+    };
+    let page = match reply {
         Reply::Transcript(page) => page,
         _ => {
             return Err(AppError::new(
@@ -322,9 +338,32 @@ fn body(text: &Text) -> String {
 
 const INDENT: &str = "  ";
 
+/// What to say of a refusal from a daemon whose build is not this command's,
+/// which a restart replaces; nothing when they are the same build.
+fn daemon_mismatch(daemon: &str, command: &str) -> Option<String> {
+    (daemon != command).then(|| {
+        format!(
+            "The running cagents daemon is version {daemon}, not this command's {command}. \
+            Restart cagents so the daemon updates, then retry."
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refusal_from_another_daemon_build_says_to_restart_it() {
+        assert_eq!(daemon_mismatch("0.2.9", "0.2.9"), None);
+        assert_eq!(
+            daemon_mismatch("0.2.8", "0.2.9").as_deref(),
+            Some(
+                "The running cagents daemon is version 0.2.8, not this command's 0.2.9. \
+                Restart cagents so the daemon updates, then retry."
+            )
+        );
+    }
     use cagents::agent_execution::{
         directory::Entry as Session,
         transcript::{Tool, ToolCount},
