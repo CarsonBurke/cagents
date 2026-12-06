@@ -1289,17 +1289,22 @@ fn completed_worker_survives_two_daemon_crashes_without_relaunching() {
         )
         .unwrap();
         wait_for_text(&handle, "completed-worker-result");
+        let events = handle.events();
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !handle.is_completed() {
-            assert!(Instant::now() < deadline, "worker did not finish");
-            thread::sleep(Duration::from_millis(10));
-        }
-        assert!(
-            handle
-                .events()
-                .try_iter()
-                .any(|event| matches!(event, TerminalEvent::Completed { exit_code: 7, .. }))
-        );
+        let exit_code = loop {
+            match events
+                .recv_deadline(deadline)
+                .expect("restored worker did not report completion")
+            {
+                TerminalEvent::Completed { exit_code, .. } => break exit_code,
+                TerminalEvent::CompletedWithoutStatus => {
+                    panic!("restored worker did not preserve its exit status");
+                }
+                _ => {}
+            }
+        };
+        assert_eq!(exit_code, 7);
+        assert!(handle.is_completed());
         assert!(
             handle
                 .inner
