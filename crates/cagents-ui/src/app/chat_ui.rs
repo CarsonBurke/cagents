@@ -5388,6 +5388,9 @@ impl Runtime {
         attachments: Vec<Attachment>,
         keep_selection: bool,
     ) {
+        if self.history.recalling_recoverable() {
+            self.restore_unsent_after_recall();
+        }
         let text = text.trim_end();
         let draft = self.unsent_text();
         let draft_empty = if keep_selection {
@@ -5527,6 +5530,9 @@ impl Runtime {
             self.prepend_to_draft_with_selection(text, attachments, true);
             boundary
         } else {
+            if self.history.recalling_recoverable() {
+                self.restore_unsent_after_recall();
+            }
             let mut draft = self.unsent_text();
             let existing = self.unsent_attachments().to_vec();
             let (offset, file_offset) = match self.queue_draft_position {

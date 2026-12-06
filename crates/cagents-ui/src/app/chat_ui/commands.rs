@@ -1401,6 +1401,51 @@ mod tests {
         }
 
         #[test]
+        fn returning_the_provider_queue_keeps_edits_to_the_refused_prompt() {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let card =
+                live_chat_for_provider(&mut app, crate::agent::Provider::Omp, Some(KNOWN_THREAD));
+            let target = sending(&mut app, card, "Refused prompt");
+            settle(
+                &mut app,
+                card,
+                Err(format!("{} Busy turn.", chat::failure::OMP_PROMPT_REFUSED)),
+            );
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            assert!(runtime.history.recalling_recoverable());
+
+            for (id, file, expected) in [
+                ("First", "/fixture/first.txt", "First"),
+                ("Second", "/fixture/second.txt", "First\nSecond"),
+            ] {
+                let amended = format!("Amended refusal after {id}");
+                let added = Attachment::file(file);
+                runtime.replace_edited_draft(text_editor::Content::with_text(&amended));
+                runtime.replace_attachments(vec![added.clone()]);
+                let queue = [chat::QueuedMessage {
+                    id: id.into(),
+                    text: id.into(),
+                    editable: true,
+                    delivery: Default::default(),
+                    attachments: Vec::new(),
+                }];
+                assert!(runtime.restore_confirmed_queue(
+                    &Snapshot::default(),
+                    &queue,
+                    RecoveredDelivery::for_provider_exit(crate::agent::Provider::Omp),
+                ));
+                assert_eq!(runtime.composer.text(), expected);
+                assert!(runtime.attachments.is_empty());
+
+                runtime.history.release_if_idle();
+                runtime.recall(true);
+                assert_eq!(runtime.composer.text(), amended);
+                assert_eq!(runtime.attachments, [added]);
+                assert_eq!(runtime.unsent_text(), expected);
+            }
+        }
+
+        #[test]
         fn a_late_omp_refusal_stays_with_the_conversation_that_sent_it() {
             let mut app = crate::app::tests::context_inspector_test_app(false);
             let card =
