@@ -29,6 +29,7 @@ mod context_sections;
 mod daemon_health_ui;
 mod daemon_recovery;
 mod daemon_stop;
+mod device_github;
 mod device_load_ui;
 mod device_reconnect;
 mod device_ui;
@@ -3946,6 +3947,11 @@ pub enum Message {
         generation: u64,
         result: Result<crate::device_service::Navigation, crate::device_service::ReadFailure>,
     },
+    /// What a device's gh read of a project's GitHub came to.
+    DeviceGitHubRead {
+        project_id: ProjectId,
+        result: Result<crate::repository::GitHubRead, String>,
+    },
     RepositoryLoaded {
         open_cards: bool,
         project_id: ProjectId,
@@ -4991,6 +4997,7 @@ pub struct Cagents {
     startup_gate: startup_gate::State,
     device_ui: device_ui::State,
     device_update_ui: device_update_ui::State,
+    device_github: device_github::State,
     phone_ui: phone_ui::State,
     workspace: Workspace,
     durable: Arc<WorkspaceState>,
@@ -17394,6 +17401,7 @@ impl Application for Cagents {
             operation_recovery: Default::default(),
             device_ui: device_ui::State::default(),
             device_update_ui: device_update_ui::State::default(),
+            device_github: device_github::State::default(),
             phone_ui: phone_ui::State::default(),
             account_ui: account_ui::State::installation().into(),
             sign_ins: account_ui::SignIns::default(),
@@ -18800,6 +18808,9 @@ impl Cagents {
                 generation,
                 result,
             } => self.device_project_loaded(project_id, generation, result),
+            Message::DeviceGitHubRead { project_id, result } => {
+                self.device_github_read(project_id, result)
+            }
             Message::RepositoryLoaded {
                 open_cards,
                 project_id,
@@ -20590,12 +20601,29 @@ impl Cagents {
                         .map(cosmic::Action::App);
                 }
                 let generation = self.pull_request_dialog_generation;
+                // A device window's checkouts are on the device, whose gh
+                // creates it.
+                let device_worktree = if crate::device::is_remote() {
+                    match self
+                        .device_pull_request_worktree(dialog.project_id, dialog.worktree.as_deref())
+                    {
+                        Ok(worktree) => Some(worktree),
+                        Err(reason) => {
+                            self.status = Some(TransientNotice::error(reason.to_owned()));
+                            self.pull_request_dialog = Some(dialog);
+                            return Task::none();
+                        }
+                    }
+                } else {
+                    None
+                };
                 cosmic::task::future(async move {
                     let mut dialog = dialog;
-                    let result = tokio::task::spawn_blocking(move || {
-                        GitHubService::system("gh")
+                    let result = tokio::task::spawn_blocking(move || match device_worktree {
+                        Some(worktree) => device_github::create_on_device(worktree, request),
+                        None => GitHubService::system("gh")
                             .create(&request, &CancellationToken::default())
-                            .map_err(|error| error.to_string())
+                            .map_err(|error| error.to_string()),
                     })
                     .await
                     .map_err(|error| {
@@ -20624,7 +20652,14 @@ impl Cagents {
                         Some(candidate) => self.promote_candidate(candidate, url.to_string()),
                         None => Task::none(),
                     };
-                    Task::batch([promoted, self.open_link(url)])
+                    // The device's next read would show it; this one shows
+                    // it now.
+                    let reread = if crate::device::is_remote() {
+                        self.read_device_github(dialog.project_id, false)
+                    } else {
+                        Task::none()
+                    };
+                    Task::batch([promoted, self.open_link(url), reread])
                 }
                 Ok(PullRequestCreationOutcome::NotCreated { failure }) => {
                     self.status = Some(TransientNotice::error(failure.to_string()));
@@ -21612,83 +21647,26 @@ fn load_repository_github(
     GitHubAvailability,
     Option<review_request_ui::RepositoryBinding>,
 ) {
-    let service = RepositoryService::system("git");
-    let mut binding = None;
-    let availability = (|| {
-        let remotes = service
-            .remotes(&repository.selected_path, cancellation)
-            .map_err(|error| GitHubAvailability::Failed {
-                detail: error.to_string(),
-            })?;
-        let binding = binding.insert(review_request_ui::RepositoryBinding::from_remotes(
-            &repository.selected_path,
-            &remotes,
-        ));
-        if !github
-            .has_associated_remote(&remotes, cancellation)
-            .map_err(GitHubAvailability::from_error)?
-        {
-            return Err(GitHubAvailability::NotAssociated);
-        }
-        let key = github
-            .resolve_repository_cached(
-                &repository.selected_path,
-                &remotes,
-                revalidate,
-                cancellation,
-            )
-            .map_err(GitHubAvailability::from_error)?;
-        let resolved = binding
-            .resolved
-            .insert(review_request_ui::ResolvedRepository {
-                key: key.clone(),
-                authenticated: false,
-            });
-        let validator = match github.sidebar_probe(&key, revalidate, cancellation) {
-            // The probe was answered as this account, so it is signed in.
-            crate::github::SidebarProbe::Unchanged(listed) => {
-                resolved.authenticated = true;
-                return Ok(github_ready(key, listed));
+    let remotes =
+        match RepositoryService::system("git").remotes(&repository.selected_path, cancellation) {
+            Ok(remotes) => remotes,
+            Err(error) => {
+                let detail = error.to_string();
+                return (GitHubAvailability::Failed { detail }, None);
             }
-            crate::github::SidebarProbe::Read(validator) => validator,
         };
-        let auth = github
-            .auth_status(&key, cancellation)
-            .map_err(GitHubAvailability::from_error)?;
-        if auth.state != crate::github::GhAuthState::Authenticated {
-            return Err(GitHubAvailability::Unauthenticated);
-        }
-        resolved.authenticated = true;
-        let listed = github
-            .sidebar_listing(
-                &key,
-                validator,
-                sidebar::PULL_REQUEST_LIST_LIMIT,
-                cancellation,
-            )
-            .map_err(GitHubAvailability::from_error)?;
-        Ok(github_ready(key, listed))
-    })()
-    .unwrap_or_else(|unavailable| unavailable);
-    (availability, binding)
-}
-
-fn github_ready(
-    repository_key: GitHubRepoKey,
-    listed: crate::github::SidebarListing,
-) -> GitHubAvailability {
-    GitHubAvailability::Ready {
-        repository_key,
-        pull_requests: listed
-            .pull_requests
-            .into_iter()
-            .map(|pull_request| {
-                let checks = pull_request.check_summaries();
-                (pull_request, checks)
-            })
-            .collect(),
-        read: listed.read,
-    }
+    let mut binding =
+        review_request_ui::RepositoryBinding::from_remotes(&repository.selected_path, &remotes);
+    let read = github.read_repository(
+        &repository.selected_path,
+        &remotes,
+        revalidate,
+        cancellation,
+    );
+    binding.resolved = read
+        .resolved
+        .map(|(key, authenticated)| review_request_ui::ResolvedRepository { key, authenticated });
+    (read.availability, Some(binding))
 }
 
 const SHARED_TERMINAL_DISCONNECTED: &str =

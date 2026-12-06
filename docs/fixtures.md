@@ -503,11 +503,12 @@ no pull requests and no review requests except those seeded below:
 | `gh pr list ... --json FIELDS` | `[]`, or the seeded pull requests below; `--author @me` means `fixture` |
 | `gh pr view N` | a seeded pull request, or gh's error for an unknown number |
 | `gh pr checks N` | gh's `no checks reported` for a seeded pull request; a seed's checks reach the app through `statusCheckRollup` in `gh pr view` and the queries below instead |
+| `gh pr create -R OWNER/NAME --base B --head H --title T --body-file -` | adds an open pull request of `H` by `fixture`, numbered after the repository's highest seed, to the seeds and prints its URL; gh's `already exists` error when `H` has an open one into `B` |
 | `gh api graphql` | seeded open pull requests and review-request history, empty search pages, and review and checkout data for pull requests with `fixtureReviewFiles` |
 | `gh api repos/OWNER/NAME/issues?creator=LOGIN&...` | the creator's most recently updated seeded pull request, with an `Etag` that changes when that row does, and gh's `HTTP 304` failure when `If-None-Match` still matches it |
 | `gh api repos/OWNER/NAME/releases` | `[]`; any other REST endpoint is `404 Not Found` |
 
-Anything else, including every write, fails and names the command. A project
+Anything else, including every other write, fails and names the command. A project
 shows as connected to GitHub only when its checkout has a github.com remote,
 so add one: `git remote add origin https://github.com/OWNER/NAME`. The fixture
 sets `GIT_ALLOW_PROTOCOL=file`, so Git never fetches from or pushes to it.

@@ -3,7 +3,10 @@
 #[cfg(test)]
 mod tests;
 
-use super::{CancellationToken, RepositoryReply, RepositoryRequest, RepositoryService, run};
+use super::{
+    CancellationToken, RepositoryReply, RepositoryRequest, RepositoryService, UNREADABLE_REQUEST,
+    run,
+};
 use cagents::device_service::{MAX_DEVICE_IMAGE_BYTES, Reply, mutation_lock};
 use cagents::fs_safety;
 use cagents::repository::{MentionFilesRead, MentionFilesUnavailable};
@@ -11,7 +14,7 @@ use std::path::PathBuf;
 
 pub fn execute(request: String) -> Result<Reply, String> {
     serde_json::from_str(&request)
-        .map_err(|error| format!("The device could not read this request: {error}"))
+        .map_err(|error| format!("{UNREADABLE_REQUEST}: {error}"))
         .and_then(repository)
         .map(Reply::Repository)
 }
@@ -82,10 +85,8 @@ fn repository(mut request: RepositoryRequest) -> Result<String, String> {
             .map_err(|error| error.to_string())?;
     }
     let cancellation = CancellationToken::new();
-    let reply = if matches!(&request, RepositoryRequest::Push(_)) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
-        let service =
-            RepositoryService::new("git", std::sync::Arc::new(DevicePushExecutor { deadline }));
+    let reply = if let Some(executor) = DeadlineExecutor::for_request(&request) {
+        let service = RepositoryService::new("git", std::sync::Arc::new(executor));
         run(request, &service, selected.as_ref(), &cancellation)
     } else {
         run(
@@ -107,13 +108,39 @@ fn repository(mut request: RepositoryRequest) -> Result<String, String> {
     Ok(encoded)
 }
 
-/// Bound the device's mutation lock across the push and every reconciliation
-/// command, even those that deliberately use a fresh cancellation token.
-struct DevicePushExecutor {
+/// Bounds a request that waits on the network: a push, which holds the
+/// device's mutation lock across it and every reconciliation command, even
+/// those that deliberately use a fresh cancellation token, and gh's GitHub
+/// reads and pull request creation, which would otherwise outlive the
+/// window's wait and pile up behind each other on the device.
+struct DeadlineExecutor {
     deadline: std::time::Instant,
+    /// The longest any one command may run.
+    per_command: std::time::Duration,
 }
 
-impl cagents::process::ProcessExecutor for DevicePushExecutor {
+impl DeadlineExecutor {
+    /// The limits for `request`, when it waits on the network. Each fits
+    /// within the window's two-minute wait for the device's answer.
+    fn for_request(request: &RepositoryRequest) -> Option<Self> {
+        use std::time::Duration;
+        // A command is capped below the whole budget to leave room for a
+        // follow-up check after one times out.
+        let (budget, per_command) = match request {
+            RepositoryRequest::Push(_) => (Duration::from_secs(45), Duration::from_secs(30)),
+            RepositoryRequest::GitHub { .. } | RepositoryRequest::CreatePullRequest { .. } => {
+                (Duration::from_secs(90), Duration::from_secs(60))
+            }
+            _ => return None,
+        };
+        Some(Self {
+            deadline: std::time::Instant::now() + budget,
+            per_command,
+        })
+    }
+}
+
+impl cagents::process::ProcessExecutor for DeadlineExecutor {
     fn execute(
         &self,
         command: &cagents::process::CommandSpec,
@@ -127,13 +154,11 @@ impl cagents::process::ProcessExecutor for DevicePushExecutor {
             return Err(process_failure(
                 command,
                 ProcessFailureKind::TimedOut,
-                "the device push exceeded its time limit",
+                "the device ran out of time for this request",
                 false,
             ));
         }
-        // Cap each command at 30 seconds to leave room for a follow-up
-        // check within the overall budget if the push times out.
-        let limit = remaining.min(std::time::Duration::from_secs(30));
+        let limit = remaining.min(self.per_command);
         let command = command
             .clone()
             .timeout(command.timeout.map_or(limit, |timeout| timeout.min(limit)));

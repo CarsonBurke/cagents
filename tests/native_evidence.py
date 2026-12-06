@@ -2759,9 +2759,9 @@ exec(compile(code, "native-evidence copy helper", "exec"))
         self.assertEqual(absent.returncode, 1)
         self.assertIn("HTTP/2.0 404 Not Found\n", absent.stdout)
         self.assertEqual(absent.stderr, "gh: Not Found (HTTP 404)\n")
-        write = self.fixture_shell("gh pr create -R github.com/o/r --title t --body-file -", check=False)
+        write = self.fixture_shell("gh pr merge 1 -R github.com/o/r --squash", check=False)
         self.assertEqual(write.returncode, 1)
-        self.assertIn("`gh pr create`", write.stderr)
+        self.assertIn("`gh pr merge`", write.stderr)
         dangling = self.fixture_shell("gh pr list --json", check=False)
         self.assertEqual((dangling.returncode, dangling.stderr), (1, "flag needs an argument: --json\n"))
 
@@ -2947,6 +2947,37 @@ exec(compile(code, "native-evidence copy helper", "exec"))
             self.assertEqual(refused.returncode, 1, broken)
             self.assertIn("title, state (OPEN, CLOSED or MERGED), headRefName, baseRefName, updatedAt, "
                           "headRepositoryOwner.login and headRepository.name", refused.stderr)
+
+    def test_the_forge_creates_a_pull_request_as_the_app_asks(self) -> None:
+        if shutil.which("jq") is None:
+            self.skipTest("jq is not installed")
+        self.built()
+        self.run_tool("start", "after")
+        self.switch_forge_on()
+        selector = "-R github.com/octo-org/app"
+        created = self.fixture_shell(
+            f"printf 'Why\\n' | gh pr create {selector} --base main --head feat/x "
+            "--title 'Add x' --body-file - --draft")
+        self.assertEqual(created.stdout, "https://github.com/octo-org/app/pull/1\n")
+        self.assertEqual(json.loads(self.fixture_shell(
+            f"gh pr view 1 {selector} --json number,title,body,isDraft,headRefName,state").stdout),
+            {"number": 1, "title": "Add x", "body": "Why", "isDraft": True,
+             "headRefName": "feat/x", "state": "OPEN"})
+        # A branch with an open one is refused, naming it, as gh refuses it.
+        again = self.fixture_shell(
+            f"gh pr create {selector} --base main --head feat/x --title Again --body-file - </dev/null",
+            check=False)
+        self.assertEqual(again.returncode, 1)
+        self.assertIn("already exists:\nhttps://github.com/octo-org/app/pull/1", again.stderr)
+        # gh's short flags, and a reviewer, which the forge doesn't record.
+        titled = self.fixture_shell(
+            f"gh pr create {selector} -B main -H feat/y -t 'Add y' -r octocat -F - </dev/null")
+        self.assertEqual(titled.stdout, "https://github.com/octo-org/app/pull/2\n")
+        # The app always names the repository; the forge doesn't guess it.
+        unnamed = self.fixture_shell(
+            "gh pr create --base main --head feat/z --title Z --body-file - </dev/null", check=False)
+        self.assertEqual(unnamed.returncode, 1)
+        self.assertIn("only with -R", unnamed.stderr)
 
     def test_the_forge_answers_late_while_its_delay_is_set(self) -> None:
         self.built()

@@ -1083,7 +1083,7 @@ impl<'a> View<'a> {
                 .into(),
             ];
             items.extend(self.editor_items(command));
-            if project.kind == ProjectKind::Git && project.github_ready && self.device.is_none() {
+            if project.kind == ProjectKind::Git && project.github_ready {
                 items.push(
                     popover_item(
                         Icon::Browser.handle(),
@@ -1802,7 +1802,7 @@ impl<'a> View<'a> {
                     .on_press_maybe(branch.map(|_| command(ProjectCommand::NewWorktreeFromBranch)))
                     .into(),
                 );
-                if project.github_ready && self.device.is_none() {
+                if project.github_ready {
                     let pr = worktree.pull_request();
                     items.push(
                         popover_item(
