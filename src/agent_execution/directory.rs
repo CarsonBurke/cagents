@@ -175,6 +175,11 @@ pub struct Member {
     /// Latest provider context reading, independent of prompt cache warmth.
     #[serde(default)]
     pub context: Option<ContextUsage>,
+    /// What the conversation's first pending request asks, in a line. Absent
+    /// unless a native chat waits on one: a terminal agent's requests are
+    /// its own screen.
+    #[serde(default)]
+    pub request: Option<crate::chat::RequestSummary>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

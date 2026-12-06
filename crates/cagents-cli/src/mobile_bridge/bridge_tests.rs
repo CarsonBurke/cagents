@@ -47,7 +47,8 @@ fn a_phone_from_before_features_still_connects_and_keeps_its_details() {
             "conversation_details",
             "sidebar",
             "typed_answers",
-            "action_notes"
+            "action_notes",
+            "request_summaries"
         ])
     );
 }

@@ -399,6 +399,7 @@ fn add_saved_consoles(
             account: None,
             cache: None,
             context: None,
+            request: None,
         };
         consoles.push((member, session.launch.clone()));
     }
@@ -1483,6 +1484,7 @@ mod tests {
             account: None,
             cache: None,
             context: None,
+            request: None,
         }
     }
 

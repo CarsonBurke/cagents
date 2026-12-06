@@ -6,6 +6,7 @@ import dev.cagents.mobile.protocol.Activity
 import dev.cagents.mobile.protocol.Notice
 import dev.cagents.mobile.protocol.NoticeKind
 import dev.cagents.mobile.protocol.RequestKind
+import dev.cagents.mobile.protocol.RequestSummary
 import dev.cagents.mobile.protocol.Session
 import dev.cagents.mobile.protocol.WaitingFor
 import kotlin.test.Test
@@ -20,7 +21,54 @@ class AttentionInboxTest {
         at: Long = 0,
         waitingFor: WaitingFor? = null,
         failure: String? = null,
-    ) = Session(id = id, lineage = "L$id", activity = activity, activeAt = at, waitingFor = waitingFor, failure = failure)
+        request: RequestSummary? = null,
+    ) = Session(
+        id = id,
+        lineage = "L$id",
+        activity = activity,
+        activeAt = at,
+        waitingFor = waitingFor,
+        failure = failure,
+        request = request,
+    )
+
+    @Test
+    fun aCardSaysWhatTheRequestAsks() {
+        val asks = RequestSummary(RequestKind.Question, "Which database should the tests use? (+1 more)")
+        val runs = RequestSummary(RequestKind.Approval, "Bash: cargo test --workspace")
+        val sessions = listOf(
+            session("question", Activity.Waiting, 3, WaitingFor.Question, request = asks),
+            session("approve", Activity.Waiting, 2, request = runs),
+            session("terminal", Activity.Waiting, 1, WaitingFor.Approval),
+        )
+        val notices = listOf(
+            Notice(
+                id = "n1",
+                kind = NoticeKind.Waiting,
+                asks = true,
+                title = "Agent needs your attention",
+                session = "approve",
+                preview = "An earlier request",
+                request = RequestKind.Approval,
+            ),
+        )
+        val inbox = AttentionInbox.of(sessions, notices)
+        val bySession = inbox.needsYou.associateBy { it.session?.id }
+        assertEquals(asks.summary, bySession.getValue("question").detail)
+        // The current request outranks what the notice said when it arrived.
+        assertEquals(runs.summary, bySession.getValue("approve").detail)
+        // A terminal agent has no summary, and its card keeps the plain ask.
+        assertEquals(null, bySession.getValue("terminal").detail)
+        assertEquals(Ask.Approval, bySession.getValue("terminal").ask)
+    }
+
+    @Test
+    fun aRequestNamesTheAskItsProviderLeftOut() {
+        val consent = RequestSummary(RequestKind.Consent, "Sign in to GitHub")
+        val inbox = AttentionInbox.of(listOf(session("mcp", Activity.Waiting, request = consent)), emptyList())
+        assertEquals(Ask.Consent, inbox.needsYou.single().ask)
+        assertEquals("Sign in to GitHub", inbox.needsYou.single().detail)
+    }
 
     @Test
     fun saysWhatEachWaitingSessionAsks() {

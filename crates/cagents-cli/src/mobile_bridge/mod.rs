@@ -167,6 +167,7 @@ const FEATURES: &[api::Feature] = &[
     api::Feature::Sidebar,
     api::Feature::TypedAnswers,
     api::Feature::ActionNotes,
+    api::Feature::RequestSummaries,
 ];
 
 /// The command a phone's `conversation.answer` sends. The host reads a note

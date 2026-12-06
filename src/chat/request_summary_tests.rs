@@ -1,0 +1,209 @@
+use std::path::Path;
+
+use super::*;
+use crate::chat::Field;
+
+fn request(kind: RequestKind, title: &str, description: &str) -> Request {
+    Request {
+        kind,
+        id: "request".into(),
+        title: title.into(),
+        description: description.into(),
+        fields: Vec::new(),
+        actions: Vec::new(),
+    }
+}
+
+fn field(label: &str, description: &str) -> Field {
+    Field {
+        id: label.into(),
+        label: label.into(),
+        description: description.into(),
+        choices: Vec::new(),
+        multiple: false,
+        secret: false,
+        initial: String::new(),
+        choices_only: false,
+    }
+}
+
+fn summary(request: &Request) -> Option<String> {
+    request
+        .summary(Some(Path::new("/work/shop")))
+        .map(|summary| summary.summary)
+}
+
+#[test]
+fn a_claude_command_reads_as_the_tool_and_its_command() {
+    let bash = request(
+        RequestKind::Approval,
+        "Claude: Bash",
+        "Clear the snapshots and test\n\n```sh\nrm -rf target/snapshots &&\n  cargo test\n```",
+    );
+    assert_eq!(
+        bash.summary(None),
+        Some(RequestSummary {
+            kind: RequestKind::Approval,
+            summary: "Bash: rm -rf target/snapshots && cargo test".into(),
+        })
+    );
+}
+
+#[test]
+fn a_claude_edit_names_its_file_inside_the_session_directory() {
+    let edit = request(
+        RequestKind::Approval,
+        "Claude: Edit",
+        "/work/shop/src/invoice.rs\n\n```diff\n@@ -1 +1 @@\n-old\n+new\n```",
+    );
+    assert_eq!(summary(&edit).as_deref(), Some("Edit src/invoice.rs"));
+
+    let several = request(
+        RequestKind::Approval,
+        "Claude: MultiEdit",
+        "Claude wants to change two files\n/work/shop/a.rs\n/elsewhere/b.rs\n\n```diff\n@@ -1 +1 @@\n```",
+    );
+    assert_eq!(
+        summary(&several).as_deref(),
+        Some("MultiEdit a.rs (+1 more)")
+    );
+}
+
+#[test]
+fn other_arguments_read_as_the_first_value() {
+    let fetch = request(
+        RequestKind::Approval,
+        "Claude: WebFetch",
+        "```text\nurl: https://example.com/docs\nprompt: Summarize\n```",
+    );
+    assert_eq!(
+        summary(&fetch).as_deref(),
+        Some("WebFetch: https://example.com/docs")
+    );
+    let read = request(
+        RequestKind::Approval,
+        "Claude: Read",
+        "```text\nfile_path: /work/shop/README.md\n```",
+    );
+    assert_eq!(summary(&read).as_deref(), Some("Read: README.md"));
+}
+
+#[test]
+fn an_approval_without_a_block_reads_its_first_line() {
+    let codex = request(
+        RequestKind::Approval,
+        "Command approval",
+        "\ncargo publish\nWorking directory: /work/shop",
+    );
+    assert_eq!(
+        summary(&codex).as_deref(),
+        Some("Command approval: cargo publish")
+    );
+    let bare = request(RequestKind::Approval, "Claude: ExitWorktree", "");
+    assert_eq!(summary(&bare).as_deref(), Some("ExitWorktree"));
+}
+
+#[test]
+fn a_question_is_its_first_question_wherever_the_provider_puts_it() {
+    let mut claude = request(
+        RequestKind::Question,
+        "Claude questions",
+        "Claude is waiting for your answers.",
+    );
+    claude.fields = vec![
+        field("Which database should the tests use?", "Database"),
+        field("Keep the fixtures?", "Fixtures"),
+        field("Run in parallel?", "Parallel"),
+    ];
+    assert_eq!(
+        summary(&claude).as_deref(),
+        Some("Which database should the tests use? (+2 more)")
+    );
+
+    let mut codex = request(
+        RequestKind::Question,
+        "Codex questions",
+        "Codex is waiting for your answer.",
+    );
+    codex.fields = vec![field("Branch", "Which branch should I push to?")];
+    assert_eq!(
+        summary(&codex).as_deref(),
+        Some("Which branch should I push to?")
+    );
+
+    let mut omp = request(
+        RequestKind::Question,
+        "Pick a name",
+        "What should the **new crate** be called?",
+    );
+    omp.fields = vec![field("Pick a name", "Lowercase, with dashes")];
+    assert_eq!(
+        summary(&omp).as_deref(),
+        Some("What should the new crate be called?")
+    );
+}
+
+#[test]
+fn a_plan_is_its_first_line() {
+    let plan = request(
+        RequestKind::Plan,
+        "Claude proposed a plan",
+        "\n# Move invoices to the new ledger\n\n1. Add the table\n2. Backfill",
+    );
+    assert_eq!(
+        plan.summary(None),
+        Some(RequestSummary {
+            kind: RequestKind::Plan,
+            summary: "Move invoices to the new ledger".into(),
+        })
+    );
+}
+
+#[test]
+fn consent_and_empty_requests_fall_back_to_what_they_say() {
+    let consent = request(
+        RequestKind::Consent,
+        "Sign in to GitHub",
+        "The MCP server needs a token.\nMore detail",
+    );
+    assert_eq!(
+        summary(&consent).as_deref(),
+        Some("The MCP server needs a token.")
+    );
+    let titled = request(RequestKind::Consent, "Sign in to GitHub", "");
+    assert_eq!(summary(&titled).as_deref(), Some("Sign in to GitHub"));
+    let empty = request(RequestKind::Question, "", "  \n ");
+    assert_eq!(empty.summary(None), None);
+}
+
+#[test]
+fn a_summary_is_one_bounded_line_without_controls() {
+    let command = format!(
+        "```sh\necho \u{1b}[31mred\u{1b}[0m\u{7}\r\n{}é\n```",
+        "x".repeat(400)
+    );
+    let long = request(RequestKind::Approval, "Claude: Bash", &command);
+    let text = summary(&long).unwrap();
+    assert_eq!(text.chars().count(), SUMMARY_CHARS);
+    assert!(text.starts_with("Bash: echo red x"), "{text}");
+    assert!(text.ends_with('…'));
+    assert!(!text.chars().any(char::is_control), "{text:?}");
+
+    // The count survives a cut.
+    let mut many = request(RequestKind::Question, "Claude questions", "");
+    many.fields = vec![
+        field(&format!("{}?", "why ".repeat(80)), ""),
+        field("b?", ""),
+    ];
+    let text = summary(&many).unwrap();
+    assert_eq!(text.chars().count(), SUMMARY_CHARS);
+    assert!(text.ends_with("… (+1 more)"), "{text}");
+
+    // Only the start of a huge description is read, cut on a character.
+    let huge = request(
+        RequestKind::Plan,
+        "Plan",
+        &format!("{}\n", "é".repeat(SCANNED_BYTES)),
+    );
+    assert!(summary(&huge).unwrap().ends_with('…'));
+}

@@ -816,6 +816,11 @@ fn changed_for_instance(
             }
             notifications.record(event);
         }
+        // A new request can replace the one a session waits on without a
+        // change of activity; a phone's list says what each one asks.
+        if evidence.kind == crate::notifications::Kind::Waiting {
+            state.mobile_sessions_changed();
+        }
         return;
     }
     if matches!(

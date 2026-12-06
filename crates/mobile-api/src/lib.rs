@@ -356,6 +356,8 @@ pub enum Feature {
     /// [`Choice::note`] and `conversation.answer`'s `note`: refusing an
     /// approval with a note to the agent.
     ActionNotes,
+    /// Each waiting session's `request`: what it asks, in a line.
+    RequestSummaries,
     /// A feature from a newer server.
     #[serde(other)]
     Unknown,
@@ -572,6 +574,10 @@ pub struct Session {
     /// What a `waiting` session waits for, when its provider says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_for: Option<WaitingFor>,
+    /// What a `waiting` session's request asks, when the computer can say
+    /// in a line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<RequestSummary>,
     /// The provider has exited; its conversation may still be readable.
     pub exited: bool,
     /// The provider's last reported failure, such as a usage limit.
@@ -610,6 +616,16 @@ pub enum Activity {
     Waiting,
     #[serde(other)]
     Unknown,
+}
+
+/// A waiting session's pending request in a line, such as the question it
+/// asks, or the tool it would run and what on: `Bash: cargo test`,
+/// `Edit src/lib.rs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestSummary {
+    pub kind: RequestKind,
+    /// Plain text, one line of at most 160 characters, cut with an ellipsis.
+    pub summary: String,
 }
 
 /// What a waiting session needs from the person.

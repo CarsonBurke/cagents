@@ -41,6 +41,9 @@ enum class Feature(override val wire: String) : WireEnum {
 
     /** [Choice.note]: denying an approval with a note to the agent. */
     ActionNotes("action_notes"),
+
+    /** What each waiting session's request asks, in a line. */
+    RequestSummaries("request_summaries"),
 }
 
 @Serializable
@@ -110,6 +113,8 @@ data class Session(
     val directory: String? = null,
     val activity: Activity = Activity.Unknown,
     @SerialName("waiting_for") val waitingFor: WaitingFor? = null,
+    /** What its pending request asks, in a line, while it waits on one. */
+    val request: RequestSummary? = null,
     val exited: Boolean = false,
     val failure: String? = null,
     @SerialName("active_at") val activeAt: Long? = null,
@@ -165,6 +170,13 @@ enum class WaitingFor(override val wire: String) : WireEnum {
 
     object Serializer : WireEnumSerializer<WaitingFor>("WaitingFor", entries, Unknown)
 }
+
+/** A pending request in one line: the question, or the tool and what it acts on. */
+@Serializable
+data class RequestSummary(
+    val kind: RequestKind = RequestKind.Unknown,
+    val summary: String = "",
+)
 
 @Serializable
 data class Agent(

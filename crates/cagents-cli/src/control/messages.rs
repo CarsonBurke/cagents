@@ -683,6 +683,7 @@ mod tests {
                     account: None,
                     cache: None,
                     context: None,
+                    request: None,
                 }),
                 taken: None,
             },

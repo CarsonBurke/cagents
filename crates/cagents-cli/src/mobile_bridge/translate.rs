@@ -134,6 +134,14 @@ pub fn session(
         directory: entry.directory.as_ref().map(|path| path_text(path)),
         activity: activity(entry.state),
         waiting_for: waiting_for(entry.state),
+        request: member
+            .request
+            .as_ref()
+            .filter(|_| activity(entry.state) == api::Activity::Waiting && !member.exited)
+            .map(|request| api::RequestSummary {
+                kind: request_kind(request.kind),
+                summary: request.summary.clone(),
+            }),
         exited: member.exited,
         failure: member.failure.clone(),
         active_at: member.active_at,
@@ -268,15 +276,19 @@ pub fn conversation_state(snapshot: &chat::Snapshot) -> api::ConversationState {
     }
 }
 
+fn request_kind(kind: chat::RequestKind) -> api::RequestKind {
+    match kind {
+        // The mobile app answers a plan by its actions, as an approval.
+        chat::RequestKind::Approval | chat::RequestKind::Plan => api::RequestKind::Approval,
+        chat::RequestKind::Question => api::RequestKind::Question,
+        chat::RequestKind::Consent => api::RequestKind::Consent,
+    }
+}
+
 fn request(request: &chat::Request) -> api::PendingRequest {
     api::PendingRequest {
         id: request.id.clone(),
-        kind: match request.kind {
-            // The mobile app answers a plan by its actions, as an approval.
-            chat::RequestKind::Approval | chat::RequestKind::Plan => api::RequestKind::Approval,
-            chat::RequestKind::Question => api::RequestKind::Question,
-            chat::RequestKind::Consent => api::RequestKind::Consent,
-        },
+        kind: request_kind(request.kind),
         title: request.title.clone(),
         description: request.description.clone(),
         // A note to the agent rides on the action it goes with, not as a field
