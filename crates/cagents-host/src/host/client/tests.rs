@@ -2487,6 +2487,10 @@ fn lost_holder_retirement(with_job: bool) {
         row.session.id == terminal && row.session.continuity.can_resume_live(&proof)
     }));
     assert!(root.signal(libc::SIGKILL).unwrap());
+    assert!(
+        root.wait_for_exit(crate::test_timing::EVENTUALLY).unwrap(),
+        "the original root must exit before its archived result can be released"
+    );
 
     let outcome = if with_job {
         let pid: libc::pid_t = std::fs::read_to_string(runtime.join("job.pid"))
@@ -2514,25 +2518,40 @@ fn lost_holder_retirement(with_job: bool) {
         });
         request(close())
     } else {
-        let ended = crate::test_timing::wait_for(
-            "inventory to record the root's unknown exit status",
-            || {
-                let session = list()
-                    .into_iter()
-                    .find(|row| row.session.id == terminal)
-                    .unwrap()
-                    .session;
-                if let TerminalContinuity::RelaunchAvailable {
-                    last_exit: Some(exit),
-                    ..
-                } = &session.continuity
-                {
-                    assert_eq!((exit.code, exit.signal.as_deref()), (None, None));
-                    return Some(session);
-                }
-                None
-            },
-        );
+        // Losing the holder can force the worker's bounded natural cleanup
+        // off its own process tree and onto a changing host-wide census. It
+        // then keeps the archived result for an exact, read-only recheck.
+        // Listing the terminal never retries that census.
+        let deadline = Instant::now() + crate::test_timing::EVENTUALLY;
+        loop {
+            let result = handle.observed_exit_without_status().then(|| {
+                handle.confirm_retained_cleanup(
+                    (Instant::now() + handle.shutdown_join_budget()).min(deadline),
+                )
+            });
+            if matches!(result, Some(Ok(()))) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "lost holder's root exited but cleanup did not settle: recheck={result:?}, inventory={:?}",
+                list().into_iter().find(|row| row.session.id == terminal)
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        let ended = list()
+            .into_iter()
+            .find(|row| row.session.id == terminal)
+            .unwrap()
+            .session;
+        let TerminalContinuity::RelaunchAvailable {
+            last_exit: Some(exit),
+            ..
+        } = &ended.continuity
+        else {
+            panic!("inventory lost the completed terminal's unknown exit: {ended:?}");
+        };
+        assert_eq!((exit.code, exit.signal.as_deref()), (None, None));
         request(ClientRequest::ReleaseCompletedTerminal {
             session: ended,
             allow_active: false,
