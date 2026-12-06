@@ -5394,6 +5394,28 @@ fn automatic_draft_routing_keeps_launch_choices_or_leaves_the_draft_unsent() {
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let directory = tempfile::tempdir().unwrap();
         open_session(&mut app, directory.path());
+        let now = crate::chat::now_ms().unwrap();
+        let observe_usage = |app: &mut Cagents, id: &AccountId, status| {
+            let ticket = app.account_ui.begin_probe_for_test(
+                id,
+                crate::account::schedule::Trigger::Focus,
+                now,
+            );
+            let mut snapshot = account::UsageSnapshot::state(status, "", now);
+            snapshot.ordinary_usage_allowed = Some(status == account::UsageStatus::Ok);
+            drop(
+                app.update(Message::AccountUi(account_ui::Action::ProbeFinished(
+                    ticket.answered(
+                        account::probe::Outcome::Answered {
+                            identity: None,
+                            catalog: None,
+                            snapshot: Box::new(snapshot),
+                        },
+                        false,
+                    ),
+                ))),
+            );
+        };
         let inherited_antigravity = provider == Provider::Antigravity && mode == ANTIGRAVITY_ASK;
         let inherited_claude = provider == Provider::Claude && mode != "plan";
         if inherited_antigravity {
@@ -5430,8 +5452,15 @@ fn automatic_draft_routing_keeps_launch_choices_or_leaves_the_draft_unsent() {
             } else {
                 (allowed, restricted)
             };
-            registry.set_default(&initial);
             app.account_ui.set_registry(registry);
+            // The first draft is already on an available linked account
+            // because the system account needs to sign in.
+            observe_usage(
+                &mut app,
+                &Account::system(provider).id(),
+                account::UsageStatus::NeedsLogin,
+            );
+            observe_usage(&mut app, &initial.id(), account::UsageStatus::Ok);
             app.settings
                 .set_chat_permission_mode(provider, "bypassPermissions");
             (initial.id(), alternate.id())
@@ -5465,30 +5494,11 @@ fn automatic_draft_routing_keeps_launch_choices_or_leaves_the_draft_unsent() {
                 Some(initial.clone())
             );
         }
-        let now = crate::chat::now_ms().unwrap();
         for (id, status) in [
             (initial, account::UsageStatus::NeedsLogin),
             (alternate.clone(), account::UsageStatus::Ok),
         ] {
-            let ticket = app.account_ui.begin_probe_for_test(
-                &id,
-                crate::account::schedule::Trigger::Focus,
-                now,
-            );
-            let mut snapshot = account::UsageSnapshot::state(status, "", now);
-            snapshot.ordinary_usage_allowed = Some(status == account::UsageStatus::Ok);
-            drop(
-                app.update(Message::AccountUi(account_ui::Action::ProbeFinished(
-                    ticket.answered(
-                        account::probe::Outcome::Answered {
-                            identity: None,
-                            catalog: None,
-                            snapshot: Box::new(snapshot),
-                        },
-                        false,
-                    ),
-                ))),
-            );
+            observe_usage(&mut app, &id, status);
         }
         let draft = "Keep the message and its launch settings";
         let attachment = Attachment::file("retained.png");
