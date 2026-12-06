@@ -326,6 +326,63 @@ fn tab_button<'a, Message: Clone + 'a>(
     tooltip(button, name)
 }
 
+/// Views of one list drawn as small pills on one line, for a dense pane
+/// where a full-height tab row would outweigh the list it switches: the
+/// selected pill is filled, the others are quiet words until hovered. A
+/// view's count is drawn inside its pill as plain figures after the label
+/// ("Uncommitted 1") rather than as a badge, and spoken with its
+/// description, as a [`view_tabs`] count is.
+///
+/// The selected pill publishes nothing; choosing the view on screen is not
+/// an intent. The row clips rather than spilling past a narrow pane.
+pub fn pill_tabs<'a, Message: Clone + 'a>(tabs: Vec<ViewTab<'a, Message>>) -> Element<'a, Message> {
+    let row = crate::interaction::hover_hold::held_row(
+        tabs.into_iter().map(pill_tab).collect(),
+        space::XXS,
+    );
+    widget::container(row)
+        .center_y(design::DENSE_ROW_HEIGHT)
+        .width(Length::Fill)
+        .clip(true)
+        .into()
+}
+
+/// The height of one [`pill_tabs`] pill.
+pub const PILL_TAB_HEIGHT: f32 = design::COMPACT_CONTROL_SIZE;
+
+fn pill_tab<'a, Message: Clone + 'a>(tab: ViewTab<'a, Message>) -> Element<'a, Message> {
+    let ViewTab {
+        label,
+        description,
+        count,
+        selected,
+        id,
+        on_press,
+    } = tab;
+    let mut content = widget::row::with_capacity(2)
+        .spacing(space::XS)
+        .align_y(iced::Alignment::Center)
+        .push(design::caption(label).wrapping(iced::widget::text::Wrapping::None));
+    let name: Cow<'a, str> = match &count {
+        Some((count, _)) => format!("{description}: {count}").into(),
+        None => description,
+    };
+    if let Some((count, _)) = count {
+        content = content.push(design::caption(count).wrapping(iced::widget::text::Wrapping::None));
+    }
+    let mut button = widget::button::custom(widget::container(content).center_y(Length::Fill))
+        .class(tab_style(selected, PILL_TAB_HEIGHT / 2.0))
+        .name(name.clone())
+        .selected(selected)
+        .padding([0.0, space::S])
+        .height(PILL_TAB_HEIGHT)
+        .on_press_maybe(if selected { None } else { on_press });
+    if let Some(id) = id {
+        button = button.id(id);
+    }
+    tooltip(button, name)
+}
+
 pub fn view_tab_height(compact: bool) -> f32 {
     if compact {
         design::COMPACT_CONTROL_SIZE
@@ -344,6 +401,11 @@ pub fn view_tab_height(compact: bool) -> f32 {
 ///
 /// [`control_style`]: crate::ui_controls::control_style
 fn view_tab_style(selected: bool) -> cosmic::theme::Button {
+    tab_style(selected, design::RADIUS_S)
+}
+
+/// [`view_tab_style`] at a given corner radius; a pill rounds fully.
+fn tab_style(selected: bool, radius: f32) -> cosmic::theme::Button {
     let appearance = move |focused: bool, theme: &cosmic::Theme| widget::button::Style {
         background: selected.then(|| iced::Background::Color(selected_fill(theme))),
         text_color: Some(if selected {
@@ -357,6 +419,7 @@ fn view_tab_style(selected: bool) -> cosmic::theme::Button {
         } else {
             iced::Color::TRANSPARENT
         },
+        border_radius: radius.into(),
         ..design::button_style()
     };
     cosmic::theme::Button::Custom {

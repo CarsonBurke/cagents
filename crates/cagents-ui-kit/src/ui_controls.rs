@@ -83,6 +83,6 @@ pub use reserved::reserved;
 pub use responsive::responsive;
 pub use shrinkable::shrinkable;
 pub use tabs::{
-    QUIET_TAB_UNDERLINE, QuietTab, TAB_END, TabEnd, ViewTab, nested_view_tabs, quiet_tab,
-    quiet_tab_with_end, view_tab_height, view_tabs,
+    PILL_TAB_HEIGHT, QUIET_TAB_UNDERLINE, QuietTab, TAB_END, TabEnd, ViewTab, nested_view_tabs,
+    pill_tabs, quiet_tab, quiet_tab_with_end, view_tab_height, view_tabs,
 };
