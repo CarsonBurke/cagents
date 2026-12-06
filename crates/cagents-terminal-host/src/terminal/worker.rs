@@ -3623,9 +3623,19 @@ struct Worker {
     agent_provider: Option<crate::agent::Provider>,
     agent_process: Option<AgentProcess>,
     display_title: String,
-    /// A shell's title as it last reported it. A change means a command
-    /// started or ended even while what shows stays the same.
+    /// The terminal's title as it last reported it, without an agent's
+    /// activity glyph. A change means a command started or ended, or an
+    /// agent renamed its work, even while what shows stays the same.
     reported_title: String,
+    /// What the provider calls the conversation of the agent running here,
+    /// which names an agent that sets no title of its own.
+    agent_conversation_title: Option<String>,
+    /// The activity the last title showed, so that only a change of it, not
+    /// each frame of a spinner, observes the foreground again.
+    title_activity: Option<crate::agent::Activity>,
+    /// The title the terminal held while an agent last ran. A shell that sets
+    /// none leaves it behind when the agent exits, and it is not the shell's.
+    agent_left_title: Option<String>,
     agent_exited: bool,
     exit_completion: Option<TerminalEvent>,
     pty_eof: bool,
@@ -4146,6 +4156,9 @@ impl Worker {
             agent_process: None,
             display_title: String::new(),
             reported_title: String::new(),
+            agent_conversation_title: None,
+            title_activity: None,
+            agent_left_title: None,
             agent_exited: false,
             exit_completion: None,
             pty_eof: false,
@@ -5040,13 +5053,16 @@ impl Worker {
                     .agent_activity
                     .lock()
                     .unwrap_or_else(|p| p.into_inner());
+                // A provider that names conversations apart from titles
+                // reports none for a new one, as after `/clear`.
+                let unnamed = activity.is_some()
+                    && title.is_none()
+                    && !titles_name_conversations(process.provider);
                 let unchanged = self.agent_process.as_ref() == Some(&*process)
                     && current_activity == proposed
+                    && !(unnamed && self.agent_conversation_title.is_some())
                     && title.as_ref().is_none_or(|title| {
-                        self.published
-                            .conversation_title
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
+                        self.agent_conversation_title
                             .as_deref()
                             .is_some_and(|current| current.chars().eq(title.chars().take(256)))
                     });
@@ -5077,8 +5093,16 @@ impl Worker {
                     None
                 };
                 self.set_agent_activity(activity);
-                if valid && let Some(title) = title {
-                    self.set_conversation_title(title);
+                if valid {
+                    let renamed = match title {
+                        Some(title) => self.set_conversation_title(title),
+                        None => unnamed && self.agent_conversation_title.take().is_some(),
+                    };
+                    if renamed {
+                        // An agent that sets no title of its own is named by
+                        // what its provider calls the conversation.
+                        self.publish_fallback_title();
+                    }
                 }
                 let _ = reply.send(
                     *self
@@ -5807,55 +5831,49 @@ impl Worker {
                     }
                 }
                 Effect::Title(title) => {
-                    let title = if self.agent_provider == Some(crate::agent::Provider::Codex) {
-                        crate::agent::codex_title_without_status(&title)
-                    } else {
-                        &title
+                    // Titles coalesce per drain; the terminal holds the newest.
+                    let raw = match self.terminal.title() {
+                        Ok(current) => current.to_owned(),
+                        Err(_) => title,
                     };
-                    let activity = self.agent_provider.and_then(|provider| {
+                    let provider = self.agent_provider;
+                    let title = if provider == Some(crate::agent::Provider::Codex) {
+                        crate::agent::codex_title_without_status(&raw)
+                    } else {
+                        &raw
+                    };
+                    let activity = provider.and_then(|provider| {
                         provider
                             .activity_from_title(title)
                             .map(|state| crate::agent::Activity { provider, state })
                     });
-                    // A shell's title that only says where it is gives way to
-                    // the foreground command's, as having no title does.
-                    let provider = self.agent_provider;
-                    let mut located = if provider.is_none() {
-                        self.foreground_title(Some(title))
-                    } else {
-                        None
+                    // What the title says apart from an agent's activity
+                    // glyph. A change means a command started or ended, or an
+                    // agent renamed its work, even while what shows stays
+                    // the same; a spinner's next frame is no change.
+                    let reported = match provider {
+                        Some(provider) => agent_own_title(provider, &raw),
+                        None => raw.clone(),
                     };
-                    let reported_changed = provider.is_none() && self.reported_title != title;
+                    let reported_changed = self.reported_title != reported;
                     if reported_changed {
-                        self.reported_title = title.to_owned();
+                        self.reported_title = reported;
                     }
-                    let display_changed = match agent_title_label(title, activity) {
-                        Some("") => self.display_title != "π",
-                        Some(label) => self.display_title.strip_prefix("π ") != Some(label),
-                        None => self.display_title != located.as_deref().unwrap_or(title),
-                    };
-                    let previous = *self
-                        .published
-                        .agent_activity
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner());
-                    if display_changed || activity != previous || reported_changed {
+                    // Only a change in what the title shows observes the
+                    // foreground again: comparing it with activity the host
+                    // reported instead walked /proc on every spinner frame
+                    // whenever the two disagreed.
+                    let activity_changed = self.title_activity != activity;
+                    self.title_activity = activity;
+                    if reported_changed || activity_changed {
                         self.refresh_resume_hint(true);
                     }
                     if reported_changed {
                         // A shell titles a command as it starts, which can be
-                        // before the command holds the foreground: look again
+                        // before the command holds the foreground, and an
+                        // agent's title can change as it exits: look again
                         // soon rather than at the settled interval.
                         self.foreground_poll = FOREGROUND_POLL_MIN;
-                    }
-                    if self.agent_provider != provider {
-                        // The observation found an agent arriving or leaving,
-                        // which decides whether this title is a location.
-                        located = if self.agent_provider.is_none() {
-                            self.foreground_title(Some(title))
-                        } else {
-                            None
-                        };
                     }
                     let observed = self.agent_provider.and_then(|provider| {
                         provider
@@ -5870,20 +5888,41 @@ impl Worker {
                                 .and(observed),
                         );
                     }
-                    if display_changed || observed != activity {
-                        if let Some(process) = &self.agent_process
-                            && let Some(name) = process
-                                .provider
-                                .conversation_title(title, &process.launch.working_directory)
-                        {
-                            self.set_conversation_title(name.into());
+                    // A title set once no agent runs is the shell's own,
+                    // even one the agent left that the shell sets again.
+                    let shell_titled =
+                        self.agent_provider.is_none() && self.agent_left_title.take().is_some();
+                    if reported_changed
+                        || observed != activity
+                        || self.agent_provider != provider
+                        || shell_titled
+                    {
+                        let named = self
+                            .agent_process
+                            .as_ref()
+                            .filter(|process| titles_name_conversations(process.provider))
+                            .map(|process| {
+                                let name = process
+                                    .provider
+                                    .conversation_title(title, &process.launch.working_directory)
+                                    .map(str::to_owned);
+                                // A placeholder after a name, as a new
+                                // conversation starts, names none; a bare
+                                // status keeps the name it qualifies.
+                                let placeholder = name.is_none()
+                                    && !agent_own_title(process.provider, &raw).is_empty();
+                                (name, placeholder)
+                            });
+                        match named {
+                            Some((Some(name), _)) => {
+                                self.set_conversation_title(name);
+                            }
+                            Some((None, true)) => self.agent_conversation_title = None,
+                            _ => {}
                         }
-                        let display =
-                            located.unwrap_or_else(|| canonical_agent_title(title, observed));
-                        if display != self.display_title {
-                            self.display_title = display.clone();
-                            self.emit(TerminalEvent::TitleChanged(display));
-                        }
+                        // The observation may have found an agent arriving
+                        // or leaving, which decides what the title names.
+                        self.publish_title(Some(&raw));
                     }
                 }
             }
@@ -5891,29 +5930,66 @@ impl Worker {
         self.reply_backpressured = false;
     }
 
-    /// OSC titles win, except a shell's own that only says where it is:
-    /// fish's default abbreviates the whole path, which reads as noise
-    /// beside the checkout every pane row already names. Shells that publish
-    /// no title, or only that one, still expose the foreground command
-    /// through the PTY owner's existing observation timer, which also
-    /// catches a change of directory.
+    /// Names the pane again from the title the terminal holds, for a change
+    /// in what decides it other than the title: the foreground command, its
+    /// directory, or the agent running there and what its provider calls it.
     fn publish_fallback_title(&mut self) {
-        let reported = self
-            .terminal
-            .title()
-            .ok()
-            .filter(|title| !title.trim().is_empty())
-            .map(str::to_owned);
-        if reported.is_some() && self.agent_provider.is_some() {
-            return;
+        let reported = self.terminal.title().ok().map(str::to_owned);
+        self.publish_title(reported.as_deref());
+    }
+
+    fn publish_title(&mut self, reported: Option<&str>) {
+        let reported = reported.filter(|title| !title.trim().is_empty());
+        if self.agent_provider.is_some() {
+            self.agent_left_title = reported.map(str::to_owned);
         }
-        let Some(title) = self.foreground_title(reported.as_deref()) else {
+        let Some(title) = self.composed_title(reported) else {
             return;
         };
         if title != self.display_title {
             self.display_title = title.clone();
             self.emit(TerminalEvent::TitleChanged(title));
         }
+    }
+
+    /// What the pane calls the terminal, given `reported`, the title it was
+    /// last set. OSC titles win, except a shell's own that only says where
+    /// it is: fish's default abbreviates the whole path, which reads as noise
+    /// beside the checkout every pane row already names. Shells that publish
+    /// no title, or only that one, are named by the foreground command,
+    /// "command · directory", which the PTY owner's observation timer keeps
+    /// current; so is one whose title an agent that exited left behind. An
+    /// agent is named by the title it set, without its activity glyph; one
+    /// that set none worth reading, as `agy` never does, by what its
+    /// provider calls the conversation, then by its own command, so the
+    /// shell's title from before it started does not outlive it.
+    fn composed_title(&self, reported: Option<&str>) -> Option<String> {
+        let Some(process) = &self.agent_process else {
+            let reported = reported.filter(|title| self.agent_left_title.as_deref() != Some(title));
+            return self
+                .foreground_title(reported)
+                .or_else(|| reported.map(str::to_owned));
+        };
+        let provider = process.provider;
+        let directory = &process.launch.working_directory;
+        let own = reported.map(|title| agent_own_title(provider, title));
+        if reported.is_some_and(|title| provider.terminal_title(title, directory).is_some()) {
+            return own;
+        }
+        if let Some(name) = &self.agent_conversation_title {
+            return Some(name.clone());
+        }
+        // Named for the agent rather than the foreground group's leader,
+        // which can be a wrapper such as `node`.
+        Some(
+            own.filter(|own| {
+                !own.is_empty() && !title_locates_only(own, directory, HOME_DIRECTORY.as_deref())
+            })
+            .unwrap_or_else(|| {
+                let command = provider.programs().next().unwrap_or(provider.label());
+                crate::names::process_title(command, directory)
+            }),
+        )
     }
 
     /// "command · directory" for the foreground group, unless `reported`,
@@ -6559,6 +6635,10 @@ impl Worker {
                 state: crate::agent::ActivityState::Unknown,
             }));
         }
+        if changed {
+            // A conversation's name belongs to the agent that reported it.
+            self.agent_conversation_title = None;
+        }
         self.agent_process = process.clone();
         let waiting_ended = self.prove_waiting_agent_exit();
         if changed {
@@ -6671,17 +6751,26 @@ impl Worker {
         self.published.set_agent_activity(activity);
     }
 
-    fn set_conversation_title(&self, title: String) {
+    /// Records what the provider calls the agent's conversation, and
+    /// whether that renamed it here; the caller names the pane again.
+    fn set_conversation_title(&mut self, title: String) -> bool {
         let title: String = title.chars().take(256).collect();
-        let mut current = self
-            .published
-            .conversation_title
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if current.as_ref() != Some(&title) {
-            *current = Some(title.clone());
-            self.emit(TerminalEvent::ConversationTitleChanged(title));
+        {
+            let mut current = self
+                .published
+                .conversation_title
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if current.as_ref() != Some(&title) {
+                *current = Some(title.clone());
+                self.emit(TerminalEvent::ConversationTitleChanged(title.clone()));
+            }
         }
+        if self.agent_conversation_title.as_ref() == Some(&title) {
+            return false;
+        }
+        self.agent_conversation_title = Some(title);
+        true
     }
 
     fn reply_pending(&self) -> bool {
@@ -7205,6 +7294,34 @@ fn path_names(path: &str, directory: &std::path::Path, home: Option<&std::path::
                         && !written.is_empty()
                         && name.starts_with(written))
             })
+}
+
+/// Whether `provider`'s terminal titles carry its conversation's name, which
+/// its titles then also clear, rather than its status reports.
+fn titles_name_conversations(provider: crate::agent::Provider) -> bool {
+    matches!(
+        provider,
+        crate::agent::Provider::Omp | crate::agent::Provider::Codex
+    )
+}
+
+/// The title an agent gave its terminal as its pane shows it: without the
+/// glyph or status that only animates its activity, which the pane's status
+/// icon shows, and OMP's as "π" and its label.
+fn agent_own_title(provider: crate::agent::Provider, title: &str) -> String {
+    match provider {
+        crate::agent::Provider::Omp => canonical_agent_title(
+            title,
+            provider
+                .activity_from_title(title)
+                .map(|state| crate::agent::Activity { provider, state }),
+        ),
+        crate::agent::Provider::Codex => {
+            crate::agent::without_activity_glyph(crate::agent::codex_title_without_status(title))
+                .to_owned()
+        }
+        _ => crate::agent::without_activity_glyph(title).to_owned(),
+    }
 }
 
 fn canonical_agent_title(title: &str, activity: Option<crate::agent::Activity>) -> String {

@@ -651,6 +651,111 @@ fn a_shell_location_title_gives_way_to_the_foreground_command() {
     assert_eq!(worker.display_title, fallback);
 }
 
+/// An agent recognized after the shell titled the pane takes the pane's
+/// title from then on: its own, without the glyph that animates its
+/// activity, or, while it sets none worth reading, what its provider calls
+/// its conversation, then its command. The shell's title from before it
+/// started does not outlive it (#6770).
+#[test]
+fn a_recognized_agent_replaces_the_shells_title() {
+    let directory = tempdir().unwrap();
+    let working = directory.path().canonicalize().unwrap().join("casmi");
+    std::fs::create_dir(&working).unwrap();
+    let executable = directory.path().join("claude");
+    agent_sleep_fixture(&executable);
+    let (mut worker, events) = capture_worker_for(LaunchRecipe {
+        unset_environment: Default::default(),
+        program: "/bin/sh".into(),
+        arguments: vec![
+            "-c".into(),
+            "printf ready; read line; exec \"$AGENT\" 10".into(),
+        ],
+        working_directory: working.clone(),
+        environment: BTreeMap::from([("AGENT".into(), executable.to_str().unwrap().into())]),
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut received = Vec::new();
+    while !received.ends_with(b"ready") {
+        match worker
+            .pty_rx
+            .recv_deadline(deadline)
+            .expect("the shell never reported readiness")
+        {
+            PtyMessage::Bytes(bytes) => received.extend(bytes),
+            other => panic!("the shell ended before reporting readiness: {other:?}"),
+        }
+    }
+    let titles = |events: &Receiver<TerminalEvent>| {
+        events
+            .try_iter()
+            .filter_map(|event| match event {
+                TerminalEvent::TitleChanged(title) => Some(title),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    // The shell's location title, which the agent never replaces.
+    worker.process_output(format!("\x1b]2;{}\x07", working.display()).into_bytes());
+    assert_eq!(worker.display_title, "sh · casmi");
+    worker.write_pty(b"start\n", "fixture input");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while worker.agent_process.is_none() {
+        worker.observe_foreground();
+        assert!(Instant::now() < deadline, "the agent was never recognized");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(worker.display_title, "claude · casmi");
+    let _ = titles(&events);
+
+    worker.process_output("\x1b]2;⠂ Offline-mode cleanup\x07".as_bytes().to_vec());
+    assert_eq!(titles(&events), ["Offline-mode cleanup"]);
+    // Its spinner's next frame renames nothing.
+    worker.process_output("\x1b]2;⠐ Offline-mode cleanup\x07".as_bytes().to_vec());
+    assert_eq!(titles(&events), Vec::<String>::new());
+    // A placeholder of its own gives way to its provider's name for it,
+    // until the provider reports a conversation with none, as after /clear.
+    worker.process_output("\x1b]2;✳ Claude Code\x07".as_bytes().to_vec());
+    assert_eq!(worker.display_title, "Claude Code");
+    let process = worker.agent_process.clone().unwrap();
+    let report = |worker: &mut Worker, title: Option<&str>| {
+        let (reply, result) = crossbeam_channel::bounded(1);
+        worker.handle_command(Command::ApplyAgentActivity {
+            process: Box::new(process.clone()),
+            activity: Some(crate::agent::Activity {
+                provider: crate::agent::Provider::Claude,
+                state: crate::agent::ActivityState::Idle,
+            }),
+            title: title.map(str::to_owned),
+            reply,
+            deadline: Instant::now() + Duration::from_secs(3),
+        });
+        result.recv().unwrap()
+    };
+    assert!(report(&mut worker, Some("Renew staging TLS")).is_some());
+    assert_eq!(worker.display_title, "Renew staging TLS");
+    worker.observe_foreground();
+    assert_eq!(worker.display_title, "Renew staging TLS");
+    // The shell's location title again is not the agent's.
+    worker.process_output(format!("\x1b]2;{}\x07", working.display()).into_bytes());
+    assert_eq!(worker.display_title, "Renew staging TLS");
+    report(&mut worker, None);
+    assert_eq!(worker.display_title, "claude · casmi");
+
+    // An agent that exits under a shell that sets no title leaves its own
+    // behind, which names the foreground command no longer.
+    worker.process_output("\x1b]2;⠂ Offline-mode cleanup\x07".as_bytes().to_vec());
+    assert_eq!(worker.display_title, "Offline-mode cleanup");
+    worker.adopt_agent_process(None);
+    worker.agent_provider = None;
+    worker.publish_fallback_title();
+    assert!(
+        worker.display_title.ends_with(" · casmi"),
+        "{}",
+        worker.display_title
+    );
+    worker.run();
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn fallback_process_title_tracks_foreground_process_directory() {

@@ -794,11 +794,7 @@ impl Provider {
         if matches!(self, Self::Omp | Self::Codex) {
             return self.conversation_title(title, cwd);
         }
-        let label = match title.trim_start().chars().next() {
-            Some(glyph) if is_activity_glyph(glyph) => &title.trim_start()[glyph.len_utf8()..],
-            _ => title,
-        }
-        .trim();
+        let label = without_activity_glyph(title);
         let command = label
             .split_whitespace()
             .next()
@@ -834,6 +830,18 @@ fn placeholder_title(label: &str, cwd: &std::path::Path) -> bool {
 /// agents put before their terminal title to show whether they are working.
 fn is_activity_glyph(glyph: char) -> bool {
     matches!(glyph, '\u{2800}'..='\u{28ff}' | '✳')
+}
+
+/// `title` without the glyph an agent leads it with to animate its activity,
+/// which a pane shows with its status icon instead, and without the spacing
+/// around what remains. A glyph is stripped only as the first character.
+pub fn without_activity_glyph(title: &str) -> &str {
+    let title = title.trim_start();
+    match title.chars().next() {
+        Some(glyph) if is_activity_glyph(glyph) => &title[glyph.len_utf8()..],
+        _ => title,
+    }
+    .trim()
 }
 
 /// Strip Codex's activity decoration from the conversation name. The app
