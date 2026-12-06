@@ -4281,12 +4281,7 @@ mod tests {
             Some(terminal),
             "an exact terminal without an observed exit still owns the conversation"
         );
-        let CardKind::Terminal(session) = &mut Arc::make_mut(&mut app.durable)
-            .cards
-            .last_mut()
-            .unwrap()
-            .kind
-        else {
+        let CardKind::Terminal(session) = &mut app.card_state_mut(terminal).unwrap().kind else {
             unreachable!();
         };
         session.continuity = TerminalContinuity::Exited {
