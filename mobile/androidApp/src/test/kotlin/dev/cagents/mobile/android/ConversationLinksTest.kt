@@ -4,6 +4,7 @@ import java.io.File
 import javax.xml.parsers.DocumentBuilderFactory
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import org.w3c.dom.Element
 
@@ -43,6 +44,8 @@ class ConversationLinksTest {
             (0 until list.length).map { list.item(it) as Element }.associateBy { it.getAttributeNS(android, "name") }
         }
         assertEquals("false", activities.getValue(".OpenConversationActivity").getAttributeNS(android, "exported"))
-        assertEquals("true", activities.getValue(".MainActivity").getAttributeNS(android, "exported"))
+        // The launcher is exported, so it mustn't act on a session it's handed.
+        val launcher = File("src/main/kotlin/dev/cagents/mobile/android/MainActivity.kt").readText()
+        assertFalse("EXTRA_SESSION" in launcher || "requestConversation" in launcher || "conversationLinks" in launcher)
     }
 }

@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -38,8 +39,11 @@ class ConversationLinks {
          */
         fun pendingIntent(context: Context, session: String): PendingIntent = PendingIntent.getActivity(
             context,
-            session.hashCode(),
-            Intent(context, OpenConversationActivity::class.java).putExtra(OpenConversationActivity.EXTRA_SESSION, session),
+            0,
+            Intent(context, OpenConversationActivity::class.java)
+                // Tells each session's PendingIntent apart, as extras don't.
+                .setData(Uri.fromParts("cagents-session", session, null))
+                .putExtra(OpenConversationActivity.EXTRA_SESSION, session),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
     }
