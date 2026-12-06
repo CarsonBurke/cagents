@@ -893,9 +893,9 @@ mod tests {
         assert!(!app.settings.show_mentioned_pull_requests);
         assert!(!app.tracks_mentions(chat));
         let unexpanded = |height: conversation::Height| height.content - height.expanded;
-        // Pull requests whose state is not read yet are named by their
-        // number alone, in one line.
-        let row = design::ROW_HEIGHT;
+        // Every row is one dense line, whether or not its pull request's
+        // state is read yet.
+        let row = design::DENSE_ROW_HEIGHT;
         let summary = app.work_summary(chat);
         assert_eq!((summary.count, summary.mentioned), (1, 0));
         assert_eq!(unexpanded(summary.height), row);
