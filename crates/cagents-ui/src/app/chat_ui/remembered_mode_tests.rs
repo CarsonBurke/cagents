@@ -319,3 +319,38 @@ fn explicit_chat_reselection_overrides_an_unobserved_peer_save() {
         assert!(app.pending_chat_preferences.is_empty());
     }
 }
+
+#[test]
+fn explicit_chat_reselection_does_not_repeat_an_unacknowledged_reset() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let provider = Provider::Claude;
+    app.settings
+        .set_chat_model_preference(provider, Some("previous-model".into()), None);
+    crate::settings::save(&path, &app.settings).unwrap();
+    app.settings_path = Some(path.clone());
+    app.settings_write_blocked = false;
+    app.settings_base = app.settings.clone();
+
+    app.settings = AppSettings::default();
+    drop(app.save_settings_task(true));
+    let reset = app.capture_settings_save().unwrap();
+    drop(app.remember_chat_model(provider, None, None));
+    let reselection = app.capture_settings_save().unwrap();
+    let reset = reset.run().unwrap();
+
+    let mut peer = reset.settings.clone();
+    peer.terminal_font_size = 22.0;
+    peer.set_chat_model_preference(provider, Some("peer-model".into()), None);
+    crate::settings::save_merged(&path, &reset.settings, &peer).unwrap();
+
+    // The writer acknowledged the reset before the event loop did.
+    let reselected = reselection.run().unwrap();
+    app.acknowledge_settings_save(reselected);
+    app.acknowledge_settings_save(reset);
+    let saved = crate::settings::load(&path).unwrap();
+    assert_eq!(saved.chat_model_preference(provider), None);
+    assert_eq!(saved.terminal_font_size, 22.0);
+    assert!(app.settings_reset_generation.is_none());
+}

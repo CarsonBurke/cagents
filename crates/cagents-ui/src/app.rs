@@ -3071,7 +3071,7 @@ struct SettingsSave {
     store: Option<Arc<crate::persistence::StateStore>>,
     lane: Arc<std::sync::Mutex<Option<SettingsSaved>>>,
     chat_preferences: HashMap<settings::ChatPreference, u64>,
-    reset: bool,
+    reset_generation: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -3098,11 +3098,14 @@ impl SettingsSave {
                 .save_window_view(&value)
                 .map_err(|error| error.to_string())?;
         }
-        if self.reset {
+        let already_saved = lane.as_ref().map_or(0, |saved| saved.generation);
+        if self
+            .reset_generation
+            .is_some_and(|generation| generation > already_saved)
+        {
             settings::save(&self.path, &self.desired)
         } else {
             let base = lane.as_ref().map_or(&self.base, |saved| &saved.settings);
-            let already_saved = lane.as_ref().map_or(0, |saved| saved.generation);
             let explicit =
                 self.chat_preferences
                     .into_iter()
@@ -15869,7 +15872,7 @@ impl Cagents {
             store: self.session.as_ref().map(SessionRuntime::operation_store),
             lane: Arc::clone(&self.settings_save_lane),
             chat_preferences: self.pending_chat_preferences.clone(),
-            reset: self.settings_reset_generation.is_some(),
+            reset_generation: self.settings_reset_generation,
         })
     }
 
