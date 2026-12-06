@@ -407,6 +407,8 @@ enum NoticeKey {
     ChannelDelete(crate::model::ChannelId),
     /// Opening this device file in this computer's app.
     DeviceFileOpen(uuid::Uuid),
+    /// Reviewing a merged checkout before removing it.
+    MergedWorktree(crate::model::WorktreeId),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -418,6 +420,7 @@ struct TransientNotice {
     /// bug report or a search; drawn beneath the message.
     details: Option<String>,
     key: Option<NoticeKey>,
+    merged_worktree_fingerprint: Option<String>,
     /// Whether this is the only answer to something the reader asked for. The
     /// daemon's health banner stands in for reports nobody asked for, but it
     /// can't say that this request failed, and goes once the daemon answers.
@@ -749,6 +752,7 @@ impl TransientNotice {
             message: message.into(),
             details: None,
             key: None,
+            merged_worktree_fingerprint: None,
             answers_request: false,
         }
     }
@@ -785,6 +789,13 @@ impl TransientNotice {
     fn with_key(mut self, key: NoticeKey) -> Self {
         self.key = Some(key);
         self
+    }
+
+    fn merged_worktree_acknowledgement(&self) -> Option<(crate::model::WorktreeId, &str)> {
+        let Some(NoticeKey::MergedWorktree(worktree)) = self.key else {
+            return None;
+        };
+        Some((worktree, self.merged_worktree_fingerprint.as_deref()?))
     }
 
     fn with_details(mut self, details: impl Into<String>) -> Self {
@@ -3076,6 +3087,8 @@ struct WindowView {
     settings_category: Option<SettingsCategory>,
     #[serde(default)]
     settings_search: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    acknowledged_merged_worktree_notices: BTreeMap<crate::model::WorktreeId, String>,
 }
 
 /// Captured on the event loop; all storage work runs on the blocking pool.
@@ -5597,6 +5610,9 @@ impl Cagents {
         if let Some(view) = &view {
             self.worktree_offsets.clone_from(&view.worktree_offsets);
             self.channel_offsets.clone_from(&view.channel_offsets);
+            self.project_ui
+                .acknowledged_merged_worktree_notices
+                .clone_from(&view.acknowledged_merged_worktree_notices);
         }
         let saved_scope = (
             self.durable.active_worktree.clone(),
@@ -16028,6 +16044,10 @@ impl Cagents {
             channel_offsets: self.channel_offsets.clone(),
             settings_category: Some(self.settings_category),
             settings_search: self.settings_search.clone(),
+            acknowledged_merged_worktree_notices: self
+                .project_ui
+                .acknowledged_merged_worktree_notices
+                .clone(),
         };
         if let Some(channel) = self.durable.active_channel {
             view.channel_offsets
@@ -21036,18 +21056,24 @@ impl Cagents {
                 }
                 Task::none()
             }
-            Message::DismissStatus | Message::DismissAllNotices => {
+            message @ (Message::DismissStatus | Message::DismissAllNotices) => {
+                let saved = if matches!(message, Message::DismissAllNotices) {
+                    self.acknowledge_merged_worktree_notices(None)
+                } else {
+                    Task::none()
+                };
                 self.status = None;
                 self.notices.clear();
                 // An update or save-health notice can keep the popup open
                 // after the Dismiss all control that held focus is gone.
                 let reconciled = self.reconcile_notice_popup();
-                Task::batch([reconciled, self.refocus_notices()])
+                Task::batch([saved, reconciled, self.refocus_notices()])
             }
             Message::DismissNotice(id) => {
+                let saved = self.acknowledge_merged_worktree_notices(Some(id));
                 self.notices.dismiss(id);
                 let reconciled = self.reconcile_notice_popup();
-                Task::batch([reconciled, self.refocus_notices()])
+                Task::batch([saved, reconciled, self.refocus_notices()])
             }
             Message::ExpireNotices => {
                 // Nothing is due while the countdown is paused, which also
