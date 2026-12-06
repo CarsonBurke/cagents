@@ -10,9 +10,11 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -66,6 +68,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -204,9 +207,16 @@ fun DecisionSheet(
     val request = state.current(requests) ?: return
     val decision = remember(request, directory) { Decision(request, directory) }
     val screen = LocalConfiguration.current.screenHeightDp.dp
+    val keyboard = with(LocalDensity.current) { WindowInsets.ime.getBottom(this).toDp() }
     // A small phone gives the request most of the screen; a large one keeps
-    // the conversation in view above it.
-    val bodyLimit = if (screen < 700.dp) screen * 0.5f else screen * 0.42f
+    // the conversation in view above it. While typing an answer or a note,
+    // the request scrolls in what the keyboard leaves, so the field, the
+    // button that sends it and the conversation's title all stay in view.
+    val bodyLimit = when {
+        keyboard > 0.dp -> ((screen - keyboard) * 0.3f).coerceAtLeast(96.dp)
+        screen < 700.dp -> screen * 0.5f
+        else -> screen * 0.42f
+    }
 
     if (state.expanded) {
         Dialog(
