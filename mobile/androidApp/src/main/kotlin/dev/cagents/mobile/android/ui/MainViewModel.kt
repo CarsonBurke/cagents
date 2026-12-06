@@ -16,6 +16,7 @@ import dev.cagents.mobile.protocol.ErrorCode
 import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.FieldAnswer
 import dev.cagents.mobile.protocol.SendMode
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -138,6 +139,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val old = graph.settings.settings.value
         graph.settings.save(new)
         val changed = !old.sameComputer(graph.settings.settings.value)
+        // Drafts were written to the old computer's conversations.
+        if (changed) graph.drafts.clear()
         // Closing the old connection may wait on the network.
         viewModelScope.launch(Dispatchers.Default) { controller.restart(computerChanged = changed) }
     }
@@ -183,6 +186,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun send(session: String, text: String, mode: SendMode, image: ImageAttachment?, done: (Boolean) -> Unit) =
         act(onSuccess = { done(true) }, onFailure = { done(false) }) { controller.send(session, text, mode, image) }
 
+    /** Where drafts are kept: for each conversation of each computer, in order, outliving screens. */
+    val drafts get() = graph.drafts
+
     suspend fun readDetail(request: Call.ReadDetail) = controller.readDetail(request)
 
 
@@ -200,21 +206,30 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         onFailure: () -> Unit = {},
         block: suspend () -> Unit,
     ) = viewModelScope.launch {
-        try {
+        // What went wrong, said once the caller knows; null when it worked.
+        val failure: String? = try {
             block()
-            onSuccess()
+            null
         } catch (e: RequestFailed) {
-            onFailure()
-            _messages.send(
-                if (e.code == ErrorCode.UnknownOp) {
-                    "The computer's cagents can't do this yet. Update cagents there."
-                } else {
-                    e.message ?: "The computer refused."
-                },
-            )
+            if (e.code == ErrorCode.UnknownOp) {
+                "The computer's cagents can't do this yet. Update cagents there."
+            } else {
+                e.message ?: "The computer refused."
+            }
         } catch (e: ConnectionLost) {
+            "Not connected to the computer. Try again once it reconnects."
+        } catch (e: CancellationException) {
             onFailure()
-            _messages.send("Not connected to the computer. Try again once it reconnects.")
+            throw e
+        } catch (e: Exception) {
+            e.message ?: "That didn't work."
+        }
+        // Outside the try, so one never reports both outcomes.
+        if (failure == null) {
+            onSuccess()
+        } else {
+            onFailure()
+            _messages.send(failure)
         }
     }
 }

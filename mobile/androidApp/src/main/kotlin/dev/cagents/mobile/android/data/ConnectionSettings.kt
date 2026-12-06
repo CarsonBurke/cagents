@@ -40,8 +40,10 @@ data class ConnectionSettings(
      * sends belongs to both. Trying the same addresses in another order,
      * or renaming it, doesn't make it another computer.
      */
-    fun sameComputer(other: ConnectionSettings): Boolean =
-        hostKeyIds.toSet() == other.hostKeyIds.toSet() && user == other.user && command == other.command
+    fun sameComputer(other: ConnectionSettings): Boolean = computer == other.computer
+
+    /** Which computer and account these settings reach, whatever order its addresses are in. */
+    val computer: String get() = (hostKeyIds.distinct().sorted() + user + command).joinToString("\u0000")
 
     companion object {
         const val DEFAULT_COMMAND = "cagents daemon bridge --mobile"

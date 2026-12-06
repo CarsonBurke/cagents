@@ -10,6 +10,8 @@ import android.util.Log
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
+import dev.cagents.mobile.android.data.DraftStore
+import dev.cagents.mobile.android.data.Drafts
 import dev.cagents.mobile.android.data.SettingsStore
 import dev.cagents.mobile.android.ssh.HostKeyStore
 import dev.cagents.mobile.android.ssh.Pairing
@@ -54,6 +56,9 @@ class AppGraph(private val app: Application) {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     val settings = SettingsStore(app)
     val hostKeys = HostKeyStore(app)
+    val drafts = Drafts(DraftStore(File(app.filesDir, "drafts")), scope, current = { settings.settings.value.computer }) {
+        Log.w("cagents", "Couldn't keep a draft", it)
+    }
     val controller = RemoteController(
         scope = scope,
         transport = SshBridgeTransport(
