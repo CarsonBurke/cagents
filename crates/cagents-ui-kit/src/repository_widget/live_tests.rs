@@ -26,9 +26,13 @@ async fn opened(root: &Path, path: &str) -> (CardId, RepositoryRuntime) {
     });
     let task = runtime.open_file(card, path.into());
     settle(&mut runtime, task).await;
-    assert!(
-        runtime.document_watch.as_ref().unwrap().error().is_none(),
-        "native watch must be active"
+    let watch = runtime.document_watch.as_ref().expect("document watch");
+    assert_eq!(
+        watch.error(),
+        None,
+        "native watch must be active for {} at revision {}",
+        root.join(path).display(),
+        watch.revision()
     );
     (card, runtime)
 }
@@ -867,6 +871,80 @@ fn native_watch_count_observes_acknowledged_removal() {
     barrier.arm(Vec::new());
     assert_eq!(native_watch_count(root.path()), 0);
 }
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn losing_a_native_descendant_watch_keeps_a_sibling_document_armed() {
+    use notify::{Config, ErrorKind, EventKindMask, RecursiveMode, Watcher};
+
+    if test_support::isolated_test(
+        "repository_widget::live_tests::losing_a_native_descendant_watch_keeps_a_sibling_document_armed",
+    ) {
+        return;
+    }
+
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let outer = root.join("moved");
+    let nested = outer.join("nested");
+    let sibling = root.join("sibling");
+    for directory in [&nested, &sibling] {
+        std::fs::create_dir_all(directory).unwrap();
+        std::fs::write(directory.join("live.txt"), "before").unwrap();
+    }
+
+    let affected = DocumentWatch::new();
+    affected.arm(vec![nested.join("live.txt")]);
+    assert_eq!(affected.error(), None);
+    let healthy = DocumentWatch::new();
+    let healthy_file = sibling.join("live.txt");
+    healthy.arm(vec![healthy_file.clone()]);
+    let healthy_revision = healthy.revision();
+    assert_eq!(healthy.error(), None);
+    assert_eq!(native_watch_count(&sibling), 1);
+
+    // Both subscriptions use the same native path service. The document
+    // callback queues the fault before the later observer sees that same loss.
+    let (receipt, observed) = async_channel::bounded(1);
+    let lost = nested.clone();
+    let mut observer = cagents::path_watch::PathWatcher::new(
+        move |notification: notify::Result<notify::Event>| {
+            if let Err(error) = notification
+                && matches!(error.kind, ErrorKind::WatchNotFound)
+                && error.paths.as_slice() == std::slice::from_ref(&lost)
+            {
+                let _ = receipt.try_send(());
+            }
+        },
+        Config::default().with_event_kinds(EventKindMask::CORE),
+    )
+    .unwrap();
+    observer
+        .watch(&nested, RecursiveMode::NonRecursive)
+        .unwrap();
+
+    std::fs::rename(&outer, root.join("renamed")).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), observed.recv())
+        .await
+        .expect("native watcher did not report the descendant loss")
+        .unwrap();
+
+    // Inspection waits for the queued loss without rearming either document.
+    assert_eq!(native_watch_count(&sibling), 1);
+    affected
+        .receiver()
+        .try_recv()
+        .expect("the affected document must reconcile");
+    assert_eq!(healthy.error(), None);
+    assert_eq!(healthy.revision(), healthy_revision);
+    assert!(healthy.receiver().try_recv().is_err());
+
+    std::fs::write(&healthy_file, "after").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), healthy.receiver().recv())
+        .await
+        .expect("the sibling's real watch stopped delivering after the move")
+        .unwrap();
+}
+
 #[tokio::test]
 async fn native_rapid_parent_recreation_and_atomic_write_bursts_converge() {
     let root = tempfile::tempdir().unwrap();
