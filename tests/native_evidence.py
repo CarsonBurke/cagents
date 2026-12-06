@@ -802,6 +802,73 @@ class Evidence(unittest.TestCase):
         self.assertIn("has no cagentsd", result.stderr)
         self.assertIn("has not been built", self.run_tool("start", "after", check=False).stderr)
 
+    def test_another_evidence_tasks_exact_build_can_be_copied_and_started(self) -> None:
+        checkout = self.built()
+        producer = self.task / "target-after" / "dev-runtime"
+        consumer = self.task.parent / "reuse"
+        cargo_log = (self.logs / "cargo").read_text()
+        original = {name: (producer / name).read_bytes()
+                    for name in ("cagents", "cagentsd", "cagents-ui")}
+
+        self.run_tool("--task", str(consumer), "build", "after", str(checkout),
+                      "--executables", str(producer))
+        for name, content in original.items():
+            self.assertEqual((producer / name).read_bytes(), content)
+            self.assertEqual((consumer / "target-after" / "dev-runtime" / name).read_bytes(), content)
+        try:
+            self.run_tool("--task", str(consumer), "start", "after")
+            self.assertTrue((self.logs / "ui-ran").exists())
+            self.assertEqual((self.logs / "cargo").read_text(), cargo_log)
+        finally:
+            self.run_tool("--task", str(consumer), "stop", check=False)
+
+    def test_reuse_refuses_a_different_source_state_or_an_incomplete_build(self) -> None:
+        checkout = self.built()
+        producer = self.task / "target-after" / "dev-runtime"
+        request = ("build", "before", str(checkout), "--executables", str(producer))
+        other = self.checkout("other")
+        refused = self.run_tool("build", "before", str(other), "--executables", str(producer), check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("different checkout state", refused.stderr)
+
+        changed = checkout / "Cargo.lock"
+        changed_text = changed.read_text()
+        changed.write_text(changed_text + "# different checkout state\n")
+        refused = self.run_tool(*request, check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("different checkout state", refused.stderr)
+        changed.write_text(changed_text)
+
+        (producer / "cagentsd").unlink()
+        refused = self.run_tool(*request, check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("has no cagentsd", refused.stderr)
+        self.assertFalse((self.task / "target-before" / "evidence-source").exists())
+        self.assertTrue((producer / "cagents").is_file())
+
+    def test_reuse_refuses_a_producer_that_rebuilds_during_the_copy(self) -> None:
+        checkout = self.built()
+        producer = self.task / "target-after"
+        record = producer / "evidence-source"
+        write_executable(
+            self.bin / "cp",
+            """
+            #!/bin/bash
+            if [[ ${STUB_BUILD_RECORD:-} && $* == *"${STUB_BUILD_RECORD%/evidence-source}/dev-runtime/cagents-ui"* ]]; then
+                /bin/cp -- "$STUB_BUILD_RECORD" "$STUB_BUILD_RECORD.new"
+                mv -f -- "$STUB_BUILD_RECORD.new" "$STUB_BUILD_RECORD"
+            fi
+            exec /bin/cp "$@"
+            """,
+            self.logs,
+        )
+        refused = self.run_tool("build", "before", str(checkout), "--executables",
+                                str(producer / "dev-runtime"), check=False,
+                                extra={"STUB_BUILD_RECORD": str(record)})
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("changed during copy", refused.stderr)
+        self.assertFalse((self.task / "target-before" / "evidence-source").exists())
+
     def test_a_running_side_cannot_be_rebuilt_under_its_evidence(self) -> None:
         checkout = self.built()
         self.run_tool("start", "after")

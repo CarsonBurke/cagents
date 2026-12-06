@@ -53,8 +53,9 @@ both use the same fixture data and selected providers.
                   the build host's shared slots, and keep them in the side's
                   target. A clean checkout of a main commit that
                   scripts/main-build-sentinel built takes its executables
-                  instead, without compiling. --executables moves those in DIR,
-                  built elsewhere from exactly this checkout, into the target.
+                  instead, without compiling. --executables copies an exact
+                  browserless build from another side's dev-runtime directory,
+                  or moves the executables from an external staging directory.
                   --integrated builds the UI with the embedded browser instead,
                   always in a slot, and the side's sessions run the runner
                   without --browserless. --cef also builds the CEF browser
@@ -381,34 +382,60 @@ main_build_of() {
     printf '%s\n' "$directory"
 }
 
-# Puts executables built elsewhere from CHECKOUT in the side's target, as a
-# build there would have: copied from main's prebuilt ones, which stay, or
-# moved from a directory given to build. Either holds an arguments file, what
-# build_arguments printed where they were built.
+# Copies a completed build from main or another evidence target, or moves
+# executables from an external staging directory.
 take_built() {
     local side=$1 checkout=$2 from=$3 how=$4 zig=$5 cargo_bin=$6 target revision executable
+    local producer producer_guard producer_record record_guard
+    local -a recorded executables
     target=$(target_of "$side")
+    revision=$(source_state "$checkout")
+    if [ "$how" = reuse ]; then
+        producer=${from%/dev-runtime}
+        [ "$producer" != "$(realpath -m -- "$target")" ] ||
+            die 'choose a different native-evidence side to copy executables from'
+        # The directory descriptor keeps the pruner away. Pin the completed
+        # record too: a rebuild removes it before replacing any executable.
+        exec {producer_guard}<"$producer"
+        producer_record=$producer/evidence-source
+        [ -f "$producer_record" ] || die "$producer has no completed native-evidence build"
+        exec {record_guard}<"$producer_record" || die "$producer has no completed native-evidence build"
+        mapfile -t recorded <&"$record_guard"
+        [ "${recorded[3]-}"$'\n'"${recorded[4]-}" = "$revision" ] ||
+            die "the native-evidence build at $producer is for a different checkout state"
+        [ "${recorded[5]-lane browserless}" = 'lane browserless' ] ||
+            die "the native-evidence build at $producer is not browserless"
+    else
+        [ "$(cat -- "$from/arguments" 2>/dev/null)" = "$(build_arguments browserless "$checkout")" ] ||
+            die "$from was not built as this native-evidence builds; build it again"
+        # Main's are of one commit, which the checkout must still be at.
+        [ "$how" != copy ] || [ "$(main_build_of "$checkout")" = "$from" ] ||
+            die "$checkout changed while its executables were taken; build it again"
+    fi
+    mapfile -t executables < <(built_executables "$checkout")
+    for executable in "${executables[@]}"; do
+        [ -f "$from/$executable" ] && [ -x "$from/$executable" ] ||
+            die "$from has no $executable; build it again"
+    done
     mkdir -p -- "$target/dev-runtime" || die "could not create $target"
     exec 8<"$target"
     rm -f -- "$target/evidence-source"
-    revision=$(source_state "$checkout")
-    [ "$(cat -- "$from/arguments" 2>/dev/null)" = "$(build_arguments browserless "$checkout")" ] ||
-        die "$from was not built as this native-evidence builds; build it again"
-    # Main's are of one commit, which the checkout must still be at.
-    [ "$how" != copy ] || [ "$(main_build_of "$checkout")" = "$from" ] ||
-        die "$checkout changed while its executables were taken; build it again"
-    while IFS= read -r executable; do
-        [ -f "$from/$executable" ] && [ -x "$from/$executable" ] ||
-            die "$from has no $executable; build it again"
-        if [ "$how" = copy ]; then
+    for executable in "${executables[@]}"; do
+        if [ "$how" = move ]; then
+            mv -f -- "$from/$executable" "$target/dev-runtime/$executable" ||
+                die "could not move $from/$executable into $target"
+        else
             cp --reflink=auto -- "$from/$executable" "$target/dev-runtime/.$executable.new" &&
                 mv -f -- "$target/dev-runtime/.$executable.new" "$target/dev-runtime/$executable" ||
                 die "could not copy $from/$executable into $target"
-        else
-            mv -f -- "$from/$executable" "$target/dev-runtime/$executable" ||
-                die "could not move $from/$executable into $target"
         fi
-    done < <(built_executables "$checkout")
+    done
+    if [ "$how" = reuse ]; then
+        [ "$producer_record" -ef "/proc/self/fd/$record_guard" ] ||
+            die "the native-evidence build at $producer changed during copy; try again"
+        touch -- "$producer/.native-evidence-used" 2>/dev/null || :
+        exec {record_guard}<&- {producer_guard}<&-
+    fi
     [ "$(source_state "$checkout")" = "$revision" ] ||
         die "$checkout changed while its executables were taken; build it again"
     {
@@ -469,9 +496,16 @@ cmd_build() {
     # below starts the pruner.
     mark_used
     if [ -n "$executables" ]; then
-        take_built "$side" "$checkout" "$executables" move "$zig" "${cargo_path%/*}"
-        rm -f -- "$executables/arguments"
-        rmdir -- "$executables" 2>/dev/null || :
+        executables=$(realpath -e -- "$executables") || die 'cannot locate the executables directory'
+        local producer=${executables%/dev-runtime}
+        if [[ $executables == */dev-runtime && ${producer##*/} =~ ^target-(before|after)$ &&
+            -f ${producer%/*}/.native-evidence ]]; then
+            take_built "$side" "$checkout" "$executables" reuse "$zig" "${cargo_path%/*}"
+        else
+            take_built "$side" "$checkout" "$executables" move "$zig" "${cargo_path%/*}"
+            rm -f -- "$executables/arguments"
+            rmdir -- "$executables" 2>/dev/null || :
+        fi
         printf 'took %s at %s from %s\n' "$side" "$(git -C "$checkout" rev-parse HEAD)" "$executables"
         return
     fi
