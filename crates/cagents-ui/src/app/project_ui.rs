@@ -4576,7 +4576,7 @@ pub(in crate::app) mod tests {
             let channel = ChannelId::new();
             Arc::make_mut(&mut app.durable)
                 .channels
-                .push(ProjectChannel {
+                .push(crate::model::ProjectChannel {
                     id: channel,
                     project_id: project,
                     title: "Investigation".into(),

@@ -1036,8 +1036,10 @@ mod tests {
             CardKind::Terminal(session) => session.clone(),
             _ => unreachable!(),
         };
-        Arc::make_mut(&mut app.durable).cards[1].kind = CardKind::Terminal(original.clone());
-        app.shared_views.defaults.insert(card, original);
+        Arc::make_mut(&mut app.durable).cards[1].kind = CardKind::Terminal(original);
+        app.shared_views
+            .defaults
+            .insert(card, TerminalStartIntent::Background);
         assert!(app.refused_terminal_recovery_target().is_none());
         drop(app.update_session_recovery(open(&app, card)));
         assert!(!app.modal_is_open());
