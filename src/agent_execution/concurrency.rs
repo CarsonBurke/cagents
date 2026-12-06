@@ -7,7 +7,7 @@
 //! reads the counts and holders back out of it, so a client reports them
 //! without a protocol change.
 
-use std::{fmt, str::FromStr};
+use std::{fmt, io, path::Path, str::FromStr};
 
 use serde::{Deserialize, Serialize};
 
@@ -240,6 +240,7 @@ impl LimitReached {
 /// The limits' file, in the configuration directory. Absent keys keep their
 /// defaults.
 pub const FILE_NAME: &str = "agent-concurrency.toml";
+const LOCK_NAME: &str = "agent-concurrency.toml.lock";
 const MAX_FILE_BYTES: u64 = 1024;
 
 #[derive(Default, Serialize, Deserialize)]
@@ -268,16 +269,20 @@ pub fn path() -> std::io::Result<std::path::PathBuf> {
 }
 
 /// The limits configured in `directory`, or the defaults when it has no file.
-pub fn load_from(directory: &std::path::Path) -> std::io::Result<Limits> {
-    use crate::fs_safety::{self, Root};
-    use std::io;
+pub fn load_from(directory: &Path) -> io::Result<Limits> {
+    use crate::fs_safety::Root;
     crate::secure_file::reject_symlink_components(directory)?;
     let root = match Root::open(directory) {
         Ok(root) => root,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Limits::default()),
         Err(error) => return Err(error),
     };
-    let mut file = match fs_safety::open_beneath(&root, std::path::Path::new(FILE_NAME)) {
+    load_in(&root)
+}
+
+fn load_in(root: &crate::fs_safety::Root) -> io::Result<Limits> {
+    use crate::fs_safety;
+    let mut file = match fs_safety::open_beneath(root, Path::new(FILE_NAME)) {
         Ok(file) => file,
         Err(error) if error.is_not_found() => return Ok(Limits::default()),
         Err(error) => return Err(io::Error::other(error)),
@@ -307,35 +312,93 @@ pub fn load() -> std::io::Result<Limits> {
     load_from(&directory()?)
 }
 
-/// Replaces the limits configured in `directory` with `limits`, atomically.
-/// A daemon reading them takes the new limits at its next submission.
-pub fn save_to(directory: &std::path::Path, limits: Limits) -> std::io::Result<()> {
-    use crate::fs_safety::{self, Root};
-    use std::io::{self, Write};
-    let limits = limits
-        .validate()
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    crate::secure_file::prepare_private_directory(directory)?;
-    let root = Root::open(directory)?;
+fn save_in(root: &crate::fs_safety::Root, limits: Limits) -> io::Result<()> {
+    use crate::fs_safety;
+    use io::Write as _;
     let document = toml::to_string(&Configuration {
         per_caller: Some(limits.per_caller),
         total: Some(limits.total),
     })
     .map_err(io::Error::other)?;
-    let (mut file, name) =
-        fs_safety::create_temporary_in(&root, 0o600).map_err(io::Error::other)?;
+    let (mut file, name) = fs_safety::create_temporary_in(root, 0o600).map_err(io::Error::other)?;
     let result = (|| {
         file.write_all(document.as_bytes())?;
         file.sync_all()?;
-        fs_safety::rename_within(&root, &name, FILE_NAME.as_ref()).map_err(io::Error::other)?;
+        fs_safety::rename_within(root, &name, FILE_NAME.as_ref()).map_err(io::Error::other)?;
         // The rename took effect; a failed directory sync risks only a crash.
-        let _ = fs_safety::sync_directory(&root);
+        let _ = fs_safety::sync_directory(root);
         Ok(())
     })();
     if result.is_err() {
-        let _ = fs_safety::unlink_within(&root, &name);
+        let _ = fs_safety::unlink_within(root, &name);
     }
     result
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum UpdateError {
+    #[error(transparent)]
+    Read(io::Error),
+    #[error("{0}")]
+    Invalid(String),
+    #[error(transparent)]
+    Write(io::Error),
+}
+
+fn update_in(
+    directory: &Path,
+    per_caller: Option<usize>,
+    total: Option<usize>,
+) -> Result<Limits, UpdateError> {
+    use crate::{fs_safety, instance, secure_file};
+
+    if per_caller.is_none() && total.is_none() {
+        return load_from(directory).map_err(UpdateError::Read);
+    }
+    // A complete replacement can repair a file whose contents are invalid.
+    let replacement = per_caller
+        .zip(total)
+        .map(|(per_caller, total)| Limits { per_caller, total }.validate())
+        .transpose()
+        .map_err(UpdateError::Invalid)?;
+    secure_file::prepare_private_directory(directory).map_err(UpdateError::Write)?;
+    let root = fs_safety::Root::open(directory).map_err(UpdateError::Write)?;
+    let lock = fs_safety::open_or_create_within(&root, LOCK_NAME.as_ref(), 0o600)
+        .map_err(|error| UpdateError::Write(io::Error::other(error)))?;
+    secure_file::validate_private_open_file(&directory.join(LOCK_NAME), &lock)
+        .map_err(UpdateError::Write)?;
+    // The lock lives next to the file so it survives the atomic replacement.
+    let _lock = instance::owned_file_lock(lock, libc::LOCK_EX).map_err(UpdateError::Write)?;
+    let limits = match replacement {
+        Some(limits) => limits,
+        None => {
+            let current = load_in(&root).map_err(UpdateError::Read)?;
+            Limits {
+                per_caller: per_caller.unwrap_or(current.per_caller),
+                total: total.unwrap_or(current.total),
+            }
+            .validate()
+            .map_err(UpdateError::Invalid)?
+        }
+    };
+    save_in(&root, limits).map_err(UpdateError::Write)?;
+    Ok(limits)
+}
+
+/// Changes the named limits using the most recent settings available under the
+/// writer lock. A daemon takes the result at its next submission.
+pub fn update(per_caller: Option<usize>, total: Option<usize>) -> Result<Limits, UpdateError> {
+    update_in(&directory().map_err(UpdateError::Write)?, per_caller, total)
+}
+
+/// Replaces the limits configured in `directory` with `limits`, atomically.
+pub fn save_to(directory: &Path, limits: Limits) -> io::Result<()> {
+    update_in(directory, Some(limits.per_caller), Some(limits.total))
+        .map(drop)
+        .map_err(|error| match error {
+            UpdateError::Read(error) | UpdateError::Write(error) => error,
+            UpdateError::Invalid(error) => io::Error::new(io::ErrorKind::InvalidInput, error),
+        })
 }
 
 /// Replaces this installation's configured limits.
@@ -557,7 +620,66 @@ mod tests {
         for text in ["total = 0", "per_caller = '8'", "total = 40\nunknown = 1"] {
             std::fs::write(directory.join(FILE_NAME), text).unwrap();
             assert!(load_from(&directory).is_err(), "{text}");
+            assert!(matches!(
+                update_in(&directory, Some(chosen.per_caller), None),
+                Err(UpdateError::Read(_))
+            ));
+            assert_eq!(
+                std::fs::read_to_string(directory.join(FILE_NAME)).unwrap(),
+                text
+            );
         }
+        assert_eq!(
+            update_in(&directory, Some(chosen.per_caller), Some(chosen.total)).unwrap(),
+            chosen
+        );
+        assert_eq!(load_from(&directory).unwrap(), chosen);
+    }
+
+    #[test]
+    fn concurrent_partial_limit_changes_preserve_both_values() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path();
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let caller = scope.spawn(|| {
+                start.wait();
+                update_in(directory, Some(12), None).unwrap();
+            });
+            start.wait();
+            update_in(directory, None, Some(64)).unwrap();
+            caller.join().unwrap();
+        });
+        assert_eq!(
+            load_from(directory).unwrap(),
+            Limits {
+                per_caller: 12,
+                total: 64,
+            }
+        );
+    }
+
+    #[test]
+    fn an_update_refuses_a_multiply_linked_lock_without_changing_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("config");
+        crate::secure_file::prepare_private_directory(&directory).unwrap();
+        let target = temp.path().join("fixture-file");
+        std::fs::write(&target, "unrelated file").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::hard_link(&target, directory.join(LOCK_NAME)).unwrap();
+
+        assert!(matches!(
+            update_in(&directory, Some(12), None),
+            Err(UpdateError::Write(error)) if error.kind() == io::ErrorKind::PermissionDenied
+        ));
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert!(!directory.join(FILE_NAME).exists());
     }
 
     #[cfg(feature = "host")]
