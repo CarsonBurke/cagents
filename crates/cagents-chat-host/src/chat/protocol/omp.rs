@@ -1822,6 +1822,13 @@ impl Adapter for Omp {
             .insert(0, RunActivity::Started { key }.event(run));
         Ok(step)
     }
+    fn execution_without_usage_at_exit(&self) -> Option<crate::model::RunId> {
+        self.execution
+            .as_ref()
+            .filter(|execution| !execution.capturing() && !execution.settled())
+            .map(|execution| execution.run)
+    }
+
     fn initialize(&mut self) -> Result<Step, String> {
         Ok(Step::default())
     }

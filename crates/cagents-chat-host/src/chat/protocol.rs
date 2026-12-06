@@ -865,6 +865,12 @@ pub trait Adapter: Send {
     ) -> Result<Step, String> {
         Err("This provider transport does not support correlated agent runs".into())
     }
+    /// A managed run still awaiting evidence that it owns the provider's turn.
+    /// Its exit receipt must omit the conversation's usage.
+    fn execution_without_usage_at_exit(&self) -> Option<crate::model::RunId> {
+        None
+    }
+
     fn receive(&mut self, frame: Value) -> Result<Step, String>;
     /// The decoded frame settled its parent and reserved a queued successor.
     /// The actor applies all of that frame's events before preparing the next

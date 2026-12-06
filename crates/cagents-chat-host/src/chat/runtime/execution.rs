@@ -62,6 +62,7 @@ impl Tracker {
         cancelled: bool,
         exit: Option<ExitStatus>,
         usage: Usage,
+        without_usage: Option<RunId>,
     ) -> Vec<(RunId, Update)> {
         let runs = self.runs.keys().copied().collect::<Vec<_>>();
         if runs.is_empty() {
@@ -100,7 +101,12 @@ impl Tracker {
             {
                 capture.discard(None);
             }
-            if self.settle(run, usage.clone()).is_err() {
+            let usage = if without_usage == Some(run) {
+                Usage::default()
+            } else {
+                usage.clone()
+            };
+            if self.settle(run, usage).is_err() {
                 continue;
             }
             if let Some(mut result) = self.runs.remove(&run).and_then(|capture| capture.result) {
@@ -370,7 +376,7 @@ mod tests {
         ] {
             tracker.observe(run, &event);
         }
-        let updates = tracker.ended(false, Some(ExitStatus::from_raw(0)), Usage::default());
+        let updates = tracker.ended(false, Some(ExitStatus::from_raw(0)), Usage::default(), None);
         let [(_, Update::Finished { result, .. })] = updates.as_slice() else {
             panic!("expected one finished run")
         };
@@ -384,7 +390,12 @@ mod tests {
         tracker.start(run, "provider-request".into()).unwrap();
         tracker.observe(run, &text("message", "Partial answer"));
 
-        let updates = tracker.ended(false, Some(ExitStatus::from_raw(3 << 8)), Usage::default());
+        let updates = tracker.ended(
+            false,
+            Some(ExitStatus::from_raw(3 << 8)),
+            Usage::default(),
+            None,
+        );
         let [(finished_run, Update::Finished { state, result })] = updates.as_slice() else {
             panic!("expected one finished run")
         };
@@ -412,7 +423,7 @@ mod tests {
             if settled {
                 tracker.settle(run, usage.clone()).unwrap();
             }
-            let updates = tracker.ended(false, None, usage);
+            let updates = tracker.ended(false, None, usage, None);
             let [(_, Update::Finished { state, result })] = updates.as_slice() else {
                 panic!("expected an interrupted run, got {updates:?}");
             };
@@ -436,7 +447,7 @@ mod tests {
             let run = RunId::new();
             tracker.start(run, "provider-request".into()).unwrap();
 
-            let updates = tracker.ended(false, exit, Usage::default());
+            let updates = tracker.ended(false, exit, Usage::default(), None);
             let [(finished_run, Update::Finished { state, result })] = updates.as_slice() else {
                 panic!("expected one finished run")
             };
@@ -459,6 +470,7 @@ mod tests {
             true,
             Some(ExitStatus::from_raw(libc::SIGTERM)),
             Usage::default(),
+            None,
         );
         let [(finished_run, Update::Finished { state, result })] = updates.as_slice() else {
             panic!("expected one finished run")

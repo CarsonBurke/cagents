@@ -1488,7 +1488,8 @@ impl LocalHandle {
                     .unwrap_or_else(|p| p.into_inner())
                     .usage
                     .clone();
-                for (run, update) in actor.execution.ended(cancelled, exit, usage) {
+                let without_usage = actor.adapter.execution_without_usage_at_exit();
+                for (run, update) in actor.execution.ended(cancelled, exit, usage, without_usage) {
                     (actor.notify)(Update::Execution { run, update });
                 }
                 actor.publish_activity();

@@ -5420,17 +5420,54 @@ fn claude_clean_pipe_eof_requires_initialization_but_requested_close_does_not() 
     assert!(handle.failure().is_none());
 }
 
-#[test]
-fn omp_resume_times_out_before_the_initial_history_arrives() {
+fn omp_pipe(
+    body: &str,
+    session: Option<&str>,
+    notify: impl Fn(Update) + Send + Sync + 'static,
+) -> (tempfile::TempDir, LocalHandle) {
     use std::os::unix::fs::PermissionsExt;
 
-    let _budget = QUICK_STARTUP.scope();
     let directory = tempfile::tempdir().unwrap();
     let provider = directory.path().join("omp");
-    std::fs::write(
-        &provider,
-        r#"#!/usr/bin/python3
-import json
+    std::fs::write(&provider, format!("#!/usr/bin/python3 -I\n{body}")).unwrap();
+    std::fs::set_permissions(&provider, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let launch = super::super::Launch {
+        provider: crate::agent::Provider::Omp,
+        recipe: crate::model::LaunchRecipe {
+            program: provider.to_string_lossy().into_owned(),
+            arguments: Vec::new(),
+            working_directory: directory.path().into(),
+            environment: BTreeMap::from([(
+                "HOME".into(),
+                directory.path().to_string_lossy().into_owned(),
+            )]),
+            unset_environment: Default::default(),
+        },
+        session_id: session.map(str::to_owned),
+        draft_model: None,
+    };
+    let (spec, mut adapter) = super::super::protocol::create(&launch).unwrap();
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = LocalHandle::start(
+        spec,
+        adapter,
+        initial,
+        store,
+        session.map(str::to_owned),
+        notify,
+    )
+    .unwrap();
+
+    (directory, handle)
+}
+
+#[test]
+fn omp_resume_times_out_before_the_initial_history_arrives() {
+    let _budget = QUICK_STARTUP.scope();
+    let session = uuid::Uuid::new_v4().to_string();
+    let (_directory, handle) = omp_pipe(
+        r#"import json
 import sys
 
 print('{"type":"ready"}', flush=True)
@@ -5449,30 +5486,9 @@ for line in sys.stdin:
     print(json.dumps({"type": "response", "command": command, "id": request["id"],
                       "success": True, "data": data}), flush=True)
 "#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&provider, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let session = uuid::Uuid::new_v4().to_string();
-    let launch = super::super::Launch {
-        provider: crate::agent::Provider::Omp,
-        recipe: crate::model::LaunchRecipe {
-            program: provider.to_string_lossy().into_owned(),
-            arguments: Vec::new(),
-            working_directory: directory.path().into(),
-            environment: BTreeMap::from([(
-                "HOME".into(),
-                directory.path().to_string_lossy().into_owned(),
-            )]),
-            unset_environment: Default::default(),
-        },
-        session_id: Some(session.clone()),
-        draft_model: None,
-    };
-    let (spec, mut adapter) = super::super::protocol::create(&launch).unwrap();
-    let mut initial = adapter.initialize().unwrap();
-    let store = preflight(&spec, &mut initial).unwrap();
-    let handle =
-        LocalHandle::start(spec, adapter, initial, store, Some(session.clone()), |_| {}).unwrap();
+        Some(&session),
+        |_| {},
+    );
 
     let snapshot = finish_initialization_pipe(&handle);
     assert_eq!(
@@ -5485,6 +5501,85 @@ for line in sys.stdin:
             .contains("initialization timed out before the provider reported it was ready")),
         "{snapshot:?}"
     );
+}
+
+#[test]
+fn omp_exit_uses_session_usage_only_after_the_managed_prompt_owns_a_turn() {
+    use crate::agent_execution::{State, Update as ExecutionUpdate};
+    use crate::model::RunId;
+
+    for (prompt, expected_usage) in [
+        ("before start", 0),
+        ("during turn", 19),
+        ("after settlement", 7),
+    ] {
+        let (send, receive) = crossbeam_channel::bounded(1);
+        let run = RunId::new();
+        let (_directory, handle) = omp_pipe(
+            r#"import json
+import sys
+
+def send(frame):
+    print(json.dumps(frame), flush=True)
+
+send({"type": "ready"})
+submitted = False
+for line in sys.stdin:
+    request = json.loads(line)
+    command = request["type"]
+    data = {}
+    if command == "get_state":
+        data = {"sessionId": "f13a9c71-2175-43dc-ab54-6cc7246ab6bd"}
+    elif command == "get_messages_page":
+        data = {"messages": [], "nextCursor": None}
+    elif command == "get_session_stats":
+        data = {"tokens": {"output": 19 if submitted else 7}}
+    send({"type": "response", "command": command, "id": request["id"],
+          "success": True, "data": data})
+    if command == "prompt":
+        submitted = True
+        phase = request["message"]
+        if phase != "before start":
+            send({"type": "agent_start"})
+        if phase == "after settlement":
+            send({"type": "agent_end", "isTerminal": True, "messages": []})
+        else:
+            send({"type": "auto_compaction_end"})
+    elif command == "get_session_stats" and submitted:
+        sys.exit(3)
+"#,
+            None,
+            move |update| {
+                if let Update::Execution {
+                    run: finished,
+                    update: ExecutionUpdate::Finished { state, result },
+                } = update
+                    && finished == run
+                {
+                    let _ = send.try_send((state, result));
+                }
+            },
+        );
+        until(&handle, |snapshot| {
+            snapshot.ready && snapshot.usage.output_tokens == 7
+        });
+        handle
+            .command_for_run(
+                run,
+                Command::Prompt {
+                    text: prompt.into(),
+                    attachments: Vec::new(),
+                    mode: crate::chat::PromptMode::Send,
+                },
+            )
+            .unwrap();
+        let receipt = receive.recv_timeout(crate::test_timing::EVENTUALLY);
+        handle.close().unwrap();
+        let (state, result) = receipt.expect("the provider exit should produce a receipt");
+        assert_eq!(state, State::Failed, "{prompt}");
+        assert_eq!(handle.snapshot(None).unwrap().usage.output_tokens, 19);
+        assert_eq!(result.usage.output_tokens, expected_usage, "{prompt}");
+    }
 }
 
 #[test]
