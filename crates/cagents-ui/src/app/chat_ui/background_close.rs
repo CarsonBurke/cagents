@@ -150,7 +150,8 @@ pub(super) fn returned_pane_source_matches(
     }
     match (&source.launch.session_id, &current.launch.session_id) {
         (Some(source), Some(current)) => source == current,
-        _ => source.id == current.id,
+        (Some(_), None) => false,
+        (None, _) => source.id == current.id,
     }
 }
 
@@ -1270,11 +1271,23 @@ impl Cagents {
     /// different conversation in it, back in sight.
     fn keep_reused_return(&mut self, card: CardId) -> Task<Message> {
         self.forget_saved_draft_echo(card);
+        let draft_reclaimed = self
+            .durable
+            .pending_chat_pane_removals
+            .get(&card)
+            .or_else(|| self.chat_ui.stopped_closes.get(&card))
+            .cloned()
+            .is_some_and(|source| self.reclaim_reused_pane_draft(card, source));
         // Forgotten while it is still known to have stopped.
         self.forget_stop_of_removed(card);
-        self.forget_pending_pane_removal(card);
+        let removal = Arc::make_mut(&mut self.durable)
+            .pending_chat_pane_removals
+            .remove(&card);
         self.chat_ui.returns_to_remove.remove(&card);
         self.chat_ui.stopped_closes.remove(&card);
+        if draft_reclaimed || removal.is_some() {
+            self.persist();
+        }
         self.show_returned_close(card)
     }
 
