@@ -3510,8 +3510,18 @@ impl Cagents {
         changes: &EdgeChanges,
     ) {
         use crate::workspace_model::views::{Change, same_removal_source};
+        if changes.identity != Some(self.workspace_model.identity) {
+            return;
+        }
+        // The publisher's receipt and the observer can deliver the same
+        // close. Only a subsequent close can invalidate the known witness.
         for card in &changes.effects.closed {
-            self.shared_views.terminal_retirements.remove(card);
+            if let std::collections::hash_map::Entry::Occupied(known) =
+                self.shared_views.terminal_retirements.entry(*card)
+                && known.get().sequence < sequence
+            {
+                known.remove();
+            }
         }
         let ModelEdit::ChangeView {
             scope,
@@ -3556,7 +3566,13 @@ impl Cagents {
                     ..before.clone()
                 })
         }) {
-            self.shared_views.terminal_retirements.insert(before.id, terminal.id);
+            self.shared_views
+                .terminal_retirements
+                .entry(before.id)
+                .or_insert(super::shared_views::TerminalRetirement {
+                    terminal: terminal.id,
+                    sequence,
+                });
         }
     }
 

@@ -463,6 +463,12 @@ pub(super) struct DeferredDefaultPane {
     pub(super) intent: TerminalStartIntent,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct TerminalRetirement {
+    pub(super) terminal: TerminalId,
+    pub(super) sequence: u64,
+}
+
 #[derive(Default)]
 pub(super) struct State {
     /// Panes going back to the project they work in, each waiting for the
@@ -616,7 +622,7 @@ pub(super) struct State {
     pub restorations: Vec<crate::persistence::TerminalPaneRestoration>,
     restoration_requests: HashMap<CardId, TerminalId>,
     /// A committed source-scoped retirement that still held this terminal.
-    pub(super) terminal_retirements: HashMap<CardId, TerminalId>,
+    pub(super) terminal_retirements: HashMap<CardId, TerminalRetirement>,
     /// What complete saves keep of scope discovery between passes.
     discovery: discovery::ViewDiscovery,
     /// Where each scope's view is in the model, kept between publications.
@@ -5502,8 +5508,8 @@ impl Cagents {
                 .shared_views
                 .terminal_retirements
                 .iter()
-                .filter_map(|(&alias, &retired)| {
-                    (alias != pane.id && retired == terminal.id).then_some(alias)
+                .filter_map(|(&alias, retired)| {
+                    (alias != pane.id && retired.terminal == terminal.id).then_some(alias)
                 })
                 .collect(),
         };

@@ -10066,10 +10066,13 @@ fn a_terminal_retirement_proof_requires_the_surface_in_the_committed_close() {
     assert!(app.shared_views.terminal_retirements.is_empty());
 
     app.observe_terminal_retirement(4, &edit(before.clone(), true), &close(registry, vec![card]));
-    assert_eq!(
-        app.shared_views.terminal_retirements.get(&card),
-        Some(&native.id)
-    );
+    // A second delivery of the same close can follow an unrelated scoped
+    // update. It cannot withdraw the witness from the first delivery.
+    app.shared_views.view_sequences.insert(scope.clone(), 5);
+    app.observe_terminal_retirement(4, &edit(before.clone(), true), &close(registry, vec![card]));
+    let witness = &app.shared_views.terminal_retirements[&card];
+    assert_eq!(witness.terminal, native.id);
+    assert_eq!(witness.sequence, 4);
 
     // A later peer switches back to native chat before closing it. The old
     // local terminal remains displayed until projection reconciles that edge.
@@ -10087,7 +10090,7 @@ fn a_terminal_retirement_proof_requires_the_surface_in_the_committed_close() {
         native_continuity: Default::default(),
     };
     app.observe_terminal_retirement(
-        5,
+        6,
         &edit(
             Pane {
                 kind: CardKind::Chat(chat),
@@ -10113,9 +10116,13 @@ fn a_terminal_retirement_witness_cannot_outlive_its_projected_close() {
             panic!("terminal fixture");
         };
         let pane = Pane::from_card(state, None).unwrap();
-        app.shared_views
-            .terminal_retirements
-            .insert(pane.id, terminal.id);
+        app.shared_views.terminal_retirements.insert(
+            pane.id,
+            super::super::shared_views::TerminalRetirement {
+                terminal: terminal.id,
+                sequence: 4,
+            },
+        );
         let mut snapshot = WorkspaceModel {
             identity: registry,
             sequence: 5,
