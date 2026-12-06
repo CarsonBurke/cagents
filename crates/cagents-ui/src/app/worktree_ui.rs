@@ -1,5 +1,8 @@
 use super::*;
-use crate::model::{Cards, ChannelId, WorktreeId};
+use crate::{
+    chat,
+    model::{Cards, ChannelId, WorktreeId},
+};
 
 /// Ownership comes from the launch recipe, never a shell's current directory or
 /// OSC title. Component-aware matching also keeps `repo-fix` outside `repo`.
@@ -721,6 +724,23 @@ pub(super) fn scope_focus<'a>(
         .or_else(|| cards.clone().next().map(|card| card.id))
 }
 
+/// A removed local checkout can still own the exact saved Claude transcript.
+pub(super) fn reads_saved_history(card: &CardState) -> bool {
+    matches!(&card.kind, CardKind::Chat(session)
+        if !session.native_continuity.retains_provider() && session.launch.needs_read_only_history())
+}
+
+fn worktree_is_missing(path: &Path) -> bool {
+    path.is_absolute()
+        && !path.components().any(|part| {
+            matches!(
+                part,
+                std::path::Component::ParentDir | std::path::Component::CurDir
+            )
+        })
+        && matches!(std::fs::metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+}
+
 /// The cards some channel holds, which no worktree's strip shows.
 pub(super) fn channeled_cards(state: &WorkspaceState) -> HashSet<CardId> {
     state
@@ -1018,6 +1038,7 @@ impl Cagents {
             .and_then(|channel| channel.focused);
         let scoped = scope_descriptor(&self.durable, &path, &[], &self.worktree_owners, focused);
         let offset = self.channel_offsets.get(&id).copied();
+        self.read_only_history_workspace = None;
         let scope = self.install_workspace_scope(scoped, path, offset, change);
         if promoted {
             self.persist();
@@ -1370,6 +1391,9 @@ impl Cagents {
                         .is_some_and(|physical| {
                             self.worktree_protections.protects_path(&active, physical)
                         });
+                if self.history_workspace() == Some(selected) && worktree_is_missing(&active) {
+                    return self.show_worktree_strip(active, false, DurableChange::Content, true);
+                }
                 self.show_resolved_worktree(active, false, DurableChange::Content, protected)
                     .1
             });
@@ -1686,6 +1710,42 @@ impl Cagents {
         self.show_resolved_worktree(path, create_if_empty, change, false)
     }
 
+    pub(super) fn history_workspace(&self) -> Option<&Path> {
+        self.read_only_history_workspace.as_deref().filter(|path| {
+            self.durable.active_channel.is_none() && self.active_workspace.as_deref() == Some(*path)
+        })
+    }
+
+    pub(super) fn refuse_launch_in_history_workspace(&mut self) -> bool {
+        if self.history_workspace().is_none() {
+            return false;
+        }
+        self.status = Some(TransientNotice::warning(
+            "Choose an available worktree to start a session.",
+        ));
+        true
+    }
+
+    pub(super) fn missing_history_worktree(&mut self, session: &chat::Session) -> Option<PathBuf> {
+        if crate::device::is_remote()
+            || session.native_continuity.retains_provider()
+            || !session.launch.needs_read_only_history()
+        {
+            return None;
+        }
+        let directory = &session.launch.recipe.working_directory;
+        self.refresh_worktree_owners(Some(directory))
+            .filter(|root| worktree_is_missing(root))
+    }
+
+    pub(super) fn show_missing_history_worktree(
+        &mut self,
+        path: PathBuf,
+        change: DurableChange,
+    ) -> Task<Message> {
+        self.show_worktree_strip(path, false, change, true)
+    }
+
     fn show_resolved_worktree(
         &mut self,
         path: PathBuf,
@@ -1699,6 +1759,22 @@ impl Cagents {
             )));
             return (false, Task::none());
         }
+        (
+            true,
+            self.show_worktree_strip(path, create_if_empty, change, false),
+        )
+    }
+
+    fn show_worktree_strip(
+        &mut self,
+        path: PathBuf,
+        create_if_empty: bool,
+        change: DurableChange,
+        read_only_history: bool,
+    ) -> Task<Message> {
+        let allows_card = |card: &CardState| {
+            !read_only_history || card.kind.is_utility() || reads_saved_history(card)
+        };
         let roots = self
             .known_worktree_roots
             .iter()
@@ -1723,27 +1799,23 @@ impl Cagents {
         let was_channel = self.durable.active_channel.is_some();
         if self.active_workspace.as_ref() == Some(&path)
             && !was_channel
+            && self.history_workspace().is_some() == read_only_history
             && self.workspace.order().eq(self
                 .durable
                 .cards
                 .iter()
                 .filter(|card| {
-                    !channeled.contains(&card.id)
+                    allows_card(card)
+                        && !channeled.contains(&card.id)
                         && belongs_to_scope(card, &path, &roots, &self.worktree_owners)
                 })
                 .map(|card| card.id))
         {
-            if !create_if_empty {
-                return (true, Task::none());
-            }
-            return (
-                true,
-                if !has_terminal {
-                    self.ensure_default_pane()
-                } else {
-                    Task::none()
-                },
-            );
+            return if create_if_empty && !has_terminal {
+                self.ensure_default_pane()
+            } else {
+                Task::none()
+            };
         }
         let promoted = !was_channel
             && self.active_workspace.as_ref().is_some_and(|previous| {
@@ -1752,6 +1824,7 @@ impl Cagents {
                         card.existence.is_open()
                             && card_directory(card) == Some(previous.as_path())
                             && in_selected_worktree(card)
+                            && allows_card(card)
                     })
             });
         if !was_channel && let Some(previous) = &self.active_workspace {
@@ -1785,13 +1858,18 @@ impl Cagents {
             .iter()
             .map(PathBuf::as_path)
             .collect::<Vec<_>>();
-        let scoped = scope_descriptor(
+        let mut scoped = scope_descriptor(
             &self.durable,
             &path,
             &roots,
             &self.worktree_owners,
             self.worktree_focus.get(&path).copied(),
         );
+        if read_only_history {
+            scoped.cards.retain(allows_card);
+            scoped.focused = scope_focus(scoped.cards.iter(), scoped.focused);
+        }
+        self.read_only_history_workspace = read_only_history.then(|| path.clone());
         let has_terminal = scoped
             .cards
             .iter()
@@ -1806,7 +1884,7 @@ impl Cagents {
         if promoted_default {
             self.persist();
         }
-        (true, Task::batch([scope, terminal]))
+        Task::batch([scope, terminal])
     }
 
     fn install_workspace_scope(
@@ -2023,6 +2101,17 @@ impl Cagents {
         if let Some(scope) = self.durable.active_worktree.clone() {
             if removed_scope.is_none() {
                 return self.select_worktree(scope, false);
+            }
+            if !crate::device::is_remote() && worktree_is_missing(&scope) && {
+                let channeled = channeled_cards(&self.durable);
+                self.durable.cards.iter().any(|card| {
+                    card.existence.is_open()
+                        && !channeled.contains(&card.id)
+                        && self.card_worktree(card) == Some(scope.as_path())
+                        && reads_saved_history(card)
+                })
+            } {
+                return self.show_missing_history_worktree(scope, DurableChange::Navigation);
             }
             Arc::make_mut(&mut self.durable).active_worktree = None;
             if let Some(fallback) = self.surviving_project_scope(&scope, scope_project) {

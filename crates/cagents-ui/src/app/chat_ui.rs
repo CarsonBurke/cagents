@@ -12794,6 +12794,9 @@ impl Cagents {
         directory: Option<PathBuf>,
         ephemeral: bool,
     ) -> Task<Message> {
+        if self.refuse_launch_in_history_workspace() {
+            return Task::none();
+        }
         let Some(working_directory) = directory.or_else(|| self.terminal_directory()) else {
             return cosmic::task::message(Message::OpenRepository);
         };
@@ -12950,6 +12953,9 @@ impl Cagents {
         self.set_presence(card_id, Exposure::Visible, Residency::Hot);
         if let Some(title) = user_title {
             self.chrome_ui.user_titles.insert(card_id, title);
+        }
+        if self.history_workspace().is_some() {
+            self.retain_local_pane(card_id);
         }
         self.register_channel_card(card_id);
         let update = self

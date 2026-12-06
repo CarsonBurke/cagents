@@ -878,7 +878,9 @@ impl Cagents {
             .find(|(_, closing)| shares_conversation(&closing.session, &entry.session))
             .map(|(target, _)| *target)?;
         let (card, placed) = self.reopen_after_stop(entry.clone());
-        if let Some(closing) = self.chat_ui.background_closes.get_mut(&target) {
+        if let Some(card) = card
+            && let Some(closing) = self.chat_ui.background_closes.get_mut(&target)
+        {
             closing.reopens.push(card);
         }
         Some(placed)
@@ -1608,12 +1610,20 @@ impl Cagents {
         if let Some(card) = self.waiting_refused_close_pane(failure) {
             return cosmic::task::message(Message::FocusCard(card));
         }
-        let Some((failure, reason)) = self.take_close_failure(id) else {
-            return Task::none();
-        };
         if let Some(card) = self.existing_conversation_card(&failure.session, None) {
+            self.close_resume();
             return cosmic::task::message(Message::FocusCard(card));
         }
+        // Keep the refused close and its draft until its workspace can open.
+        let session = failure.session.clone();
+        let (selected, scope) = self.enter_resumed_conversation_home(failure.card, &session);
+        if !selected {
+            self.report_conversation_scope_refusal();
+            return scope;
+        }
+        let Some((failure, reason)) = self.take_close_failure(id) else {
+            return scope;
+        };
         self.chat_ui.refusals_to_show.insert(id, reason);
         // It comes back where it closed, as it closed, with what it had not
         // sent.
@@ -1625,7 +1635,11 @@ impl Cagents {
             open: false,
             updated_at_unix_ms: 0,
         };
-        self.place_resumed_conversation(entry, session, None).1
+        Task::batch([
+            scope,
+            self.place_resumed_conversation_in_scope(entry, session, None)
+                .1,
+        ])
     }
 
     /// Takes a refused close out of the notices. Its conversation still

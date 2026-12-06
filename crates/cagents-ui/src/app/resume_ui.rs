@@ -2359,12 +2359,10 @@ impl Cagents {
         // back attached to that provider, never as a second one beside it,
         // and its notice goes, however it was reopened.
         if let Some(refused) = self.refused_close_of(&entry.session) {
-            self.close_resume();
             return self.reopen_refused_close(refused);
         }
         // Includes a pane still being reopened for this conversation.
         if let Some(card) = self.existing_conversation_card(&entry.session, None) {
-            self.close_resume();
             return self.reveal_conversation_card(card, &entry.session);
         }
         let local_pending = self.chat_awaiting_admission(entry.card)
@@ -2445,27 +2443,37 @@ impl Cagents {
 
     /// Selects where the open `card` is and focuses it.
     fn reveal_conversation_card(&mut self, card: CardId, session: &chat::Session) -> Task<Message> {
-        let queues = self.check_saved_reopened_queue_scope(card);
         // The conversation is already open: going to it is navigation.
-        let scope = if let Some(channel) = self
+        let (selected, scope) = if let Some(channel) = self
             .durable
             .channels
             .iter()
             .find(|channel| channel.cards.contains(&card))
             .map(|channel| channel.id)
         {
-            self.navigate_to_channel(channel)
+            let scope = self.navigate_to_channel(channel);
+            (self.durable.active_channel == Some(channel), scope)
+        } else if let Some(root) = self.missing_history_worktree(session) {
+            (
+                true,
+                self.show_missing_history_worktree(root, DurableChange::Navigation),
+            )
         } else {
             let owner = self
                 .card_state(card)
                 .and_then(|card| self.card_worktree(card))
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| session.launch.recipe.working_directory.clone());
-            self.navigate_to_worktree(owner, false)
+            self.navigate_to_worktree_checked(owner, false)
         };
+        if !selected || !self.workspace.order().any(|id| id == card) {
+            self.report_conversation_scope_refusal();
+            return scope;
+        }
+        self.close_resume();
         Task::batch([
             scope,
-            queues,
+            self.check_saved_reopened_queue_scope(card),
             cosmic::task::message(Message::FocusCard(card)),
         ])
     }
@@ -2585,6 +2593,9 @@ impl Cagents {
         let attempt = self.resume_ui.attempts;
         let session = entry.session.clone();
         let (card, placed) = self.place_resumed_conversation(entry, session, Some(attempt));
+        let Some(card) = card else {
+            return placed;
+        };
         if let Some(reopening) = self.resume_ui.reopening.get_mut(&card) {
             reopening.direct_history = direct_history;
         }
@@ -2763,12 +2774,14 @@ impl Cagents {
     pub(super) fn reopen_after_stop(
         &mut self,
         entry: SavedConversation,
-    ) -> (CardId, Task<Message>) {
+    ) -> (Option<CardId>, Task<Message>) {
         self.resume_ui.attempts = self.resume_ui.attempts.wrapping_add(1);
         let attempt = self.resume_ui.attempts;
         let session = entry.session.clone();
         let (card, placed) = self.place_resumed_conversation(entry, session, Some(attempt));
-        if let Some(reopening) = self.resume_ui.reopening.get_mut(&card) {
+        if let Some(card) = card
+            && let Some(reopening) = self.resume_ui.reopening.get_mut(&card)
+        {
             reopening.stage = ReopenStage::AwaitingStop;
         }
         (card, placed)
@@ -3117,15 +3130,27 @@ impl Cagents {
         entry: SavedConversation,
         session: chat::Session,
         attempt: Option<u64>,
+    ) -> (Option<CardId>, Task<Message>) {
+        let (selected, scope) = self.enter_resumed_conversation_home(entry.card, &session);
+        if !selected {
+            self.report_conversation_scope_refusal();
+            return (None, scope);
+        }
+        let (card, placed) = self.place_resumed_conversation_in_scope(entry, session, attempt);
+        (Some(card), Task::batch([scope, placed]))
+    }
+
+    pub(super) fn place_resumed_conversation_in_scope(
+        &mut self,
+        entry: SavedConversation,
+        session: chat::Session,
+        attempt: Option<u64>,
     ) -> (CardId, Task<Message>) {
         let user_title = self.chrome_ui.user_titles.get(&entry.card).cloned();
         let replace = self.resume_ui.replace;
         self.close_resume();
-        // Read before forgetting the closed card, which records where it was.
-        let home = self.closed_card_home(entry.card);
         self.recently_closed
             .retain(|(card, _)| card.id != entry.card);
-        let scope = self.enter_resumed_conversation_home(home, &session);
         // The draft `/resume` was asked from gives its place to the
         // conversation, where both belong to the same strip.
         let replace = replace.filter(|card| {
@@ -3164,7 +3189,6 @@ impl Cagents {
         (
             card,
             Task::batch([
-                scope,
                 insert,
                 discard,
                 self.release_saved_direct_queue(card, release),
@@ -3227,16 +3251,23 @@ impl Cagents {
     /// channel `/resume` was asked from, when the conversation runs in that
     /// channel's directory; else the channel of the conversation's own
     /// checkout.
-    fn enter_resumed_conversation_home(
+    pub(super) fn enter_resumed_conversation_home(
         &mut self,
-        home: Option<channel_ui::ClosedCardHome>,
+        card: CardId,
         session: &chat::Session,
-    ) -> Task<Message> {
+    ) -> (bool, Task<Message>) {
+        if let Some(root) = self.missing_history_worktree(session) {
+            return (
+                true,
+                self.show_missing_history_worktree(root, DurableChange::Content),
+            );
+        }
+        let home = self.closed_card_home(card);
         let directory = &session.launch.recipe.working_directory;
         if let Some(home) = home
             && let Some(scope) = self.enter_closed_card_home(home)
         {
-            return scope;
+            return (true, scope);
         }
         if home.is_none()
             && let Some(channel) = self.durable.active_channel
@@ -3245,10 +3276,17 @@ impl Cagents {
         {
             return self
                 .enter_closed_card_home(channel_ui::ClosedCardHome::Channel(channel))
-                .unwrap_or_else(Task::none);
+                .map_or_else(|| (false, Task::none()), |scope| (true, scope));
         }
         self.open_checkout(directory.clone(), false, DurableChange::Content)
-            .1
+    }
+
+    pub(super) fn report_conversation_scope_refusal(&mut self) {
+        let error = self.status.as_ref().map_or_else(
+            || "Could not open this conversation's workspace.".into(),
+            |notice| notice.message.clone(),
+        );
+        self.resume_error(&error);
     }
 
     /// Closes the picker and stops indexing. Focus is left to whatever the
@@ -3639,6 +3677,7 @@ mod tests {
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let entry = retained(directory.path());
         let (card, placed) = app.reopen_after_stop(entry.clone());
+        let card = card.unwrap();
         drop(placed);
         hold_workspace(&mut app);
         assert_eq!(app.reopen_once_stopped(card, None).units(), 0);
@@ -4157,6 +4196,139 @@ mod tests {
         let before = app.durable.cards.len();
         let _ = app.resume_saved_conversation(entry);
         assert_eq!(app.durable.cards.len(), before);
+    }
+
+    #[test]
+    fn missing_history_restores_its_indexed_worktree_without_its_terminal() {
+        let instance = tempfile::tempdir().unwrap();
+        let root = instance.path().canonicalize().unwrap();
+        let live = root.join("other");
+        let missing = root.join("former");
+        let directory = missing.join("nested");
+        std::fs::create_dir_all(&live).unwrap();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.worktree_protections
+            .use_fixture_runtime(root.join("runtime"));
+        std::fs::create_dir(root.join("runtime")).unwrap();
+        let project = ProjectId::new();
+        let mut sidebar = SidebarProject::new(
+            project,
+            RepositoryId::new(),
+            "Other workspace".into(),
+            live.clone(),
+            Vec::new(),
+            Vec::new(),
+        );
+        sidebar.kind = crate::model::ProjectKind::Folder;
+        app.sidebar_model.projects.push(sidebar);
+        let channel = app
+            .create_channel(
+                project,
+                "Open in the other workspace".into(),
+                crate::model::ChannelTitleSource::Manual,
+                None,
+            )
+            .unwrap();
+        drop(app.select_channel(channel));
+        assert_eq!(app.durable.active_channel, Some(channel));
+        app.known_worktree_roots.insert(missing.clone());
+        let entry = saved(&directory);
+        let terminal = CardState {
+            id: CardId::new(),
+            generation: 0,
+            title: "Terminal in the removed worktree".into(),
+            kind: CardKind::Terminal(crate::app::terminal_session_with_id(
+                entry.session.launch.recipe.clone(),
+                TerminalId::new(),
+            )),
+            width_fraction: 0.5,
+            existence: Existence::Open,
+        };
+        Arc::make_mut(&mut app.durable).cards.push(terminal.clone());
+        app.resume_ui.open = true;
+        drop(app.resume_saved_conversation(entry.clone()));
+        let history = app.workspace.focused().expect("the history is focused");
+        assert_ne!(history, terminal.id);
+        assert_eq!(app.workspace.order().collect::<Vec<_>>(), [history]);
+        let CardKind::Chat(session) = &app.card_state(history).unwrap().kind else {
+            panic!("native history")
+        };
+        assert_eq!(session.launch, entry.session.launch);
+        assert!(!app.resume_ui.open);
+        assert_eq!(app.history_workspace(), Some(missing.as_path()));
+        assert_eq!(app.durable.active_channel, None);
+        assert!(!app.worktree_protections.protects_path(&missing, &missing));
+        assert!(app.durable.local_only_cards.contains(&history));
+
+        drop(app.update(Message::NewTerminal));
+        assert_eq!(app.workspace.order().collect::<Vec<_>>(), [history]);
+
+        let workspace = app.persistent_workspace();
+        assert_eq!(
+            workspace.active_worktree.as_deref(),
+            Some(missing.as_path())
+        );
+        let mut reopened = crate::app::tests::context_inspector_test_app(false);
+        reopened
+            .worktree_protections
+            .use_fixture_runtime(root.join("runtime"));
+        reopened.durable = workspace;
+        drop(reopened.restore_workspace_scope(true, None));
+        assert_eq!(reopened.history_workspace(), Some(missing.as_path()));
+        assert_eq!(reopened.workspace.order().collect::<Vec<_>>(), [history]);
+        assert!(
+            reopened
+                .card_state(terminal.id)
+                .unwrap()
+                .existence
+                .is_open()
+        );
+
+        let existing = SavedConversation {
+            card: history,
+            open: true,
+            session: match &reopened.card_state(history).unwrap().kind {
+                CardKind::Chat(session) => session.clone(),
+                _ => panic!("retained native history"),
+            },
+            ..entry
+        };
+        assert!(reopened.select_worktree_checked(live, false).0);
+        reopened.resume_ui.open = true;
+        drop(reopened.resume_saved_conversation(existing));
+        assert_eq!(reopened.history_workspace(), Some(missing.as_path()));
+        assert_eq!(reopened.workspace.order().collect::<Vec<_>>(), [history]);
+        assert!(!reopened.resume_ui.open);
+    }
+
+    #[test]
+    fn resume_keeps_the_picker_when_the_existing_checkout_refuses_protection() {
+        let instance = tempfile::tempdir().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        let checkout = instance.path().canonicalize().unwrap();
+        let exclusive =
+            crate::worktree_cleanup::fixture_protection(runtime.path(), &checkout, true).unwrap();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.worktree_protections
+            .use_fixture_runtime(runtime.path().into());
+        app.resume_ui.open = true;
+        let before = app.workspace.order().collect::<Vec<_>>();
+        let entry = saved(&checkout);
+        drop(app.resume_saved_conversation(entry.clone()));
+        assert!(app.resume_ui.open);
+        assert!(
+            app.resume_ui
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("Cannot open this worktree"))
+        );
+        assert_eq!(app.workspace.order().collect::<Vec<_>>(), before);
+        drop(exclusive);
+
+        drop(app.resume_saved_conversation(entry));
+        assert!(!app.resume_ui.open);
+        assert_eq!(app.active_workspace.as_deref(), Some(checkout.as_path()));
+        assert!(app.workspace.focused().is_some());
     }
 
     #[test]

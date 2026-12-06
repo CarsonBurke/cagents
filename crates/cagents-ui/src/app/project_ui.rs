@@ -573,7 +573,9 @@ impl Cagents {
 
     fn worktree_protection_paths(&self) -> BTreeSet<PathBuf> {
         let mut paths = BTreeSet::new();
-        if let Some(path) = &self.active_workspace {
+        if let Some(path) = &self.active_workspace
+            && self.history_workspace().is_none()
+        {
             paths.insert(path.clone());
         }
         for card in self
@@ -589,6 +591,10 @@ impl Cagents {
                     .worktree_owners
                     .get(&card.id)
                     .or_else(|| self.durable.card_scopes.get(&card.id))
+                && !(self.history_workspace() == Some(scope.as_path())
+                    && matches!(&card.kind, CardKind::Chat(session)
+                        if !session.native_continuity.retains_provider()
+                            && session.launch.reads_history_once_gone()))
             {
                 paths.insert(scope.clone());
             }

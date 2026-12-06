@@ -5243,6 +5243,7 @@ pub struct Cagents {
     pull_request_inspector: pull_request_ui::State,
     sidebar_state: SidebarState,
     active_workspace: Option<PathBuf>,
+    read_only_history_workspace: Option<PathBuf>,
     worktree_focus: HashMap<PathBuf, CardId>,
     worktree_offsets: HashMap<PathBuf, f32>,
     channel_offsets: HashMap<crate::model::ChannelId, f32>,
@@ -6620,6 +6621,7 @@ impl Cagents {
 
     fn add_terminal_recipe(&mut self, launch: LaunchRecipe) -> Task<Message> {
         if self.refuse_workspace_write()
+            || self.refuse_launch_in_history_workspace()
             || self.refuse_in_deleting_worktree(&launch.working_directory)
         {
             return Task::none();
@@ -17421,6 +17423,7 @@ impl Application for Cagents {
                 ),
             pull_request_inspector: pull_request_ui::State::default(),
             active_workspace: None,
+            read_only_history_workspace: None,
             worktree_focus: HashMap::new(),
             worktree_offsets: HashMap::new(),
             channel_offsets: HashMap::new(),
