@@ -1,23 +1,29 @@
-use serde::{Serialize, de::DeserializeOwned};
-
 use crate::terminal_ipc::{
     ServerMessage,
-    capabilities::Capability,
-    named::{Frame, NamedEnvelope, read_response},
+    named::{Frame, NamedEnvelope, Operation, read_response},
     write_frame,
 };
 
-use super::{ControlClient, ControlError, message_name, reply_error};
+use super::{ControlClient, ControlError, Signer, message_name, reply_error, sign_here};
 
 impl ControlClient {
-    pub(super) fn request_named<T: DeserializeOwned>(
+    pub(super) fn request_named<R: Operation>(
         &mut self,
-        capability: Capability,
-        request: impl Serialize,
-    ) -> Result<Option<T>, ControlError> {
+        request: R,
+    ) -> Result<Option<R::Reply>, ControlError> {
+        self.request_named_with(request, sign_here)
+    }
+
+    pub(super) fn request_named_with<R: Operation>(
+        &mut self,
+        request: R,
+        sign: Signer,
+    ) -> Result<Option<R::Reply>, ControlError> {
+        let capability = R::CAPABILITY;
         if !self.supports(capability) {
             return Ok(None);
         }
+        self.renew_device_peer(sign, None)?;
         let request_id = self.take_request_id();
         let request = NamedEnvelope::new(
             self.protocol,
@@ -94,7 +100,10 @@ mod tests {
         model::HostSessionProof,
         terminal_ipc::{
             ClientEnvelope, ClientRequest, FrameCodec, MAX_FRAME_BYTES, PROTOCOL_VERSION,
-            ServerEnvelope, ServerResponse, capabilities::Capabilities, read_frame,
+            ServerEnvelope, ServerResponse,
+            capabilities::Capabilities,
+            named::{WorkspaceSequence, WorkspaceSequenceReply},
+            read_frame,
         },
         workspace_model::metadata,
     };
@@ -188,8 +197,11 @@ mod tests {
                     host_incarnation: "replacement".into(),
                     ..proof
                 },
-                Capability::WorkspaceSequenceNamed,
-                (uuid::Uuid::nil(), 12_u64),
+                WorkspaceSequence::CAPABILITY,
+                WorkspaceSequenceReply {
+                    identity: uuid::Uuid::nil(),
+                    sequence: 12,
+                },
             )
             .unwrap();
             write_frame(&mut daemon, &answer.wire()).unwrap();

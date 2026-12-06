@@ -2480,8 +2480,9 @@ needs its own subscription and a delivery gate before it can reach an
 unnegotiated connection. A stream handoff must preserve the negotiated state
 for any capabilities its new owner uses.
 
-Keep each feature's payload independent of other features' layouts. Record
-one framed request and reply in
+Keep each feature's payload independent of other features' layouts. Use the
+operation's shared request and reply types in the client, daemon and fixture.
+Record one framed request and reply in
 `tests/fixtures/wire-formats/capabilities/<feature>.json` and verify the
 bytes in Rust. Exercise the operation with and without a successful
 negotiation. Give an incompatible revision its own name and recording.

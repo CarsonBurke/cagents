@@ -10,6 +10,26 @@ use super::{
 };
 use crate::model::HostSessionProof;
 
+/// Connects a capability's stable name to both ends of its wire contract.
+pub trait Operation: Serialize + DeserializeOwned {
+    const CAPABILITY: Capability;
+    type Reply: Serialize + DeserializeOwned;
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct WorkspaceSequence;
+
+#[derive(Serialize, Deserialize)]
+pub struct WorkspaceSequenceReply {
+    pub identity: uuid::Uuid,
+    pub sequence: u64,
+}
+
+impl Operation for WorkspaceSequence {
+    const CAPABILITY: Capability = Capability::WorkspaceSequenceNamed;
+    type Reply = WorkspaceSequenceReply;
+}
+
 /// A valid legacy envelope starts with a positive postcard protocol number.
 /// Zero is reserved for this separate, capability-gated envelope.
 const MARKER: u8 = 0;
@@ -110,15 +130,25 @@ mod tests {
             boot_id: "boot".into(),
             host_incarnation: "incarnation".into(),
         };
-        let feature = Capability::WorkspaceSequenceNamed;
+        let feature = WorkspaceSequence::CAPABILITY;
         assert_eq!(fixture["feature"], feature.name());
         // The fixture fixes the header at the baseline where this feature
         // was introduced, even after future protocol changes.
         let version = 283;
-        let request = NamedEnvelope::new(version, 41, proof.clone(), feature, ()).unwrap();
+        let request =
+            NamedEnvelope::new(version, 41, proof.clone(), feature, WorkspaceSequence).unwrap();
         let identity = uuid::Uuid::from_u128(0x000102030405060708090a0b0c0d0e0f);
-        let response =
-            NamedEnvelope::new(version, 41, proof.clone(), feature, (identity, 12_u64)).unwrap();
+        let response = NamedEnvelope::new(
+            version,
+            41,
+            proof.clone(),
+            feature,
+            WorkspaceSequenceReply {
+                identity,
+                sequence: 12,
+            },
+        )
+        .unwrap();
 
         for (name, envelope) in [("request", &request), ("response", &response)] {
             let mut bytes = Vec::new();
@@ -141,9 +171,7 @@ mod tests {
         let Frame::Named(decoded) = read_response(&mut frame.as_slice()).unwrap().unwrap() else {
             panic!("expected a named response");
         };
-        assert_eq!(
-            decoded.decode_payload::<(uuid::Uuid, u64)>().unwrap(),
-            (identity, 12)
-        );
+        let reply: <WorkspaceSequence as Operation>::Reply = decoded.decode_payload().unwrap();
+        assert_eq!((reply.identity, reply.sequence), (identity, 12));
     }
 }

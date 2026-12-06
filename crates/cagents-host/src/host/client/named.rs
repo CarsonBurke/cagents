@@ -1,7 +1,9 @@
 //! Named requests are decoded and authorized one operation at a time.
 
 use super::*;
-use crate::terminal_ipc::{capabilities::Capability, named::NamedEnvelope};
+use crate::terminal_ipc::named::{
+    NamedEnvelope, Operation, WorkspaceSequence, WorkspaceSequenceReply,
+};
 
 pub(super) fn serve(
     host: &SharedHost,
@@ -62,8 +64,8 @@ fn dispatch(
 
     let capability = frame.capability().filter(|&name| negotiated.contains(name));
     match capability {
-        Some(Capability::WorkspaceSequenceNamed) => {
-            frame.decode_payload::<()>().map_err(|_| {
+        Some(WorkspaceSequence::CAPABILITY) => {
+            frame.decode_payload::<WorkspaceSequence>().map_err(|_| {
                 ProtocolError::new(
                     ProtocolErrorCode::InvalidRequest,
                     "invalid workspace sequence request payload",
@@ -87,8 +89,8 @@ fn dispatch(
                     frame.version,
                     frame.request_id,
                     proof,
-                    Capability::WorkspaceSequenceNamed,
-                    (identity, sequence),
+                    WorkspaceSequence::CAPABILITY,
+                    WorkspaceSequenceReply { identity, sequence },
                 )
                 .map_err(|error| {
                     ProtocolError::new(ProtocolErrorCode::Internal, error.to_string(), false)

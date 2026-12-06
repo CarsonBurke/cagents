@@ -1116,11 +1116,8 @@ impl ControlClient {
     /// it again. Use the original sequence query when the daemon supports it
     /// by protocol number. Return `None` if the daemon supports neither form.
     pub fn read_workspace_sequence(&mut self) -> Result<Option<(uuid::Uuid, u64)>, ControlError> {
-        if let Some(sequence) = self.request_named(
-            terminal::ipc::capabilities::Capability::WorkspaceSequenceNamed,
-            (),
-        )? {
-            return Ok(Some(sequence));
+        if let Some(reply) = self.request_named(terminal::ipc::named::WorkspaceSequence)? {
+            return Ok(Some((reply.identity, reply.sequence)));
         }
         if !self.supports(terminal::ipc::capabilities::Capability::WorkspaceSequence)
             && self.protocol < terminal::ipc::WORKSPACE_SEQUENCE_PROTOCOL
@@ -3035,27 +3032,12 @@ impl ControlClient {
         sign: Signer,
         deadline: Option<Instant>,
     ) -> Result<ClientRequest, ControlError> {
-        if let Some(peer) = &self.device_peer
-            && peer.proved.elapsed() >= crate::device_trust::CAPABILITY_RENEWAL
-            // A proof's own requests, which renewing sends.
-            && !matches!(
-                request,
-                ClientRequest::PeerChallenge | ClientRequest::PeerAuthenticate { .. }
-            )
-        {
-            let (session, device) = (peer.session.clone(), peer.device.clone());
-            // A refusal ends the connection's use of the device; nothing
-            // falls back to the capability it held.
-            self.device_peer = None;
-            // Timed from before the device issues it, so it is renewed early
-            // rather than late.
-            let proved = Instant::now();
-            self.device_peer = Some(DevicePeer {
-                capability: self.prove_session(session.clone(), &device, sign, deadline)?,
-                proved,
-                session,
-                device,
-            });
+        // A proof's own requests are part of renewal.
+        if !matches!(
+            request,
+            ClientRequest::PeerChallenge | ClientRequest::PeerAuthenticate { .. }
+        ) {
+            self.renew_device_peer(sign, deadline)?;
         }
         let session = match &request {
             ClientRequest::Agent { authority, .. }
@@ -3100,6 +3082,31 @@ impl ControlClient {
             ClientRequest::Authenticate { .. } => ClientRequest::Authenticate { authority: peer },
             request => request,
         })
+    }
+
+    fn renew_device_peer(
+        &mut self,
+        sign: Signer,
+        deadline: Option<Instant>,
+    ) -> Result<(), ControlError> {
+        if let Some(peer) = &self.device_peer
+            && peer.proved.elapsed() >= crate::device_trust::CAPABILITY_RENEWAL
+        {
+            let (session, device) = (peer.session.clone(), peer.device.clone());
+            // A refusal ends the connection's use of the device; nothing
+            // falls back to the capability it held.
+            self.device_peer = None;
+            // Timed from before the device issues it, so it is renewed early
+            // rather than late.
+            let proved = Instant::now();
+            self.device_peer = Some(DevicePeer {
+                capability: self.prove_session(session.clone(), &device, sign, deadline)?,
+                proved,
+                session,
+                device,
+            });
+        }
+        Ok(())
     }
 
     fn device_proof_request(
