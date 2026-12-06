@@ -934,21 +934,19 @@ impl Cagents {
         moved
     }
 
+    /// Files a pane just opened into the strip this window shows: into the
+    /// active channel, or else into the view of the worktree or directory
+    /// the window shows.
     pub(super) fn register_channel_card(&mut self, card: CardId) {
         let Some(id) = self.durable.active_channel else {
-            // Browsers have no launch directory from which to infer a view.
-            // Directory-bearing panes retain their explicit or inferred owner,
-            // and utility panes follow the user's navigation between views.
-            if self
-                .card_state(card)
-                .is_some_and(|state| matches!(state.kind, CardKind::Browser(_)))
-                && !self.durable.card_scopes.contains_key(&card)
-                && let Some(path) = &self.active_workspace
+            if !self.durable.card_scopes.contains_key(&card)
+                && let Some(view) = self.active_workspace.clone()
+                && self.opens_outside_view(card, &view)
             {
                 Arc::make_mut(&mut self.durable)
                     .card_scopes
-                    .insert(card, path.clone());
-                self.worktree_owners.insert(card, path.clone());
+                    .insert(card, view.clone());
+                self.worktree_owners.insert(card, view);
             }
             return;
         };
@@ -959,6 +957,43 @@ impl Cagents {
             }
             channel.focused = Some(card);
         }
+    }
+
+    /// The view a new terminal or conversation at `directory` opens in. A
+    /// window showing a channel or a view keeps it, and the pane joins it
+    /// beside the one the user opened it from, wherever it works (#6967):
+    /// switching to the directory's view would hide the window's other
+    /// panes behind a view the sidebar need not list. A window showing
+    /// neither opens the directory's view.
+    pub(super) fn new_pane_view(&mut self, directory: &Path) -> Task<Message> {
+        if self.durable.active_channel.is_none() && self.active_workspace.is_none() {
+            self.select_worktree(directory.to_owned(), false)
+        } else {
+            Task::none()
+        }
+    }
+
+    /// Whether `card`, just opened while the window shows `view`, would
+    /// otherwise belong to another view, and so leave the strip it opened
+    /// in as soon as the strip is rebuilt. A browser has no directory to
+    /// infer a view from. A terminal or conversation started in another
+    /// directory, such as one its shell had moved to, would belong to that
+    /// directory's view (#6967). Utility panes follow the user's
+    /// navigation between views and belong to none.
+    fn opens_outside_view(&mut self, card: CardId, view: &Path) -> bool {
+        let Some(state) = self.card_state(card) else {
+            return false;
+        };
+        if matches!(state.kind, CardKind::Browser(_)) {
+            return true;
+        }
+        if state.kind.is_utility() || card_directory(state).is_none() {
+            return false;
+        }
+        self.refresh_worktree_owners(None);
+        self.worktree_owners
+            .get(&card)
+            .is_some_and(|owner| owner.as_path() != view)
     }
 
     /// The exact directory a channel enters, where its new panes start, also
@@ -4169,6 +4204,111 @@ mod tests {
             app.terminal_directory(),
             Some(PathBuf::from("/device/other/build"))
         );
+    }
+
+    /// A terminal or conversation opened in another directory, such as
+    /// where the focused shell has moved, opens beside the pane it was
+    /// opened from, and stays in that view (#6967).
+    #[test]
+    fn panes_opened_in_another_directory_join_the_view_the_window_shows() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let (first, shell) = open_a_terminal_elsewhere(&mut app, "/repo", "/elsewhere/x");
+        drop(app.new_native_chat(crate::agent::Provider::Codex, Some(PathBuf::from("/other"))));
+        let chat = app.workspace.focused().unwrap();
+        assert_ne!(chat, shell);
+        assert_eq!(app.active_workspace, Some(PathBuf::from("/repo")));
+        let view = vec![first, shell, chat];
+        assert_eq!(app.workspace.order().collect::<Vec<_>>(), view);
+        assert_eq!(
+            app.durable.card_scopes.get(&chat),
+            Some(&PathBuf::from("/repo"))
+        );
+        // Still there once the view is left and shown again.
+        let _ = app.select_worktree("/elsewhere/x".into(), false);
+        assert!(!app.workspace.order().any(|card| card == shell));
+        let _ = app.select_worktree("/repo".into(), false);
+        assert_eq!(app.workspace.order().collect::<Vec<_>>(), view);
+
+        // A pane opened in the view's own directory needs no filing.
+        let CardKind::Terminal(home) = &terminal("/repo").kind else {
+            unreachable!()
+        };
+        drop(app.add_terminal_recipe(home.launch.clone()));
+        let at_home = app.workspace.focused().unwrap();
+        assert!(app.workspace.order().any(|card| card == at_home));
+        assert!(!app.durable.card_scopes.contains_key(&at_home));
+        assert_eq!(app.active_workspace, Some(PathBuf::from("/repo")));
+    }
+
+    /// A device window, whose new terminals follow the focused one's
+    /// directory on the device (#6963), keeps its view the same way.
+    #[test]
+    fn a_device_window_keeps_its_view_when_a_terminal_opens_elsewhere() {
+        const CHILD: &str = "CAGENTS_TEST_DEVICE_TERMINAL_VIEW";
+        const TEST: &str = "app::worktree_ui::tests::a_device_window_keeps_its_view_when_a_terminal_opens_elsewhere";
+        if std::env::var_os(CHILD).is_none() {
+            let root = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD, "1")
+                .env("XDG_CONFIG_HOME", root.path().join("config"))
+                .env("XDG_DATA_HOME", root.path().join("data"))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        crate::device::save(crate::device::Device {
+            name: "view-test".into(),
+            host: "fixture-device".into(),
+            executable: "cagents".into(),
+        })
+        .unwrap();
+        crate::device::select(Some("view-test")).unwrap();
+        assert!(crate::device::is_remote());
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        open_a_terminal_elsewhere(&mut app, "/device/repo", "/device/elsewhere");
+    }
+
+    /// Opens a terminal at `elsewhere` from one at `view`, which the window
+    /// shows, and checks it opens beside it in that view. The two cards.
+    fn open_a_terminal_elsewhere(
+        app: &mut Cagents,
+        view: &str,
+        elsewhere: &str,
+    ) -> (CardId, CardId) {
+        let first = terminal(view);
+        app.durable = Arc::new(WorkspaceState {
+            cards: vec![first.clone()].into(),
+            focused: Some(first.id),
+            ..WorkspaceState::default()
+        });
+        app.workspace = Cagents::rebuild_workspace(&app.durable);
+        app.workspace.resize_viewport(1_280.0);
+        let _ = app.select_worktree(view.into(), false);
+        assert_eq!(app.active_workspace, Some(PathBuf::from(view)));
+        let CardKind::Terminal(session) = &terminal(elsewhere).kind else {
+            unreachable!()
+        };
+        drop(app.add_terminal_recipe(session.launch.clone()));
+        let shell = app.workspace.focused().unwrap();
+        assert_ne!(shell, first.id);
+        assert_eq!(app.active_workspace, Some(PathBuf::from(view)));
+        assert_eq!(
+            app.workspace.order().collect::<Vec<_>>(),
+            vec![first.id, shell]
+        );
+        assert_eq!(
+            app.durable.card_scopes.get(&shell),
+            Some(&PathBuf::from(view))
+        );
+        (first.id, shell)
     }
 
     #[test]

@@ -12604,13 +12604,7 @@ impl Cagents {
                 return Task::none();
             }
         };
-        let scope = if self.durable.active_channel.is_none()
-            && self.active_workspace.as_deref() != Some(working_directory.as_path())
-        {
-            self.select_worktree(working_directory, false)
-        } else {
-            Task::none()
-        };
+        let scope = self.new_pane_view(&working_directory);
         Task::batch([
             scope,
             self.insert_chat_card_with_lifetime(session, None, ephemeral, None, None),
