@@ -40,7 +40,11 @@ enum Worker {
         handle: Handle,
     },
     Terminal {
+        /// The conversation's name, which the provider reports.
         title: Option<String>,
+        /// The terminal's own title, which names an agent the provider has
+        /// not named, as its pane does.
+        display_title: Option<String>,
         handle: TerminalHandle,
     },
 }
@@ -72,6 +76,7 @@ impl Hosted {
                 directory: record.current_directory().to_path_buf(),
                 worker: Worker::Terminal {
                     title: record.conversation_title().map(str::to_owned),
+                    display_title: record.display_title().map(str::to_owned),
                     handle: record.handle.clone(),
                 },
             });
@@ -102,11 +107,23 @@ impl Hosted {
                     chat: Some(handle),
                 })
             }
-            Worker::Terminal { title, handle } => {
+            Worker::Terminal {
+                title,
+                display_title,
+                handle,
+            } => {
                 if handle.is_completed() {
                     return None;
                 }
                 let activity = handle.agent_activity();
+                // A plain shell's title is a command or a location, never a
+                // name, so only an agent's stands in for one.
+                let title = title.or_else(|| {
+                    let provider = activity?.provider;
+                    provider
+                        .terminal_title(display_title.as_deref()?, &self.directory)
+                        .map(str::to_owned)
+                });
                 Some(Live {
                     id: self.id,
                     surface: Surface::Terminal,
@@ -205,6 +222,62 @@ mod tests {
         assert!(stopped.exited);
         assert_eq!(stopped.state, ActivityState::Idle);
         assert!(stopped.failure.is_some());
+    }
+
+    #[test]
+    fn a_terminal_agent_the_provider_has_not_named_takes_its_terminal_title() {
+        let host = crate::host::service::test_host();
+        let weak = std::sync::Arc::downgrade(&host);
+        host.lock().unwrap().register_client(1);
+        let terminal = |title: &str, agent: bool| {
+            let id = TerminalId::new();
+            let fixture = crate::terminal::RenderStreamFixture::new(|_| {});
+            let recipe = crate::model::LaunchRecipe::shell("/repo/journal".into()).unwrap();
+            {
+                let mut state = host.lock().unwrap();
+                state.reserve_spawn(id).unwrap();
+                state
+                    .finish_spawn(
+                        1,
+                        crate::terminal_ipc::TerminalDescriptor::relaunchable(id, recipe, None)
+                            .session,
+                        fixture.handle.clone(),
+                        false,
+                    )
+                    .unwrap();
+            }
+            fixture.set_agent_activity(agent.then_some(crate::agent::Activity {
+                provider: Provider::Claude,
+                state: ActivityState::Waiting,
+            }));
+            crate::host::state::record_event(
+                &weak,
+                id,
+                crate::terminal::TerminalEvent::TitleChanged(title.into()),
+            );
+            (id, fixture)
+        };
+        let title = |id| {
+            live_sessions(&host)
+                .into_iter()
+                .find(|session| session.id == id)
+                .unwrap()
+                .title
+        };
+
+        let (unnamed, _unnamed) = terminal("✳ Offline-mode cleanup", true);
+        assert_eq!(title(unnamed).as_deref(), Some("Offline-mode cleanup"));
+        let (named, _named) = terminal("✳ Offline-mode cleanup", true);
+        crate::host::state::record_event(
+            &weak,
+            named,
+            crate::terminal::TerminalEvent::ConversationTitleChanged("Renew staging TLS".into()),
+        );
+        assert_eq!(title(named).as_deref(), Some("Renew staging TLS"));
+        let (placeholder, _placeholder) = terminal("✳ Claude Code", true);
+        assert_eq!(title(placeholder), None);
+        let (shell, _shell) = terminal("vim notes.md", false);
+        assert_eq!(title(shell), None);
     }
 
     #[test]

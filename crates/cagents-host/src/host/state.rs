@@ -145,6 +145,11 @@ impl TerminalRecord {
             .map(|(_, title)| title.as_str())
     }
 
+    /// The title the terminal last set, as its pane shows it.
+    pub(super) fn display_title(&self) -> Option<&str> {
+        self.display_title.as_deref()
+    }
+
     /// The shell-reported working directory, falling back to the launch one.
     pub(super) fn current_directory(&self) -> &std::path::Path {
         self.working_directory

@@ -778,28 +778,55 @@ impl Provider {
         } else {
             label
         };
-        if label.is_empty()
-            || Some(label) == cwd.to_str()
-            || Some(label) == directory
-            || [
-                "codex",
-                "omp",
-                "Ready",
-                "Working",
-                "Idle",
-                "Action Required",
-            ]
-            .iter()
-            .any(|default| label.eq_ignore_ascii_case(default))
-        {
-            return None;
+        (!placeholder_title(label, cwd)).then_some(label)
+    }
+
+    /// What to call a terminal agent the provider has not named: the title
+    /// it last gave its terminal, which the terminal's pane shows, without
+    /// the leading glyph that only animates its activity. Providers with a
+    /// title grammar already name the conversation from it, so what that
+    /// grammar refuses stays unnamed here too.
+    pub fn terminal_title<'a>(self, title: &'a str, cwd: &std::path::Path) -> Option<&'a str> {
+        if matches!(self, Self::Omp | Self::Codex) {
+            return self.conversation_title(title, cwd);
         }
-        Some(label)
+        let label = match title.trim_start().chars().next() {
+            Some(glyph) if is_activity_glyph(glyph) => &title.trim_start()[glyph.len_utf8()..],
+            _ => title,
+        }
+        .trim();
+        (!placeholder_title(label, cwd) && !label.eq_ignore_ascii_case(self.label()))
+            .then_some(label)
     }
 }
 
 /// Strip Codex's activity decoration from the conversation name. The app
 /// renders status with icons using observed activity, never inferred title text.
+/// A title that names no conversation: empty, the working directory, or a
+/// provider's name or idle state.
+fn placeholder_title(label: &str, cwd: &std::path::Path) -> bool {
+    let directory = cwd.file_name().and_then(|name| name.to_str());
+    label.is_empty()
+        || Some(label) == cwd.to_str()
+        || Some(label) == directory
+        || [
+            "codex",
+            "omp",
+            "Ready",
+            "Working",
+            "Idle",
+            "Action Required",
+        ]
+        .iter()
+        .any(|default| label.eq_ignore_ascii_case(default))
+}
+
+/// A spinner frame (a Braille pattern) or Claude Code's idle star, which
+/// agents put before their terminal title to show whether they are working.
+fn is_activity_glyph(glyph: char) -> bool {
+    matches!(glyph, '\u{2800}'..='\u{28ff}' | '✳')
+}
+
 pub fn codex_title_without_status(title: &str) -> &str {
     for marker in ["[ ! ] ", "[ . ] ", "[!] ", "[.] "] {
         if let Some(status) = title.strip_prefix(marker)
@@ -975,6 +1002,44 @@ mod tests {
             Provider::Codex.conversation_title("[ ! ] Action Required documentation", cwd),
             Some("[ ! ] Action Required documentation")
         );
+    }
+
+    #[test]
+    fn terminal_titles_name_an_agent_without_its_activity_glyph() {
+        let cwd = std::path::Path::new("/repo/project");
+        for title in [
+            "✳ Offline-mode cleanup",
+            "⠂ Offline-mode cleanup",
+            "⠐ Offline-mode cleanup",
+        ] {
+            assert_eq!(
+                Provider::Claude.terminal_title(title, cwd),
+                Some("Offline-mode cleanup")
+            );
+        }
+        assert_eq!(
+            Provider::Claude.terminal_title("Offline-mode cleanup", cwd),
+            Some("Offline-mode cleanup")
+        );
+        for placeholder in ["✳ Claude Code", "⠂ project", "/repo/project", "✳", "  "] {
+            assert_eq!(Provider::Claude.terminal_title(placeholder, cwd), None);
+        }
+        // A glyph is stripped only as the title's first character.
+        assert_eq!(
+            Provider::Claude.terminal_title("Fix ✳ rendering", cwd),
+            Some("Fix ✳ rendering")
+        );
+        // Codex's and OMP's grammar decides, so a title it refuses stays
+        // unnamed rather than showing its status markers.
+        assert_eq!(
+            Provider::Codex.terminal_title("⠋ Fix parser | project", cwd),
+            Some("Fix parser")
+        );
+        assert_eq!(
+            Provider::Codex.terminal_title("[ ! ] Action Required", cwd),
+            None
+        );
+        assert_eq!(Provider::Omp.terminal_title("π > project", cwd), None);
     }
 
     fn launch(program: &str, arguments: &[&str]) -> LaunchRecipe {
