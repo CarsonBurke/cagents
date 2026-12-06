@@ -62,7 +62,8 @@ pub struct EditEffects {
         skip_serializing_if = "crate::terminal_ipc::before_project_order"
     )]
     pub project_order: Option<Vec<std::path::PathBuf>>,
-    /// A resumed chat moves with its live descriptor on the same card.
+    /// The daemon admitted a new allocation of the same conversation on this
+    /// card, during a resume transfer or its first send.
     #[serde(
         default,
         skip_serializing_if = "crate::terminal_ipc::before_resumed_pane_moves"
@@ -81,8 +82,8 @@ pub struct EditEffects {
     pub browser_agents: Option<Vec<crate::browser_agent::BrowserAgent>>,
 }
 
-/// The allocation a transfer replaced and the exact session that superseded
-/// it on the same card. Window drafts belong to that conversation.
+/// The allocation the host replaced and the exact session that superseded it
+/// on the same card. Window drafts belong to that conversation.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ChatTransferSource {
     pub previous: crate::model::TerminalId,
@@ -339,6 +340,27 @@ impl Mirror {
                 }
                 let mut view = held(revision)?;
                 view.apply(change).ok()?;
+                if let Some(source) = &effects.chat_transfer_source {
+                    let Change::Update { before, pane } = change else {
+                        return None;
+                    };
+                    if !matches!(&before.kind, crate::model::CardKind::Chat(chat) if chat.id == source.previous)
+                        || !view.panes.iter().any(|held| {
+                            held.id == pane.id
+                                && matches!(&held.kind, crate::model::CardKind::Chat(chat) if chat == &source.current)
+                        })
+                    {
+                        return None;
+                    }
+                    // A first send proves only the draft it directly replaced.
+                    view.chat_pane_successions
+                        .retain(|proof| proof.pane != pane.id);
+                    view.record_chat_pane_succession(views::ChatPaneSuccession {
+                        pane: pane.id,
+                        previous: source.previous,
+                        current: source.current.id,
+                    });
+                }
                 view.revision = *after;
                 vec![view]
             }

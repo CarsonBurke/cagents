@@ -2058,9 +2058,23 @@ impl Cagents {
         if let Some(held) = self.unsaved_terminal_pane(scope, id) {
             return Some(LocalPane::Held(held));
         }
+        let first_send_kind = || {
+            let source = self.shared_first_send_source(card)?;
+            Some(
+                self.workspace_model
+                    .views
+                    .iter()
+                    .find(|view| &view.scope == scope)
+                    .and_then(|view| view.panes.iter().find(|pane| pane.id == id))
+                    .map_or(source, |pane| &pane.kind),
+            )
+        };
         Some(LocalPane::Card {
             card,
-            kind: self.held_reopening_kind(scope, id).unwrap_or(&card.kind),
+            kind: self
+                .held_reopening_kind(scope, id)
+                .or_else(first_send_kind)
+                .unwrap_or(&card.kind),
             title: self
                 .held_reported_title(scope, id)
                 .unwrap_or(card.title.as_str()),
@@ -5649,11 +5663,17 @@ impl Cagents {
             }
             match existing {
                 Some((true, saved)) => {
-                    // The daemon can publish the conversation a resume in this
-                    // window started before that start replies. The start owns
-                    // the card's runtime, with its transcript and draft, and
-                    // puts the conversation in the card itself once it is saved.
-                    let resuming = matches!(&pane.kind, CardKind::Chat(session) if self.chat_resume_in_flight(pane.id, session));
+                    // A resume can be published before its reply. A first send
+                    // can still see its original draft before admission. Both
+                    // keep the runtime and local checkpoint that own the start.
+                    let rolling_back = matches!(&pane.kind, CardKind::Chat(session)
+                        if self.first_send_rollback_covers(pane.id, session));
+                    let keeps_chat_start = rolling_back
+                        || matches!(&pane.kind, CardKind::Chat(session)
+                        if self.chat_resume_in_flight(pane.id, session)
+                            || (session.is_unstarted()
+                                && matches!(self.card_state(pane.id).and_then(|card| self.shared_first_send_source(card)),
+                                    Some(CardKind::Chat(source)) if source.id == session.id)));
                     if *saved != pane.kind
                         && matches!(self.cards.get(&pane.id), Some(CardRuntime::Repository(runtime)) if runtime.is_dirty() || runtime.is_saving())
                     {
@@ -5666,12 +5686,13 @@ impl Cagents {
                     // a window still showing the stopped conversation it
                     // replaced would otherwise keep showing it, with actions
                     // that no longer apply to what the pane holds.
-                    let replaced = matches!(&pane.kind, CardKind::Chat(canonical)
+                    let replaced = !rolling_back
+                        && matches!(&pane.kind, CardKind::Chat(canonical)
                         if self.chat_shows_replaced_conversation(pane.id, canonical));
                     if replaced {
                         self.release_replaced_conversation(pane.id);
                     }
-                    if (*saved != pane.kind || replaced) && !resuming {
+                    if (*saved != pane.kind || replaced) && !keeps_chat_start {
                         // Runtime metadata can change, but an exact live actor
                         // remains attached unless the session identity changes.
                         let same_session = !replaced
@@ -5703,12 +5724,11 @@ impl Cagents {
                             // descriptor, which may already name a started
                             // conversation. Text written to a started
                             // conversation is not handed to a different one.
-                            if matches!(pane.kind, CardKind::Chat(_))
+                            if let CardKind::Chat(canonical) = &pane.kind
                                 && matches!(self.cards.get(&pane.id),
                                     Some(CardRuntime::Chat(runtime)) if runtime.session.is_unstarted())
                             {
-                                let started = matches!(&pane.kind, CardKind::Chat(canonical) if !canonical.is_unstarted());
-                                self.carry_unsent_chat(pane.id, started);
+                                self.carry_unsent_chat_to_shared(pane.id, canonical);
                             } else if let CardKind::Chat(canonical) = &pane.kind
                                 && matches!(self.cards.get(&pane.id), Some(CardRuntime::Chat(runtime))
                                 if self.workspace_model.chat_pane_keeps_draft(
@@ -5741,7 +5761,7 @@ impl Cagents {
                     let changed = self.card_state(pane.id).is_some_and(|current| {
                         (!reported && !keep_live && current.title != pane.title)
                             || !keep_live && current.width_fraction != pane.width_fraction
-                            || (!resuming && current.kind != *kind)
+                            || (!keeps_chat_start && current.kind != *kind)
                     });
                     if changed && let Some(current) = self.card_state_mut(pane.id) {
                         if !reported && !keep_live {
@@ -5750,7 +5770,7 @@ impl Cagents {
                         if !keep_live {
                             current.width_fraction = pane.width_fraction;
                         }
-                        if !resuming {
+                        if !keeps_chat_start {
                             current.kind = kind.into_owned();
                         }
                     }
@@ -5760,7 +5780,7 @@ impl Cagents {
                     // replacing it would discard the first start's reply.
                     // A different canonical descriptor still needs attachment.
                     let starting = matches!(&pane.kind, CardKind::Chat(session) if self.chat_start_matches(pane.id, session));
-                    if resuming || self.holds_reopen(pane.id) {
+                    if keeps_chat_start || self.holds_reopen(pane.id) {
                         // Its start attaches the card, or the close it waits
                         // behind does once it has stopped its conversation.
                     } else if !self.cards.contains_key(&pane.id) && !starting {

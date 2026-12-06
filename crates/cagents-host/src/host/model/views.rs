@@ -40,6 +40,22 @@ impl Recorder {
         }
     }
 
+    fn chat_source_changed(
+        &mut self,
+        transaction: &rusqlite::Connection,
+        card: crate::model::CardId,
+        previous: crate::model::TerminalId,
+        current: &crate::chat::Session,
+        resumed: bool,
+    ) -> Result<(), String> {
+        resumed_pane::record_succession(transaction, card, previous, current.id, resumed)?;
+        self.chat_transfer_source = Some(Box::new(ChatTransferSource {
+            previous,
+            current: current.clone(),
+        }));
+        Ok(())
+    }
+
     /// Reads the channel rows and agent records as the edit left them, inside
     /// its transaction.
     pub(super) fn finish(self, db: &Connection) -> Result<EditEffects, String> {
@@ -613,15 +629,15 @@ pub(super) fn apply_recorded(
     recorder: &mut Recorder,
     serving: Option<&crate::model::HostSessionProof>,
 ) -> Result<bool, EditError> {
-    apply_with_resumed_chat(transaction, edit, recorder, serving, None)
+    apply_with_chat_source(transaction, edit, recorder, serving, None)
 }
 
-pub(super) fn apply_with_resumed_chat(
+pub(super) fn apply_with_chat_source(
     transaction: &rusqlite::Transaction<'_>,
     edit: &ModelEdit,
     recorder: &mut Recorder,
     serving: Option<&crate::model::HostSessionProof>,
-    resumed: Option<&crate::chat::Session>,
+    chat_source: Option<ChatSourceEdit<'_>>,
 ) -> Result<bool, EditError> {
     let scope = match edit {
         ModelEdit::SeedView { scope, .. } | ModelEdit::ChangeView { scope, .. } => scope,
@@ -740,22 +756,21 @@ pub(super) fn apply_with_resumed_chat(
                         .iter_mut()
                         .find(|pane| pane.id == *id)
                         .ok_or_else(|| format!("Pane {id} is not in the source view"))?;
-                    if let Some(session) = resumed {
+                    let resumed = if let Some(ChatSourceEdit::Resume(session)) = chat_source {
                         let crate::model::CardKind::Chat(previous) = &current.kind else {
                             return Err(EditError::RevisionConflict);
                         };
                         let old = previous.id;
                         *current =
                             resumed_pane::for_transfer(transaction, current, session, serving)?;
-                        resumed_pane::record_transfer(transaction, *id, old, session.id)?;
-                        recorder.chat_transfer_source = Some(Box::new(ChatTransferSource {
-                            previous: old,
-                            current: session.clone(),
-                        }));
-                    }
+                        recorder.chat_source_changed(transaction, *id, old, session, true)?;
+                        true
+                    } else {
+                        false
+                    };
                     let pane = current.clone();
                     if destination == scope {
-                        resumed.is_some()
+                        resumed
                     } else {
                         let destination_existed =
                             store::scope_id(transaction, destination)?.is_some();
@@ -773,7 +788,7 @@ pub(super) fn apply_with_resumed_chat(
                         deferred_target = Some((target_before, target, destination_existed));
                         transfer_agent(transaction, &pane, destination, recorder)?;
                         // The row moves, so what hangs off the pane moves with it.
-                        if resumed.is_some() {
+                        if resumed {
                             store::move_pane_with_source(transaction, &pane, destination_row)?;
                         } else {
                             store::move_pane(transaction, *id, destination_row)?;
@@ -831,6 +846,24 @@ pub(super) fn apply_with_resumed_chat(
                             previous.as_ref(),
                             current,
                         )?;
+                        if changed
+                            && matches!(chat_source, Some(ChatSourceEdit::FirstSend))
+                            && let (
+                                Some(crate::model::CardKind::Chat(previous)),
+                                Some(crate::model::CardKind::Chat(current)),
+                            ) = (previous.as_ref(), current)
+                            && previous.is_unstarted()
+                            && current.is_unstarted()
+                            && previous.id != current.id
+                        {
+                            recorder.chat_source_changed(
+                                transaction,
+                                pane.id,
+                                previous.id,
+                                current,
+                                false,
+                            )?;
+                        }
                         changed
                     }
                 }

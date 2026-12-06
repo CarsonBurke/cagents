@@ -21235,26 +21235,32 @@ fn a_draft_back_from_a_lost_start_keeps_its_own_model() {
 }
 
 #[test]
-fn a_saved_draft_model_for_another_provider_is_ignored() {
-    let (mut app, card, _) = draft_app_for(Provider::Claude);
-    let expected = app.chat_draft_snapshot(Provider::Claude);
-    app.chat_ui.draft_models.insert(
-        card,
-        ChatDraftModel {
-            session: chat_runtime(&app, card).session.id,
-            provider: Provider::Codex,
-            model: Some("other-model".into()),
-            reasoning: Some("low".into()),
-        },
-    );
-    let CardRuntime::Chat(runtime) = app.cards.remove(&card).unwrap() else {
-        unreachable!()
-    };
-    drop(app.open_chat_draft(card, runtime.session.clone()));
-    let runtime = chat_runtime(&app, card);
-    assert_eq!(runtime.snapshot.selected_model, expected.selected_model);
-    assert_eq!(runtime.snapshot.reasoning, expected.reasoning);
-    assert!(!app.chat_ui.draft_models.contains_key(&card));
+fn a_saved_draft_model_for_another_provider_or_unrelated_session_is_discarded() {
+    for same_session in [true, false] {
+        let (mut app, card, _) = draft_app_for(Provider::Claude);
+        let expected = app.chat_draft_snapshot(Provider::Claude);
+        let current = chat_runtime(&app, card).session.clone();
+        let (session, provider) = if same_session {
+            (current.id, Provider::Codex)
+        } else {
+            (TerminalId::new(), Provider::Claude)
+        };
+        app.chat_ui.draft_models.insert(
+            card,
+            ChatDraftModel {
+                session,
+                provider,
+                model: Some("other-model".into()),
+                reasoning: Some("low".into()),
+            },
+        );
+        app.cards.remove(&card);
+        drop(app.open_chat_draft(card, current));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.snapshot.selected_model, expected.selected_model);
+        assert_eq!(runtime.snapshot.reasoning, expected.reasoning);
+        assert!(!app.chat_ui.draft_models.contains_key(&card));
+    }
 }
 
 #[test]
