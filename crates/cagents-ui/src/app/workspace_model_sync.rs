@@ -2945,7 +2945,9 @@ impl Cagents {
                     self.set_workspace_reopening(Some(
                         super::shared_views::WorkspaceReopening::Unverified,
                     ));
-                    return Task::none();
+                    // The writer stays fenced, but the first sends waiting
+                    // for this registry have received a definitive refusal.
+                    return self.refuse_first_sends_without_registry();
                 }
                 tracing::debug!(%error, "this daemon has no shared workspace model");
                 self.shared_views.registry_unavailable = true;
