@@ -166,6 +166,12 @@ fn a_window_reopens_an_agents_conversation_only_in_its_directory() {
     let ServerResponse::ChatAttached { session, .. } = reopen().unwrap() else {
         panic!("the conversation did not reopen");
     };
+    // ChatAttached can arrive before the provider runs its initialization.
+    // The fixture logs its directory before replying to initialize.
+    let handle = host.lock().unwrap().chats[&session.id].handle.clone();
+    crate::test_timing::eventually("the reopened Claude provider becoming ready", || {
+        handle.is_ready()
+    });
     assert_eq!(directories(), [nested.as_path(), nested.as_path()]);
     let (agent, _) = status(&host, &Authority::default(), accepted.agent.id).unwrap();
     assert_eq!(agent.session.map(|bound| bound.id()), Some(session.id));
