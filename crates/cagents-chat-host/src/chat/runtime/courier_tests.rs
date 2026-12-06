@@ -295,6 +295,10 @@ impl Adapter for GatedAdapter {
         if frame["courier_fixture_compaction"] == true {
             return Ok(Step::default());
         }
+        if frame["courier_fixture_steer_held"] == true {
+            let _ = self.held_steer_received.try_send(());
+            return Ok(Step::default());
+        }
         // The provider's answer, once the steer has reached it.
         if let Some(text) = frame["courier_fixture_steer"].as_str() {
             if self.holds_answer {
@@ -405,26 +409,25 @@ impl RequestRaceFixture {
     /// conversation. As the close reaches it, it says it started the steer
     /// for [`AtClose::Starts`], or only begins to for [`AtClose::Cut`].
     pub fn holding_steer(at_close: AtClose) -> Self {
-        // Closing ends its input, then signals it.
-        let script = r#"held=
-            close() {
-                trap '' TERM
-                if [ -n "$held" ]; then
-                    case $1 in
-                        start) printf '%s\n' "$held" ;;
-                        cut) printf '%s' "$held" ;;
-                    esac
-                fi
-                exit 0
-            }
-            trap 'close "$1"' TERM
+        // The actor closes stdin before terminating the provider. Let EOF
+        // alone trigger its final output so TERM cannot interrupt that write.
+        let script = r#"trap '' TERM
+            held=
             while IFS= read -r line; do
                 case $line in
-                    *courier_fixture_steer*) held=$line ;;
+                    *courier_fixture_steer*)
+                        held=$line
+                        printf '%s\n' '{"courier_fixture_steer_held":true}'
+                        ;;
                     *) printf '%s\n' "$line" ;;
                 esac
             done
-            close "$1""#;
+            if [ -n "$held" ]; then
+                case $1 in
+                    start) printf '%s\n' "$held" ;;
+                    cut) printf '%s' "$held" ;;
+                esac
+            fi"#;
         let arguments = [
             "-c",
             script,
@@ -660,8 +663,8 @@ impl RequestRaceFixture {
         self.observed.steered.lock().unwrap().clone()
     }
 
-    /// Wait for the steer to reach the fixture provider and echo through its
-    /// real pipe while the adapter holds the provider's answer.
+    /// Wait for the fixture provider to read the steer and acknowledge it
+    /// through the pipe without reporting that it started.
     pub fn wait_for_held_steer(&self) {
         self.held_steer_received
             .recv_timeout(TIMEOUT)
@@ -1198,7 +1201,8 @@ fn a_held_steer_is_refused_to_the_courier_when_cagents_closes_the_conversation_f
                 Duration::from_millis(200),
             )
             .unwrap();
-        assert_eq!(answer.within(Duration::from_millis(200)), None);
+        fixture.wait_for_held_steer();
+        assert_eq!(answer.within(Duration::ZERO), None);
         fixture.close();
         let outcome = answer.within(TIMEOUT).expect("answered at close");
         match at_close {
@@ -1240,7 +1244,8 @@ fn closing_a_conversation_that_holds_a_steer_for_its_next_turn_ends_promptly() {
                 Duration::from_millis(200),
             )
             .unwrap();
-        assert_eq!(answer.within(Duration::from_millis(200)), None);
+        fixture.wait_for_held_steer();
+        assert_eq!(answer.within(Duration::ZERO), None);
         fixture.set_state("courier-awaited");
         let closing = Instant::now();
         fixture.close();
