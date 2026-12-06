@@ -16171,36 +16171,132 @@ fn an_image_no_read_returned_has_no_description() {
 }
 
 #[test]
-fn an_idle_observation_does_not_release_a_submitted_claude_prompt() {
+fn a_previous_turns_untagged_idle_cannot_time_out_the_next_claude_prompt() {
     for async_input in [false, true] {
         let mut adapter = Claude {
             ready: true,
             async_input,
             ..Default::default()
         };
-        let send = |adapter: &mut Claude| {
-            adapter.send_prompt("Check the report".into(), Vec::new(), PromptMode::Send)
+        let send = |adapter: &mut Claude, text: &str| {
+            adapter.send_prompt(text.into(), Vec::new(), PromptMode::Send)
         };
-        send(&mut adapter).unwrap();
+        let finish = |id: &Value, uuid| json!({"type":"result","uuid":uuid,"command_uuid":id,"subtype":"success","is_error":false});
+        let previous = send(&mut adapter, "First").unwrap();
+        adapter
+            .receive(finish(&previous.writes[0]["uuid"], "first-result"))
+            .unwrap();
+        let next = send(&mut adapter, "Second").unwrap();
         let idle = adapter
             .receive(json!({"type":"system","subtype":"session_state_changed","state":"idle"}))
             .unwrap();
         assert_eq!(last_status(&idle), None);
-        assert!(send(&mut adapter).is_err());
-        let deadline = adapter.outcome_deadline().unwrap();
+        assert_eq!(adapter.outcome_deadline(), None);
         assert!(
             adapter
-                .expire_outcome(deadline - Duration::from_millis(1))
+                .expire_outcome(Instant::now() + IDLE_RESULT_GRACE)
                 .is_none()
         );
+        assert!(send(&mut adapter, "Third").is_err());
 
-        let result = json!({"type":"result","uuid":"done","subtype":"success","is_error":false});
+        let result = finish(&next.writes[0]["uuid"], "second-result");
         assert_eq!(
             last_status(&adapter.receive(result).unwrap()),
             Some((false, "Claude turn complete"))
         );
-        assert!(adapter.expire_outcome(deadline).is_none());
-        assert!(send(&mut adapter).is_ok());
+        assert!(send(&mut adapter, "Third").is_ok());
+    }
+}
+
+#[test]
+fn an_acknowledged_stop_allows_idle_recovery_before_claude_confirms_start() {
+    for idle_first in [false, true] {
+        let mut adapter = Claude {
+            ready: true,
+            ..Default::default()
+        };
+        adapter
+            .send_prompt("First".into(), Vec::new(), PromptMode::Send)
+            .unwrap();
+        adapter
+            .receive(json!({"type":"system","subtype":"session_state_changed","state":"running"}))
+            .unwrap();
+        assert!(!adapter.turn_start.is_confirmed());
+
+        let idle = json!({"type":"system","subtype":"session_state_changed","state":"idle"});
+        let interrupt = adapter.command(Command::Interrupt).unwrap();
+        if idle_first {
+            adapter.receive(idle.clone()).unwrap();
+            assert_eq!(adapter.outcome_deadline(), None);
+        }
+        adapter
+            .receive(reply(
+                interrupt.writes[0]["request_id"].as_str().unwrap(),
+                json!({"still_queued":[]}),
+            ))
+            .unwrap();
+        if !idle_first {
+            adapter.receive(idle).unwrap();
+        }
+
+        let deadline = adapter.outcome_deadline().unwrap();
+        let recovered = adapter.expire_outcome(deadline).unwrap();
+        assert!(recovered.events.contains(&Event::TurnSettled));
+        assert!(
+            adapter
+                .send_prompt("Next".into(), Vec::new(), PromptMode::Send)
+                .is_ok()
+        );
+    }
+}
+
+#[test]
+fn idle_and_an_old_stop_reply_cannot_settle_the_next_claude_prompt() {
+    for prior_reservation in [false, true] {
+        let mut adapter = Claude {
+            ready: true,
+            ..Default::default()
+        };
+        if prior_reservation {
+            for state in ["running", "idle"] {
+                adapter
+                    .receive(
+                        json!({"type":"system","subtype":"session_state_changed","state":state}),
+                    )
+                    .unwrap();
+            }
+            assert!(adapter.turn_start.is_started());
+            assert!(!adapter.activity.is_busy());
+        }
+        let old_stop = adapter.command(Command::Interrupt).unwrap();
+        adapter
+            .send_prompt("First".into(), Vec::new(), PromptMode::Send)
+            .unwrap();
+        let current_stop = adapter.command(Command::Interrupt).unwrap();
+        let idle = json!({"type":"system","subtype":"session_state_changed","state":"idle"});
+        adapter.receive(idle).unwrap();
+
+        adapter
+            .receive(reply(
+                old_stop.writes[0]["request_id"].as_str().unwrap(),
+                json!({"still_queued":[]}),
+            ))
+            .unwrap();
+        assert_eq!(adapter.outcome_deadline(), None);
+        assert_eq!(adapter.interruption, Some(false));
+
+        adapter
+            .receive(json!({
+                "type":"control_response",
+                "response":{
+                    "request_id":current_stop.writes[0]["request_id"],
+                    "subtype":"error",
+                    "error":"Stop refused"
+                }
+            }))
+            .unwrap();
+        assert!(adapter.idle_result.is_none());
+        assert!(adapter.activity.is_busy());
     }
 }
 
@@ -16208,7 +16304,8 @@ fn an_idle_observation_does_not_release_a_submitted_claude_prompt() {
 fn idle_without_a_result_eventually_releases_the_claude_run() {
     use crate::{agent_execution::ProviderEvent, model::RunId, notifications::Kind};
 
-    for started in [false, true] {
+    for receipt in ["queued", "completed", "started"] {
+        let started = receipt == "started";
         let mut adapter = Claude {
             ready: true,
             async_input: true,
@@ -16225,11 +16322,10 @@ fn idle_without_a_result_eventually_releases_the_claude_run() {
             .unwrap();
         let id = &sent.writes[0]["uuid"];
         let lifecycle = |state| json!({"type":"command_lifecycle","command_uuid":id,"state":state});
-        if started {
-            adapter.receive(lifecycle("started")).unwrap();
-        } else {
+        if receipt == "completed" {
             adapter.receive(lifecycle("queued")).unwrap();
         }
+        adapter.receive(lifecycle(receipt)).unwrap();
         let queued = adapter
             .send_prompt("Keep me queued".into(), Vec::new(), PromptMode::Queue)
             .unwrap();
@@ -16241,6 +16337,11 @@ fn idle_without_a_result_eventually_releases_the_claude_run() {
 
         assert_eq!(last_status(&adapter.receive(idle.clone()).unwrap()), None);
         let deadline = adapter.outcome_deadline().unwrap();
+        assert!(
+            adapter
+                .expire_outcome(deadline - Duration::from_millis(1))
+                .is_none()
+        );
         adapter.receive(idle).unwrap();
         assert_eq!(adapter.outcome_deadline(), Some(deadline));
         let recovered = adapter.expire_outcome(deadline).unwrap();
@@ -16301,7 +16402,7 @@ fn claudes_result_cannot_settle_another_commands_run() {
             )
             .unwrap();
         let id = &sent.writes[0]["uuid"];
-        let idle = json!({"type":"system","subtype":"session_state_changed","state":"idle"});
+        let idle = json!({"type":"system","subtype":"session_state_changed","state":"idle","command_uuid":id});
         adapter.receive(idle).unwrap();
         let deadline = adapter.outcome_deadline().unwrap();
         if started {
