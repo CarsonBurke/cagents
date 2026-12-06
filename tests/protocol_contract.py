@@ -259,7 +259,7 @@ class LedgerContractTests(unittest.TestCase):
         self.git("checkout", "-qb", "right", base)
         right_path = self.capability("example.right.v1")
         self.commit()
-        self.git("merge", "--no-commit", left)
+        self.git("-c", "user.name=Contract fixture", "-c", "user.email=fixture@example.invalid", "merge", "--no-commit", left)
         self.ok("--base-ref", left)
         self.assertTrue((self.root / left_path).is_file())
         self.assertTrue((self.root / right_path).is_file())
