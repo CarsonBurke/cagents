@@ -4566,6 +4566,45 @@ pub(in crate::app) mod tests {
         });
     }
 
+    #[test]
+    fn channel_cleanup_transport_failure_answers_the_confirmed_project_removal() {
+        use crate::app::tests::{DAEMON_OUTAGE, DAEMON_OUTAGE_ERROR};
+
+        removal_callback_test(|| {
+            let (mut app, repository, _, _) = removal_receipt_app();
+            let project = app.sidebar_model.projects[0].id;
+            let channel = ChannelId::new();
+            Arc::make_mut(&mut app.durable)
+                .channels
+                .push(ProjectChannel {
+                    id: channel,
+                    project_id: project,
+                    title: "Investigation".into(),
+                    title_source: Default::default(),
+                    ordinal: 0,
+                    shared: true,
+                    cards: vec![],
+                    focused: None,
+                    checkout: None,
+                });
+            app.project_ui
+                .confirmed_local_channels
+                .insert(repository.clone(), BTreeSet::from([channel]));
+            drop(app.close_shared_project(&repository, &[channel]));
+            assert!(app.project_cleanup_requested_here(project));
+            drop(
+                app.handle_channel_ui(super::super::channel_ui::Action::SessionsClosed(
+                    channel,
+                    app.channel_ui.close_operation(channel),
+                    Err(DAEMON_OUTAGE_ERROR.into()),
+                )),
+            );
+            let notice = app.status.take().expect("failed channel cleanup");
+            assert_eq!(notice.key, Some(NoticeKey::ChannelDelete(channel)));
+            assert!(!notice.replaced_by(&DAEMON_OUTAGE));
+        });
+    }
+
     fn removal_lsp_app() -> (Cagents, tempfile::TempDir, Target) {
         let root = tempfile::tempdir().unwrap();
         let repository = root.path().join("repository");

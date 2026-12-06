@@ -29,6 +29,48 @@ fn peer_draft() -> Pane {
 }
 
 #[test]
+fn a_deferred_new_channel_terminal_keeps_its_requested_failure_notice() {
+    use crate::app::tests::{DAEMON_OUTAGE, DAEMON_OUTAGE_ERROR};
+
+    for requested in [false, true] {
+        let (mut app, channel, _, _) = fixture();
+        let (publish, _requests) = test_model_channel();
+        app.workspace_model_tx = publish;
+        app.active_workspace = Some("/repo".into());
+        Arc::make_mut(&mut app.durable).active_channel = Some(channel);
+        app.settings.default_channel_pane = settings::DefaultPane::Terminal;
+        app.set_workspace_reopening(Some(WorkspaceReopening::Unverified));
+        if requested {
+            drop(app.ensure_new_channel_default_pane());
+        }
+        drop(app.ensure_default_pane());
+        assert!(app.workspace.cards().is_empty());
+        app.set_workspace_reopening(None);
+        drop(app.run_deferred_default_pane());
+        let card = app.workspace.focused().expect("default terminal");
+        assert!(!app.terminal_start_in_flight(card));
+
+        let mut pane = Pane::from_card(app.card_state(card).unwrap(), None).unwrap();
+        pane.pending_terminal_start = true;
+        let CardKind::Terminal(session) = &pane.kind else {
+            panic!("default terminal session");
+        };
+        let terminal = session.id;
+        app.workspace_model.views = vec![View {
+            panes: vec![pane],
+            ..View::empty(channel)
+        }];
+        let intent = app
+            .accept_terminal_creation(card)
+            .expect("accepted terminal");
+        drop(app.terminal_started(card, intent, terminal, Err(DAEMON_OUTAGE_ERROR.into())));
+        let notice = app.status.take().expect("terminal failure");
+        assert_eq!(notice.key, Some(NoticeKey::TerminalStart(card)));
+        assert_eq!(notice.replaced_by(&DAEMON_OUTAGE), !requested);
+    }
+}
+
+#[test]
 fn a_copied_empty_channel_waits_for_its_shared_panes_before_opening_a_default() {
     let (mut app, channel, _, _requests) = loading_channel();
     drop(app.ensure_default_pane());
@@ -38,7 +80,11 @@ fn a_copied_empty_channel_waits_for_its_shared_panes_before_opening_a_default() 
     );
     assert_eq!(
         app.shared_views.deferred_default,
-        Some((Scope::Channel(channel), "/repo".into()))
+        Some(DeferredDefaultPane {
+            scope: Scope::Channel(channel),
+            directory: "/repo".into(),
+            intent: TerminalStartIntent::Background,
+        })
     );
 
     let incoming = peer_draft();

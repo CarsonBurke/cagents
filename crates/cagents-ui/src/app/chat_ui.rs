@@ -12230,21 +12230,23 @@ impl Cagents {
         &mut self,
         directory: PathBuf,
         pane: settings::DefaultPane,
+        intent: TerminalStartIntent,
     ) -> Task<Message> {
         match pane {
             settings::DefaultPane::Terminal => {
                 if self.shared_registry_connecting()
                     && self.worktree_view_scope(&directory).is_some()
                 {
-                    self.shared_views.deferred_default = self
-                        .default_pane_scope(&directory)
-                        .map(|scope| (scope, directory.clone()));
+                    if let Some(scope) = self.default_pane_scope(&directory) {
+                        self.defer_default_pane(scope, directory, intent);
+                    }
                     return Task::none();
                 }
-                self.shared_views.creating_default =
-                    self.workspace_model.identity != crate::workspace_model::NO_REGISTRY;
+                self.shared_views.creating_default = (self.workspace_model.identity
+                    != crate::workspace_model::NO_REGISTRY)
+                    .then_some(intent);
                 let task = self.add_terminal(directory);
-                self.shared_views.creating_default = false;
+                self.shared_views.creating_default = None;
                 task
             }
             settings::DefaultPane::NativeChat => self.new_native_chat_with_lifetime(
@@ -12256,14 +12258,14 @@ impl Cagents {
     }
 
     pub(super) fn ensure_default_pane(&mut self) -> Task<Message> {
-        self.ensure_default_pane_after_loading(true)
+        self.ensure_default_pane_after_loading(true, TerminalStartIntent::Background)
     }
 
     /// A channel created by this window is known to be empty. Opening an
     /// existing channel instead waits for its shared panes before offering an
     /// automatic composer that could receive typing intended for those panes.
     pub(super) fn ensure_new_channel_default_pane(&mut self) -> Task<Message> {
-        self.ensure_default_pane_after_loading(false)
+        self.ensure_default_pane_after_loading(false, TerminalStartIntent::Open)
     }
 
     /// Offers the automatic pane a loading scope deferred, once that scope
@@ -12273,15 +12275,15 @@ impl Cagents {
         if self.shared_views.reopening.is_some() {
             return Task::none();
         }
-        let Some((scope, path)) = self.shared_views.deferred_default.take() else {
+        let Some(deferred) = self.shared_views.deferred_default.take() else {
             return Task::none();
         };
-        if self.active_workspace.as_ref() != Some(&path)
-            || self.default_pane_scope(&path).as_ref() != Some(&scope)
+        if self.active_workspace.as_ref() != Some(&deferred.directory)
+            || self.default_pane_scope(&deferred.directory).as_ref() != Some(&deferred.scope)
         {
             return Task::none();
         }
-        self.ensure_default_pane()
+        self.ensure_default_pane_after_loading(true, deferred.intent)
     }
 
     pub(super) fn default_pane_scope(
@@ -12294,7 +12296,24 @@ impl Cagents {
             .or_else(|| self.worktree_view_scope(directory))
     }
 
-    fn ensure_default_pane_after_loading(&mut self, wait_for_shared: bool) -> Task<Message> {
+    fn defer_default_pane(
+        &mut self,
+        scope: crate::workspace_model::views::Scope,
+        directory: PathBuf,
+        intent: TerminalStartIntent,
+    ) {
+        self.shared_views.deferred_default = Some(shared_views::DeferredDefaultPane {
+            scope,
+            directory,
+            intent,
+        });
+    }
+
+    fn ensure_default_pane_after_loading(
+        &mut self,
+        wait_for_shared: bool,
+        intent: TerminalStartIntent,
+    ) -> Task<Message> {
         let Some(directory) = self.active_workspace.clone() else {
             return Task::none();
         };
@@ -12308,22 +12327,36 @@ impl Cagents {
         }
         // A daemon without a shared model never admits the scope, so its
         // windows keep offering the pane at once, as before.
-        if let Some(scope) = self.default_pane_scope(&directory)
+        let scope = self.default_pane_scope(&directory);
+        let deferred = self
+            .shared_views
+            .deferred_default
+            .as_ref()
+            .filter(|held| Some(&held.scope) == scope.as_ref() && held.directory == directory);
+        let intent = if deferred.is_some_and(|held| held.intent == TerminalStartIntent::Open) {
+            TerminalStartIntent::Open
+        } else {
+            intent
+        };
+        if let Some(scope) = scope
             && (self.shared_views.reopening.is_some()
                 || wait_for_shared
                     && (self.shared_registry_connecting()
                         || (self.workspace_model.identity != crate::workspace_model::NO_REGISTRY
                             && !self.shared_views.scope_settled(&scope))))
         {
-            self.shared_views.deferred_default = Some((scope, directory));
+            self.defer_default_pane(scope, directory, intent);
             return Task::none();
+        }
+        if deferred.is_some() {
+            self.shared_views.deferred_default = None;
         }
         let pane = if self.durable.active_channel.is_some() {
             self.settings.default_channel_pane
         } else {
             self.settings.default_worktree_pane
         };
-        self.add_default_pane(directory, pane)
+        self.add_default_pane(directory, pane, intent)
     }
 
     pub(super) fn unused_default_chats(&self) -> impl Iterator<Item = CardId> + '_ {
