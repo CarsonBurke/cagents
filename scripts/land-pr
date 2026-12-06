@@ -24,6 +24,7 @@ still be running), 1 unexpected error, 2 usage, 3 conflicts with main, 4 the
 head moved, 5 refused, 6 CI failed, 7 CI did not finish in time.
 """
 import argparse
+import collections
 import contextlib
 import fcntl
 import importlib.machinery
@@ -367,10 +368,12 @@ def adds_only(patch):
 def deleted_by(root, base, head, path):
     """The commits that last wrote the lines of BASE's PATH that HEAD deletes.
 
-    A line HEAD writes again elsewhere in the file is moved, not deleted.
+    A line HEAD writes again elsewhere in the file is moved, not deleted, each
+    written line accounting for one deleted line of the same text.
     """
-    diff = git(root, "--literal-pathspecs", "diff", "--no-renames", "-U0", base, head, "--", path).stdout
-    deleted, added, line = {}, set(), None
+    diff = git(root, "--literal-pathspecs", "diff", "--no-color", "--no-ext-diff", "--no-renames", "-U0",
+               base, head, "--", path).stdout
+    deleted, added, line = {}, collections.Counter(), None
     for text in diff.splitlines():
         if text.startswith("@@"):
             line = int(text.split()[1][1:].partition(",")[0])
@@ -380,9 +383,13 @@ def deleted_by(root, base, head, path):
             deleted[line] = text[1:]
             line += 1
         elif text.startswith("+"):
-            added.add(text[1:])
-    ranges = [arg for number, text in deleted.items() if text not in added
-              for arg in ("-L", f"{number},{number}")]
+            added[text[1:]] += 1
+    ranges = []
+    for number, text in deleted.items():
+        if added[text]:
+            added[text] -= 1
+        else:
+            ranges += ["-L", f"{number},{number}"]
     if not ranges:
         return set()
     blame = git(root, "--literal-pathspecs", "blame", "--porcelain", *ranges, base, "--", path).stdout
