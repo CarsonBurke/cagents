@@ -12354,6 +12354,8 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         settings_ack_generation: 0,
         settings_reset_generation: None,
         settings_save_lane: Arc::new(std::sync::Mutex::new(None)),
+        window_view_save_lane: Default::default(),
+        window_view_save_pending: false,
         update_prepared: false,
         update_flush_pending: false,
         update_generation: 0,

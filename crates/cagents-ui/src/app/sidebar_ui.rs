@@ -282,7 +282,7 @@ impl Cagents {
         // of the tree; ask the tree drawn now before it does.
         if action == SidebarAction::ToggleInProgress {
             if !self.sidebar_state.toggle_in_progress() {
-                return ControlFlow::Break(Task::none());
+                return ControlFlow::Break(self.save_window_view_soon());
             }
             return ControlFlow::Break(
                 sidebar::in_progress_holds_focus(
@@ -885,14 +885,17 @@ impl Cagents {
                 }
                 Self::source_control_history_task(self.history_ui.next_page_request(), key, self.sidebar_model.source_control.as_ref().and_then(|source| source.head_oid.as_deref()).and_then(|oid| crate::repository::Oid::parse_object(oid).ok()), page)
             }
-            SidebarAction::CloseControls => Task::none(),
+            SidebarAction::CloseControls => self.save_window_view_soon(),
             SidebarAction::ToggleControls => {
                 let target = if self.sidebar_state.controls_expanded() {
                     sidebar::search_focus_id()
                 } else {
                     sidebar::search_toggle_focus_id()
                 };
-                iced::widget::operation::focus(target).map(cosmic::Action::App)
+                Task::batch([
+                    iced::widget::operation::focus(target).map(cosmic::Action::App),
+                    self.save_window_view_soon(),
+                ])
             }
             // Renaming and duplicating belong to standalone ceditor;
             // this model never enables those menu items. The two copy
@@ -934,10 +937,8 @@ impl Cagents {
             SidebarAction::SearchChanged(_)
             | SidebarAction::SetFilter(_)
             | SidebarAction::ToggleProject(_)
-            | SidebarAction::ToggleWorktrees(_)
-            | SidebarAction::ToggleInProgress
-            | SidebarAction::ListHover(_)
-            => Task::none(),
+            | SidebarAction::ToggleWorktrees(_) => self.save_window_view_soon(),
+            SidebarAction::ToggleInProgress | SidebarAction::ListHover(_) => Task::none(),
             // The settings page edits the same default, so this goes
             // through its path: the page's draft, the save and the
             // sidebar all follow.

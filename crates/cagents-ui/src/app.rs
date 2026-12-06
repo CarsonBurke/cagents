@@ -3137,6 +3137,34 @@ struct WindowView {
     acknowledged_merged_worktree_notices: BTreeMap<crate::model::WorktreeId, String>,
 }
 
+/// Orders view-only saves together with the view carried by a settings save.
+struct WindowViewSave {
+    revision: u64,
+    committed: Arc<std::sync::Mutex<u64>>,
+}
+
+impl WindowViewSave {
+    fn write(
+        self,
+        store: &crate::persistence::StateStore,
+        view: &WindowView,
+    ) -> Result<(), String> {
+        let mut committed = self
+            .committed
+            .lock()
+            .map_err(|_| "window view save lane unavailable")?;
+        if *committed >= self.revision {
+            return Ok(());
+        }
+        let value = serde_json::to_string(view).map_err(|error| error.to_string())?;
+        store
+            .save_window_view(&value)
+            .map_err(|error| error.to_string())?;
+        *committed = self.revision;
+        Ok(())
+    }
+}
+
 /// Captured on the event loop; all storage work runs on the blocking pool.
 struct SettingsSave {
     generation: u64,
@@ -3144,6 +3172,7 @@ struct SettingsSave {
     base: AppSettings,
     desired: AppSettings,
     view: WindowView,
+    view_save: WindowViewSave,
     store: Option<Arc<crate::persistence::StateStore>>,
     lane: Arc<std::sync::Mutex<Option<SettingsSaved>>>,
     chat_preferences: HashMap<settings::ChatPreference, u64>,
@@ -3169,10 +3198,7 @@ impl SettingsSave {
             return Ok(saved.clone());
         }
         if let Some(store) = self.store {
-            let value = serde_json::to_string(&self.view).map_err(|error| error.to_string())?;
-            store
-                .save_window_view(&value)
-                .map_err(|error| error.to_string())?;
+            self.view_save.write(&store, &self.view)?;
         }
         let already_saved = lane.as_ref().map_or(0, |saved| saved.generation);
         if self
@@ -4170,6 +4196,8 @@ pub enum Message {
     /// The delay on saving a change of navigation alone has passed, for the
     /// save armed with this generation; a superseded one is discarded.
     NavigationSaveDue(u64),
+    WindowViewSaveDue,
+    WindowViewSaved(Result<(), String>),
     ReplicaCaptureDue(u64),
     /// The delay on saving runtime-reported card titles has passed.
     ReportedTitleSaveDue,
@@ -5189,6 +5217,8 @@ pub struct Cagents {
     settings_ack_generation: u64,
     settings_reset_generation: Option<u64>,
     settings_save_lane: Arc<std::sync::Mutex<Option<SettingsSaved>>>,
+    window_view_save_lane: Arc<std::sync::Mutex<u64>>,
+    window_view_save_pending: bool,
     update_prepared: bool,
     update_flush_pending: bool,
     update_generation: u64,
@@ -11278,8 +11308,13 @@ impl Cagents {
             }
         }
         self.trim_warm_chats();
-        if synchronize_scroll && update.offset_changed {
-            tasks.push(self.synchronize_workspace_scroll());
+        if update.offset_changed {
+            if synchronize_scroll {
+                tasks.push(self.synchronize_workspace_scroll());
+            }
+            if self.active_workspace.is_some() {
+                tasks.push(self.save_window_view_soon());
+            }
         }
         if let Some(card) = self.workspace.take_widget_focus_request() {
             tasks.push(self.focus_pane_keyboard(card));
@@ -11308,6 +11343,16 @@ impl Cagents {
             DurableChange::None => {}
         }
         Task::batch(tasks)
+    }
+
+    fn save_window_view_soon(&mut self) -> Task<Message> {
+        if self.session.is_none() || std::mem::replace(&mut self.window_view_save_pending, true) {
+            return Task::none();
+        }
+        cosmic::task::future(async {
+            tokio::time::sleep(NAVIGATION_SAVE_DELAY).await;
+            Message::WindowViewSaveDue
+        })
     }
 
     /// Saves a change of navigation alone, such as focus or the open channel
@@ -16062,20 +16107,7 @@ impl Cagents {
             .retain(|id, _| retained.contains(id));
     }
 
-    fn capture_settings_save(&mut self) -> Result<SettingsSave, String> {
-        #[cfg(test)]
-        terminal_output_tests::record_settings_capture();
-        if self.settings_write_blocked {
-            return Err(
-                "settings were not loaded successfully; use Reset all settings to replace them"
-                    .to_owned(),
-            );
-        }
-        let path = match self.settings_path.clone() {
-            Some(path) => path,
-            None => settings::default_path().map_err(|error| error.to_string())?,
-        };
-        self.prune_pane_title_overrides();
+    fn capture_window_view(&self) -> WindowView {
         let mut view = WindowView {
             user_titles: (*self.chrome_ui.user_titles).clone(),
             projects_sidebar_collapsed: self.chrome_ui.projects_collapsed,
@@ -16107,6 +16139,49 @@ impl Cagents {
         }
         #[cfg(test)]
         terminal_output_tests::record_captured_view(&view.sidebar);
+        view
+    }
+
+    fn next_window_view_save(&self) -> WindowViewSave {
+        WindowViewSave {
+            revision: crate::revision::next_revision(),
+            committed: Arc::clone(&self.window_view_save_lane),
+        }
+    }
+
+    fn checkpoint_window_view(&mut self) -> Task<Message> {
+        self.window_view_save_pending = false;
+        let Some(session) = &self.session else {
+            return Task::none();
+        };
+        let store = session.operation_store();
+        let view = self.capture_window_view();
+        let save = self.next_window_view_save();
+        cosmic::task::future(async move {
+            let result = tokio::task::spawn_blocking(move || save.write(&store, &view))
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|result| result);
+            Message::WindowViewSaved(result)
+        })
+    }
+
+    fn capture_settings_save(&mut self) -> Result<SettingsSave, String> {
+        #[cfg(test)]
+        terminal_output_tests::record_settings_capture();
+        if self.settings_write_blocked {
+            return Err(
+                "settings were not loaded successfully; use Reset all settings to replace them"
+                    .to_owned(),
+            );
+        }
+        let path = match self.settings_path.clone() {
+            Some(path) => path,
+            None => settings::default_path().map_err(|error| error.to_string())?,
+        };
+        self.prune_pane_title_overrides();
+        let view = self.capture_window_view();
+        let view_save = self.next_window_view_save();
         self.settings_save_generation += 1;
         Ok(SettingsSave {
             generation: self.settings_save_generation,
@@ -16114,6 +16189,7 @@ impl Cagents {
             base: self.settings_base.clone(),
             desired: self.settings.clone(),
             view,
+            view_save,
             store: self.session.as_ref().map(SessionRuntime::operation_store),
             lane: Arc::clone(&self.settings_save_lane),
             chat_preferences: self.pending_chat_preferences.clone(),
@@ -17383,6 +17459,8 @@ impl Application for Cagents {
             settings_ack_generation: 0,
             settings_reset_generation: None,
             settings_save_lane: Arc::new(std::sync::Mutex::new(None)),
+            window_view_save_lane: Default::default(),
+            window_view_save_pending: false,
             update_prepared: false,
             update_flush_pending: false,
             update_generation: 0,
@@ -19187,11 +19265,18 @@ impl Cagents {
             }
             Message::Sidebar(action) => handled!(self.update_sidebar(action)),
             Message::FoldInProgress { refocus } => {
-                if self.sidebar_state.fold_in_progress() && refocus {
-                    sidebar::focus_and_reveal(sidebar::in_progress_focus_id())
-                        .map(cosmic::Action::App)
+                if !self.sidebar_state.fold_in_progress() {
+                    return Task::none();
+                }
+                let save = self.save_window_view_soon();
+                if refocus {
+                    Task::batch([
+                        sidebar::focus_and_reveal(sidebar::in_progress_focus_id())
+                            .map(cosmic::Action::App),
+                        save,
+                    ])
                 } else {
-                    Task::none()
+                    save
                 }
             }
             Message::AcknowledgeVisiblePane { card, epoch } => {
@@ -20040,6 +20125,19 @@ impl Cagents {
                 }
                 Task::none()
             }
+            Message::WindowViewSaveDue => {
+                projection = Projection::Unchanged;
+                self.checkpoint_window_view()
+            }
+            Message::WindowViewSaved(result) => {
+                projection = Projection::Unchanged;
+                if let Err(error) = result {
+                    self.status = Some(TransientNotice::warning(format!(
+                        "Could not save the window view: {error}"
+                    )));
+                }
+                Task::none()
+            }
             Message::RepositoryReconciliationDue => self.reconcile_pending_repositories(),
             Message::ReportedTitleSaveDue => {
                 self.reported_title_save.scheduled = false;
@@ -20773,13 +20871,19 @@ impl Cagents {
                 {
                     return Task::none();
                 }
-                if !self.sidebar_state.controls_expanded() {
+                let save = if !self.sidebar_state.controls_expanded() {
                     self.sidebar_state.apply(&SidebarAction::ToggleControls);
-                }
+                    self.save_window_view_soon()
+                } else {
+                    Task::none()
+                };
                 let id = sidebar::search_focus_id();
-                iced::widget::operation::focus(id.clone())
-                    .chain(iced::widget::operation::select_all(id))
-                    .map(cosmic::Action::App)
+                Task::batch([
+                    iced::widget::operation::focus(id.clone())
+                        .chain(iced::widget::operation::select_all(id))
+                        .map(cosmic::Action::App),
+                    save,
+                ])
             }
             Message::ToggleContextInspector if self.modal_is_open() => Task::none(),
             Message::TerminalFind(action) => self.handle_terminal_find(action),
