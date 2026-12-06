@@ -1,0 +1,221 @@
+package dev.cagents.mobile.android.ui
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.adaptive.ExperimentalMaterial3AdaptiveApi
+import androidx.compose.material3.adaptive.layout.ThreePaneScaffoldScope
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.cagents.mobile.client.ConnectionState
+import dev.cagents.mobile.client.RemoteState
+import dev.cagents.mobile.client.computerName
+import dev.cagents.mobile.protocol.Feature
+import dev.cagents.mobile.protocol.Project
+import dev.cagents.mobile.protocol.Session
+import kotlin.time.TimeMark
+import kotlinx.coroutines.delay
+
+/**
+ * A top-level destination's frame: its name, the computer it shows, what the
+ * connection is doing, and [content] once the computer has sent its list.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun DestinationScaffold(
+    title: String,
+    vm: MainViewModel,
+    snackbar: SnackbarHostState,
+    onSettings: () -> Unit,
+    content: @Composable (link: Link, padding: PaddingValues) -> Unit,
+) {
+    val remote by vm.link.collectAsStateWithLifecycle()
+    val settings by vm.settings.collectAsStateWithLifecycle()
+    val computer = computerName(settings.name, remote.host, settings.host).ifBlank { "your computer" }
+    val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
+    CompositionLocalProvider(LocalLive provides remote.live) {
+        Scaffold(
+            modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
+            snackbarHost = { SnackbarHost(snackbar) },
+            topBar = {
+                Column {
+                    TopAppBar(
+                        title = {
+                            Column {
+                                Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(
+                                    "On $computer",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        },
+                        scrollBehavior = scrollBehavior,
+                    )
+                    ConnectionBanner(
+                        connection = remote.connection,
+                        hasData = remote.loaded,
+                        live = remote.live,
+                        lastHeard = remote.lastHeard,
+                        computer = computer,
+                        onRetry = vm::retryNow,
+                        onSettings = onSettings,
+                        onReviewHostKey = vm::reviewHostKey,
+                    )
+                }
+            },
+        ) { padding ->
+            if (!remote.loaded) {
+                Box(Modifier.fillMaxSize().padding(padding), Alignment.Center) {
+                    // Only while nothing has gone wrong yet; after a failure the banner says why and what to do.
+                    val connection = remote.connection
+                    if (connection == ConnectionState.Connected || connection == ConnectionState.Unresponsive ||
+                        (connection is ConnectionState.Connecting && connection.lastFailure == null)
+                    ) {
+                        CircularProgressIndicator()
+                    }
+                }
+            } else {
+                content(remote, padding)
+            }
+        }
+    }
+}
+
+/** What a destination's frame and lists need of [RemoteState], and no more. */
+data class Link(
+    val connection: ConnectionState,
+    val live: Boolean,
+    val lastHeard: TimeMark?,
+    /** Whether the computer has sent its list. */
+    val loaded: Boolean,
+    val projects: List<Project>?,
+    /** Whether the computer arranges sessions as its sidebar does, assumed until it has said. */
+    val sidebar: Boolean,
+    /** The name the computer reports for itself. */
+    val host: String?,
+) {
+    constructor(remote: RemoteState) : this(
+        remote.connection,
+        remote.live,
+        remote.lastHeard,
+        remote.sessions != null,
+        remote.projects,
+        remote.welcome?.supports(Feature.Sidebar) ?: true,
+        remote.welcome?.host,
+    )
+}
+
+/** Now, to the minute: ages are recomputed once a minute, not on every frame. */
+@Composable
+fun rememberNow(): Long {
+    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(60_000)
+            now = System.currentTimeMillis()
+        }
+    }
+    return now
+}
+
+/** What an empty destination says: what would be here, and where it comes from. */
+@Composable
+fun EmptyState(icon: ImageVector, title: String, body: String, modifier: Modifier = Modifier) {
+    Column(
+        modifier.fillMaxSize().padding(32.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Icon(icon, null, Modifier.size(40.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(Modifier.height(16.dp))
+        Text(
+            title,
+            style = MaterialTheme.typography.titleMedium,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.semantics { heading() },
+        )
+        Spacer(Modifier.height(8.dp))
+        Text(
+            body,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.widthIn(max = 420.dp),
+        )
+    }
+}
+
+/** A note at the top of a list about what the phone can't show yet. */
+@Composable
+fun Notice(text: String) {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        shape = MaterialTheme.shapes.medium,
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+    ) {
+        Row(Modifier.padding(16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Icon(Icons.Outlined.Info, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(text, style = MaterialTheme.typography.bodyMedium)
+        }
+    }
+}
+
+/** The detail pane beside a list on a wide screen, before anything is chosen. */
+@OptIn(ExperimentalMaterial3AdaptiveApi::class)
+@Composable
+fun ThreePaneScaffoldScope.ChoosePlaceholder(text: String) {
+    Box(Modifier.fillMaxSize().padding(32.dp), Alignment.Center) {
+        Text(
+            text,
+            style = MaterialTheme.typography.bodyLarge,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+        )
+    }
+}
+
+fun sessionTitle(session: Session): String =
+    session.title?.takeIf { it.isNotBlank() }
+        ?: session.project?.takeIf { it.isNotBlank() }?.let { "Untitled · $it" }
+        ?: session.providerLabel
+        ?: "Untitled session"

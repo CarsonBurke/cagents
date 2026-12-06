@@ -23,7 +23,10 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         // A recreated activity has already shown its link.
-        if (savedInstanceState == null) offerPairingLink(intent)
+        if (savedInstanceState == null) {
+            offerPairingLink(intent)
+            openRequestedConversation(intent)
+        }
         val lock = graph.lock
         // Recents shows no picture of a locked app's last screen.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -43,6 +46,18 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         offerPairingLink(intent)
+        openRequestedConversation(intent)
+    }
+
+    /** A conversation to show on opening, such as from a notification the app posted. */
+    private fun openRequestedConversation(intent: Intent?) {
+        if (intent == null || intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
+        intent.getStringExtra(EXTRA_SESSION)?.takeIf { it.isNotBlank() }?.let(vm::requestConversation)
+    }
+
+    companion object {
+        /** The session whose conversation to open, for an intent that starts this activity. */
+        const val EXTRA_SESSION = "dev.cagents.mobile.extra.SESSION"
     }
 
     /** A pairing code another app opened, such as the system camera's QR reader. It is confirmed before use. */

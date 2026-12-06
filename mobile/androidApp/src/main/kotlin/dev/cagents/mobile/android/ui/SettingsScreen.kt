@@ -52,6 +52,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
@@ -84,7 +86,8 @@ fun SettingsScreen(
     snackbar: SnackbarHostState,
     canGoBack: Boolean,
     onBack: () -> Unit,
-    onConnected: () -> Unit,
+    /** Saved and reconnecting; [firstRun] when this set the app up. */
+    onConnected: (firstRun: Boolean) -> Unit,
     onScan: () -> Unit,
 ) {
     val saved by vm.settings.collectAsStateWithLifecycle()
@@ -134,6 +137,9 @@ fun SettingsScreen(
                 .padding(padding)
                 .imePadding()
                 .verticalScroll(rememberScrollState())
+                // A form stays readable on a tablet rather than stretching across it.
+                .wrapContentWidth(Alignment.CenterHorizontally)
+                .widthIn(max = 640.dp)
                 .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -178,6 +184,7 @@ fun SettingsScreen(
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                ComputerVersion(vm)
                 OutlinedButton(onClick = onScan, modifier = Modifier.fillMaxWidth()) {
                     Icon(Icons.Outlined.QrCodeScanner, null, Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
@@ -188,6 +195,7 @@ fun SettingsScreen(
             if (manual) {
                 SectionTitle("Computer")
                 if (!firstRun) {
+                    ComputerVersion(vm)
                     OutlinedButton(onClick = onScan, modifier = Modifier.fillMaxWidth()) {
                         Icon(Icons.Outlined.QrCodeScanner, null, Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
@@ -244,7 +252,7 @@ fun SettingsScreen(
                 Button(
                     onClick = {
                         vm.saveSettings(draft)
-                        onConnected()
+                        onConnected(firstRun)
                     },
                     enabled = draft.isComplete && (changed || firstRun),
                     modifier = Modifier.fillMaxWidth().height(48.dp),
@@ -528,4 +536,16 @@ private fun AppLockSection(lock: AppLock, snackbar: SnackbarHostState) {
 @Composable
 private fun SectionTitle(text: String) {
     Text(text, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+}
+
+/** The cagents release the computer runs, once it has answered; the app's own beside it. */
+@Composable
+private fun ComputerVersion(vm: MainViewModel) {
+    val remote by vm.remote.collectAsStateWithLifecycle()
+    val version = remote.welcome?.serverVersion ?: return
+    Text(
+        "cagents $version on the computer",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
 }
