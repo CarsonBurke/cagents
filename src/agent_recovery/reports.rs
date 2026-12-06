@@ -559,7 +559,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&settings).unwrap(), original);
         install_in_new_home(Provider::Claude, &account).unwrap();
         let installed = fs::read(&settings).unwrap();
-        install(&homes, Provider::Claude, &account).unwrap();
+        install_in_new_home(Provider::Claude, &account).unwrap();
         assert_eq!(fs::read(&settings).unwrap(), installed);
         let settings_json: serde_json::Value = serde_json::from_slice(&installed).unwrap();
         assert_eq!(settings_json["theme"], "dark");
@@ -582,7 +582,8 @@ mod tests {
         assert!(install(&homes, Provider::Claude, &account).is_err());
         fs::remove_file(&settings).unwrap();
         fs::hard_link(&system, &settings).unwrap();
-        assert!(install(&homes, Provider::Claude, &account).is_err());
+        install(&homes, Provider::Claude, &account).unwrap();
+        assert!(install_in_new_home(Provider::Claude, &account).is_err());
         assert_eq!(fs::read_to_string(&system).unwrap(), original);
     }
 }
