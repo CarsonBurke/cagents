@@ -134,6 +134,54 @@ fn restart_with(
 }
 
 #[test]
+fn saving_the_window_before_panes_arrive_preserves_their_inspector_choices() {
+    let directory = tempfile::tempdir().unwrap();
+    let (session, _) = SessionRuntime::open(
+        directory.path().join("window.sqlite3"),
+        BootId::new("inspector-choices-startup"),
+    )
+    .unwrap();
+    let store = session.operation_store();
+    let mut app = context_inspector_test_app(false);
+    app.settings_path = Some(directory.path().join("settings.toml"));
+    app.settings_write_blocked = false;
+    app.session = Some(session);
+
+    let opened = terminal(directory.path());
+    let closed = terminal(directory.path());
+    let retired = CardId::new();
+    let mut settings = terminal(directory.path());
+    settings.kind = CardKind::Settings;
+    Arc::make_mut(&mut app.durable).cards = vec![settings.clone()].into();
+    app.shared_views.closed.insert(retired);
+    app.pane_inspectors = pane_inspector::PaneInspectors::restore_choices(pane_inspector::Choices {
+        opened: vec![opened.id, retired, settings.id],
+        closed: vec![closed.id],
+    });
+
+    assert!(app.card_state(opened.id).is_none());
+    assert!(app.card_state(closed.id).is_none());
+    let task = app.update(Message::ChromeUi(chrome_ui::Action::ToggleProjects));
+    settle_settings_task(&mut app, task);
+    let view: WindowView =
+        serde_json::from_str(&store.load_window_view().unwrap().unwrap()).unwrap();
+    assert_eq!(view.open_inspectors, Some(vec![opened.id]));
+    let choices = view.inspector_choices.unwrap();
+    assert_eq!(choices.opened, vec![opened.id]);
+    assert_eq!(choices.closed, vec![closed.id]);
+
+    app.pane_inspectors =
+        pane_inspector::PaneInspectors::restore_choices(choices.clone()).with_default(true);
+    let unchosen = terminal(directory.path());
+    Arc::make_mut(&mut app.durable).cards = vec![opened.clone(), closed.clone(), unchosen.clone()].into();
+    app.sync_pane_inspectors();
+    assert!(app.pane_inspectors.is_open(opened.id));
+    assert!(!app.pane_inspectors.is_open(closed.id));
+    assert!(app.pane_inspectors.is_open(unchosen.id));
+    assert_eq!(app.saved_inspector_choices(), choices);
+}
+
+#[test]
 fn independent_window_stores_restore_home_with_retained_shared_panes() {
     let directory = tempfile::tempdir().unwrap();
     for (slot, legacy) in [("primary", true), ("second", false)] {
