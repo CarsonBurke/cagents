@@ -314,6 +314,56 @@ class LandTests(unittest.TestCase):
         self.git(self.repo, "push", "-q", "origin", "feature")
         self.assertEqual(self.run_land(), 0, self.output)
 
+    def squash_stale(self, path, before, after, branch):
+        """Main writes BEFORE then AFTER to PATH; the branch, started at BEFORE,
+        writes BRANCH and is squashed onto main without rebasing."""
+        self.advance_main(path, before)
+        self.git(self.repo, "fetch", "-q", "origin")
+        self.git(self.repo, "merge", "-q", "--no-edit", "origin/main")
+        self.git(self.repo, "push", "-q", "origin", "feature")
+        self.advance_main(path, after)
+        (self.repo / path).write_text(branch)
+        self.commit("feat: edit the file")
+        self.git(self.repo, "fetch", "-q", "origin")
+        self.git(self.repo, "reset", "-q", "--soft", "origin/main")
+        self.commit("feat: edit the file")
+        self.git(self.repo, "push", "-q", "-f", "origin", "feature")
+
+    TOP = "fn a() {\n    if x {\n    }\n}\n\n"
+    B = "fn b() {\n    done()\n}\n\n"
+    C = "fn c() {\n    if y {\n    }\n}\n\n"
+    BOTTOM = "/// The end.\nfn z() {}\n"
+
+    def test_an_addition_whose_context_recurs_below_it_is_not_missing(self):
+        # Main adds `b` between `a` and the doc comment (#6934). The branch then
+        # adds `c` below it, which ends as `a` does, so main's addition would
+        # apply again under `c` though the branch keeps every line of it.
+        self.advance_main("code.rs", self.TOP + self.BOTTOM)
+        self.advance_main("code.rs", self.TOP + self.B + self.BOTTOM)
+        self.git(self.repo, "fetch", "-q", "origin")
+        self.git(self.repo, "merge", "-q", "--no-edit", "origin/main")
+        (self.repo / "code.rs").write_text(self.TOP + self.B + self.C + self.BOTTOM)
+        self.commit("feat: add c")
+        self.git(self.repo, "push", "-q", "origin", "feature")
+        self.assertEqual(self.run_land(), 0, self.output)
+
+    def test_a_dropped_addition_whose_context_recurs_is_still_refused(self):
+        self.squash_stale("code.rs", self.TOP + self.BOTTOM, self.TOP + self.B + self.BOTTOM,
+                          self.TOP + self.C + self.BOTTOM)
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertIn("code.rs lacks", self.output)
+
+    def test_a_dropped_addition_repeated_elsewhere_in_the_file_is_still_refused(self):
+        # `two` already logs as main's change makes `one` do, so the added line
+        # with its context still appears in the stale copy, inside `two`.
+        one = "fn one(v) {\n    check(v);\n    return v;\n}\n\n"
+        logged = one.replace("check(v);\n", "check(v);\n    log(v);\n")
+        two = logged.replace("one", "two")
+        self.squash_stale("code.rs", self.lines() + one + two, self.lines() + logged + two,
+                          self.lines({1: "feature's line 1\n"}) + one + two)
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertIn("code.rs lacks", self.output)
+
     def test_removing_one_file_of_a_recent_larger_change_lands(self):
         other = self.root / "other"
         self.git(self.root, "clone", "-q", str(self.origin), str(other))
