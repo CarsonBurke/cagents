@@ -9,6 +9,10 @@ use crate::repository::{GitHubRead, RepositoryRequest};
 #[derive(Default)]
 pub(super) struct State {
     projects: HashMap<ProjectId, Project>,
+    /// The last pull request the device was asked to create, for tests to
+    /// see what was asked.
+    #[cfg(test)]
+    pub(super) created: Option<RepositoryRequest>,
 }
 
 #[derive(Default)]
@@ -300,7 +304,7 @@ impl Cagents {
     /// The device checkout whose gh creates a device window's pull request:
     /// the dialog's own, or else its project's main checkout. A project that
     /// left the window has neither, and the dialog stays open to say so.
-    pub(super) fn device_pull_request_worktree(
+    fn device_pull_request_worktree(
         &self,
         project_id: ProjectId,
         worktree: Option<&Path>,
@@ -312,6 +316,21 @@ impl Cagents {
             .project(project_id)
             .map(|project| project.primary_worktree().to_path_buf())
             .ok_or(PROJECT_CLOSED)
+    }
+
+    /// What a device window's Create pull request asks the device: to
+    /// create `request` in the dialog's checkout, or its project's main one.
+    pub(super) fn device_pull_request(
+        &self,
+        project_id: ProjectId,
+        worktree: Option<&Path>,
+        request: &crate::github::CreatePullRequestRequest,
+    ) -> Result<RepositoryRequest, &'static str> {
+        let request = RepositoryRequest::CreatePullRequest {
+            worktree: self.device_pull_request_worktree(project_id, worktree)?,
+            request: request.clone(),
+        };
+        Ok(request)
     }
 
     /// Why a device project has no GitHub repository to act on.
@@ -332,17 +351,13 @@ impl Cagents {
     }
 }
 
-/// `gh pr create` for a device window's dialog, run by the device's gh in
-/// `worktree`.
+/// `gh pr create` for a device window's dialog, run by the device's gh as
+/// [`Cagents::device_pull_request`] asks.
 pub(super) fn create_on_device(
-    worktree: PathBuf,
-    request: crate::github::CreatePullRequestRequest,
+    request: RepositoryRequest,
 ) -> Result<crate::github::PullRequestCreationOutcome, String> {
     device_creation(
-        cagents_source_control::answer_repository(
-            RepositoryRequest::CreatePullRequest { worktree, request },
-            &CancellationToken::default(),
-        ),
+        cagents_source_control::answer_repository(request, &CancellationToken::default()),
         crate::device::selected().map(|device| device.name.as_str()),
     )
 }
