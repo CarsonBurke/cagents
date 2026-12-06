@@ -24,7 +24,7 @@ use crate::{
     candidates::{Candidate, CandidateId},
     candidates_ui::{PullRequestPicker, pull_request_filter_picker},
     design::{self, Tone, space},
-    model::{CardId, ProjectId, ProjectKind, WorktreeId},
+    model::{CardId, ChannelId, ProjectId, ProjectKind, WorktreeId},
     settings::PullRequestFilter,
     sidebar::{
         AttentionState, ProjectCommand, RowDeletion, SidebarAction, SidebarEditor, SidebarProject,
@@ -83,6 +83,23 @@ impl AgentState {
     }
 }
 
+impl AgentState {
+    /// Where a session sorts: what needs the user, then what is running.
+    fn rank(self) -> u8 {
+        match self {
+            Self::Waiting(_) => 0,
+            Self::Working => 1,
+            Self::Starting => 2,
+            Self::Idle => 3,
+            Self::Shell => 4,
+        }
+    }
+
+    fn active(self) -> bool {
+        matches!(self, Self::Waiting(_) | Self::Working | Self::Starting)
+    }
+}
+
 /// An open chat or terminal running in a checkout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Agent {
@@ -90,12 +107,107 @@ pub struct Agent {
     pub title: String,
     pub provider: Option<Provider>,
     pub state: AgentState,
-    /// The channel holding the pane, by name.
-    pub channel: Option<String>,
+    /// The channel holding the pane.
+    pub channel: Option<AgentChannel>,
+    /// How recently the user was in the pane, most recent first, or `None`
+    /// for a pane they have not been in.
+    pub last_used: Option<usize>,
+    /// When the window opened the pane, among its panes: later is larger.
+    pub opened: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentChannel {
+    pub id: ChannelId,
+    pub title: String,
 }
 
 /// The open panes working in each checkout, by project and worktree.
 pub type Agents = HashMap<(ProjectId, WorktreeId), Vec<Agent>>;
+
+/// How many sessions a checkout lists before the rest fold behind a
+/// disclosure, unless more than that are working or waiting.
+const SHOWN_SESSIONS: usize = 6;
+/// How many working or waiting sessions a checkout lists before folding the
+/// rest too.
+const SHOWN_ACTIVE_SESSIONS: usize = 12;
+/// A session's width, the same for every one so titles cut at the same
+/// length and the list reads as columns.
+const SESSION_WIDTH: f32 = 248.0;
+
+/// What a checkout lists: a channel's panes in it, as the sidebar lists that
+/// channel, or a pane of no channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Session {
+    /// The pane pressing it goes to: the one that most needs the user, then
+    /// the one they were last in.
+    lead: CardId,
+    /// The channel's name, as the sidebar shows it, or the pane's title.
+    title: String,
+    provider: Option<Provider>,
+    state: AgentState,
+    panes: usize,
+}
+
+/// Where a pane sorts among a checkout's: what needs the user, then what is
+/// running, then what they were in most recently, then what opened last.
+fn agent_order(agent: &Agent) -> impl Ord {
+    (
+        agent.state.rank(),
+        agent.last_used.unwrap_or(usize::MAX),
+        std::cmp::Reverse(agent.opened),
+        agent.card,
+    )
+}
+
+/// A checkout's panes as the sessions it lists, in the order it lists them:
+/// a channel's panes in it are one session, as they are one row of the
+/// sidebar, led by the pane of it that sorts first.
+fn sessions(agents: &[Agent]) -> Vec<Session> {
+    let mut sorted: Vec<&Agent> = agents.iter().collect();
+    sorted.sort_by_cached_key(|agent| agent_order(agent));
+    let mut sessions: Vec<Session> = Vec::new();
+    let mut channels: HashMap<ChannelId, usize> = HashMap::new();
+    for agent in sorted {
+        if let Some(channel) = &agent.channel {
+            if let Some(&index) = channels.get(&channel.id) {
+                sessions[index].panes += 1;
+                continue;
+            }
+            channels.insert(channel.id, sessions.len());
+        }
+        let title = agent
+            .channel
+            .as_ref()
+            .map(|channel| channel.title.trim())
+            .filter(|title| !title.is_empty())
+            .unwrap_or(agent.title.as_str());
+        sessions.push(Session {
+            lead: agent.card,
+            title: title.to_owned(),
+            provider: agent.provider,
+            state: agent.state,
+            panes: 1,
+        });
+    }
+    sessions
+}
+
+/// How many of `sessions` a folded checkout lists: a few, or every working
+/// and waiting one up to a bound, and all of them when only one more would
+/// fold.
+fn shown_sessions(sessions: &[Session]) -> usize {
+    let active = sessions
+        .iter()
+        .take_while(|session| session.state.active())
+        .count();
+    let shown = active.clamp(SHOWN_SESSIONS, SHOWN_ACTIVE_SESSIONS);
+    if sessions.len() <= shown + 1 {
+        sessions.len()
+    } else {
+        shown
+    }
+}
 
 /// Whose actions menu is open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -136,6 +248,11 @@ pub enum Action {
     PullRequests(PullRequestFilter),
     /// Opens the page of the candidate filed from a checkout.
     OpenCandidate(CandidateId),
+    /// Lists every session working in a checkout, or only the first few.
+    ShowAllSessions {
+        row: (ProjectId, WorktreeId),
+        all: bool,
+    },
 }
 
 impl Action {
@@ -235,6 +352,11 @@ pub struct State {
     /// The open candidate filed from each checkout, by its path.
     candidates: HashMap<std::path::PathBuf, std::sync::Arc<Candidate>>,
     agents: Agents,
+    /// What each checkout lists, derived from `agents` when they change, so
+    /// a frame only draws it.
+    sessions: HashMap<(ProjectId, WorktreeId), Vec<Session>>,
+    /// The checkouts listing every session, not only the first few.
+    expanded: std::collections::HashSet<(ProjectId, WorktreeId)>,
     /// The checkout each listed pane works in, for finding the current one.
     homes: HashMap<CardId, (ProjectId, WorktreeId)>,
 }
@@ -270,6 +392,8 @@ impl State {
         self.entries.clear();
         self.listed = None;
         self.agents.clear();
+        self.sessions.clear();
+        self.expanded.clear();
         self.homes.clear();
     }
 
@@ -290,11 +414,18 @@ impl State {
     /// Renames the listed panes whose titles changed since they were
     /// listed, without deriving who works where again.
     pub fn retitle(&mut self, mut title: impl FnMut(CardId) -> Option<String>) {
-        for agent in self.agents.values_mut().flatten() {
-            if let Some(title) = title(agent.card)
-                && title != agent.title
-            {
-                agent.title = title;
+        for (row, agents) in &mut self.agents {
+            let mut renamed = false;
+            for agent in agents.iter_mut() {
+                if let Some(title) = title(agent.card)
+                    && title != agent.title
+                {
+                    agent.title = title;
+                    renamed = true;
+                }
+            }
+            if renamed {
+                self.sessions.insert(*row, sessions(agents));
             }
         }
     }
@@ -327,6 +458,11 @@ impl State {
                     self.homes.entry(agent.card).or_insert(*row);
                 }
             }
+            self.sessions = agents
+                .iter()
+                .map(|(row, agents)| (*row, sessions(agents)))
+                .collect();
+            self.expanded.retain(|row| self.sessions.contains_key(row));
             self.agents = agents;
         }
     }
@@ -410,6 +546,14 @@ impl State {
                 })
             }
             Action::OpenCandidate(id) => Some(Effect::OpenCandidate(id)),
+            Action::ShowAllSessions { row, all } => {
+                if all {
+                    self.expanded.insert(row);
+                } else {
+                    self.expanded.remove(&row);
+                }
+                None
+            }
         }
     }
 
@@ -1108,14 +1252,8 @@ impl<'a> View<'a> {
                 .width(Length::Fill)
                 .into(),
         ];
-        if !agents.is_empty() {
-            details.push(
-                widget::row::with_children(agents.iter().map(|agent| self.agent(agent)))
-                    .spacing(space::XXS)
-                    .align_y(Alignment::Center)
-                    .wrap()
-                    .into(),
-            );
+        if let Some(sessions) = row.and_then(|row| self.sessions(row, "the project folder")) {
+            details.push(sessions);
         }
         let lines = widget::column::with_children(vec![
             widget::row::with_children(title)
@@ -1274,14 +1412,8 @@ impl<'a> View<'a> {
             .agents
             .get(&(project.id, worktree.id))
             .map_or(&[][..], Vec::as_slice);
-        if !agents.is_empty() {
-            details.push(
-                widget::row::with_children(agents.iter().map(|agent| self.agent(agent)))
-                    .spacing(space::XXS)
-                    .align_y(Alignment::Center)
-                    .wrap()
-                    .into(),
-            );
+        if let Some(sessions) = self.sessions((project.id, worktree.id), worktree.label()) {
+            details.push(sessions);
         }
         let lines = widget::column::with_children(vec![
             widget::row::with_children(title)
@@ -1432,10 +1564,68 @@ impl<'a> View<'a> {
         crate::interaction::tooltip(button, format!("{state} candidate: {}", candidate.title))
     }
 
-    /// A pane working in the checkout: its mark and title, and the channel
-    /// it is in; pressing it goes there.
-    fn agent(&self, agent: &'a Agent) -> Element<'a, Action> {
-        let glyph: Element<'a, Action> = match (agent.state, agent.provider) {
+    /// The sessions working in a checkout, the first few of them unless
+    /// the user asked for all, then the control that shows the rest or
+    /// folds them again. `place` names the checkout for that control.
+    fn sessions(&self, row: (ProjectId, WorktreeId), place: &str) -> Option<Element<'a, Action>> {
+        let sessions = self.state.sessions.get(&row).filter(|s| !s.is_empty())?;
+        let expanded = self.state.expanded.contains(&row);
+        let shown = if expanded {
+            sessions.len()
+        } else {
+            shown_sessions(sessions)
+        };
+        let mut chips: Vec<Element<'a, Action>> = sessions[..shown]
+            .iter()
+            .map(|session| self.session(session))
+            .collect();
+        let hidden = &sessions[shown..];
+        if expanded && shown > shown_sessions(sessions) {
+            chips.push(self.disclosure(
+                "Show fewer".to_owned(),
+                format!("Show fewer sessions in {place}"),
+                Action::ShowAllSessions { row, all: false },
+            ));
+        } else if !hidden.is_empty() {
+            let mut name = format!("Show all {} sessions in {place}", sessions.len());
+            let idle = hidden.iter().filter(|s| !s.state.active()).count();
+            if idle < hidden.len() {
+                name.push_str(&format!(", {} more working", hidden.len() - idle));
+            }
+            chips.push(self.disclosure(
+                format!("{} more", hidden.len()),
+                name,
+                Action::ShowAllSessions { row, all: true },
+            ));
+        }
+        Some(
+            widget::row::with_children(chips)
+                .spacing(space::XXS)
+                .align_y(Alignment::Center)
+                .wrap()
+                .into(),
+        )
+    }
+
+    /// The control that lists a checkout's other sessions, or folds them.
+    fn disclosure(&self, label: String, name: String, action: Action) -> Element<'a, Action> {
+        let button = widget::button::custom(
+            design::caption(label)
+                .class(cosmic::theme::Text::Custom(design::muted_text))
+                .wrapping(iced::widget::text::Wrapping::None),
+        )
+        .name(name.clone())
+        .class(crate::ui_controls::control_style(false, None))
+        .padding([space::XXS, space::XS])
+        .on_press_maybe(self.gated(action));
+        crate::interaction::tooltip(button, name)
+    }
+
+    /// A session working in the checkout: its mark and title, and how many
+    /// panes it has there; pressing it goes to the one that most needs the
+    /// user.
+    fn session(&self, session: &'a Session) -> Element<'a, Action> {
+        let glyph: Element<'a, Action> = match (session.state, session.provider) {
             (AgentState::Working, _) => crate::sidebar::attention_mark(AttentionState::Working, 12),
             (AgentState::Waiting(state), _) => {
                 crate::sidebar::attention_mark(state, design::COMPACT_ICON_SIZE)
@@ -1447,24 +1637,36 @@ impl<'a> View<'a> {
                 .size(design::COMPACT_ICON_SIZE)
                 .into(),
         };
-        let description = match agent.channel.as_deref() {
-            Some(channel) => format!("{}, {}, in #{channel}", agent.title, agent.state.label()),
-            None => format!("{}, {}", agent.title, agent.state.label()),
-        };
+        let mut description = format!("{}, {}", session.title, session.state.label());
+        if session.panes > 1 {
+            description.push_str(&format!(", {} panes in this channel", session.panes));
+        }
+        let mut content = vec![
+            glyph,
+            // Every session is as wide as the others, so a long title fades
+            // at the same length as its neighbours'.
+            crate::ui_controls::FadeText::caption(session.title.as_str())
+                .width(Length::Fill)
+                .into(),
+        ];
+        if session.panes > 1 {
+            content.push(
+                design::caption(session.panes.to_string())
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .into(),
+            );
+        }
         let button = widget::button::custom(
-            widget::row::with_children(vec![
-                glyph,
-                // A long title fades rather than widening its chip past a
-                // narrow pane.
-                crate::ui_controls::FadeText::caption(agent.title.as_str()).into(),
-            ])
-            .spacing(space::XXS)
-            .align_y(Alignment::Center),
+            widget::row::with_children(content)
+                .spacing(space::XXS)
+                .align_y(Alignment::Center),
         )
         .name(format!("Go to {description}"))
         .class(crate::ui_controls::control_style(false, None))
         .padding([space::XXS, space::XS])
-        .on_press_maybe(self.gated(Action::FocusPane(agent.card)));
+        .width(Length::Fixed(SESSION_WIDTH))
+        .on_press_maybe(self.gated(Action::FocusPane(session.lead)));
         crate::interaction::tooltip(button, description)
     }
 
@@ -2012,6 +2214,169 @@ mod tests {
         );
     }
 
+    fn pane(title: &str, state: AgentState, opened: usize) -> Agent {
+        Agent {
+            card: CardId::new(),
+            title: title.into(),
+            provider: Some(Provider::Claude),
+            state,
+            channel: None,
+            last_used: None,
+            opened,
+        }
+    }
+
+    fn titles(sessions: &[Session]) -> Vec<&str> {
+        sessions.iter().map(|s| s.title.as_str()).collect()
+    }
+
+    /// What needs the user leads, then what is running, then what they were
+    /// in most recently, then what opened last, whatever order the window
+    /// holds the panes in.
+    #[test]
+    fn a_checkout_lists_what_needs_the_user_then_what_they_used_last() {
+        let mut used = pane("used", AgentState::Idle, 0);
+        used.last_used = Some(3);
+        let mut just_used = pane("just used", AgentState::Idle, 1);
+        just_used.last_used = Some(0);
+        let agents = vec![
+            pane("old", AgentState::Idle, 2),
+            used,
+            pane("shell", AgentState::Shell, 9),
+            pane("working", AgentState::Working, 3),
+            just_used,
+            pane("new", AgentState::Idle, 8),
+            pane("asks", AgentState::Waiting(AttentionState::Approval), 4),
+            pane("starting", AgentState::Starting, 5),
+        ];
+        let listed = sessions(&agents);
+        assert_eq!(
+            titles(&listed),
+            [
+                "asks",
+                "working",
+                "starting",
+                "just used",
+                "used",
+                "new",
+                "old",
+                "shell"
+            ]
+        );
+        let mut reversed = agents.clone();
+        reversed.reverse();
+        assert_eq!(
+            sessions(&reversed),
+            listed,
+            "the order is the panes', not the window's"
+        );
+    }
+
+    /// A channel's panes are one session named as the sidebar names the
+    /// channel, so a chat that borrows its channel's title is not listed
+    /// twice; the session goes to the pane that most needs the user.
+    #[test]
+    fn a_channels_panes_in_a_checkout_are_one_session() {
+        let channel = AgentChannel {
+            id: ChannelId::new(),
+            title: "Fix the login race…".into(),
+        };
+        let mut first = pane("Fix the login race…", AgentState::Idle, 0);
+        first.channel = Some(channel.clone());
+        let mut second = pane("Fix the login race…", AgentState::Working, 1);
+        second.channel = Some(channel.clone());
+        let mut untitled = pane("Claude chat", AgentState::Idle, 2);
+        untitled.channel = Some(AgentChannel {
+            id: ChannelId::new(),
+            title: String::new(),
+        });
+        let alone = pane("Fix the login race…", AgentState::Idle, 3);
+        let listed = sessions(&[first, second.clone(), untitled, alone.clone()]);
+        assert_eq!(
+            titles(&listed),
+            ["Fix the login race…", "Fix the login race…", "Claude chat"]
+        );
+        assert_eq!((listed[0].lead, listed[0].panes), (second.card, 2));
+        assert_eq!(listed[0].state, AgentState::Working);
+        assert_eq!((listed[1].lead, listed[1].panes), (alone.card, 1));
+    }
+
+    /// A checkout lists a few sessions, or every active one up to a bound,
+    /// and folds the rest behind a control naming how many; never just one.
+    #[test]
+    fn a_busy_checkout_folds_all_but_its_first_sessions() {
+        let listed = |active: usize, idle: usize| {
+            let agents: Vec<Agent> = (0..active)
+                .map(|n| pane("a", AgentState::Working, n))
+                .chain((0..idle).map(|n| pane("i", AgentState::Idle, n)))
+                .collect();
+            shown_sessions(&sessions(&agents))
+        };
+        assert_eq!(listed(0, 3), 3);
+        assert_eq!(
+            listed(0, SHOWN_SESSIONS + 1),
+            SHOWN_SESSIONS + 1,
+            "no '1 more'"
+        );
+        assert_eq!(listed(0, 80), SHOWN_SESSIONS);
+        assert_eq!(listed(2, 80), SHOWN_SESSIONS);
+        assert_eq!(listed(9, 80), 9, "every working session shows");
+        assert_eq!(listed(40, 80), SHOWN_ACTIVE_SESSIONS);
+    }
+
+    #[test]
+    fn showing_all_of_a_checkouts_sessions_lists_every_one_and_folds_again() {
+        let project = project("app", vec![worktree("/src/app", "main", 0)]);
+        let row = (project.id, project.worktrees[0].id);
+        let projects = vec![project];
+        let mut state = State::default();
+        state.refresh(1, &projects);
+        state.set_agents(Agents::from([(
+            row,
+            (0..40)
+                .map(|n| pane(&format!("session {n}"), AgentState::Idle, n))
+                .collect(),
+        )]));
+        let shown = |state: &State| {
+            let view = View {
+                state,
+                projects: &projects,
+                editors: &[],
+                device: None,
+                current: None,
+                modal_open: false,
+                shortcuts: &crate::settings::KeyboardShortcuts::default(),
+            };
+            names(view.worktree(&projects[0], &projects[0].worktrees[0]))
+        };
+        let folded = shown(&state);
+        let sessions = |names: &[String]| names.iter().filter(|n| n.starts_with("Go to ")).count();
+        assert_eq!(sessions(&folded), SHOWN_SESSIONS);
+        assert!(
+            folded
+                .iter()
+                .any(|name| name == "Show all 40 sessions in main"),
+            "{folded:?}"
+        );
+        // The newest pane leads.
+        assert!(
+            folded.iter().any(|n| n == "Go to session 39, idle"),
+            "{folded:?}"
+        );
+
+        assert!(
+            state
+                .update(Action::ShowAllSessions { row, all: true })
+                .is_none()
+        );
+        let all = shown(&state);
+        assert_eq!(sessions(&all), 40);
+        assert!(all.iter().any(|name| name == "Show fewer sessions in main"));
+
+        state.update(Action::ShowAllSessions { row, all: false });
+        assert_eq!(sessions(&shown(&state)), SHOWN_SESSIONS);
+    }
+
     #[test]
     fn a_renamed_pane_is_renamed_where_it_is_listed() {
         let card = CardId::new();
@@ -2025,6 +2390,8 @@ mod tests {
                 provider: None,
                 state: AgentState::Idle,
                 channel: None,
+                last_used: None,
+                opened: 0,
             }],
         )]));
         state.retitle(|listed| (listed == card).then(|| "Fix the flaky test".to_owned()));
@@ -2039,6 +2406,8 @@ mod tests {
             provider: None,
             state: AgentState::Shell,
             channel: None,
+            last_used: None,
+            opened: 0,
         };
         let (older, newer, unlisted) = (CardId::new(), CardId::new(), CardId::new());
         let (main, feature) = (
@@ -2186,6 +2555,8 @@ mod tests {
                 provider: None,
                 state: AgentState::Shell,
                 channel: None,
+                last_used: None,
+                opened: 0,
             }],
         )]));
         let view = View {
