@@ -7338,6 +7338,12 @@ pub fn files_scroll_id(key: &ActiveWorktreeKey) -> Id {
     entity_id("panel.files.scroll", key.worktree_id)
 }
 
+/// The Files view at its natural height in the inspector's card, from its
+/// filter down to its pager, which the card scrolls as a whole.
+pub fn files_block_id(key: &ActiveWorktreeKey) -> Id {
+    entity_id("panel.files.block", key.worktree_id)
+}
+
 pub fn files_filter_focus_id(key: &ActiveWorktreeKey) -> Id {
     entity_id("panel.files.query", key.worktree_id)
 }
@@ -11922,7 +11928,11 @@ fn inspector_panel<'a>(
     }
     body = match parts.content {
         PanelContent::None => body,
-        PanelContent::Files(files) => body.push(files.natural()),
+        PanelContent::Files(files) => body.push(
+            widget::container(files.natural())
+                .id(files_block_id(&source.key))
+                .width(Length::Fill),
+        ),
         PanelContent::Git(content) => body.push(content),
     };
     InspectorPanel {

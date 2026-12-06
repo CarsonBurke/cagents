@@ -14531,15 +14531,23 @@ impl Cagents {
     /// Returns the editor panel's files list to its top. The inspector
     /// card scrolls its files with its other sections, so a new filter or
     /// page there keeps the filter field and pager where the reader is.
+    /// A new page or filter of `key`'s files opens at its start: the
+    /// Projects panel's list scrolls back to its top, and an inspector's
+    /// card, which scrolls its sections as one, brings the Files view's
+    /// start into view when the reader was past it, keeping the sections
+    /// above it where they were otherwise.
     fn reset_files_scroll(key: &ActiveWorktreeKey) -> Task<Message> {
-        iced::widget::scrollable::scroll_to(
-            sidebar::files_scroll_id(key),
-            iced::widget::scrollable::AbsoluteOffset {
-                x: None,
-                y: Some(0.0),
-            },
-        )
-        .map(cosmic::Action::App)
+        Task::batch([
+            iced::widget::scrollable::scroll_to(
+                sidebar::files_scroll_id(key),
+                iced::widget::scrollable::AbsoluteOffset {
+                    x: None,
+                    y: Some(0.0),
+                },
+            )
+            .map(cosmic::Action::App),
+            crate::interaction::reveal_start(sidebar::files_block_id(key)),
+        ])
     }
 
     /// Reloads the bound worktree, keeping whatever mutation is in flight
