@@ -12264,8 +12264,11 @@ impl Cagents {
     /// A channel created by this window is known to be empty. Opening an
     /// existing channel instead waits for its shared panes before offering an
     /// automatic composer that could receive typing intended for those panes.
-    pub(super) fn ensure_new_channel_default_pane(&mut self) -> Task<Message> {
-        self.ensure_default_pane_after_loading(false, TerminalStartIntent::Open)
+    pub(super) fn ensure_new_channel_default_pane(
+        &mut self,
+        intent: TerminalStartIntent,
+    ) -> Task<Message> {
+        self.ensure_default_pane_after_loading(false, intent)
     }
 
     /// Offers the automatic pane a loading scope deferred, once that scope

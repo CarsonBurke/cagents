@@ -41,7 +41,7 @@ fn a_deferred_new_channel_terminal_keeps_its_requested_failure_notice() {
         app.settings.default_channel_pane = settings::DefaultPane::Terminal;
         app.set_workspace_reopening(Some(WorkspaceReopening::Unverified));
         if requested {
-            drop(app.ensure_new_channel_default_pane());
+            drop(app.ensure_new_channel_default_pane(TerminalStartIntent::Open));
         }
         drop(app.ensure_default_pane());
         assert!(app.workspace.cards().is_empty());
