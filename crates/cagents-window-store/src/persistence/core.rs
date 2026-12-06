@@ -586,8 +586,13 @@ fn validate_terminal_ownership_recovery(
             "terminal ownership recovery refused: the live pane has already been saved",
         ));
     }
-    if select_closed_terminal_adoption(transaction, state, recovery.canonical, recovery.terminal)?
-        != Some(recovery)
+    if select_terminal_adoption(
+        transaction,
+        state,
+        recovery.canonical,
+        recovery.terminal,
+        false,
+    )? != Some(recovery)
     {
         return Err(invalid(
             "terminal ownership recovery refused: the exact closed owner changed",
