@@ -1410,6 +1410,35 @@ impl<Message> Widget<Message, Theme, Renderer> for Layers<'_, Message> {
                 viewport,
             );
         }
+        if self.front_exclusive
+            && self.base_shows
+            && matches!(
+                event,
+                Event::Window(cosmic::iced::window::Event::RedrawRequested(_))
+            )
+        {
+            // A base drawn beneath the front keeps animating, such as an
+            // activity spinner, though it answers nothing: only the frames
+            // it asks for leave its scratch shell.
+            let mut ignored = Vec::new();
+            let mut scratch = Shell::new(&mut ignored);
+            self.children[0].as_widget_mut().update(
+                &mut tree.children[0],
+                event,
+                layout
+                    .children()
+                    .next()
+                    .expect("layer base")
+                    .with_virtual_offset(layout.virtual_offset()),
+                mouse::Cursor::Unavailable,
+                renderer,
+                clipboard,
+                &mut scratch,
+                viewport,
+            );
+            shell.request_redraw_at(scratch.redraw_request());
+            shell.request_animation(scratch.animation_request());
+        }
         let over = cursor.is_over(layout.bounds());
         let exclusive_viewport = layout.bounds().intersection(viewport).unwrap_or_default();
         if self.front_exclusive && !over {
