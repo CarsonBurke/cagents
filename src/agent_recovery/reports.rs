@@ -337,7 +337,7 @@ fn send_hook(provider: Provider) -> Option<()> {
             if recognized != provider {
                 return None;
             }
-            if launch.start != pin.started_ticks() || pin.exited().ok()? {
+            if pin.exited().ok()? {
                 return None;
             }
             let account = provider.session_root(&launch.exact?)?.canonicalize().ok()?;
