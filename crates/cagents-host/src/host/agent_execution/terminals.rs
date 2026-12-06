@@ -180,6 +180,7 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::VerifyChatTerminalHandoff { .. }
         | R::ChatPrepareResume { .. }
         | R::ChatPrepareResumeWithQueue { .. }
+        | R::ChatPreparePaneResume { .. }
         | R::ChatQueueRecipientScope { .. }
         | R::ChatReadExitedQueuePage { .. }
         | R::ChatReadExitedQueue { .. }

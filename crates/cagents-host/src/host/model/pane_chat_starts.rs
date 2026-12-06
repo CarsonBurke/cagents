@@ -4,6 +4,7 @@ use super::*;
 use crate::{
     chat::Session,
     model::{CardId, CardKind, TerminalId},
+    terminal_ipc::PaneResumeOrigin,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -612,24 +613,44 @@ pub(super) struct ResumePane {
 }
 
 impl ResumePane {
+    fn for_card(db: &Connection, pane: CardId) -> Result<Self, String> {
+        let current: Option<String> = db
+            .query_row(
+                "SELECT current_allocation FROM pane_chat_starts WHERE pane=?1",
+                [pane.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        let current = current
+            .map(|current| {
+                current
+                    .parse()
+                    .map_err(|_| "Stored pane allocation is invalid")
+            })
+            .transpose()?;
+        Ok(Self { pane, current })
+    }
+
+    pub(super) fn captured(db: &Connection, origin: &PaneResumeOrigin) -> Result<Self, String> {
+        schema::require_current(db)?;
+        if Registry::identity_in(db)? == origin.registry
+            && is_saved_resume_source(&origin.source)
+            && let Some(pane) = views::store::saved_chat_pane(db, origin.source.id)?
+            && pane.id == origin.card
+            && crate::workspace_model::views::same_source_kind(
+                &pane.kind,
+                &CardKind::Chat(origin.source.clone()),
+            )
+        {
+            return Self::for_card(db, pane.id);
+        }
+        Err("This pane moved on before the conversation could reopen. Nothing was started.".into())
+    }
+
     pub(super) fn find(db: &Connection, source: &Session) -> Result<Option<Self>, String> {
         if let Some(pane) = resume_source_pane(db, source)? {
-            let current: Option<String> = db
-                .query_row(
-                    "SELECT current_allocation FROM pane_chat_starts WHERE pane=?1",
-                    [pane.to_string()],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|error| error.to_string())?;
-            let current = current
-                .map(|current| {
-                    current
-                        .parse()
-                        .map_err(|_| "Stored pane allocation is invalid")
-                })
-                .transpose()?;
-            return Ok(Some(Self { pane, current }));
+            return Self::for_card(db, pane).map(Some);
         }
         let Some(binding) = allocation_binding(db, source.id)? else {
             return Ok(None);
