@@ -2953,7 +2953,7 @@ fn remember_merged_worktree_notice(
     generation: u64,
     fingerprint: String,
 ) -> Task<Message> {
-    Task::future(async move {
+    iced::Task::future(async move {
         let result = tokio::task::spawn_blocking(move || {
             let mut written = writes.lock().expect("merged notice writer lock");
             let latest = written.entry(worktree).or_default();
@@ -4976,7 +4976,9 @@ pub(in crate::app) mod tests {
             crate::persistence::StateStore::open(&database, crate::model::BootId::new("test"))
                 .unwrap()
         };
-        let inspect = |store: &crate::persistence::StateStore, request, created| {
+        let inspect = |store: &crate::persistence::StateStore,
+                       request: &crate::worktree_cleanup::RemovalRequest,
+                       created| {
             inspect_merged_worktree_notice(store, worktree, request, created)
         };
         let store = open();
