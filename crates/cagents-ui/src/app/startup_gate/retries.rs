@@ -224,8 +224,8 @@ impl Cagents {
         self.startup_gate.retries.observed.remove(&card);
     }
 
-    /// `card` has a surface, so no attempt to attach it is outstanding.
-    pub(in crate::app) fn startup_terminal_attached(&mut self, card: CardId) {
+    /// A current attachment or confirmed absence supersedes earlier failures.
+    pub(in crate::app) fn startup_terminal_attempt_settled(&mut self, card: CardId) {
         self.startup_gate.retries.attempts.remove(&card);
     }
 

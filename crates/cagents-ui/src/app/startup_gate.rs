@@ -726,7 +726,7 @@ impl Cagents {
         }
         // A refusal before this attach says nothing about the pane now.
         for card in attached_now {
-            self.startup_terminal_attached(card);
+            self.startup_terminal_attempt_settled(card);
         }
         for (card, terminal, reason, detail) in unsettled {
             self.startup_terminal_unsettled(card, terminal, reason, &detail);

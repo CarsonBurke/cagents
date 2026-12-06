@@ -1649,6 +1649,38 @@ fn a_failure_after_the_report_is_shown_until_a_later_attach_succeeds() {
     assert_eq!(window.app.startup_terminal_latest(card), None);
 }
 
+#[test]
+fn a_restored_agent_without_a_hosted_terminal_is_an_ordinary_saved_pane() {
+    let mut window = reopened_window(false);
+    let card = window.cached.id;
+    let source = session(&window.cached);
+    admit(&mut window);
+    window.app.startup_gate = crate::app::startup_gate::State::fixture_reported();
+    window
+        .app
+        .startup_attach_failed(card, source.id, "readiness unconfirmed".into());
+    assert!(window.app.startup_terminal_gave_up(card));
+
+    window.app.begin_terminal_start(card);
+    drop(window.app.update(Message::RestoredAgentAttached {
+        card,
+        terminal: TerminalId::new(),
+        result: Ok(None),
+    }));
+    assert!(window.app.startup_terminal_gave_up(card));
+
+    window.app.begin_terminal_start(card);
+    drop(window.app.update(Message::RestoredAgentAttached {
+        card,
+        terminal: source.id,
+        result: Ok(None),
+    }));
+    assert_eq!(window.app.startup_terminal_latest(card), None);
+    assert_eq!(window.app.startup_terminal_tab_status(card), Some(None));
+    assert_eq!(session(window.app.card_state(card).unwrap()), source);
+    assert!(!window.app.terminal_start_in_flight(card));
+}
+
 /// What a window saved when it closed for the update, while the registry still
 /// records the same terminal as live under the daemon being replaced.
 fn window_seeding_a_saved_terminal() -> (

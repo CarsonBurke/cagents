@@ -6227,7 +6227,7 @@ impl Cagents {
                 if let Some(failure) = started.save_failure {
                     self.record_terminal_save_failure(card, failure);
                 }
-                self.startup_terminal_attached(card);
+                self.startup_terminal_attempt_settled(card);
                 if let Some(proof) = started.session.continuity.live_proof().filter(|_| !unsaved) {
                     // A replacement daemon cannot own the previous
                     // daemon's in-memory receipts.
@@ -18605,18 +18605,19 @@ impl Cagents {
             } => {
                 match result {
                     Ok(Some(started)) => self.terminal_started(card, TerminalStartIntent::Background, terminal, Ok(started)),
-                    // Nobody is looking at this card, so its failure is not
-                    // shown here. Opening it starts the terminal again and
-                    // reports whatever still stands in the way; a startup gate
-                    // reports it rather than waiting for that.
                     result => {
                         if self.card_state(card).is_some_and(|state| matches!(&state.kind, CardKind::Terminal(session) if session.id == terminal)) {
                             self.startup_gate.initial_panes.settled(card, terminal);
+                            if result.is_ok() {
+                                // The background check found an ordinary saved
+                                // terminal that can be relaunched when opened.
+                                self.startup_terminal_settled(card);
+                                self.startup_terminal_attempt_settled(card);
+                            }
                         }
-                        let reason = result.err().unwrap_or_else(|| {
-                            "the terminal service no longer hosts it; open it to relaunch".into()
-                        });
-                        self.startup_attach_failed(card, terminal, reason);
+                        if let Err(reason) = result {
+                            self.startup_attach_failed(card, terminal, reason);
+                        }
                         self.finish_terminal_start(card)
                     }
                 }
