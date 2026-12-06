@@ -1,10 +1,18 @@
 package dev.cagents.mobile.android
 
 import dev.cagents.mobile.android.ui.IncrementalMarkdown
+import dev.cagents.mobile.android.ui.ListMarker
 import dev.cagents.mobile.android.ui.MarkdownBlock
+import dev.cagents.mobile.android.ui.MarkdownBlock.Code
+import dev.cagents.mobile.android.ui.MarkdownBlock.Heading
+import dev.cagents.mobile.android.ui.MarkdownBlock.ListItem
+import dev.cagents.mobile.android.ui.MarkdownBlock.Paragraph
 import dev.cagents.mobile.android.ui.markdownBlocks
 import kotlin.test.Test
 import kotlin.test.assertEquals
+
+private val bullet = ListMarker.Bullet
+private fun number(n: Int, delimiter: Char = '.') = ListMarker.Number(n, delimiter)
 
 class MarkdownTest {
     @Test
@@ -12,19 +20,158 @@ class MarkdownTest {
         val text = "## Result\nThe build passes.\nAll green.\n\n```rust\nfn main() {}\n```\nDone."
         assertEquals(
             listOf(
-                MarkdownBlock.Heading(2, "Result"),
-                MarkdownBlock.Paragraph("The build passes.\nAll green."),
-                MarkdownBlock.Code("fn main() {}"),
-                MarkdownBlock.Paragraph("Done."),
+                Heading(2, "Result"),
+                Paragraph("The build passes. All green."),
+                Code("fn main() {}"),
+                Paragraph("Done."),
             ),
             markdownBlocks(text),
         )
     }
 
     @Test
+    fun aHeadingLosesOnlyItsClosingHashes() {
+        assertEquals(
+            listOf(Heading(1, "Title"), Heading(2, "Notes on C#"), Paragraph("####### seven is too many")),
+            markdownBlocks("# Title ##\n## Notes on C#\n####### seven is too many"),
+        )
+    }
+
+    @Test
+    fun aLineBreakInProseIsASpaceUnlessItIsAHardBreak() {
+        assertEquals(
+            listOf(Paragraph("wrapped here and here\nthen broken\nand broken again")),
+            markdownBlocks("wrapped here\n  and here  \nthen broken\\\nand broken again"),
+        )
+    }
+
+    /** The working chat's answer in tests/fixtures/mobile-scene.sh, as the phone shows it. */
+    @Test
+    fun readsTheScenesAnswer() {
+        assertEquals(
+            listOf(
+                Paragraph(
+                    "The drift came from rounding **each line** to cents before summing. With many lines of " +
+                        "three-decimal amounts, the per-line rounding errors add up, and a 100-line invoice can be off by a cent or two.",
+                ),
+                Heading(2, "What I changed"),
+                ListItem(
+                    0, bullet,
+                    "`src/invoice.rs`: the total now sums the exact amounts and rounds **once**, at the end, " +
+                        "with banker's rounding as the tax export expects.",
+                ),
+                ListItem(0, bullet, "`tests/rounding.rs`: `many_lines` builds 100 lines of `0.333` and checks the total is `33.30`."),
+                Code("pub fn total(lines: &[Line]) -> Decimal {\n    lines.iter().map(|l| l.amount).sum::<Decimal>().round_dp(2)\n}"),
+                Heading(2, "Still to check"),
+                ListItem(
+                    0, number(1),
+                    "The tax export reads per-line amounts, so it may now disagree with the total by a cent. " +
+                        "I'll compare both on last month's invoices.",
+                ),
+                ListItem(0, number(2), "Stripe receives the rounded total; nothing changes there."),
+                Paragraph(
+                    "All four rounding tests pass now. Next I'll run the tax export comparison and report any invoice whose total moved.",
+                ),
+            ),
+            markdownBlocks(SCENE_ANSWER),
+        )
+    }
+
+    @Test
+    fun numbersCountFromTheFirstItem() {
+        assertEquals(
+            listOf(ListItem(0, number(3), "c"), ListItem(0, number(4), "d"), ListItem(0, number(5), "e")),
+            markdownBlocks("3. c\n3. d\n\n1. e"),
+        )
+        // Another delimiter starts another list.
+        assertEquals(
+            listOf(ListItem(0, number(1), "a"), ListItem(0, number(1, ')'), "b")),
+            markdownBlocks("1. a\n1) b"),
+        )
+    }
+
+    @Test
+    fun nestsListsByIndentation() {
+        val text = """
+            - one
+              - one a
+                1. deep
+              - one b
+            - two
+             - still two's sibling
+            1. numbered
+               - under numbered
+              - too shallow to nest
+        """.trimIndent()
+        assertEquals(
+            listOf(
+                ListItem(0, bullet, "one"),
+                ListItem(1, bullet, "one a"),
+                ListItem(2, number(1), "deep"),
+                ListItem(1, bullet, "one b"),
+                ListItem(0, bullet, "two"),
+                ListItem(0, bullet, "still two's sibling"),
+                ListItem(0, number(1), "numbered"),
+                ListItem(1, bullet, "under numbered"),
+                ListItem(0, bullet, "too shallow to nest"),
+            ),
+            markdownBlocks(text),
+        )
+    }
+
+    @Test
+    fun anItemGoesOnUntilAnotherBlockEndsIt() {
+        val text = """
+            1. first line
+            lazily continued
+               and indented
+
+               a second paragraph
+               ```sh
+               cargo test
+                 indented
+               ```
+            2. next
+
+            Not in the list.
+        """.trimIndent()
+        assertEquals(
+            listOf(
+                ListItem(0, number(1), "first line lazily continued and indented"),
+                ListItem(0, ListMarker.None, "a second paragraph"),
+                Code("cargo test\n  indented", depth = 1),
+                ListItem(0, number(2), "next"),
+                Paragraph("Not in the list."),
+            ),
+            markdownBlocks(text),
+        )
+    }
+
+    @Test
+    fun onlyAListThatCouldBeMeantInterruptsProse() {
+        assertEquals(
+            listOf(Paragraph("The year was 1999. A good one. **Bold** and *this* aren't items. -1 isn't either.")),
+            markdownBlocks("The year was\n1999. A good one.\n**Bold** and\n*this* aren't items.\n-1 isn't either."),
+        )
+        assertEquals(
+            listOf(Paragraph("Steps:"), ListItem(0, number(1), "one"), ListItem(0, bullet, "two")),
+            markdownBlocks("Steps:\n1. one\n- two"),
+        )
+    }
+
+    @Test
+    fun fencesCloseOnlyOnTheirOwnKind() {
+        assertEquals(
+            listOf(Code("```\nnested\n```"), Paragraph("after")),
+            markdownBlocks("~~~~\n```\nnested\n```\n~~~~\nafter"),
+        )
+        assertEquals(listOf(Paragraph("```inline``` code")), markdownBlocks("```inline``` code"))
+    }
+
+    @Test
     fun anUnclosedFenceIsCodeStillStreaming() {
         assertEquals(
-            listOf(MarkdownBlock.Paragraph("Here:"), MarkdownBlock.Code("cargo test")),
+            listOf(Paragraph("Here:"), Code("cargo test")),
             markdownBlocks("Here:\n```\ncargo test"),
         )
     }
@@ -33,10 +180,10 @@ class MarkdownTest {
     fun readsWindowsAndOldMacLineEndings() {
         assertEquals(
             listOf(
-                MarkdownBlock.Heading(1, "Title"),
-                MarkdownBlock.Paragraph("one\ntwo"),
-                MarkdownBlock.Code("x\ny"),
-                MarkdownBlock.Paragraph("end"),
+                Heading(1, "Title"),
+                Paragraph("one two"),
+                Code("x\ny"),
+                Paragraph("end"),
             ),
             markdownBlocks("# Title\r\none\rtwo\r\n\r\n```\r\nx\ry\r\n```\r\nend\r\n"),
         )
@@ -50,6 +197,10 @@ class MarkdownTest {
         "#not a heading\n### Three\n```\nunclosed\n\nstill code",
         "Ends\r\n\r\nin a heading\r\n## Last",
         "Split\r\n\r\r\n\n```\r\nx\r\r\n",
+        "hard  \nbreak\\\nand soft\n",
+        "- a\n  - b\n    10. c\n    11. d\n  lazy\n\n  more of a\n- e\n\n1) x\n2) y\n   ```\n   z\n   ```\nafter",
+        "Text\n-\n- \n1.\n1. \n* item\n***\n",
+        SCENE_ANSWER,
         "",
     )
 
@@ -74,5 +225,37 @@ class MarkdownTest {
         markdown.blocks("First paragraph.\n\nSecond.")
         assertEquals(markdownBlocks("Other.\n\nSecond."), markdown.blocks("Other.\n\nSecond."))
         assertEquals(markdownBlocks("Oth"), markdown.blocks("Oth"))
+        markdown.blocks("- a\n  - b\n")
+        assertEquals(markdownBlocks("- a\n- c"), markdown.blocks("- a\n- c"))
+    }
+
+    private companion object {
+        val SCENE_ANSWER = """
+            The drift came from rounding **each line** to cents before summing. With many
+            lines of three-decimal amounts, the per-line rounding errors add up, and a
+            100-line invoice can be off by a cent or two.
+
+            ## What I changed
+
+            - `src/invoice.rs`: the total now sums the exact amounts and rounds **once**,
+              at the end, with banker's rounding as the tax export expects.
+            - `tests/rounding.rs`: `many_lines` builds 100 lines of `0.333` and checks the
+              total is `33.30`.
+
+            ```rust
+            pub fn total(lines: &[Line]) -> Decimal {
+                lines.iter().map(|l| l.amount).sum::<Decimal>().round_dp(2)
+            }
+            ```
+
+            ## Still to check
+
+            1. The tax export reads per-line amounts, so it may now disagree with the
+               total by a cent. I'll compare both on last month's invoices.
+            2. Stripe receives the rounded total; nothing changes there.
+
+            All four rounding tests pass now. Next I'll run the tax export comparison and
+            report any invoice whose total moved.
+        """.trimIndent() + "\n"
     }
 }

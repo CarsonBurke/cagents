@@ -1,6 +1,7 @@
 package dev.cagents.mobile.android.ui
 
 import androidx.compose.animation.animateContentSize
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -9,6 +10,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -50,13 +52,21 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
@@ -207,25 +217,54 @@ private fun AssistantText(text: String, quiet: Boolean) {
     val blocks = remember(text) { markdown.blocks(text) }
     val color = if (quiet) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface
     val style = if (quiet) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodyLarge
+    // A list item's marker takes a column of its own, and a nested list's
+    // marker sits where its parent's text starts.
+    val markerWidth = with(LocalDensity.current) { (style.fontSize * 1.5f).toDp() }
+    val step = markerWidth + MARKER_GAP
     SelectionContainer {
-        Column(
-            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            blocks.forEach { block ->
+        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
+            blocks.forEachIndexed { index, block ->
+                if (index > 0) {
+                    // A list's items sit closer together than the blocks around them.
+                    Spacer(Modifier.height(if (block.inList && blocks[index - 1].inList) 4.dp else 8.dp))
+                }
                 when (block) {
-                    is MarkdownBlock.Code -> Code(block.text)
+                    is MarkdownBlock.Code -> Code(block.text, modifier = Modifier.padding(start = step * block.depth))
                     is MarkdownBlock.Heading -> Text(
                         inlineMarkdown(block.text),
                         style = if (block.level <= 2) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleSmall,
                         color = color,
                     )
                     is MarkdownBlock.Paragraph -> Text(inlineMarkdown(block.text), style = style, color = color)
+                    is MarkdownBlock.ListItem -> Row(Modifier.padding(start = step * block.depth)) {
+                        Text(
+                            when (val marker = block.marker) {
+                                ListMarker.Bullet -> BULLETS[block.depth % BULLETS.size]
+                                is ListMarker.Number -> "${marker.number}${marker.delimiter}"
+                                ListMarker.None -> ""
+                            },
+                            style = style,
+                            color = color,
+                            textAlign = TextAlign.End,
+                            maxLines = 1,
+                            modifier = Modifier.widthIn(min = markerWidth),
+                        )
+                        Spacer(Modifier.width(MARKER_GAP))
+                        Text(inlineMarkdown(block.text), style = style, color = color, modifier = Modifier.weight(1f))
+                    }
                 }
             }
         }
     }
 }
+
+private val MARKER_GAP = 6.dp
+
+/** A list's bullets, by how deeply it is nested. */
+private val BULLETS = listOf("•", "◦", "▪")
+
+private val MarkdownBlock.inList: Boolean
+    get() = this is MarkdownBlock.ListItem || (this is MarkdownBlock.Code && depth > 0)
 
 @Composable
 private fun Thinking(id: String, text: String) {
@@ -361,12 +400,20 @@ private fun Delivery(id: String, body: ItemBody.Delivery) {
     }
 }
 
+/**
+ * Text kept as written, in monospace. A long line scrolls sideways rather
+ * than wrapping; while more of it lies past an edge, that edge fades out
+ * and a thin bar beneath shows how much there is and where the view is.
+ */
 @Composable
-fun Code(text: String, clipped: Boolean = false, preserveTrailingWhitespace: Boolean = false) {
+fun Code(text: String, clipped: Boolean = false, preserveTrailingWhitespace: Boolean = false, modifier: Modifier = Modifier) {
+    val background = MaterialTheme.colorScheme.surfaceContainerHigh
+    val thumb = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+    val horizontal = rememberScrollState()
     Surface(
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        color = background,
         shape = RoundedCornerShape(8.dp),
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth(),
     ) {
         Column {
             if (clipped) {
@@ -380,8 +427,9 @@ fun Code(text: String, clipped: Boolean = false, preserveTrailingWhitespace: Boo
             Box(
                 Modifier
                     .heightIn(max = 360.dp)
+                    .sidewaysScrollAffordance(horizontal, background, thumb)
                     .verticalScroll(rememberScrollState())
-                    .horizontalScroll(rememberScrollState()),
+                    .horizontalScroll(horizontal),
             ) {
                 Text(
                     if (preserveTrailingWhitespace) text else text.trimEnd(),
@@ -395,6 +443,45 @@ fun Code(text: String, clipped: Boolean = false, preserveTrailingWhitespace: Boo
     }
 }
 
+private val EDGE_FADE = 28.dp
+private val THUMB_HEIGHT = 3.dp
+
+/**
+ * Shows that [state] can scroll sideways: fades the edges with more beyond
+ * them into [background], and draws a [thumb] along the bottom. Drawn from
+ * the scroll position alone, so scrolling never recomposes.
+ */
+private fun Modifier.sidewaysScrollAffordance(state: ScrollState, background: Color, thumb: Color) = drawWithContent {
+    drawContent()
+    val max = state.maxValue
+    if (max <= 0 || max == Int.MAX_VALUE) return@drawWithContent
+    val fade = EDGE_FADE.toPx().coerceAtMost(size.width / 4)
+    if (state.value < max) {
+        drawRect(
+            Brush.horizontalGradient(listOf(background.copy(alpha = 0f), background), startX = size.width - fade, endX = size.width),
+            topLeft = Offset(size.width - fade, 0f),
+            size = Size(fade, size.height),
+        )
+    }
+    if (state.value > 0) {
+        drawRect(
+            Brush.horizontalGradient(listOf(background, background.copy(alpha = 0f)), startX = 0f, endX = fade),
+            size = Size(fade, size.height),
+        )
+    }
+    val inset = 6.dp.toPx()
+    val track = size.width - 2 * inset
+    val viewport = state.viewportSize.toFloat().takeIf { it > 0f } ?: size.width
+    val length = (track * viewport / (viewport + max)).coerceAtLeast(24.dp.toPx())
+    val height = THUMB_HEIGHT.toPx()
+    drawRoundRect(
+        thumb,
+        topLeft = Offset(inset + (track - length) * state.value / max, size.height - height - 2.dp.toPx()),
+        size = Size(length, height),
+        cornerRadius = CornerRadius(height / 2),
+    )
+}
+
 private fun toolName(name: String): String =
     if (name.startsWith("mcp__")) name.removePrefix("mcp__").replace("__", " · ") else name
 
@@ -402,142 +489,6 @@ private fun formatDuration(ms: Long): String = when {
     ms < 1000 -> "${ms}ms"
     ms < 60_000 -> "%.1fs".format(ms / 1000.0)
     else -> "${ms / 60_000}m ${(ms % 60_000) / 1000}s"
-}
-
-// ---------------------------------------------------------------------------
-// A small Markdown subset: fenced code, headings, paragraphs, and inline
-// `code`, **bold** and *emphasis*. Lists stay as written, which reads well.
-// ---------------------------------------------------------------------------
-
-sealed interface MarkdownBlock {
-    data class Paragraph(val text: String) : MarkdownBlock
-    data class Heading(val level: Int, val text: String) : MarkdownBlock
-    data class Code(val text: String) : MarkdownBlock
-}
-
-fun markdownBlocks(text: String): List<MarkdownBlock> {
-    val lines = text.lines()
-    val reader = BlockReader()
-    for (i in 0 until lines.lastIndex) reader.line(lines[i])
-    return reader.ending(lines.last())
-}
-
-/**
- * Markdown's blocks read a whole line at a time, so text that grows is read
- * once: a paragraph or code block still open keeps growing until a line
- * closes it.
- */
-private class BlockReader {
-    /** The blocks closed so far. */
-    private val closed = mutableListOf<MarkdownBlock>()
-    private val paragraph = StringBuilder()
-    private val code = StringBuilder()
-    private var inCode = false
-
-    fun line(line: String) {
-        val trimmed = line.trimStart()
-        when {
-            isFence(trimmed) -> {
-                if (inCode) {
-                    closed += codeBlock("")
-                    code.clear()
-                } else {
-                    paragraphBlock("")?.let(closed::add)
-                    paragraph.clear()
-                }
-                inCode = !inCode
-            }
-            inCode -> code.append(line).append('\n')
-            isHeading(trimmed) -> {
-                paragraphBlock("")?.let(closed::add)
-                paragraph.clear()
-                closed += heading(trimmed)
-            }
-            line.isBlank() -> {
-                paragraphBlock("")?.let(closed::add)
-                paragraph.clear()
-            }
-            else -> paragraph.append(line).append('\n')
-        }
-    }
-
-    /**
-     * The blocks of the text read, ending with [last], a line with no line
-     * break after it. Leaves this reader as it was, for the text to go on.
-     */
-    fun ending(last: String): List<MarkdownBlock> {
-        val trimmed = last.trimStart()
-        val open = when {
-            // A fence still open is code still streaming.
-            isFence(trimmed) -> if (inCode) listOf(codeBlock("")) else listOfNotNull(paragraphBlock(""), MarkdownBlock.Code(""))
-            inCode -> listOf(codeBlock(last))
-            isHeading(trimmed) -> listOfNotNull(paragraphBlock(""), heading(trimmed))
-            last.isBlank() -> listOfNotNull(paragraphBlock(""))
-            else -> listOfNotNull(paragraphBlock(last))
-        }
-        return if (open.isEmpty()) closed.toList() else closed + open
-    }
-
-    private fun paragraphBlock(more: String): MarkdownBlock? {
-        val text = if (more.isEmpty()) paragraph.toString() else "$paragraph$more\n"
-        return if (text.isBlank()) null else MarkdownBlock.Paragraph(text.trim('\n'))
-    }
-
-    private fun codeBlock(more: String) = MarkdownBlock.Code("$code$more".trimEnd('\n'))
-
-    private fun isFence(trimmed: String) = trimmed.startsWith("```")
-
-    private fun isHeading(trimmed: String) = trimmed.startsWith("#") && trimmed.trimStart('#').startsWith(" ")
-
-    private fun heading(trimmed: String): MarkdownBlock {
-        val level = trimmed.takeWhile { it == '#' }.length
-        return MarkdownBlock.Heading(level, trimmed.drop(level).trim())
-    }
-}
-
-/**
- * [markdownBlocks] for text that grows, as an answer streams. Each whole
- * line is read once, so an append costs its own length and the block still
- * open, not the whole answer. Text that doesn't extend the last is read
- * again from the start.
- */
-class IncrementalMarkdown {
-    private var reader = BlockReader()
-    private var text = ""
-
-    /** How much of [text] [reader] has read: whole lines, as [String.lines] has them. */
-    private var read = 0
-
-    /** Whether the last line read ended in a \r at the end of [text], which a \n may yet join. */
-    private var lastEndedInReturn = false
-
-    fun blocks(new: String): List<MarkdownBlock> {
-        if (new.length < read || !new.regionMatches(0, text, 0, read)) {
-            reader = BlockReader()
-            read = 0
-            lastEndedInReturn = false
-        }
-        text = new
-        if (lastEndedInReturn && read < new.length) {
-            if (new[read] == '\n') read++
-            lastEndedInReturn = false
-        }
-        var start = read
-        var i = read
-        while (i < new.length) {
-            val c = new[i]
-            if (c == '\n' || c == '\r') {
-                reader.line(new.substring(start, i))
-                lastEndedInReturn = c == '\r' && i + 1 == new.length
-                i += if (c == '\r' && i + 1 < new.length && new[i + 1] == '\n') 2 else 1
-                start = i
-            } else {
-                i++
-            }
-        }
-        read = start
-        return reader.ending(new.substring(read))
-    }
 }
 
 private val inlinePattern = Regex("""`([^`]+)`|\*\*([^*]+)\*\*|(?<![\w*])\*([^*\s][^*]*)\*(?![\w*])""")
