@@ -227,11 +227,13 @@ pub fn recovery_terminal_id(
     source: crate::model::TerminalId,
     proof: &HostSessionProof,
 ) -> crate::model::TerminalId {
-    let mut hash = blake3::Hasher::new_derive_key("cagents terminal recovery identity v1");
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"cagents terminal recovery identity v1\0");
     hash.update(source.as_uuid().as_bytes());
-    hash.update(&serde_json::to_vec(proof).expect("host proof contains only strings"));
+    hash.update(serde_json::to_vec(proof).expect("host proof contains only strings"));
     let mut bytes = [0; 16];
-    bytes.copy_from_slice(&hash.finalize().as_bytes()[..16]);
+    bytes.copy_from_slice(&hash.finalize()[..16]);
     crate::model::TerminalId::from_uuid(uuid::Uuid::from_bytes(bytes))
 }
 
