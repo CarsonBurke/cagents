@@ -5554,7 +5554,7 @@ pub(in crate::app) mod tests {
         drop(app.handle_project_action(Action::MergedWorktreeKept {
             target: target.clone(),
             generation,
-            request,
+            request: request.clone(),
             inspection: checked_notice(vec![".env".into(), "data.db".into()]),
         }));
         assert!(app.status.is_none());
