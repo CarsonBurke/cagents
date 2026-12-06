@@ -222,9 +222,9 @@ fn a_remembered_mode_is_saved_and_shared() {
     let saves = app.settings_save_generation;
     choose_mode(&mut app, card, "dontAsk");
     assert_eq!(app.settings_save_generation, saves + 1, "choosing saves");
-    // Choosing it again changes nothing to save.
+    // An explicit reselection owns the preference even while a peer edit is unseen.
     choose_mode(&mut app, card, "dontAsk");
-    assert_eq!(app.settings_save_generation, saves + 1);
+    assert_eq!(app.settings_save_generation, saves + 2);
 
     crate::settings::save(&path, &app.settings).unwrap();
     let mut restarted = crate::app::tests::context_inspector_test_app(false);
@@ -242,4 +242,115 @@ fn a_remembered_mode_is_saved_and_shared() {
     }));
     let codex = draft_chat_for_provider(&mut restarted, Provider::Codex);
     assert_eq!(draft_mode(&restarted, codex), both("readOnly"));
+}
+
+#[test]
+fn explicit_chat_reselection_overrides_an_unobserved_peer_save() {
+    for desired in [Some("original-model"), None] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.toml");
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let provider = Provider::Claude;
+        let effort = desired.map(|_| "low");
+        app.settings.set_chat_model_preference(
+            provider,
+            desired.map(str::to_owned),
+            effort.map(str::to_owned),
+        );
+        app.settings.set_chat_permission_mode(provider, "default");
+        crate::settings::save(&path, &app.settings).unwrap();
+        app.settings_path = Some(path.clone());
+        app.settings_write_blocked = false;
+        app.settings_base = app.settings.clone();
+
+        let mut peer = app.settings.clone();
+        peer.set_chat_model_preference(provider, Some("peer-model".into()), Some("high".into()));
+        peer.set_chat_permission_mode(provider, "acceptEdits");
+        peer.set_chat_model_preference(Provider::Codex, Some("codex-model".into()), None);
+        crate::settings::save_merged(&path, &app.settings, &peer).unwrap();
+
+        // The window still holds its original values when the user reselects
+        // both. A newer capture retains those choices even if their original
+        // save tasks have not entered the blocking pool.
+        drop(app.remember_chat_model(
+            provider,
+            desired.map(str::to_owned),
+            effort.map(str::to_owned),
+        ));
+        drop(app.remember_chat_permission_mode(provider, "default"));
+        let selection = app.capture_settings_save().unwrap();
+        app.settings.terminal_font_size = 20.0;
+        let later = app.capture_settings_save().unwrap();
+        let (first, delayed) = if desired.is_some() {
+            (selection, later)
+        } else {
+            (later, selection)
+        };
+        let selected = first.run().unwrap();
+        let committed = crate::settings::load(&path).unwrap();
+        assert_eq!(
+            committed.chat_model_preference(provider),
+            desired.map(|model| (model, effort))
+        );
+        assert_eq!(committed.chat_permission_mode(provider), Some("default"));
+        assert_eq!(
+            committed.chat_model_preference(Provider::Codex),
+            Some(("codex-model", None))
+        );
+        // The delayed save still holds both intent markers. Neither can replay
+        // after the first task writes, even while its acknowledgment is queued.
+        let mut subsequent = committed.clone();
+        subsequent.set_chat_model_preference(provider, Some("later-model".into()), None);
+        subsequent.set_chat_permission_mode(provider, "bypassPermissions");
+        crate::settings::save_merged(&path, &committed, &subsequent).unwrap();
+        let later = delayed.run().unwrap();
+        app.acknowledge_settings_save(later);
+        app.acknowledge_settings_save(selected);
+        let merged = crate::settings::load(&path).unwrap();
+        assert_eq!(
+            merged.chat_model_preference(provider),
+            Some(("later-model", None))
+        );
+        assert_eq!(
+            merged.chat_permission_mode(provider),
+            Some("bypassPermissions")
+        );
+        assert_eq!(merged.terminal_font_size, 20.0);
+        assert!(app.pending_chat_preferences.is_empty());
+    }
+}
+
+#[test]
+fn explicit_chat_reselection_does_not_repeat_an_unacknowledged_reset() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let provider = Provider::Claude;
+    app.settings
+        .set_chat_model_preference(provider, Some("previous-model".into()), None);
+    crate::settings::save(&path, &app.settings).unwrap();
+    app.settings_path = Some(path.clone());
+    app.settings_write_blocked = false;
+    app.settings_base = app.settings.clone();
+
+    app.settings = AppSettings::default();
+    drop(app.save_settings_task(true));
+    let reset = app.capture_settings_save().unwrap();
+    drop(app.remember_chat_model(provider, None, None));
+    let reselection = app.capture_settings_save().unwrap();
+    let reset = reset.run().unwrap();
+
+    let mut peer = reset.settings.clone();
+    peer.terminal_font_size = 22.0;
+    peer.set_chat_model_preference(provider, Some("peer-model".into()), None);
+    crate::settings::save_merged(&path, &reset.settings, &peer).unwrap();
+
+    // The writer acknowledged the reset before the event loop did.
+    let reselected = reselection.run().unwrap();
+    app.acknowledge_settings_save(reselected);
+    app.acknowledge_settings_save(reset);
+    let saved = crate::settings::load(&path).unwrap();
+    assert_eq!(saved.chat_model_preference(provider), None);
+    assert_eq!(saved.terminal_font_size, 22.0);
+    assert!(app.settings_reset_generation.is_none());
 }
