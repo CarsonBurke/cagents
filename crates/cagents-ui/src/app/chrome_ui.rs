@@ -1,6 +1,15 @@
 use super::*;
 use crate::interaction::tooltip;
 
+/// What a tab spends beside its title at its natural width: its frame and
+/// mark, then room for a close control, a chat switch and an attention mark
+/// with its count, so none of them cuts into a title the tab was sized for.
+const TAB_CHROME_WIDTH: f32 = 4.0 * space::XS
+    + design::ROW_ICON_SIZE as f32
+    + space::S
+    + 2.0 * (design::PRIMARY_CONTROL_SIZE + space::XXS)
+    + 40.0;
+
 /// Shape once when cached chrome changes, with the same font and size as the tab.
 pub(super) fn measure_tab_title(title: &str) -> f32 {
     use iced::{
@@ -87,6 +96,11 @@ pub(super) struct State {
     /// the tab to the viewport edge - including a reveal triggered by merely
     /// hovering an already-visible tab under focus-follows-mouse.
     tabs_offset: f32,
+    /// How wide the header last laid the strip out. The tabs fill it once
+    /// they shrink, so the room they share comes from the layout rather than
+    /// from a reckoning of the header's other controls, which put the new
+    /// tab control out of view whenever it ran long.
+    tabs_strip_width: Option<f32>,
     /// The width the tabs shared when the pointer came over the strip, and
     /// which tabs shared it. A close or a retitle under the pointer keeps it,
     /// so the next tab's close control comes to rest where the pointer is,
@@ -220,8 +234,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn narrow_header_mounts_four_complete_tabs() {
+    /// The header `app` mounts in a window `width` wide: the bounds of its
+    /// identified containers and focusable controls, and of the tab strip's
+    /// scrolling viewport.
+    fn mounted_header(
+        app: &Cagents,
+        width: f32,
+    ) -> (HashMap<String, iced::Rectangle>, iced::Rectangle) {
         use iced::advanced::{
             Layout, layout,
             widget::{Operation, Tree, operation::Focusable},
@@ -261,36 +280,84 @@ mod tests {
             }
         }
         let renderer = super::super::tests::headless_renderer();
-        for width in [640.0, 900.0, 1600.0] {
+        let mut element = app.workspace_chrome(widget::Space::new().height(Length::Fill).into());
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::new(width, 600.0), Size::new(width, 600.0)),
+        );
+        let mut bounds = Bounds(HashMap::new(), None);
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut bounds);
+        (bounds.0, bounds.1.expect("native tab viewport"))
+    }
+
+    #[test]
+    fn narrow_header_mounts_four_complete_tabs() {
+        for width in [640.0, 900.0] {
             let app = tab_fixture(30, width);
-            let mut element =
-                app.workspace_chrome(widget::Space::new().height(Length::Fill).into());
-            let mut tree = Tree::new(element.as_widget());
-            let node = element.as_widget_mut().layout(
-                &mut tree,
-                &renderer,
-                &layout::Limits::new(Size::new(width, 600.0), Size::new(width, 600.0)),
+            let (bounds, viewport) = mounted_header(&app, width);
+            let visible = app
+                .workspace
+                .order()
+                .filter(|id| {
+                    let tab = bounds[&card_control_id(*id, "tab").to_string()];
+                    tab.x >= viewport.x && tab.x + tab.width <= viewport.x + viewport.width + 0.1
+                })
+                .count();
+            assert!(
+                visible >= 4,
+                "only {visible} complete tabs fit in {viewport:?}"
             );
-            let mut bounds = Bounds(HashMap::new(), None);
-            element
-                .as_widget_mut()
-                .operate(&mut tree, Layout::new(&node), &renderer, &mut bounds);
-            if width <= 900.0 {
-                let viewport = bounds.1.expect("native tab viewport");
-                let visible = app
-                    .workspace
-                    .order()
-                    .filter(|id| {
-                        let tab = bounds.0[&card_control_id(*id, "tab").to_string()];
-                        tab.x >= viewport.x
-                            && tab.x + tab.width <= viewport.x + viewport.width + 0.1
-                    })
-                    .count();
-                assert!(
-                    visible >= 4,
-                    "only {visible} complete tabs fit in {viewport:?}"
-                );
+        }
+    }
+
+    #[test]
+    fn the_strips_width_is_taken_while_a_dialog_is_open() {
+        // The sensor reports a width once, so one reported under a dialog
+        // must not be dropped for the strip to come back right after it.
+        let mut app = tab_fixture(7, 1_400.0);
+        app.settings_reset_confirm = true;
+        assert!(app.modal_is_open());
+        let (task, projection) = app.update_chrome_ui(Action::TabsMeasured(900.0));
+        drop(task);
+        assert_eq!(projection, Some(Projection::Unchanged));
+        assert_eq!(
+            app.tab_strip_geometry().0,
+            900.0 - design::PRIMARY_CONTROL_SIZE
+        );
+    }
+
+    #[test]
+    fn a_full_row_fills_the_mounted_strip_and_keeps_the_new_tab_control_in_view() {
+        for width in [1_400.0, 2_500.0] {
+            let mut app = tab_fixture(7, width);
+            for card in app.durable.cards.iter() {
+                app.chrome_ui
+                    .user_titles
+                    .insert(card.id, "A long conversation title for a tab".into());
             }
+            drop(app.sync_chrome());
+            // The header reports the strip's width on its first layout.
+            let (_, viewport) = mounted_header(&app, width);
+            drop(app.update_chrome(Action::TabsMeasured(viewport.width)));
+            let (bounds, viewport) = mounted_header(&app, width);
+            let new_tab = bounds[&widget::Id::new(TOOLBAR_FOCUS_ID).to_string()];
+            let end = viewport.x + viewport.width;
+            assert!(
+                new_tab.x + new_tab.width <= end + 0.1,
+                "{width}: the new tab control ends at {}, past the strip's {end}",
+                new_tab.x + new_tab.width
+            );
+            // And the strip is filled up to its trailing inset, not left
+            // part empty.
+            assert!(
+                end - (new_tab.x + new_tab.width) < crate::tab_strip::EDGE_INSET + 0.5,
+                "{width}: {} px of the strip left empty",
+                end - (new_tab.x + new_tab.width)
+            );
         }
     }
 
@@ -320,8 +387,8 @@ mod tests {
 
     #[test]
     fn tabs_keep_their_width_under_the_pointer_until_it_leaves() {
-        // Long titles overflow five tabs at this width, so they are
-        // compact; one close later the row fits and they would widen.
+        // Long titles overflow five tabs at this width, so they shrink to
+        // share it; one close later they would widen.
         let mut app = tab_fixture(5, 1100.0);
         for card in app.durable.cards.iter() {
             app.chrome_ui
@@ -330,7 +397,7 @@ mod tests {
         }
         drop(app.sync_chrome());
         let (_, compact) = app.tab_strip_geometry();
-        assert!(compact < design::TAB_MIN_WIDTH);
+        assert!(compact < measure_tab_title("A long conversation title") + TAB_CHROME_WIDTH);
         drop(app.update_chrome(Action::TabsHover(true)));
         let mut live = compact;
         while live == compact && app.workspace.shown().count() > 1 {
@@ -517,7 +584,7 @@ mod tests {
     }
 
     #[test]
-    fn tab_density_changes_at_the_rows_fit_boundary_not_a_workspace_breakpoint() {
+    fn tabs_shrink_continuously_past_the_rows_fit_boundary() {
         let mut app = tab_fixture(2, 900.0);
         let (_, comfortable) = app.tab_strip_geometry();
         assert!(
@@ -531,8 +598,50 @@ mod tests {
             + 2.0 * crate::tab_strip::EDGE_INSET;
         app.workspace.resize_viewport(fitting + 0.5);
         assert_eq!(app.tab_strip_geometry().1, comfortable);
+        // Just short of fitting, the tabs give up a sliver rather than
+        // collapsing to a compact width.
         app.workspace.resize_viewport(fitting - 0.5);
-        assert!(app.tab_strip_geometry().1 < design::TAB_MIN_WIDTH);
+        let (available, width) = app.tab_strip_geometry();
+        assert!(width < comfortable && width > comfortable - 1.0, "{width}");
+        assert!(
+            (2.0 * (width + crate::tab_strip::SPACING) + 2.0 * crate::tab_strip::EDGE_INSET
+                - available)
+                .abs()
+                < 0.01
+        );
+    }
+
+    #[test]
+    fn a_wide_window_shares_its_strip_rather_than_leaving_it_empty() {
+        // Seven tabs, one with a title long enough to want the widest tab,
+        // in a window about 2,500 px wide: the user's report, where they
+        // fell to 112 px and left most of the strip empty.
+        let mut app = tab_fixture(7, 2_500.0);
+        let first = app.durable.cards[0].id;
+        app.chrome_ui.user_titles.insert(
+            first,
+            "codex-retry-the-workspace-snapshot-flake · cagents".into(),
+        );
+        drop(app.sync_chrome());
+        let (available, width) = app.tab_strip_geometry();
+        let row = 7.0 * (width + crate::tab_strip::SPACING) + 2.0 * crate::tab_strip::EDGE_INSET;
+        assert!(width >= design::TAB_MIN_WIDTH, "{width}");
+        assert!(
+            (row - available).abs() < 0.01,
+            "the row fills the strip ({row} of {available})"
+        );
+        // Every tab is wide enough for its title next to its mark and
+        // controls, wherever the longest title had to give way.
+        for card in &app.durable.cards {
+            let chrome = &app.card_chrome[&card.id];
+            if card.id != first {
+                assert!(
+                    chrome.title_width + TAB_CHROME_WIDTH <= width,
+                    "{}",
+                    chrome.title
+                );
+            }
+        }
     }
 
     #[test]
@@ -2558,6 +2667,8 @@ pub enum Action {
     /// the control that opened it.
     Dismiss(widget::Id),
     TabsScrolled(f32),
+    /// The header laid the strip out this wide.
+    TabsMeasured(f32),
     /// The pointer came over the tab strip, or left it.
     TabsHover(bool),
     Launch(NewTab),
@@ -3157,8 +3268,12 @@ impl Cagents {
         &mut self,
         action: Action,
     ) -> (Task<Message>, Option<Projection>) {
-        let projection = matches!(action, Action::HoverTab(_) | Action::UnhoverTab(_))
-            .then_some(Projection::Unchanged);
+        // The strip's width is read only while drawing the tabs.
+        let projection = matches!(
+            action,
+            Action::HoverTab(_) | Action::UnhoverTab(_) | Action::TabsMeasured(_)
+        )
+        .then_some(Projection::Unchanged);
         (self.update_chrome(action), projection)
     }
 
@@ -3171,11 +3286,16 @@ impl Cagents {
 
     pub(super) fn update_chrome(&mut self, action: Action) -> Task<Message> {
         // Ending a hover is never refused: a dialog that opens while a tab is
-        // hovered would otherwise leave it drawn hovered once it closes.
+        // hovered would otherwise leave it drawn hovered once it closes. Nor
+        // is the strip's width, which its sensor reports only once.
         if self.modal_is_open()
             && !matches!(
                 action,
-                Action::Close | Action::Dismiss(_) | Action::UnhoverTab(_) | Action::TabsHover(_)
+                Action::Close
+                    | Action::Dismiss(_)
+                    | Action::UnhoverTab(_)
+                    | Action::TabsHover(_)
+                    | Action::TabsMeasured(_)
             )
         {
             return Task::none();
@@ -3453,6 +3573,17 @@ impl Cagents {
             }
             Action::TabsScrolled(offset) => {
                 self.chrome_ui.tabs_offset = offset;
+                Task::none()
+            }
+            Action::TabsMeasured(width) => {
+                if self
+                    .chrome_ui
+                    .tabs_strip_width
+                    .is_none_or(|known| (known - width).abs() >= 0.5)
+                {
+                    self.chrome_ui.tabs_strip_width = Some(width);
+                    self.refresh_tabs_hold();
+                }
                 Task::none()
             }
             Action::TabsHover(over) => {
@@ -4351,7 +4482,10 @@ impl Cagents {
         let attention = design::PRIMARY_CONTROL_SIZE + 2.0;
         let worktrees = design::PRIMARY_CONTROL_SIZE + 2.0;
         let commands = design::PRIMARY_CONTROL_SIZE + 2.0;
-        let width = controls + update + notice + attention + worktrees + commands + 16.0;
+        // Same controls `attention_and_notice_controls` mounts.
+        let candidates = design::PRIMARY_CONTROL_SIZE + 2.0;
+        let width =
+            controls + update + notice + attention + worktrees + commands + candidates + 16.0;
         if self.workspace.viewport_width() > 0.0 {
             width.min(self.workspace.viewport_width())
         } else {
@@ -4428,37 +4562,30 @@ impl Cagents {
 
     /// The strip's room and the width its tabs would share now.
     fn live_tab_strip_geometry(&self) -> (f32, f32) {
-        let available = (self.workspace.viewport_width()
-            - self.workspace_header_width()
-            - self.window_controls_reach(crate::sidebar::WindowControlsEdge::Leading)
-            - self.window_controls_reach(crate::sidebar::WindowControlsEdge::Trailing)
-            - design::PRIMARY_CONTROL_SIZE
-            - space::XXS)
-            .max(0.0);
-        // Reordering uses one shared width. Derive that width from the titles
-        // instead of giving every agent the same eight-character title budget.
-        let desired = self
+        // Until the header has laid the strip out, the room is reckoned from
+        // the window and the header's other controls.
+        let strip = self.chrome_ui.tabs_strip_width.unwrap_or_else(|| {
+            self.workspace.viewport_width()
+                - self.workspace_header_width()
+                - self.window_controls_reach(crate::sidebar::WindowControlsEdge::Leading)
+                - self.window_controls_reach(crate::sidebar::WindowControlsEdge::Trailing)
+        });
+        // The new tab control follows the tabs, after the gap that follows
+        // every tab.
+        let available = (strip - design::PRIMARY_CONTROL_SIZE).max(0.0);
+        // The tabs share one width, as a browser's do, so a title that
+        // changes as its agent works moves no other tab, and the tab that
+        // slides into a closed one's place comes to rest under the pointer.
+        // That width is the one that shows the longest title in full.
+        let natural = self
             .workspace
             .shown()
             .filter_map(|id| self.card_chrome.get(&id))
-            .map(|chrome| chrome.title_width + 144.0)
+            .map(|chrome| chrome.title_width + TAB_CHROME_WIDTH)
             .fold(design::TAB_MIN_WIDTH, f32::max)
             .clamp(design::TAB_MIN_WIDTH, design::TAB_MAX_WIDTH);
-        let count = self.workspace.shown().count();
-        let comfortable = count as f32 * (desired + crate::tab_strip::SPACING)
-            + 2.0 * crate::tab_strip::EDGE_INSET;
-        let width = if comfortable > available {
-            // Compact whenever the comfortable row would scroll, regardless
-            // of the workspace width. Full names remain in the tooltips.
-            let visible = self.workspace.shown().count().clamp(1, 4) as f32;
-            let fitting = (available / visible
-                - crate::tab_strip::SPACING
-                - 2.0 * crate::tab_strip::EDGE_INSET / visible)
-                .max(56.0);
-            fitting.min(112.0)
-        } else {
-            desired
-        };
+        let width =
+            crate::tab_strip::shared_tab_width(self.workspace.shown().count(), natural, available);
         (available, width)
     }
 
@@ -4486,7 +4613,8 @@ impl Cagents {
         let content = self.workspace.shown().count() as f32 * pitch
             + design::PRIMARY_CONTROL_SIZE
             + 2.0 * crate::tab_strip::EDGE_INSET;
-        let max_offset = (content - available).max(0.0);
+        // The strip is `available` and the new tab control.
+        let max_offset = (content - available - design::PRIMARY_CONTROL_SIZE).max(0.0);
         if max_offset <= 0.0 {
             // Everything fits; any offset at all would be wrong, except that
             // a strip under the pointer keeps its room until the pointer
@@ -4556,7 +4684,10 @@ impl Cagents {
         let actions = widget::row::with_children(self.workflow_header())
             .spacing(space::XXS)
             .align_y(Alignment::Center);
-        let header = self.native_header(tabs, Some(actions.into()), true);
+        // Reported on the first layout and whenever the strip's size changes.
+        let tabs = iced::widget::sensor(tabs)
+            .on_resize(|size: iced::Size| Message::ChromeUi(Action::TabsMeasured(size.width)));
+        let header = self.native_header(tabs.into(), Some(actions.into()), true);
         // Its tips open over the panes, and a browser page draws over what
         // the window draws.
         #[cfg(feature = "integrated-browser")]
@@ -4741,8 +4872,52 @@ impl Cagents {
                 .and_then(|suffix| title.strip_suffix(suffix))
                 .unwrap_or(title)
         };
+        let status = match self.cards.get(&id) {
+            _ if self.close_waiting_its_turn(id) => Some(("Waiting to close", true)),
+            _ if self.terminal_close_in_progress(id) => Some(("Checking before closing", true)),
+            _ if self.pane_transfer_pending(id) => Some(("Moving to channel", true)),
+            _ if self.reopen_preparing(id) => Some(("Reopening conversation", true)),
+            _ if self.first_send_held(id) => Some(("Waiting to send", true)),
+            _ if self.terminal_switch_pending(id) => Some(("Switching to native chat", true)),
+            _ if self.chat_account_move_pending(id) => Some(("Moving account", true)),
+            _ if self.chat_start_pending(id) => Some(("Updating conversation", true)),
+            _ if self.saved_terminal_current(id).is_some() => self.saved_terminal_status(id),
+            Some(CardRuntime::Loading) if self.startup_terminal_tab_status(id).is_some() => {
+                self.startup_terminal_tab_status(id).flatten()
+            }
+            None | Some(CardRuntime::Loading) => Some((labels.starting, true)),
+            Some(CardRuntime::Failed(_)) => Some(("Unavailable", false)),
+            #[cfg(feature = "integrated-browser")]
+            Some(CardRuntime::Browser(browser))
+                if browser.lifecycle == BrowserLifecycle::Restoring =>
+            {
+                Some(("Restoring", true))
+            }
+            #[cfg(feature = "integrated-browser")]
+            Some(CardRuntime::Browser(browser)) if browser.load_state.is_some() => {
+                Some(("Loading", true))
+            }
+            _ => None,
+        };
+        // A status takes the place of the tab's mark, as a browser's loading
+        // or crashed tab does, rather than a slot after the title: on a
+        // shrunk tab every trailing icon is title the reader cannot see.
+        let mark: Element<'_, Message> = match status {
+            Some((_, true)) => crate::ui_controls::activity_spinner(
+                design::TAB_STATUS_ICON_SIZE as f32,
+                design::accent_color,
+            ),
+            Some((_, false)) => Icon::Warning
+                .handle()
+                .icon()
+                .size(design::TAB_STATUS_ICON_SIZE)
+                .into(),
+            None => self.card_icon(id).icon().size(design::ROW_ICON_SIZE).into(),
+        };
         let mut title_children = vec![
-            self.card_icon(id).icon().size(design::ROW_ICON_SIZE).into(),
+            widget::container(mark)
+                .center_x(f32::from(design::ROW_ICON_SIZE))
+                .into(),
             crate::ui_controls::fade_text(visible_title)
                 .width(Length::Fill)
                 .into(),
@@ -4802,6 +4977,12 @@ impl Cagents {
         } else {
             tip
         };
+        // The mark the status replaced had no tip of its own, so the tab's
+        // says what the status is.
+        let tip = match status {
+            Some((label, _)) => Cow::Owned(format!("{tip}\n{label}")),
+            None => tip,
+        };
         let mut children = vec![tooltip(crate::reorder::handle(title_control, id), tip)];
         // A pane shown in another project's channel than the one it works in
         // says so at every width, so no one mistakes whose files it edits.
@@ -4813,48 +4994,6 @@ impl Cagents {
                 ),
                 works_in,
             ));
-        }
-        let status = match self.cards.get(&id) {
-            _ if self.close_waiting_its_turn(id) => Some(("Waiting to close", true)),
-            _ if self.terminal_close_in_progress(id) => Some(("Checking before closing", true)),
-            _ if self.pane_transfer_pending(id) => Some(("Moving to channel", true)),
-            _ if self.reopen_preparing(id) => Some(("Reopening conversation", true)),
-            _ if self.first_send_held(id) => Some(("Waiting to send", true)),
-            _ if self.terminal_switch_pending(id) => Some(("Switching to native chat", true)),
-            _ if self.chat_account_move_pending(id) => Some(("Moving account", true)),
-            _ if self.chat_start_pending(id) => Some(("Updating conversation", true)),
-            _ if self.saved_terminal_current(id).is_some() => self.saved_terminal_status(id),
-            Some(CardRuntime::Loading) if self.startup_terminal_tab_status(id).is_some() => {
-                self.startup_terminal_tab_status(id).flatten()
-            }
-            None | Some(CardRuntime::Loading) => Some((labels.starting, true)),
-            Some(CardRuntime::Failed(_)) => Some(("Unavailable", false)),
-            #[cfg(feature = "integrated-browser")]
-            Some(CardRuntime::Browser(browser))
-                if browser.lifecycle == BrowserLifecycle::Restoring =>
-            {
-                Some(("Restoring", true))
-            }
-            #[cfg(feature = "integrated-browser")]
-            Some(CardRuntime::Browser(browser)) if browser.load_state.is_some() => {
-                Some(("Loading", true))
-            }
-            _ => None,
-        };
-        if let Some((label, busy)) = status {
-            let indicator: Element<'_, Message> = if busy {
-                crate::ui_controls::activity_spinner(
-                    design::TAB_STATUS_ICON_SIZE as f32,
-                    design::accent_color,
-                )
-            } else {
-                Icon::Warning
-                    .handle()
-                    .icon()
-                    .size(design::TAB_STATUS_ICON_SIZE)
-                    .into()
-            };
-            children.push(tooltip(indicator, label));
         }
         if let Some(target) = self.dictation_microphone_in(id) {
             // The microphone is on for this chat, wherever its tab is.
@@ -4870,7 +5009,9 @@ impl Cagents {
         if let Some(indicator) = sidebar::attention_indicator(attention) {
             children.push(indicator);
         }
-        if focused && self.chat_switch_available(id) {
+        // A shrunk tab keeps its room for the title: the switch stays in
+        // the tab's menu, where the close control has no equivalent.
+        if focused && !compact && self.chat_switch_available(id) {
             let blocker = self.chat_switch_blocker(id);
             let ready = blocker.is_none();
             children.push(command(
@@ -4884,7 +5025,9 @@ impl Cagents {
                 ready.then_some(Message::ChatUi(chat_ui::Action::Switch(id))),
             ));
         }
-        if (focused || self.chrome_ui.hovered_tab == Some(id)) && width >= 112.0 {
+        if (focused || self.chrome_ui.hovered_tab == Some(id))
+            && width >= crate::tab_strip::SHRUNK_TAB_WIDTH
+        {
             children.push(command(
                 Icon::Close,
                 {
