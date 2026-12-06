@@ -1679,7 +1679,8 @@ const REPLACED_DRAFT: &str = "This draft changed in another window. Nothing was 
 const PANE_MOVING: &str = "This pane is still moving to another channel. Nothing was started; your draft is retained, so send it again once the pane has moved.";
 
 const ALREADY_STARTED: &str = "This conversation has already started, so it can't start again here. Copy your draft into a new chat and send it there.";
-const FIRST_SEND_WORKSPACE_UNAVAILABLE: &str = "The workspace is unavailable. Your draft is still here. Send it once the workspace is available.";
+const FIRST_SEND_WORKSPACE_UNAVAILABLE: &str =
+    "The workspace was unavailable. Your draft is still here. Send it again after reconnecting.";
 
 /// The save intent is private until this exact writer accepts it. Neither
 /// shared views nor a provider may borrow a candidate from a pending save.
@@ -15996,20 +15997,10 @@ impl Cagents {
             }
             return self.restore_failed_draft_start_focus(target, &source);
         }
-        let refusal = if self.shared_views.registry_unavailable {
-            Some(FIRST_SEND_WORKSPACE_UNAVAILABLE)
-        } else if self.shared_views.reopening.is_some() || !message_matches || self.modal_is_open()
-        {
-            Some(
-                "The draft or its workspace changed while saving. Nothing was started; review it and send again.",
-            )
-        } else {
-            None
-        };
-        if let Some(refusal) = refusal {
+        if self.shared_views.reopening.is_some() || !message_matches || self.modal_is_open() {
             self.release_draft_start_capture(target.card);
             if let Some(runtime) = self.chat_card_runtime_mut(target) {
-                runtime.error = Some(refusal.into());
+                runtime.error = Some("The draft or its workspace changed while saving. Nothing was started; review it and send again.".into());
             }
             return self.restore_failed_draft_start_focus(target, &source);
         }

@@ -2921,10 +2921,9 @@ impl Cagents {
                 }
                 tracing::debug!(%error, "this daemon has no shared workspace model");
                 self.shared_views.registry_unavailable = true;
+                let sends = self.refuse_first_sends_without_registry();
                 let attach = self.attach_next_restored_agent();
                 let release = self.release_held_terminals();
-                // First messages need a workspace writer even for local panes.
-                let sends = self.release_admitted_first_sends();
                 // No shared panes are coming for a scope that waited on them.
                 let default = self.run_deferred_default_pane();
                 Task::batch([

@@ -107,6 +107,33 @@ impl Cagents {
         self.restore_held_first_send(target, source)
     }
 
+    /// An unavailable registry cannot reserve a new chat. Give back both
+    /// saved messages waiting for admission and saves still awaiting receipts.
+    /// The old receipt must remain harmless after the registry reconnects.
+    pub(in crate::app) fn refuse_first_sends_without_registry(&mut self) -> Task<Message> {
+        let saving = self
+            .chat_ui
+            .draft_checkpoints
+            .values()
+            .filter(|pending| {
+                matches!(self.chat_ui.phases.get(&pending.target.card),
+                Some(Phase::SavingDraft { target }) if *target == pending.target)
+            })
+            .map(|pending| (pending.target, pending.source.clone()))
+            .collect::<Vec<_>>();
+        let mut tasks = Vec::with_capacity(saving.len() + 1);
+        for (target, source) in saving {
+            self.chat_ui.phases.remove(&target.card);
+            self.release_draft_start_capture(target.card);
+            if let Some(runtime) = self.chat_card_runtime_mut(target) {
+                runtime.error = Some(FIRST_SEND_WORKSPACE_UNAVAILABLE.into());
+            }
+            tasks.push(self.restore_failed_draft_start_focus(target, &source));
+        }
+        tasks.push(self.release_admitted_first_sends());
+        Task::batch(tasks)
+    }
+
     /// Starts each held first message whose scope this reconcile admitted,
     /// after the reconcile queued its pane's Insert; returns to the composer
     /// one whose scope was refused, or whose pane was closed or refused
