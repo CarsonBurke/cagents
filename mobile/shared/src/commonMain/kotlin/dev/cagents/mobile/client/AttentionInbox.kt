@@ -62,10 +62,16 @@ data class AttentionInbox(
     val count: Int get() = needsYou.size
 
     /**
-     * Whether anything waits on them or is news they haven't cleared. A
-     * problem a session still reports, which can't be cleared, isn't news.
+     * The notices behind its news: what failed or finished. A problem a
+     * session still reports, which has no notice, isn't news.
      */
-    val unseen: Boolean get() = count > 0 || (failed + finished).any { it.notices.isNotEmpty() }
+    val news: Set<String> get() = (failed + finished).flatMapTo(HashSet()) { it.notices }
+
+    /**
+     * Whether anything waits on them or is news they haven't seen, given the
+     * notices showing when they last looked at Attention.
+     */
+    fun unseen(seen: Set<String>): Boolean = count > 0 || news.any { it !in seen }
 
     companion object {
         fun of(sessions: List<Session>, notices: List<Notice>): AttentionInbox =

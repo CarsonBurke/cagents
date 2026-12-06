@@ -4,11 +4,13 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.cagents.mobile.android.data.CollapsedGroups
+import dev.cagents.mobile.android.data.SeenNotices
 import dev.cagents.mobile.android.data.ConnectionSettings
 import dev.cagents.mobile.android.graph
 import dev.cagents.mobile.android.ssh.PhoneKey
 import dev.cagents.mobile.android.ssh.Replacement
 import dev.cagents.mobile.client.AgentsTree
+import dev.cagents.mobile.client.AttentionEntry
 import dev.cagents.mobile.client.AttentionInbox
 import dev.cagents.mobile.client.ConnectFailure
 import dev.cagents.mobile.client.ConnectionLost
@@ -75,12 +77,35 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun toggleCollapsed(group: String) = collapsedGroups.toggle(group)
 
+    private val seenNotices = SeenNotices(
+        app.getSharedPreferences("attention", android.content.Context.MODE_PRIVATE),
+        computer = { settings.value.computer },
+    )
+    /** Whether Attention has anything waiting or new since the person last looked. */
+    val attentionUnseen: StateFlow<Boolean> = combine(inbox, seenNotices.values) { inbox, seen -> inbox.unseen(seen) }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
+    /** The person is looking at [inbox] in Attention: its news is seen. */
+    fun attentionSeen(inbox: AttentionInbox) {
+        // Only what shows now, so the set doesn't grow with cleared notices.
+        seenNotices.set(inbox.news)
+    }
+
+    /** Clears every notice of [entries] that can be cleared, as each card's Clear would. */
+    fun clearAll(entries: List<AttentionEntry>) {
+        entries.filter { it.clearable }.flatMap { it.notices }.forEach(::acknowledge)
+    }
+
     init {
         // However the computer changes, by hand or by pairing, its own groups show.
         settings
             .map { it.computer }
             .distinctUntilChanged()
-            .onEach { collapsedGroups.reload() }
+            .onEach {
+                collapsedGroups.reload()
+                seenNotices.reload()
+            }
             .launchIn(viewModelScope)
     }
 

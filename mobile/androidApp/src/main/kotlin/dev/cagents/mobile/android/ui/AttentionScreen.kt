@@ -34,6 +34,8 @@ import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -66,6 +68,8 @@ fun AttentionScreen(
     onSettings: () -> Unit,
 ) {
     val inbox by vm.inbox.collectAsStateWithLifecycle()
+    // Showing, the news in it is seen, and so is news that arrives while it shows.
+    LaunchedEffect(inbox) { vm.attentionSeen(inbox) }
     val now = rememberNow()
     DestinationScaffold("Attention", vm, snackbar, onSettings) { remote, padding ->
         val channels = remember(remote.projects) {
@@ -83,9 +87,9 @@ fun AttentionScreen(
                 contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = padding.calculateBottomPadding() + 16.dp),
                 modifier = Modifier.fillMaxSize(),
             ) {
-                section("Needs you", inbox.needsYou, channels, selected, now, live = remote.live, onOpen, vm::acknowledge)
-                section("Failed", inbox.failed, channels, selected, now, live = remote.live, onOpen, vm::acknowledge)
-                section("Finished", inbox.finished, channels, selected, now, live = remote.live, onOpen, vm::acknowledge)
+                section("Needs you", inbox.needsYou, channels, selected, now, live = remote.live, onOpen, vm::acknowledge, onClearAll = null)
+                section("Failed", inbox.failed, channels, selected, now, live = remote.live, onOpen, vm::acknowledge, vm::clearAll)
+                section("Finished", inbox.finished, channels, selected, now, live = remote.live, onOpen, vm::acknowledge, vm::clearAll)
             }
         }
     }
@@ -100,19 +104,37 @@ private fun LazyListScope.section(
     live: Boolean,
     onOpen: (String) -> Unit,
     onClear: (String) -> Unit,
+    /** Clears the section's news at once; null where nothing can be cleared in bulk. */
+    onClearAll: ((List<AttentionEntry>) -> Unit)?,
 ) {
     if (entries.isEmpty()) return
     item(key = "section/$title", contentType = "section") {
+        val clearable = entries.count { it.clearable }
         Row(
             Modifier
                 .fillMaxWidth()
-                .padding(start = 16.dp, end = 16.dp, top = 20.dp, bottom = 6.dp)
-                .semantics(mergeDescendants = true) { heading() },
+                .padding(start = 16.dp, end = 8.dp, top = 12.dp)
+                .defaultMinSize(minHeight = 48.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(title, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
-            Spacer(Modifier.width(8.dp))
-            Text("${entries.size}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Row(
+                Modifier.weight(1f).semantics(mergeDescendants = true) { heading() },
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(title, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+                Spacer(Modifier.width(8.dp))
+                Text("${entries.size}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            // Only with more than one: a single card has its own Clear.
+            if (onClearAll != null && clearable > 1) {
+                TextButton(
+                    onClick = { onClearAll(entries) },
+                    enabled = live,
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 48.dp)
+                        .semantics { contentDescription = "Clear all $clearable ${title.lowercase()}" },
+                ) { Text("Clear all") }
+            }
         }
     }
     items(entries, key = { it.key }, contentType = { "entry" }) { entry ->

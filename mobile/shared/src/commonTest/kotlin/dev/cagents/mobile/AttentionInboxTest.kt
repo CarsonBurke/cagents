@@ -77,4 +77,24 @@ class AttentionInboxTest {
         assertEquals(listOf("s"), inbox.finished.single().notices)
         assertEquals(0, inbox.count)
     }
+
+    @Test
+    fun newsIsUnseenUntilLookedAt() {
+        val sessions = listOf(session("ok", Activity.Idle, 1), session("broke", Activity.Idle, 2))
+        val notices = listOf(
+            Notice(id = "done", kind = NoticeKind.Succeeded, asks = false, title = "Finished", session = "ok"),
+            Notice(id = "fail", kind = NoticeKind.Failed, asks = false, title = "Failed", session = "broke"),
+        )
+        val inbox = AttentionInbox.of(sessions, notices)
+        assertEquals(setOf("done", "fail"), inbox.news)
+        assertTrue(inbox.unseen(seen = emptySet()))
+        assertTrue(inbox.unseen(seen = setOf("done")))
+        assertFalse(inbox.unseen(seen = setOf("done", "fail")))
+    }
+
+    @Test
+    fun whatWaitsStaysUnseenAfterLooking() {
+        val inbox = AttentionInbox.of(listOf(session("q", Activity.Waiting, 1, WaitingFor.Question)), emptyList())
+        assertTrue(inbox.unseen(seen = inbox.news))
+    }
 }
