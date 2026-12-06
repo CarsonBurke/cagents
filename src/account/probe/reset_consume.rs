@@ -89,12 +89,15 @@ pub async fn consume(
             snapshot: Some(before),
         };
     }
-    if !prior
-        && !before
-            .resets
-            .iter()
-            .any(|reset| reset.id == reset_id && reset.is_available((now_ms() / 1000) as i64))
-    {
+    let reset = before.resets.iter().find(|reset| reset.id == reset_id);
+    if account.provider == Provider::Claude && reset.is_some_and(|reset| reset.scopes.is_empty()) {
+        return unsent(
+            prior,
+            "Claude did not report every limit this reset clears",
+            Some(before),
+        );
+    }
+    if !prior && !reset.is_some_and(|reset| reset.is_available((now_ms() / 1000) as i64)) {
         return ConsumeOutcome {
             status: ConsumeStatus::NoCredit,
             message: Some("This reset is no longer available; usage has been refreshed".into()),

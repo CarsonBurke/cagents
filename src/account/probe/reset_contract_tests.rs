@@ -340,6 +340,35 @@ for line in sys.stdin:
     assert_eq!(fresh.status, ConsumeStatus::Unavailable);
     assert_eq!(state(&root, "claude")["consume_count"], 1);
     std::fs::write(&marker, saved_marker).unwrap();
+    let set_fable_scope = |scopes| {
+        change_state(&root, "claude", |state| {
+            let grant = state["usage"]["rate_limits"]["cedar_ember"]["grants"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|grant| grant["id"] == "fable-fixture")
+                .unwrap();
+            grant["clears"] = scopes;
+        });
+    };
+    set_fable_scope(json!(["seven_day_overage_included", "new_allowance"]));
+    for (key, status) in [
+        ("claude-success", ConsumeStatus::Unconfirmed),
+        ("claude-new-unknown-scope", ConsumeStatus::Unavailable),
+    ] {
+        let outcome = consume(
+            claude.clone(),
+            "cedar_ember/fable-fixture".into(),
+            key.into(),
+            claude_identity.clone(),
+            cache.clone(),
+            None,
+        )
+        .await;
+        assert_eq!(outcome.status, status);
+        assert_eq!(state(&root, "claude")["consume_count"], 1);
+    }
+    set_fable_scope(json!(["seven_day_overage_included"]));
     let replay = consume(
         claude.clone(),
         "cedar_ember/fable-fixture".into(),
