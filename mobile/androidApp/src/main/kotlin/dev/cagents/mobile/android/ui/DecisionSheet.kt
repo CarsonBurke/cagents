@@ -215,8 +215,9 @@ data class DecisionFeatures(val typedAnswers: Boolean, val notes: Boolean) {
  * [onReply] folds the sheet away to write to the agent instead; [onStop]
  * stops the turn, offered only for a request that can't be answered here.
  * [above] is how much of the screen's top stays above the sheet, as
- * measured: the status bar, the title and what shows beneath it. Left
- * unspecified, it's taken to be the status bar and a title bar.
+ * measured: the status bar, the title and what shows beneath it. It's read
+ * only where the sheet is sized, so a banner sliding in doesn't recompose
+ * the rest. Left unspecified, it's taken to be the status bar and a title bar.
  */
 @Composable
 fun DecisionSheet(
@@ -229,7 +230,7 @@ fun DecisionSheet(
     onReply: (() -> Unit)?,
     onStop: (() -> Unit)?,
     modifier: Modifier = Modifier,
-    above: Dp = Dp.Unspecified,
+    above: () -> Dp = { Dp.Unspecified },
     trailing: @Composable () -> Unit = {},
 ) {
     LaunchedEffect(requests) { state.keepOnly(requests) }
@@ -271,7 +272,7 @@ fun DecisionSheet(
             val room = roomFor(
                 height = if (maxHeight == Dp.Infinity) screen else maxHeight,
                 width = maxWidth,
-                above = above.takeOrElse { statusBar + TITLE_BAR },
+                above = above().takeOrElse { statusBar + TITLE_BAR },
                 statusBar = statusBar,
                 screen = screen,
             )
@@ -333,10 +334,10 @@ private val ANSWERS_WIDTH = 300.dp
 private const val ANSWERS_WIDTH_SHARE = 0.42f
 
 /**
- * The least the sheet takes however little the screen leaves: a line of
- * the request above a note and its send button.
+ * The least the sheet takes however little the screen leaves: the
+ * request's headline above a note and its send button.
  */
-internal val MIN_ROOM = 152.dp
+internal val MIN_ROOM = 168.dp
 
 /** Below this, the sheet takes the whole height below the title, as [Fit.Tight] or [Fit.Beside]. */
 private val TIGHT_ROOM = 400.dp
@@ -347,6 +348,9 @@ private val TIGHT_ROOM = 400.dp
  */
 internal val REQUEST_IN_VIEW = 96.dp
 internal const val REQUEST_SHARE = 0.3f
+
+/** The least of the request that stays in view, its headline, while a note is written. */
+internal val REQUEST_FLOOR = 56.dp
 
 /** How many lines of a command or patch the sheet shows before offering the whole request. */
 private const val INLINE_LINES = 120
@@ -364,8 +368,10 @@ internal data class Room(val limit: Dp, val preferred: Dp, val fit: Fit, val ans
      * a share of a short sheet, so it's never decided unseen, and some of
      * any sheet however large the font. A note being written takes all the rest.
      */
-    fun keep(noting: Boolean): Dp =
-        if (fit == Fit.Tight && !noting) limit * ANSWERS_SHARE else minOf(REQUEST_IN_VIEW, limit * REQUEST_SHARE)
+    fun keep(noting: Boolean): Dp = when {
+        fit == Fit.Tight && !noting -> limit * ANSWERS_SHARE
+        else -> minOf(REQUEST_IN_VIEW, maxOf(REQUEST_FLOOR, limit * REQUEST_SHARE), limit)
+    }
 }
 
 /** How the request and its answers share the sheet. */
@@ -562,13 +568,12 @@ private fun DecisionPanel(
             .heightIn(max = room.limit)
             .padding(top = 12.dp)
             .then(if (fit == Fit.Stacked) Modifier.animateContentSize() else Modifier),
-        request = {
+        // On a tall sheet the header stays put while the request scrolls
+        // beneath it; on a short one it scrolls away with the request.
+        header = { if (fit == Fit.Stacked) Column { header(null) } },
+        body = {
             if (fit == Fit.Stacked) {
-                // The header stays put while the request scrolls beneath it.
-                Column {
-                    header(null)
-                    inline(Modifier.heightIn(max = room.preferred).weight(1f, fill = false).verticalScroll(scroll))
-                }
+                inline(Modifier.heightIn(max = room.preferred).verticalScroll(scroll))
             } else {
                 Column(Modifier.verticalScroll(scroll)) {
                     header(null)
@@ -586,36 +591,53 @@ private fun DecisionPanel(
 }
 
 /**
- * The request above its answers, which take what they need but always
- * leave the request at least [keep] of the height: the answers are
- * measured first, in what's left after [keep], and scroll if even that
- * isn't enough; the request has the rest.
+ * The request above its answers. The answers take what they need, but the
+ * request's [header], pinned above it, and at least [keep] of its [body]
+ * stay in view: the answers are measured within what's left after those,
+ * and scroll if even that isn't enough; the body has the rest.
  */
 @Composable
 private fun RequestOverAnswers(
     keep: Dp,
     modifier: Modifier,
-    request: @Composable () -> Unit,
+    header: @Composable () -> Unit,
+    body: @Composable () -> Unit,
     answers: @Composable () -> Unit,
 ) {
-    Layout(contents = listOf(request, answers), modifier = modifier) { (requestPart, answersPart), constraints ->
+    Layout(contents = listOf(header, body, answers), modifier = modifier) { (headerPart, bodyPart, answersPart), constraints ->
         val loose = constraints.copy(minHeight = 0)
-        val most = if (constraints.hasBoundedHeight) constraints.maxHeight else Constraints.Infinity
-        val reserved = if (most == Constraints.Infinity) 0 else minOf(keep.roundToPx(), most)
-        val below = answersPart.map { it.measure(loose.copy(maxHeight = if (most == Constraints.Infinity) most else most - reserved)) }
-        val belowHeight = below.sumOf { it.height }
-        val above = requestPart.map {
-            it.measure(loose.copy(maxHeight = if (most == Constraints.Infinity) most else most - belowHeight))
+        if (!constraints.hasBoundedHeight) {
+            val placed = (headerPart + bodyPart + answersPart).map { it.measure(loose) }
+            return@Layout layout(placed.maxOfOrNull { it.width } ?: constraints.minWidth, placed.sumOf { it.height }) {
+                var y = 0
+                placed.forEach { it.placeRelative(0, y); y += it.height }
+            }
         }
-        val aboveHeight = above.sumOf { it.height }
-        val width = (above + below).maxOfOrNull { it.width }?.coerceIn(constraints.minWidth, constraints.maxWidth) ?: constraints.minWidth
-        layout(width, (aboveHeight + belowHeight).coerceIn(constraints.minHeight, constraints.maxHeight)) {
+        val most = constraints.maxHeight
+        val top = headerPart.map { it.measure(loose.copy(maxHeight = most)) }
+        val topHeight = top.sumOf { it.height }
+        val bottom = answersPart.map { it.measure(loose.copy(maxHeight = answersRoom(most, topHeight, keep.roundToPx()))) }
+        val bottomHeight = bottom.sumOf { it.height }
+        val middle = bodyPart.map { it.measure(loose.copy(maxHeight = (most - topHeight - bottomHeight).coerceAtLeast(0))) }
+        val placed = top + middle + bottom
+        val width = (placed.maxOfOrNull { it.width } ?: 0).coerceIn(constraints.minWidth, constraints.maxWidth)
+        layout(width, placed.sumOf { it.height }.coerceIn(constraints.minHeight, most)) {
             var y = 0
-            above.forEach { it.placeRelative(0, y); y += it.height }
-            below.forEach { it.placeRelative(0, y); y += it.height }
+            placed.forEach { it.placeRelative(0, y); y += it.height }
         }
     }
 }
+
+/**
+ * The most height the answers take of [most], below a pinned [header],
+ * leaving the request's body [keep]; but never less than a share of the
+ * sheet, so the answers stay reachable however large the header.
+ */
+internal fun answersRoom(most: Int, header: Int, keep: Int): Int =
+    maxOf(most - header - keep, (most * ANSWERS_FLOOR).toInt(), 0).coerceAtMost(most)
+
+/** The least share of the sheet the answers have, however much the request keeps. */
+private const val ANSWERS_FLOOR = 0.3f
 
 /**
  * The whole request, filling the screen: a command or patch of any length
@@ -1064,7 +1086,7 @@ private fun Actions(
                     decision.refusals.forEach { refusal ->
                         TextButton(onClick = { send(refusal, emptyList(), "") }, enabled = live, modifier = Modifier.heightIn(min = 48.dp)) {
                             Progress(sending == refusal.id)
-                            Text(refusal.label.ifBlank { refusal.id })
+                            ButtonLabel(refusal.label.ifBlank { refusal.id })
                         }
                     }
                     onReply?.let { ReplyButton(it) }
@@ -1208,20 +1230,24 @@ private fun NoteComposer(
             ButtonLabel(if (note.isBlank()) label else "$label with note")
         }
     }
-    if (compact) {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.Bottom) {
+    // The field stays in one place in the composition however it's laid
+    // out, so a sheet that turns short as the keyboard opens keeps it focused.
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.Bottom) {
+        if (compact) {
             IconButton(onClick = onCancel, enabled = !sending, modifier = Modifier.padding(bottom = 4.dp)) {
                 Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Back to the answers")
             }
-            field(Modifier.weight(1f))
-            Box(Modifier.padding(bottom = 4.dp)) { sendButton() }
         }
-        return
+        // Beside the note, the button takes at most a third of the row and
+        // its label shrinks to fit, so the note keeps room at any font size.
+        field(Modifier.weight(2f))
+        if (compact) Box(Modifier.weight(1f, fill = false).padding(bottom = 4.dp)) { sendButton() }
     }
-    field(Modifier.fillMaxWidth())
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-        TextButton(onClick = onCancel, enabled = !sending, modifier = Modifier.heightIn(min = 48.dp)) { Text("Back") }
-        Spacer(Modifier.weight(1f))
-        sendButton()
+    if (!compact) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = onCancel, enabled = !sending, modifier = Modifier.heightIn(min = 48.dp)) { Text("Back") }
+            Spacer(Modifier.weight(1f))
+            sendButton()
+        }
     }
 }

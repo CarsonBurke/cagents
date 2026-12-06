@@ -218,7 +218,7 @@ fun ConversationScreen(
                 if (conversation != null) {
                     // An ended conversation has nothing to update the computer for.
                     val caps = if (conversation.ended == null && !state.exited) view.capabilities else view.capabilities.withoutHints()
-                    BottomPanel(vm, session, conversation, view.directory, live, caps, watch, topBar) { follow = true }
+                    BottomPanel(vm, session, conversation, view.directory, live, caps, watch, { topBar }) { follow = true }
                 }
             }
         },
@@ -530,7 +530,7 @@ private fun BottomPanel(
     connected: Boolean,
     caps: Capabilities,
     watch: ConversationWatch,
-    above: Dp,
+    above: () -> Dp,
     onSent: () -> Unit,
 ) {
     val state = conversation.state

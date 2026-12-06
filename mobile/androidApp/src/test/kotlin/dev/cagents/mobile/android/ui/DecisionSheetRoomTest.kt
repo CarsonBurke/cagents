@@ -35,9 +35,9 @@ class DecisionSheetRoomTest {
     @Test
     fun theKeyboardUpOnItsSideRisesOverTheTitleButNeverTheStatusBar() {
         // Below the title there's less than a line of the request and a note.
-        val room = roomFor(height = 190.dp, width = 480.dp, above = titleBar, statusBar = statusBar, screen = 411.dp)
+        val room = roomFor(height = 200.dp, width = 480.dp, above = titleBar, statusBar = statusBar, screen = 411.dp)
         assertEquals(MIN_ROOM, room.limit)
-        assertTrue(room.limit <= 190.dp - statusBar)
+        assertTrue(room.limit <= 200.dp - statusBar)
 
         val shorter = roomFor(height = 150.dp, width = 480.dp, above = titleBar, statusBar = statusBar, screen = 411.dp)
         assertEquals(150.dp - statusBar, shorter.limit)
@@ -55,8 +55,18 @@ class DecisionSheetRoomTest {
         val noting = tight.keep(noting = true)
         assertTrue(noting > 0.dp && noting < tight.limit / 2)
 
-        val keyboard = roomFor(190.dp, 480.dp, titleBar, statusBar, 411.dp)
-        assertEquals(keyboard.limit * REQUEST_SHARE, keyboard.keep(noting = true))
+        // However short the sheet, the request's headline stays above a note.
+        val keyboard = roomFor(200.dp, 480.dp, titleBar, statusBar, 411.dp)
+        assertEquals(REQUEST_FLOOR, keyboard.keep(noting = true))
+    }
+
+    @Test
+    fun theAnswersLeaveTheRequestItsShareButStayReachable() {
+        // A header and the request's share come first.
+        assertEquals(1000 - 120 - 250, answersRoom(most = 1000, header = 120, keep = 250))
+        // A header too large for both leaves the answers a share of the sheet.
+        assertEquals(300, answersRoom(most = 1000, header = 900, keep = 250))
+        assertEquals(0, answersRoom(most = 0, header = 0, keep = 250))
     }
 
     private operator fun Dp.div(by: Int): Dp = this / by.toFloat()
