@@ -200,13 +200,13 @@ fn recovery(problem: NotificationTopicError) -> &'static str {
             "Check that ~/.ssh/authorized_keys is a readable file you own, then run status again."
         }
         PhoneUnpaired => {
-            "Pair the phone in cagents on this computer. Then run cagents mobile notify set --phone PHONE and subscribe again."
+            "If the phone is still listed in cagents, remove it first. Pair the phone in cagents on this computer. Then run cagents mobile notify set --phone PHONE and subscribe again."
         }
         ConsentMissing | ConsentOutdated | TopicMissing => {
             "Run cagents mobile notify set --phone PHONE and subscribe again."
         }
         TopicUnreadable => {
-            "Check that ~/.ssh/cagents-notify is a private directory you own. Remove the phone from cagents and pair it again to replace its topic. Then run cagents mobile notify set --phone PHONE and subscribe again."
+            "Remove the phone from cagents. Check that ~/.ssh/cagents-notify is a private directory you own. If the phone's topic entry remains there as a file, link, or directory, move it aside. Pair the phone again, then run cagents mobile notify set --phone PHONE and subscribe again."
         }
     }
 }
@@ -295,6 +295,13 @@ mod tests {
             assert!(!std::fs::read_to_string(&path).unwrap().contains(&topic));
         }
         assert!(cli(&["subscribe"]).is_err()); // --json never emits the subscription secret
+        let authorization = keys.read().unwrap();
+        std::fs::write(keys.path(), authorization.replace(",restrict ", " ")).unwrap();
+        let unrestricted = cli(&["status"]).unwrap();
+        assert_eq!(unrestricted.data["phone_ready"], false);
+        assert!(unrestricted.human.contains("If the phone is still listed"));
+        assert!(cli(&["set", "--phone", "Fixture phone"]).is_err());
+
         keys.remove_phone(&key).unwrap();
         let status = cli(&["status"]).unwrap();
         assert_eq!(status.data["enabled"], true);
@@ -442,10 +449,11 @@ mod tests {
             status.data["phone_problem"],
             "The selected phone has no readable notification topic"
         );
+        assert!(status.human.contains("Remove the phone from cagents."));
         assert!(
             status
                 .human
-                .contains("Remove the phone from cagents and pair it again")
+                .contains("file, link, or directory, move it aside")
         );
         for secret in [corrupt, &key.fingerprint(), topic_path.to_str().unwrap()] {
             assert!(!status.human.contains(secret));
@@ -464,6 +472,29 @@ mod tests {
                 .human
                 .ends_with("Run cagents mobile notify set --phone PHONE and subscribe again.")
         );
+        let ready = cli(&["set", "--phone", "Fixture phone"]).unwrap();
+        assert_eq!(ready.data["enabled"], true);
+        assert_eq!(ready.data["phone_ready"], true);
+
+        // An entry that is itself a directory survives revocation.
+        std::fs::remove_file(&topic_path).unwrap();
+        std::fs::create_dir(&topic_path).unwrap();
+        let displaced = cli(&["status"]).unwrap();
+        assert_eq!(displaced.data["phone_ready"], false);
+        assert!(
+            displaced
+                .human
+                .contains("file, link, or directory, move it aside")
+        );
+        keys.remove_phone(&key).unwrap();
+        assert!(topic_path.is_dir());
+        std::fs::rename(&topic_path, topic_path.with_extension("old")).unwrap();
+        keys.add_phone(
+            &key,
+            "Fixture phone",
+            "/fixture/cagents daemon bridge --mobile",
+        )
+        .unwrap();
         let ready = cli(&["set", "--phone", "Fixture phone"]).unwrap();
         assert_eq!(ready.data["enabled"], true);
         assert_eq!(ready.data["phone_ready"], true);
