@@ -1139,16 +1139,38 @@ impl Cagents {
                     width,
                     progress,
                 );
-                let panel = widget::container(crate::interaction::opaque(panel))
+                let panel = widget::container(panel)
                     .align_x(Alignment::End)
                     .width(Length::Fill)
                     .height(Length::Fill);
+                // The content stays in view, dimmed, around and below the
+                // card; pressing it puts the inspector back as Escape does.
+                let scrim = widget::container(iced::widget::Space::new())
+                    .class(cosmic::theme::Container::custom(move |theme| {
+                        iced::widget::container::Style {
+                            background: Some(iced::Background::Color(
+                                design::modal_scrim(theme).scale_alpha(progress.clamp(0.0, 1.0)),
+                            )),
+                            ..Default::default()
+                        }
+                    }))
+                    .width(Length::Fill)
+                    .height(Length::Fill);
+                let mut scrim = iced::widget::mouse_area(scrim);
+                if open {
+                    scrim = scrim.on_press(Message::ClosePaneInspector(card));
+                }
+                let scrim = crate::interaction::opaque(scrim);
                 let rail = if railed {
                     self.inspector_rail(card)
                 } else {
                     space()
                 };
-                (rail, no_splitter(), panel.into())
+                (
+                    rail,
+                    no_splitter(),
+                    crate::interaction::layer(scrim, panel.into()),
+                )
             }
         };
         let row = widget::row::with_children(vec![content, docked])
@@ -1156,7 +1178,7 @@ impl Cagents {
             .height(Length::Fill);
         let front = crate::interaction::layer(splitter, front);
         if layout == Some(InspectorLayout::Overlay) {
-            crate::interaction::exclusive_layer(row.into(), Some(front))
+            crate::interaction::covering_layer(row.into(), front)
         } else {
             crate::interaction::layer(row.into(), front)
         }
@@ -1252,13 +1274,17 @@ impl Cagents {
         } else {
             iced::widget::Space::new().into()
         };
-        widget::container(crate::interaction::layer(surface, handle))
-            .id(card_control_id(card, "inspector.panel"))
-            .padding(Padding::ZERO.top(CARD_GAP).bottom(CARD_GAP).right(trailing))
-            .align_y(Alignment::Start)
-            .width(width)
-            .height(Length::Fill)
-            .into()
+        // Only the card stops the pointer; below it, an overlay's scrim
+        // takes the press.
+        widget::container(crate::interaction::opaque(crate::interaction::layer(
+            surface, handle,
+        )))
+        .id(card_control_id(card, "inspector.panel"))
+        .padding(Padding::ZERO.top(CARD_GAP).bottom(CARD_GAP).right(trailing))
+        .align_y(Alignment::Start)
+        .width(width)
+        .height(Length::Fill)
+        .into()
     }
 }
 
@@ -2166,6 +2192,66 @@ mod tests {
         ui.operate(&renderer, &mut focused);
         *cache = ui.into_cache();
         (messages, focused.0)
+    }
+
+    #[test]
+    fn pressing_the_content_beneath_an_overlay_puts_it_back() {
+        use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
+        let narrow = iced::Size::new(600.0, 800.0);
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().unwrap();
+        for width in [1200.0, narrow.width] {
+            if width == narrow.width {
+                app.open_pane_inspector_now(card);
+            }
+            drop(app.update(Message::Viewport {
+                generation: app.workspace_view_generation,
+                event: WorkspaceViewportEvent::Resized(width),
+            }));
+        }
+        drop(app.update(Message::ExpandPaneInspector(card)));
+        app.settle_pane_inspectors();
+        assert_eq!(
+            app.pane_inspector_layout(card),
+            Some(InspectorLayout::Overlay)
+        );
+
+        let press = |at: iced::Point| {
+            let mut renderer = super::super::tests::headless_renderer();
+            let mut ui = UserInterface::build(
+                app.card_view(card, true, false),
+                narrow,
+                Cache::new(),
+                &mut renderer,
+            );
+            let mut messages = Vec::new();
+            drop(ui.update(
+                &[
+                    iced::Event::Mouse(iced::mouse::Event::ButtonPressed(
+                        iced::mouse::Button::Left,
+                    )),
+                    iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+                        iced::mouse::Button::Left,
+                    )),
+                ],
+                iced::mouse::Cursor::Available(at),
+                &mut renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut messages,
+            ));
+            messages
+                .iter()
+                .any(|message| matches!(message, Message::ClosePaneInspector(id) if *id == card))
+        };
+        // The card is as tall as what it holds, so the pane's foot is the
+        // dimmed content, which answers the press as Escape does, and
+        // nothing of the content beneath it.
+        assert!(press(iced::Point::new(
+            narrow.width / 2.0,
+            narrow.height - 4.0
+        )));
+        // The card's own top edge, between its controls, does not.
+        assert!(!press(iced::Point::new(narrow.width / 2.0, CARD_GAP + 1.0)));
     }
 
     #[test]
