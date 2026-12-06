@@ -996,8 +996,10 @@ impl Registry {
                 }
                 retitled
             }
-            ModelEdit::RetireEmptyChannel { home, expected_view_revision } => {
-                if channel_retirement::may_retire_in(&transaction, home, *expected_view_revision)? {
+            ModelEdit::RetireEmptyChannel { home, expected_view_revision }
+            | ModelEdit::RetireUnnamedChannel { home, expected_view_revision } => {
+                let preserve_name = matches!(edit, ModelEdit::RetireUnnamedChannel { .. });
+                if channel_retirement::may_retire_in(&transaction, home, *expected_view_revision, preserve_name)? {
                     views::record_channel_removal(&transaction, home.channel, &mut recorder)?;
                     transaction.execute("DELETE FROM channels WHERE id=?1", params![home.channel.to_string()]).map_err(|e| e.to_string())? > 0
                 } else { false }
@@ -1215,7 +1217,10 @@ fn public_effects(
         | ModelEdit::SuggestChannelTitle { id, .. }
         | ModelEdit::SuggestConversationTitle { id, .. }
         | ModelEdit::DeleteChannel { id } => record_channel(db, *id, effects)?,
-        ModelEdit::RetireEmptyChannel { home, .. } => record_channel(db, home.channel, effects)?,
+        ModelEdit::RetireEmptyChannel { home, .. }
+        | ModelEdit::RetireUnnamedChannel { home, .. } => {
+            record_channel(db, home.channel, effects)?
+        }
         ModelEdit::ResetNavigation { repository }
         | ModelEdit::ReorderNavigation { repository, .. } => {
             let encoded: Option<String> = db

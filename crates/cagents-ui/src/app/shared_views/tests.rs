@@ -11462,7 +11462,7 @@ fn a_channel_made_to_move_a_pane_back_retires_when_the_pane_went_elsewhere() {
     );
     assert!(
         edits.iter().any(|edit| matches!(edit,
-            ModelEdit::RetireEmptyChannel { home, .. } if home.channel == made)),
+            ModelEdit::RetireUnnamedChannel { home, .. } if home.channel == made)),
         "{edits:?}"
     );
 }
@@ -11496,7 +11496,7 @@ fn a_refused_move_back_retires_only_its_new_destination() {
         error: "fixture rejected move".into(),
     }));
     assert!(std::iter::from_fn(|| rx.try_recv().ok()).any(|edit| {
-        matches!(edit, ModelEdit::RetireEmptyChannel { home, .. } if home.channel == made)
+        matches!(edit, ModelEdit::RetireUnnamedChannel { home, .. } if home.channel == made)
     }));
     assert!(!app.pane_transfer_pending(pane.id));
     assert_eq!(

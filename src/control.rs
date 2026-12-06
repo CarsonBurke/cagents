@@ -1133,6 +1133,15 @@ impl ControlClient {
         &mut self,
         edit: ModelEdit,
     ) -> Result<crate::workspace_model::delta::EditReceipt, ControlError> {
+        if matches!(&edit, ModelEdit::RetireUnnamedChannel { .. })
+            && self.protocol() < crate::terminal::ipc::UNNAMED_CHANNEL_RETIREMENT_PROTOCOL
+        {
+            return Err(ControlError::Remote {
+                code: crate::terminal::ipc::ProtocolErrorCode::InvalidRequest,
+                message: "Update cagents to retire an unused move destination safely".into(),
+                retryable: false,
+            });
+        }
         match self.request_strict(ClientRequest::ApplyWorkspaceEdit { edit })? {
             ServerResponse::WorkspaceEdit(receipt) => Ok(receipt),
             response => Err(unexpected_response("a workspace edit receipt", &response)),

@@ -374,6 +374,7 @@ fn edit_kind(edit: &ModelEdit) -> &'static str {
         ModelEdit::SuggestConversationTitle { .. } => "SuggestConversationTitle",
         ModelEdit::RetiredChannelWorkChanged => "RetiredChannelWorkChanged",
         ModelEdit::RetireEmptyChannel { .. } => "RetireEmptyChannel",
+        ModelEdit::RetireUnnamedChannel { .. } => "RetireUnnamedChannel",
         ModelEdit::CloseConfirmedProject { .. } => "CloseConfirmedProject",
         ModelEdit::ReorderProjects { .. } => "ReorderProjects",
         ModelEdit::SeedProjectOrder { .. } => "SeedProjectOrder",
@@ -1422,7 +1423,9 @@ fn publish_with_mirror(
                             error: message.clone(),
                         });
                     }
-                    if let ModelEdit::RetireEmptyChannel { home, .. } = &request {
+                    if let ModelEdit::RetireEmptyChannel { home, .. }
+                    | ModelEdit::RetireUnnamedChannel { home, .. } = &request
+                    {
                         let _ = updates.send_blocking(ModelUpdate::RetirementFailed {
                             channel: home.channel,
                             error: error.to_string(),
@@ -2744,7 +2747,8 @@ impl Cagents {
                                 .into(),
                         );
                     }
-                    ModelEdit::RetireEmptyChannel { home, .. } => {
+                    ModelEdit::RetireEmptyChannel { home, .. }
+                    | ModelEdit::RetireUnnamedChannel { home, .. } => {
                         self.channel_ui.retiring.remove(&home.channel);
                     }
                     ModelEdit::ReopenProject { repository, .. } => {
@@ -2755,7 +2759,8 @@ impl Cagents {
                     _ => {}
                 }
                 let finish = match edit {
-                    ModelEdit::RetireEmptyChannel { home, .. } => {
+                    ModelEdit::RetireEmptyChannel { home, .. }
+                    | ModelEdit::RetireUnnamedChannel { home, .. } => {
                         self.finish_channel_reopen(home.channel)
                     }
                     _ => Task::none(),
@@ -3158,6 +3163,7 @@ impl Cagents {
                 | ModelEdit::CloseProject { .. }
                 | ModelEdit::CloseConfirmedProject { .. }
                 | ModelEdit::RetireEmptyChannel { .. }
+                | ModelEdit::RetireUnnamedChannel { .. }
                 | ModelEdit::RetiredChannelWorkChanged
         );
         let closed = self.shared_views.closed.len();
@@ -3400,7 +3406,10 @@ impl Cagents {
             id,
             "The destination channel was removed before the move could start".into(),
         );
-        if !matches!(edit, ModelEdit::RetireEmptyChannel { .. }) {
+        if !matches!(
+            edit,
+            ModelEdit::RetireEmptyChannel { .. } | ModelEdit::RetireUnnamedChannel { .. }
+        ) {
             self.forget_channel_revival(id);
         }
         let registered_close = matches!(
