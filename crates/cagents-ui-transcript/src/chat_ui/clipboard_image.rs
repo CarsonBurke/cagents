@@ -209,7 +209,7 @@ pub fn stage_file_active(
     ticket.check().map_err(StagingError::Refused)?;
     if !crate::chat::is_image_path(&path) {
         if crate::device::is_remote() {
-            return Err(StagingError::Refused(remote_file_refusal(&path)));
+            return send_file(&path, provider, progress, &|| ticket.check());
         }
         return Ok(crate::chat::Attachment::file(path));
     }
@@ -251,17 +251,35 @@ pub fn stage_file_active(
     )
 }
 
-/// A device can't read a file on the computer displaying its window; only
-/// images are sent to it.
-pub fn remote_file_refusal(path: &Path) -> String {
-    let device = crate::device::selected().map_or("the device", |device| device.name.as_str());
-    let name = path
-        .file_name()
-        .unwrap_or(path.as_os_str())
-        .to_string_lossy();
-    format!(
-        "Only images can be sent from this computer to {device}. To use {name}, copy it to {device} and mention its path in your message."
+/// A device's provider can't read a file on the computer displaying its
+/// window, so a device window sends it a copy, kept in the device's upload
+/// store, and attaches that copy by its path there.
+fn send_file(
+    path: &Path,
+    provider: crate::agent::Provider,
+    progress: Progress<'_>,
+    active: &dyn Fn() -> Result<(), String>,
+) -> Result<crate::chat::Attachment, StagingError> {
+    active().map_err(StagingError::Refused)?;
+    let total = fs::metadata(path).map_or(0, |metadata| metadata.len());
+    progress(0, total);
+    crate::device_service::file_upload::send(
+        path,
+        provider,
+        |received| {
+            progress(received, total);
+            active()
+        },
+        active,
     )
+    .map_err(|error| match error {
+        crate::device_service::image_upload::SendError::Refused(message) => {
+            StagingError::Refused(message)
+        }
+        crate::device_service::image_upload::SendError::Failed(message) => {
+            StagingError::Failed(message)
+        }
+    })
 }
 
 /// Resolved once: the attachment row asks for every attachment on each redraw.

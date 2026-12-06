@@ -10171,6 +10171,14 @@
           {
             "Newtype": "Str"
           }
+        ],
+        [
+          "StageFilePart",
+          {
+            "Newtype": {
+              "Container": "cagents::device_service::file_upload::FilePart"
+            }
+          }
         ]
       ]
     },
@@ -10415,6 +10423,25 @@
           {
             "Newtype": "Str"
           }
+        ],
+        [
+          "FileStaging",
+          {
+            "Struct": [
+              [
+                "received",
+                "U64"
+              ],
+              [
+                "attachment",
+                {
+                  "Option": {
+                    "Container": "cagents::chat::Attachment"
+                  }
+                }
+              ]
+            ]
+          }
         ]
       ]
     },
@@ -10462,6 +10489,42 @@
                 "Str"
               ]
             ]
+          }
+        ]
+      ]
+    },
+    "cagents::device_service::file_upload::FilePart": {
+      "Struct": [
+        [
+          "upload",
+          "Bytes"
+        ],
+        [
+          "provider",
+          {
+            "Container": "cagents::agent::Provider"
+          }
+        ],
+        [
+          "name",
+          "Str"
+        ],
+        [
+          "total",
+          "U64"
+        ],
+        [
+          "sha256",
+          "Str"
+        ],
+        [
+          "offset",
+          "U64"
+        ],
+        [
+          "bytes",
+          {
+            "Seq": "U8"
           }
         ]
       ]

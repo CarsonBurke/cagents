@@ -474,8 +474,11 @@ use crate::{
 /// Version 275 appends the `ConversationHistory` device operation and reply,
 /// which list a device's provider histories for a device window's Resume
 /// conversation. A window asks an older device nothing, and says to update it.
-pub const PROTOCOL_VERSION: u16 = 275;
 pub const CONVERSATION_HISTORY_PROTOCOL: u16 = 275;
+/// Version 276 appends the `StageFilePart` device operation and its
+/// `FileStaging` reply, which carry a file other than an image that a device
+/// window sends from its own computer to the device in parts.
+pub const PROTOCOL_VERSION: u16 = 276;
 pub const CANDIDATES_PROTOCOL: u16 = 272;
 /// The first protocol whose daemon moves a pane to another project's channel,
 /// and places an agent in one, keeping it at work in its own checkout. A CLI

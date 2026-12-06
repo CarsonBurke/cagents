@@ -6,6 +6,7 @@ use std::path::PathBuf;
 pub const MAX_TEXT_BYTES: u64 = 512 * 1024;
 /// Leave room for the response envelope without increasing the IPC frame cap.
 pub const MAX_DEVICE_IMAGE_BYTES: usize = crate::terminal::ipc::MAX_FRAME_BYTES - 4096;
+pub mod file_upload;
 pub mod image_upload;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Operation {
@@ -121,6 +122,10 @@ pub enum Operation {
     /// protocol. Appended wire tag, since
     /// [`crate::terminal_ipc::CONVERSATION_HISTORY_PROTOCOL`].
     ConversationHistory(String),
+    /// One part of a file other than an image that a device window sends
+    /// from the computer displaying it, kept in this device's upload store
+    /// once whole. Appended wire tag.
+    StageFilePart(file_upload::FilePart),
 }
 /// Removing a project preserves independently owned sessions. Deleting a
 /// checkout closes all sessions inside the directory that is going away.
@@ -246,6 +251,13 @@ pub enum Reply {
     ImageAssetSizes(Vec<Option<u64>>),
     /// The answer to [`Operation::ConversationHistory`], as JSON text.
     ConversationHistory(String),
+    /// The file bytes the device holds of a [`Operation::StageFilePart`]
+    /// transfer, and the attachment it kept once the file was whole.
+    /// Appended wire tag.
+    FileStaging {
+        received: u64,
+        attachment: Option<crate::chat::Attachment>,
+    },
 }
 
 /// Daemon-resolved directories used for workspace navigation. No displaying
@@ -428,6 +440,7 @@ pub fn execute(operation: Operation) -> Result<Reply, String> {
         Operation::StageImagePart(_) => {
             Err("An image part needs the connection sending it.".into())
         }
+        Operation::StageFilePart(_) => Err("A file part needs the connection sending it.".into()),
         Operation::ReadImageAsset { reference } => {
             crate::chat::attachment_assets::read(&reference, MAX_DEVICE_IMAGE_BYTES)
                 .map(Reply::Image)

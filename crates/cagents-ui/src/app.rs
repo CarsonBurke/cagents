@@ -18484,9 +18484,17 @@ impl Cagents {
                 {
                     return Task::none();
                 }
-                let insertion = payload
-                    .decode()
-                    .insertion(crate::file_drop::Spelling::Shell);
+                // A device's shell can't open this computer's files.
+                let dropped = payload.decode();
+                let insertion = if crate::device::is_remote() {
+                    dropped.insertion_elsewhere(
+                        crate::file_drop::Spelling::Shell,
+                        "this terminal runs on another computer and can't open files from this one. \
+                         Drop them on a conversation to send them there.",
+                    )
+                } else {
+                    dropped.insertion(crate::file_drop::Spelling::Shell)
+                };
                 if !insertion.text.is_empty()
                     && let Err(error) =
                         handle.paste(insertion.text.as_str(), crate::terminal::PasteOrigin::Drop)
