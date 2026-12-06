@@ -3672,41 +3672,38 @@ impl Cagents {
         let newly_bound = self.refresh_chat_limit_accounts();
         let visible = self.accounts_surface_visible();
         let antigravity = self.antigravity_probes_needed();
-        let pending_limit = self
-            .account_ui
-            .accounts
-            .iter()
-            .any(|state| state.queued == Some(Trigger::Limit));
-        if !visible && !antigravity && !pending_limit {
-            return newly_bound;
-        }
-        let ids: Vec<AccountId> = self
+        let requests = self
             .account_ui
             .accounts
             .iter()
             .filter(|account| !account.account.is_brokered())
-            .filter(|account| {
-                account.queued == Some(Trigger::Limit)
-                    || if account.account.provider == Provider::Antigravity {
-                        antigravity
-                    } else {
-                        visible
-                    }
-            })
-            .filter(|account| {
+            .filter_map(|account| {
+                let visible = if account.account.provider == Provider::Antigravity {
+                    antigravity
+                } else {
+                    visible
+                };
+                // A row can disappear before its completion drains this queue.
+                // Keep waiting explicit checks independent of automatic refreshes.
+                let trigger = match account.queued {
+                    Some(trigger @ (Trigger::Manual | Trigger::Limit)) => trigger,
+                    _ if visible => trigger,
+                    _ => return None,
+                };
                 self.account_ui
                     .probe_policy_ready(&account.id, trigger, now)
+                    .then(|| (account.id.clone(), trigger))
             })
-            .map(|account| account.id.clone())
-            .collect();
+            .collect::<Vec<_>>();
         let omp = if visible && (self.account_ui.registry_ready || trigger == Trigger::Manual) {
             self.read_omp(trigger, now)
         } else {
             None
         };
         Task::batch(
-            ids.iter()
-                .filter_map(|id| self.probe_account(id, trigger, now))
+            requests
+                .iter()
+                .filter_map(|(id, trigger)| self.probe_account(id, *trigger, now))
                 .chain(omp)
                 .chain(std::iter::once(newly_bound)),
         )
