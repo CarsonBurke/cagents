@@ -342,16 +342,34 @@ pub fn comment_card<'a, Message: 'a>(
     .into()
 }
 
+/// The home folder `~` names in this window: the device's, as it reported
+/// it, in a window working on another device, and otherwise this computer's.
+///
+/// `None` while it is unknown. A device window never falls back to this
+/// computer's home, which names a folder on another machine.
+pub fn home_folder() -> Option<&'static Path> {
+    static LOCAL: LazyLock<Option<PathBuf>> =
+        LazyLock::new(|| directories::UserDirs::new().map(|dirs| dirs.home_dir().to_owned()));
+    if crate::device::is_remote() {
+        crate::device::home().map(PathBuf::as_path)
+    } else {
+        LOCAL.as_deref()
+    }
+}
+
 /// A path as a person would write it, with the home directory as `~`.
 ///
 /// Every path this application shows lives under the user's home, so the
 /// absolute prefix is noise that costs the readable tail its space when the
-/// label has to fade.
+/// label has to fade. The home is [`home_folder`], so a device window
+/// abbreviates with the device's home.
 pub fn display_path(path: &Path) -> Cow<'_, str> {
-    static HOME: LazyLock<Option<PathBuf>> =
-        LazyLock::new(|| directories::UserDirs::new().map(|dirs| dirs.home_dir().to_owned()));
-    let relative = HOME
-        .as_deref()
+    path_from_home(path, home_folder())
+}
+
+/// `path` with `home`, when it lies inside it, written as `~`.
+pub fn path_from_home<'a>(path: &'a Path, home: Option<&Path>) -> Cow<'a, str> {
+    let relative = home
         .and_then(|home| path.strip_prefix(home).ok())
         .filter(|relative| !relative.as_os_str().is_empty());
     match relative {
@@ -371,4 +389,35 @@ pub fn sentence(message: &str) -> String {
         sentence.push('.');
     }
     sentence
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_path_is_abbreviated_only_with_the_home_it_is_given() {
+        let device = Path::new("/home/device-user");
+        assert_eq!(
+            path_from_home(Path::new("/home/device-user/src/app/main.rs"), Some(device)),
+            "~/src/app/main.rs"
+        );
+        // The home itself, a sibling sharing its name as a prefix, and a path
+        // outside it keep their absolute form.
+        assert_eq!(path_from_home(device, Some(device)), "/home/device-user");
+        assert_eq!(
+            path_from_home(Path::new("/home/device-user2/a"), Some(device)),
+            "/home/device-user2/a"
+        );
+        assert_eq!(
+            path_from_home(Path::new("/home/desktop-user/a"), Some(device)),
+            "/home/desktop-user/a"
+        );
+        // While the device's home is unknown nothing is abbreviated, rather
+        // than with this computer's home.
+        assert_eq!(
+            path_from_home(Path::new("/home/device-user/a"), None),
+            "/home/device-user/a"
+        );
+    }
 }

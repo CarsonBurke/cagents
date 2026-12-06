@@ -11,16 +11,26 @@ enum FileOpener {
 }
 
 /// A file an agent names in the home directory, as in `~/.config/app.toml`.
+/// In a device window `~` is the device's home, where the agent runs, and the
+/// file opens there as an absolute device link does.
 fn home_file(relative: &str) -> Result<DocumentLink, String> {
-    // The conversation's home is on its device, which this one can't name.
-    if crate::device::is_remote() {
-        return Err(format!(
-            "Cannot open ~/{relative}: ~ is the home folder on another device. Ask for an absolute file link."
-        ));
-    }
-    let home = directories::UserDirs::new()
-        .map(|dirs| dirs.home_dir().to_owned())
-        .ok_or_else(|| format!("Cannot open ~/{relative}: no home folder is set."))?;
+    file_in_home(
+        relative,
+        crate::ui_controls::home_folder(),
+        crate::device::is_remote(),
+    )
+}
+
+fn file_in_home(relative: &str, home: Option<&Path>, remote: bool) -> Result<DocumentLink, String> {
+    let home = home.ok_or_else(|| {
+        if remote {
+            format!(
+                "Cannot open ~/{relative}: the device's home folder isn't known. Ask for an absolute file link."
+            )
+        } else {
+            format!("Cannot open ~/{relative}: no home folder is set.")
+        }
+    })?;
     // Resolved as a relative link, so `%20` and `#heading` read as they do
     // in any other file link.
     document_link::resolve(&home.join(".link"), relative)
@@ -642,6 +652,26 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// In a device window `~/` names the device's home, never this computer's.
+    #[test]
+    fn a_home_relative_link_in_a_device_window_names_the_devices_home() {
+        let device = Path::new("/home/device-user");
+        let Ok(DocumentLink::Local { path, fragment }) =
+            file_in_home("notes/my%20plan.md#next", Some(device), true)
+        else {
+            panic!("a device file");
+        };
+        assert_eq!(path, device.join("notes/my plan.md"));
+        assert_eq!(fragment.as_deref(), Some("next"));
+        // Until the device has said where its home is, the link is refused
+        // rather than read against this computer's home.
+        let refused = file_in_home("notes/a.md", None, true).unwrap_err();
+        assert!(
+            refused.contains("device's home folder isn't known"),
+            "{refused}"
+        );
     }
 
     /// `~/` names the home folder, not a folder of that name in the

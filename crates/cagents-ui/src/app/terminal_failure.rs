@@ -207,7 +207,7 @@ pub(super) fn creation_failure(reason: &str, login_busy: bool) -> Failure {
             code: "terminal_directory_missing",
             message: format!(
                 "The terminal’s folder is missing: {}.",
-                bounded_path_text(path)
+                bounded_path(Path::new(path))
             ),
             guidance: Some(
                 "Restore the folder and choose Retry, or close this pane and open a terminal in another folder.",
@@ -428,20 +428,12 @@ fn known_failure(code: &str) -> (&'static str, &'static str) {
 }
 /// Copy only structured fields. Never include backend error text or the launch
 /// command, environment, resume token, input, output, or saved transcript path.
+/// `~` is the home of the computer the terminal runs on, the device's in a
+/// device window, so the directory names Retry's target unambiguously.
 fn bounded_path(path: &Path) -> String {
-    let text = path.to_string_lossy();
-    let text = std::env::var_os("HOME")
-        .and_then(|home| {
-            path.strip_prefix(Path::new(&home))
-                .ok()
-                .map(|suffix| format!("~/{}", suffix.display()))
-        })
-        .unwrap_or_else(|| text.into_owned());
-    bounded_path_text(&text)
+    bounded_path_text(&display_path(path))
 }
 
-/// An absolute launch path belongs to the device. An abbreviation using the
-/// window's home would make Retry's target ambiguous.
 fn bounded_path_text(text: &str) -> String {
     text.chars().filter(|c| !c.is_control() && !matches!(*c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')).take(240).collect()
 }
@@ -820,10 +812,6 @@ impl Cagents {
             let mut details = self.capture_terminal_details(card, true)?;
             (details.code, details.message) = known_failure(code);
             details.incident = Some(*incident);
-            if crate::device::is_remote() {
-                details.cwd =
-                    bounded_path_text(&session.launch.working_directory.to_string_lossy());
-            }
             if let Some(guidance) = guidance {
                 details.consequence = Cow::Borrowed(guidance);
             }
