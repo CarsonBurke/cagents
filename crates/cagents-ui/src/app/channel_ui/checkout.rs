@@ -335,6 +335,8 @@ impl Cagents {
                 || channeled.contains(&card.id)
                 || shared.contains(&card.id)
                 || self.shared_views.quarantined.contains(&card.id)
+                || (self.durable.local_only_cards.contains(&card.id)
+                    && super::super::worktree_ui::reads_saved_history(card))
             {
                 continue;
             }

@@ -5612,6 +5612,7 @@ impl Cagents {
             Scope::Worktree { path, .. } => {
                 self.durable.active_channel.is_none()
                     && self.active_workspace.as_ref() == Some(path)
+                    && self.history_workspace().is_none()
             }
         };
         // Historical empty scopes have no descriptors or strip to project.
