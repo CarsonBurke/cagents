@@ -187,6 +187,7 @@ mod tests {
                 "start": 456,
                 "provider": Provider::Claude,
                 "account": temp.path().join("claude"),
+                "sent_at": std::time::SystemTime::now(),
                 "hook": {
                     "hook_event_name": "SessionStart",
                     "source": "clear",

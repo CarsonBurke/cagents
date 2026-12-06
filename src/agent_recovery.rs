@@ -993,6 +993,11 @@ fn antigravity_conversation_at(
     })
 }
 
+#[cfg(feature = "host")]
+fn claude_process_record(session_root: &Path, pid: i32) -> std::path::PathBuf {
+    session_root.join("sessions").join(format!("{pid}.json"))
+}
+
 /// The conversation Claude Code says process `pid` holds.
 ///
 /// Claude does not keep its transcript open between writes, so the open-file
@@ -1014,10 +1019,7 @@ fn claude_process_identity(
     if !session_root.is_absolute() {
         return None;
     }
-    let record = bounded_read(
-        session_root.join("sessions").join(format!("{pid}.json")),
-        MAX_HINT_BYTES,
-    )?;
+    let record = bounded_read(claude_process_record(session_root, pid), MAX_HINT_BYTES)?;
     let record: serde_json::Value = serde_json::from_slice(&record).ok()?;
     let started = record["procStart"]
         .as_str()
@@ -2128,28 +2130,7 @@ fn walk_foreground(
                         .iter()
                         .find(|report| report.process() == AgentProcessIdentity { pid, start })?;
                     let homes = crate::account::home::Homes::installation()?;
-                    let session = report.session(
-                        &homes,
-                        AgentProcessIdentity { pid, start },
-                        provider,
-                        exact,
-                    )?;
-                    if report.use_provider_receipt() {
-                        // A background fork can send SessionStart from this
-                        // process without moving the conversation in the TUI.
-                        return None;
-                    }
-                    if report.ended()
-                        && let Some(root) = provider.session_root(exact)
-                        && let Some(SessionIdentity::Exact(id)) =
-                            claude_process_identity(&root, pid, exact, start)
-                        && id != session.id
-                    {
-                        // Older Claude versions can miss the start hook on a
-                        // switch. Only another saved ID can supersede the end.
-                        return Some(reports::ReportedSession { id, saved: true });
-                    }
-                    Some(session)
+                    report.session(&homes, AgentProcessIdentity { pid, start }, provider, exact)
                 });
                 observed_half(
                     recovery_observation(

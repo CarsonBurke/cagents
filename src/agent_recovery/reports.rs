@@ -1,5 +1,8 @@
 //! Conversation lifecycle evidence sent by a provider hook in a managed account.
-use super::{AgentProcessIdentity, ForegroundRequest, ProcessView, exact_id, read_process_launch};
+use super::{
+    AgentProcessIdentity, ForegroundRequest, ProcessView, SessionIdentity, claude_process_identity,
+    claude_process_record, exact_id, read_process_launch,
+};
 use crate::{account::home::Homes, agent::Provider, model::LaunchRecipe};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -8,6 +11,7 @@ use std::{
     io::{self, Read, Write},
     os::unix::{fs::MetadataExt, net::UnixDatagram},
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 use uuid::Uuid;
 
@@ -25,6 +29,7 @@ pub struct Report {
     start: u64,
     provider: Provider,
     account: PathBuf,
+    sent_at: SystemTime,
     hook: Hook,
 }
 
@@ -75,17 +80,9 @@ impl Report {
 
     /// A late end notification belongs only to the conversation it ended.
     pub fn supersedes(&self, previous: &Self) -> bool {
-        self != previous
+        (self.account != previous.account || self.hook != previous.hook)
             && (self.hook.hook_event_name != "SessionEnd"
                 || self.hook.session_id == previous.hook.session_id)
-    }
-
-    pub(super) fn use_provider_receipt(&self) -> bool {
-        self.hook.source.as_deref() == Some("fork")
-    }
-
-    pub(super) fn ended(&self) -> bool {
-        self.hook.hook_event_name == "SessionEnd"
     }
 
     pub(super) fn session(
@@ -101,9 +98,13 @@ impl Report {
         {
             return None;
         }
+        if self.hook.source.as_deref() == Some("fork") {
+            // A background fork can run this hook without switching the TUI.
+            return None;
+        }
         let id = &self.hook.session_id;
         let directory = self.account.join(provider.session_directory());
-        let ended = self.ended();
+        let ended = self.hook.hook_event_name == "SessionEnd";
         let saved = !ended
             && self.hook.transcript_path.as_ref().is_some_and(|path| {
                 path.is_absolute()
@@ -113,6 +114,34 @@ impl Report {
                             && path.is_file()
                     })
             });
+        let receipt = claude_process_record(&self.account, process.pid);
+        // A running CLI can disable its hooks, or a report can be lost.
+        // Only consider a provider receipt that could know something newer.
+        let receipt_changed = ended
+            || fs::metadata(receipt)
+                .and_then(|metadata| metadata.modified())
+                .is_ok_and(|modified| modified > self.sent_at);
+        if provider == Provider::Claude
+            && receipt_changed
+            && let Some(receipt) =
+                claude_process_identity(&self.account, process.pid, launch, process.start)
+        {
+            match receipt {
+                SessionIdentity::Exact(current) if &current != id => {
+                    return Some(ReportedSession {
+                        id: current,
+                        saved: true,
+                    });
+                }
+                SessionIdentity::Ambiguous => {
+                    return Some(ReportedSession {
+                        id: id.clone(),
+                        saved: false,
+                    });
+                }
+                _ => {}
+            }
+        }
         Some(ReportedSession {
             id: id.clone(),
             saved,
@@ -278,6 +307,7 @@ fn send_hook(provider: Provider) -> Option<()> {
     if !path.is_absolute() || configuration(provider).is_none() {
         return None;
     }
+    let sent_at = SystemTime::now();
     let mut bytes = Vec::new();
     io::stdin()
         .take((MAX_REPORT_BYTES + 1) as u64)
@@ -313,6 +343,7 @@ fn send_hook(provider: Provider) -> Option<()> {
                 start: launch.start,
                 provider,
                 account,
+                sent_at,
                 hook,
             };
             let bytes = serde_json::to_vec(&report).ok()?;
@@ -366,6 +397,7 @@ mod tests {
             start: 81,
         };
         let token = Uuid::new_v4();
+        let sent_at = SystemTime::now();
         let event = |name: &str, source: &str, id: &str, token: Uuid| {
             serde_json::to_vec(&serde_json::json!({
                 "token": token,
@@ -373,6 +405,7 @@ mod tests {
                 "start": process.start,
                 "provider": Provider::Claude,
                 "account": account.canonicalize().unwrap(),
+                "sent_at": sent_at,
                 "hook": {
                     "hook_event_name": name,
                     "source": source,
@@ -428,6 +461,27 @@ mod tests {
             Provider::Claude.resume_id(&observe(Some(&session())).unwrap().arguments),
             Some(NEW)
         );
+
+        // Claude can reload settings and stop delivering hooks. Its later
+        // receipt proves the saved report belongs to a past conversation.
+        let record = claude_process_record(&account, process.pid);
+        fs::create_dir_all(record.parent().unwrap()).unwrap();
+        fs::write(
+            &record,
+            serde_json::json!({
+                "pid": process.pid,
+                "procStart": process.start.to_string(),
+                "kind": "interactive",
+                "sessionId": OLD,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        File::open(record)
+            .unwrap()
+            .set_modified(sent_at + std::time::Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(observe(Some(&session())), None);
     }
 
     #[test]
