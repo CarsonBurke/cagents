@@ -1,0 +1,128 @@
+package dev.cagents.mobile.android.ui
+
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Inbox
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.SmartToy
+import androidx.compose.material.icons.outlined.Work
+import androidx.compose.material.icons.filled.Inbox
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.SmartToy
+import androidx.compose.material.icons.filled.Work
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.MutableState
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.navigation3.runtime.NavBackStack
+import androidx.navigation3.runtime.NavKey
+import androidx.navigation3.runtime.rememberNavBackStack
+import kotlinx.serialization.Serializable
+
+/** The app's four places, in the order the navigation bar lists them. */
+enum class Destination(val label: String, val root: NavKey) {
+    Agents("Agents", AgentsRoute),
+    Attention("Attention", AttentionRoute),
+    Work("Work", WorkRoute),
+    Settings("Settings", SettingsRoute),
+}
+
+/** [destination]'s icon in the navigation bar or rail, filled while it shows. */
+fun destinationIcon(destination: Destination, selected: Boolean): ImageVector = when (destination) {
+    Destination.Agents -> if (selected) Icons.Filled.SmartToy else Icons.Outlined.SmartToy
+    Destination.Attention -> if (selected) Icons.Filled.Inbox else Icons.Outlined.Inbox
+    Destination.Work -> if (selected) Icons.Filled.Work else Icons.Outlined.Work
+    Destination.Settings -> if (selected) Icons.Filled.Settings else Icons.Outlined.Settings
+}
+
+@Serializable
+data object AgentsRoute : NavKey
+
+@Serializable
+data object AttentionRoute : NavKey
+
+@Serializable
+data object WorkRoute : NavKey
+
+@Serializable
+data object SettingsRoute : NavKey
+
+/**
+ * One conversation, opened from [from]'s list. Each list keeps its own
+ * conversation beside it on a wide screen, so the same conversation can be
+ * open from two places.
+ */
+@Serializable
+data class ConversationRoute(val session: String, val from: Destination = Destination.Agents) : NavKey
+
+/**
+ * Pairing with a computer: scanning its code, or confirming one another app
+ * opened, [offer] in [MainViewModel.takePairingLink]. The code itself isn't
+ * part of the route, which is saved.
+ */
+@Serializable
+data class PairingRoute(val offer: Long = 0) : NavKey
+
+/**
+ * Where the person is: a back stack for each [Destination], kept while they
+ * visit the others, and which one is showing.
+ *
+ * Back goes back within the showing destination, then from another
+ * destination's top to Agents, and from Agents' top out of the app, as
+ * Material's navigation bar does.
+ */
+class Navigator(
+    private val current: MutableState<Destination>,
+    val stacks: Map<Destination, NavBackStack<NavKey>>,
+) {
+    val destination: Destination get() = current.value
+
+    /** The keys on screen, bottom first: Agents' stack beneath the showing destination's. */
+    val shown: List<Destination>
+        get() = if (destination == Destination.Agents) listOf(Destination.Agents) else listOf(Destination.Agents, destination)
+
+    val top: NavKey get() = stacks.getValue(destination).last()
+
+    /** Shows [destination]; choosing the one already showing goes back to its top. */
+    fun select(destination: Destination) {
+        if (destination == current.value) {
+            val stack = stacks.getValue(destination)
+            while (stack.size > 1) stack.removeAt(stack.lastIndex)
+        }
+        current.value = destination
+    }
+
+    fun push(key: NavKey) {
+        stacks.getValue(destination).add(key)
+    }
+
+    /** Opens [session] beside the showing list, in place of a conversation already open there. */
+    fun openConversation(session: String) {
+        val stack = stacks.getValue(destination)
+        val route = ConversationRoute(session, destination)
+        if (stack.last() == route) return
+        if (stack.last() is ConversationRoute) stack.removeAt(stack.lastIndex)
+        stack.add(route)
+    }
+
+    fun back() {
+        val stack = stacks.getValue(destination)
+        when {
+            stack.size > 1 -> stack.removeAt(stack.lastIndex)
+            destination != Destination.Agents -> current.value = Destination.Agents
+        }
+    }
+
+    /** Removes what [predicate] matches from every stack, keeping each destination's top. */
+    fun removeAll(predicate: (NavKey) -> Boolean) {
+        stacks.values.forEach { stack -> stack.removeAll { it != stack.first() && predicate(it) } }
+    }
+}
+
+@Composable
+fun rememberNavigator(start: Destination): Navigator {
+    val current = rememberSaveable { mutableStateOf(start) }
+    val stacks = Destination.entries.associateWith { rememberNavBackStack(it.root) }
+    return remember(current, stacks.values.toList()) { Navigator(current, stacks) }
+}

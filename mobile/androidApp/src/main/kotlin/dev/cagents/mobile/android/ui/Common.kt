@@ -424,15 +424,34 @@ fun activityLabel(activity: Activity, exited: Boolean): String = when {
     else -> "Unknown"
 }
 
-/** A compact age such as `now`, `5m`, `3h` or `2d`. */
+/** A compact age as the desktop writes one: `now`, `5m`, `3h`, `2d`, `3w`, `4mo` or `2y`. */
 fun relativeAge(millis: Long?, now: Long = System.currentTimeMillis()): String? {
-    if (millis == null || millis <= 0) return null
-    val seconds = (now - millis) / 1000
+    val seconds = ageSeconds(millis, now) ?: return null
     return when {
         seconds < 60 -> "now"
         seconds < 3600 -> "${seconds / 60}m"
         seconds < 86_400 -> "${seconds / 3600}h"
         seconds < 7 * 86_400 -> "${seconds / 86_400}d"
-        else -> "${seconds / (7 * 86_400)}w"
+        seconds < 30 * 86_400 -> "${seconds / (7 * 86_400)}w"
+        seconds < 365 * 86_400 -> "${seconds / (30 * 86_400)}mo"
+        else -> "${seconds / (365 * 86_400)}y"
     }
 }
+
+/** [relativeAge] as TalkBack should say it, such as "5 minutes ago". */
+fun spokenAge(millis: Long?, now: Long = System.currentTimeMillis()): String? {
+    val seconds = ageSeconds(millis, now) ?: return null
+    fun ago(count: Long, unit: String) = "$count $unit${if (count == 1L) "" else "s"} ago"
+    return when {
+        seconds < 60 -> "just now"
+        seconds < 3600 -> ago(seconds / 60, "minute")
+        seconds < 86_400 -> ago(seconds / 3600, "hour")
+        seconds < 7 * 86_400 -> ago(seconds / 86_400, "day")
+        seconds < 30 * 86_400 -> ago(seconds / (7 * 86_400), "week")
+        seconds < 365 * 86_400 -> ago(seconds / (30 * 86_400), "month")
+        else -> ago(seconds / (365 * 86_400), "year")
+    }
+}
+
+private fun ageSeconds(millis: Long?, now: Long): Long? =
+    if (millis == null || millis <= 0) null else ((now - millis) / 1000).coerceAtLeast(0)

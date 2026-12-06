@@ -3,10 +3,13 @@ package dev.cagents.mobile.android.ui
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import dev.cagents.mobile.android.data.CollapsedGroups
 import dev.cagents.mobile.android.data.ConnectionSettings
 import dev.cagents.mobile.android.graph
 import dev.cagents.mobile.android.ssh.PhoneKey
 import dev.cagents.mobile.android.ssh.Replacement
+import dev.cagents.mobile.client.AgentsTree
+import dev.cagents.mobile.client.AttentionInbox
 import dev.cagents.mobile.client.ConnectFailure
 import dev.cagents.mobile.client.ConnectionLost
 import dev.cagents.mobile.client.RemoteState
@@ -22,8 +25,13 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.launchIn
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.Flow
@@ -41,6 +49,61 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     val remote: StateFlow<RemoteState> = controller.state
     val settings: StateFlow<ConnectionSettings> = graph.settings.settings
+
+    /** The sessions as the computer's sidebar arranges them; null until the first list arrives. */
+    val tree: StateFlow<AgentsTree?> = remote
+        .map { it.sessions to it.projects }
+        .distinctUntilChanged()
+        .map { (sessions, projects) -> sessions?.let { AgentsTree.of(it, projects) } }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    /** What needs the person, for Attention and its badge. */
+    val inbox: StateFlow<AttentionInbox> = remote
+        .map { it.sessions.orEmpty() to it.notices }
+        .distinctUntilChanged()
+        .map { (sessions, notices) -> AttentionInbox.of(sessions, notices) }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, AttentionInbox(emptyList(), emptyList(), emptyList()))
+
+    private val collapsedGroups = CollapsedGroups(
+        app.getSharedPreferences("agents", android.content.Context.MODE_PRIVATE),
+        computer = { settings.value.computer },
+    )
+    /** The projects and channels collapsed in Agents. */
+    val collapsed: StateFlow<Set<String>> = collapsedGroups.collapsed
+
+    fun toggleCollapsed(group: String) = collapsedGroups.toggle(group)
+
+    init {
+        // However the computer changes, by hand or by pairing, its own groups show.
+        settings
+            .map { it.computer }
+            .distinctUntilChanged()
+            .onEach { collapsedGroups.reload() }
+            .launchIn(viewModelScope)
+    }
+
+    /**
+     * What a destination's frame shows of the connection. It leaves out the
+     * conversations, so their streaming doesn't redraw a list beside them.
+     */
+    val link: StateFlow<Link> = remote
+        .map(::Link)
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, Link(remote.value))
+
+    private val _requestedConversation = MutableStateFlow<String?>(null)
+    /** A conversation asked for from outside the app, such as a notification, until it is shown. */
+    val requestedConversation: StateFlow<String?> = _requestedConversation.asStateFlow()
+
+    fun requestConversation(session: String) {
+        _requestedConversation.value = session
+    }
+
+    fun conversationOpened() {
+        _requestedConversation.value = null
+    }
 
     private val _phoneKey = MutableStateFlow<Result<PhoneKeyInfo>?>(null)
     val phoneKey: StateFlow<Result<PhoneKeyInfo>?> = _phoneKey.asStateFlow()
@@ -182,8 +245,24 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun retryNow() = controller.retryNow()
 
-    fun openConversation(session: String) = controller.open(session)
-    fun closeConversation(session: String) = controller.close(session)
+    /** How many screens show each conversation: the same one can be open from Agents and from Attention. */
+    private val openScreens = mutableMapOf<String, Int>()
+
+    fun openConversation(session: String) {
+        openScreens[session] = (openScreens[session] ?: 0) + 1
+        controller.open(session)
+    }
+
+    /** Stops following [session] once no screen shows it. */
+    fun closeConversation(session: String) {
+        val left = (openScreens[session] ?: 1) - 1
+        if (left > 0) {
+            openScreens[session] = left
+            return
+        }
+        openScreens -= session
+        controller.close(session)
+    }
     suspend fun refreshConversationForRead(session: String) = controller.refreshConversationForRead(session)
     suspend fun readConversation(session: String, checkpoint: String) =
         controller.readConversation(session, checkpoint)

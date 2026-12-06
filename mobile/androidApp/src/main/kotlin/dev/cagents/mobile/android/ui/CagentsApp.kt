@@ -1,47 +1,48 @@
 package dev.cagents.mobile.android.ui
 
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.Icon
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.material3.adaptive.ExperimentalMaterial3AdaptiveApi
+import androidx.compose.material3.adaptive.currentWindowAdaptiveInfoV2
+import androidx.compose.material3.adaptive.navigation3.ListDetailSceneStrategy
+import androidx.compose.material3.adaptive.navigation3.rememberListDetailSceneStrategy
+import androidx.compose.material3.adaptive.navigationsuite.NavigationSuiteScaffold
+import androidx.compose.material3.adaptive.navigationsuite.NavigationSuiteScaffoldDefaults
+import androidx.compose.material3.adaptive.navigationsuite.NavigationSuiteType
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.viewmodel.navigation3.rememberViewModelStoreNavEntryDecorator
+import androidx.navigation3.runtime.NavEntry
 import androidx.navigation3.runtime.NavKey
 import androidx.navigation3.runtime.entryProvider
 import androidx.navigation3.runtime.rememberDecoratedNavEntries
-import androidx.navigation3.runtime.rememberNavBackStack
-import androidx.navigation3.ui.NavDisplay
 import androidx.navigation3.runtime.rememberSaveableStateHolderNavEntryDecorator
-import androidx.lifecycle.viewmodel.navigation3.rememberViewModelStoreNavEntryDecorator
+import androidx.navigation3.ui.NavDisplay
 import dev.cagents.mobile.android.lock.AppLock
 import dev.cagents.mobile.android.lock.LockGate
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.serialization.Serializable
 
-@Serializable
-data object SessionsRoute : NavKey
-
-@Serializable
-data class ConversationRoute(val session: String) : NavKey
-
-@Serializable
-data object SettingsRoute : NavKey
-
-/**
- * Pairing with a computer: scanning its code, or confirming one another app
- * opened, [offer] in [MainViewModel.takePairingLink]. The code itself isn't
- * part of the route, which is saved.
- */
-@Serializable
-data class PairingRoute(val offer: Long = 0) : NavKey
-
+@OptIn(ExperimentalMaterial3AdaptiveApi::class)
 @Composable
 fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel()) {
     val settings by vm.settings.collectAsStateWithLifecycle()
-    val start: NavKey = if (settings.isComplete) SessionsRoute else SettingsRoute
-    val backStack = rememberNavBackStack(start)
+    val navigator = rememberNavigator(if (settings.isComplete) Destination.Agents else Destination.Settings)
     val snackbar = remember { SnackbarHostState() }
+    val inbox by vm.inbox.collectAsStateWithLifecycle()
 
     LaunchedEffect(vm) {
         // A new message replaces the one showing rather than queueing behind it.
@@ -51,84 +52,189 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel()) {
     val pairingOffer by vm.pairingOffer.collectAsStateWithLifecycle()
     LaunchedEffect(pairingOffer) {
         val offer = pairingOffer ?: return@LaunchedEffect
-        if (backStack.lastOrNull() == PairingRoute(offer)) return@LaunchedEffect
+        if (navigator.top == PairingRoute(offer)) return@LaunchedEffect
         // One pairing at a time: a newer link replaces a pairing screen already open.
-        backStack.removeAll { it is PairingRoute }
-        if (backStack.isEmpty()) backStack.add(SettingsRoute)
-        backStack.add(PairingRoute(offer))
+        navigator.removeAll { it is PairingRoute }
+        navigator.select(Destination.Settings)
+        navigator.push(PairingRoute(offer))
     }
 
-    // Decorated outside the lock, so each screen keeps its own saved state and
-    // ViewModels until it leaves the back stack, rather than when the lock hides it.
-    val entries = rememberDecoratedNavEntries(
-        backStack = backStack,
-        entryDecorators = listOf(
-            rememberSaveableStateHolderNavEntryDecorator(),
-            rememberViewModelStoreNavEntryDecorator(),
-        ),
-        entryProvider = entryProvider {
-            entry<SessionsRoute> {
-                SessionsScreen(
-                    vm = vm,
-                    snackbar = snackbar,
-                    onOpen = { backStack.add(ConversationRoute(it)) },
-                    onSettings = { backStack.add(SettingsRoute) },
-                )
-            }
-            entry<ConversationRoute> { route ->
-                ConversationScreen(
-                    vm = vm,
-                    session = route.session,
-                    snackbar = snackbar,
-                    onBack = { backStack.removeAt(backStack.lastIndex) },
-                    onSettings = { backStack.add(SettingsRoute) },
-                )
-            }
-            entry<SettingsRoute> {
-                SettingsScreen(
-                    vm = vm,
-                    lock = lock,
-                    snackbar = snackbar,
-                    canGoBack = backStack.size > 1,
-                    onBack = { backStack.removeAt(backStack.lastIndex) },
-                    onScan = { backStack.add(PairingRoute()) },
-                    onConnected = {
-                        // From first-run setup, saving leads on to the sessions.
-                        if (backStack.size == 1) {
-                            backStack.add(SessionsRoute)
-                            backStack.removeAt(0)
-                        } else {
-                            backStack.removeAt(backStack.lastIndex)
-                        }
-                    },
-                )
-            }
-            entry<PairingRoute> { route ->
-                PairingScreen(
-                    link = { if (route.offer == 0L) null else vm.takePairingLink(route.offer) },
-                    onBack = { backStack.removeAt(backStack.lastIndex) },
-                    onPaired = {
-                        // Paired: on to the new computer's sessions, with nothing to go back to.
-                        backStack.add(SessionsRoute)
-                        while (backStack.size > 1) backStack.removeAt(0)
-                        vm.showManualSetup(false)
-                    },
-                    onManual = {
-                        vm.showManualSetup()
-                        backStack.removeAt(backStack.lastIndex)
-                        if (backStack.lastOrNull() != SettingsRoute) backStack.add(SettingsRoute)
-                    },
-                )
-            }
-        },
-    )
+    // A conversation asked for from outside, such as from a notification.
+    val requested by vm.requestedConversation.collectAsStateWithLifecycle()
+    LaunchedEffect(requested) {
+        val session = requested ?: return@LaunchedEffect
+        if (settings.isComplete) {
+            if (navigator.destination != Destination.Attention) navigator.select(Destination.Agents)
+            navigator.openConversation(session)
+        }
+        vm.conversationOpened()
+    }
 
-    // A link that opened the app, such as a pairing code, waits on the back stack behind the lock.
-    LockGate(lock) {
-        HostKeyDialogs(vm, onPairAgain = { backStack.add(PairingRoute()) })
-        NavDisplay(
-            entries = entries,
-            onBack = { if (backStack.size > 1) backStack.removeAt(backStack.lastIndex) },
+
+    // Conversations open beside the lists belong to the computer they came
+    // from; once it changes, by hand or by pairing, they go.
+    var computer by rememberSaveable { mutableStateOf(settings.computer) }
+    LaunchedEffect(settings.computer) {
+        if (settings.computer != computer) {
+            navigator.removeAll { it is ConversationRoute }
+            computer = settings.computer
+        }
+    }
+
+    val adaptive = currentWindowAdaptiveInfoV2()
+    val suite = NavigationSuiteScaffoldDefaults.calculateFromAdaptiveInfo(adaptive)
+    val top = navigator.top
+    // Setting up and pairing take the whole screen. On a phone so does a
+    // conversation, whose composer sits where the bar would.
+    val layout = when {
+        !settings.isComplete || top is PairingRoute -> NavigationSuiteType.None
+        top is ConversationRoute && suite == NavigationSuiteType.NavigationBar -> NavigationSuiteType.None
+        else -> suite
+    }
+
+    val listDetail = rememberListDetailSceneStrategy<NavKey>()
+    val provider = entryProvider {
+        entry<AgentsRoute>(
+            metadata = ListDetailSceneStrategy.listPane(Destination.Agents) { ChoosePlaceholder("Choose an agent to follow it here.") },
+        ) {
+            AgentsScreen(
+                vm = vm,
+                snackbar = snackbar,
+                selected = (navigator.stacks.getValue(Destination.Agents).last() as? ConversationRoute)?.session,
+                onOpen = navigator::openConversation,
+                onSettings = { navigator.select(Destination.Settings) },
+            )
+        }
+        entry<AttentionRoute>(
+            metadata = ListDetailSceneStrategy.listPane(Destination.Attention) { ChoosePlaceholder("Choose one to answer or read it here.") },
+        ) {
+            AttentionScreen(
+                vm = vm,
+                snackbar = snackbar,
+                selected = (navigator.stacks.getValue(Destination.Attention).last() as? ConversationRoute)?.session,
+                onOpen = navigator::openConversation,
+                onSettings = { navigator.select(Destination.Settings) },
+            )
+        }
+        entry<WorkRoute>(
+            metadata = ListDetailSceneStrategy.listPane(Destination.Work) { ChoosePlaceholder("Choose an agent to follow it here.") },
+        ) {
+            WorkScreen(
+                vm = vm,
+                snackbar = snackbar,
+                selected = (navigator.stacks.getValue(Destination.Work).last() as? ConversationRoute)?.session,
+                onOpen = navigator::openConversation,
+                onSettings = { navigator.select(Destination.Settings) },
+            )
+        }
+        entry<ConversationRoute>(
+            clazzContentKey = { "conversation/${it.from}/${it.session}" },
+            metadata = { ListDetailSceneStrategy.detailPane(it.from) },
+        ) { route ->
+            ConversationScreen(
+                vm = vm,
+                session = route.session,
+                snackbar = snackbar,
+                onBack = navigator::back,
+                onSettings = { navigator.select(Destination.Settings) },
+            )
+        }
+        entry<SettingsRoute> {
+            SettingsScreen(
+                vm = vm,
+                lock = lock,
+                snackbar = snackbar,
+                canGoBack = false,
+                onBack = navigator::back,
+                onScan = { navigator.push(PairingRoute()) },
+                onConnected = { firstRun ->
+                    // From first-run setup, saving leads on to the agents.
+                    if (firstRun) navigator.select(Destination.Agents)
+                },
+            )
+        }
+        entry<PairingRoute> { route ->
+            PairingScreen(
+                link = { if (route.offer == 0L) null else vm.takePairingLink(route.offer) },
+                onBack = navigator::back,
+                onPaired = {
+                    // Paired: on to the new computer's agents, with nothing to go back to.
+                    navigator.removeAll { it is PairingRoute }
+                    navigator.select(Destination.Agents)
+                    vm.showManualSetup(false)
+                },
+                onManual = {
+                    vm.showManualSetup()
+                    navigator.back()
+                },
+            )
+        }
+    }
+    // Each destination keeps its screens' saved state and ViewModels while
+    // another shows, until they leave its stack.
+    val entries: Map<Destination, List<NavEntry<NavKey>>> = navigator.stacks.mapValues { (_, stack) ->
+        rememberDecoratedNavEntries(
+            backStack = stack,
+            entryDecorators = listOf(
+                rememberSaveableStateHolderNavEntryDecorator(),
+                rememberViewModelStoreNavEntryDecorator(),
+            ),
+            entryProvider = provider,
         )
     }
+
+    // A link that opened the app, such as a pairing code, waits on the back
+    // stacks behind the lock; the entries above keep each screen's state
+    // while the lock hides it.
+    LockGate(lock) {
+        HostKeyDialogs(vm, onPairAgain = {
+            navigator.select(Destination.Settings)
+            if (navigator.top !is PairingRoute) navigator.push(PairingRoute())
+        })
+        NavigationSuiteScaffold(
+            layoutType = layout,
+            navigationSuiteItems = {
+                Destination.entries.forEach { destination ->
+                    val selected = navigator.destination == destination
+                    item(
+                        selected = selected,
+                        onClick = { navigator.select(destination) },
+                        icon = {
+                            if (destination == Destination.Attention && inbox.unseen) {
+                                BadgedBox(badge = {
+                                    if (inbox.count > 0) Badge { Text(if (inbox.count > 99) "99+" else inbox.count.toString()) } else Badge()
+                                }) {
+                                    Icon(destinationIcon(destination, selected), contentDescription = null)
+                                }
+                            } else {
+                                Icon(destinationIcon(destination, selected), contentDescription = null)
+                            }
+                        },
+                        label = { Text(destination.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        modifier = if (destination == Destination.Attention) {
+                            Modifier.semantics { contentDescription = attentionDescription(inbox.count, inbox.unseen) }
+                        } else {
+                            Modifier
+                        },
+                    )
+                }
+            },
+        ) {
+            // Until a computer is set up there is nowhere else to go, so back
+            // from setup leaves the app.
+            val shown = if (settings.isComplete) navigator.shown else listOf(Destination.Settings)
+            NavDisplay(
+                entries = shown.flatMap { entries.getValue(it) },
+                sceneStrategies = listOf(listDetail),
+                onBack = navigator::back,
+            )
+        }
+    }
+}
+
+private fun attentionDescription(count: Int, unseen: Boolean): String = when {
+    count == 1 -> "Attention, 1 needs you"
+    count > 1 -> "Attention, $count need you"
+    unseen -> "Attention, new updates"
+    else -> "Attention"
 }
