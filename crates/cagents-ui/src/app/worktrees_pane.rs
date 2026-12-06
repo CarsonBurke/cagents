@@ -3,7 +3,7 @@
 //! the sidebar's own handlers.
 use super::worktree_ui::{ResolveRoot, card_directory};
 use super::*;
-use crate::model::{ProjectId, WorktreeId};
+use crate::model::{ChannelId, ProjectId, WorktreeId};
 use crate::worktrees_ui::{Action, Agent, AgentChannel, AgentState, Agents, Effect};
 
 impl Cagents {
@@ -100,12 +100,53 @@ impl Cagents {
         if !self.worktrees_pane_open() {
             return;
         }
+        let channels = self.worktree_channels();
         let mut state = std::mem::take(&mut self.worktrees_ui);
-        state.retitle(|card| {
-            self.card_state(card)
-                .map(|card| self.card_display_title(card).to_owned())
-        });
+        state.retitle(
+            |card| {
+                self.card_state(card)
+                    .map(|card| self.card_display_title(card).to_owned())
+            },
+            |channel| {
+                channels
+                    .get(&channel)
+                    .map(|listed| (listed.title.clone(), listed.placeholder))
+            },
+        );
         self.worktrees_ui = state;
+    }
+
+    /// Every channel as the view names it: by the title the sidebar shows,
+    /// with whether that title is only a stand-in.
+    fn worktree_channels(&self) -> HashMap<ChannelId, AgentChannel> {
+        let titles = self
+            .sidebar_model
+            .projects
+            .iter()
+            .flat_map(|project| &project.channels)
+            .map(|channel| (channel.id, channel.title.as_str()))
+            .collect::<HashMap<_, _>>();
+        self.durable
+            .channels
+            .iter()
+            .map(|channel| {
+                let title = titles
+                    .get(&channel.id)
+                    .copied()
+                    .unwrap_or(channel.title.as_str());
+                let placeholder = channel.title_source != crate::model::ChannelTitleSource::Manual
+                    && crate::chat::PLACEHOLDER_TITLES.contains(&title);
+                (
+                    channel.id,
+                    AgentChannel {
+                        id: channel.id,
+                        title: title.to_owned(),
+                        ordinal: channel.ordinal,
+                        placeholder,
+                    },
+                )
+            })
+            .collect()
     }
 
     /// Every open chat and terminal, under each checkout row its directory is
@@ -121,13 +162,7 @@ impl Cagents {
                 channels.entry(*card).or_insert(channel.id);
             }
         }
-        let titles = self
-            .sidebar_model
-            .projects
-            .iter()
-            .flat_map(|project| &project.channels)
-            .map(|channel| (channel.id, channel.title.as_str()))
-            .collect::<HashMap<_, _>>();
+        let listed = self.worktree_channels();
         let last_used = self
             .tab_history
             .recent()
@@ -136,7 +171,7 @@ impl Cagents {
             .map(|(rank, card)| (*card, rank))
             .collect::<HashMap<_, _>>();
         let mut agents = Agents::new();
-        for (opened, card) in self
+        for (position, card) in self
             .durable
             .cards
             .iter()
@@ -202,15 +237,12 @@ impl Cagents {
                 title: self.card_display_title(card).to_owned(),
                 provider,
                 state,
-                channel: channels.get(&card.id).map(|channel| AgentChannel {
-                    id: *channel,
-                    title: titles
-                        .get(channel)
-                        .map(|title| (*title).to_owned())
-                        .unwrap_or_default(),
-                }),
+                channel: channels
+                    .get(&card.id)
+                    .and_then(|channel| listed.get(channel))
+                    .cloned(),
                 last_used: last_used.get(&card.id).copied(),
-                opened,
+                position,
             };
             for row in rows {
                 agents.entry(*row).or_default().push(agent.clone());
@@ -223,7 +255,7 @@ impl Cagents {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{ChannelId, ProjectChannel};
+    use crate::model::ProjectChannel;
     use crate::repository::RepositoryId;
     use crate::sidebar::{SidebarProject, SidebarWorktree};
 

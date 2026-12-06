@@ -17,6 +17,10 @@ from .determinism import EPOCH, Streams
 
 DAY = 86400
 UTILITY = ("settings", "accounts", "automations", "work")
+TITLE_SOURCES = {"Prompt": 6, "Provider": 2, "Manual": 2}
+LONG_PATH_PARENT = "a-very-deeply-nested-directory-that-someone-cloned-into-for-a-client-engagement"
+
+
 def channel_title(prompt):
     """A channel's title from its first prompt, cut as the app cuts it:
     at a word, near 80 characters, with an ellipsis."""
@@ -25,10 +29,6 @@ def channel_title(prompt):
     cut = prompt[:79]
     end = cut.rfind(" ")
     return (cut[:end] if end > len(cut) // 2 else cut).rstrip() + "…"
-
-
-TITLE_SOURCES = {"Prompt": 6, "Provider": 2, "Manual": 2}
-LONG_PATH_PARENT = "a-very-deeply-nested-directory-that-someone-cloned-into-for-a-client-engagement"
 
 
 class Planner:

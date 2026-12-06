@@ -112,14 +112,21 @@ pub struct Agent {
     /// How recently the user was in the pane, most recent first, or `None`
     /// for a pane they have not been in.
     pub last_used: Option<usize>,
-    /// When the window opened the pane, among its panes: later is larger.
-    pub opened: usize,
+    /// The pane's place among the window's tabs.
+    pub position: usize,
 }
 
+/// The channel holding a pane, as the sidebar lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentChannel {
     pub id: ChannelId,
     pub title: String,
+    /// The rank the registry gave the channel when it was created: a newer
+    /// channel's is larger.
+    pub ordinal: u32,
+    /// Whether the title is only the stand-in given a conversation whose
+    /// first prompt had nothing to name it by, such as "Conversation".
+    pub placeholder: bool,
 }
 
 /// The open panes working in each checkout, by project and worktree.
@@ -134,6 +141,14 @@ const SHOWN_ACTIVE_SESSIONS: usize = 12;
 /// A session's width, the same for every one so titles cut at the same
 /// length and the list reads as columns.
 const SESSION_WIDTH: f32 = 248.0;
+
+/// A checkout's control that shows its other sessions or folds them, which
+/// is the same control either way for the keyboard.
+fn disclosure_id(row: (ProjectId, WorktreeId)) -> widget::Id {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    row.hash(&mut hasher);
+    widget::Id::new(format!("worktrees.{:016x}.sessions", hasher.finish()))
+}
 
 /// What a checkout lists: a channel's panes in it, as the sidebar lists that
 /// channel, or a pane of no channel.
@@ -150,12 +165,14 @@ struct Session {
 }
 
 /// Where a pane sorts among a checkout's: what needs the user, then what is
-/// running, then what they were in most recently, then what opened last.
+/// running, then what they were in most recently, then the newest channels,
+/// then panes of no channel in tab order.
 fn agent_order(agent: &Agent) -> impl Ord {
     (
         agent.state.rank(),
         agent.last_used.unwrap_or(usize::MAX),
-        std::cmp::Reverse(agent.opened),
+        std::cmp::Reverse(agent.channel.as_ref().map(|channel| channel.ordinal)),
+        agent.position,
         agent.card,
     )
 }
@@ -171,17 +188,28 @@ fn sessions(agents: &[Agent]) -> Vec<Session> {
     for agent in sorted {
         if let Some(channel) = &agent.channel {
             if let Some(&index) = channels.get(&channel.id) {
-                sessions[index].panes += 1;
+                let session = &mut sessions[index];
+                session.panes += 1;
+                // A channel named only by a stand-in is better named by a
+                // pane of it that has a title of its own.
+                if channel.placeholder && session.title == channel.title.trim() {
+                    session.title.clone_from(&agent.title);
+                }
                 continue;
             }
             channels.insert(channel.id, sessions.len());
         }
-        let title = agent
-            .channel
-            .as_ref()
-            .map(|channel| channel.title.trim())
-            .filter(|title| !title.is_empty())
-            .unwrap_or(agent.title.as_str());
+        // Named as the sidebar names the channel, unless the channel has no
+        // name, or only a stand-in the pane's own title betters.
+        let title = match &agent.channel {
+            Some(channel)
+                if !channel.title.trim().is_empty()
+                    && !(channel.placeholder && !agent.title.is_empty()) =>
+            {
+                channel.title.trim()
+            }
+            _ => agent.title.as_str(),
+        };
         sessions.push(Session {
             lead: agent.card,
             title: title.to_owned(),
@@ -411,9 +439,14 @@ impl State {
         }
     }
 
-    /// Renames the listed panes whose titles changed since they were
-    /// listed, without deriving who works where again.
-    pub fn retitle(&mut self, mut title: impl FnMut(CardId) -> Option<String>) {
+    /// Renames the listed panes and channels whose titles changed since they
+    /// were listed, without deriving who works where again. `channel` gives
+    /// a channel's title and whether it is only a stand-in.
+    pub fn retitle(
+        &mut self,
+        mut title: impl FnMut(CardId) -> Option<String>,
+        mut channel: impl FnMut(ChannelId) -> Option<(String, bool)>,
+    ) {
         for (row, agents) in &mut self.agents {
             let mut renamed = false;
             for agent in agents.iter_mut() {
@@ -421,6 +454,14 @@ impl State {
                     && title != agent.title
                 {
                     agent.title = title;
+                    renamed = true;
+                }
+                if let Some(listed) = agent.channel.as_mut()
+                    && let Some((title, placeholder)) = channel(listed.id)
+                    && (title != listed.title || placeholder != listed.placeholder)
+                {
+                    listed.title = title;
+                    listed.placeholder = placeholder;
                     renamed = true;
                 }
             }
@@ -462,7 +503,13 @@ impl State {
                 .iter()
                 .map(|(row, agents)| (*row, sessions(agents)))
                 .collect();
-            self.expanded.retain(|row| self.sessions.contains_key(row));
+            // A checkout that no longer folds forgets it was unfolded, so
+            // it folds again when it grows.
+            self.expanded.retain(|row| {
+                self.sessions
+                    .get(row)
+                    .is_some_and(|sessions| shown_sessions(sessions) < sessions.len())
+            });
             self.agents = agents;
         }
     }
@@ -552,7 +599,9 @@ impl State {
                 } else {
                     self.expanded.remove(&row);
                 }
-                None
+                // The control that replaces the pressed one keeps the
+                // keyboard.
+                Some(Effect::Focus(disclosure_id(row)))
             }
         }
     }
@@ -1582,21 +1631,28 @@ impl<'a> View<'a> {
         let hidden = &sessions[shown..];
         if expanded && shown > shown_sessions(sessions) {
             chips.push(self.disclosure(
+                row,
                 "Show fewer".to_owned(),
                 format!("Show fewer sessions in {place}"),
-                Action::ShowAllSessions { row, all: false },
+                false,
             ));
         } else if !hidden.is_empty() {
             let mut name = format!("Show all {} sessions in {place}", sessions.len());
-            let idle = hidden.iter().filter(|s| !s.state.active()).count();
-            if idle < hidden.len() {
-                name.push_str(&format!(", {} more working", hidden.len() - idle));
+            let waiting = hidden
+                .iter()
+                .filter(|s| matches!(s.state, AgentState::Waiting(_)))
+                .count();
+            let running = hidden
+                .iter()
+                .filter(|s| matches!(s.state, AgentState::Working | AgentState::Starting))
+                .count();
+            if waiting > 0 {
+                name.push_str(&format!(", {waiting} more waiting for you"));
             }
-            chips.push(self.disclosure(
-                format!("{} more", hidden.len()),
-                name,
-                Action::ShowAllSessions { row, all: true },
-            ));
+            if running > 0 {
+                name.push_str(&format!(", {running} more working"));
+            }
+            chips.push(self.disclosure(row, format!("{} more", hidden.len()), name, true));
         }
         Some(
             widget::row::with_children(chips)
@@ -1608,16 +1664,23 @@ impl<'a> View<'a> {
     }
 
     /// The control that lists a checkout's other sessions, or folds them.
-    fn disclosure(&self, label: String, name: String, action: Action) -> Element<'a, Action> {
+    fn disclosure(
+        &self,
+        row: (ProjectId, WorktreeId),
+        label: String,
+        name: String,
+        all: bool,
+    ) -> Element<'a, Action> {
         let button = widget::button::custom(
             design::caption(label)
                 .class(cosmic::theme::Text::Custom(design::muted_text))
                 .wrapping(iced::widget::text::Wrapping::None),
         )
         .name(name.clone())
+        .id(disclosure_id(row))
         .class(crate::ui_controls::control_style(false, None))
         .padding([space::XXS, space::XS])
-        .on_press_maybe(self.gated(action));
+        .on_press_maybe(self.gated(Action::ShowAllSessions { row, all }));
         crate::interaction::tooltip(button, name)
     }
 
@@ -1639,7 +1702,7 @@ impl<'a> View<'a> {
         };
         let mut description = format!("{}, {}", session.title, session.state.label());
         if session.panes > 1 {
-            description.push_str(&format!(", {} panes in this channel", session.panes));
+            description.push_str(&format!(", {} panes here", session.panes));
         }
         let mut content = vec![
             glyph,
@@ -1651,7 +1714,7 @@ impl<'a> View<'a> {
         ];
         if session.panes > 1 {
             content.push(
-                design::caption(session.panes.to_string())
+                design::caption(format!("×{}", session.panes))
                     .class(cosmic::theme::Text::Custom(design::muted_text))
                     .wrapping(iced::widget::text::Wrapping::None)
                     .into(),
@@ -1665,9 +1728,13 @@ impl<'a> View<'a> {
         .name(format!("Go to {description}"))
         .class(crate::ui_controls::control_style(false, None))
         .padding([space::XXS, space::XS])
-        .width(Length::Fixed(SESSION_WIDTH))
+        .width(Length::Fill)
         .on_press_maybe(self.gated(Action::FocusPane(session.lead)));
-        crate::interaction::tooltip(button, description)
+        // As wide as the others, or as the pane when it is narrower.
+        widget::container(crate::interaction::tooltip(button, description))
+            .width(Length::Fill)
+            .max_width(SESSION_WIDTH)
+            .into()
     }
 
     fn worktree_menu(
@@ -2214,7 +2281,7 @@ mod tests {
         );
     }
 
-    fn pane(title: &str, state: AgentState, opened: usize) -> Agent {
+    fn pane(title: &str, state: AgentState, position: usize) -> Agent {
         Agent {
             card: CardId::new(),
             title: title.into(),
@@ -2222,7 +2289,7 @@ mod tests {
             state,
             channel: None,
             last_used: None,
-            opened,
+            position,
         }
     }
 
@@ -2230,9 +2297,23 @@ mod tests {
         sessions.iter().map(|s| s.title.as_str()).collect()
     }
 
+    fn channel(title: &str, ordinal: u32) -> AgentChannel {
+        AgentChannel {
+            id: ChannelId::new(),
+            title: title.into(),
+            ordinal,
+            placeholder: false,
+        }
+    }
+
+    fn in_channel(mut agent: Agent, channel: &AgentChannel) -> Agent {
+        agent.channel = Some(channel.clone());
+        agent
+    }
+
     /// What needs the user leads, then what is running, then what they were
-    /// in most recently, then what opened last, whatever order the window
-    /// holds the panes in.
+    /// in most recently, then the newest channels, then panes of no channel
+    /// in tab order, whatever order the window holds the panes in.
     #[test]
     fn a_checkout_lists_what_needs_the_user_then_what_they_used_last() {
         let mut used = pane("used", AgentState::Idle, 0);
@@ -2240,12 +2321,13 @@ mod tests {
         let mut just_used = pane("just used", AgentState::Idle, 1);
         just_used.last_used = Some(0);
         let agents = vec![
-            pane("old", AgentState::Idle, 2),
+            in_channel(pane("", AgentState::Idle, 2), &channel("old", 1)),
             used,
             pane("shell", AgentState::Shell, 9),
             pane("working", AgentState::Working, 3),
             just_used,
-            pane("new", AgentState::Idle, 8),
+            pane("tab", AgentState::Idle, 7),
+            in_channel(pane("", AgentState::Idle, 8), &channel("new", 5)),
             pane("asks", AgentState::Waiting(AttentionState::Approval), 4),
             pane("starting", AgentState::Starting, 5),
         ];
@@ -2260,6 +2342,7 @@ mod tests {
                 "used",
                 "new",
                 "old",
+                "tab",
                 "shell"
             ]
         );
@@ -2277,10 +2360,7 @@ mod tests {
     /// twice; the session goes to the pane that most needs the user.
     #[test]
     fn a_channels_panes_in_a_checkout_are_one_session() {
-        let channel = AgentChannel {
-            id: ChannelId::new(),
-            title: "Fix the login race…".into(),
-        };
+        let channel = channel("Fix the login race…", 0);
         let mut first = pane("Fix the login race…", AgentState::Idle, 0);
         first.channel = Some(channel.clone());
         let mut second = pane("Fix the login race…", AgentState::Working, 1);
@@ -2289,16 +2369,58 @@ mod tests {
         untitled.channel = Some(AgentChannel {
             id: ChannelId::new(),
             title: String::new(),
+            ordinal: 0,
+            placeholder: false,
         });
         let alone = pane("Fix the login race…", AgentState::Idle, 3);
         let listed = sessions(&[first, second.clone(), untitled, alone.clone()]);
         assert_eq!(
             titles(&listed),
-            ["Fix the login race…", "Fix the login race…", "Claude chat"]
+            ["Fix the login race…", "Claude chat", "Fix the login race…"]
         );
         assert_eq!((listed[0].lead, listed[0].panes), (second.card, 2));
         assert_eq!(listed[0].state, AgentState::Working);
-        assert_eq!((listed[1].lead, listed[1].panes), (alone.card, 1));
+        assert_eq!((listed[2].lead, listed[2].panes), (alone.card, 1));
+    }
+
+    /// A channel named only by a stand-in such as "Conversation" is named by
+    /// a pane of it that has a title of its own, and otherwise keeps it.
+    #[test]
+    fn a_placeholder_channel_is_named_by_its_panes_own_title() {
+        let mut stand_in = channel("Conversation", 0);
+        stand_in.placeholder = true;
+        let borrowed = in_channel(pane("Conversation", AgentState::Idle, 0), &stand_in);
+        let titled = in_channel(
+            pane("Review the retry budget", AgentState::Idle, 1),
+            &stand_in,
+        );
+        assert_eq!(
+            titles(&sessions(&[borrowed.clone(), titled])),
+            ["Review the retry budget"]
+        );
+        assert_eq!(titles(&sessions(&[borrowed])), ["Conversation"]);
+    }
+
+    /// A channel renamed in a projection that moved only titles is renamed
+    /// where it is listed.
+    #[test]
+    fn a_renamed_channel_is_renamed_where_it_is_listed() {
+        let listed = channel("", 0);
+        let row = (ProjectId::new(), WorktreeId::new());
+        let mut state = State::default();
+        state.set_agents(Agents::from([(
+            row,
+            vec![in_channel(
+                pane("Claude chat", AgentState::Idle, 0),
+                &listed,
+            )],
+        )]));
+        assert_eq!(titles(&state.sessions[&row]), ["Claude chat"]);
+        state.retitle(
+            |_| None,
+            |channel| (channel == listed.id).then(|| ("Fix the flaky test".into(), false)),
+        );
+        assert_eq!(titles(&state.sessions[&row]), ["Fix the flaky test"]);
     }
 
     /// A checkout lists a few sessions, or every active one up to a bound,
@@ -2358,17 +2480,17 @@ mod tests {
                 .any(|name| name == "Show all 40 sessions in main"),
             "{folded:?}"
         );
-        // The newest pane leads.
+        // In tab order, as none is in a channel or was used.
         assert!(
-            folded.iter().any(|n| n == "Go to session 39, idle"),
+            folded.iter().any(|n| n == "Go to session 0, idle"),
             "{folded:?}"
         );
 
-        assert!(
-            state
-                .update(Action::ShowAllSessions { row, all: true })
-                .is_none()
-        );
+        // The control that replaces the pressed one keeps the keyboard.
+        assert!(matches!(
+            state.update(Action::ShowAllSessions { row, all: true }),
+            Some(Effect::Focus(id)) if id == disclosure_id(row)
+        ));
         let all = shown(&state);
         assert_eq!(sessions(&all), 40);
         assert!(all.iter().any(|name| name == "Show fewer sessions in main"));
@@ -2391,10 +2513,13 @@ mod tests {
                 state: AgentState::Idle,
                 channel: None,
                 last_used: None,
-                opened: 0,
+                position: 0,
             }],
         )]));
-        state.retitle(|listed| (listed == card).then(|| "Fix the flaky test".to_owned()));
+        state.retitle(
+            |listed| (listed == card).then(|| "Fix the flaky test".to_owned()),
+            |_| None,
+        );
         assert_eq!(state.agents()[&row][0].title, "Fix the flaky test");
     }
 
@@ -2407,7 +2532,7 @@ mod tests {
             state: AgentState::Shell,
             channel: None,
             last_used: None,
-            opened: 0,
+            position: 0,
         };
         let (older, newer, unlisted) = (CardId::new(), CardId::new(), CardId::new());
         let (main, feature) = (
@@ -2556,7 +2681,7 @@ mod tests {
                 state: AgentState::Shell,
                 channel: None,
                 last_used: None,
-                opened: 0,
+                position: 0,
             }],
         )]));
         let view = View {
