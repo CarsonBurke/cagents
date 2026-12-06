@@ -16650,8 +16650,8 @@ fn share_close_source(app: &mut Cagents, card: CardId) -> crate::workspace_model
 /// and what reopening it restores, keep what was confirmed. That holds for a
 /// first close, which takes the pane away at once, and for a close after a
 /// refusal, which waits on its pane for the daemon.
-/// Makes a shared channel the active one, for the panes opened next.
-fn active_shared_channel(app: &mut Cagents) -> crate::model::ChannelId {
+/// Places an existing conversation in the channel its shared view will publish.
+fn active_shared_channel(app: &mut Cagents, card: CardId) -> crate::model::ChannelId {
     let channel = crate::model::ChannelId::new();
     let durable = Arc::make_mut(&mut app.durable);
     durable.channels.push(crate::model::ProjectChannel {
@@ -16661,15 +16661,11 @@ fn active_shared_channel(app: &mut Cagents) -> crate::model::ChannelId {
         title_source: Default::default(),
         ordinal: 1,
         shared: true,
-        cards: vec![],
-        focused: None,
+        cards: vec![card],
+        focused: Some(card),
         checkout: None,
     });
     durable.active_channel = Some(channel);
-    // The chat starts before the registry comes online in
-    // `show_in_channel_view`, so its first message does not wait for this
-    // channel to load.
-    app.shared_views.registry_unavailable = true;
     channel
 }
 
@@ -16780,8 +16776,8 @@ fn a_chat_close_removes_the_pane_its_view_holds_and_keeps_its_confirmed_identity
     use crate::workspace_model::{ModelEdit, views::Change};
     for held in [false, true] {
         let mut app = crate::app::tests::context_inspector_test_app(false);
-        let channel = active_shared_channel(&mut app);
         let card = live_chat(&mut app, Some(KNOWN_THREAD));
+        let channel = active_shared_channel(&mut app, card);
         let confirmed = app.chat_return_session(card).unwrap();
         assert!(confirmed.launch.session_id.is_some());
         // The provider confirmed its conversation after the pane was saved.
@@ -16850,8 +16846,8 @@ fn a_chat_close_removes_the_pane_its_view_holds_and_keeps_its_confirmed_identity
 fn a_stop_leaves_a_returned_pane_another_window_gave_a_new_conversation() {
     for refused in [false, true] {
         let mut app = crate::app::tests::context_inspector_test_app(false);
-        let channel = active_shared_channel(&mut app);
         let card = live_chat(&mut app, Some(KNOWN_THREAD));
+        let channel = active_shared_channel(&mut app, card);
         let original = show_in_channel_view(&mut app, channel, card);
         drop(app.update(Message::CloseCard(card)));
         let target = app
@@ -16902,8 +16898,8 @@ fn a_stop_leaves_a_returned_pane_another_window_gave_a_new_conversation() {
 #[test]
 fn a_pane_a_view_brings_back_after_its_stop_goes_once_it_is_placed() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
-    let channel = active_shared_channel(&mut app);
     let card = live_chat(&mut app, Some(KNOWN_THREAD));
+    let channel = active_shared_channel(&mut app, card);
     show_in_channel_view(&mut app, channel, card);
     drop(app.update(Message::CloseCard(card)));
     let target = app.background_close_for_test(card).unwrap();
@@ -16946,8 +16942,8 @@ fn a_pane_a_view_brings_back_after_its_stop_goes_once_it_is_placed() {
 #[test]
 fn a_pane_given_a_new_conversation_after_its_stop_stays_when_it_comes_back() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
-    let channel = active_shared_channel(&mut app);
     let card = live_chat(&mut app, Some(KNOWN_THREAD));
+    let channel = active_shared_channel(&mut app, card);
     let original = show_in_channel_view(&mut app, channel, card);
     drop(app.update(Message::CloseCard(card)));
     let target = app.background_close_for_test(card).unwrap();
@@ -16983,8 +16979,8 @@ fn a_pane_given_a_new_conversation_after_its_stop_stays_when_it_comes_back() {
 #[test]
 fn a_refused_close_back_under_a_successor_identity_keeps_its_refusal() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
-    let channel = active_shared_channel(&mut app);
     let card = live_chat(&mut app, Some(KNOWN_THREAD));
+    let channel = active_shared_channel(&mut app, card);
     let original = show_in_channel_view(&mut app, channel, card);
     drop(app.update(Message::CloseCard(card)));
     let target = app.background_close_for_test(card).unwrap();
@@ -17027,8 +17023,8 @@ fn a_refused_close_back_under_a_successor_identity_keeps_its_refusal() {
 #[test]
 fn a_shared_pane_admitted_while_its_stop_is_asked_again_waits_for_it() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
-    let channel = active_shared_channel(&mut app);
     let card = live_chat(&mut app, Some(KNOWN_THREAD));
+    let channel = active_shared_channel(&mut app, card);
     let session = app.chat_return_session(card).unwrap();
     let original = show_in_channel_view(&mut app, channel, card);
     let open = app.persistent_workspace();
@@ -19701,6 +19697,12 @@ fn a_channel_closes_when_its_last_pane_does() {
         let channel = crate::model::ChannelId::new();
         let project = ProjectId::new();
         let repository = PathBuf::from(FIXTURE_DIRECTORY);
+        app.active_workspace = Some(repository.clone());
+        let chat = match chat_state {
+            0 => starting_chat(&mut app).0,
+            1 => failed_chat(&mut app),
+            _ => live_chat(&mut app, Some("thread")),
+        };
         app.sidebar_model.projects.push(SidebarProject::new(
             project,
             RepositoryId::new(),
@@ -19717,21 +19719,11 @@ fn a_channel_closes_when_its_last_pane_does() {
             title: String::new(),
             ordinal: 4,
             shared: true,
-            cards: vec![terminal],
-            focused: Some(terminal),
+            cards: vec![terminal, chat],
+            focused: Some(chat),
             checkout: None,
         });
         durable.active_channel = Some(channel);
-        // Already in the chat's directory, so starting it changes no scope.
-        app.active_workspace = Some(PathBuf::from(FIXTURE_DIRECTORY));
-        // The chat starts before the registry below comes online, so its
-        // first message does not wait for this channel to load.
-        app.shared_views.registry_unavailable = true;
-        let chat = match chat_state {
-            0 => starting_chat(&mut app).0,
-            1 => failed_chat(&mut app),
-            _ => live_chat(&mut app, Some("thread")),
-        };
         // A confirmed canonical Home, rather than an unregistered local
         // channel: only its authoritative disappearance permits retirement.
         let home = crate::workspace_model::ChannelIncarnation {
@@ -20297,8 +20289,8 @@ fn codex_return_keeps_its_source_when_provider_settings_change() {
     use crate::workspace_model::views::{Change, same_source_kind};
 
     let mut app = crate::app::tests::context_inspector_test_app(false);
-    let channel = active_shared_channel(&mut app);
     let card = live_chat(&mut app, Some(KNOWN_THREAD));
+    let channel = active_shared_channel(&mut app, card);
     let original = show_in_channel_view(&mut app, channel, card);
     let CardKind::Chat(session) = &original.kind else {
         unreachable!()
@@ -20461,6 +20453,8 @@ fn a_codex_chat_closed_during_its_daemon_return_closes_its_cli_too() {
 fn a_chat_replaced_by_its_provider_cli_keeps_its_channel() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let channel = crate::model::ChannelId::new();
+    app.active_workspace = Some(PathBuf::from(FIXTURE_DIRECTORY));
+    let card = failed_chat(&mut app);
     let durable = Arc::make_mut(&mut app.durable);
     durable.channels.push(crate::model::ProjectChannel {
         title_source: Default::default(),
@@ -20469,15 +20463,13 @@ fn a_chat_replaced_by_its_provider_cli_keeps_its_channel() {
         title: String::new(),
         ordinal: 0,
         shared: false,
-        cards: Vec::new(),
-        focused: None,
+        cards: vec![card],
+        focused: Some(card),
         checkout: None,
     });
     durable.active_channel = Some(channel);
-    app.active_workspace = Some(PathBuf::from(FIXTURE_DIRECTORY));
-    // A daemon with no shared registry, so the channel stays this window's.
+    // A daemon with no shared registry, so the existing channel stays local.
     app.shared_views.registry_unavailable = true;
-    let card = failed_chat(&mut app);
     let members = |app: &Cagents| {
         app.durable
             .channels

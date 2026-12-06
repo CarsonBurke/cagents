@@ -157,6 +157,31 @@ pub(in crate::app) fn connected(model: WorkspaceModel) -> ModelUpdate {
     connected_with_closed(model, vec![])
 }
 
+pub(in crate::app) fn unavailable_registry() -> ModelUpdate {
+    let (mut client, server) = publisher_connection(|peer, proof| {
+        let request: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+        assert_eq!(request.request, ClientRequest::WatchWorkspaceModel);
+        publisher_reply(
+            peer,
+            proof,
+            request.request_id,
+            ServerMessage::Error(ProtocolError::new(
+                ProtocolErrorCode::Internal,
+                crate::workspace_model::REGISTRY_UNAVAILABLE,
+                false,
+            )),
+        );
+    });
+    let (updates, received) = async_channel::unbounded();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let watch = WorkspaceObservation::start(&mut client, &updates, Some(deadline), &mut None);
+    server.join().unwrap();
+    assert!(matches!(watch, Ok(None)));
+    received
+        .try_recv()
+        .expect("the observer reports the outage")
+}
+
 pub(in crate::app) fn connected_with_closed(
     model: WorkspaceModel,
     closed: Vec<CardId>,

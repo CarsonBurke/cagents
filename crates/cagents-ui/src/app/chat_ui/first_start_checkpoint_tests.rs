@@ -169,6 +169,93 @@ fn no_starter(app: &Cagents, card: CardId) {
 }
 
 #[test]
+fn an_unavailable_registry_returns_first_messages_and_keeps_their_saved_drafts() {
+    for (waiting_for_channel, reconnects_before_receipt) in
+        [(false, false), (false, true), (true, false)]
+    {
+        let (mut app, _directory, card, composer) = fixture();
+        let source = runtime(&app, card).session.clone();
+        let images = runtime(&app, card).attachments.clone();
+        if waiting_for_channel {
+            Arc::make_mut(&mut app.durable)
+                .channels
+                .push(crate::model::ProjectChannel {
+                    id: crate::model::ChannelId::new(),
+                    project_id: crate::model::ProjectId::new(),
+                    title: "Waiting channel".into(),
+                    title_source: Default::default(),
+                    ordinal: 1,
+                    shared: false,
+                    cards: vec![card],
+                    focused: Some(card),
+                    checkout: None,
+                });
+            app.workspace_model.identity = crate::workspace_model::NO_REGISTRY;
+        }
+        let connected_model = reconnects_before_receipt.then(|| {
+            let model = crate::workspace_model::WorkspaceModel {
+                identity: uuid::Uuid::new_v4(),
+                ..Default::default()
+            };
+            drop(app.apply_workspace_model_update(test_server::connected(model.clone())));
+            model
+        });
+        let (target, attempt, result) = checkpoint(app.start_chat_draft(composer));
+        assert!(result.is_ok(), "{result:?}");
+        if waiting_for_channel {
+            drop(app.draft_start_checkpointed(target, attempt, Ok(())));
+            assert!(app.first_send_held(card));
+        }
+
+        drop(app.update(Message::WorkspaceModelObserved(
+            test_server::unavailable_registry(),
+        )));
+        assert!(!app.chat_ui.draft_checkpoints.contains_key(&card));
+        if let Some(model) = connected_model {
+            drop(app.apply_workspace_model_update(test_server::connected(model)));
+            assert!(!app.shared_views.registry_unavailable);
+        }
+        if !waiting_for_channel {
+            drop(app.draft_start_checkpointed(target, attempt, Ok(())));
+        }
+        assert!(!app.first_send_held(card));
+        assert!(!app.chat_start_pending(card));
+        assert!(!app.chat_composer_read_only(card));
+        no_starter(&app, card);
+        assert_eq!(runtime(&app, card).session, source);
+        assert_eq!(
+            runtime(&app, card).composer.text(),
+            "First prompt remains local"
+        );
+        assert_eq!(runtime(&app, card).attachments, images);
+        assert_eq!(
+            runtime(&app, card).error.as_deref(),
+            Some(FIRST_SEND_WORKSPACE_UNAVAILABLE)
+        );
+
+        if !reconnects_before_receipt {
+            let retry = app.start_chat_draft(composer);
+            assert_eq!(retry.units(), 0);
+            assert!(!app.chat_ui.draft_checkpoints.contains_key(&card));
+            assert_eq!(
+                runtime(&app, card).composer_note(),
+                Some(FIRST_SEND_WORKSPACE_UNAVAILABLE)
+            );
+        }
+        let writer = app.session.as_ref().unwrap();
+        writer.flush(Duration::from_secs(5)).unwrap();
+        assert_eq!(stored(&app, card), source);
+        let saved = writer
+            .operation_store()
+            .load_workspace(app.durable.id, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.chat_drafts[&card], "First prompt remains local");
+        assert_eq!(saved.chat_draft_attachments[&card], images);
+    }
+}
+
+#[test]
 fn first_start_waits_for_real_identity_and_prompt_checkpoint_before_publishing_or_starting() {
     let (mut app, _directory, card, target) = fixture();
     let source = runtime(&app, card).session.clone();

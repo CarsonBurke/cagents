@@ -367,18 +367,32 @@ fn deleting_a_channel_whose_first_message_waits_deletes_it_and_starts_nothing() 
 }
 
 #[test]
-fn a_first_message_sent_while_connecting_starts_once_the_daemon_has_no_registry() {
+fn a_first_message_returned_during_an_outage_stays_unsent_after_reconnecting() {
     let mut window = connecting_window();
     let start = send(&mut window);
     assert_held(&window, start);
     drop(
         window
             .app
-            .apply_workspace_model_update(ModelUpdate::Unavailable(
-                "this daemon has no shared workspace".into(),
-            )),
+            .apply_workspace_model_update(test_server::unavailable_registry()),
     );
-    assert_started_once(&mut window);
+    assert!(!window.app.first_send_held(window.card));
+    assert!(window.app.chat_start_attempt(window.card).is_none());
+
+    let mut model = window.app.workspace_model.clone();
+    model.identity = uuid::Uuid::new_v4();
+    model.sequence += 1;
+    drop(
+        window
+            .app
+            .apply_workspace_model_update(test_server::connected(model)),
+    );
+    assert!(!window.app.shared_views.registry_unavailable);
+    assert!(window.app.chat_start_attempt(window.card).is_none());
+    assert_eq!(
+        window.app.chat_composer_text(window.card).as_deref(),
+        Some("first message")
+    );
 }
 
 #[test]
