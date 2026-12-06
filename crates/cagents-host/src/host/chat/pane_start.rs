@@ -2078,7 +2078,7 @@ for line in sys.stdin:
 
             let result = super::super::process(
                 &fixture.host,
-                1,
+                2,
                 ClientRequest::ChatPreparePaneResume {
                     origin: Box::new(origin.clone()),
                     source: stopped.clone(),
@@ -2138,7 +2138,14 @@ for line in sys.stdin:
             else {
                 panic!("the fresh draft should start while History runs independently");
             };
-            close_omp_fixture(&fixture.host, &started);
+            super::super::process(
+                &fixture.host,
+                1,
+                ClientRequest::ChatClose {
+                    chat_id: started.id,
+                },
+            )
+            .unwrap();
             close_omp_fixture(&fixture.host, &resumed);
         }
     }
