@@ -365,7 +365,7 @@ fn update_in(
     let root = fs_safety::Root::open(directory).map_err(UpdateError::Write)?;
     let lock = fs_safety::open_or_create_within(&root, LOCK_NAME.as_ref(), 0o600)
         .map_err(|error| UpdateError::Write(io::Error::other(error)))?;
-    secure_file::validate_and_privatize_open_file(&directory.join(LOCK_NAME), &lock)
+    secure_file::validate_private_open_file(&directory.join(LOCK_NAME), &lock)
         .map_err(UpdateError::Write)?;
     // The lock lives next to the file so it survives the atomic replacement.
     let _lock = instance::owned_file_lock(lock, libc::LOCK_EX).map_err(UpdateError::Write)?;
@@ -657,6 +657,29 @@ mod tests {
                 total: 64,
             }
         );
+    }
+
+    #[test]
+    fn an_update_refuses_a_multiply_linked_lock_without_changing_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("config");
+        crate::secure_file::prepare_private_directory(&directory).unwrap();
+        let target = temp.path().join("fixture-file");
+        std::fs::write(&target, "unrelated file").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::hard_link(&target, directory.join(LOCK_NAME)).unwrap();
+
+        assert!(matches!(
+            update_in(&directory, Some(12), None),
+            Err(UpdateError::Write(error)) if error.kind() == io::ErrorKind::PermissionDenied
+        ));
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert!(!directory.join(FILE_NAME).exists());
     }
 
     #[cfg(feature = "host")]
