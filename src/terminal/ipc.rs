@@ -500,7 +500,8 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// Every reply carrying a `Member` is already refused to the candidate line's
 /// CLI, so no older client decodes it.
 /// Version 283 adds exact pane ownership to an explicit shared chat resume.
-pub const PROTOCOL_VERSION: u16 = 283;
+/// Version 284 appends the device folder pages of `DIRECTORY_PAGE_PROTOCOL`.
+pub const PROTOCOL_VERSION: u16 = 284;
 pub const FILE_DOWNLOAD_PROTOCOL: u16 = 281;
 /// Version 284 appends the `ListPage` device operation and its
 /// `DirectoryPage` reply, which read a device folder a page at a time.
