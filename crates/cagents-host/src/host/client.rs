@@ -3043,18 +3043,6 @@ fn process_admitted_request(
                 false,
             ))
         }
-        ClientRequest::ReopenObservedProject {
-            repository,
-            name,
-            kind,
-            observed,
-        } => {
-            let receipt = super::workspace::reopen_observed_project(
-                host, client_id, repository, name, kind, observed,
-            )?;
-            crate::daemon::wake();
-            Ok((ServerResponse::WorkspaceEdit(receipt), Vec::new(), false))
-        }
         ClientRequest::ApplyWorkspaceEdit { edit } => {
             let receipt = super::workspace::edit_delta(host, client_id, edit)?;
             crate::daemon::wake();

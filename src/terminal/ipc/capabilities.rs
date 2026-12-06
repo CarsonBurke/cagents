@@ -14,15 +14,21 @@ const MAX_NAMES_BYTES: usize = 1024;
 pub enum Capability {
     WorkspaceSequence,
     WorkspaceSequenceNamed,
+    ReopenObservedProject,
 }
 
 impl Capability {
-    const ALL: &[Self] = &[Self::WorkspaceSequence, Self::WorkspaceSequenceNamed];
+    const ALL: &[Self] = &[
+        Self::WorkspaceSequence,
+        Self::WorkspaceSequenceNamed,
+        Self::ReopenObservedProject,
+    ];
 
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::WorkspaceSequence => "workspace.sequence.v1",
             Self::WorkspaceSequenceNamed => "workspace.sequence.named.v1",
+            Self::ReopenObservedProject => "workspace.project.reopen_observed.v1",
         }
     }
 
@@ -46,6 +52,10 @@ impl Capabilities {
                 .iter()
                 .fold(0, |bits, name| bits | name.bit()),
         )
+    }
+
+    pub fn only(capability: Capability) -> Self {
+        Self(capability.bit())
     }
 
     pub fn contains(self, capability: Capability) -> bool {

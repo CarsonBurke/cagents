@@ -6076,6 +6076,32 @@ fn a_queued_reopen_waits_for_its_registry_and_cannot_outlive_cancellation() {
 }
 
 #[test]
+fn a_guarded_project_reopen_sends_nothing_to_an_older_daemon() {
+    let (mut client, server) = publisher_connection(|peer, _| {
+        assert!(read_frame::<ClientEnvelope>(peer).unwrap().is_none());
+    });
+    let result = client.reopen_observed_project(
+        "/project".into(),
+        "Project".into(),
+        crate::model::ProjectKind::Git,
+        crate::workspace_model::ProjectCloseObservation {
+            registry: uuid::Uuid::new_v4(),
+            through: 7,
+        },
+    );
+    assert!(matches!(
+        result,
+        Err(crate::control::ControlError::Remote {
+            code: ProtocolErrorCode::InvalidRequest,
+            retryable: false,
+            ..
+        }),
+    ));
+    drop(client);
+    server.join().unwrap();
+}
+
+#[test]
 fn a_project_reopen_retries_with_only_the_close_the_picker_observed() {
     let (mut app, project, repository) = app_with_project();
     let mut initial = registry(Vec::new());
@@ -6113,26 +6139,24 @@ fn a_project_reopen_retries_with_only_the_close_the_picker_observed() {
     let mut mirror = Mirror::for_model(&app.workspace_model);
     for reply in [false, true] {
         let repository = repository.clone();
-        let (mut client, server) = publisher_connection(move |peer, proof| {
-            let request: ClientEnvelope = read_frame(peer).unwrap().unwrap();
-            assert!(
-                matches!(request.request, ClientRequest::ReopenObservedProject {
-                repository: key, observed: held, ..
-            } if key == repository && held == observed)
-            );
-            if reply {
-                publisher_reply(
-                    peer,
-                    proof,
-                    request.request_id,
-                    ServerMessage::Error(ProtocolError::new(
-                        ProtocolErrorCode::InvalidRequest,
-                        "The project closed again. Open it again.",
-                        false,
-                    )),
-                );
-            }
-        });
+        let (mut client, server) =
+            super::test_server::named_project_publisher(move |peer, proof| {
+                let (id, request) = super::test_server::read_observed_project_reopen(peer, proof);
+                assert_eq!(request.repository, repository);
+                assert_eq!(request.observed, observed);
+                if reply {
+                    publisher_reply(
+                        peer,
+                        proof,
+                        id,
+                        ServerMessage::Error(ProtocolError::new(
+                            ProtocolErrorCode::InvalidRequest,
+                            "The project closed again. Open it again.",
+                            false,
+                        )),
+                    );
+                }
+            });
         assert!(
             publish_with_mirror(&updates, &incoming, &mut pending, &mut client, &mut mirror)
                 .is_err()

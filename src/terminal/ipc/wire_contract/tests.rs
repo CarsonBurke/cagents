@@ -57,15 +57,6 @@ fn workspace_delta_requests_and_receipts_round_trip_as_framed_messages() {
             scope: scope.clone(),
         },
         ClientRequest::ApplyWorkspaceEdit { edit },
-        ClientRequest::ReopenObservedProject {
-            repository: "/project".into(),
-            name: "project".into(),
-            kind: crate::model::ProjectKind::Git,
-            observed: crate::workspace_model::ProjectCloseObservation {
-                registry: uuid::Uuid::new_v4(),
-                through: 7,
-            },
-        },
     ] {
         let mut frame = Vec::new();
         write_frame(

@@ -1166,22 +1166,18 @@ impl ControlClient {
         kind: crate::model::ProjectKind,
         observed: crate::workspace_model::ProjectCloseObservation,
     ) -> Result<crate::workspace_model::delta::EditReceipt, ControlError> {
-        if self.protocol() < crate::terminal::ipc::OBSERVED_PROJECT_REOPEN_PROTOCOL {
-            return Err(ControlError::Remote {
-                code: crate::terminal::ipc::ProtocolErrorCode::InvalidRequest,
-                message: "Update cagents before reopening this project.".into(),
-                retryable: false,
-            });
-        }
-        match self.request_strict(ClientRequest::ReopenObservedProject {
+        self.request_named(terminal::ipc::named::ReopenObservedProject {
             repository,
             name,
             kind,
             observed,
-        })? {
-            ServerResponse::WorkspaceEdit(receipt) => Ok(receipt),
-            response => Err(unexpected_response("a workspace edit receipt", &response)),
-        }
+        })?
+        .map(terminal::ipc::named::ReopenObservedProjectReply::into_receipt)
+        .ok_or_else(|| ControlError::Remote {
+            code: crate::terminal::ipc::ProtocolErrorCode::InvalidRequest,
+            message: "Update cagents before reopening this project.".into(),
+            retryable: false,
+        })
     }
 
     /// Commit an edit without reading or transporting unrelated model state.
