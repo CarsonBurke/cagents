@@ -2363,7 +2363,7 @@ impl Cagents {
         }
         // Includes a pane still being reopened for this conversation.
         if let Some(card) = self.existing_conversation_card(&entry.session, None) {
-            return self.reveal_conversation_card(card, &entry.session);
+            return self.reveal_resume_card(card, &entry.session);
         }
         let local_pending = self.chat_awaiting_admission(entry.card)
             && matches!(self.card_state(entry.card).map(|card| &card.kind),
@@ -2413,8 +2413,7 @@ impl Cagents {
             return None;
         }
         if let Some(card) = self.resume_existing_while_held(&entry.session) {
-            self.close_resume();
-            return Some(self.reveal_conversation_card(card, &entry.session));
+            return Some(self.reveal_resume_card(card, &entry.session));
         }
         if !self.resume_ui.open {
             self.refuse_workspace_write();
@@ -2441,8 +2440,22 @@ impl Cagents {
                 .is_some_and(|entry| self.resume_existing_while_held(&entry.session).is_some())
     }
 
+    fn reveal_resume_card(&mut self, card: CardId, session: &chat::Session) -> Task<Message> {
+        let (revealed, task) = self.reveal_conversation_card(card, session);
+        if revealed {
+            self.close_resume();
+        } else {
+            self.report_conversation_scope_refusal();
+        }
+        task
+    }
+
     /// Selects where the open `card` is and focuses it.
-    fn reveal_conversation_card(&mut self, card: CardId, session: &chat::Session) -> Task<Message> {
+    fn reveal_conversation_card(
+        &mut self,
+        card: CardId,
+        session: &chat::Session,
+    ) -> (bool, Task<Message>) {
         // The conversation is already open: going to it is navigation.
         let (selected, scope) = if let Some(channel) = self
             .durable
@@ -2467,15 +2480,16 @@ impl Cagents {
             self.navigate_to_worktree_checked(owner, false)
         };
         if !selected || !self.workspace.order().any(|id| id == card) {
-            self.report_conversation_scope_refusal();
-            return scope;
+            return (false, scope);
         }
-        self.close_resume();
-        Task::batch([
-            scope,
-            self.check_saved_reopened_queue_scope(card),
-            cosmic::task::message(Message::FocusCard(card)),
-        ])
+        (
+            true,
+            Task::batch([
+                scope,
+                self.check_saved_reopened_queue_scope(card),
+                cosmic::task::message(Message::FocusCard(card)),
+            ]),
+        )
     }
 
     /// Request attestation off the window thread. A changed pane or later
@@ -2972,7 +2986,7 @@ impl Cagents {
         }
         // Showing the other pane may leave this strip, which then can no
         // longer take this pane's close from its widget.
-        let reveal = self.reveal_conversation_card(existing, session);
+        let (_, reveal) = self.reveal_conversation_card(existing, session);
         let close = if self.workspace.order().any(|id| id == card) {
             self.close_card_unasked(card)
         } else {
