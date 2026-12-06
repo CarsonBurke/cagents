@@ -852,8 +852,9 @@ pub(super) fn apply_with_chat_source(
                                 Some(crate::model::CardKind::Chat(current)),
                             ) = (previous.as_ref(), current)
                         {
-                            let resumed = matches!(chat_source, Some(ChatSourceEdit::RetainedResume(started)) if current == started)
-                                && crate::chat::is_retained_resume_commit(previous, current)
+                            let resumed = matches!(chat_source,
+                                Some(ChatSourceEdit::RetainedResume { previous: captured, started })
+                                    if previous == captured && current == started)
                                 && super::pane_chat_starts::holds_current_allocation(
                                     transaction,
                                     pane.id,

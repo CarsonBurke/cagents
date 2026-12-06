@@ -251,6 +251,10 @@ fn edit_then_guarded<T, G>(
     let edit = edit
         .canonicalized()
         .map_err(|error| ProtocolError::new(ProtocolErrorCode::InvalidRequest, error, false))?;
+    // Classifying a named retained resume may read durable recovery records.
+    // Carry the checked pair into the transaction without repeating that read
+    // while holding the workspace writer or HostState.
+    let retained_resume = retained_resume_update(&edit);
     let writer = writer(host)?;
     // Always acquire this mutex outside HostState. Retain it through
     // publication so concurrent layout requests publish in commit order.
@@ -345,7 +349,7 @@ fn edit_then_guarded<T, G>(
             }
             Ok((Some((state, recovery)), None))
         })?
-    } else if let Some(successor) = retained_resume_update(&edit) {
+    } else if let Some((source, successor)) = retained_resume {
         apply_delta_guarded(&mut registry, &edit, Some(&serving), |seen, sql| {
             let extra = guard(seen, sql)?;
             if seen {
@@ -358,7 +362,10 @@ fn edit_then_guarded<T, G>(
                 .chats
                 .get(&successor.id)
                 .is_some_and(|record| record.current_session() == *successor)
-                .then_some(ChatSourceEdit::RetainedResume(successor));
+                .then_some(ChatSourceEdit::RetainedResume {
+                    previous: source,
+                    started: successor,
+                });
             Ok(((extra, source.is_some().then_some(state)), source))
         })?
     } else {
@@ -402,7 +409,9 @@ fn edit_then_guarded<T, G>(
     Ok((applied, then))
 }
 
-fn retained_resume_update(edit: &ModelEdit) -> Option<&crate::chat::Session> {
+fn retained_resume_update(
+    edit: &ModelEdit,
+) -> Option<(&crate::chat::Session, &crate::chat::Session)> {
     let ModelEdit::ChangeView {
         change: Change::Update { before, pane },
         ..
@@ -414,7 +423,7 @@ fn retained_resume_update(edit: &ModelEdit) -> Option<&crate::chat::Session> {
         return None;
     };
     (source.id != successor.id && crate::chat::is_retained_resume_commit(source, successor))
-        .then_some(successor)
+        .then_some((source, successor))
 }
 
 fn apply_title(

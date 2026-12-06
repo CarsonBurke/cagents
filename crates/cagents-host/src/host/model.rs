@@ -165,7 +165,10 @@ pub(crate) struct DeltaApplied {
 /// cannot establish which allocations belong to the same draft.
 pub(super) enum ChatSourceEdit<'a> {
     FirstSend,
-    RetainedResume(&'a crate::chat::Session),
+    RetainedResume {
+        previous: &'a crate::chat::Session,
+        started: &'a crate::chat::Session,
+    },
     Resume(&'a crate::chat::Session),
 }
 
