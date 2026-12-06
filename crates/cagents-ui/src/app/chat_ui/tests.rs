@@ -8012,6 +8012,31 @@ fn chat_selection_commands_open_exclusive_pickers_without_changing_the_draft() {
     assert!(!chat_runtime(&app, card).account_picker);
 }
 
+/// From a focused chat, `Ctrl+E` opens the account picker, and `Ctrl+A` is
+/// Select All alone: it opens nothing even when no field took it, as from an
+/// empty message.
+#[cfg(target_os = "linux")] // Linux's default chords
+#[test]
+fn ctrl_e_opens_the_account_picker_and_ctrl_a_only_selects() {
+    use crate::app::tests::KeyPress;
+    use keyboard::key::Code;
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.account_ui.add_managed_fixture(Provider::Codex, 22);
+    let card = draft_chat(&mut app);
+    assert!(chat_runtime(&app, card).composer.is_empty());
+    let press = |letter: &str, code| {
+        KeyPress::character(letter)
+            .code(code)
+            .modifiers(keyboard::Modifiers::CTRL)
+    };
+    drop(app.update(press("a", Code::KeyA).message(false)));
+    assert!(!chat_runtime(&app, card).account_picker);
+    // The workspace reserves the picker's chord, so the event arrives
+    // captured by it.
+    drop(app.update(press("e", Code::KeyE).message(true)));
+    assert!(chat_runtime(&app, card).account_picker);
+}
+
 /// A sole signed-in account has nothing to choose: its conversation shows
 /// its usage where the account would, but neither the account shortcut nor
 /// its command opens a picker.

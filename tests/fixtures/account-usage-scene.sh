@@ -116,10 +116,10 @@ for theme in ${THEMES:-light dark}; do
     sleep 3
     shot draft
 
-    # From the keyboard: the account shortcut on an empty message opens the
-    # composer's picker, and the arrow keys move through its rows.
+    # From the keyboard: the account shortcut opens the composer's picker,
+    # and the arrow keys move through its rows.
     "$ne" drive click "$(((260 + width) / 2)),814" >/dev/null
-    "$ne" drive key ctrl+a >/dev/null
+    "$ne" drive key ctrl+e >/dev/null
     await 'second@invalid' --timeout 10
     "$ne" drive key Down >/dev/null
     shot picker

@@ -5412,10 +5412,6 @@ impl Runtime {
                                 copy,
                             ]))
                         }
-                        // An empty message has nothing to select, so Select
-                        // All is left to the workspace, which opens the
-                        // account picker on the same chord.
-                        Some(text_editor::Binding::SelectAll) if self.composer.is_empty() => None,
                         binding => binding,
                     }
                 })
