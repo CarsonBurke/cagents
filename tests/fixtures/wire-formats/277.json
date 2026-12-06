@@ -9775,6 +9775,27 @@
               ]
             ]
           }
+        ],
+        [
+          "RecreateWorktree",
+          {
+            "Struct": [
+              [
+                "repository",
+                "Str"
+              ],
+              [
+                "path",
+                "Str"
+              ],
+              [
+                "branch",
+                {
+                  "Option": "Str"
+                }
+              ]
+            ]
+          }
         ]
       ]
     },

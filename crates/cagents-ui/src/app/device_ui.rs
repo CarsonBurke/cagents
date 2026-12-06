@@ -286,6 +286,11 @@ pub enum Action {
         generation: u64,
         result: Result<Reply, String>,
     },
+    /// The device's answer to a channel's Recreate of the worktree at `path`.
+    Recreated {
+        path: PathBuf,
+        result: Result<Reply, crate::device_service::Unanswered>,
+    },
     ImageLoaded {
         generation: u64,
         result: Result<iced::widget::image::Handle, String>,
@@ -426,6 +431,8 @@ pub(super) struct State {
     worktree_name: String,
     worktree_branch: String,
     worktree_source: Option<WorktreeSource>,
+    /// A channel's Recreate worktree that the device is carrying out.
+    recreating: Option<Recreating>,
     commit_message: String,
     commit_message_edited: bool,
     busy: bool,
@@ -654,6 +661,19 @@ impl Recreation {
     }
 }
 
+/// A channel's removed worktree that the device is checking out again, on
+/// its own branch where it was.
+#[derive(Clone)]
+struct Recreating {
+    project_id: ProjectId,
+    /// The branch the window last listed it on, else Git's record of it on
+    /// the device.
+    branch: Option<String>,
+    path: PathBuf,
+    /// The device made it; the project is being read again to show it.
+    reloading: bool,
+}
+
 /// Whether a device refused to create a worktree because its starting branch
 /// is gone, in the words `device_service` gives that refusal.
 fn starting_branch_gone(error: &str) -> bool {
@@ -733,6 +753,7 @@ impl Default for State {
             worktree_name: String::new(),
             worktree_branch: String::new(),
             worktree_source: None,
+            recreating: None,
             commit_message: String::new(),
             commit_message_edited: false,
             busy: false,
@@ -1044,6 +1065,7 @@ impl Cagents {
             return Task::none();
         }
         self.refresh_ui.projects.remove(&project_id);
+        self.device_project_reread(project_id);
         let Some(project) = self
             .sidebar_model
             .projects
@@ -1299,17 +1321,20 @@ impl Cagents {
     }
 
     /// Recreate for a device channel whose worktree is gone. Its disk and Git
-    /// are the device's, so nothing here reads this computer's: the branch
-    /// is the one the device last listed the worktree on. The device makes a
-    /// worktree only on a new branch, in its project's managed folder, so
-    /// this opens that dialog starting from the worktree's branch, else the
-    /// main checkout's, in a folder of the removed one's name. A managed
-    /// worktree is then made where it was, and its channel has it again.
+    /// are the device's, so the device checks the worktree's own branch out
+    /// again where it was, as a local window does: the branch the device last
+    /// listed the worktree on, else the one Git still records for it there.
     pub(super) fn recreate_device_worktree(
         &mut self,
         missing: channel_ui::missing_checkout::Missing,
     ) -> Task<Message> {
-        if self.device_ui.busy {
+        // One made a moment ago is still being read back.
+        let reading_back = self
+            .device_ui
+            .recreating
+            .as_ref()
+            .is_some_and(|recreating| self.recreating_device_worktree(&recreating.path));
+        if self.device_ui.busy || reading_back {
             self.status = Some(TransientNotice::warning(
                 "Wait for the current device operation to finish, then try again.",
             ));
@@ -1322,28 +1347,196 @@ impl Cagents {
         else {
             return Task::none();
         };
+        let operation = Operation::Git {
+            root: worktree_ui::project_main_checkout(project),
+            operation: GitOperation::RecreateWorktree {
+                repository: project.repository.clone(),
+                path: missing.path.clone(),
+                branch: missing.branch.clone(),
+            },
+        };
+        self.device_ui.recreating = Some(Recreating {
+            project_id: project.id,
+            branch: missing.branch,
+            path: missing.path,
+            reloading: false,
+        });
+        self.start_device_operation(operation, DirectoryRead::default())
+    }
+
+    /// Whether the device is recreating the worktree at `path`: asked to, or
+    /// made it and its project is being read again. A project closed since
+    /// is read no more, so its Recreate is over.
+    pub(super) fn recreating_device_worktree(&self, path: &Path) -> bool {
+        self.device_ui
+            .recreating
+            .as_ref()
+            .is_some_and(|recreating| {
+                recreating.path == path
+                    && (!recreating.reloading
+                        || self
+                            .repository_generations
+                            .contains_key(&recreating.project_id))
+            })
+    }
+
+    /// What the device made of a channel's Recreate worktree. One made is
+    /// still being recreated until the project's reload lists it, so the
+    /// channel doesn't offer Recreate again in between. A worktree the device
+    /// refused to check out where it was can still be made on a new branch
+    /// in the project's managed folder, so that dialog opens, saying why. A
+    /// device that didn't answer leaves Recreate to be tried again.
+    fn device_worktree_recreated(
+        &mut self,
+        mut recreating: Recreating,
+        result: Result<Reply, crate::device_service::Unanswered>,
+    ) -> Task<Message> {
+        use crate::device_service::Unanswered;
+        let name = recreating
+            .path
+            .file_name()
+            .map_or_else(
+                || recreating.path.to_string_lossy(),
+                |name| name.to_string_lossy(),
+            )
+            .into_owned();
+        let device = crate::device::selected().map(|device| device.name.as_str());
+        let error = match result {
+            Ok(Reply::WorktreeCreated { .. }) => {
+                self.status = Some(TransientNotice::success(match &recreating.branch {
+                    Some(branch) => format!("Recreated the {name} worktree on {branch}."),
+                    None => format!("Recreated the {name} worktree."),
+                }));
+                let Some(project) = self.sidebar_model.project(recreating.project_id) else {
+                    return Task::none();
+                };
+                let (repository, project_id) = (project.repository.clone(), project.id);
+                recreating.reloading = true;
+                self.device_ui.recreating = Some(recreating);
+                return self.repository_load_task(repository, Some(project_id), false);
+            }
+            Ok(_) => {
+                self.status = Some(TransientNotice::warning(format!(
+                    "{} gave an unexpected answer to recreating {name}. Try again.",
+                    device.unwrap_or("The device")
+                )));
+                return Task::none();
+            }
+            Err(Unanswered::Unreached(error)) => {
+                self.status = Some(TransientNotice::warning(format!(
+                    "Couldn't recreate {name}: {}",
+                    error.trim()
+                )));
+                return Task::none();
+            }
+            Err(Unanswered::Outdated(notice)) => {
+                // It says to update the device, or make it on a new branch.
+                let own = recreating.branch.clone();
+                return self.offer_new_branch_recreation(recreating, own, None, None, notice);
+            }
+            Err(Unanswered::Refused(error)) => error,
+        };
+        let device_name = device.unwrap_or("the device");
+        // Why it can't be made where it was; the branch the new one starts
+        // from when the worktree's own is still there; and the name it
+        // begins with when that is gone.
+        let asked = recreating.branch.as_deref().unwrap_or_default();
+        let (reason, own, prefill) =
+            if let Some(gone) = crate::device_service::recreated_branch_gone(&error) {
+                (
+                    format!("{name}'s branch {gone} no longer exists on {device_name}."),
+                    None,
+                    Some(gone.to_owned()),
+                )
+            } else if error == crate::device_service::RECREATED_BRANCH_UNKNOWN {
+                (
+                    format!("{device_name} no longer records which branch {name} was on."),
+                    None,
+                    None,
+                )
+            } else {
+                // A branch Git records the worktree on, other than the one
+                // this window knew, is the one to start from.
+                let own = crate::device_service::recreated_branch_recorded(&error, asked)
+                    .map(str::to_owned)
+                    .or_else(|| recreating.branch.clone());
+                (
+                    format!(
+                        "{device_name} couldn't recreate {name} where it was: {}",
+                        error.trim()
+                    ),
+                    own,
+                    None,
+                )
+            };
+        let notice = format!("{reason} Make it on a new branch below.");
+        self.offer_new_branch_recreation(recreating, own, prefill, Some(reason), notice)
+    }
+
+    /// Ends a Recreate whose worktree the device made, now that `project_id`
+    /// has been read again, whether or not the read reached the device.
+    fn device_project_reread(&mut self, project_id: ProjectId) {
+        if self
+            .device_ui
+            .recreating
+            .as_ref()
+            .is_some_and(|recreating| recreating.reloading && recreating.project_id == project_id)
+        {
+            self.device_ui.recreating = None;
+        }
+    }
+
+    /// The device's new-branch worktree dialog for a removed worktree, in a
+    /// folder of its name, starting from its own branch `own` when that is
+    /// still there, else the main checkout's. A gone branch's name,
+    /// `prefill` or else the one the window knew, is the new branch's to
+    /// begin with. `notice` says why, in the dialog; `reason` says it when
+    /// there is no branch to start from and so no dialog.
+    fn offer_new_branch_recreation(
+        &mut self,
+        recreating: Recreating,
+        own: Option<String>,
+        prefill: Option<String>,
+        reason: Option<String>,
+        notice: String,
+    ) -> Task<Message> {
+        let Some(project) = self.sidebar_model.project(recreating.project_id) else {
+            return Task::none();
+        };
         let main = worktree_ui::project_main_checkout(project);
         let main_branch = project
             .worktrees
             .iter()
             .find(|worktree| worktree.path == main)
             .and_then(|worktree| worktree.branch.clone());
-        let (base, fallback) = match (missing.branch, main_branch) {
+        let (base, fallback) = match (own, main_branch) {
             (Some(own), main) => {
                 let fallback = main.filter(|main| *main != own);
                 (own, fallback)
             }
             (None, Some(main)) => (main, None),
             (None, None) => {
-                self.status = Some(TransientNotice::warning(
-                    "The project's main checkout isn't on a branch, so the worktree has none to \
-                     start from. Check out a branch there, then recreate it.",
-                ));
+                // Only reached without the worktree's own branch, which an
+                // outdated device's notice never lacks.
+                let lacking = "The project's main checkout isn't on a branch, so a new worktree \
+                               has none to start from.";
+                self.status = Some(TransientNotice::warning(match reason {
+                    Some(reason) => format!("{reason} {lacking}"),
+                    None => lacking.to_owned(),
+                }));
                 return Task::none();
             }
         };
+        let branch = if fallback.is_none() {
+            prefill
+                .or(recreating.branch)
+                .filter(|gone| *gone != base)
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         let recreation = Recreation {
-            path: missing.path,
+            path: recreating.path,
             fallback,
         };
         let source = WorktreeSource {
@@ -1351,11 +1544,13 @@ impl Cagents {
             repository: project.repository.clone(),
             main,
             base,
-            branch: String::new(),
+            branch,
             folder: recreation.name().into_owned(),
             recreates: Some(recreation),
         };
-        self.open_device_branch_worktree(source)
+        let focus = self.open_device_branch_worktree(source);
+        self.device_ui.notice = Some(notice);
+        focus
     }
 
     /// Shows device folder `path` in the device's files, which stand in for
@@ -1592,6 +1787,7 @@ impl Cagents {
             && !matches!(
                 &action,
                 Action::Loaded { .. }
+                    | Action::Recreated { .. }
                     | Action::ImageLoaded { .. }
                     | Action::Diff(_)
                     | Action::Path(_)
@@ -2140,6 +2336,27 @@ impl Cagents {
                     self.device_ui.path.clone().into()
                 },
             }),
+            Action::Recreated { path, result } => {
+                // Its own answer, whatever the dialog has shown since.
+                if matches!(
+                    &self.device_ui.pending,
+                    Some(Operation::Git {
+                        operation: GitOperation::RecreateWorktree { path: pending, .. },
+                        ..
+                    }) if *pending == path
+                ) {
+                    self.device_ui.busy = false;
+                    self.device_ui.pending = None;
+                }
+                return match self
+                    .device_ui
+                    .recreating
+                    .take_if(|recreating| recreating.path == path && !recreating.reloading)
+                {
+                    Some(recreating) => self.device_worktree_recreated(recreating, result),
+                    None => Task::none(),
+                };
+            }
             Action::Loaded { generation, result } => {
                 if generation != self.device_ui.generation || self.device_ui.image.is_some() {
                     return Task::none();
@@ -2437,7 +2654,8 @@ impl Cagents {
                 GitOperation::Worktrees
                 | GitOperation::CreateWorktree { .. }
                 | GitOperation::RemoveWorktree { .. } => Panel::Worktrees,
-                GitOperation::CreateWorktreeFromBranch { .. } => self.device_ui.panel,
+                GitOperation::CreateWorktreeFromBranch { .. }
+                | GitOperation::RecreateWorktree { .. } => self.device_ui.panel,
                 _ => Panel::Changes,
             };
         }
@@ -2447,16 +2665,41 @@ impl Cagents {
         self.device_ui.notice = None;
         let generation = self.device_ui.generation;
         let writing_file = matches!(operation, Operation::Write { .. });
-        let request = if matches!(
-            operation,
+        if let Operation::Git {
+            operation: GitOperation::RecreateWorktree { path, .. },
+            ..
+        } = &operation
+        {
+            // An older device couldn't decode it, so it isn't asked; and a
+            // refusal is told apart from the device going unanswered.
+            let path = path.clone();
+            return Task::perform(
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        crate::device_service::request_since(
+                            operation,
+                            crate::terminal_ipc::RECREATE_WORKTREE_PROTOCOL,
+                            crate::device_service::recreate_outdated,
+                        )
+                    })
+                    .await
+                    .unwrap_or_else(|error| {
+                        Err(crate::device_service::Unanswered::Unreached(
+                            error.to_string(),
+                        ))
+                    })
+                },
+                move |result| {
+                    cosmic::Action::App(Message::Device(Action::Recreated { path, result }))
+                },
+            );
+        }
+        let request: fn(Operation) -> Result<Reply, String> = match &operation {
             Operation::Git {
                 operation: GitOperation::CreateWorktreeFromBranch { .. },
                 ..
-            }
-        ) {
-            crate::device_service::request_for_reader
-        } else {
-            crate::device_service::request
+            } => crate::device_service::request_for_reader,
+            _ => crate::device_service::request,
         };
         let load = Task::perform(
             async move {
@@ -4880,9 +5123,10 @@ mod tests {
     }
 
     /// A device channel's removed worktree, and the folder of a Work row,
-    /// are on the device: Recreate takes the branch the device listed and
-    /// opens the device's worktree dialog, and Open folder browses the
-    /// device's files, with nothing read from or opened on this computer.
+    /// are on the device: Recreate has the device check the worktree's
+    /// branch out again where it was, else offers its new-branch dialog, and
+    /// Open folder browses the device's files, with nothing read from or
+    /// opened on this computer.
     #[test]
     fn device_recreate_and_open_folder_stay_on_the_device() {
         const CHILD: &str = "CAGENTS_TEST_DEVICE_RECREATE";
@@ -4962,17 +5206,244 @@ mod tests {
                 checkout: Some(linked.clone()),
             });
         app.refresh_sidebar_channels();
+        Arc::make_mut(&mut app.durable).active_channel = Some(channel);
         assert_eq!(app.missing_checkout(channel), None, "still listed");
+        // The banner's and the inspector's Recreate, by name, each with what
+        // it shows and whether it can be pressed.
+        use iced_accessibility::accesskit::Role;
+        let controls = |app: &Cagents| {
+            let renderer = super::super::tests::headless_renderer();
+            let size = iced::Size::new(1200.0, 800.0);
+            let missing = app.missing_checkout(channel).expect("missing");
+            let mut nodes = super::super::tests::accessible_nodes(
+                &mut app.missing_checkout_banner(),
+                &renderer,
+                size,
+            );
+            nodes.extend(super::super::tests::accessible_nodes(
+                &mut app.removed_body(&missing),
+                &renderer,
+                size,
+            ));
+            nodes
+                .iter()
+                .map(|node| {
+                    (
+                        node.node().role(),
+                        node.node().label().map(str::to_owned),
+                        node.node().is_disabled(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
 
         // The worktree is removed on the device.
         load(&mut app, 2, vec![row(&main, "main")]);
         let missing = app.missing_checkout(channel).expect("missing");
         assert_eq!(missing.branch.as_deref(), Some("feat/reporting"));
-        drop(app.update(Message::MissingCheckout(
-            channel_ui::missing_checkout::Action::Recreate(channel),
-        )));
+        let recreate = |app: &mut Cagents| {
+            drop(app.update(Message::MissingCheckout(
+                channel_ui::missing_checkout::Action::Recreate(channel),
+            )));
+        };
+        let answer = |app: &mut Cagents, result: Result<Reply, String>| {
+            drop(app.update_device(Action::Loaded {
+                generation: app.device_ui.generation,
+                result,
+            }));
+        };
+        use crate::device_service::Unanswered;
+        // The device's answer to the Recreate.
+        let reply = |app: &mut Cagents, result: Result<Reply, Unanswered>| {
+            drop(app.update_device(Action::Recreated {
+                path: linked.clone(),
+                result,
+            }));
+        };
+        let made = || {
+            Ok(Reply::WorktreeCreated {
+                path: linked.clone(),
+            })
+        };
+        let in_place = |branch: Option<&str>| {
+            Some(Operation::Git {
+                root: main.clone(),
+                operation: GitOperation::RecreateWorktree {
+                    repository: main.join(".git"),
+                    path: linked.clone(),
+                    branch: branch.map(str::to_owned),
+                },
+            })
+        };
+        // The device checks the worktree's own branch out again where it was.
+        let offered = controls(&app);
+        recreate(&mut app);
         assert!(app.worktree_dialog.is_none(), "not this computer's dialog");
+        assert!(!app.device_ui.open, "nothing to ask");
+        assert_eq!(app.device_ui.pending, in_place(Some("feat/reporting")));
+        assert!(app.recreating_device_worktree(&linked));
+        let waiting = controls(&app);
+        // The banner's button and the inspector's, with whether each can be
+        // pressed, and how many places say it is under way.
+        let recreate_buttons = |nodes: &[(Role, Option<String>, bool)]| {
+            let buttons = nodes
+                .iter()
+                .filter(|(role, label, _)| {
+                    *role == Role::Button
+                        && label
+                            .as_deref()
+                            .is_some_and(|label| label.starts_with("Recreat"))
+                })
+                .map(|(_, label, disabled)| (label.clone().unwrap(), *disabled))
+                .collect::<Vec<_>>();
+            let under_way = nodes
+                .iter()
+                .filter(|(role, label, _)| {
+                    *role == Role::Paragraph && label.as_deref() == Some("Recreating worktree…")
+                })
+                .count();
+            (buttons, under_way)
+        };
+        assert_eq!(
+            recreate_buttons(&offered),
+            (
+                vec![
+                    ("Recreate worktree".into(), false),
+                    ("Recreate feat/reporting".into(), false)
+                ],
+                0
+            )
+        );
+        assert_eq!(
+            recreate_buttons(&waiting),
+            (
+                vec![
+                    ("Recreating worktree…".into(), true),
+                    ("Recreating feat/reporting".into(), true)
+                ],
+                2
+            )
+        );
+        recreate(&mut app);
+        assert!(app.notices.entries.iter().any(|entry| {
+            entry.notice.message
+                == "Wait for the current device operation to finish, then try again."
+        }));
+        reply(&mut app, made());
+        assert_eq!(
+            app.status.as_ref().map(|notice| notice.message.as_str()),
+            Some("Recreated the reporting worktree on feat/reporting.")
+        );
+        assert!(!app.device_ui.busy);
+        assert!(!app.device_ui.open);
+        // Still recreating until the project's reload lists it, so neither
+        // Recreate is offered again in between; an older read doesn't count.
+        assert!(app.recreating_device_worktree(&linked));
+        assert_eq!(controls(&app), waiting);
+        let reload = app.repository_generations[&project_id];
+        drop(app.device_project_loaded(
+            project_id,
+            reload.wrapping_sub(1),
+            Ok(crate::device_service::Navigation {
+                repository: main.join(".git"),
+                worktrees: vec![row(&main, "main")],
+            }),
+        ));
+        assert!(app.recreating_device_worktree(&linked));
+        load(
+            &mut app,
+            reload,
+            vec![row(&main, "main"), row(&linked, "feat/reporting")],
+        );
+        assert!(!app.recreating_device_worktree(&linked));
+        assert_eq!(app.missing_checkout(channel), None, "the banner is gone");
+        // A reload that can't reach the device ends it too.
+        load(&mut app, reload + 1, vec![row(&main, "main")]);
+        recreate(&mut app);
+        reply(&mut app, made());
+        let reload = app.repository_generations[&project_id];
+        drop(app.device_project_loaded(
+            project_id,
+            reload,
+            Err(ReadFailure::Failed("unreachable".into())),
+        ));
+        assert!(!app.recreating_device_worktree(&linked));
+        // Once read again, without it, Recreate is offered again.
+        load(&mut app, reload + 1, vec![row(&main, "main")]);
+        assert_eq!(controls(&app), offered);
+        // Nor does a project closed before its reload lands keep it.
+        recreate(&mut app);
+        reply(&mut app, made());
+        assert!(app.recreating_device_worktree(&linked));
+        app.repository_generations.remove(&project_id);
+        assert!(!app.recreating_device_worktree(&linked));
+        load(&mut app, reload + 2, vec![row(&main, "main")]);
+
+        // A device that doesn't answer leaves Recreate to be tried again,
+        // with no dialog.
+        recreate(&mut app);
+        reply(
+            &mut app,
+            Err(Unanswered::Unreached(
+                "recreate-test isn't reachable right now.".into(),
+            )),
+        );
+        assert!(!app.device_ui.open);
+        assert!(!app.device_ui.busy);
+        assert_eq!(
+            app.status.as_ref().map(|notice| notice.message.as_str()),
+            Some("Couldn't recreate reporting: recreate-test isn't reachable right now.")
+        );
+        assert_eq!(controls(&app), offered);
+
+        // Any other refusal, such as the branch being checked out elsewhere,
+        // still offers the new-branch dialog, saying why.
+        recreate(&mut app);
+        let elsewhere = "feat/reporting is already checked out at /srv/device-only/other; use \
+                         that worktree or switch its branch first.";
+        reply(&mut app, Err(Unanswered::Refused(elsewhere.into())));
         assert!(app.device_ui.open);
+        assert_eq!(
+            app.device_ui.notice.clone(),
+            Some(format!(
+                "recreate-test couldn't recreate reporting where it was: {elsewhere} Make it on \
+                 a new branch below."
+            ))
+        );
+        let source = app.device_ui.worktree_source.as_ref().unwrap();
+        assert_eq!(
+            (source.base.as_str(), source.branch.as_str()),
+            ("feat/reporting", "")
+        );
+        app.device_ui.worktree_source = None;
+        app.device_ui.open = false;
+        // Git records it on another branch than the window knew: the dialog
+        // starts from that one.
+        recreate(&mut app);
+        reply(
+            &mut app,
+            Err(Unanswered::Refused(format!(
+                "Git records the worktree at {} on feat/report-v2, not feat/reporting.",
+                linked.display()
+            ))),
+        );
+        let source = app.device_ui.worktree_source.as_ref().unwrap();
+        assert_eq!(
+            (source.base.as_str(), source.branch.as_str()),
+            ("feat/report-v2", "")
+        );
+        app.device_ui.worktree_source = None;
+        app.device_ui.open = false;
+
+        // An older device can't, and says to update it; meanwhile its
+        // new-branch dialog starts from the worktree's branch, in its folder.
+        recreate(&mut app);
+        let outdated = crate::device_service::recreate_outdated(Some("recreate-test"));
+        assert!(outdated.contains("cagents device update recreate-test"));
+        assert!(outdated.ends_with("or make it on a new branch below."));
+        reply(&mut app, Err(Unanswered::Outdated(outdated.clone())));
+        assert!(app.device_ui.open);
+        assert_eq!(app.device_ui.notice.as_deref(), Some(outdated.as_str()));
         let source = app
             .device_ui
             .worktree_source
@@ -5023,12 +5494,10 @@ mod tests {
         );
         // The device has deleted the branch too: the dialog starts from the
         // main checkout's branch instead, and says so.
-        drop(app.update_device(Action::Loaded {
-            generation: app.device_ui.generation,
-            result: Err(
-                "The starting branch feat/reporting no longer exists on this device.".into(),
-            ),
-        }));
+        answer(
+            &mut app,
+            Err("The starting branch feat/reporting no longer exists on this device.".into()),
+        );
         let source = app.device_ui.worktree_source.as_ref().unwrap();
         assert_eq!(source.base, "main");
         assert_eq!(source.branch, "feat/reporting-2", "what was typed stays");
@@ -5042,54 +5511,82 @@ mod tests {
         drop(app.update_device(Action::CreateWorktreeFromBranch));
         assert_eq!(app.device_ui.pending, create("feat/reporting-2", "main"));
         let refusal = "The starting branch main no longer exists on this device.";
-        drop(app.update_device(Action::Loaded {
-            generation: app.device_ui.generation,
-            result: Err(refusal.into()),
-        }));
+        answer(&mut app, Err(refusal.into()));
         assert_eq!(app.device_ui.notice.as_deref(), Some(refusal));
         assert_eq!(app.device_ui.worktree_source.as_ref().unwrap().base, "main");
         app.device_ui.worktree_source = None;
         app.device_ui.open = false;
 
-        // With nothing typed, the new branch takes the gone one's name.
-        drop(app.update(Message::MissingCheckout(
-            channel_ui::missing_checkout::Action::Recreate(channel),
-        )));
-        drop(app.update_device(Action::WorktreeBranch("x".into())));
-        drop(app.update_device(Action::CreateWorktreeFromBranch));
-        drop(app.update_device(Action::WorktreeBranch(String::new())));
-        drop(app.update_device(Action::Loaded {
-            generation: app.device_ui.generation,
-            result: Err(
-                "The starting branch feat/reporting no longer exists on this device.".into(),
-            ),
-        }));
+        // The worktree's branch is gone from the device: the dialog starts
+        // from the main checkout's branch, on a new one of the gone name.
+        recreate(&mut app);
+        reply(
+            &mut app,
+            Err(Unanswered::Refused(
+                "The branch feat/reporting no longer exists.".into(),
+            )),
+        );
+        assert_eq!(
+            app.device_ui.notice.as_deref(),
+            Some(
+                "reporting's branch feat/reporting no longer exists on recreate-test. Make it on \
+                 a new branch below."
+            )
+        );
         let source = app.device_ui.worktree_source.as_ref().unwrap();
         assert_eq!(
             (source.base.as_str(), source.branch.as_str()),
             ("main", "feat/reporting")
         );
-        app.device_ui.worktree_source = None;
-        app.device_ui.open = false;
-
-        // With no branch the device listed, it starts from the main
-        // checkout's branch.
-        app.channel_ui.known_branches.clear();
-        drop(app.update(Message::MissingCheckout(
-            channel_ui::missing_checkout::Action::Recreate(channel),
-        )));
-        let source = app
-            .device_ui
-            .worktree_source
-            .as_ref()
-            .expect("device dialog");
-        assert_eq!(source.base, "main");
         assert!(
             source
                 .recreates
                 .as_ref()
                 .is_some_and(|recreation| recreation.fallback.is_none())
         );
+        app.device_ui.worktree_source = None;
+        app.device_ui.open = false;
+
+        // With no branch the device listed, its Git's record names it: one
+        // gone is still the new branch's name.
+        app.channel_ui.known_branches.clear();
+        recreate(&mut app);
+        assert_eq!(app.device_ui.pending, in_place(None));
+        reply(
+            &mut app,
+            Err(Unanswered::Refused(
+                "The branch feat/old no longer exists.".into(),
+            )),
+        );
+        let source = app.device_ui.worktree_source.as_ref().unwrap();
+        assert_eq!(
+            (source.base.as_str(), source.branch.as_str()),
+            ("main", "feat/old")
+        );
+        app.device_ui.worktree_source = None;
+        app.device_ui.open = false;
+        // When the record is gone too, the dialog starts from the main
+        // checkout's.
+        recreate(&mut app);
+        reply(
+            &mut app,
+            Err(Unanswered::Refused(
+                crate::device_service::RECREATED_BRANCH_UNKNOWN.into(),
+            )),
+        );
+        assert_eq!(
+            app.device_ui.notice.as_deref(),
+            Some(
+                "recreate-test no longer records which branch reporting was on. Make it on a new \
+                 branch below."
+            )
+        );
+        let source = app
+            .device_ui
+            .worktree_source
+            .as_ref()
+            .expect("device dialog");
+        assert_eq!((source.base.as_str(), source.branch.as_str()), ("main", ""));
         app.device_ui.worktree_source = None;
         app.device_ui.open = false;
 
