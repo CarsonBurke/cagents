@@ -525,8 +525,11 @@ impl Registry {
     }
 
     fn identity(&self) -> Result<Uuid, String> {
-        let identity: String = self
-            .db
+        Self::identity_in(&self.db)
+    }
+
+    fn identity_in(db: &Connection) -> Result<Uuid, String> {
+        let identity: String = db
             .query_row("SELECT identity FROM metadata WHERE key = 0", [], |row| {
                 row.get(0)
             })

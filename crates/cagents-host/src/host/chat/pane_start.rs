@@ -1957,7 +1957,22 @@ for line in sys.stdin:
                         .unwrap(),
                 );
             }
-            let prepared = prepare_omp_resume(&fixture.host, &stopped).unwrap();
+            let ServerResponse::ChatResumePrepared { session: prepared } = super::super::process(
+                &fixture.host,
+                2,
+                ClientRequest::ChatPreparePaneResume {
+                    origin: Box::new(crate::terminal_ipc::PaneResumeOrigin {
+                        registry: fixture.request.registry,
+                        card: fixture.request.card,
+                        source: stopped.clone(),
+                    }),
+                    source: stopped.clone(),
+                    with_queue: false,
+                },
+            )
+            .unwrap() else {
+                panic!("the current pane should prepare its saved conversation");
+            };
             let fresh = stopped.fresh_start().unwrap();
             assert_eq!(fresh.id, stopped.id);
             let edit = update(&fixture, &stopped, &fresh);
@@ -2051,6 +2066,169 @@ for line in sys.stdin:
             )
             .unwrap();
             assert!(launched);
+        }
+    }
+
+    #[test]
+    fn a_shared_named_retry_can_recover_the_current_daemons_proof() {
+        let fixture = Fixture::new();
+        let mut requested = fixture.request.source.clone();
+        requested.launch.provider = Provider::Claude;
+        requested.launch.recipe.program = "claude".into();
+        requested.launch.session_id = Some("12345678-1234-4234-8234-123456789abc".into());
+        crate::host::workspace::edit(
+            &fixture.host,
+            1,
+            update(&fixture, &fixture.request.source, &requested),
+        )
+        .unwrap();
+        let origin = crate::terminal_ipc::PaneResumeOrigin {
+            registry: fixture.request.registry,
+            card: fixture.request.card,
+            source: requested.clone(),
+        };
+        let pending = capacity::Reservation::new(&fixture.host, &requested)
+            .unwrap()
+            .unwrap();
+        let ServerResponse::ChatListed { sessions } =
+            super::super::process(&fixture.host, 2, ClientRequest::ChatList).unwrap()
+        else {
+            panic!("chat inventory")
+        };
+        let hosted = sessions.into_iter().next().unwrap();
+        assert!(requested.proof.is_none());
+        assert!(hosted.proof.is_some());
+        let prepare = |source: &Session, with_queue| {
+            super::super::process(
+                &fixture.host,
+                2,
+                ClientRequest::ChatPreparePaneResume {
+                    origin: Box::new(origin.clone()),
+                    source: source.clone(),
+                    with_queue,
+                },
+            )
+        };
+        assert!(matches!(
+            prepare(&hosted, false).unwrap(),
+            ServerResponse::ChatResumePrepared { session } if session == hosted
+        ));
+        assert!(matches!(
+            prepare(&hosted, true).unwrap(),
+            ServerResponse::ChatResumePreparedWithQueue {
+                prepared: Err(_),
+                ..
+            }
+        ));
+        let mut unrelated = hosted.clone();
+        unrelated.launch.recipe.arguments.push("--different".into());
+        assert!(prepare(&unrelated, false).is_err());
+        assert_eq!(
+            fixture
+                .host
+                .lock()
+                .unwrap()
+                .chat_spawning
+                .get(&requested.id),
+            Some(&requested)
+        );
+        drop(pending);
+        assert!(prepare(&hosted, false).is_err());
+    }
+
+    #[test]
+    fn a_shared_pane_resume_cannot_prepare_after_fresh_replaces_its_source() {
+        for with_queue in [false, true] {
+            let fixture = Fixture::new();
+            let stopped = stopped_omp_pane(&fixture);
+            let origin = crate::terminal_ipc::PaneResumeOrigin {
+                registry: fixture.request.registry,
+                card: fixture.request.card,
+                source: stopped.clone(),
+            };
+            let writer = crate::host::workspace::writer(&fixture.host).unwrap();
+            writer
+                .lock()
+                .unwrap()
+                .require_pane_resume_origin(&origin)
+                .unwrap();
+
+            let fresh = stopped.fresh_start().unwrap();
+            assert_eq!(fresh.id, stopped.id);
+            crate::host::workspace::edit(&fixture.host, 1, update(&fixture, &stopped, &fresh))
+                .unwrap();
+
+            let result = super::super::process(
+                &fixture.host,
+                2,
+                ClientRequest::ChatPreparePaneResume {
+                    origin: Box::new(origin.clone()),
+                    source: stopped.clone(),
+                    with_queue,
+                },
+            );
+            let refusal = if with_queue {
+                let ServerResponse::ChatResumePreparedWithQueue {
+                    prepared: Err(error),
+                    queued: None,
+                    ..
+                } = result.unwrap()
+                else {
+                    panic!("a stale pane cannot receive a prepared conversation or queue receipt");
+                };
+                error
+            } else {
+                result.unwrap_err()
+            };
+            assert!(refusal.message.contains("pane moved on"));
+            // The same change can also arrive between preflight and writing
+            // the succession. The writer must refuse it in that transaction.
+            let successor = TerminalId::new();
+            let mut registry = writer.lock().unwrap();
+            assert!(
+                registry
+                    .prepare_chat_successor(successor, &stopped, Some(&origin), |_| false)
+                    .is_err()
+            );
+            assert!(registry.chat_placement(successor).unwrap().panes.is_empty());
+            drop(registry);
+
+            let history = prepare_omp_resume(&fixture.host, &stopped).unwrap();
+            assert_ne!(history.id, fresh.id);
+            assert_eq!(history.launch.session_id, stopped.launch.session_id);
+            let resumed = start_omp_fixture(&fixture.host, history).unwrap();
+            assert!(omp_fixture_launched(&fixture, &resumed));
+            let candidate = Session {
+                id: TerminalId::new(),
+                ..fresh.clone()
+            };
+            let ServerResponse::ChatAttached {
+                session: started, ..
+            } = super::super::process(
+                &fixture.host,
+                1,
+                ClientRequest::ChatStartInPane {
+                    pane: PaneChatStart {
+                        source: fresh,
+                        ..fixture.request.clone()
+                    },
+                    session: candidate,
+                    execution_environment: Default::default(),
+                },
+            )
+            .unwrap()
+            else {
+                panic!("the fresh draft should start while History runs independently");
+            };
+            super::super::process(
+                &fixture.host,
+                1,
+                ClientRequest::ChatClose {
+                    chat_id: started.id,
+                },
+            )
+            .unwrap();
+            close_omp_fixture(&fixture.host, &resumed);
         }
     }
 

@@ -499,7 +499,8 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// chat's first pending request asks, which a phone's Attention list shows.
 /// Every reply carrying a `Member` is already refused to the candidate line's
 /// CLI, so no older client decodes it.
-pub const PROTOCOL_VERSION: u16 = 282;
+/// Version 283 adds exact pane ownership to an explicit shared chat resume.
+pub const PROTOCOL_VERSION: u16 = 283;
 pub const FILE_DOWNLOAD_PROTOCOL: u16 = 281;
 pub const CANDIDATES_PROTOCOL: u16 = 272;
 /// The first protocol whose daemon moves a pane to another project's channel,
@@ -1193,6 +1194,13 @@ pub enum ClientRequest {
         authority: crate::agent_execution::Authority,
         operation: crate::permission_review::Request,
     },
+    /// Prepare a resume only while its exact source still owns the shared
+    /// pane. History reopening uses the unscoped requests above.
+    ChatPreparePaneResume {
+        origin: Box<PaneResumeOrigin>,
+        source: crate::chat::Session,
+        with_queue: bool,
+    },
 }
 
 /// Read-only invalidations for the SSH bridge and the desktop's phone control. They do not confer window
@@ -1220,6 +1228,13 @@ pub struct PaneChatStart {
     /// A deliberately local pane need not wait for a shared descriptor. An
     /// existing canonical pane still takes precedence over this client hint.
     pub allow_local: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneResumeOrigin {
+    pub registry: uuid::Uuid,
+    pub card: CardId,
+    pub source: crate::chat::Session,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

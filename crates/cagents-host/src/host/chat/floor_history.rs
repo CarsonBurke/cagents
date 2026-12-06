@@ -257,11 +257,18 @@ fn install(
 pub(super) fn prepare_resume(
     host: &SharedHost,
     requested: &Session,
+    origin: Option<&crate::terminal_ipc::PaneResumeOrigin>,
 ) -> Result<Option<Session>, ProtocolError> {
     let ledger = crate::upgrade::floor::load().map_err(unavailable)?;
     let Some(source) = resume_source(host, &ledger, requested).map_err(unavailable)? else {
         return Ok(None);
     };
+    if origin.is_some_and(|origin| {
+        !super::matches_resume_origin(origin, requested)
+            && !super::matches_resume_origin(origin, source)
+    }) {
+        return Err(unavailable("The pane does not own this conversation"));
+    }
     let conversation = source.launch.session_id.as_deref().ok_or_else(|| {
         unavailable("This pane has no recorded conversation; start a new conversation instead")
     })?;
@@ -331,16 +338,18 @@ pub(super) fn prepare_resume(
     successor.terminal = None;
     // The client starts the successor in a later request, which refuses it
     // if its pane has moved on (`pane_start::validate_known_allocation`).
-    if let Ok(registry) = super::super::agent_execution::registry(host) {
-        registry
+    match super::resume_registry(host, origin) {
+        Ok(registry) => registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .prepare_chat_successor(successor.id, source, |members| {
+            .prepare_chat_successor(successor.id, source, origin, |members| {
                 host.lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .any_other_live(members, source.id)
             })
-            .map_err(unavailable)?;
+            .map_err(unavailable)?,
+        Err(error) if origin.is_some() => return Err(error),
+        Err(_) => {}
     }
     Ok(Some(successor))
 }
@@ -1152,7 +1161,7 @@ mod flow_tests {
             },
         );
         assert!(
-            prepare_resume(&host, source)
+            prepare_resume(&host, source, None)
                 .unwrap_err()
                 .message
                 .contains("still has a provider")

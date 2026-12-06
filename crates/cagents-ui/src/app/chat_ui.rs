@@ -15042,7 +15042,37 @@ impl Cagents {
         if self.chat_awaiting_admission(card) || self.holds_reopen(card) {
             return Task::none();
         }
-        self.start_chat_with_upgrade(card, session, intent, source, terminate_source, None, None)
+        let resume_origin = if source.is_none()
+            && !terminate_source
+            && matches!(
+                intent,
+                chat::Intent::Start | chat::Intent::RetryStart | chat::Intent::Resume
+            )
+            && self.pane_is_shared(card)
+            && !session.is_unstarted()
+        {
+            let shown = match self.card_state(card).map(|card| &card.kind) {
+                Some(CardKind::Chat(shown)) if !shown.is_unstarted() => shown,
+                _ => &session,
+            };
+            Some(crate::terminal_ipc::PaneResumeOrigin {
+                registry: self.workspace_model.identity,
+                card,
+                source: shown.clone(),
+            })
+        } else {
+            None
+        };
+        self.start_chat_with_upgrade(
+            card,
+            session,
+            intent,
+            source,
+            terminate_source,
+            None,
+            None,
+            resume_origin,
+        )
     }
 
     pub(in crate::app) fn start_shared_chat_upgrade(
@@ -15059,6 +15089,7 @@ impl Cagents {
             false,
             Some(canonical),
             None,
+            None,
         )
     }
 
@@ -15071,6 +15102,7 @@ impl Cagents {
         terminate_source: bool,
         upgrade_admission: Option<chat::Session>,
         pane_start: Option<crate::terminal_ipc::PaneChatStart>,
+        resume_origin: Option<crate::terminal_ipc::PaneResumeOrigin>,
     ) -> Task<Message> {
         let Some(admission) = self.workspace_write_admission() else {
             return Task::none();
@@ -15155,6 +15187,7 @@ impl Cagents {
                             terminate_source,
                             upgrade_admission,
                             pane_start,
+                            resume_origin,
                             wake,
                         )
                         .map(|handle| {
@@ -15191,12 +15224,15 @@ impl Cagents {
         terminate_source: bool,
         upgrade_admission: Option<chat::Session>,
         pane_start: Option<crate::terminal_ipc::PaneChatStart>,
+        resume_origin: Option<crate::terminal_ipc::PaneResumeOrigin>,
         wake: impl Fn(Wake) + Send + Sync + 'static,
     ) -> Result<ClientHandle, chat::StartFailure> {
         if let Some(canonical) = upgrade_admission {
             ClientHandle::connect_upgrade_with_intent(session, canonical, intent, wake)
         } else if let Some(pane) = pane_start {
             ClientHandle::connect_in_pane(pane, session, wake)
+        } else if let Some(origin) = resume_origin {
+            ClientHandle::resume_in_pane(origin, session, intent, wake)
         } else {
             ClientHandle::connect(session, intent, source, terminate_source, None, wake)
         }
@@ -16113,6 +16149,7 @@ impl Cagents {
             false,
             None,
             Some(pane_start),
+            None,
         )
     }
 

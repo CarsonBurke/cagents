@@ -1866,6 +1866,7 @@ fn restore(
     upgrade_recovery: &mut Option<(Session, Session)>,
     resumed_from: &mut Option<Session>,
     intent: Intent,
+    resume_origin: Option<&ipc::PaneResumeOrigin>,
     wake: &dyn Fn(Wake),
 ) -> Result<ClientRequest, StartFailure> {
     let retry_explicit_start = intent == Intent::RetryStart;
@@ -1944,9 +1945,7 @@ fn restore(
                             version: PROTOCOL_VERSION,
                             request_id,
                             proof: Some(proof.clone()),
-                            request: ClientRequest::ChatPrepareResume {
-                                source: hosted.clone(),
-                            },
+                            request: prepare_resume_request(hosted.clone(), resume_origin, false),
                         },
                     )
                     .map_err(|error| error.to_string())?;
@@ -2080,6 +2079,7 @@ fn restore(
             session,
             resumed_from,
             refusal.map(|failure| failure.message),
+            resume_origin,
             wake,
         );
     }
@@ -2265,19 +2265,30 @@ fn matches_direct_resume(source: &Session, attached: &Session, snapshot: &Snapsh
         && snapshot.session_id == attached.launch.session_id
 }
 
+fn prepare_resume_request(
+    source: Session,
+    origin: Option<&ipc::PaneResumeOrigin>,
+    with_queue: bool,
+) -> ClientRequest {
+    match origin {
+        Some(origin) => ClientRequest::ChatPreparePaneResume {
+            origin: Box::new(origin.clone()),
+            source,
+            with_queue,
+        },
+        None if with_queue => ClientRequest::ChatPrepareResumeWithQueue { source },
+        None => ClientRequest::ChatPrepareResume { source },
+    }
+}
+
 /// A retained Claude card whose helper no daemon hosts any more, typically
 /// because an application update or crash outlived it.
 ///
-/// Its conversation is still on disk, so the card asks the daemon for the same
-/// proof-checked successor the resume picker uses: the daemon only prepares
-/// one when the old owner's exit is proved (a previous kernel boot, a verified
-/// retirement, or an exited helper and provider with no surviving process
-/// group), and allocates it under a new identity so the old allocation's
-/// census is never reused. Nothing the old actor held is resubmitted: the
-/// successor starts the provider on the saved conversation with no input.
-/// A card that never learned its conversation ID resumes the one the daemon
-/// proves its ended actor confirmed, or starts one in place when the daemon
-/// proves that actor confirmed none; it never becomes a draft.
+/// Its conversation is still on disk, so the card asks the daemon for a
+/// successor only after the old owner's exit is proved. The new allocation
+/// never reuses the predecessor's census or resubmits its work. When the card
+/// never learned its conversation ID, the daemon uses the confirmed history
+/// or starts a conversation in place if the actor confirmed none.
 fn resume_retained_claude(
     stream: &mut UnixStream,
     codec: &mut FrameCodec,
@@ -2286,6 +2297,7 @@ fn resume_retained_claude(
     session: Session,
     resumed_from: &mut Option<Session>,
     refusal: Option<String>,
+    origin: Option<&ipc::PaneResumeOrigin>,
     wake: &dyn Fn(Wake),
 ) -> Result<ClientRequest, StartFailure> {
     // An unnamed card also goes to the daemon: only its retirement evidence
@@ -2293,9 +2305,7 @@ fn resume_retained_claude(
     // write a transcript before it reports the conversation ID, so the card
     // never infers a draft from the missing ID itself.
     let mut request = |request| startup_request(stream, codec, attach_request, proof, request);
-    let prepared = match request(ClientRequest::ChatPrepareResumeWithQueue {
-        source: session.clone(),
-    }) {
+    let prepared = match request(prepare_resume_request(session.clone(), origin, true)) {
         Ok(ServerResponse::ChatResumePreparedWithQueue {
             source,
             queued,
@@ -2349,6 +2359,11 @@ fn resume_retained_claude(
         terminate_source: false,
         execution_environment,
     })
+}
+
+enum PaneConnection {
+    FirstSend(ipc::PaneChatStart),
+    Resume(ipc::PaneResumeOrigin),
 }
 
 impl ClientHandle {
@@ -2820,7 +2835,27 @@ impl ClientHandle {
             None,
             None,
             None,
-            Some(pane),
+            Some(PaneConnection::FirstSend(pane)),
+            wake,
+        )
+    }
+
+    pub fn resume_in_pane(
+        origin: ipc::PaneResumeOrigin,
+        session: Session,
+        intent: Intent,
+        wake: impl Fn(Wake) + Send + Sync + 'static,
+    ) -> Result<Self, StartFailure> {
+        Self::connect_on_with_pane(
+            chat_stream(intent)?,
+            session,
+            intent,
+            None,
+            false,
+            None,
+            None,
+            None,
+            Some(PaneConnection::Resume(origin)),
             wake,
         )
     }
@@ -2999,9 +3034,15 @@ impl ClientHandle {
         selection: Option<String>,
         account_recovery: Option<(Session, Option<(u64, SwitchCancel)>)>,
         upgrade_expected: Option<Session>,
-        pane: Option<ipc::PaneChatStart>,
+        pane: Option<PaneConnection>,
         wake: impl Fn(Wake) + Send + Sync + 'static,
     ) -> Result<Self, StartFailure> {
+        let (pane, resume_origin) = match pane {
+            Some(PaneConnection::FirstSend(pane)) => (Some(pane), None),
+            Some(PaneConnection::Resume(origin)) => (None, Some(origin)),
+            None => (None, None),
+        };
+        let resume_origin = resume_origin.as_ref();
         // Nothing has been asked of the daemon until the request below is
         // written. A switch that fails before then moved nothing.
         let unasked = account_recovery.is_some();
@@ -3172,6 +3213,7 @@ impl ClientHandle {
                     &mut upgrade_recovery,
                     &mut resumed_from,
                     Intent::Restore,
+                    resume_origin,
                     wake.as_ref(),
                 )?
             } else {
@@ -3183,6 +3225,7 @@ impl ClientHandle {
                     session,
                     &mut resumed_from,
                     None,
+                    resume_origin,
                     wake.as_ref(),
                 )?
             }
@@ -3201,9 +3244,7 @@ impl ClientHandle {
                         version: PROTOCOL_VERSION,
                         request_id,
                         proof: Some(proof.clone()),
-                        request: ClientRequest::ChatPrepareResume {
-                            source: session.clone(),
-                        },
+                        request: prepare_resume_request(session.clone(), resume_origin, false),
                     },
                 )
                 .map_err(|error| error.to_string())?;
@@ -3275,6 +3316,7 @@ impl ClientHandle {
                 &mut upgrade_recovery,
                 &mut resumed_from,
                 intent,
+                resume_origin,
                 wake.as_ref(),
             )?
         };
