@@ -16722,7 +16722,15 @@ impl Cagents {
             && matches!(self.canonical_first_send_pane(target.card),
             Some(CardKind::Chat(shared)) if rollback.owns(shared))
         {
-            self.replace_chat_conversation(target.card, rollback.draft);
+            if matches!(self.card_state(target.card).map(|state| &state.kind),
+                Some(CardKind::Chat(saved)) if saved == &rollback.draft)
+            {
+                // An early Cancel can already have this draft locally while
+                // the daemon holds the descriptor its start produced.
+                self.persist();
+            } else {
+                self.replace_chat_conversation(target.card, rollback.draft);
+            }
             return self.load_draft_details(rollback.composer);
         }
         self.restore_unadmitted_first_send(rollback.composer, rollback.shared_source)

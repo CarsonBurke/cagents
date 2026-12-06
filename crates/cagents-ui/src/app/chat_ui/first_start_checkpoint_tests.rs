@@ -2556,9 +2556,11 @@ fn cancelling_a_shared_first_send_waits_for_its_own_retirement() {
             CardKind::Chat(draft.clone())
         );
         if received_handle || delayed_edge {
-            assert!(matches!(requests.try_recv(), Ok(ModelEdit::ChangeView {
+            let edits = std::iter::from_fn(|| requests.try_recv().ok()).collect::<Vec<_>>();
+            assert!(edits.iter().any(|edit| matches!(edit, ModelEdit::ChangeView {
                 change: Change::Update { before, pane }, ..
-            }) if before.kind == CardKind::Chat(admitted) && pane.kind == CardKind::Chat(draft)));
+            } if before.kind == CardKind::Chat(admitted.clone()) && pane.kind == CardKind::Chat(draft.clone()))),
+                "received handle: {received_handle}, delayed edge: {delayed_edge}, edits: {edits:?}");
         }
     }
 }
