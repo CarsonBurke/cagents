@@ -125,6 +125,21 @@ fn a_codex_approval_reads_as_its_command_not_its_reason() {
         "\ncargo publish\nWorking directory: /work/shop",
     );
     assert_eq!(summary(&bare).as_deref(), Some("Run: cargo publish"));
+    let heredoc = request(
+        RequestKind::Approval,
+        "Command approval",
+        "Check the version\npython - <<'PY'\nprint(1)\nPY\nWorking directory: /work/shop",
+    );
+    assert_eq!(summary(&heredoc).as_deref(), Some("Run: python - <<'PY' …"));
+    let child = request(
+        RequestKind::Approval,
+        "Child agent · Command approval",
+        "\ncargo fetch\nWorking directory: /work/shop",
+    );
+    assert_eq!(
+        summary(&child).as_deref(),
+        Some("Child agent · Run: cargo fetch")
+    );
     let files = request(
         RequestKind::Approval,
         "File change approval",
@@ -139,6 +154,15 @@ fn a_codex_approval_reads_as_its_command_not_its_reason() {
     assert_eq!(
         summary(&permissions).as_deref(),
         Some("Additional permissions: Needs to reach the registry")
+    );
+    let unexplained = request(
+        RequestKind::Approval,
+        "Additional permissions",
+        "\nRequested permissions:\nwrite:\n  - /work/shop/tmp",
+    );
+    assert_eq!(
+        summary(&unexplained).as_deref(),
+        Some("Additional permissions: tmp")
     );
 }
 

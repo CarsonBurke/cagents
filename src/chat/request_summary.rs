@@ -130,7 +130,9 @@ fn approval(request: &Request, directory: Option<&Path>) -> (String, usize) {
         // where it would run.
         None => {
             if let Some(command) = command_before_directory(prose_text) {
-                return (format!("Run: {command}"), 0);
+                // A child agent's request keeps the name of the agent asking.
+                let asker = tool.strip_suffix("Command approval").unwrap_or_default();
+                return (format!("{asker}Run: {command}"), 0);
             }
             // Otherwise the description is the command or the files a call
             // acts on, or a reason; it is read literally, not as Markdown.
@@ -138,6 +140,8 @@ fn approval(request: &Request, directory: Option<&Path>) -> (String, usize) {
             let Some(first) = lines.next() else {
                 return (tool.to_owned(), 0);
             };
+            // A list's item reads without its marker.
+            let first = first.strip_prefix("- ").unwrap_or(first);
             let more = if looks_like_path(first) {
                 lines.filter(|line| looks_like_path(line)).count()
             } else {
@@ -204,15 +208,27 @@ fn argument(arguments: &str) -> String {
         .unwrap_or_default()
 }
 
-/// The command in a description that ends with where it would run: the line
-/// before `Working directory: …`.
-fn command_before_directory(text: &str) -> Option<&str> {
-    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+/// The command in a description Codex writes as its reason on the first
+/// line, then the command, then `Working directory: …`. A command of several
+/// lines, such as a heredoc, reads as its first line and an ellipsis.
+fn command_before_directory(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
     let at = lines
         .iter()
         .position(|line| line.starts_with("Working directory: "))?;
-    let command = *lines.get(at.checked_sub(1)?)?;
-    (!command.is_empty() && command != "(command not supplied)").then_some(command)
+    let mut command = lines
+        .get(1..at)?
+        .iter()
+        .map(|line| line.trim())
+        .filter(|line| !line.is_empty());
+    let first = command.next()?;
+    if first == "(command not supplied)" {
+        return None;
+    }
+    Some(match command.next() {
+        Some(_) => format!("{first} …"),
+        None => first.to_owned(),
+    })
 }
 
 /// Whether a line says something rather than introducing what follows or
