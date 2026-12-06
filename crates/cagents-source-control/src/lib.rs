@@ -52,6 +52,9 @@ fn run<E: ProcessExecutor>(
             }
             RepositoryReply::Snapshot(read)
         }
+        RepositoryRequest::MentionFiles { worktree, previous } => RepositoryReply::MentionFiles(
+            service.mention_files(&worktree, previous, cancellation)?,
+        ),
         RepositoryRequest::History(request) => {
             RepositoryReply::History(service.history(&request, cancellation)?)
         }

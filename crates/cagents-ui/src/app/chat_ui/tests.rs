@@ -12214,6 +12214,48 @@ fn deferred_steer_cannot_enter_a_new_turn() {
 }
 
 #[test]
+fn a_device_window_keeps_typing_a_mention_and_asks_the_device_for_files() {
+    const CHILD: &str = "CAGENTS_TEST_DEVICE_FILE_MENTION";
+    if std::env::var_os(CHILD).is_none() {
+        let directory = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "app::chat_ui::tests::a_device_window_keeps_typing_a_mention_and_asks_the_device_for_files", "--nocapture"])
+            .env(CHILD, "1")
+            .env("XDG_CONFIG_HOME", directory.path().join("config"))
+            .env("XDG_DATA_HOME", directory.path().join("data"))
+            .env("XDG_STATE_HOME", directory.path().join("state"))
+            .env("XDG_CACHE_HOME", directory.path().join("cache"))
+            .output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        return;
+    }
+    let configuration = crate::device::configuration_path().unwrap();
+    std::fs::create_dir_all(configuration.parent().unwrap()).unwrap();
+    std::fs::write(
+        configuration,
+        br#"{"devices":[{"name":"fixture","host":"fixture.invalid"}]}"#,
+    )
+    .unwrap();
+    crate::device::select(Some("fixture")).unwrap();
+
+    let (mut app, card, target) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .visible
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    write(&mut app, card, "Compare @src");
+    // The mention stays in the composer, which keeps focus: no Device files
+    // dialog takes the window while the person is typing (#6112).
+    assert!(!app.device_ui.open);
+    assert_eq!(chat_runtime(&app, card).composer.text(), "Compare @src");
+    assert!(chat_runtime(&app, card).file_suggestions.is_reading());
+}
+
+#[test]
 fn a_device_window_opens_its_file_chooser_and_stages_any_file() {
     const CHILD: &str = "CAGENTS_TEST_DEVICE_ATTACHMENT_CHOOSER";
     if std::env::var_os(CHILD).is_none() {

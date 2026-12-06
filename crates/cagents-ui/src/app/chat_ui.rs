@@ -4703,7 +4703,7 @@ impl Runtime {
         result: Result<file_suggestions::ReadResult, file_suggestions::ReadError>,
     ) -> Option<f32> {
         let checkout = &self.session.launch.recipe.working_directory;
-        let token = if matches!(&result, Ok(file_suggestions::ReadResult::Listed(_))) {
+        let token = if matches!(&result, Ok(file_suggestions::ReadResult::Listed(..))) {
             self.completion_token().filter(|token| token.sigil == '@')
         } else {
             None
@@ -10253,13 +10253,6 @@ impl Cagents {
         let Some(word) = runtime.file_completion_word() else {
             return Task::none();
         };
-        if crate::device::is_remote() {
-            return if runtime.file_suggestions.show_device_notice() {
-                self.update_device(super::device_ui::Action::Open)
-            } else {
-                Task::none()
-            };
-        }
         let checkout = &runtime.session.launch.recipe.working_directory;
         let opened = previous_word != Some(word);
         let Some(request) = runtime

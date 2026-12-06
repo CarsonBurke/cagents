@@ -3,9 +3,10 @@
 #[cfg(test)]
 mod tests;
 
-use super::{CancellationToken, RepositoryRequest, RepositoryService, run};
+use super::{CancellationToken, RepositoryReply, RepositoryRequest, RepositoryService, run};
 use cagents::device_service::{MAX_DEVICE_IMAGE_BYTES, Reply, mutation_lock};
 use cagents::fs_safety;
+use cagents::repository::{MentionFilesRead, MentionFilesUnavailable};
 use std::path::PathBuf;
 
 pub fn execute(request: String) -> Result<Reply, String> {
@@ -41,7 +42,19 @@ fn select_repository_worktree(request: &mut RepositoryRequest) -> Result<PathBuf
 
 /// Answers a device window's source-control request, as JSON text.
 fn repository(mut request: RepositoryRequest) -> Result<String, String> {
-    let worktree = select_repository_worktree(&mut request)?;
+    // A mention's listing names why it can't be had as a value, so the
+    // window can tell a missing folder or an outsized listing from a failure.
+    let mention = matches!(request, RepositoryRequest::MentionFiles { .. });
+    let unavailable = |reason| {
+        serde_json::to_string(&RepositoryReply::MentionFiles(
+            MentionFilesRead::Unavailable(reason),
+        ))
+        .map_err(|error| error.to_string())
+    };
+    let worktree = match select_repository_worktree(&mut request) {
+        Err(_) if mention => return unavailable(MentionFilesUnavailable::CheckoutMissing),
+        selected => selected?,
+    };
     // A change waits for any other change to the same worktree, from this
     // window or another, as Device files' Git operations do.
     let too_large = match &request {
@@ -86,6 +99,9 @@ fn repository(mut request: RepositoryRequest) -> Result<String, String> {
     .bounded(MAX_REMOTE_DIFF_SIDE_BYTES);
     let encoded = serde_json::to_string(&reply).map_err(|error| error.to_string())?;
     if encoded.len() > MAX_DEVICE_IMAGE_BYTES {
+        if mention {
+            return unavailable(MentionFilesUnavailable::TooLarge);
+        }
         return Err(too_large.into());
     }
     Ok(encoded)
