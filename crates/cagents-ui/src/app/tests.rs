@@ -3179,24 +3179,40 @@ fn modal_backdrop_dismisses_without_leaking_clicks_or_dismissing_surface_padding
     }
 }
 
+/// Work under way reads as under way, not done: it outranks a confirmation
+/// for the header's control, which then turns instead of showing a check,
+/// yields to anything that needs the person, and stays until its operation
+/// resolves it.
 #[test]
-fn a_device_file_open_in_progress_waits_for_its_outcome() {
+fn work_in_progress_waits_for_its_outcome_and_is_not_shown_as_done() {
     let now = Instant::now();
     let key = NoticeKey::DeviceFileOpen(uuid::Uuid::new_v4());
     let mut log = NoticeLog::default();
+    log.record_at(TransientNotice::success("Copied."), now);
     log.record_at(
-        TransientNotice::success("Opening report.pdf from fw16… 10%").with_key(key.clone()),
+        TransientNotice::progress(key.clone(), "Opening report.pdf from fw16… 10%"),
         now,
     );
-    log.record_at(TransientNotice::success("Copied."), now);
+    assert_eq!(log.severity(), Some(NoticeSeverity::Progress));
+    assert_eq!(
+        NoticeSeverity::Progress.icon(),
+        None,
+        "work under way turns rather than showing a static mark"
+    );
+
     log.expire(now + NOTICE_SUCCESS_LIFETIME * 10);
     let remaining = log
         .recent()
         .map(|entry| entry.notice.message.as_str())
         .collect::<Vec<_>>();
     assert_eq!(remaining, ["Opening report.pdf from fw16… 10%"]);
+
+    log.record_at(TransientNotice::warning("Saving is behind."), now);
+    assert_eq!(log.severity(), Some(NoticeSeverity::Warning));
+
     log.resolve(key);
-    assert!(log.is_empty());
+    assert_eq!(log.len(), 1, "resolving the work withdraws only its notice");
+    assert_eq!(log.severity(), Some(NoticeSeverity::Warning));
 }
 
 /// A key names one operation on one object: raising it again replaces
