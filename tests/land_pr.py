@@ -315,37 +315,38 @@ class LandTests(unittest.TestCase):
         self.assertEqual(self.run_land(), 0, self.output)
 
     def test_restoring_an_old_replacement_after_main_edits_it_again_is_refused(self):
-        self.advance_main("long.txt", self.lines())
-        self.advance_main("long.txt", self.lines({2: "first replacement\n"}))
-        self.advance_main("long.txt", self.lines({2: "second replacement\n"}))
-        self.git(self.repo, "fetch", "-q", "origin")
-        self.git(self.repo, "merge", "-q", "--no-edit", "origin/main")
-        (self.repo / "long.txt").write_text(self.lines({11: "feature's line 11\n"}))
-        self.commit("feat: edit the bottom")
-        self.git(self.repo, "push", "-q", "origin", "feature")
+        self.squash_stale("long.txt", self.lines(), self.lines({2: "first replacement\n"}),
+                          self.lines({11: "feature's line 11\n"}),
+                          later=self.lines({2: "second replacement\n"}))
         self.assertEqual(self.run_land(), land.REFUSED, self.output)
         self.assertIn("long.txt lacks", self.output)
 
     def test_a_later_edit_does_not_hide_a_dropped_replacement_hunk(self):
-        self.advance_main("long.txt", self.lines())
-        self.advance_main("long.txt", self.lines({2: "first replacement\n", 11: "main's line 11\n"}))
-        self.advance_main("long.txt", self.lines({2: "second replacement\n", 11: "main's line 11\n"}))
-        self.git(self.repo, "fetch", "-q", "origin")
-        self.git(self.repo, "merge", "-q", "--no-edit", "origin/main")
-        (self.repo / "long.txt").write_text(self.lines({10: "feature's line 10\n", 11: "main's line 11\n"}))
-        self.commit("feat: edit the bottom")
-        self.git(self.repo, "push", "-q", "origin", "feature")
+        self.squash_stale("long.txt", self.lines(), self.lines({2: "first replacement\n", 11: "retained\n"}),
+                          self.lines({10: "feature edit\n", 11: "retained\n"}),
+                          later=self.lines({2: "second replacement\n", 11: "retained\n"}))
         self.assertEqual(self.run_land(), land.REFUSED, self.output)
         self.assertIn("long.txt lacks", self.output)
 
-    def squash_stale(self, path, before, after, branch):
-        """Main writes BEFORE then AFTER to PATH; the branch, started at BEFORE,
-        writes BRANCH and is squashed onto main without rebasing."""
+    def test_restoring_a_hunk_and_a_later_adjacent_edit_is_refused(self):
+        self.squash_stale("long.txt", self.lines(), self.lines({2: "first replacement\n", 11: "retained\n"}),
+                          self.lines({10: "feature edit\n", 11: "retained\n"}),
+                          later=self.lines({2: "second replacement\n", 3: "new line 3\n", 11: "retained\n"}))
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertIn("long.txt lacks", self.output)
+
+    def squash_stale(self, path, before, after, branch, *, later=None):
+        """Main writes BEFORE, AFTER and optionally LATER to PATH.
+
+        The branch starts at BEFORE and writes BRANCH, then squashes onto main.
+        """
         self.advance_main(path, before)
         self.git(self.repo, "fetch", "-q", "origin")
         self.git(self.repo, "merge", "-q", "--no-edit", "origin/main")
         self.git(self.repo, "push", "-q", "origin", "feature")
         self.advance_main(path, after)
+        if later is not None:
+            self.advance_main(path, later)
         (self.repo / path).write_text(branch)
         self.commit("feat: edit the file")
         self.git(self.repo, "fetch", "-q", "origin")
@@ -439,15 +440,8 @@ class LandTests(unittest.TestCase):
         current = before.replace("old\n", "current\n").replace("line 5\n", "retained\n")
         later = current.replace("original block\nshared a\nshared b\nshared c\n",
                                 "main heading\nmain a\nmain b\nmain c\n")
-        self.advance_main("long.txt", before)
-        self.advance_main("long.txt", current)
-        self.advance_main("long.txt", later)
-        self.git(self.repo, "fetch", "-q", "origin")
-        self.git(self.repo, "merge", "-q", "--no-edit", "origin/main")
         branch = later.replace("main heading\n", "new block\n" + block + "end of new block\nfeature heading\n")
-        (self.repo / "long.txt").write_text(branch)
-        self.commit("feat: add a block and rename the original")
-        self.git(self.repo, "push", "-q", "origin", "feature")
+        self.squash_stale("long.txt", before, current, branch, later=later)
         self.assertEqual(self.run_land(), 0, self.output)
 
     def test_a_repeated_old_block_on_main_does_not_hide_a_partial_restore(self):

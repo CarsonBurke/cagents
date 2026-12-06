@@ -366,13 +366,10 @@ def lacks_change(root, base, head, path, history):
                     # Locate the old text's site on main before comparing
                     # the PR. A new copy elsewhere can fool Git's apply check.
                     if parent_to_base is None:
-                        parent_to_base = changed_ranges(file_patch(root, path, parent, base, 0))
+                        parent_to_base = list(diff_edits(file_patch(root, path, parent, base, 0)))
                     if pr_edits is None:
-                        pr_edits = {}
-                        for edit in HUNK_START.split(pr_patch)[1:]:
-                            site, _ = hunk_ranges(edit)
-                            pr_edits[site.start, site.stop] = [line[1:] for line in edit.split(b"\n")
-                                                               if line.startswith(b"+")]
+                        pr_edits = {(old.start, old.stop): [line[1:] for line in body if line.startswith(b"+")]
+                                    for old, _, body in diff_edits(pr_patch)}
                     if not restores_lines(removed, parent_to_base, pr_edits):
                         continue
                 else:
@@ -389,7 +386,7 @@ def lacks_change(root, base, head, path, history):
 
 
 HUNK_START = re.compile(rb"(?m)^(?=@@ )")
-HUNK_RANGE = re.compile(rb"(?m)^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+HUNK_RANGE = re.compile(rb"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
 def file_patch(root, path, before, after, context):
@@ -409,29 +406,33 @@ def hunk_ranges(hunk):
     return line_range(old, old_count), line_range(new, new_count)
 
 
-def changed_ranges(patch):
-    """Old and new ranges, in order, from a diff with zero context."""
-    return [(line_range(old, old_count), line_range(new, new_count))
-            for old, old_count, new, new_count in HUNK_RANGE.findall(patch)]
+def diff_edits(patch):
+    """Old and new ranges and changed lines from a diff with zero context."""
+    for hunk in HUNK_START.split(patch)[1:]:
+        old, new = hunk_ranges(hunk)
+        yield old, new, hunk.split(b"\n")[1:]
 
 
 def restores_lines(removed, main_changes, pr_edits):
-    """Whether the PR's edit at each affected base range restores the old text."""
+    """Whether the PR reverses the base edits that removed this hunk's lines."""
     restored = 0
-    for old, base in main_changes:
-        lines = [text for line, text in removed.items() if line in old]
-        # A wider edit can introduce the old text inside a different block,
-        # even at the same gap. Require the edit itself to restore the text.
-        if lines and pr_edits.get((base.start, base.stop)) == lines:
-            restored += len(lines)
+    for old, base, body in main_changes:
+        count = sum(line in old for line in removed)
+        if count:
+            # This range can include text changed by later main commits.
+            # Compare the whole edit so a new block containing old text
+            # does not count as a reversal.
+            before = [line[1:] for line in body if line.startswith(b"-")]
+            if pr_edits.get((base.start, base.stop)) == before:
+                restored += count
     return restored == len(removed)
 
 
 def touched_lines(hunk, old, new):
-    removed, added = {}, set()
+    removed, added = set(), set()
     for line in hunk.split(b"\n")[1:]:
         if line.startswith(b"-"):
-            removed[old] = line[1:]
+            removed.add(old)
         elif line.startswith(b"+"):
             added.add(new)
         if line.startswith((b"-", b" ")):
