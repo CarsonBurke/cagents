@@ -13800,7 +13800,7 @@ fn the_git_tab_strip_offers_every_view_it_is_not_already_showing() {
     let mut state = panel_state(&model);
     for tab in ChangesTab::ALL {
         state.changes_tab = tab;
-        let published = frame_enter_presses(&renderer, git_panel(&model, &state, false));
+        let published = frame_enter_presses(&renderer, git_panel(&model, &state, 380.0, false));
         let offered: Vec<ChangesTab> = published
             .iter()
             .filter_map(|action| match action {
@@ -13936,7 +13936,7 @@ fn the_list_mode_toggle_follows_the_view_it_arranges() {
     for tab in ChangesTab::ALL {
         state.changes_tab = tab;
         let modes: Vec<FileListMode> =
-            frame_enter_presses(&renderer, git_panel(&model, &state, false))
+            frame_enter_presses(&renderer, git_panel(&model, &state, 380.0, false))
                 .into_iter()
                 .filter_map(|action| match action {
                     SidebarAction::SetChangeListMode { mode, .. } => Some(mode),
@@ -13956,7 +13956,7 @@ fn the_list_mode_toggle_follows_the_view_it_arranges() {
         key: main_key(),
         mode: FileListMode::Tree,
     });
-    let names = accessible_names(&renderer, git_panel(&model, &state, false));
+    let names = accessible_names(&renderer, git_panel(&model, &state, 380.0, false));
     assert!(names.iter().any(|name| name == "View as list"), "{names:?}");
     assert!(
         !names.iter().any(|name| name == "View as tree"),
@@ -13970,7 +13970,7 @@ fn every_panel_tab_is_named() {
     let renderer = headless_renderer();
     let model = panel_model();
     let state = panel_state(&model);
-    let names = accessible_names(&renderer, git_panel(&model, &state, false));
+    let names = accessible_names(&renderer, git_panel(&model, &state, 380.0, false));
     for tab in ChangesTab::ALL {
         assert!(
             names.iter().any(|name| name.starts_with(tab.description())),
@@ -14181,7 +14181,7 @@ fn a_clean_worktree_draws_no_commit_box() {
     model.source_control = Some(SourceControlModel::ready(main_key(), &clean));
     let mut state = panel_state(&model);
     state.changes_tab = ChangesTab::Changes;
-    let names = accessible_names(&renderer, git_panel(&model, &state, false));
+    let names = accessible_names(&renderer, git_panel(&model, &state, 380.0, false));
     for absent in ["Commit subject", "Commit", "Amend"] {
         assert!(
             !names.iter().any(|name| name == absent),
@@ -14199,7 +14199,8 @@ fn a_clean_worktree_draws_no_commit_box() {
     );
 
     // The last commit can still be amended, which brings the box back.
-    let actions = frame_enter_presses_at_width(&renderer, git_panel(&model, &state, false), 380.0);
+    let actions =
+        frame_enter_presses_at_width(&renderer, git_panel(&model, &state, 380.0, false), 380.0);
     let amend = SidebarAction::AmendChanged {
         key: main_key(),
         amend: true,
@@ -14227,7 +14228,7 @@ fn a_clean_worktree_draws_no_commit_box() {
     };
     let mut pushed_model = panel_model();
     pushed_model.source_control = Some(SourceControlModel::ready(main_key(), &pushed));
-    let names = accessible_names(&renderer, git_panel(&pushed_model, &state, false));
+    let names = accessible_names(&renderer, git_panel(&pushed_model, &state, 380.0, false));
     assert!(
         !names.iter().any(|name| name == "Amend last commit"),
         "{names:?}"
@@ -14237,7 +14238,7 @@ fn a_clean_worktree_draws_no_commit_box() {
         key: main_key(),
         message: "a draft".into(),
     });
-    let names = accessible_names(&renderer, git_panel(&model, &state, false));
+    let names = accessible_names(&renderer, git_panel(&model, &state, 380.0, false));
     assert!(
         names.iter().any(|name| name == "Commit subject"),
         "{names:?}"
@@ -14327,7 +14328,7 @@ fn committing_is_offered_only_by_the_working_tree_view() {
     });
     for tab in ChangesTab::ALL {
         state.changes_tab = tab;
-        let commits = frame_enter_presses(&renderer, git_panel(&model, &state, false))
+        let commits = frame_enter_presses(&renderer, git_panel(&model, &state, 380.0, false))
             .iter()
             .any(|action| matches!(action, SidebarAction::Commit { .. }));
         assert_eq!(
@@ -14361,7 +14362,7 @@ fn every_change_group_folds_away_its_rows() {
             }
         )
     };
-    let open = frame_enter_presses(&renderer, git_panel(&model, &state, false));
+    let open = frame_enter_presses(&renderer, git_panel(&model, &state, 380.0, false));
     assert!(
         open.iter().any(unstaged_row),
         "the fixture must draw unstaged rows for this test to mean anything; it published \
@@ -14372,7 +14373,7 @@ fn every_change_group_folds_away_its_rows() {
         section: PanelSection::Unstaged,
     });
     assert!(!state.section_expanded(PanelSection::Unstaged));
-    let folded = frame_enter_presses(&renderer, git_panel(&model, &state, false));
+    let folded = frame_enter_presses(&renderer, git_panel(&model, &state, 380.0, false));
     assert!(
         !folded.iter().any(unstaged_row),
         "a folded group must draw none of its rows; it published {folded:?}"
@@ -14401,7 +14402,7 @@ fn no_panel_command_is_pressable_while_a_dialog_is_open() {
 
     // The Changes view contains index mutations; History and Branch are
     // separate views with their own commands, and each must stand down.
-    let live = frame_enter_presses(&renderer, git_panel(&model, &state, false));
+    let live = frame_enter_presses(&renderer, git_panel(&model, &state, 380.0, false));
     assert!(
         live.iter()
             .any(|action| matches!(action, SidebarAction::Stage { .. })),
@@ -14628,7 +14629,10 @@ fn an_all_ours_merge_is_committed_with_nothing_staged() {
 
     state.adopt_operation_message(source);
     assert_eq!(state.commit_message(), "Merge branch 'side'");
-    let actions = frame_enter_presses(&headless_renderer(), git_panel(&model, &state, false));
+    let actions = frame_enter_presses(
+        &headless_renderer(),
+        git_panel(&model, &state, 380.0, false),
+    );
     assert!(
         actions.iter().any(|action| matches!(
             action,
@@ -14851,7 +14855,10 @@ fn an_empty_pick_offers_skip_rather_than_commit() {
         assert!(!source.can_commit("theirs"));
 
         state.adopt_operation_message(source);
-        let actions = frame_enter_presses(&headless_renderer(), git_panel(&model, &state, false));
+        let actions = frame_enter_presses(
+            &headless_renderer(),
+            git_panel(&model, &state, 380.0, false),
+        );
         assert!(
             actions.iter().any(|action| matches!(
                 action,
@@ -14912,7 +14919,10 @@ fn a_rebase_step_is_committed_by_continuing_from_the_commit_box() {
     state.adopt_operation_message(source);
     assert_eq!(state.commit_message(), "theirs\n\nThe body.");
 
-    let actions = frame_enter_presses(&headless_renderer(), git_panel(&model, &state, false));
+    let actions = frame_enter_presses(
+        &headless_renderer(),
+        git_panel(&model, &state, 380.0, false),
+    );
     let continues = actions
         .iter()
         .filter(|action| {
@@ -14968,7 +14978,10 @@ fn a_rebase_with_nothing_staged_continues_without_a_message() {
     let source = model.source_control.as_ref().unwrap();
     assert_eq!(state.commit_message(), "");
     assert!(source.can_skip());
-    let actions = frame_enter_presses(&headless_renderer(), git_panel(&model, &state, false));
+    let actions = frame_enter_presses(
+        &headless_renderer(),
+        git_panel(&model, &state, 380.0, false),
+    );
     assert!(
         actions.iter().any(|action| matches!(
             action,
@@ -14996,7 +15009,10 @@ fn a_rebase_with_nothing_staged_continues_without_a_message() {
     );
     // Git will not continue over them either, so the box says what to do.
     let (model, state) = operation_panel(&edited);
-    let actions = frame_enter_presses(&headless_renderer(), git_panel(&model, &state, false));
+    let actions = frame_enter_presses(
+        &headless_renderer(),
+        git_panel(&model, &state, 380.0, false),
+    );
     assert!(
         !actions
             .iter()
@@ -15581,7 +15597,8 @@ fn inspector_panels_are_as_tall_as_their_content_and_never_scroll_themselves() {
     assert!(height > 0.0 && height < 2_000.0, "Files is {height} tall");
     // The full-height panels keep scrolling their rows themselves.
     state.changes_tab = ChangesTab::Changes;
-    let (scrollables, _) = scrollables_and_height(&renderer, git_panel(&model, &state, false));
+    let (scrollables, _) =
+        scrollables_and_height(&renderer, git_panel(&model, &state, 380.0, false));
     assert_eq!(scrollables, 1);
 }
 
