@@ -4042,22 +4042,32 @@ mod tests {
             content.perform(paste.clone());
             reference.0.get_mut().editor.perform(paste);
             assert!(content.0.borrow().pending_edit_scroll.is_none());
-            content.perform(action.clone());
-            reference.0.get_mut().editor.perform(action.clone());
-            assert_eq!(content.cursor(), reference.cursor(), "{action:?}");
-            assert_eq!(content.selection(), reference.selection(), "{action:?}");
-            let shaped = content
+            let previously_shaped: Vec<_> = content
                 .0
                 .borrow()
                 .editor
                 .buffer()
                 .lines
                 .iter()
-                .filter(|line| line.shape_opt().is_some())
+                .map(|line| line.shape_opt().is_some())
+                .collect();
+            content.perform(action.clone());
+            reference.0.get_mut().editor.perform(action.clone());
+            assert_eq!(content.cursor(), reference.cursor(), "{action:?}");
+            assert_eq!(content.selection(), reference.selection(), "{action:?}");
+            let newly_shaped = content
+                .0
+                .borrow()
+                .editor
+                .buffer()
+                .lines
+                .iter()
+                .zip(previously_shaped)
+                .filter(|(line, was_shaped)| !was_shaped && line.shape_opt().is_some())
                 .count();
             assert!(
-                shaped < 100,
-                "queued {action:?} eagerly shaped {shaped} rows"
+                newly_shaped < 100,
+                "queued {action:?} eagerly shaped {newly_shaped} additional rows"
             );
             layout_content(&mut content, 500.0, 240.0);
             layout_content(&mut reference, 500.0, 240.0);
