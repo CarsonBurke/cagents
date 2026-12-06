@@ -403,6 +403,39 @@ session_runtime() {
     )
 }
 
+# A missing IPC socket can make the harness mark a live compositor dead.
+# Use its recorded PID to confirm exit before cleaning up after a failed stop.
+session_compositor_exited() (
+    [ "$(session_runtime "$1")" = "$2" ] || return 1
+    listing=$(niri-harness --json list 2>/dev/null) || return 1
+    printf '%s\n' "$listing" | /usr/bin/python3 -I -B -c '
+import json
+import os
+from pathlib import Path
+import sys
+
+try:
+    (session,) = (row for row in json.load(sys.stdin) if row["name"] == sys.argv[1])
+    pid = session["pid"]
+    if session["alive"] is not False or type(pid) is not int or pid <= 1:
+        sys.exit(1)
+except (TypeError, ValueError, KeyError):
+    sys.exit(1)
+
+try:
+    os.kill(pid, 0)
+except ProcessLookupError:
+    sys.exit(0)
+except (OSError, OverflowError):
+    sys.exit(1)
+try:
+    stat = Path(f"/proc/{pid}/stat").read_bytes()
+except OSError:
+    sys.exit(1)
+sys.exit(stat.rpartition(b") ")[2][:1] not in (b"Z", b"X"))
+' "$1"
+)
+
 # Where an instance's own notes go: its state directory, which outlives its
 # runtime directory, so the next launch or listing can say what happened.
 state_root=${XDG_STATE_HOME:-$HOME/.local/state}
@@ -1369,11 +1402,8 @@ stop_instance_session() {
             done
         fi
     fi
-    # A failed runtime cleanup leaves a dead record that we can sweep.
-    # The harness skips unreadable records, so a missing row proves nothing.
     if ! harness_output=$(niri-harness --session "$harness_session" stop 2>&1 >/dev/null); then
-        if [ "$(session_state "$harness_session")" != dead ] ||
-            [ "$(session_runtime "$harness_session")" != "$runtime" ]; then
+        if ! session_compositor_exited "$harness_session" "$runtime"; then
             [ -z "$harness_output" ] || printf '%s\n' "$harness_output" >&2
             printf '%s\n' "could not confirm that instance $instance stopped" >&2
             return 1

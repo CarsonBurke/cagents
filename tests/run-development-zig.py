@@ -1368,19 +1368,31 @@ case " $* " in *" start --help "*) exit 0 ;; esac
 sessions='{self.sessions}'
 printf '%s\\n' "$*" >>'{self.harness_calls}'
 session=
+json=false
 while [ "$#" -gt 0 ]; do
     case $1 in
         --session) session=$2; shift 2 ;;
+        --json) json=true; shift ;;
         list)
+            separator=
+            [ "$json" = false ] || printf '['
             for file in "$sessions"/*; do
                 [ -f "$file" ] || continue
-                read -r state runtime <"$file"
-                printf '%s %s headless 0%%  %s/%s root\\n' "${{file##*/}}" "$state" "$sessions" "${{file##*/}}.d"
+                read -r state runtime pid <"$file"
+                if [ "$json" = true ]; then
+                    alive=true
+                    [ "$state" != dead ] || alive=false
+                    printf '%s{{"name":"%s","pid":%s,"alive":%s}}' "$separator" "${{file##*/}}" "${{pid:-null}}" "$alive"
+                    separator=,
+                else
+                    printf '%s %s headless 0%%  %s/%s root\\n' "${{file##*/}}" "$state" "$sessions" "${{file##*/}}.d"
+                fi
             done
+            [ "$json" = false ] || printf ']\\n'
             exit 0 ;;
         env)
             [ -f "$sessions/$session" ] || exit 1
-            read -r state runtime <"$sessions/$session"
+            read -r state runtime pid <"$sessions/$session"
             printf "export XDG_RUNTIME_DIR='%s'\\n" "$runtime"
             exit 0 ;;
         stop)
@@ -1389,9 +1401,15 @@ while [ "$#" -gt 0 ]; do
                 exit 1
             fi
             if [ "${{FAKE_HARNESS_STOP:-}}" = runtime-left ]; then
-                read -r state runtime <"$sessions/$session"
-                printf 'dead %s\n' "$runtime" >"$sessions/$session"
+                read -r state runtime pid <"$sessions/$session"
+                printf 'dead %s %s\\n' "$runtime" 2147483647 >"$sessions/$session"
                 printf '%s\n' 'fixture harness left the runtime behind' >&2
+                exit 1
+            fi
+            if [ "${{FAKE_HARNESS_STOP:-}}" = socket-lost ]; then
+                read -r state runtime pid <"$sessions/$session"
+                printf 'dead %s %s\\n' "$runtime" "$pid" >"$sessions/$session"
+                printf '%s\\n' 'fixture harness lost the compositor socket' >&2
                 exit 1
             fi
             rm -f "$sessions/$session"
@@ -1430,7 +1448,6 @@ exit 1
         started with its runtime, and the runner's record when given."""
         runtime = self.runtime_root / f"nh-{name}"
         runtime.mkdir()
-        (self.sessions / f"cagents-{name}").write_text(f"{state} {runtime}\n")
         root = self.sessions / f"cagents-{name}.d root"
         root.mkdir()
         if age is not None:
@@ -1442,6 +1459,7 @@ exit 1
         process = subprocess.Popen(["sleep", "infinity"], env={"XDG_RUNTIME_DIR": str(runtime),
                                                           "PATH": "/usr/bin:/bin"})
         self.addCleanup(lambda: (process.kill(), process.wait()))
+        (self.sessions / f"cagents-{name}").write_text(f"{state} {runtime} {process.pid}\n")
         # The runner finds this process by its exact entry in procfs. Wait for
         # that entry before letting a sweep decide the runtime is already empty.
         environ = Path(f"/proc/{process.pid}/environ")
@@ -1643,6 +1661,16 @@ exit 1
                                  FAKE_HARNESS_STOP="record-unreadable")
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("fixture harness cannot read the session record", result.stderr)
+        self.assertTrue(runtime.is_dir())
+        self.assertIsNone(process.poll())
+        self.assertNotIn("start --backend", self.harness_calls.read_text())
+
+    def test_a_missing_compositor_socket_does_not_prove_a_failed_stop(self):
+        runtime, process = self.session("disconnected", state="live")
+        result = self.run_runner("--browserless", "--instance", "disconnected", "--fresh-daemon", "--keep",
+                                 FAKE_HARNESS_STOP="socket-lost")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("fixture harness lost the compositor socket", result.stderr)
         self.assertTrue(runtime.is_dir())
         self.assertIsNone(process.poll())
         self.assertNotIn("start --backend", self.harness_calls.read_text())
