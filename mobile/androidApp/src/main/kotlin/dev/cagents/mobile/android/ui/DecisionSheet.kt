@@ -60,6 +60,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -88,6 +89,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -258,12 +260,19 @@ fun DecisionSheet(
             val statusBar = with(LocalDensity.current) { WindowInsets.statusBars.getTop(this).toDp() }
             val height = if (maxHeight == Dp.Infinity) screen else maxHeight
             val room = (height - statusBar - ABOVE_THE_SHEET).coerceAtLeast(MIN_ROOM)
-            Column(Modifier.widthIn(max = SHEET_MEASURE)) {
+            // Short and wide, as a phone on its side: the answers sit beside
+            // the request, so both are in view, and the conversation gives
+            // the sheet all the height it has.
+            val beside = room < TIGHT_ROOM && maxWidth >= BESIDE_WIDTH
+            Column(Modifier.widthIn(max = if (beside) maxWidth else SHEET_MEASURE)) {
                 DecisionPanel(
                     requests, request, decision, state, features, enabled, onAnswer,
                     onReply = onReply,
                     onStop = onStop,
-                    room = Room(room, preferred = screen * if (screen < 700.dp) 0.5f else 0.42f),
+                    room = when {
+                        beside -> Room((height - statusBar - TITLE_BAR).coerceAtLeast(MIN_ROOM), preferred = height, beside = true)
+                        else -> Room(room, preferred = screen * if (screen < 700.dp) 0.5f else 0.42f)
+                    },
                 )
                 trailing()
             }
@@ -274,10 +283,19 @@ fun DecisionSheet(
 /** What the conversation keeps above the sheet: its title bar and a glimpse of the conversation. */
 private val ABOVE_THE_SHEET = 120.dp
 
+/** The conversation's title bar, which stays above the sheet however short the screen. */
+private val TITLE_BAR = 64.dp
+
+/** The least width at which a short sheet sets its answers beside the request. */
+private val BESIDE_WIDTH = 600.dp
+
+/** How wide the answers are beside the request. */
+private val ANSWERS_WIDTH = 300.dp
+
 /** The least the sheet takes however little the screen leaves, scrolling whole within it. */
 private val MIN_ROOM = 160.dp
 
-/** Below this, the request and its answers scroll together rather than the request alone. */
+/** Below this, the request and its answers share the scroll, or on a wide screen sit side by side. */
 private val TIGHT_ROOM = 400.dp
 
 /** How many lines of a command or patch the sheet shows before offering the whole request. */
@@ -290,7 +308,7 @@ private const val LINES_AT_A_TIME = 50
  * The sheet's height: [limit], the most it may take, and [preferred], the
  * most its request should, so the conversation stays in view on a large screen.
  */
-private data class Room(val limit: Dp, val preferred: Dp)
+private data class Room(val limit: Dp, val preferred: Dp, val beside: Boolean = false)
 
 /** The full-screen request draws over the app's own bars, so its system bars match its theme. */
 @Composable
@@ -409,10 +427,42 @@ private fun DecisionPanel(
     }
     val lines = remember(decision) { decision.material?.text?.lines().orEmpty() }
     val scroll = rememberScrollState()
-    val tight = room != null && room.limit < TIGHT_ROOM
+    val beside = room?.takeIf { it.beside }
+    val tight = room != null && room.limit < TIGHT_ROOM && beside == null
     // Whether the sheet holds back any of the request, which the whole request shows.
     val clipped = room != null && (scroll.maxValue > 0 || lines.size > INLINE_LINES)
     val onExpand = { state.expandedFor = request.id }
+    val inline: @Composable (Modifier) -> Unit = { modifier ->
+        Column(modifier.padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Spacer(Modifier.size(0.dp))
+            Lead(decision)
+            decision.material?.let { material ->
+                MaterialBlock(material, lines.take(INLINE_LINES))
+                if (lines.size > INLINE_LINES) {
+                    TextButton(onClick = onExpand, modifier = Modifier.heightIn(min = 48.dp)) {
+                        Text("Show all ${lines.size} lines")
+                    }
+                }
+            }
+            decision.workingDirectory?.let { WorkingDirectory(it, decision.directoryIsSessions) }
+            Fields(decision, answers, features, live, state, request, send)
+            Spacer(Modifier.size(0.dp))
+        }
+    }
+
+    if (beside != null) {
+        Row(Modifier.heightIn(max = beside.limit).padding(top = 12.dp)) {
+            Column(Modifier.weight(1f).verticalScroll(scroll)) {
+                Header(decision, position, requests.size, enabled, onClose = null, onExpand = onExpand.takeIf { clipped }, onStep = step)
+                inline(Modifier)
+            }
+            VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+            Column(Modifier.width(ANSWERS_WIDTH).verticalScroll(rememberScrollState())) {
+                Actions(decision, answers, features, live, sending, state, request, send, onReply, onStop)
+            }
+        }
+        return
+    }
 
     Column(
         Modifier
@@ -431,29 +481,8 @@ private fun DecisionPanel(
             expanded -> WholeRequest(decision, lines, Modifier.weight(1f, fill = false)) {
                 Fields(decision, answers, features, live, state, request, send)
             }
-            else -> Column(
-                Modifier
-                    .then(
-                        if (tight) Modifier
-                        else Modifier.heightIn(max = room.preferred).weight(1f, fill = false).verticalScroll(scroll),
-                    )
-                    .padding(horizontal = 20.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Spacer(Modifier.size(0.dp))
-                Lead(decision)
-                decision.material?.let { material ->
-                    MaterialBlock(material, lines.take(INLINE_LINES))
-                    if (lines.size > INLINE_LINES) {
-                        TextButton(onClick = onExpand, modifier = Modifier.heightIn(min = 48.dp)) {
-                            Text("Show all ${lines.size} lines")
-                        }
-                    }
-                }
-                decision.workingDirectory?.let { WorkingDirectory(it, decision.directoryIsSessions) }
-                Fields(decision, answers, features, live, state, request, send)
-                Spacer(Modifier.size(0.dp))
-            }
+            tight -> inline(Modifier)
+            else -> inline(Modifier.heightIn(max = room.preferred).weight(1f, fill = false).verticalScroll(scroll))
         }
         HorizontalDivider(Modifier.padding(top = 8.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
         Actions(decision, answers, features, live, sending, state, request, send, onReply, onStop)
@@ -980,7 +1009,7 @@ private fun PrimaryButton(label: String, enabled: Boolean, sending: Boolean, onC
 private fun SecondaryButton(label: String, enabled: Boolean, sending: Boolean, modifier: Modifier, onClick: () -> Unit) {
     OutlinedButton(onClick = onClick, enabled = enabled, modifier = modifier.heightIn(min = 48.dp)) {
         Progress(sending)
-        Text(label, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        Text(label, maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
     }
 }
 
