@@ -188,6 +188,16 @@ struct Line<'a> {
 }
 
 impl Line<'_> {
+    fn phone_comment(&self) -> (&str, Option<uuid::Uuid>) {
+        let Some((name, value)) = self.comment.rsplit_once(NOTIFICATION_GENERATION) else {
+            return (self.comment, None);
+        };
+        match value.strip_suffix(']').and_then(|value| value.parse().ok()) {
+            Some(generation) => (name.trim_end(), Some(generation)),
+            None => (self.comment, None),
+        }
+    }
+
     fn option(&self, name: &str) -> Option<&(&str, Option<String>)> {
         self.options
             .iter()
@@ -380,6 +390,10 @@ fn is_phone_line(line: &Line<'_>) -> bool {
         .is_some_and(|words| runs_bridge(&words, &["--mobile"]))
 }
 
+// This suffix cannot be produced by a device name. Keep it on the SSH key
+// line so older versions revoke it when they remove the pairing.
+const NOTIFICATION_GENERATION: &str = "[cagents-notify:";
+
 fn is_pairing_line(line: &Line<'_>) -> bool {
     line.comment.starts_with(PAIRING_COMMENT)
         && line
@@ -407,11 +421,12 @@ pub fn phones(contents: &str) -> Vec<Phone> {
         .filter(is_phone_line)
         .map(|line| {
             let executable = line.command().and_then(|words| words.into_iter().next());
+            let (name, _) = line.phone_comment();
             Phone {
-                name: if line.comment.is_empty() {
+                name: if name.is_empty() {
                     "Phone".into()
                 } else {
-                    line.comment.to_owned()
+                    name.to_owned()
                 },
                 restricted: line.restricted(),
                 missing_executable: executable.filter(|path| !Path::new(path).exists()),
@@ -669,58 +684,26 @@ impl AuthorizedKeys {
         Ok(directory.join("cagents-notify").join(name))
     }
 
-    fn topic_is_absent(&self, key: &PublicKey) -> bool {
-        let Ok(path) = self.topic_path(key) else {
-            return false;
-        };
-        let directory = path.parent().expect("topic directory");
-        if crate::secure_file::reject_symlink_components(directory).is_err() {
-            return false;
-        }
-        match fs::symlink_metadata(directory) {
-            Err(error) => error.kind() == io::ErrorKind::NotFound,
-            Ok(metadata) if metadata.uid() == effective_uid() && metadata.mode() & 0o022 == 0 => {
-                // A regular file at the sidecar directory cannot contain an old topic.
-                metadata.is_file()
-                    || (metadata.is_dir()
-                        && fs::symlink_metadata(path)
-                            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound))
-            }
-            Ok(_) => false,
-        }
-    }
-
-    fn read_topic(&self, key: &PublicKey) -> io::Result<String> {
+    fn read_topic(&self, key: &PublicKey) -> io::Result<(uuid::Uuid, String)> {
         let path = self.topic_path(key)?;
         crate::secure_file::reject_symlink_components(&path)?;
         let file = crate::secure_file::open_existing_private_file_readonly(&path)?;
-        let mut topic = String::new();
-        file.take(33).read_to_string(&mut topic)?;
+        let mut contents = String::new();
+        file.take(70).read_to_string(&mut contents)?;
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "Invalid mobile relay topic");
+        let (generation, topic) = contents.split_once(' ').ok_or_else(invalid)?;
+        let generation = generation.parse().map_err(|_| invalid())?;
         if topic.len() != 32
             || !topic
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Invalid mobile relay topic",
-            ));
+            return Err(invalid());
         }
-        Ok(topic)
+        Ok((generation, topic.to_owned()))
     }
 
-    /// Called under the authorized_keys lock. A new pairing rotates any topic
-    /// left behind by an interrupted edit or an externally removed SSH key.
-    fn ensure_topic(&self, key: &PublicKey, rotate: bool) -> Result<(), String> {
-        if !rotate {
-            match self.read_topic(key) {
-                Ok(_) => return Ok(()),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(_) => {
-                    return Err("Could not read the phone's private notification topic".into());
-                }
-            }
-        }
+    fn write_topic(&self, key: &PublicKey, generation: uuid::Uuid) -> Result<(), String> {
         let path = self
             .topic_path(key)
             .map_err(|_| "Could not find private phone notification storage")?;
@@ -730,7 +713,7 @@ impl AuthorizedKeys {
         getrandom::fill(&mut random)
             .map_err(|_| "Could not generate a private notification topic")?;
         let topic: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
-        replace(&path, &topic, 0o600)
+        replace(&path, &format!("{generation} {topic}"), 0o600)
             .map_err(|_| "Could not save the phone's private notification topic".into())
     }
 
@@ -739,18 +722,29 @@ impl AuthorizedKeys {
     pub fn notification_topic(
         &self,
         fingerprint: &str,
+        generation: uuid::Uuid,
         relay: &url::Url,
     ) -> Result<String, &'static str> {
         self.check(false)
             .map_err(|_| "Could not read phone pairings")?;
-        let phones = self.phones().map_err(|_| "Could not read phone pairings")?;
-        let phone = phones
-            .into_iter()
-            .find(|phone| phone.restricted && phone.key.fingerprint() == fingerprint)
+        let current = self.read().map_err(|_| "Could not read phone pairings")?;
+        let phone = current
+            .lines()
+            .filter_map(parse_line)
+            .find(|line| {
+                line.restricted() && is_phone_line(line) && line.key.fingerprint() == fingerprint
+            })
             .ok_or("The selected phone is no longer paired")?;
-        let secret = self
+        const RESELECT: &str = "Select the paired phone again to allow mobile notifications";
+        if phone.phone_comment().1 != Some(generation) {
+            return Err(RESELECT);
+        }
+        let (topic_generation, secret) = self
             .read_topic(&phone.key)
             .map_err(|_| "The selected phone has no readable notification topic")?;
+        if topic_generation != generation {
+            return Err(RESELECT);
+        }
         // Each relay gets a separate 128-bit topic, so a previous relay
         // never learns the topic used after changing servers.
         let mut hash = Sha256::new();
@@ -764,19 +758,55 @@ impl AuthorizedKeys {
         Ok(topic)
     }
 
-    /// Add the topic for a phone paired before this version, after the person
-    /// explicitly selects it for notifications.
-    pub fn prepare_notification_phone(&self, key: &PublicKey) -> Result<(), String> {
+    /// Bind relay consent to the current restricted SSH authorization.
+    pub fn prepare_notification_phone(&self, key: &PublicKey) -> Result<uuid::Uuid, String> {
         self.edit(|current| {
-            if !current
-                .lines()
-                .filter_map(parse_line)
-                .any(|line| line.key == *key && is_phone_line(&line) && line.restricted())
-            {
-                return Err("The selected phone is no longer paired".into());
+            let (start, text, line) = current
+                .split_inclusive('\n')
+                .scan(0, |start, text| {
+                    let index = *start;
+                    *start += text.len();
+                    Some((index, text))
+                })
+                .find_map(|(start, text)| {
+                    let line = parse_line(text)?;
+                    (line.key == *key && is_phone_line(&line) && line.restricted())
+                        .then_some((start, text, line))
+                })
+                .ok_or("The selected phone is no longer paired")?;
+            let (_, old_generation) = line.phone_comment();
+            if let Some(generation) = old_generation {
+                match self.read_topic(key) {
+                    Ok((saved, _)) if saved == generation => return Ok((None, generation)),
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(_) => {
+                        return Err("Could not read the phone's private notification topic".into());
+                    }
+                }
             }
-            self.ensure_topic(key, false)?;
-            Ok((None, ()))
+
+            // Save the topic first. A failed authorization edit or settings
+            // write cannot make this generation the active destination.
+            let generation = uuid::Uuid::new_v4();
+            self.write_topic(key, generation)?;
+            let entry = text.trim_end_matches(['\r', '\n']);
+            let newline = &text[entry.len()..];
+            let unmarked = if old_generation.is_some() {
+                entry
+                    .rsplit_once(NOTIFICATION_GENERATION)
+                    .expect("generation suffix")
+                    .0
+            } else {
+                entry
+            };
+            let replacement = format!(
+                "{} {NOTIFICATION_GENERATION}{generation}]{newline}",
+                unmarked.trim_end()
+            );
+            let mut next = current.to_owned();
+            next.replace_range(start..start + text.len(), &replacement);
+            Ok((Some(next), generation))
         })
     }
 
@@ -1101,11 +1131,6 @@ impl Pairing {
             for line in without.lines().filter_map(parse_line) {
                 if line.key == request.key {
                     if is_phone_line(&line) {
-                        if self.keys.ensure_topic(&request.key, false).is_err() {
-                            tracing::warn!(
-                                "Could not prepare the paired phone's notification topic"
-                            );
-                        }
                         return Ok((Some(without), Added::AlreadyPaired));
                     }
                     return Err(
@@ -1114,14 +1139,6 @@ impl Pairing {
                             .into(),
                     );
                 }
-            }
-            if let Err(error) = self.keys.ensure_topic(&request.key, true) {
-                // An unavailable optional topic must not block SSH pairing.
-                // Only proceed if a topic from a previous pairing cannot survive.
-                if !self.keys.topic_is_absent(&request.key) {
-                    return Err(error);
-                }
-                tracing::warn!("Could not prepare the paired phone's notification topic");
             }
             let next = appended(&without, &phone_line(&request.key, &request.name, command));
             Ok((Some(next), Added::Added))

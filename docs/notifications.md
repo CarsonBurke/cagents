@@ -67,6 +67,10 @@ alerts on a relay with open topics. Each pairing has a separate topic on each
 relay. Removing the SSH pairing stops sends to that phone. If you change
 servers, run `subscribe` again to get the topic for the new server.
 
+After removing and pairing a phone again, select it with `set --phone` and
+subscribe to its new topic. Follow the same steps once for notification
+settings saved before cagents started recording which pairing you selected.
+
 ```sh
 cagents mobile notify set --enabled true
 cagents mobile notify test

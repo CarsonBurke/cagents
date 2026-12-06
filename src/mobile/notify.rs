@@ -36,6 +36,10 @@ pub struct Settings {
     /// The selected SSH key's fingerprint. The topic is resolved from the
     /// current pairing before delivery.
     pub phone: Option<String>,
+    /// The authorization the person selected, which can change even if the
+    /// phone pairs again with the same SSH key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phone_generation: Option<uuid::Uuid>,
 }
 
 impl Default for Settings {
@@ -47,6 +51,7 @@ impl Default for Settings {
             finished: false,
             revision: None,
             phone: None,
+            phone_generation: None,
         }
     }
 }
@@ -135,6 +140,17 @@ pub fn settings_path() -> Option<PathBuf> {
 }
 
 impl Settings {
+    pub fn selected_phone(&self) -> Result<(&str, uuid::Uuid), &'static str> {
+        let phone = self
+            .phone
+            .as_deref()
+            .ok_or("Choose a paired phone with --phone")?;
+        let generation = self
+            .phone_generation
+            .ok_or("Select the paired phone again with --phone to allow mobile notifications")?;
+        Ok((phone, generation))
+    }
+
     pub fn load(path: &Path) -> Result<Self, &'static str> {
         let file = match crate::secure_file::open_existing_private_file_readonly(path) {
             Ok(file) => file,

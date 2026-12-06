@@ -415,10 +415,10 @@ fn publish(
     alert: Alert,
 ) -> Result<(), Failure> {
     let topic = settings
-        .phone
-        .as_deref()
-        .ok_or("Choose a paired phone for mobile notifications")
-        .and_then(|phone| keys.notification_topic(phone, &settings.server))
+        .selected_phone()
+        .and_then(|(phone, generation)| {
+            keys.notification_topic(phone, generation, &settings.server)
+        })
         .map_err(|message| Failure {
             message,
             retry: None,
