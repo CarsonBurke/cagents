@@ -463,6 +463,12 @@ pub(super) struct DeferredDefaultPane {
     pub(super) intent: TerminalStartIntent,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct TerminalRetirement {
+    pub(super) terminal: TerminalId,
+    pub(super) sequence: u64,
+}
+
 #[derive(Default)]
 pub(super) struct State {
     /// Panes going back to the project they work in, each waiting for the
@@ -615,6 +621,8 @@ pub(super) struct State {
     pub chat_adoptions: HashMap<CardId, crate::session::ChatIdentityAdoption>,
     pub restorations: Vec<crate::persistence::TerminalPaneRestoration>,
     restoration_requests: HashMap<CardId, TerminalId>,
+    /// A committed source-scoped retirement that still held this terminal.
+    pub(super) terminal_retirements: HashMap<CardId, TerminalRetirement>,
     /// What complete saves keep of scope discovery between passes.
     discovery: discovery::ViewDiscovery,
     /// Where each scope's view is in the model, kept between publications.
@@ -949,6 +957,7 @@ impl State {
             chat_adoptions,
             restorations,
             restoration_requests,
+            terminal_retirements,
             discovery: _,
             view_index: _,
             projection_view_facts: _,
@@ -1007,6 +1016,7 @@ impl State {
             chat_adoptions: chat_adoptions.clone(),
             restorations: restorations.clone(),
             restoration_requests: restoration_requests.clone(),
+            terminal_retirements: terminal_retirements.clone(),
             ..Self::default()
         }
     }
@@ -5497,6 +5507,14 @@ impl Cagents {
         let restoration = crate::persistence::TerminalPaneRestoration {
             canonical: pane.id,
             terminal: terminal.id,
+            retired_terminal_panes: self
+                .shared_views
+                .terminal_retirements
+                .iter()
+                .filter_map(|(&alias, retired)| {
+                    (alias != pane.id && retired.terminal == terminal.id).then_some(alias)
+                })
+                .collect(),
         };
         if !self.shared_views.restorations.contains(&restoration) {
             self.shared_views.restorations.push(restoration);
