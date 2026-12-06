@@ -209,7 +209,7 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `lsp_idle_timeout_seconds` | integer | `600` | Idle language-server lifetime after its final document closes (1 second to 7 days) |
 | `lsp_max_sessions` | integer | `8` | Global language-server limit (1–64); idle servers are evicted in least recently used order, active documents are preserved |
 | `language_servers` | array of tables | built-in list | See [Language servers](#language-servers). An empty list turns off language servers |
-| `shortcut_defaults_revision` | integer | `9` | The revision of the built-in shortcut defaults the file's `[keyboard_shortcuts]` has been upgraded to. Written by cagents; a file without it is treated as revision `1`. See [Upgrading older settings files](#upgrading-older-settings-files) |
+| `shortcut_defaults_revision` | integer | `10` | The revision of the built-in shortcut defaults the file's `[keyboard_shortcuts]` has been upgraded to. Written by cagents; a file without it is treated as revision `1`. See [Upgrading older settings files](#upgrading-older-settings-files) |
 | `preference_defaults_revision` | integer | `4` | The revision of the built-in preference defaults the file has been upgraded to. Written by cagents; a file without it is treated as revision `1`. See [Upgrading older settings files](#upgrading-older-settings-files) |
 | `keyboard_shortcuts.*` | array of strings | shown above | See [Keyboard shortcuts](#keyboard-shortcuts) |
 | `notifications.enabled` | boolean | `true` | Enables desktop agent alerts |
@@ -247,9 +247,13 @@ modifiers, joined by `+`. Names are case-insensitive.
 - `chat_account`, `chat_model`, and `chat_permissions` apply only to the
   focused native chat. `chat_account`'s **Ctrl+E** opens the account
   picker; a terminal keeps it as end of line. Account selection is available
-  before the conversation starts. Up/Down or Tab/Shift+Tab choose an account or permission mode, and
-  Enter confirms it. The model picker, and an account picker listing more
+  before the conversation starts. Up/Down or Tab/Shift+Tab choose an account
+  or permission mode, and Enter confirms it. The model picker, and an account picker listing more
   than three accounts, accept a search followed by Enter.
+- **Ctrl+A**, **Ctrl+Z**, **Ctrl+Shift+Z** and **Ctrl+Y** go to a focused
+  text field or editor first, as Select All, undo and redo, even when an
+  action is bound to them; the action runs only when nothing there takes the
+  chord.
 - `new_terminal`, `close_focused_column`, `search_projects`,
   `previous_column`, and `next_column` need at least one chord. The rest
   including the command palette, pane actions and the six `review_*` actions

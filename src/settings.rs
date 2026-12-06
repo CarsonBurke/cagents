@@ -6368,6 +6368,17 @@ next_column = ["Alt+W", "Alt+Right"]
         let loaded = load_revision_9(&[("new_terminal", &["Ctrl+E"])]);
         assert_eq!(loaded.keyboard_shortcuts.new_terminal, ["Ctrl+E"]);
         assert_eq!(loaded.keyboard_shortcuts.chat_account, ["Ctrl+A"]);
+
+        // A hand-written table that leaves the picker out held it on `Ctrl+A`
+        // too, and reads as the new default without listing it.
+        let directory = tempfile::tempdir().unwrap();
+        let path = path_in(&directory);
+        let mut document = toml::Table::new();
+        document.insert("shortcut_defaults_revision".into(), 9.into());
+        document.insert("keyboard_shortcuts".into(), toml::Table::new().into());
+        fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
+        let loaded = load(&path).unwrap();
+        assert_eq!(loaded.keyboard_shortcuts.chat_account, ["Ctrl+E"]);
     }
 
     /// A table written before commands could be run from a shortcut gains

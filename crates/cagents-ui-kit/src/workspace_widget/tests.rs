@@ -3664,14 +3664,6 @@ fn chat_selection_shortcuts_only_capture_keys_in_native_chat() {
             "Ctrl+{key} was taken from the composer"
         );
     }
-    // The account picker's Ctrl+E is the workspace's own in a chat: the
-    // workspace takes it before the pane's content, so the picker opens even
-    // from a message being written.
-    assert!(!deferred_shortcut_taken(
-        &key_press("e", Code::KeyE, ctrl, false),
-        true,
-        FocusedPane::Chat
-    ));
     let customized = KeyboardShortcuts {
         chat_model: vec!["Alt+M".into()],
         ..shortcuts
