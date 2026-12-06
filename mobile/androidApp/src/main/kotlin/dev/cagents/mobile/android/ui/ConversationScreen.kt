@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -24,8 +25,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.ChecklistRtl
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.Schedule
+import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -47,6 +50,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -76,12 +80,15 @@ import dev.cagents.mobile.client.ConnectionState
 import dev.cagents.mobile.client.Conversation
 import dev.cagents.mobile.client.RemoteState
 import dev.cagents.mobile.client.computerName
+import dev.cagents.mobile.client.sendNowCaption
+import dev.cagents.mobile.client.sendQueueNowLabel
 import dev.cagents.mobile.protocol.ConversationState
 import dev.cagents.mobile.protocol.Feature
 import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.PlanStatus
 import dev.cagents.mobile.protocol.SendMode
 import kotlin.time.TimeMark
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
@@ -154,6 +161,14 @@ fun ConversationScreen(
                     navigationIcon = {
                         onBack?.let { IconButton(onClick = it) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Back") } }
                     },
+                    actions = {
+                        val open = conversation?.loaded == true && conversation.ended == null && !state.exited && state.readOnly == null
+                        if (open && view.capabilities.can(Feature.ChatSettings)) {
+                            IconButton(onClick = { watch.settingsOpen = true }) {
+                                Icon(Icons.Outlined.Tune, "Conversation settings")
+                            }
+                        }
+                    },
                     title = {
                         Column {
                             Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -202,6 +217,9 @@ fun ConversationScreen(
             }
         },
     ) { padding ->
+        if (watch.settingsOpen && conversation?.loaded == true) {
+            ComposerSheet(vm, session, conversation, view.capabilities, live, watch)
+        }
         Box(Modifier.fillMaxSize().padding(padding)) {
             when {
                 conversation == null || (!conversation.loaded && conversation.ended == null) ->
@@ -312,11 +330,49 @@ internal class ConversationWatch(private val vm: MainViewModel, private val sess
         }
     }
 
-    /** Sends the draft as [text]; [done] says whether the computer took it. */
-    fun send(text: String, mode: SendMode, done: (Boolean) -> Unit) {
+    /** Whether the conversation's settings sheet is open, from the composer or the menu. */
+    var settingsOpen by mutableStateOf(false)
+
+    /** Asks the composer's field for focus, as choosing "Commands" does; counts requests. */
+    var focusRequests by mutableIntStateOf(0)
+        private set
+
+    fun focusField() {
+        focusRequests++
+    }
+
+    /** A photo being made ready to send, and why the last one couldn't be. */
+    var preparing by mutableStateOf(false)
+        private set
+    var imageError by mutableStateOf<String?>(null)
+        private set
+
+    /** Makes the photo at [uri] the draft's, scaled and encoded to send. */
+    fun attach(context: android.content.Context, uri: android.net.Uri) {
+        val app = context.applicationContext
+        preparing = true
+        imageError = null
+        viewModelScope.launch {
+            try {
+                image = prepareImage(app, uri)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                imageError = "Couldn’t prepare this image. Try a smaller photo."
+            } finally {
+                preparing = false
+            }
+        }
+    }
+
+    /**
+     * Sends the draft in [mode]; [done] says whether the computer took it.
+     * The computer decides, as the desktop does, whether it runs a command.
+     */
+    fun send(mode: SendMode, done: (Boolean) -> Unit) {
         val draft = Draft(this.text, image)
         sending = true
-        vm.send(session, text, mode, draft.image) { delivered ->
+        val sent = { delivered: Boolean ->
             sending = false
             if (delivered) {
                 // Also once this screen has gone: the draft kept as it went is forgotten.
@@ -328,6 +384,7 @@ internal class ConversationWatch(private val vm: MainViewModel, private val sess
             }
             done(delivered)
         }
+        vm.send(session, draft.text.trim(), mode, draft.image, sent)
     }
 
     private fun cleared() {
@@ -548,23 +605,7 @@ private fun BottomPanel(
             }
             if (requests.isNotEmpty() && blocked == null) DecisionReminder(requests, decisions)
 
-            if (state.queued.isNotEmpty()) {
-                Column(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
-                    state.queued.forEach { queued ->
-                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 2.dp)) {
-                            Icon(Icons.Outlined.Schedule, null, Modifier.size(14.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                queued.text,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-                }
-            }
+            if (state.queued.isNotEmpty()) QueuedMessages(vm, session, state, caps, connected)
 
             if (blocked != null) {
                 Text(
@@ -574,7 +615,59 @@ private fun BottomPanel(
                     modifier = Modifier.fillMaxWidth().padding(16.dp),
                 )
             } else {
-                Composer(vm, session, state, connected, caps, watch, waiting = requests.isNotEmpty(), onSent)
+                Composer(vm, session, conversation, connected, caps, watch, waiting = requests.isNotEmpty(), onSent)
+            }
+        }
+    }
+}
+
+/**
+ * What waits for the running turn to end. Where the provider can, each
+ * message can be taken back, and the whole queue handed to the turn now.
+ */
+@Composable
+private fun QueuedMessages(vm: MainViewModel, session: String, state: ConversationState, caps: Capabilities, connected: Boolean) {
+    val controls = state.controls?.takeIf { caps.can(Feature.QueueControl) }
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    Column(Modifier.padding(start = 16.dp, end = 4.dp, top = 4.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.heightIn(min = 40.dp)) {
+            Text(
+                when {
+                    !state.busy -> "${state.queued.size} queued, waiting for you"
+                    state.queued.size == 1 -> "Queued for after this turn"
+                    else -> "${state.queued.size} queued for after this turn"
+                },
+                style = MaterialTheme.typography.labelMedium,
+                color = muted,
+                modifier = Modifier.weight(1f),
+            )
+            // The computer says when Send now can be asked for: into the turn, or a queue held after a stop.
+            if (controls?.sendQueuedNow == true) {
+                TextButton(onClick = { vm.sendQueuedNow(session) }, enabled = connected) {
+                    Text(sendQueueNowLabel(state.queued.size))
+                }
+            }
+        }
+        sendNowCaption(state.sendNow)?.let {
+            Text(it, style = MaterialTheme.typography.bodySmall, color = muted, modifier = Modifier.padding(bottom = 4.dp))
+        }
+        state.queued.forEach { queued ->
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.heightIn(min = 40.dp)) {
+                Icon(Icons.Outlined.Schedule, null, Modifier.size(14.dp), tint = muted)
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    queued.text,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = muted,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (controls?.removeQueued == true) {
+                    IconButton(onClick = { vm.removeQueued(session, queued.id) }, enabled = connected) {
+                        Icon(Icons.Outlined.Close, "Remove “${queued.text.take(40)}” from the queue", Modifier.size(18.dp))
+                    }
+                }
             }
         }
     }
