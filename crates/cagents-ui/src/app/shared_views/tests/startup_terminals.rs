@@ -1969,6 +1969,38 @@ fn an_attachment_whose_connection_ended_is_not_rebased() {
     assert_eq!(before.kind, CardKind::Terminal(saved));
 }
 
+#[test]
+fn a_saved_terminal_explains_the_registry_wait_without_a_startup_handshake() {
+    let mut window = reopened_window(false);
+    let card = window.cached.id;
+    let saved = session(&window.cached);
+    window.app.startup_gate = crate::app::startup_gate::State::default();
+    assert!(window.app.restored_terminal_waiting_for_registry(card));
+    assert_eq!(
+        window.app.startup_terminal_tab_status(card),
+        Some(Some(("Waiting for the shared workspace", true)))
+    );
+    assert!(
+        window
+            .app
+            .startup_gave_up_caption(card)
+            .contains("reconnects here once the shared workspace is ready")
+    );
+    assert!(!window.app.terminal_start_in_flight(card));
+    assert_eq!(session(window.app.card_state(card).unwrap()), saved);
+
+    Arc::make_mut(&mut window.app.durable)
+        .pending_terminal_creations
+        .insert(card);
+    assert!(!window.app.restored_terminal_waiting_for_registry(card));
+    Arc::make_mut(&mut window.app.durable)
+        .pending_terminal_creations
+        .remove(&card);
+    admit(&mut window);
+    assert!(!window.app.restored_terminal_waiting_for_registry(card));
+    assert_eq!(window.app.startup_terminal_tab_status(card), None);
+}
+
 /// The panes a gate attaches in the background are hibernated. Hibernating
 /// keeps the connection, so they stay under the fence on the daemon's answer.
 #[test]

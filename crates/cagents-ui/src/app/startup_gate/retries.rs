@@ -267,10 +267,23 @@ impl Cagents {
             && self.startup_gate.retries.latest(card).is_some()
     }
 
-    /// What the tab of a loading terminal shows once the gate has reported, if
-    /// the gate has a say: the label, and whether it is still under way. One
-    /// that is waiting needs nothing done, and one left unopened with nothing
-    /// holding it attaches when opened, so neither carries a warning.
+    /// A restored terminal whose cached descriptor is still waiting for the
+    /// registry's first answer. The workspace observer retries independently
+    /// of the startup handshake and releases the pane when it connects.
+    pub(in crate::app) fn restored_terminal_waiting_for_registry(&self, card: CardId) -> bool {
+        !self.startup_gate.retained
+            && self.shared_registry_connecting()
+            && self.shared_views.attached.contains(&card)
+            && !self.shared_views.quarantined.contains(&card)
+            && !self.shared_views.defaults.contains_key(&card)
+            && !self.durable.pending_terminal_creations.contains(&card)
+            && self.startup_pane_needs_registry(card)
+            && self.saved_terminal_of(card).is_some()
+    }
+
+    /// What the tab of a loading saved terminal shows: the label and whether
+    /// it is still waiting. A terminal left unopened with nothing holding it
+    /// attaches when opened, so it needs no status mark after the gate reports.
     pub(in crate::app) fn startup_terminal_tab_status(
         &self,
         card: CardId,
@@ -278,6 +291,9 @@ impl Cagents {
         if self.startup_terminal_gave_up(card) {
             let waiting = self.startup_pane_held(card) && !self.startup_gate.retained;
             return Some(Some((self.startup_gave_up_title(card), waiting)));
+        }
+        if self.restored_terminal_waiting_for_registry(card) {
+            return Some(Some((self.startup_gave_up_title(card), true)));
         }
         let unopened = self.card_state(card).is_some()
             && !matches!(self.residency(card), Residency::Hydrating { .. });
