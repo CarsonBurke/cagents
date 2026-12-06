@@ -2857,19 +2857,28 @@ fn stranded_retained_claude_card_without_a_conversation_id_asks_the_daemon() {
 
 #[test]
 fn explicit_retry_classifies_exact_history_reader_and_live_successor() {
-    for state in 0..7 {
+    for state in 0..8 {
         let proof = host_proof("current");
         let mut source = omp_card(Some(CONVERSATION), Some(proof.clone()));
         source.launch.provider = crate::agent::Provider::Claude;
         source.launch.recipe.program = "claude".into();
         source.launch.recipe.arguments.clear();
         let mut hosted = source.clone();
-        if state == 1 {
+        if matches!(state, 1 | 7) {
             hosted.native_continuity =
                 super::super::NativeContinuity::RetainedClaudeActor { protocol: 2 };
         } else if state == 2 || state == 4 {
             source.proof = Some(host_proof("previous"));
         }
+        let origin = (state == 7).then(|| {
+            source.proof = None;
+            ipc::PaneResumeOrigin {
+                registry: uuid::Uuid::new_v4(),
+                card: crate::model::CardId::new(),
+                source: source.clone(),
+            }
+        });
+        let expected_origin = origin.clone();
         let expected = hosted.clone();
         let expected_source = source.clone();
         let (mut client, mut server) = UnixStream::pair().unwrap();
@@ -2889,8 +2898,22 @@ fn explicit_retry_classifies_exact_history_reader_and_live_successor() {
                             vec![]
                         },
                     },
+                    (
+                        1,
+                        ClientRequest::ChatPreparePaneResume {
+                            origin,
+                            source,
+                            with_queue: false,
+                        },
+                    ) if expected_origin.as_ref() == Some(origin.as_ref())
+                        && source == expected =>
+                    {
+                        ServerResponse::ChatResumePrepared {
+                            session: expected.clone(),
+                        }
+                    }
                     (1, ClientRequest::ChatPrepareResume { source })
-                        if !(3..5).contains(&state) && source == expected =>
+                        if !(3..5).contains(&state) && state != 7 && source == expected =>
                     {
                         ServerResponse::ChatResumePrepared {
                             session: expected.clone(),
@@ -2912,7 +2935,7 @@ fn explicit_retry_classifies_exact_history_reader_and_live_successor() {
                             version: PROTOCOL_VERSION,
                             request_id: Some(request.request_id),
                             proof: server_proof.clone(),
-                            message: if step == 1 && state >= 5 {
+                            message: if step == 1 && matches!(state, 5 | 6) {
                                 ServerMessage::Error(ipc::ProtocolError::new(
                                     ipc::ProtocolErrorCode::InvalidRequest,
                                     "Exact resume preparation refusal",
@@ -2935,7 +2958,7 @@ fn explicit_retry_classifies_exact_history_reader_and_live_successor() {
             &mut None,
             &mut None,
             Intent::RetryStart,
-            None,
+            origin.as_ref(),
             &|_| {},
         );
         worker.join().unwrap();
@@ -2943,7 +2966,7 @@ fn explicit_retry_classifies_exact_history_reader_and_live_successor() {
             0 | 3 => assert!(
                 matches!(result, Ok(ClientRequest::ChatStart { session, source: None, terminate_source: false, .. }) if session == hosted)
             ),
-            1 => assert!(
+            1 | 7 => assert!(
                 matches!(result, Ok(ClientRequest::ChatAttach { session }) if session == hosted)
             ),
             2 | 4 => assert!(

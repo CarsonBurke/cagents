@@ -5948,6 +5948,56 @@ fn matches_resume_origin(origin: &crate::terminal_ipc::PaneResumeOrigin, source:
     )
 }
 
+/// A named Claude retry may discover its issued proof and continuity in the
+/// daemon before the window heard the original start acknowledge them.
+fn matches_pane_retry_owner(
+    host: &SharedHost,
+    origin: &crate::terminal_ipc::PaneResumeOrigin,
+    hosted: &Session,
+) -> bool {
+    let requested = &origin.source;
+    if requested.launch.provider != Provider::Claude
+        || requested.launch.session_id.is_none()
+        || requested.terminal.is_some()
+        || requested.owned_codex_listener.is_some()
+        || requested.native_continuity != chat::NativeContinuity::ReconnectOnly
+    {
+        return false;
+    }
+    let state = host.lock().unwrap_or_else(|poison| poison.into_inner());
+    if hosted.proof.as_ref() != Some(state.proof())
+        || requested
+            .proof
+            .as_ref()
+            .is_some_and(|proof| proof != state.proof())
+    {
+        return false;
+    }
+    let mut original = hosted.clone();
+    original.proof.clone_from(&requested.proof);
+    original.native_continuity = chat::NativeContinuity::ReconnectOnly;
+    if !matches_resume_origin(origin, &original) {
+        return false;
+    }
+    if let Some(record) = state.chats.get(&hosted.id) {
+        return record.current_session() == *hosted
+            && (record.handle.owns_work()
+                || state
+                    .native_actor_startups
+                    .get(&hosted.id)
+                    .is_some_and(|pending| {
+                        matches_resume_origin(origin, &pending.requested)
+                            && pending
+                                .failed_close
+                                .as_ref()
+                                .is_some_and(|target| target.matches(record))
+                    }));
+    }
+    state.chat_spawning.get(&hosted.id) == Some(&original)
+        && !state.chat_releases.contains(&hosted.id)
+        && state.historical_chat_retirements.get(&hosted.id) != Some(&original)
+}
+
 fn prepare_resume(
     host: &SharedHost,
     source: Session,
@@ -5966,9 +6016,15 @@ fn prepare_resume(
     if let Some(session) = floor_history::prepare_resume(host, &source, origin)? {
         return Ok(session);
     }
-    if origin.is_some_and(|origin| !matches_resume_origin(origin, &source)) {
-        return Err(error("The pane does not own this conversation"));
-    }
+    let hosted_retry = match origin {
+        Some(origin) if !matches_resume_origin(origin, &source) => {
+            if queue.is_some() || !matches_pane_retry_owner(host, origin, &source) {
+                return Err(error("The pane does not own this conversation"));
+            }
+            true
+        }
+        _ => false,
+    };
     let proof = host
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -5985,6 +6041,11 @@ fn prepare_resume(
     }
     if let Some(session) = capacity::prepare_saved_history(host, &source)? {
         return Ok(session);
+    }
+    if hosted_retry {
+        // The alias authorizes attachment or exact failed-start cleanup.
+        // It never creates a successor from an unacknowledged launch.
+        return Ok(source);
     }
     // A card still attached to an actor whose provider exited under
     // this daemon resumes the same way as one a daemon stop ended:
