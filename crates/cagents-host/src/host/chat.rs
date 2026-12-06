@@ -5847,7 +5847,7 @@ fn chat_command(
     let reads_cache = reads_chat_cache(&command);
     let gives_work = command.gives_work();
     let delivery = delivery.filter(|_| gives_work);
-    let (handle, deliveries, registry, reopening) = {
+    let (handle, deliveries, registry, reopening, awaits_prompt_receipt) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         if state.shutting_down {
             return Err(unavailable("Daemon is shutting down"));
@@ -5862,7 +5862,14 @@ fn chat_command(
         let deliveries = delivery.and_then(|_| state.chat_deliveries.clone());
         let reopening = input_has_deferred_authority(&state, client, chat_id);
         let registry = delivery.and_then(|_| state.execution_registry.clone());
-        (handle, deliveries, registry, reopening)
+        let awaits_prompt_receipt = command.awaits_prompt_receipt(record.session.launch.provider);
+        (
+            handle,
+            deliveries,
+            registry,
+            reopening,
+            awaits_prompt_receipt,
+        )
     };
     #[cfg(not(target_os = "linux"))]
     let _ = reopening;
@@ -5926,7 +5933,13 @@ fn chat_command(
     } else {
         handle.try_command(command)
     };
-    outcome.map_err(|error| unavailable(String::from(error)))?;
+    outcome.map_err(|error| {
+        if awaits_prompt_receipt && matches!(error, chat::runtime::Rejection::Unacknowledged(_)) {
+            unavailable(chat::failure::delivery::LOST_DELIVERY_OUTCOME)
+        } else {
+            unavailable(String::from(error))
+        }
+    })?;
     Ok(ServerResponse::Accepted)
 }
 

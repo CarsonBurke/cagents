@@ -66,6 +66,10 @@ pub enum Request {
     Advanced {
         checks: Vec<(chat::Launch, crate::update::in_flight::ResumePoint)>,
     },
+    /// The permission mode a draft of `launch` starts in, as the device's
+    /// provider configuration chooses it
+    /// ([`crate::chat::draft_permission::draft`]).
+    DraftPermission { launch: chat::Launch },
 }
 
 /// Conversations one [`Request::Advanced`] asks about at most.
@@ -92,6 +96,7 @@ pub enum Reply {
     Delivered(bool),
     /// One answer per check, in request order.
     Advanced(Vec<bool>),
+    DraftPermission(Option<String>),
 }
 
 fn yes() -> bool {

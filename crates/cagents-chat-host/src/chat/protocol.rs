@@ -640,6 +640,18 @@ pub struct Step {
     pub history_append: Option<HistoryAppend>,
     /// Private settlement of the adapter's current tracked compaction.
     pub compaction: Option<crate::agent_execution::CompactionOutcome>,
+    /// A provider reply for one exact interactive submission, separate from
+    /// the output and lifecycle of whichever turn is currently running.
+    pub prompt_acknowledgement: Option<PromptAcknowledgement>,
+}
+
+#[derive(Debug)]
+pub enum PromptAcknowledgement {
+    Pending(String),
+    Settled {
+        request: String,
+        result: Result<(), String>,
+    },
 }
 
 #[derive(Debug)]

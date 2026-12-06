@@ -92,3 +92,36 @@ fn explicit_handshake_deadline_is_not_renewed_by_partial_frame_progress() {
         Err(error) => panic!("expected the explicit handshake deadline, got {error}"),
     }
 }
+
+#[test]
+fn reconnection_does_not_reuse_the_previous_daemons_capabilities() {
+    use crate::terminal_ipc::capabilities::{Capabilities, Capability, read_hello};
+
+    for acknowledge in [true, false] {
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let daemon = thread::spawn(move || {
+            let hello =
+                read_hello::<ClientEnvelope>(&mut peer, crate::terminal_ipc::MAX_FRAME_BYTES)
+                    .unwrap()
+                    .unwrap();
+            assert!(
+                hello
+                    .capabilities
+                    .unwrap()
+                    .unwrap()
+                    .contains(Capability::WorkspaceSequence)
+            );
+            let expected = proof("session", "boot", "incarnation");
+            let connected =
+                connected_envelope(hello.envelope.request_id, expected.clone(), expected);
+            if acknowledge {
+                write_frame(&mut peer, &Capabilities::supported().with_frame(connected)).unwrap();
+            } else {
+                write_frame(&mut peer, &connected).unwrap();
+            }
+        });
+        let client = ControlClient::from_stream(stream).unwrap();
+        assert_eq!(client.supports(Capability::WorkspaceSequence), acknowledge);
+        daemon.join().unwrap();
+    }
+}

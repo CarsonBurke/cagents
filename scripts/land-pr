@@ -12,10 +12,9 @@ GitHub reports a conflict that Git merges cleanly, or with --update when its CI
 is stale against a change it depends on: by a merge commit made without
 touching any checkout and a plain push, never a rebase or force-push. With
 --expect-head, land only that reviewed commit and leave the branch untouched. A PR
-that would put back a file's content from main's recent history, or delete a
-file main recently added, is refused unless --allow-restore says the revert is
-intended: that is what a branch squashed or copied from a stale snapshot does
-to everything main changed since. CI is
+that would put back whole files or individual hunks from main's recent
+history, or delete a file main recently added, is refused unless
+--allow-restore says the revert is intended. CI is
 read through scripts/gh-pr-status, whose shared cache allows one GitHub read
 per PR every two minutes.
 
@@ -24,6 +23,7 @@ still be running), 1 unexpected error, 2 usage, 3 conflicts with main, 4 the
 head moved, 5 refused, 6 CI failed, 7 CI did not finish in time.
 """
 import argparse
+import collections
 import contextlib
 import fcntl
 import importlib.machinery
@@ -100,11 +100,12 @@ def sleep(seconds):
     time.sleep(seconds)
 
 
-def git(root, *args, check=True):
+def git(root, *args, check=True, text=True):
     env = {name: value for name, value in os.environ.items() if name not in GIT_LOCATION}
-    result = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, env=env)
+    result = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=text, env=env)
     if check and result.returncode:
-        raise Stop(1, f"git {' '.join(args)} failed: {result.stderr.strip()}")
+        error = result.stderr if text else result.stderr.decode(errors="replace")
+        raise Stop(1, f"git {' '.join(args)} failed: {error.strip()}")
     return result
 
 
@@ -319,10 +320,9 @@ def restorations(root, head):
 
 
 def lacks_change(root, base, head, path, history):
-    """The newest commit in HISTORY whose change to PATH BASE has and HEAD lacks.
+    """The newest commit in HISTORY with a hunk that BASE has and HEAD lacks.
 
-    Its patch must apply to HEAD's file and not to the base's: a change a later
-    commit took out again applies to both and is not missing.
+    Check hunks independently so a retained change cannot mask a dropped one.
     """
     with tempfile.TemporaryDirectory(prefix="land-pr-") as directory:
         trees = {}
@@ -332,20 +332,146 @@ def lacks_change(root, base, head, path, history):
         for name, revision in (("head", head), ("base", base)):
             copy = Path(directory, name, path)
             copy.parent.mkdir(parents=True, exist_ok=True)
-            copy.write_bytes(subprocess.run(["git", "-C", str(root), "cat-file", "blob", f"{revision}:{path}"],
-                                            capture_output=True, check=True).stdout)
-            trees[name] = copy.parents[len(Path(path).parts) - 1]
+            copy.write_bytes(git(root, "cat-file", "blob", f"{revision}:{path}", text=False).stdout)
+            trees[name] = Path(directory, name)
+
+        def applies(tree, patch):
+            return subprocess.run(["git", "apply", "--check", "-"], cwd=trees[tree],
+                                  input=patch, capture_output=True, env=outside).returncode == 0
+
+        pr_patch = deleted = pr_edits = None
         for commit, subject, changes in history:
             if len(changes) != 1 or changes[0][4] != "M":
                 continue
-            patch = git(root, "--literal-pathspecs", "diff", "--no-renames", f"{commit}^", commit,
-                        "--", path).stdout
-            applies = {name: subprocess.run(["git", "apply", "--check", "-"], cwd=tree, input=patch,
-                                            capture_output=True, text=True, env=outside).returncode == 0
-                       for name, tree in trees.items()}
-            if applies["head"] and not applies["base"]:
+            parent = f"{commit}^"
+            patch = file_patch(root, path, parent, commit, 3)
+            header, *hunks = HUNK_START.split(patch)
+            if any(re.search(rb"(?m)^-", hunk) for hunk in hunks):
+                # Preserve whole-patch detection when old text moves within
+                # the file, where the edits no longer have a shared location.
+                if applies("head", patch) and not applies("base", patch):
+                    return commit, subject
+                if len(hunks) == 1:
+                    continue
+            parent_to_base = None
+            for hunk in hunks:
+                single = header + hunk
+                if not applies("head", single):
+                    continue
+                if pr_patch is None:
+                    pr_patch = file_patch(root, path, base, head, 0)
+                old, new = hunk_ranges(hunk)
+                removed, added = touched_lines(hunk, old.start, new.start)
+                if removed:
+                    # Locate the old text's site on main before comparing
+                    # the PR. A new copy elsewhere can fool Git's apply check.
+                    if parent_to_base is None:
+                        parent_to_base = list(diff_edits(file_patch(root, path, parent, base, 0)))
+                    if pr_edits is None:
+                        pr_edits = {(old.start, old.stop): [line[1:] for line in body if line.startswith(b"+")]
+                                    for old, _, body in diff_edits(pr_patch)}
+                    if not restores_lines(removed, parent_to_base, pr_edits):
+                        continue
+                else:
+                    # Repeated context can make a retained addition apply
+                    # again. Require a deletion blamed on this hunk's lines.
+                    if applies("base", single):
+                        continue
+                    if deleted is None:
+                        deleted = deleted_by(root, base, path, pr_patch)
+                    if added.isdisjoint(deleted.get(commit, ())):
+                        continue
                 return commit, subject
     return None
+
+
+HUNK_START = re.compile(rb"(?m)^(?=@@ )")
+HUNK_RANGE = re.compile(rb"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def file_patch(root, path, before, after, context):
+    return git(root, "--literal-pathspecs", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
+               "--inter-hunk-context=0", f"-U{context}", before, after, "--", path, text=False).stdout
+
+
+def line_range(start, count):
+    size = int(count or b"1")
+    # An empty range names the gap after the indicated line.
+    first = int(start) - bool(size)
+    return range(first, first + size)
+
+
+def hunk_ranges(hunk):
+    old, old_count, new, new_count = HUNK_RANGE.match(hunk).groups()
+    return line_range(old, old_count), line_range(new, new_count)
+
+
+def diff_edits(patch):
+    """Old and new ranges and changed lines from a diff with zero context."""
+    for hunk in HUNK_START.split(patch)[1:]:
+        old, new = hunk_ranges(hunk)
+        yield old, new, hunk.split(b"\n")[1:]
+
+
+def restores_lines(removed, main_changes, pr_edits):
+    """Whether the PR reverses the base edits that removed this hunk's lines."""
+    restored = 0
+    for old, base, body in main_changes:
+        count = sum(line in old for line in removed)
+        if count:
+            # This range can include text changed by later main commits.
+            # Compare the whole edit so a new block containing old text
+            # does not count as a reversal.
+            before = [line[1:] for line in body if line.startswith(b"-")]
+            if pr_edits.get((base.start, base.stop)) == before:
+                restored += count
+    return restored == len(removed)
+
+
+def touched_lines(hunk, old, new):
+    removed, added = set(), set()
+    for line in hunk.split(b"\n")[1:]:
+        if line.startswith(b"-"):
+            removed.add(old)
+        elif line.startswith(b"+"):
+            added.add(new)
+        if line.startswith((b"-", b" ")):
+            old += 1
+        if line.startswith((b"+", b" ")):
+            new += 1
+    return removed, added
+
+
+def deleted_by(root, base, path, patch):
+    """Map commits to the original positions of lines PATCH deletes from BASE.
+
+    A line HEAD writes again elsewhere in the file is moved, not deleted, each
+    written line accounting for one deleted line of the same text.
+    """
+    deleted, added, line = {}, collections.Counter(), None
+    for text in patch.split(b"\n"):
+        if text.startswith(b"@@ "):
+            line = int(text.split()[1][1:].partition(b",")[0])
+        elif line is None:
+            continue
+        elif text.startswith(b"-"):
+            deleted[line] = text[1:]
+            line += 1
+        elif text.startswith(b"+"):
+            added[text[1:]] += 1
+    ranges = []
+    for number, text in deleted.items():
+        if added[text]:
+            added[text] -= 1
+        else:
+            ranges += ["-L", f"{number},{number}"]
+    commits = collections.defaultdict(set)
+    if ranges:
+        blame = git(root, "--literal-pathspecs", "blame", "--porcelain", *ranges, base, "--", path,
+                    text=False).stdout
+        for match in re.finditer(rb"(?m)^([0-9a-f]{40,64}) (\d+) \d+(?: \d+)?$", blame):
+            commits[match[1].decode("ascii")].add(int(match[2]) - 1)
+    return commits
 
 
 def check_restorations(root, number, head):

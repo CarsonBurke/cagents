@@ -4482,6 +4482,7 @@ pub enum Message {
     PullRequestUi(pull_request_ui::Action),
     PullRequestCheckoutReady {
         card: CardId,
+        preparation: crate::model::OperationId,
         project: ProjectId,
         generation: u64,
         target: pull_request_review::CheckoutTarget,
@@ -5410,6 +5411,7 @@ pub struct Cagents {
     terminal_handoff_commit_inflight: bool,
     worktree_operations:
         HashMap<crate::model::OperationId, worktree_operations::ActiveWorktreeOperation>,
+    preparing_pr_checkouts: HashMap<CardId, crate::model::OperationId>,
     /// A source-control navigation waiting for its repository card to finish
     /// listing files.
     ///
@@ -7615,7 +7617,7 @@ impl Cagents {
         let review = &pane.review;
         let mut side: Vec<Element<'a, pull_request_review::Action>> = Vec::new();
         if review.is_open() {
-            side.push(review.header(modal_open));
+            side.push(review.header(modal_open, self.preparing_pr_checkouts.contains_key(&id)));
             side.push(design::horizontal_rule());
             side.push(review.summary(modal_open));
             side.push(review.notice(modal_open));
@@ -9991,7 +9993,16 @@ impl Cagents {
     }
 
     fn fail_runtime(&mut self, card: CardId, message: String) {
-        let mut failure = self.terminal_failure_payload(card, message.clone());
+        let failure = self.terminal_failure_payload(card, message.clone());
+        self.fail_runtime_with(card, message, failure);
+    }
+
+    fn fail_runtime_with(
+        &mut self,
+        card: CardId,
+        message: String,
+        mut failure: terminal_failure::Failure,
+    ) {
         self.sidebar_state.clear_agent_activity(card);
         self.retire_lsp_card(card);
         match self.cards.remove(&card) {
@@ -17751,6 +17762,7 @@ impl Application for Cagents {
             unsaved_chat_returns: HashMap::new(),
             terminal_handoff_commit_inflight: false,
             worktree_operations: HashMap::new(),
+            preparing_pr_checkouts: HashMap::new(),
             pending_panel_open: None,
             deferred_navigation: VecDeque::new(),
             owed_projection: None,
@@ -21033,11 +21045,12 @@ impl Cagents {
             Message::PullRequestUi(action) => self.handle_pull_request_ui(action),
             Message::PullRequestCheckoutReady {
                 card,
+                preparation,
                 project,
                 generation,
                 target,
                 result,
-            } => self.pr_checkout_ready(card, project, generation, target, result),
+            } => self.pr_checkout_ready(card, preparation, project, generation, target, result),
             Message::PullRequestReview { card, action } => {
                 self.handle_pull_request_review(card, action)
             }

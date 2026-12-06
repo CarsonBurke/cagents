@@ -3147,9 +3147,15 @@ impl Cagents {
             return false;
         };
         let id = self.durable.channels[index].id;
+        let Some(CardKind::Chat(observed)) = self.card_state(card).map(|state| &state.kind) else {
+            return false;
+        };
         let Some(view) = self.workspace_model.views.iter().find(|view| {
             view.scope == crate::workspace_model::views::Scope::Channel(id)
                 && view.primary_chat() == Some(card)
+                && view.panes.iter().any(|pane| {
+                    pane.id == card && super::chat_ui::chat_can_name_pane(observed, &pane.kind)
+                })
         }) else {
             return false;
         };
@@ -3993,13 +3999,22 @@ pub(in crate::app) mod tests {
 
     #[test]
     fn channel_uses_first_prompt_and_preserves_saved_names() {
-        let mut app = super::super::tests::context_inspector_test_app(true);
-        let card = app.workspace.focused().unwrap();
+        use crate::workspace_model::views::{Pane, Scope, View};
+
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let card = super::super::chat_ui::tests::live_chat_for_provider(
+            &mut app,
+            crate::agent::Provider::Omp,
+            Some("first-provider-thread"),
+        );
+        let Some(CardRuntime::Chat(runtime)) = app.cards.get(&card) else {
+            panic!("the chat that learns the first prompt");
+        };
+        let target = runtime.target;
         let project = ProjectId::new();
         let id = ChannelId::new();
         let durable = Arc::make_mut(&mut app.durable);
         durable.cards[0].title = "Native chat".into();
-        durable.cards[0].kind = crate::model::CardKind::Chat(chat_session());
         durable.channels.push(ProjectChannel {
             title_source: Default::default(),
             id,
@@ -4032,28 +4047,25 @@ pub(in crate::app) mod tests {
             "New channel"
         );
 
-        app.workspace_model
-            .views
-            .push(crate::workspace_model::views::View {
-                scope: crate::workspace_model::views::Scope::Channel(id),
-                revision: 1,
-                panes: vec![
-                    crate::workspace_model::views::Pane::from_card(
-                        &app.durable.cards[0],
-                        Some("/repo".into()),
-                    )
-                    .unwrap(),
-                ],
-                retired: Vec::new(),
-                chat_pane_successions: Vec::new(),
-            });
+        // The live chat can learn its first thread before the shared pane
+        // publishes the same ID. Its attached actor still owns the title.
+        let mut pane =
+            Pane::from_card(app.card_state(card).unwrap(), Some("/repo".into())).unwrap();
+        let CardKind::Chat(canonical) = &mut pane.kind else {
+            panic!("the registry holds the chat");
+        };
+        assert!(canonical.proof.is_some());
+        canonical.launch.session_id = None;
+        app.workspace_model.views.push(View {
+            scope: Scope::Channel(id),
+            revision: 1,
+            panes: vec![pane],
+            retired: Vec::new(),
+            chat_pane_successions: Vec::new(),
+        });
         let prompt = format!("Explain the parser {}", "with detailed context ".repeat(12));
         let expected =
             crate::workspace_model::channel_title_from_prompt(&prompt).expect("prompt has a title");
-        let target = super::super::chat_ui::Target {
-            card,
-            generation: 0,
-        };
         app.name_channel_from_prompt(target, &prompt);
         assert_eq!(app.durable.channels[0].title, expected);
         assert_eq!(app.sidebar_model.projects[0].channels[0].title, expected);

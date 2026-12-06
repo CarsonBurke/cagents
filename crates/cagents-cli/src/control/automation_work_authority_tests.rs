@@ -338,6 +338,19 @@ fn exercise_remote() {
         assert_eq!(cagents::device::selected().unwrap().name, "fixture-remote");
         assert_eq!(staged.get(), 0);
     }
+    let project = private.join("project");
+    fs::create_dir(&project).unwrap();
+    // The remote project name collides with a checkout in the caller's directory.
+    assert_eq!(
+        project_argument("project".into()).unwrap(),
+        Path::new("project")
+    );
+    assert_eq!(project_argument(project.clone()).unwrap(), project);
+    let remote_checkout = private.join("home/checkout");
+    assert_eq!(
+        format::location(&remote_checkout, None),
+        remote_checkout.display().to_string()
+    );
 }
 
 #[test]

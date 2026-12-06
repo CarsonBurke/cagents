@@ -5500,3 +5500,127 @@ fn oversized_terminal_inventory_lists_through_the_connection_writer() {
         );
     });
 }
+
+#[test]
+fn capability_hello_answers_only_clients_that_offered_capabilities() {
+    use crate::terminal_ipc::{capabilities::Capability, write_frame};
+
+    let (proof, host) = panic_test_host("capability-hello");
+    for offer in [
+        None,
+        Some(Capabilities::default()),
+        Some(Capabilities::supported()),
+    ] {
+        let (mut client, daemon) = UnixStream::pair().unwrap();
+        client.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).unwrap();
+        let host = Arc::clone(&host);
+        let server = thread::spawn(move || serve(daemon, 1, host));
+        let connect = ClientEnvelope {
+            version: PROTOCOL_VERSION,
+            request_id: 1,
+            proof: None,
+            request: ClientRequest::Connect {
+                expected_host: Some(proof.clone()),
+                resume: Vec::new(),
+            },
+        };
+        match offer {
+            Some(offer) => write_frame(&mut client, &offer.with_frame(connect)).unwrap(),
+            None => write_frame(&mut client, &connect).unwrap(),
+        }
+        let hello = read_hello::<ServerEnvelope>(&mut client, MAX_FRAME_BYTES)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hello.envelope.request_id, Some(1));
+        assert!(matches!(
+            hello.envelope.message,
+            ServerMessage::Response {
+                response: ServerResponse::Connected { proof: connected, .. },
+            } if connected == proof
+        ));
+        assert_eq!(
+            hello
+                .capabilities
+                .unwrap()
+                .map(|names| names.contains(Capability::WorkspaceSequence)),
+            offer.map(|names| names.contains(Capability::WorkspaceSequence)),
+        );
+        drop(client);
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn named_workspace_read_requires_a_negotiated_capability() {
+    use crate::{
+        control::ControlClient,
+        terminal_ipc::{capabilities::Capability, named::NamedEnvelope, read_frame, write_frame},
+    };
+
+    let (proof, host) = panic_test_host("named-workspace");
+    let directory = crate::fixture_tempdir().unwrap();
+    host.lock().unwrap().install_model(
+        super::super::model::Registry::at(&directory.path().join("registry.sqlite3")).unwrap(),
+    );
+    let capability = Capability::WorkspaceSequenceNamed;
+    let (stream, peer) = UnixStream::pair().unwrap();
+    let daemon_host = Arc::clone(&host);
+    let daemon = thread::spawn(move || serve(peer, 1, daemon_host));
+    let mut client = ControlClient::from_stream(stream).unwrap();
+    assert!(client.supports(capability));
+    assert!(client.read_workspace_sequence().unwrap().is_some());
+    drop(client);
+    daemon.join().unwrap();
+
+    let (mut stream, peer) = UnixStream::pair().unwrap();
+    stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).unwrap();
+    let daemon = thread::spawn(move || serve(peer, 2, host));
+    let connect = ClientEnvelope {
+        version: PROTOCOL_VERSION,
+        request_id: 1,
+        proof: None,
+        request: ClientRequest::Connect {
+            expected_host: Some(proof.clone()),
+            resume: Vec::new(),
+        },
+    };
+    write_frame(&mut stream, &connect).unwrap();
+    let welcome: ServerEnvelope = read_frame(&mut stream).unwrap().unwrap();
+    assert!(matches!(
+        welcome.message,
+        ServerMessage::Response {
+            response: ServerResponse::Connected { .. }
+        }
+    ));
+
+    let named = NamedEnvelope::new(PROTOCOL_VERSION, 2, proof.clone(), capability, ()).unwrap();
+    write_frame(&mut stream, &named.wire()).unwrap();
+    let refusal: ServerEnvelope = read_frame(&mut stream).unwrap().unwrap();
+    assert_eq!(refusal.request_id, Some(2));
+    assert!(matches!(
+        refusal.message,
+        ServerMessage::Error(error) if error.code == ProtocolErrorCode::InvalidRequest
+    ));
+
+    let legacy = ClientEnvelope {
+        version: PROTOCOL_VERSION,
+        request_id: 3,
+        proof: Some(proof),
+        request: ClientRequest::ReadWorkspaceMetadata {
+            query: crate::workspace_model::metadata::Query::Sequence,
+        },
+    };
+    write_frame(&mut stream, &legacy).unwrap();
+    let sequence: ServerEnvelope = read_frame(&mut stream).unwrap().unwrap();
+    assert_eq!(sequence.request_id, Some(3));
+    assert!(matches!(
+        sequence.message,
+        ServerMessage::Response {
+            response: ServerResponse::WorkspaceMetadata(
+                crate::workspace_model::metadata::Reply::Sequence { .. },
+            ),
+        }
+    ));
+    drop(stream);
+    daemon.join().unwrap();
+}

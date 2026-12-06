@@ -10098,6 +10098,155 @@ fn a_later_move_read_during_a_move_in_flight_is_shown_once_it_is_answered() {
 }
 
 #[test]
+fn a_terminal_retirement_proof_requires_the_surface_in_the_committed_close() {
+    use crate::model::CardKind;
+    use crate::workspace_model::views::{CapturedTerminalSource, Change, Pane, Scope};
+
+    let mut app = crate::app::tests::context_inspector_test_app(true);
+    let registry = uuid::Uuid::new_v4();
+    app.workspace_model.identity = registry;
+    let card = app.durable.cards[0].id;
+    let native = {
+        let state = app.card_state_mut(card).unwrap();
+        let CardKind::Terminal(terminal) = &mut state.kind else {
+            panic!("terminal fixture");
+        };
+        terminal.continuity = TerminalContinuity::Live {
+            host_session_id: crate::model::HostSessionId::new("host"),
+            boot_id: crate::model::BootId::new("boot"),
+            host_incarnation: crate::model::HostIncarnation::new("incarnation"),
+        };
+        terminal.clone()
+    };
+    let before = Pane::from_card(app.card_state(card).unwrap(), None).unwrap();
+    let scope = Scope::Channel(ChannelId::new());
+    let edit = |before: Pane, captured: bool| {
+        let repository = PathBuf::from("/repo");
+        let capture = captured.then(|| CapturedTerminalSource {
+            registry,
+            repository: repository.clone(),
+            scope: scope.clone(),
+            view_revision: 1,
+            model_sequence: 1,
+            before: Box::new(before.clone()),
+        });
+        ModelEdit::ChangeView {
+            scope: scope.clone(),
+            expected_revision: 1,
+            operation: uuid::Uuid::new_v4(),
+            change: Change::RemoveSource {
+                registry,
+                repository,
+                before,
+                terminal: None,
+                capture,
+            },
+        }
+    };
+    let close = |identity, closed| EdgeChanges {
+        identity: Some(identity),
+        views: Default::default(),
+        effects: EditEffects {
+            closed,
+            ..Default::default()
+        },
+    };
+    app.observe_terminal_retirement(2, &edit(before.clone(), true), &close(registry, vec![]));
+    app.observe_terminal_retirement(
+        2,
+        &edit(before.clone(), false),
+        &close(registry, vec![card]),
+    );
+    app.observe_terminal_retirement(
+        2,
+        &edit(before.clone(), true),
+        &close(uuid::Uuid::new_v4(), vec![card]),
+    );
+    assert!(app.shared_views.terminal_retirements.is_empty());
+
+    app.shared_views.view_sequences.insert(scope.clone(), 3);
+    app.observe_terminal_retirement(2, &edit(before.clone(), true), &close(registry, vec![card]));
+    assert!(app.shared_views.terminal_retirements.is_empty());
+
+    app.observe_terminal_retirement(4, &edit(before.clone(), true), &close(registry, vec![card]));
+    // A second delivery of the same close can follow an unrelated scoped
+    // update. It cannot withdraw the witness from the first delivery.
+    app.shared_views.view_sequences.insert(scope.clone(), 5);
+    app.observe_terminal_retirement(4, &edit(before.clone(), true), &close(registry, vec![card]));
+    let witness = &app.shared_views.terminal_retirements[&card];
+    assert_eq!(witness.terminal, native.id);
+    assert_eq!(witness.sequence, 4);
+
+    // A later peer switches back to native chat before closing it. The old
+    // local terminal remains displayed until projection reconciles that edge.
+    let chat = crate::chat::Session {
+        id: native.id,
+        launch: crate::chat::Launch {
+            provider: crate::agent::Provider::Codex,
+            recipe: native.launch.clone(),
+            session_id: Some("provider-thread".into()),
+            draft_model: None,
+        },
+        proof: native.continuity.live_proof(),
+        terminal: Some(Box::new(native)),
+        owned_codex_listener: None,
+        native_continuity: Default::default(),
+    };
+    app.observe_terminal_retirement(
+        6,
+        &edit(
+            Pane {
+                kind: CardKind::Chat(chat),
+                ..before
+            },
+            true,
+        ),
+        &close(registry, vec![card]),
+    );
+    assert!(app.shared_views.terminal_retirements.is_empty());
+}
+
+#[test]
+fn a_terminal_retirement_witness_cannot_outlive_its_projected_close() {
+    use crate::workspace_model::views::{Pane, Scope, View};
+
+    for replacement_registry in [false, true] {
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        let registry = uuid::Uuid::new_v4();
+        app.workspace_model.identity = registry;
+        let state = &app.durable.cards[0];
+        let CardKind::Terminal(terminal) = &state.kind else {
+            panic!("terminal fixture");
+        };
+        let pane = Pane::from_card(state, None).unwrap();
+        app.shared_views.terminal_retirements.insert(
+            pane.id,
+            super::super::shared_views::TerminalRetirement {
+                terminal: terminal.id,
+                sequence: 4,
+            },
+        );
+        let mut snapshot = WorkspaceModel {
+            identity: registry,
+            sequence: 5,
+            ..Default::default()
+        };
+
+        if replacement_registry {
+            snapshot.identity = uuid::Uuid::new_v4();
+        } else {
+            // A normal reconnect sees that the previously retired
+            // alias is once again live in an authoritative view.
+            let mut view = View::empty(Scope::Channel(ChannelId::new()));
+            view.panes.push(pane);
+            snapshot.views.push(view);
+        }
+        assert!(app.install_workspace_model_snapshot(snapshot));
+        assert!(app.shared_views.terminal_retirements.is_empty());
+    }
+}
+
+#[test]
 fn source_bound_closes_settle_on_replacement_or_retry_exhaustion() {
     use crate::{
         model::{CardId, CardKind, LaunchRecipe},

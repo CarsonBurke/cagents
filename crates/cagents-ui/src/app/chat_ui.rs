@@ -5,6 +5,7 @@ use crate::account::{Account, AccountId};
 use crate::agent::{Activity, Provider};
 use crate::app::account_ui::ChatAccounts;
 use crate::chat::client::{Cancelled, ClientHandle, SwitchCancel, Wake};
+use crate::chat::draft_permission::{PermissionPreview, recipe_permission_mode};
 use crate::chat::{self, Attachment, Command, ItemContent, PromptMode, Snapshot};
 use crate::file_drop;
 use crate::model::{
@@ -5283,6 +5284,29 @@ impl Runtime {
         self.resend = Some(queued);
     }
 
+    fn restore_refused_omp_prompt(&mut self, prompt: prompt::LocalPrompt, thread: Option<String>) {
+        let text = prompt.text().to_owned();
+        let attachments = prompt.attachments;
+        if self.omp_prompt_changed_thread(thread.as_deref()) {
+            self.history
+                .remember_recoverable_for(thread, text, attachments);
+            return;
+        }
+        if self.has_unsent_words_or_attachments() || self.history.is_browsing() {
+            self.history.remember_recoverable(text, attachments);
+            self.note(
+                "At the start of the composer, press Up to recall the refused prompt.".into(),
+            );
+        } else {
+            self.show_refused_prompt(text, attachments);
+        }
+        self.prepare_local_prompt();
+    }
+
+    fn omp_prompt_changed_thread(&self, thread: Option<&str>) -> bool {
+        thread.is_some_and(|thread| self.session.launch.session_id.as_deref() != Some(thread))
+    }
+
     /// Puts `text` in the composer ahead of whatever is typed there, with the
     /// caret at its end, and adds `attachments` before the draft's own.
     fn prepend_to_draft(&mut self, text: &str, attachments: Vec<Attachment>) {
@@ -5295,6 +5319,9 @@ impl Runtime {
         attachments: Vec<Attachment>,
         keep_selection: bool,
     ) {
+        if self.history.recalling_recoverable() {
+            self.restore_unsent_after_recall();
+        }
         let text = text.trim_end();
         let draft = self.unsent_text();
         let draft_empty = if keep_selection {
@@ -5434,6 +5461,9 @@ impl Runtime {
             self.prepend_to_draft_with_selection(text, attachments, true);
             boundary
         } else {
+            if self.history.recalling_recoverable() {
+                self.restore_unsent_after_recall();
+            }
             let mut draft = self.unsent_text();
             let existing = self.unsent_attachments().to_vec();
             let (offset, file_offset) = match self.queue_draft_position {
@@ -8848,6 +8878,15 @@ impl Runtime {
         let Some(handle) = self.handle() else { return };
         let observed = handle.session();
         if let Some(id) = &observed.launch.session_id {
+            if self.session.launch.provider == Provider::Omp
+                && self.history.recovery_thread() != Some(id.as_str())
+            {
+                if self.history.recovery_thread().is_some() && self.history.recalling_recoverable()
+                {
+                    self.restore_unsent_after_recall();
+                }
+                self.history.set_recovery_thread(id);
+            }
             self.session.launch.session_id = Some(id.clone());
         }
         self.session.learn_native_continuity_from(&observed);
@@ -9415,78 +9454,13 @@ fn conversation_place() -> String {
         .map_or_else(|| "this computer".to_owned(), |device| device.name.clone())
 }
 
-enum PermissionPreview {
-    Known(Option<String>),
-    ReadConfig,
-}
-
 fn unresolved_draft_permission(provider: Provider) -> Option<String> {
     (provider == Provider::Antigravity).then(|| ANTIGRAVITY_ASK.into())
-}
-
-fn recipe_permission_mode(recipe: &LaunchRecipe, provider: Provider) -> PermissionPreview {
-    let arguments = &recipe.arguments;
-    match provider {
-        Provider::Claude => {
-            if arguments
-                .iter()
-                .any(|argument| argument == "--dangerously-skip-permissions")
-            {
-                return PermissionPreview::Known(Some("bypassPermissions".into()));
-            }
-            let explicit = arguments
-                .iter()
-                .enumerate()
-                .find_map(|(index, argument)| {
-                    argument
-                        .strip_prefix("--permission-mode=")
-                        .or_else(|| {
-                            (argument == "--permission-mode")
-                                .then(|| arguments.get(index + 1).map(String::as_str))
-                                .flatten()
-                        })
-                        .map(|mode| if mode == "default" { "manual" } else { mode }.to_owned())
-                })
-                .or_else(|| {
-                    (!recipe
-                        .unset_environment
-                        .contains("CLAUDE_CODE_PERMISSION_MODE"))
-                    .then(|| {
-                        recipe
-                            .environment
-                            .get("CLAUDE_CODE_PERMISSION_MODE")
-                            .map(|mode| if mode == "default" { "manual" } else { mode }.to_owned())
-                    })
-                    .flatten()
-                });
-            explicit.map_or(PermissionPreview::ReadConfig, |mode| {
-                PermissionPreview::Known(Some(mode))
-            })
-        }
-        Provider::Codex => match codex_recipe_policy(recipe) {
-            CodexRecipePolicy::Known(mode) => PermissionPreview::Known(mode.map(str::to_owned)),
-            CodexRecipePolicy::Config { .. } => PermissionPreview::ReadConfig,
-        },
-        Provider::Antigravity => {
-            if chat::antigravity_bypasses(recipe) {
-                PermissionPreview::Known(Some(chat::ANTIGRAVITY_BYPASS.into()))
-            } else if chat::antigravity_names_permissions(recipe) {
-                PermissionPreview::Known(chat::acp_permission_mode(recipe, provider))
-            } else {
-                PermissionPreview::ReadConfig
-            }
-        }
-        Provider::Muse => PermissionPreview::Known(chat::acp_permission_mode(recipe, provider)),
-        Provider::Omp => PermissionPreview::Known(None),
-    }
 }
 
 fn draft_permission_mode(recipe: &LaunchRecipe, provider: Provider) -> Option<String> {
     match recipe_permission_mode(recipe, provider) {
         PermissionPreview::Known(mode) => mode,
-        PermissionPreview::ReadConfig if provider == Provider::Claude => {
-            chat::claude_configured_default_mode(recipe).or_else(|| Some("manual".into()))
-        }
         // What Antigravity's own settings start a conversation in; anything
         // they leave unsaid or unreadable asks.
         PermissionPreview::ReadConfig if provider == Provider::Antigravity => Some(
@@ -9496,7 +9470,7 @@ fn draft_permission_mode(recipe: &LaunchRecipe, provider: Provider) -> Option<St
                 ANTIGRAVITY_ASK.into()
             },
         ),
-        PermissionPreview::ReadConfig => codex_draft_permission_mode(recipe),
+        PermissionPreview::ReadConfig => chat::draft_permission::configured(recipe, provider),
     }
 }
 
@@ -9512,160 +9486,6 @@ fn device_antigravity_draft_mode(
         return chat::ANTIGRAVITY_BYPASS;
     }
     ANTIGRAVITY_ASK
-}
-
-enum CodexRecipePolicy<'a> {
-    Known(Option<&'static str>),
-    Config {
-        approval: Option<&'a str>,
-        sandbox: Option<&'a str>,
-    },
-}
-
-fn codex_recipe_policy(recipe: &LaunchRecipe) -> CodexRecipePolicy<'_> {
-    if crate::device::is_remote() {
-        return CodexRecipePolicy::Known(None);
-    }
-    let arguments = &recipe.arguments;
-    if arguments.iter().any(|argument| {
-        matches!(
-            argument.as_str(),
-            "--yolo" | "--dangerously-bypass-approvals-and-sandbox"
-        )
-    }) {
-        return CodexRecipePolicy::Known(Some("yolo"));
-    }
-    // These recipes are not supported for new native threads. Do not guess
-    // which profile or config override a resumed provider thread uses.
-    if arguments.iter().any(|argument| {
-        matches!(argument.as_str(), "-p" | "--profile") || argument.starts_with("--profile=")
-    }) {
-        return CodexRecipePolicy::Known(None);
-    }
-    if arguments.iter().enumerate().any(|(index, argument)| {
-        let override_value = argument.strip_prefix("--config=").or_else(|| {
-            matches!(argument.as_str(), "-c" | "--config")
-                .then(|| arguments.get(index + 1).map(String::as_str))
-                .flatten()
-        });
-        override_value.is_some_and(|value| {
-            value.split_once('=').is_some_and(|(key, _)| {
-                matches!(
-                    key.trim(),
-                    "approval_policy" | "sandbox_mode" | "default_permissions" | "permissions"
-                )
-            })
-        })
-    }) {
-        return CodexRecipePolicy::Known(None);
-    }
-    let flag = |short: &str, long: &str| {
-        arguments
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(index, argument)| {
-                argument.strip_prefix(&format!("{long}=")).or_else(|| {
-                    (argument == short || argument == long)
-                        .then(|| arguments.get(index + 1).map(String::as_str))
-                        .flatten()
-                })
-            })
-    };
-    let explicit_approval = flag("-a", "--ask-for-approval");
-    let explicit_sandbox = flag("-s", "--sandbox");
-    match (explicit_approval, explicit_sandbox) {
-        (Some(approval), Some(sandbox)) => {
-            CodexRecipePolicy::Known(codex_mode(Some(approval), Some(sandbox)))
-        }
-        (approval, sandbox) => CodexRecipePolicy::Config { approval, sandbox },
-    }
-}
-
-fn codex_mode(approval: Option<&str>, sandbox: Option<&str>) -> Option<&'static str> {
-    match (approval, sandbox) {
-        (Some("never"), Some("danger-full-access")) => Some("yolo"),
-        (Some("on-request"), Some("workspace-write")) => Some("workspaceWrite"),
-        (Some("on-request"), Some("read-only")) => Some("readOnly"),
-        _ => None,
-    }
-}
-
-/// Preview the launch policy without changing the CLI's configuration. Once
-/// connected, the thread's own reported policy replaces this preview.
-fn codex_draft_permission_mode(recipe: &LaunchRecipe) -> Option<String> {
-    let (explicit_approval, explicit_sandbox) = match codex_recipe_policy(recipe) {
-        CodexRecipePolicy::Known(mode) => return mode.map(str::to_owned),
-        CodexRecipePolicy::Config { approval, sandbox } => (approval, sandbox),
-    };
-    let environment = |name: &str| {
-        (!recipe.unset_environment.iter().any(|unset| unset == name))
-            .then(|| {
-                recipe
-                    .environment
-                    .get(name)
-                    .cloned()
-                    .or_else(|| std::env::var(name).ok())
-            })
-            .flatten()
-    };
-    let root = environment("CODEX_HOME")
-        .filter(|home| !home.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| environment("HOME").map(|home| PathBuf::from(home).join(".codex")));
-    let root = root.map(|root| {
-        if root.is_absolute() {
-            root
-        } else {
-            recipe.working_directory.join(root)
-        }
-    });
-    let config = root
-        .as_ref()
-        .and_then(|root| std::fs::read_to_string(root.join("config.toml")).ok())
-        .and_then(|contents| contents.parse::<toml::Table>().ok())
-        .unwrap_or_default();
-
-    if config.contains_key("profile")
-        || config.contains_key("default_permissions")
-        || config.contains_key("permissions")
-    {
-        return None;
-    }
-    let user_home = environment("HOME").map(PathBuf::from);
-    let user_config = root.and_then(|root| std::fs::canonicalize(root.join("config.toml")).ok());
-    for directory in recipe.working_directory.ancestors() {
-        if user_home.as_deref() == Some(directory) {
-            break;
-        }
-        let path = directory.join(".codex/config.toml");
-        // The account's own config can also be an ancestor of cwd. It
-        // remains a user layer rather than a second project layer.
-        if user_config.is_some() && std::fs::canonicalize(&path).ok() == user_config {
-            continue;
-        }
-        if let Ok(contents) = std::fs::read_to_string(path) {
-            let project = contents.parse::<toml::Table>().ok()?;
-            if [
-                "approval_policy",
-                "sandbox_mode",
-                "default_permissions",
-                "permissions",
-            ]
-            .iter()
-            .any(|key| project.contains_key(*key))
-            {
-                // Trust decides whether Codex loads this layer. Wait
-                // for its authoritative thread policy rather than guess.
-                return None;
-            }
-        }
-    }
-    let approval =
-        explicit_approval.or_else(|| config.get("approval_policy").and_then(toml::Value::as_str));
-    let sandbox =
-        explicit_sandbox.or_else(|| config.get("sandbox_mode").and_then(toml::Value::as_str));
-    codex_mode(approval, sandbox).map(str::to_owned)
 }
 
 fn set_draft_permission_mode(recipe: &mut LaunchRecipe, provider: Provider, mode: &str) {
@@ -9748,6 +9568,20 @@ struct LabelSources {
     watched: bool,
     /// The revision of what the chat's tool calls named.
     tooled: u64,
+}
+
+/// A name belongs to the actor and provider conversation that supplied it.
+/// An attached draft can learn its first provider ID before its saved pane.
+pub(super) fn chat_can_name_pane(observed: &chat::Session, kind: &CardKind) -> bool {
+    let CardKind::Chat(canonical) = kind else {
+        return false;
+    };
+    observed.id == canonical.id
+        && observed.launch.provider == canonical.launch.provider
+        && observed.launch.recipe == canonical.launch.recipe
+        && observed.proof == canonical.proof
+        && (observed.launch.session_id == canonical.launch.session_id
+            || (canonical.launch.session_id.is_none() && canonical.proof.is_some()))
 }
 
 impl Cagents {
@@ -11481,8 +11315,10 @@ impl Cagents {
         static NEXT_READ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let read = NEXT_READ.fetch_add(1, Ordering::Relaxed);
         preview.pending = Some(read);
-        let recipe = recipe.clone();
-        let remote = provider == Provider::Antigravity && crate::device::is_remote();
+        let launch = runtime.session.launch.clone();
+        let recipe = launch.recipe.clone();
+        let device = crate::device::is_remote();
+        let remote = provider == Provider::Antigravity && device;
         let account = if remote {
             self.chat_account(provider, &recipe)
         } else {
@@ -11490,6 +11326,16 @@ impl Cagents {
         };
         cosmic::task::future(async move {
             let mode = tokio::task::spawn_blocking(move || {
+                if device && matches!(provider, Provider::Claude | Provider::Codex) {
+                    // The provider's configuration is the device's, which its
+                    // daemon reads. A device that can't say shows no mode
+                    // rather than one it may not start in.
+                    return cagents_conversation_history::remote::draft_permission(launch)
+                        .unwrap_or_else(|error| {
+                            tracing::warn!(%error, "the device's draft permission mode could not be read");
+                            None
+                        });
+                }
                 if remote {
                     use crate::device_service::{Operation, request};
                     let mode = account
@@ -15288,18 +15134,37 @@ impl Cagents {
         if self.shared_views.reopening.is_some() {
             return;
         }
-        let proof = self
+        let runtime = match self.cards.get(&target.card) {
+            Some(CardRuntime::Chat(runtime)) if runtime.target == target => Some(runtime.as_ref()),
+            _ => self
+                .chat_ui
+                .parked
+                .get(&target.card)
+                .map(Box::as_ref)
+                .filter(|runtime| runtime.target == target),
+        };
+        let Some(runtime) = runtime else {
+            return;
+        };
+        let Some(proof) = self
             .workspace_model
             .views
             .iter()
             .find_map(|view| match view.scope {
                 crate::workspace_model::views::Scope::Channel(id)
-                    if view.primary_chat() == Some(target.card) =>
+                    if view.primary_chat() == Some(target.card)
+                        && view.panes.iter().any(|pane| {
+                            pane.id == target.card
+                                && chat_can_name_pane(&runtime.session, &pane.kind)
+                        }) =>
                 {
                     Some((id, view.revision))
                 }
                 _ => None,
-            });
+            })
+        else {
+            return;
+        };
         let settled = self.durable.channels.iter().any(|channel| {
             channel.cards.contains(&target.card)
                 && (channel.title_source == crate::model::ChannelTitleSource::Manual
@@ -15310,7 +15175,7 @@ impl Cagents {
             && let Some(observation) = self.chat_ui.channel_names.get_mut(&target)
         {
             observation.pending = false;
-            observation.last_view = proof;
+            observation.last_view = Some(proof);
         }
     }
 
@@ -16565,7 +16430,7 @@ impl Cagents {
         &mut self,
         target: Target,
         step: QueuedStep,
-        first_prompt: Option<String>,
+        mut pending: commands::PendingCommand,
         result: Result<(), String>,
     ) -> Task<Message> {
         let Some(runtime) = self.chat_card_runtime_mut(target) else {
@@ -16613,13 +16478,27 @@ impl Cagents {
                 None
             }
             (QueuedStep::Prompt, Ok(())) => Some(None),
+            (QueuedStep::Prompt, Err(error))
+                if provider == Provider::Omp
+                    && error.starts_with(chat::failure::OMP_PROMPT_REFUSED) =>
+            {
+                let queued = runtime.queued.take().expect("first prompt still pending");
+                runtime.restore_refused_omp_prompt(queued.prompt, pending.prompt_thread.take());
+                let _ = runtime.present();
+                self.persist();
+                return Task::none();
+            }
             (QueuedStep::Prompt, Err(error)) => {
                 // The conversation is new, so a message of the reader's in
                 // it can only be this one.
                 let arrived = runtime
                     .handle()
                     .is_some_and(|handle| handle.has_accepted_user_input());
-                if !arrived {
+                if !arrived
+                    && !(provider == Provider::Omp
+                        && chat::failure::DeliveryOutcome::parse(&error)
+                            .is_some_and(|outcome| outcome.unknown))
+                {
                     return self.revert_chat_draft(target, Some(error));
                 }
                 Some(Some(error))
@@ -16636,20 +16515,45 @@ impl Cagents {
             .take()
             .map(|queued| (queued.prompt.text().to_owned(), queued.prompt.attachments));
         let _ = runtime.present();
+        let unconfirmed = provider == Provider::Omp
+            && error.as_deref().is_some_and(|error| {
+                chat::failure::DeliveryOutcome::parse(error).is_some_and(|outcome| outcome.unknown)
+            });
         // A delivery report about a message that arrived anyway says
         // nothing more the reader can act on.
-        if let Some(error) = error
-            && chat::failure::DeliveryOutcome::parse(&error).is_none()
-        {
-            runtime.note(format!(
-                "The first message arrived, but its sending reported: {error}"
-            ));
+        if let Some(error) = error {
+            match chat::failure::DeliveryOutcome::parse(&error) {
+                Some(outcome) if outcome.unknown && provider == Provider::Omp => {
+                    runtime.note(error);
+                }
+                None => runtime.note(format!(
+                    "The first message arrived, but its sending reported: {error}"
+                )),
+                Some(_) => {}
+            }
         }
         if let Some((text, attachments)) = text {
-            runtime.remember_with_attachments(text, attachments);
+            if unconfirmed {
+                if let Some(command) = pending.take_first_receipted_prompt() {
+                    let mut outgoing = commands::Outgoing::new(
+                        text,
+                        attachments,
+                        PromptMode::Send,
+                        &runtime.snapshot,
+                    );
+                    outgoing.written = runtime.next_written;
+                    runtime.next_written += 1;
+                    runtime
+                        .commands
+                        .hold_unconfirmed(outgoing, command, false, None);
+                    runtime.prepare_local_prompt();
+                }
+            } else {
+                runtime.remember_with_attachments(text, attachments);
+            }
         }
         runtime.refresh();
-        if let Some(prompt) = first_prompt {
+        if !unconfirmed && let Some(prompt) = pending.first_prompt {
             self.name_channel_from_prompt(target, &prompt);
         }
         Task::none()
@@ -17280,6 +17184,14 @@ impl Cagents {
         let id = runtime.next_command;
         let mut pending = commands::PendingCommand::new(id, &command);
         pending.queued = step;
+        if runtime.session.launch.provider == Provider::Omp
+            && matches!(command, Command::Prompt { .. })
+        {
+            pending.prompt_thread = handle.session().launch.session_id;
+            if step == Some(QueuedStep::Prompt) && command.awaits_prompt_receipt(Provider::Omp) {
+                pending.keep_first_receipted_prompt(&command);
+            }
+        }
         match command {
             Command::Seek { .. } => runtime.window_held = true,
             Command::Refresh => runtime.window_held = false,
@@ -19420,19 +19332,12 @@ impl Cagents {
                         if account_removed {
                             self.chat_ui.removed_accounts.insert(target.card);
                         }
-                        let mut restore = Task::none();
-                        // A refused replacement describes that attempt. Keep
-                        // any earlier restore offer for the original account.
-                        if account_source.is_none()
-                            && let chat::Recovery::Account(removed) = failure.recovery
-                        {
-                            restore = self.offer_chat_account_restore(
-                                target.card,
-                                &attempt.session,
-                                removed,
-                                false,
-                            );
-                        }
+                        let restore_account = match failure.recovery {
+                            chat::Recovery::Account(removed) if account_source.is_none() => {
+                                Some(removed)
+                            }
+                            _ => None,
+                        };
                         // A card that cannot resume has to say what refused it
                         // and offer the action that answers that refusal, so
                         // the classification travels with the message rather
@@ -19468,7 +19373,14 @@ impl Cagents {
                             } else {
                                 self.chat_ui.capacity_offers.remove(&target.card);
                             }
-                            self.fail_runtime(target.card, failure.message.clone());
+                            self.fail_runtime_with(
+                                target.card,
+                                failure.message.clone(),
+                                terminal_failure::Failure::ChatStart {
+                                    source: Box::new(attempt.session.clone()),
+                                    message: failure.message.clone(),
+                                },
+                            );
                             if update_refused
                                 || blocked.is_some_and(blocked_recovery::Reopen::reopens)
                             {
@@ -19512,7 +19424,7 @@ impl Cagents {
                             )
                         };
                         let cleanup = if account_source.is_some() {
-                            self.retire_chat(target.card, None, Some(attempt.session))
+                            self.retire_chat(target.card, None, Some(attempt.session.clone()))
                         } else {
                             Task::none()
                         };
@@ -19529,6 +19441,18 @@ impl Cagents {
                                     && matches!(&pane.kind, CardKind::Chat(canonical)
                                         if self.chat_shows_replaced_conversation(target.card, canonical))
                             });
+                        // A superseded attempt cannot restore its account on
+                        // behalf of the conversation this pane now holds.
+                        let restore = if !moved_on && let Some(removed) = restore_account {
+                            self.offer_chat_account_restore(
+                                target.card,
+                                &attempt.session,
+                                removed,
+                                false,
+                            )
+                        } else {
+                            Task::none()
+                        };
                         return Task::batch([
                             self.drain_terminal(target.card, 0),
                             if moved_on {
@@ -20044,7 +19968,13 @@ impl Cagents {
                         // The reader can accept the first message before its
                         // command callback reaches the UI. Preserve that
                         // execution across EOF, as the command-error path does.
-                        if runtime.queued.is_some() && !handle.has_accepted_user_input() {
+                        let awaiting_first_receipt = runtime.session.launch.provider
+                            == Provider::Omp
+                            && runtime.commands.first_prompt_awaits_receipt();
+                        if runtime.queued.is_some()
+                            && !handle.has_accepted_user_input()
+                            && !awaiting_first_receipt
+                        {
                             return self.revert_chat_draft(target, Some(error));
                         }
                         runtime.set_disconnected(true);
@@ -20373,6 +20303,16 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
+                if runtime.session.launch.provider == Provider::Omp {
+                    let recovering = runtime.history.recalling_recoverable();
+                    runtime.refresh_session();
+                    if recovering && !runtime.history.recalling_recoverable() {
+                        runtime.note_attempt(
+                            "The provider switched conversations. Review the draft and send again.",
+                        );
+                        return Task::none();
+                    }
+                }
                 if runtime.choosing_attachments() {
                     runtime.note_attempt(CHOOSING_REFUSAL);
                     return Task::none();
@@ -21377,6 +21317,9 @@ impl Cagents {
                     return Task::none();
                 };
                 let provider = runtime.session.launch.provider;
+                if pending.prompt_thread.is_some() {
+                    runtime.refresh_session();
+                }
                 let mode = match &pending.choice {
                     Some(commands::Choice::PermissionMode(mode))
                         if runtime.mode_to_remember.as_ref() == Some(mode) =>
@@ -21403,7 +21346,7 @@ impl Cagents {
                 if let Some(step) = pending.queued {
                     return Task::batch([
                         remember,
-                        self.queued_step_finished(target, step, pending.first_prompt, result),
+                        self.queued_step_finished(target, step, pending, result),
                         self.next_chat_command(target),
                         self.resume_history_navigation(target),
                     ]);
@@ -21554,6 +21497,35 @@ impl Cagents {
                             let note = recall.refused(label, listed, Some(&error));
                             runtime.note_attempt(note);
                         }
+                        None
+                    }
+                    (Err(error), None)
+                        if provider == Provider::Omp
+                            && error.starts_with(chat::failure::OMP_PROMPT_REFUSED) =>
+                    {
+                        if let Some(thread) = pending.prompt_thread.as_deref()
+                            && runtime.omp_prompt_changed_thread(Some(thread))
+                        {
+                            for outgoing in runtime.commands.withdraw_messages_for_thread(thread) {
+                                runtime.history.remember_recoverable_for(
+                                    Some(thread.to_owned()),
+                                    outgoing.prompt.text().to_owned(),
+                                    outgoing.prompt.attachments,
+                                );
+                            }
+                        } else {
+                            let later = runtime.commands.withdraw_messages();
+                            runtime.take_back_lined_up(later);
+                        }
+                        if let Some(outgoing) = pending.outgoing.take() {
+                            runtime.restore_refused_omp_prompt(
+                                outgoing.prompt,
+                                pending.prompt_thread.take(),
+                            );
+                        } else {
+                            runtime.note(error);
+                        }
+                        self.persist();
                         None
                     }
                     (Err(error), None) => {

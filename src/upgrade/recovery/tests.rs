@@ -4487,7 +4487,7 @@ fn retiring_verifier_recovers_interrupted_checkpoint_custody() {
     use crate::terminal_ipc::{
         ClientEnvelope, ClientRequest, PROTOCOL_VERSION, SHUTDOWN_VERSION, ServerEnvelope,
         ServerMessage, ServerResponse, ShutdownCapability, ShutdownOperation, ShutdownPreflight,
-        StartupState,
+        StartupState, capabilities::Capabilities,
     };
     use crate::update::recovery::{
         Census as UpdateCensus, Outcome, Receipt, verify_file, verify_file_retiring,
@@ -4611,7 +4611,7 @@ fn retiring_verifier_recovers_interrupted_checkpoint_custody() {
     ];
     let frames: Vec<_> = (1..=8)
         .flat_map(|request_id| {
-            exchanges.iter().map(move |(request, response)| {
+            exchanges.iter().flat_map(move |(request, response)| {
                 let request = ClientEnvelope {
                     version: PROTOCOL_VERSION,
                     request_id,
@@ -4627,10 +4627,15 @@ fn retiring_verifier_recovers_interrupted_checkpoint_custody() {
                         response: response.clone(),
                     },
                 };
-                (
-                    postcard::to_stdvec(&request).unwrap(),
-                    postcard::to_stdvec(&response).unwrap(),
-                )
+                // A legacy postcard decoder reads Connect and skips the
+                // capability trailer. This fixture looks up complete bytes.
+                let offer = matches!(&request.request, ClientRequest::Connect { .. }).then(|| {
+                    postcard::to_stdvec(&Capabilities::supported().with_frame(&request)).unwrap()
+                });
+                let response = postcard::to_stdvec(&response).unwrap();
+                std::iter::once(postcard::to_stdvec(&request).unwrap())
+                    .chain(offer)
+                    .map(move |request| (request, response.clone()))
             })
         })
         .collect();

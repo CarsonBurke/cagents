@@ -463,6 +463,12 @@ pub(super) struct DeferredDefaultPane {
     pub(super) intent: TerminalStartIntent,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct TerminalRetirement {
+    pub(super) terminal: TerminalId,
+    pub(super) sequence: u64,
+}
+
 #[derive(Default)]
 pub(super) struct State {
     /// Panes going back to the project they work in, each waiting for the
@@ -615,6 +621,8 @@ pub(super) struct State {
     pub chat_adoptions: HashMap<CardId, crate::session::ChatIdentityAdoption>,
     pub restorations: Vec<crate::persistence::TerminalPaneRestoration>,
     restoration_requests: HashMap<CardId, TerminalId>,
+    /// A committed source-scoped retirement that still held this terminal.
+    pub(super) terminal_retirements: HashMap<CardId, TerminalRetirement>,
     /// What complete saves keep of scope discovery between passes.
     discovery: discovery::ViewDiscovery,
     /// Where each scope's view is in the model, kept between publications.
@@ -949,6 +957,7 @@ impl State {
             chat_adoptions,
             restorations,
             restoration_requests,
+            terminal_retirements,
             discovery: _,
             view_index: _,
             projection_view_facts: _,
@@ -1007,6 +1016,7 @@ impl State {
             chat_adoptions: chat_adoptions.clone(),
             restorations: restorations.clone(),
             restoration_requests: restoration_requests.clone(),
+            terminal_retirements: terminal_retirements.clone(),
             ..Self::default()
         }
     }
@@ -1053,9 +1063,14 @@ impl Cagents {
         if !views::same_source_kind(&before.kind, &CardKind::Chat(source.clone())) {
             return None;
         }
+        let title = before
+            .user_title
+            .clone()
+            .unwrap_or_else(|| draft.launch.provider.chat_title().to_owned());
         let change = Change::Update {
             before: before.clone(),
             pane: Pane {
+                title,
                 kind: CardKind::Chat(draft),
                 ..before.clone()
             },
@@ -4166,12 +4181,6 @@ impl Cagents {
             .filter(|channel| !self.project_ui.channel_is_parked(channel))
             .map(|channel| channel.id)
             .collect::<HashSet<_>>();
-        // The mounted strip can have a newer order than the saved membership.
-        let mounted_order = if self.active_workspace.is_some() {
-            self.active_channel_order()
-        } else {
-            None
-        };
         let pending = self.listed_pending_terminal_starts();
         let mut pending_scopes = HashSet::new();
         for (_, source, change) in &self.shared_views.pending {
@@ -4221,8 +4230,12 @@ impl Cagents {
                 return false;
             }
             let ordered;
-            let listed = if let Some((channel, order)) = &mounted_order
-                && scope == &Scope::Channel(*channel)
+            // Only the mounted channel can have a newer order than its saved
+            // membership. An unrelated repository does not read that strip.
+            let listed = if active
+                && matches!(scope, Scope::Channel(_))
+                && self.active_workspace.is_some()
+                && let Some((_, order)) = self.active_channel_order()
             {
                 let open = members
                     .iter()
@@ -5494,6 +5507,14 @@ impl Cagents {
         let restoration = crate::persistence::TerminalPaneRestoration {
             canonical: pane.id,
             terminal: terminal.id,
+            retired_terminal_panes: self
+                .shared_views
+                .terminal_retirements
+                .iter()
+                .filter_map(|(&alias, retired)| {
+                    (alias != pane.id && retired.terminal == terminal.id).then_some(alias)
+                })
+                .collect(),
         };
         if !self.shared_views.restorations.contains(&restoration) {
             self.shared_views.restorations.push(restoration);
@@ -5954,12 +5975,15 @@ impl Cagents {
                     // a window still showing the stopped conversation it
                     // replaced would otherwise keep showing it, with actions
                     // that no longer apply to what the pane holds.
-                    let replaced = !rolling_back
-                        && matches!(&pane.kind, CardKind::Chat(canonical)
-                        if self.chat_shows_replaced_conversation(pane.id, canonical));
-                    if replaced {
-                        self.release_replaced_conversation(pane.id);
-                    }
+                    let replaced = if !rolling_back
+                        && let CardKind::Chat(canonical) = &pane.kind
+                        && self.chat_shows_replaced_conversation(pane.id, canonical)
+                    {
+                        self.release_replaced_conversation(pane.id, canonical.is_unstarted());
+                        true
+                    } else {
+                        false
+                    };
                     if (*saved != pane.kind || replaced) && !keeps_chat_start {
                         // Runtime metadata can change, but an exact live actor
                         // remains attached unless the session identity changes.

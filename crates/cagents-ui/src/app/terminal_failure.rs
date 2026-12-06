@@ -7,6 +7,10 @@ use std::ops::Deref;
 #[derive(Debug, Clone)]
 pub(super) enum Failure {
     Generic(String),
+    ChatStart {
+        source: Box<crate::chat::Session>,
+        message: String,
+    },
     Creation {
         incident: uuid::Uuid,
         code: &'static str,
@@ -37,7 +41,9 @@ impl Failure {
     }
     pub(super) fn message(&self) -> &str {
         match self {
-            Self::Generic(message) | Self::Creation { message, .. } => message,
+            Self::Generic(message)
+            | Self::Creation { message, .. }
+            | Self::ChatStart { message, .. } => message,
             Self::Terminal(details) => details.message,
         }
     }
@@ -615,15 +621,9 @@ const PROBE_RETRY_TIMERS: u32 = 5;
 impl Probe {
     /// Records that the transcript is unavailable and schedules the next
     /// probe. Answers when to wake for it, if it warrants its own timer.
-    fn unavailable(&mut self, remote: bool, now: Instant) -> Option<Instant> {
+    fn unavailable(&mut self, now: Instant) -> Option<Instant> {
         self.available = false;
         self.pending = false;
-        if remote {
-            // A remote device's transcript is never local, so probing again
-            // cannot succeed; only another full update re-checks it.
-            self.retry_at = now + PROBE_RETRY_BASE;
-            return None;
-        }
         self.failures = self.failures.saturating_add(1);
         let doublings = (self.failures - 1).min(16);
         self.retry_at = now
@@ -653,7 +653,14 @@ impl State {
     }
 }
 #[derive(Clone)]
-pub struct Permit(Arc<Mutex<Option<transcript_location::ValidatedTranscript>>>);
+pub struct Permit(Arc<Mutex<Option<Located>>>);
+/// Where a terminal's transcript was found, fresh for one activation.
+pub enum Located {
+    /// On this computer, validated and opened in its file manager.
+    Here(transcript_location::ValidatedTranscript),
+    /// In this folder on a device window's device, which Device files shows.
+    Device(PathBuf),
+}
 impl std::fmt::Debug for Permit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("ValidatedTranscriptPermit")
@@ -765,6 +772,74 @@ fn listed_transcript(
         .map(Some)
         .ok_or(transcript_location::Unavailable::MetadataMissing)
 }
+/// Where `session`'s transcript is now, on the computer it ran on.
+fn fresh_location(
+    session: &TerminalSession,
+    saved_socket: Option<&Path>,
+) -> Result<Located, transcript_location::Unavailable> {
+    if crate::device::is_remote() {
+        device_transcript_folder(session, saved_socket).map(Located::Device)
+    } else {
+        fresh_transcript(session, saved_socket).map(Located::Here)
+    }
+}
+
+/// The folder holding `session`'s transcript on a device window's device,
+/// where its saved path names it. The device lists that folder, which is
+/// what Device files shows, and the transcript must be a plain file there.
+/// This computer can't check the device's file modes as it checks its own,
+/// and needn't: Device files shows the device user only what they can read.
+fn device_transcript_folder(
+    session: &TerminalSession,
+    saved_socket: Option<&Path>,
+) -> Result<PathBuf, transcript_location::Unavailable> {
+    use transcript_location::Unavailable;
+    let (folder, name) = device_transcript(session)?;
+    // The bridge that never starts the device's daemon, as for every check.
+    let socket = match saved_socket {
+        Some(socket) => socket.to_path_buf(),
+        None => crate::terminal::existing_daemon_socket_path()
+            .map_err(|_| Unavailable::MetadataMissing)?,
+    };
+    let listed = ControlClient::connect(&socket).and_then(|mut client| {
+        client.device_operation(crate::device_service::Operation::List {
+            path: folder.clone(),
+        })
+    });
+    if lists_transcript(listed, &name) {
+        Ok(folder)
+    } else {
+        Err(Unavailable::MetadataMissing)
+    }
+}
+
+/// The folder and file name of `session`'s saved transcript, which its
+/// identity names.
+fn device_transcript(
+    session: &TerminalSession,
+) -> Result<(PathBuf, String), transcript_location::Unavailable> {
+    use transcript_location::Unavailable;
+    let path = session
+        .transcript_path
+        .as_deref()
+        .ok_or(Unavailable::NothingSaved)?;
+    let name = format!("{}.log", session.id);
+    match path.parent() {
+        Some(folder) if path.is_absolute() && path.file_name() == Some(name.as_ref()) => {
+            Ok((folder.to_owned(), name))
+        }
+        _ => Err(Unavailable::UnsafeStorage),
+    }
+}
+
+fn lists_transcript(
+    listed: Result<crate::device_service::Reply, crate::control::ControlError>,
+    name: &str,
+) -> bool {
+    matches!(listed, Ok(crate::device_service::Reply::Directory { entries, .. })
+        if entries.iter().any(|entry| entry.name == name && !entry.directory && !entry.symlink))
+}
+
 fn fresh_transcript(
     session: &TerminalSession,
     saved_socket: Option<&Path>,
@@ -904,8 +979,7 @@ impl Cagents {
     }
 
     fn probe_current(&self, card: CardId, operation: uuid::Uuid) -> bool {
-        !crate::device::is_remote()
-            && self.terminal_failure.probes.get(&card).is_some_and(|probe| {
+        self.terminal_failure.probes.get(&card).is_some_and(|probe| {
                 probe.operation == operation
                     && probe.activation.as_ref().is_none_or(|intent| self.diagnostic_is_current(intent))
                     && (self.saved_terminal_current(card).is_none() || probe.saved_context.is_some())
@@ -1001,8 +1075,7 @@ impl Cagents {
                 .probes
                 .get(&card)
                 .map_or(0, |probe| probe.failures);
-            let remote = crate::device::is_remote();
-            let mut probe = Probe {
+            let probe = Probe {
                 activation: None,
                 operation,
                 session: session.clone(),
@@ -1012,16 +1085,10 @@ impl Cagents {
                 retry_at: Instant::now(),
                 failures,
             };
-            if remote {
-                let _ = probe.unavailable(true, Instant::now());
-            }
             self.terminal_failure.probes.insert(card, probe);
-            if remote {
-                continue;
-            }
             tasks.push(cosmic::task::future(async move {
                 let available = tokio::task::spawn_blocking(move || {
-                    fresh_transcript(
+                    fresh_location(
                         &session,
                         saved_context.as_ref().map(|(_, socket)| socket.as_path()),
                     )
@@ -1089,7 +1156,6 @@ impl Cagents {
         message: impl FnOnce(Box<TranscriptIntent>) -> Message,
     ) -> Element<'static, Message> {
         let probe = self.terminal_failure.probes.get(&card);
-        let remote = crate::device::is_remote();
         let no_transcript = self.terminal_creation_without_transcript(card);
         let intent = (!no_transcript)
             .then(|| self.transcript_intent(card))
@@ -1100,7 +1166,7 @@ impl Cagents {
             .instead("No transcript created", no_transcript)
             .instead(
                 "Checking transcript…",
-                !remote && probe.is_some_and(|probe| probe.pending),
+                probe.is_some_and(|probe| probe.pending),
             )
             .instead("Transcript unavailable", !available)
             .id(card_control_id(card, "failure.folder"));
@@ -1207,6 +1273,15 @@ impl Cagents {
             other => other,
         })
     }
+    /// Where "New terminal" from failed pane `card` opens: the pane's own
+    /// directory, as saved for it, on a device as here.
+    pub(super) fn failed_pane_directory(&self, card: CardId) -> Option<PathBuf> {
+        self.card_state(card)
+            .and_then(super::worktree_ui::card_directory)
+            .map(Path::to_path_buf)
+            .or_else(|| self.terminal_directory())
+    }
+
     pub(super) fn update_terminal_failure(&mut self, action: Action) -> Task<Message> {
         match action {
             Action::Copy(intent) => self
@@ -1218,17 +1293,9 @@ impl Cagents {
                     iced::clipboard::write(details.copy_text()).map(cosmic::Action::App)
                 })
                 .unwrap_or_else(Task::none),
-            Action::NewTerminal(card) => {
-                // The pane's own directory, except on a remote device, where
-                // a new terminal opens where any other would.
-                let directory = (!crate::device::is_remote())
-                    .then(|| self.card_state(card))
-                    .flatten()
-                    .and_then(super::worktree_ui::card_directory)
-                    .map(Path::to_path_buf)
-                    .or_else(|| self.terminal_directory());
-                directory.map_or_else(Task::none, |directory| self.add_terminal(directory))
-            }
+            Action::NewTerminal(card) => self
+                .failed_pane_directory(card)
+                .map_or_else(Task::none, |directory| self.add_terminal(directory)),
             Action::Probed {
                 card,
                 operation,
@@ -1241,7 +1308,7 @@ impl Cagents {
                         probe.available = true;
                         probe.pending = false;
                         probe.failures = 0;
-                    } else if let Some(at) = probe.unavailable(false, Instant::now()) {
+                    } else if let Some(at) = probe.unavailable(Instant::now()) {
                         return probe_retry_timer(at);
                     }
                 }
@@ -1266,11 +1333,11 @@ impl Cagents {
                 let saved_context = probe.saved_context.clone();
                 cosmic::task::future(async move {
                     let result = tokio::task::spawn_blocking(move || {
-                        fresh_transcript(
+                        fresh_location(
                             &session,
                             saved_context.as_ref().map(|(_, socket)| socket.as_path()),
                         )
-                        .map(|transcript| Permit(Arc::new(Mutex::new(Some(transcript)))))
+                        .map(|located| Permit(Arc::new(Mutex::new(Some(located)))))
                     })
                     .await
                     .unwrap_or(Err(transcript_location::Unavailable::MetadataMissing));
@@ -1291,13 +1358,24 @@ impl Cagents {
                 }
                 match result {
                     Ok(permit) => {
-                        let Some(transcript) = permit
+                        let Some(located) = permit
                             .0
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
                             .take()
                         else {
                             return Task::none();
+                        };
+                        let transcript = match located {
+                            Located::Here(transcript) => transcript,
+                            Located::Device(folder) => {
+                                let revealed = self.update_terminal_failure(Action::Revealed {
+                                    card,
+                                    operation,
+                                    result: Ok(()),
+                                });
+                                return Task::batch([revealed, self.browse_device_folder(folder)]);
+                            }
                         };
                         cosmic::task::future(async move {
                             Message::TerminalFailure(Action::Revealed {
@@ -1324,7 +1402,7 @@ impl Cagents {
                     if let Some(probe) = self.terminal_failure.probes.get_mut(&card) {
                         probe.activation = None;
                         if result.is_err() {
-                            if let Some(at) = probe.unavailable(false, Instant::now()) {
+                            if let Some(at) = probe.unavailable(Instant::now()) {
                                 retry = probe_retry_timer(at);
                             }
                         } else {
@@ -2884,7 +2962,7 @@ mod tests {
             failures: 0,
         };
         let delays = (0..8)
-            .map(|_| probe.unavailable(false, now).map(|at| at - now))
+            .map(|_| probe.unavailable(now).map(|at| at - now))
             .collect::<Vec<_>>();
         let secs = |s| Some(Duration::from_secs(s));
         assert_eq!(
@@ -2901,12 +2979,108 @@ mod tests {
             ]
         );
         assert_eq!(probe.retry_at - now, PROBE_RETRY_MAX);
-
-        probe.failures = 0;
-        assert_eq!(probe.unavailable(true, now), None);
-        assert_eq!(probe.failures, 0);
-        assert_eq!(probe.retry_at - now, PROBE_RETRY_BASE);
     }
+    #[test]
+    fn a_device_transcript_is_found_where_its_saved_path_names_it() {
+        let (_, _, mut session) = app_and_session();
+        let folder = PathBuf::from("/device/data/cagents/transcripts");
+        let name = format!("{}.log", session.id);
+        session.transcript_path = Some(folder.join(&name));
+        assert_eq!(
+            device_transcript(&session),
+            Ok((folder.clone(), name.clone()))
+        );
+        session.transcript_path = Some(folder.join("other.log"));
+        assert_eq!(
+            device_transcript(&session),
+            Err(transcript_location::Unavailable::UnsafeStorage)
+        );
+        session.transcript_path = Some(PathBuf::from(&name));
+        assert_eq!(
+            device_transcript(&session),
+            Err(transcript_location::Unavailable::UnsafeStorage)
+        );
+        session.transcript_path = None;
+        assert_eq!(
+            device_transcript(&session),
+            Err(transcript_location::Unavailable::NothingSaved)
+        );
+
+        let entry = |name: &str, directory, symlink| crate::device_service::Entry {
+            name: name.into(),
+            directory,
+            symlink,
+        };
+        let listing = |entries| {
+            Ok(crate::device_service::Reply::Directory {
+                path: folder.clone(),
+                entries,
+            })
+        };
+        assert!(lists_transcript(
+            listing(vec![
+                entry("a.log", false, false),
+                entry(&name, false, false)
+            ]),
+            &name
+        ));
+        assert!(!lists_transcript(
+            listing(vec![entry("a.log", false, false)]),
+            &name
+        ));
+        assert!(!lists_transcript(
+            listing(vec![entry(&name, false, true)]),
+            &name
+        ));
+        assert!(!lists_transcript(
+            listing(vec![entry(&name, true, false)]),
+            &name
+        ));
+        assert!(!lists_transcript(
+            Err(crate::control::ControlError::ConnectionClosed),
+            &name
+        ));
+    }
+
+    /// A device's transcript folder opens in Device files, which stand in for
+    /// this computer's file manager in a device window.
+    #[test]
+    fn a_device_transcript_folder_opens_in_device_files() {
+        let (mut app, card, session) = app_and_session();
+        let operation = probing(&mut app, card, &session);
+        let folder = PathBuf::from("/device/data/cagents/transcripts");
+        drop(app.update_terminal_failure(Action::Prepared {
+            card,
+            operation,
+            result: Ok(Permit(Arc::new(Mutex::new(Some(Located::Device(
+                folder.clone(),
+            )))))),
+        }));
+        let probe = &app.terminal_failure.probes[&card];
+        assert!(!probe.pending && probe.activation.is_none());
+        assert!(app.device_ui.open);
+        assert_eq!(app.device_ui.path, folder.display().to_string());
+    }
+
+    /// A folder found for an earlier check, or for a pane since closed,
+    /// opens nothing.
+    #[test]
+    fn a_stale_device_transcript_folder_opens_nothing() {
+        let (mut app, card, session) = app_and_session();
+        let earlier = probing(&mut app, card, &session);
+        let current = probing(&mut app, card, &session);
+        assert_ne!(earlier, current);
+        drop(app.update_terminal_failure(Action::Prepared {
+            card,
+            operation: earlier,
+            result: Ok(Permit(Arc::new(Mutex::new(Some(Located::Device(
+                "/device/data/cagents/transcripts".into(),
+            )))))),
+        }));
+        assert!(!app.device_ui.open);
+        assert!(app.terminal_failure.probes[&card].pending);
+    }
+
     /// A reveal that finds the transcript gone arms the same retry.
     #[test]
     fn a_failed_reveal_arms_a_retry() {
