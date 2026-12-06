@@ -76,9 +76,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import dev.cagents.mobile.android.data.Draft
 import dev.cagents.mobile.client.Conversation
 import dev.cagents.mobile.client.ConnectionState
 import dev.cagents.mobile.client.RemoteState
@@ -88,6 +90,8 @@ import dev.cagents.mobile.protocol.PlanStatus
 import dev.cagents.mobile.protocol.SendMode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filter
@@ -98,6 +102,9 @@ import kotlin.time.Duration.Companion.milliseconds
 /** How far from the newest item still counts as at the end. */
 private const val END_SLOP_PX = 48
 private val STOP_ARM_DELAY = 1500.milliseconds
+
+/** How long typing pauses before the draft is written to the phone. */
+private val DRAFT_SAVE_DELAY = 400.milliseconds
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -225,16 +232,45 @@ private data class ConversationView(
     }
 }
 
-/** Follows one conversation from when its screen opens until it leaves the back stack. */
+/**
+ * Follows one conversation from when its screen opens until it leaves the
+ * back stack, and holds what the person is writing to it. That draft is
+ * kept on the phone, so it is there again after leaving the conversation or
+ * Android ending the app.
+ */
+@OptIn(FlowPreview::class)
 private class ConversationWatch(private val vm: MainViewModel, private val session: String) : ViewModel() {
+    var text by mutableStateOf("")
     var image by mutableStateOf<ImageAttachment?>(null)
     var sending by mutableStateOf(false)
 
+    /** What is kept on the phone, once the draft kept before has been read back; null until then. */
+    private var saved: Draft? = null
+
     init {
         vm.openConversation(session)
+        viewModelScope.launch {
+            val kept = vm.loadDraft(session) ?: Draft()
+            // Unless the person started writing meanwhile.
+            if (text.isEmpty() && image == null) {
+                text = kept.text
+                image = kept.image
+            }
+            saved = kept
+            snapshotFlow { Draft(text, image) }.debounce(DRAFT_SAVE_DELAY).collect(::save)
+        }
     }
 
-    override fun onCleared() = vm.closeConversation(session)
+    private fun save(draft: Draft) {
+        if (saved == null || draft == saved) return
+        saved = draft
+        vm.saveDraft(session, draft)
+    }
+
+    override fun onCleared() {
+        save(Draft(text, image))
+        vm.closeConversation(session)
+    }
 }
 
 @Composable
@@ -477,7 +513,6 @@ private fun Composer(
     watch: ConversationWatch,
     onSent: () -> Unit,
 ) {
-    var text by rememberSaveable(session) { mutableStateOf("") }
     var mode by rememberSaveable(session) { mutableStateOf(SendMode.Steer) }
     var preparing by remember { mutableStateOf(false) }
     var imageError by remember { mutableStateOf<String?>(null) }
@@ -500,6 +535,7 @@ private fun Composer(
             }
         }
     }
+    val text = watch.text
     val image = watch.image
     val sending = watch.sending
     // Stop takes Send's place once the text clears; a second tap meant for
@@ -555,7 +591,7 @@ private fun Composer(
             }
             OutlinedTextField(
                 value = text,
-                onValueChange = { text = it },
+                onValueChange = { watch.text = it },
                 placeholder = {
                     Text(
                         when {
@@ -592,7 +628,7 @@ private fun Composer(
                             watch.sending = false
                             if (delivered) {
                                 onSent()
-                                if (text == sent) text = ""
+                                if (watch.text == sent) watch.text = ""
                                 if (watch.image === image) watch.image = null
                                 // Count the delay from when the text cleared and Stop appeared.
                                 lastSend++
