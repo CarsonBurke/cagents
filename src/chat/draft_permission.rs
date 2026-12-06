@@ -490,7 +490,9 @@ mod tests {
         for directory in [&project, &account, &other, &managed] {
             fs::create_dir(directory).unwrap();
         }
-        let forbids = |recipe, mode| ClaudeManagedPermissions::read(&managed).forbids(recipe, mode);
+        let forbids = |recipe: &LaunchRecipe, mode: &str| {
+            ClaudeManagedPermissions::read(&managed).forbids(recipe, mode)
+        };
         let mut recipe = LaunchRecipe {
             program: "claude".into(),
             arguments: Vec::new(),
