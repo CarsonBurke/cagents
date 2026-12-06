@@ -11,11 +11,11 @@
 #   scripts/mobile-pair-fixture authorize 'ssh-ed25519 AAAA...'  # a phone set up by hand
 #   scripts/mobile-pair-fixture stop              # stop sshd and remove everything
 #
-# start runs sshd as you, listening only on loopback (port 2244 by default),
-# with its own host key and its own authorized_keys under
-# $CAGENTS_PAIR_FIXTURE (default /var/tmp/cagents-pair-fixture-$USER). An
+# start runs sshd as you, listening only on loopback on the first free port
+# from 2244, which it prints, or on --port, with its own host key and its own
+# authorized_keys under $CAGENTS_PAIR_FIXTURE (default /var/tmp/cagents-pair-fixture-$USER). An
 # emulator reaches it at 10.0.2.2, the default --host; for a phone over
-# `adb reverse tcp:2244 tcp:2244`, use --host 127.0.0.1. CAGENTS_BIN_DIR
+# `adb reverse tcp:PORT tcp:PORT`, use --host 127.0.0.1. CAGENTS_BIN_DIR
 # holds a matched cagents and cagentsd, such as a main build the sentinel
 # kept. Their bridges run with a HOME and XDG_RUNTIME_DIR of their own, so
 # the phone sees the fixture's daemon and none of your sessions.
@@ -82,7 +82,7 @@ start)
     shift
     [ -x "$bin/cagents" ] && [ -x "$bin/cagentsd" ] || die "$bin needs both cagents and cagentsd"
     hosts=()
-    port=2244
+    port=
     key_type=ed25519
     certificate=false
     evidence_task=
@@ -109,6 +109,22 @@ start)
         esac
     done
     [ ${#hosts[@]} -gt 0 ] || hosts=(10.0.2.2)
+    # Other fixtures on a shared build host may hold 2244 already. The
+    # pairing code carries the port, so any free one serves.
+    if [ -z "$port" ]; then
+        port=$(/usr/bin/python3 -I -c '
+import socket
+for port in range(2244, 2264):
+    with socket.socket() as probe:
+        try:
+            probe.bind(("127.0.0.1", port))
+        except OSError:
+            continue
+        print(port)
+        break
+')
+        [ -n "$port" ] || die "ports 2244-2263 are all in use; name a free one with --port"
+    fi
     # A directory of its own, made here: sshd trusts its authorized_keys
     # without checking who could write them.
     [ ! -e "$base" ] || die "$base exists; stop it first, or set CAGENTS_PAIR_FIXTURE"
