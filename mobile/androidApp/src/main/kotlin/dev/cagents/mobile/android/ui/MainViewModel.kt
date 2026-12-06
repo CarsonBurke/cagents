@@ -11,6 +11,8 @@ import dev.cagents.mobile.client.ConnectFailure
 import dev.cagents.mobile.client.ConnectionLost
 import dev.cagents.mobile.client.RemoteState
 import dev.cagents.mobile.client.RequestFailed
+import dev.cagents.mobile.client.computerName
+import dev.cagents.mobile.client.unknownOpHint
 import dev.cagents.mobile.protocol.Call
 import dev.cagents.mobile.protocol.ErrorCode
 import dev.cagents.mobile.protocol.ImageAttachment
@@ -88,6 +90,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun takePairingLink(offer: Long): String? {
         if (_pairingOffer.value == offer) _pairingOffer.value = null
         return offeredLinks.remove(offer)
+    }
+
+    /** Shows [message] briefly, as for a control the computer can't serve yet. */
+    fun tell(message: String) {
+        _messages.trySend(message)
     }
 
     private val _messages = Channel<String>(Channel.BUFFERED)
@@ -212,7 +219,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             null
         } catch (e: RequestFailed) {
             if (e.code == ErrorCode.UnknownOp) {
-                "The computer's cagents can't do this yet. Update cagents there."
+                unknownOpHint(settings.value.let { computerName(it.name, remote.value.welcome?.host, it.host) })
             } else {
                 e.message ?: "The computer refused."
             }

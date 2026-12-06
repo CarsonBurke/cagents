@@ -58,6 +58,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
@@ -85,12 +86,16 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
+import dev.cagents.mobile.android.data.ConnectionSettings
 import dev.cagents.mobile.android.data.Draft
 import dev.cagents.mobile.android.data.DraftKeeper
 import dev.cagents.mobile.client.ConnectionState
 import dev.cagents.mobile.client.Conversation
 import dev.cagents.mobile.client.RemoteState
+import dev.cagents.mobile.client.computerName
+import dev.cagents.mobile.client.photoHint
 import dev.cagents.mobile.protocol.ConversationState
+import dev.cagents.mobile.protocol.Feature
 import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.PlanStatus
 import dev.cagents.mobile.protocol.SendMode
@@ -100,7 +105,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filter
-import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlin.time.TimeMark
 
@@ -125,8 +130,9 @@ fun ConversationScreen(
     // Only what this screen shows, so the session list and other
     // conversations changing don't recompose it.
     val view by remember(session) {
-        vm.remote.map { ConversationView.of(it, session) }.distinctUntilChanged()
-    }.collectAsStateWithLifecycle(remember(session) { ConversationView.of(vm.remote.value, session) })
+        combine(vm.remote, vm.settings) { remote, settings -> ConversationView.of(remote, settings, session) }
+            .distinctUntilChanged()
+    }.collectAsStateWithLifecycle(remember(session) { ConversationView.of(vm.remote.value, vm.settings.value, session) })
     val conversation = view.conversation
     val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsStateWithLifecycle()
     val visible = lifecycleState == Lifecycle.State.RESUMED
@@ -206,7 +212,9 @@ fun ConversationScreen(
         bottomBar = {
             Column(Modifier.imePadding().navigationBarsPadding()) {
                 if (conversation != null) {
-                    BottomPanel(vm, session, conversation, live, view.details, watch) { follow = true }
+                    // An ended conversation has nothing to update the computer for.
+                    val caps = if (conversation.ended == null && !state.exited) view.capabilities else view.capabilities.withoutHints()
+                    BottomPanel(vm, session, conversation, live, caps, watch) { follow = true }
                 }
             }
         },
@@ -216,7 +224,9 @@ fun ConversationScreen(
                 conversation == null || (!conversation.loaded && conversation.ended == null) ->
                     Box(Modifier.fillMaxSize(), Alignment.Center) { CircularProgressIndicator() }
                 else -> Transcript(
-                    vm, session, conversation, view.details && conversation.ended == null && !state.exited, follow,
+                    vm, session, conversation,
+                    if (conversation.ended == null && !state.exited) view.capabilities else view.capabilities.none(),
+                    follow,
                 ) { follow = it }
             }
         }
@@ -227,25 +237,58 @@ fun ConversationScreen(
  * What a conversation's screen shows of the remote state. Its conversation
  * is the controller's own, which stays the same object until it changes.
  */
-private data class ConversationView(
+internal data class ConversationView(
     val conversation: Conversation?,
     val listedTitle: String?,
     val providerLabel: String?,
     val connection: ConnectionState,
-    val details: Boolean,
+    val capabilities: Capabilities,
     val live: Boolean,
     val lastHeard: TimeMark?,
-    val computer: String,
 ) {
+    val computer: String get() = capabilities.computer
+
     companion object {
-        fun of(remote: RemoteState, session: String): ConversationView {
+        fun of(remote: RemoteState, settings: ConnectionSettings, session: String): ConversationView {
             val listed = remote.sessions?.firstOrNull { it.id == session }
             return ConversationView(
                 remote.conversations[session], listed?.let(::sessionTitle), listed?.providerLabel,
-                remote.connection, remote.welcome?.conversationDetails == true,
-                remote.live, remote.lastHeard, remote.welcome?.host.orEmpty(),
+                remote.connection, Capabilities.of(remote, settings), remote.live, remote.lastHeard,
             )
         }
+    }
+}
+
+/**
+ * What the computer's cagents can do for this screen, by feature, and which
+ * features it answered without, so a control can say to update [computer]
+ * instead of failing. A later feature is another [Feature], not another
+ * parameter down the screen.
+ */
+@Immutable
+internal data class Capabilities(
+    private val served: Set<Feature> = emptySet(),
+    private val missing: Set<Feature> = emptySet(),
+    val computer: String = "",
+) {
+    /** Whether the computer serves [feature]. */
+    fun can(feature: Feature): Boolean = feature in served
+
+    /** The computer to update for [feature], when it answered without it; else null. */
+    fun updateFor(feature: Feature): String? = computer.takeIf { feature in missing }
+
+    /** Serves nothing and says nothing, as for a conversation that has ended. */
+    fun none(): Capabilities = Capabilities(computer = computer)
+
+    /** Serves what it does, without saying what an update would add. */
+    fun withoutHints(): Capabilities = copy(missing = emptySet())
+
+    companion object {
+        fun of(remote: RemoteState, settings: ConnectionSettings): Capabilities = Capabilities(
+            served = Feature.entries.filterTo(mutableSetOf(), remote::supports),
+            missing = Feature.entries.filterTo(mutableSetOf(), remote::lacks),
+            computer = computerName(settings.name, remote.welcome?.host, settings.host),
+        )
     }
 }
 
@@ -322,7 +365,7 @@ private fun Transcript(
     vm: MainViewModel,
     session: String,
     conversation: Conversation,
-    details: Boolean,
+    caps: Capabilities,
     follow: Boolean,
     onFollow: (Boolean) -> Unit,
 ) {
@@ -330,6 +373,8 @@ private fun Transcript(
     // item grows upwards from the composer.
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
+    val details = caps.can(Feature.ConversationDetails)
+    val updateOn = caps.updateFor(Feature.ConversationDetails)
     var detail by remember(session) { mutableStateOf<TranscriptDetail?>(null) }
     detail?.takeIf { details }?.let { selected ->
         key(selected) { TranscriptDetailDialog(vm, session, selected) { detail = null } }
@@ -376,7 +421,10 @@ private fun Transcript(
             items(reversed, key = { it.id }, contentType = { it.body::class }) { item ->
                 // Only the newest item of a working turn may still be arriving.
                 val streaming = conversation.state.busy && item.id == newest
-                TranscriptItem(item, if (details) ({ detail = it }) else null, streaming)
+                TranscriptItem(
+                    item, if (details) ({ detail = it }) else null, streaming,
+                    updateOn = updateOn,
+                )
             }
             val state = conversation.state
             if (state.hasEarlier || state.loadingEarlier) {
@@ -469,7 +517,7 @@ private fun BottomPanel(
     session: String,
     conversation: Conversation,
     connected: Boolean,
-    details: Boolean,
+    caps: Capabilities,
     watch: ConversationWatch,
     onSent: () -> Unit,
 ) {
@@ -527,7 +575,7 @@ private fun BottomPanel(
                     modifier = Modifier.fillMaxWidth().padding(16.dp),
                 )
             } else {
-                Composer(vm, session, state, connected, details, watch, onSent)
+                Composer(vm, session, state, connected, caps, watch, onSent)
             }
         }
     }
@@ -558,7 +606,7 @@ private fun Composer(
     session: String,
     state: ConversationState,
     connected: Boolean,
-    details: Boolean,
+    caps: Capabilities,
     watch: ConversationWatch,
     onSent: () -> Unit,
 ) {
@@ -599,7 +647,8 @@ private fun Composer(
     }
     val busy = state.busy
     val hasDraft = text.isNotBlank() || image != null
-    val canAttach = details && state.canAttachImage
+    val canAttach = caps.can(Feature.ConversationDetails) && state.canAttachImage
+    val photosOn = caps.updateFor(Feature.ConversationDetails)
     val canSend = connected && hasDraft && !sending && !preparing && watch.restored && (state.ready || busy)
         && (image == null || canAttach)
 
@@ -635,7 +684,15 @@ private fun Composer(
             }
         }
         Row(verticalAlignment = Alignment.Bottom) {
-            if (canAttach) {
+            if (photosOn != null) {
+                // Where the photo button would be, say what would bring it.
+                IconButton(onClick = { vm.tell(photoHint(photosOn)) }) {
+                    Icon(
+                        Icons.Outlined.AttachFile, "Attach image, needs a newer cagents on $photosOn",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                    )
+                }
+            } else if (canAttach) {
                 if (preparing) {
                     CircularProgressIndicator(Modifier.padding(12.dp).size(20.dp), strokeWidth = 2.dp)
                 } else {

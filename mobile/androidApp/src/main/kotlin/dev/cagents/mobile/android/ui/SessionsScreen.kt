@@ -59,6 +59,7 @@ import dev.cagents.mobile.client.AttentionItem
 import dev.cagents.mobile.client.ConnectionState
 import dev.cagents.mobile.client.SessionEntry
 import dev.cagents.mobile.client.SessionOverview
+import dev.cagents.mobile.client.computerName
 import dev.cagents.mobile.protocol.Notice
 import dev.cagents.mobile.protocol.NoticeKind
 import dev.cagents.mobile.protocol.RequestKind
@@ -89,7 +90,7 @@ fun SessionsScreen(
         }
     }
     val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
-    val computer = remote.welcome?.host ?: settings.label
+    val computer = computerName(settings.name, remote.welcome?.host, settings.host)
 
     CompositionLocalProvider(LocalLive provides remote.live) {
         Scaffold(
@@ -100,7 +101,7 @@ fun SessionsScreen(
                     TopAppBar(
                         title = {
                             Column {
-                                Text(remote.welcome?.host ?: settings.label.ifBlank { "cagents" })
+                                Text(computer.ifBlank { "cagents" })
                                 val subtitle = if (remote.live) remote.welcome?.let { "cagents ${it.serverVersion}" } else null
                                 if (subtitle != null) {
                                     Text(

@@ -6,6 +6,7 @@ import dev.cagents.mobile.protocol.ErrorCode
 import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.RemoteError
 import dev.cagents.mobile.protocol.Event
+import dev.cagents.mobile.protocol.Feature
 import dev.cagents.mobile.protocol.FieldAnswer
 import dev.cagents.mobile.protocol.Notice
 import dev.cagents.mobile.protocol.SendMode
@@ -98,6 +99,18 @@ data class RemoteState(
      * computer: connected, answering, and caught up since connecting.
      */
     val live: Boolean get() = connection == ConnectionState.Connected && caughtUp
+
+    /**
+     * Whether the computer serves [feature], as the last one that answered
+     * said. False before any has, so a control appears only once it would work.
+     */
+    fun supports(feature: Feature): Boolean = welcome?.supports(feature) == true
+
+    /**
+     * Whether the computer answered without [feature], so its cagents needs
+     * updating for it. False before any has answered: nothing is known missing.
+     */
+    fun lacks(feature: Feature): Boolean = welcome?.supports(feature) == false
 }
 
 data class ControllerConfig(
