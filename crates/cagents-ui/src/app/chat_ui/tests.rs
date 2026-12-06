@@ -21084,7 +21084,11 @@ fn a_drafts_model_and_effort_survive_reopening_the_window() {
         saved.chat_draft_attachments.clone(),
     )
     .with_draft_models(saved.chat_draft_models.clone());
-    assert!(app.settings.chat_model_preferences.is_empty());
+    app.settings.set_chat_model_preference(
+        Provider::Claude,
+        Some("fixture-model".into()),
+        Some("high".into()),
+    );
     drop(app.open_chat_draft(card, session));
     let runtime = chat_runtime(&app, card);
     assert_eq!(
