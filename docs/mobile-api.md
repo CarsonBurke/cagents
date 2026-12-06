@@ -345,8 +345,11 @@ For `conversation.send_image`, encode a non-animated PNG up to 512 KiB and
 up to 256 UTF-8 bytes, and `text` is up to 64 KiB of UTF-8 text or empty.
 The ordinary client line limit still applies. The image is stored on the
 conversation's computer and goes through the same send or queue as a desktop
-attachment. Use `conversation.send_image` so an older server refuses the
-whole request with `unknown_op`.
+attachment. The computer numbers the stored image and appends its reference,
+such as `[Image 12]`, to `text`, even an empty one, unless `text` already
+contains it, so the phone need not know the number. Use
+`conversation.send_image` so an older server refuses the whole request with
+`unknown_op`.
 
 ### Terminal screens
 
