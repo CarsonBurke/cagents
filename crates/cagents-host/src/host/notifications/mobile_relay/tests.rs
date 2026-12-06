@@ -45,6 +45,7 @@ impl Fixture {
                 "/fixture/cagents daemon bridge --mobile",
             )
             .unwrap();
+        let generation = keys.prepare_notification_phone(&key).unwrap();
         let journal = Journal::open(&root.path().join("agent-attention.sqlite3")).unwrap();
         Self {
             _root: root,
@@ -53,6 +54,7 @@ impl Fixture {
             settings: Settings {
                 enabled: true,
                 phone: Some(key.fingerprint()),
+                phone_generation: Some(generation),
                 ..Settings::default()
             },
         }
@@ -151,12 +153,10 @@ fn delivers_one_minimal_alert_for_the_latest_unread_conversation() {
     fixture.record(Kind::Interrupted);
     let (server, response) = endpoint("200 OK", "");
     fixture.settings.server = server;
+    let (phone, generation) = fixture.settings.selected_phone().unwrap();
     let topic = fixture
         .keys
-        .notification_topic(
-            fixture.settings.phone.as_deref().unwrap(),
-            &fixture.settings.server,
-        )
+        .notification_topic(phone, generation, &fixture.settings.server)
         .unwrap();
     delivery
         .poll(
