@@ -96,9 +96,10 @@ impl Report {
         provider: Provider,
         launch: &LaunchRecipe,
     ) -> Option<ReportedSession> {
+        let root = provider.session_root(launch)?;
         if self.process() != process
             || self.provider != provider
-            || managed_root(homes, provider, launch).as_ref() != Some(&self.account)
+            || managed_root(homes, provider, &root).as_ref() != Some(&self.account)
         {
             return None;
         }
@@ -153,16 +154,15 @@ impl Report {
     }
 }
 
-fn managed_root(homes: &Homes, provider: Provider, launch: &LaunchRecipe) -> Option<PathBuf> {
-    let root = provider.session_root(launch)?;
-    let (owner, _) = homes.managed_identity(&root)?;
+fn managed_root(homes: &Homes, provider: Provider, root: &Path) -> Option<PathBuf> {
+    let (owner, _) = homes.managed_identity(root)?;
     if owner != provider {
         return None;
     }
-    crate::secure_file::reject_symlink_components(&root).ok()?;
-    crate::secure_file::validate_owned_directory(&root).ok()?;
+    crate::secure_file::reject_symlink_components(root).ok()?;
+    crate::secure_file::validate_owned_directory(root).ok()?;
     let canonical = root.canonicalize().ok()?;
-    (canonical == crate::secure_file::sealed_system_path(&root).as_ref()).then_some(canonical)
+    (canonical == crate::secure_file::sealed_system_path(root).as_ref()).then_some(canonical)
 }
 
 fn configuration(provider: Provider) -> Option<&'static str> {
@@ -172,15 +172,14 @@ fn configuration(provider: Provider) -> Option<&'static str> {
     }
 }
 
-/// Only install in a home selected by this installation.
-pub fn install(homes: &Homes, provider: Provider, launch: &LaunchRecipe) -> io::Result<()> {
+/// Install in a selected managed home while the caller holds its launch lease.
+pub fn install(homes: &Homes, provider: Provider, home: &Path) -> io::Result<()> {
     let Some(name) = configuration(provider) else {
         return Ok(());
     };
-    let Some(root) = managed_root(homes, provider, launch) else {
+    let Some(root) = managed_root(homes, provider, home) else {
         return Ok(());
     };
-    let _lock = homes.try_lifecycle_lock()?;
     install_at(provider, &root, name)
 }
 
@@ -494,13 +493,13 @@ mod tests {
     #[test]
     fn installation_keeps_other_hooks_and_refuses_linked_settings() {
         let temp = tempfile::tempdir().unwrap();
-        let (homes, account, launch) = managed_launch(temp.path());
+        let (homes, account, _) = managed_launch(temp.path());
         let settings = account.join("settings.json");
         let original = r#"{"theme":"dark","hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"local-hook"}]}]}}"#;
         fs::write(&settings, original).unwrap();
-        install(&homes, Provider::Claude, &launch).unwrap();
+        install(&homes, Provider::Claude, &account).unwrap();
         let installed = fs::read(&settings).unwrap();
-        install(&homes, Provider::Claude, &launch).unwrap();
+        install(&homes, Provider::Claude, &account).unwrap();
         assert_eq!(fs::read(&settings).unwrap(), installed);
         let settings_json: serde_json::Value = serde_json::from_slice(&installed).unwrap();
         assert_eq!(settings_json["theme"], "dark");
@@ -520,10 +519,10 @@ mod tests {
         fs::write(&system, original).unwrap();
         fs::remove_file(&settings).unwrap();
         std::os::unix::fs::symlink(&system, &settings).unwrap();
-        assert!(install(&homes, Provider::Claude, &launch).is_err());
+        assert!(install(&homes, Provider::Claude, &account).is_err());
         fs::remove_file(&settings).unwrap();
         fs::hard_link(&system, &settings).unwrap();
-        assert!(install(&homes, Provider::Claude, &launch).is_err());
+        assert!(install(&homes, Provider::Claude, &account).is_err());
         assert_eq!(fs::read_to_string(&system).unwrap(), original);
     }
 }

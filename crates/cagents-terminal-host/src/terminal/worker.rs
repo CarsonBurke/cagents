@@ -4020,29 +4020,25 @@ impl Worker {
                         );
                     }
                 }
-                if conversation_reports.is_some()
-                    && let Some(homes) = crate::account::home::Homes::installation()
-                {
-                    let mut launch = execution.clone();
-                    launch.environment = ["HOME", "CLAUDE_CONFIG_DIR"]
-                        .into_iter()
-                        .filter_map(|name| {
-                            Some((name.into(), command.get_env(name)?.to_str()?.into()))
-                        })
-                        .collect();
-                    if let Err(error) =
-                        reports::install(&homes, crate::agent::Provider::Claude, &launch)
-                    {
-                        tracing::debug!(%error, "Could not install the managed conversation hook");
-                    }
-                }
-                let _account = crate::account::registry::authorize_spawn(
+                let account_lease = crate::account::registry::authorize_spawn(
                     &environment,
                     None,
                     &execution.program,
                     &execution.arguments,
                 )
                 .map_err(|error| error.to_string())?;
+                if conversation_reports.is_some()
+                    && account_lease.is_some()
+                    && let Some(homes) = crate::account::home::Homes::installation()
+                    && let Some(home) = environment.get("CLAUDE_CONFIG_DIR")
+                    && let Err(error) = reports::install(
+                        &homes,
+                        crate::agent::Provider::Claude,
+                        std::path::Path::new(home),
+                    )
+                {
+                    tracing::debug!(%error, "Could not install the managed conversation hook");
+                }
                 let mut skill_environment: std::collections::BTreeMap<String, String> = environment;
                 if let Some(home) = command.get_env("HOME").and_then(|value| value.to_str()) {
                     skill_environment.insert("HOME".into(), home.into());
