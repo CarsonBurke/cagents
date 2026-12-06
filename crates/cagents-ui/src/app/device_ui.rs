@@ -1815,6 +1815,7 @@ impl Cagents {
             && !matches!(
                 &action,
                 Action::Loaded { .. }
+                    | Action::SaveVerified { .. }
                     | Action::Recreated { .. }
                     | Action::ImageLoaded { .. }
                     | Action::Diff(_)
