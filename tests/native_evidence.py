@@ -869,6 +869,36 @@ class Evidence(unittest.TestCase):
         self.assertIn("changed during copy", refused.stderr)
         self.assertFalse((self.task / "target-before" / "evidence-source").exists())
 
+    def test_reuse_requires_a_completed_browserless_build_record(self) -> None:
+        checkout = self.built()
+        producer = self.task / "target-after"
+        record = producer / "evidence-source"
+        origin = record.read_text().removesuffix("lane browserless\n")
+        for lane in ("", "lane integrated\n"):
+            record.write_text(origin + lane)
+            refused = self.run_tool("build", "before", str(checkout), "--executables",
+                                    str(producer / "dev-runtime"), check=False)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("is not browserless", refused.stderr)
+            self.assertFalse((self.task / "target-before" / "evidence-source").exists())
+
+    def test_a_side_serializes_regular_builds_and_executable_imports(self) -> None:
+        checkout = self.built()
+        stage = self.root / "sent"
+        self.executables(stage, checkout)
+        record = self.task / "target-after" / "evidence-source"
+        original = record.read_bytes()
+        cargo = (self.logs / "cargo").read_text()
+        with (self.task / "session" / "build-after.lock").open("a") as writer:
+            fcntl.flock(writer, fcntl.LOCK_EX)
+            for args in ((), ("--executables", str(stage))):
+                refused = self.run_tool("build", "after", str(checkout), *args, check=False)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn("another build is writing the after side", refused.stderr)
+                self.assertEqual(record.read_bytes(), original)
+        self.assertTrue((stage / "cagents-ui").exists())
+        self.assertEqual((self.logs / "cargo").read_text(), cargo)
+
     def test_a_running_side_cannot_be_rebuilt_under_its_evidence(self) -> None:
         checkout = self.built()
         self.run_tool("start", "after")

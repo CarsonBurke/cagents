@@ -382,6 +382,23 @@ main_build_of() {
     printf '%s\n' "$directory"
 }
 
+write_build_record() {
+    local target=$1 checkout=$2 zig=$3 cargo_bin=$4 revision=$5 lane=$6 record
+    record=$(mktemp -- "$target/.evidence-source.XXXXXXXX") || die "could not stage the build record in $target"
+    if ! printf '%s\n' "$checkout" "$zig" "$cargo_bin" "$revision" "lane $lane" >"$record" ||
+        ! mv -f -- "$record" "$target/evidence-source"; then
+        rm -f -- "$record"
+        die "could not write the build record in $target"
+    fi
+}
+
+lock_build_side() {
+    local side=$1
+    exec 7>"$state/build-$side.lock"
+    flock -n 7 || die "another build is writing the $side side of this native-evidence task"
+    refuse_running_side "$side"
+}
+
 # Copies a completed build from main or another evidence target, or moves
 # executables from an external staging directory.
 take_built() {
@@ -403,7 +420,7 @@ take_built() {
         mapfile -t recorded <&"$record_guard"
         [ "${recorded[3]-}"$'\n'"${recorded[4]-}" = "$revision" ] ||
             die "the native-evidence build at $producer is for a different checkout state"
-        [ "${recorded[5]-lane browserless}" = 'lane browserless' ] ||
+        [ "${recorded[5]-}" = 'lane browserless' ] ||
             die "the native-evidence build at $producer is not browserless"
     else
         [ "$(cat -- "$from/arguments" 2>/dev/null)" = "$(build_arguments browserless "$checkout")" ] ||
@@ -417,6 +434,7 @@ take_built() {
         [ -f "$from/$executable" ] && [ -x "$from/$executable" ] ||
             die "$from has no $executable; build it again"
     done
+    lock_build_side "$side"
     mkdir -p -- "$target/dev-runtime" || die "could not create $target"
     exec 8<"$target"
     rm -f -- "$target/evidence-source"
@@ -438,11 +456,8 @@ take_built() {
     fi
     [ "$(source_state "$checkout")" = "$revision" ] ||
         die "$checkout changed while its executables were taken; build it again"
-    {
-        printf '%s\n' "$checkout" "$zig" "$cargo_bin"
-        printf '%s\n' "$revision"
-        printf 'lane browserless\n'
-    } >"$target/evidence-source"
+    write_build_record "$target" "$checkout" "$zig" "$cargo_bin" "$revision" browserless
+    exec 7>&-
 }
 
 cmd_build() {
@@ -562,7 +577,7 @@ mark_used() {
 run_build() {
     local side=$1 checkout=$2 zig=$3 cargo_bin=$4 lane=${5:-browserless} target revision
     # A session may have started during the wait for this slot.
-    refuse_running_side "$side"
+    lock_build_side "$side"
     target=$(target_of "$side")
     mkdir -p -- "$target"
     # The pruner leaves a target that a process has open. Cargo doesn't get
@@ -583,16 +598,13 @@ run_build() {
             # As the runner does: the vendored crates' warnings are counted,
             # not shown, and the workspace's show without failing the build.
             # shellcheck disable=SC2086 # Deliberately one word per argument.
-            "$tool_root/scripts/cargo-lane" --allow-warnings build $arguments 8<&-
+            "$tool_root/scripts/cargo-lane" --allow-warnings build $arguments 7>&- 8<&-
         done < <(build_arguments "$lane" "$checkout")
     )
     [ "$(source_state "$checkout")" = "$revision" ] ||
         die "$checkout changed during the build; build it again"
-    {
-        printf '%s\n' "$checkout" "$zig" "$cargo_bin"
-        printf '%s\n' "$revision"
-        printf 'lane %s\n' "$lane"
-    } >"$target/evidence-source"
+    write_build_record "$target" "$checkout" "$zig" "$cargo_bin" "$revision" "$lane"
+    exec 7>&-
     printf 'built %s (%s) at %s\n' "$side" "$lane" "$(head -n1 <<<"$revision")"
 }
 
