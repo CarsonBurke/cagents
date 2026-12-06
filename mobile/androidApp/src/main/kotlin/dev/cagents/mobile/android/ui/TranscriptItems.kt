@@ -7,11 +7,10 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -65,6 +64,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.Measurable
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -235,16 +235,21 @@ private fun AssistantText(text: String, quiet: Boolean) {
     val markerWidth = with(LocalDensity.current) { (style.fontSize * maxOf(1.5f, 0.62f * longestMarker)).toDp() }
     val step = markerWidth + MARKER_GAP
     SelectionContainer {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
-            blocks.forEachIndexed { index, block ->
-                if (index > 0) {
-                    // A list's items sit closer together than the blocks around them.
-                    val tight = block.inList && blocks[index - 1].inList && (block as? MarkdownBlock.ListItem)?.marker != ListMarker.None
-                    Spacer(Modifier.height(if (tight) 4.dp else 8.dp))
-                }
-                // Its own scope, so a block already shown is skipped as the answer streams on.
-                MarkdownBlockView(block, style, color, markerWidth, step)
+        MarkdownColumn(blocks, style, color, markerWidth, step, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp))
+    }
+}
+
+@Composable
+private fun MarkdownColumn(blocks: List<MarkdownBlock>, style: TextStyle, color: Color, markerWidth: Dp, step: Dp, modifier: Modifier = Modifier) {
+    Column(modifier) {
+        blocks.forEachIndexed { index, block ->
+            if (index > 0) {
+                // A list's items sit closer together than the blocks around them.
+                val tight = block.inList && blocks[index - 1].inList && (block as? MarkdownBlock.ListItem)?.marker != ListMarker.None
+                Spacer(Modifier.height(if (tight) 4.dp else 8.dp))
             }
+            // Its own scope, so a block already shown is skipped as the answer streams on.
+            MarkdownBlockView(block, style, color, markerWidth, step)
         }
     }
 }
@@ -275,15 +280,21 @@ private fun MarkdownBlockView(block: MarkdownBlock, style: TextStyle, color: Col
             Spacer(Modifier.width(MARKER_GAP))
             Text(inlineMarkdown(block.text), style = style, color = color, modifier = Modifier.weight(1f))
         }
-        is MarkdownBlock.Quote -> Row(Modifier.padding(start = step * block.depth).height(IntrinsicSize.Min)) {
-            Box(
+        is MarkdownBlock.Quote -> {
+            // The bar drawn rather than laid out, so the quote measures no
+            // intrinsics, which a table within it can't give.
+            val bar = MaterialTheme.colorScheme.outlineVariant
+            MarkdownColumn(
+                block.blocks,
+                style,
+                MaterialTheme.colorScheme.onSurfaceVariant,
+                markerWidth,
+                step,
                 Modifier
-                    .width(3.dp)
-                    .fillMaxHeight()
-                    .background(MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(2.dp)),
+                    .padding(start = step * block.depth)
+                    .drawBehind { drawRoundRect(bar, size = Size(QUOTE_BAR.toPx(), size.height), cornerRadius = CornerRadius(2.dp.toPx())) }
+                    .padding(start = QUOTE_BAR + 12.dp),
             )
-            Spacer(Modifier.width(12.dp))
-            Text(inlineMarkdown(block.text), style = style, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         MarkdownBlock.Rule -> HorizontalDivider(Modifier.padding(vertical = 4.dp))
         is MarkdownBlock.Table -> MarkdownTable(block, Modifier.padding(start = step * block.depth))
@@ -292,8 +303,8 @@ private fun MarkdownBlockView(block: MarkdownBlock, style: TextStyle, color: Col
 
 /**
  * A pipe table: each column as wide as its widest cell, up to a limit past
- * which its cells wrap, and the whole scrolling sideways when wider than
- * the screen.
+ * which its cells wrap. Wider than the screen, columns give up their room
+ * down to their longest words before the whole scrolls sideways.
  */
 @Composable
 private fun MarkdownTable(table: MarkdownBlock.Table, modifier: Modifier = Modifier) {
@@ -317,24 +328,26 @@ private fun MarkdownTable(table: MarkdownBlock.Table, modifier: Modifier = Modif
                 .padding(horizontal = 10.dp, vertical = 6.dp),
         )
     }
-    Box(
-        modifier
-            .fillMaxWidth()
-            .sidewaysScrollAffordance(horizontal, colors.background, colors.onSurfaceVariant.copy(alpha = 0.45f))
-            .horizontalScroll(horizontal),
-    ) {
+    BoxWithConstraints(modifier.fillMaxWidth()) {
+        val available = constraints.maxWidth
         Layout(
             content = {
                 table.header.forEachIndexed { column, text -> cell(text, column, true) }
                 table.rows.forEach { row -> row.forEachIndexed { column, text -> cell(text, column, false) } }
             },
-            modifier = Modifier.padding(bottom = 8.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .sidewaysScrollAffordance(horizontal, colors.background, colors.onSurfaceVariant.copy(alpha = 0.45f))
+                .horizontalScroll(horizontal)
+                .padding(bottom = 8.dp),
         ) { measurables, _ ->
             val columns = table.header.size
             val limit = TABLE_COLUMN_LIMIT.roundToPx()
-            val widths = IntArray(columns) { column ->
-                (column until measurables.size step columns).maxOf { measurables[it].maxIntrinsicWidth(Int.MAX_VALUE) }.coerceAtMost(limit)
-            }
+            fun widest(column: Int, width: (Measurable) -> Int) =
+                (column until measurables.size step columns).maxOf { width(measurables[it]) }.coerceAtMost(limit)
+            val wanted = IntArray(columns) { column -> widest(column) { it.maxIntrinsicWidth(Constraints.Infinity) } }
+            val least = IntArray(columns) { column -> widest(column) { it.minIntrinsicWidth(Constraints.Infinity) } }
+            val widths = fitColumns(wanted, least, available)
             val heights = measurables.indices.chunked(columns).map { row ->
                 row.maxOf { measurables[it].minIntrinsicHeight(widths[it % columns]) }
             }
@@ -357,6 +370,32 @@ private fun MarkdownTable(table: MarkdownBlock.Table, modifier: Modifier = Modif
 }
 
 private val TABLE_COLUMN_LIMIT = 240.dp
+
+private val QUOTE_BAR = 3.dp
+
+/**
+ * Column widths for [available] room: each as [wanted] when they all fit,
+ * else each giving up its share of the room it has over its [least] (its
+ * longest word), and no less than that, scrolling sideways when even that is
+ * too wide.
+ */
+internal fun fitColumns(wanted: IntArray, least: IntArray, available: Int): IntArray {
+    val floor = IntArray(wanted.size) { minOf(least[it], wanted[it]) }
+    val over = wanted.sum() - available
+    if (over <= 0) return wanted
+    val slack = wanted.sum() - floor.sum()
+    if (slack <= over) return floor
+    // Each gives up in proportion to its slack; rounding's last pixels go from the first columns.
+    val widths = IntArray(wanted.size) { wanted[it] - ((wanted[it] - floor[it]).toLong() * over / slack).toInt() }
+    var left = widths.sum() - available
+    for (i in widths.indices) {
+        if (left <= 0) break
+        val give = minOf(left, widths[i] - floor[i])
+        widths[i] -= give
+        left -= give
+    }
+    return widths
+}
 
 private val MARKER_GAP = 6.dp
 

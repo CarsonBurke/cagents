@@ -25,8 +25,8 @@ sealed interface MarkdownBlock {
      */
     data class ListItem(val depth: Int, val marker: ListMarker, val text: String) : MarkdownBlock
 
-    /** Quoted prose, read as a paragraph is; [depth] as for [Code]. */
-    data class Quote(val text: String, val depth: Int = 0) : MarkdownBlock
+    /** A block quote: the [blocks] its lines make without their `>`s; [depth] as for [Code]. */
+    data class Quote(val blocks: List<MarkdownBlock>, val depth: Int = 0) : MarkdownBlock
 
     /** A thematic break, drawn as a line across. */
     data object Rule : MarkdownBlock
@@ -51,11 +51,12 @@ sealed interface ListMarker {
     data object None : ListMarker
 }
 
-fun markdownBlocks(text: String): List<MarkdownBlock> {
+/** The blocks of [text]; one [finished] has no more to come after its last line. */
+fun markdownBlocks(text: String, finished: Boolean = false): List<MarkdownBlock> {
     val lines = text.lines()
     val reader = BlockReader()
     for (i in 0 until lines.lastIndex) reader.line(lines[i])
-    return reader.ending(lines.last())
+    return reader.ending(lines.last(), unfinished = !finished)
 }
 
 /** One list a line may sit within: where its latest item's marker and text start, and its next number. */
@@ -107,14 +108,18 @@ private class BlockReader private constructor(
      * The blocks of the text read, ending with [last], a line with no line
      * break after it. Leaves this reader as it was, for the text to go on.
      */
-    fun ending(last: String): List<MarkdownBlock> {
+    fun ending(last: String, unfinished: Boolean = true): List<MarkdownBlock> {
         // Only the open block is copied: its lines, not their text.
         val rest = BlockReader(levels.toMutableList(), leaf, lines.toMutableList(), afterBlank)
+        rest.unfinished = unfinished
         val open = ArrayList<MarkdownBlock>(2)
         rest.read(last, open)
         rest.close(open)
         return if (open.isEmpty()) closed.toList() else closed + open
     }
+
+    /** Whether the line being read, and the open block it ends, are the last so far of text still arriving. */
+    private var unfinished = false
 
     private fun read(line: String, out: MutableList<MarkdownBlock>) {
         (leaf as? Leaf.Code)?.let { code ->
@@ -157,6 +162,9 @@ private class BlockReader private constructor(
         }
         // A line of = or - under prose makes the prose a heading.
         if (leaf == Leaf.Paragraph && indent < 4 && setextUnderline.matches(trimmed)) {
+            // Unless it is the start of a list item still arriving: until
+            // the line says which, the prose shows as it was.
+            if (unfinished && trimmed[0] == '-' && trimmed.count { it == '-' } < 3) return
             out += MarkdownBlock.Heading(if (trimmed[0] == '=') 1 else 2, prose().orEmpty())
             leaf = Leaf.None
             lines.clear()
@@ -216,7 +224,7 @@ private class BlockReader private constructor(
             Leaf.Paragraph -> prose()?.let { out += MarkdownBlock.Paragraph(it) }
             is Leaf.Item -> out += MarkdownBlock.ListItem(open.depth, open.marker, prose().orEmpty())
             is Leaf.Code -> out += MarkdownBlock.Code(lines.joinToString("\n").trimEnd('\n'), open.depth)
-            is Leaf.Quote -> prose()?.let { out += MarkdownBlock.Quote(it, open.depth) }
+            is Leaf.Quote -> markdownBlocks(lines.joinToString("\n"), finished = !unfinished).takeIf { it.isNotEmpty() }?.let { out += MarkdownBlock.Quote(it, open.depth) }
             is Leaf.Table -> out += table(lines, open.depth)
                 // Not a table after all: the lines as written.
                 ?: lines.joinToString("\n").let {

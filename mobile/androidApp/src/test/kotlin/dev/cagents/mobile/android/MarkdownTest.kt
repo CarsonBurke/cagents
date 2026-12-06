@@ -11,9 +11,12 @@ import dev.cagents.mobile.android.ui.MarkdownBlock.Paragraph
 import dev.cagents.mobile.android.ui.MarkdownBlock.Quote
 import dev.cagents.mobile.android.ui.MarkdownBlock.Rule
 import dev.cagents.mobile.android.ui.MarkdownBlock.Table
+import dev.cagents.mobile.android.ui.fitColumns
 import dev.cagents.mobile.android.ui.markdownBlocks
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 
 private val bullet = ListMarker.Bullet
 private fun number(n: Int, delimiter: Char = '.') = ListMarker.Number(n, delimiter)
@@ -204,7 +207,7 @@ class MarkdownTest {
         assertEquals(
             listOf(
                 Heading(1, "Title"),
-                Quote("quoted and lazily continued\nbroken"),
+                Quote(listOf(Paragraph("quoted and lazily continued\nbroken"))),
                 Rule,
                 Heading(2, "Sub heading"),
                 Rule,
@@ -212,6 +215,66 @@ class MarkdownTest {
             ),
             markdownBlocks("Title\n=====\n> quoted\n> and\nlazily continued  \n> broken\n\n* * *\nSub\nheading\n---\n\n---\n- after"),
         )
+    }
+
+    @Test
+    fun aListArrivingAfterProseNeverShowsAsAHeading() {
+        val text = "Steps:\n- one\n- two"
+        for (end in 1..text.length) {
+            val blocks = markdownBlocks(text.substring(0, end))
+            assertTrue(blocks.none { it is Heading }, "at $end: $blocks")
+        }
+        assertEquals(listOf(Paragraph("Steps:")), markdownBlocks("Steps:\n- "))
+        // Three dashes are no item's start: an underline, even still arriving.
+        assertEquals(listOf(Heading(2, "Steps:")), markdownBlocks("Steps:\n---"))
+        assertEquals(listOf(Heading(1, "Steps:")), markdownBlocks("Steps:\n="))
+        assertEquals(listOf(Heading(2, "Steps:"), Paragraph("next")), markdownBlocks("Steps:\n-\nnext"))
+    }
+
+    @Test
+    fun aQuoteKeepsItsParagraphs() {
+        val paragraphs = Quote(listOf(Paragraph("first"), Paragraph("second")))
+        assertEquals(listOf(paragraphs), markdownBlocks("> first\n>\n> second"))
+        assertEquals(listOf(paragraphs), markdownBlocks("> first\n>\n>\n> second\n>"))
+        assertEquals(listOf(Quote(listOf(Paragraph("first"))), Paragraph("after")), markdownBlocks("> first\n\nafter"))
+        assertEquals(
+            listOf(ListItem(0, bullet, "item"), Quote(listOf(Paragraph("quoted")), depth = 1)),
+            markdownBlocks("- item\n\n  > quoted"),
+        )
+    }
+
+    @Test
+    fun aQuoteHoldsWhatTheAnswerHolds() {
+        assertEquals(
+            listOf(
+                Quote(
+                    listOf(
+                        Heading(3, "Note"),
+                        ListItem(0, bullet, "one"),
+                        ListItem(0, bullet, "two"),
+                        Code("let x = 1;"),
+                        Quote(listOf(Paragraph("nested"))),
+                    ),
+                ),
+            ),
+            markdownBlocks("> ### Note\n> - one\n> - two\n>\n> ```\n> let x = 1;\n> ```\n> > nested"),
+        )
+        // Closed, its last line is finished: an underline, not an item still arriving.
+        assertEquals(listOf(Quote(listOf(Heading(2, "Title"))), Paragraph("after")), markdownBlocks("> Title\n> -\n\nafter"))
+        assertEquals(listOf(Quote(listOf(Paragraph("Title")))), markdownBlocks("> Title\n> -"))
+    }
+
+    @Test
+    fun tableColumnsGiveUpRoomBeforeScrolling() {
+        // Fits: each as wide as it wants.
+        assertContentEquals(intArrayOf(100, 50), fitColumns(intArrayOf(100, 50), intArrayOf(40, 50), 300))
+        // Too wide: only a column with room over its longest word gives it up.
+        assertContentEquals(intArrayOf(150, 50), fitColumns(intArrayOf(200, 50), intArrayOf(40, 50), 200))
+        // In proportion to that room, to the pixel.
+        val shared = fitColumns(intArrayOf(200, 100, 30), intArrayOf(50, 50, 30), 231)
+        assertContentEquals(intArrayOf(125, 76, 30), shared)
+        // Narrower than the longest words: those, scrolling sideways.
+        assertContentEquals(intArrayOf(40, 50), fitColumns(intArrayOf(200, 80), intArrayOf(40, 50), 60))
     }
 
     @Test
@@ -245,6 +308,7 @@ class MarkdownTest {
     }
 
     private val samples = listOf(
+        "> quoted\n>\n> on\n\nSteps:\n- one\n- two\nTitle\n---\n",
         "## Result\nThe build passes.\nAll green.\n\n```rust\nfn main() {}\n```\nDone.",
         "Intro line\n# Heading right after\nMore text\n\n\n  ```\nindented fence\n\nwith a blank line\n  ```\nAfter.\n",
         "Windows\r\nlines\r\n\r\n```\r\ncode\r\n```\r\nend",
