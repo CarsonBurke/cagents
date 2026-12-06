@@ -2144,8 +2144,16 @@ impl Cagents {
                     && !self.returned_close_is_hidden(card.id)
                     && match &card.kind {
                         CardKind::Chat(current) => same_conversation(current, session),
-                        CardKind::Terminal(current) => chat_ui::conversion(current)
-                            .is_ok_and(|current| same_conversation(&current, session)),
+                        CardKind::Terminal(terminal) => chat_ui::conversion(terminal)
+                            .is_ok_and(|current| {
+                                same_conversation(&current, session)
+                                    // A finished terminal cannot display this saved history
+                                    // in the read-only strip for its removed checkout.
+                                    && !(terminal_ended(terminal)
+                                        && !crate::device::is_remote()
+                                        && !session.native_continuity.retains_provider()
+                                        && session.launch.needs_read_only_history())
+                            }),
                         _ => false,
                     }
             })
@@ -2451,7 +2459,7 @@ impl Cagents {
     }
 
     /// Selects where the open `card` is and focuses it.
-    fn reveal_conversation_card(
+    pub(super) fn reveal_conversation_card(
         &mut self,
         card: CardId,
         session: &chat::Session,
@@ -2466,7 +2474,11 @@ impl Cagents {
         {
             let scope = self.navigate_to_channel(channel);
             (self.durable.active_channel == Some(channel), scope)
-        } else if let Some(root) = self.missing_history_worktree(session) {
+        } else if self
+            .card_state(card)
+            .is_some_and(worktree_ui::reads_saved_history)
+            && let Some(root) = self.missing_history_worktree(session)
+        {
             (
                 true,
                 self.show_missing_history_worktree(root, DurableChange::Navigation),
@@ -4247,22 +4259,47 @@ mod tests {
         assert_eq!(app.durable.active_channel, Some(channel));
         app.known_worktree_roots.insert(missing.clone());
         let entry = saved(&directory);
-        let terminal = CardState {
-            id: CardId::new(),
+        let mut terminal_recipe = entry.session.launch.recipe.clone();
+        terminal_recipe.arguments.extend([
+            Provider::Claude.resume_flag().into(),
+            entry.session.launch.session_id.clone().unwrap(),
+        ]);
+        let terminal = CardId::new();
+        Arc::make_mut(&mut app.durable).cards.push(CardState {
+            id: terminal,
             generation: 0,
             title: "Terminal in the removed worktree".into(),
             kind: CardKind::Terminal(crate::app::terminal_session_with_id(
-                entry.session.launch.recipe.clone(),
+                terminal_recipe,
                 TerminalId::new(),
             )),
             width_fraction: 0.5,
             existence: Existence::Open,
+        });
+        assert_eq!(
+            app.existing_conversation_card(&entry.session, None),
+            Some(terminal),
+            "an exact terminal without an observed exit still owns the conversation"
+        );
+        let CardKind::Terminal(session) = &mut Arc::make_mut(&mut app.durable)
+            .cards
+            .last_mut()
+            .unwrap()
+            .kind
+        else {
+            unreachable!();
         };
-        Arc::make_mut(&mut app.durable).cards.push(terminal.clone());
+        session.continuity = TerminalContinuity::Exited {
+            last_exit: crate::model::TerminalExit {
+                code: Some(0),
+                signal: None,
+                occurred_at_unix_ms: 1,
+            },
+        };
         app.resume_ui.open = true;
         drop(app.resume_saved_conversation(entry.clone()));
         let history = app.workspace.focused().expect("the history is focused");
-        assert_ne!(history, terminal.id);
+        assert_ne!(history, terminal);
         assert_eq!(app.workspace.order().collect::<Vec<_>>(), [history]);
         let CardKind::Chat(session) = &app.card_state(history).unwrap().kind else {
             panic!("native history")
@@ -4290,13 +4327,7 @@ mod tests {
         drop(reopened.restore_workspace_scope(true, None));
         assert_eq!(reopened.history_workspace(), Some(missing.as_path()));
         assert_eq!(reopened.workspace.order().collect::<Vec<_>>(), [history]);
-        assert!(
-            reopened
-                .card_state(terminal.id)
-                .unwrap()
-                .existence
-                .is_open()
-        );
+        assert!(reopened.card_state(terminal).unwrap().existence.is_open());
 
         let existing = SavedConversation {
             card: history,

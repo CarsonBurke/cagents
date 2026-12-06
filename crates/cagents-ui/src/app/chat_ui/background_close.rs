@@ -1600,22 +1600,33 @@ impl Cagents {
         else {
             return Task::none();
         };
-        if self.workspace_write_held() {
-            if let Some(card) = self.refused_close_focus_while_held(failure) {
-                return cosmic::task::message(Message::FocusCard(card));
+        let held = self.workspace_write_held();
+        let session = failure.session.clone();
+        let waiting = self.waiting_refused_close_pane(failure);
+        let existing = waiting.or_else(|| {
+            if held {
+                self.resume_existing_while_held(&session)
+            } else {
+                self.existing_conversation_card(&session, None)
             }
+        });
+        if let Some(card) = existing {
+            let (revealed, task) = self.reveal_conversation_card(card, &session);
+            if revealed {
+                self.close_resume();
+                if !held && waiting.is_none() {
+                    self.take_close_failure(id);
+                }
+            } else {
+                self.report_conversation_scope_refusal();
+            }
+            return task;
+        }
+        if held {
             self.refuse_workspace_write();
             return Task::none();
         }
-        if let Some(card) = self.waiting_refused_close_pane(failure) {
-            return cosmic::task::message(Message::FocusCard(card));
-        }
-        if let Some(card) = self.existing_conversation_card(&failure.session, None) {
-            self.close_resume();
-            return cosmic::task::message(Message::FocusCard(card));
-        }
         // Keep the refused close and its draft until its workspace can open.
-        let session = failure.session.clone();
         let (selected, scope) = self.enter_resumed_conversation_home(failure.card, &session);
         if !selected {
             self.report_conversation_scope_refusal();
@@ -1627,7 +1638,6 @@ impl Cagents {
         self.chat_ui.refusals_to_show.insert(id, reason);
         // It comes back where it closed, as it closed, with what it had not
         // sent.
-        let session = failure.session.clone();
         let entry = SavedConversation {
             card: failure.card,
             title: failure.title,
@@ -1880,6 +1890,48 @@ mod tests {
             app.durable.stopping_chats[0].refused.as_deref(),
             Some(reason)
         );
+        assert!(app.chat_ui.refusals_to_show.is_empty());
+    }
+
+    #[test]
+    fn a_refused_close_reveals_the_existing_conversation_before_clearing_its_notice() {
+        let instance = tempfile::tempdir().unwrap();
+        let root = instance.path().canonicalize().unwrap();
+        let checkout = root.join("conversation");
+        let other = root.join("other-workspace");
+        let runtime = root.join("runtime");
+        std::fs::create_dir(&checkout).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::fs::create_dir(&runtime).unwrap();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.worktree_protections.use_fixture_runtime(runtime);
+        drop(app.select_worktree(checkout.clone(), false));
+        let (_, target, source) = closing_chat(&mut app, &checkout);
+        drop(app.update(Message::ChatUi(Action::Retired(
+            target,
+            Err("Stop was refused in the fixture.".into()),
+        ))));
+        let existing = CardState {
+            id: CardId::new(),
+            generation: 0,
+            title: "A returned pane for the same conversation".into(),
+            kind: CardKind::Chat(source.clone()),
+            width_fraction: 0.5,
+            existence: Existence::Open,
+        };
+        Arc::make_mut(&mut app.durable).cards.push(existing.clone());
+        drop(app.select_worktree(other, false));
+        assert!(app.workspace.order().all(|id| id != existing.id));
+        assert!(app.has_close_failure_notices());
+        app.resume_ui.open = true;
+
+        drop(app.reopen_refused_close(source.id));
+
+        assert_eq!(app.active_workspace.as_deref(), Some(checkout.as_path()));
+        assert_eq!(app.workspace.order().collect::<Vec<_>>(), [existing.id]);
+        assert!(!app.resume_ui.open);
+        assert!(!app.has_close_failure_notices());
+        assert!(app.refused_close_of(&source).is_none());
         assert!(app.chat_ui.refusals_to_show.is_empty());
     }
 }
