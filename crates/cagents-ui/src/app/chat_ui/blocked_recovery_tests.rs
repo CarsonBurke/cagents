@@ -598,14 +598,12 @@ fn a_superseded_start_carries_update_held_work_without_sending_it_or_restoring_t
     view.revision += 1;
     app.workspace_model.views = vec![view];
     drop(app.reconcile_shared_views());
-    answer_start(
-        &mut app,
-        attempt,
-        Err(chat::StartFailure {
-            message: "The old account could not reopen".into(),
-            recovery: chat::Recovery::Account(None),
-        }),
-    );
+    let failure = chat::StartFailure {
+        message: "The old account could not reopen".into(),
+        recovery: chat::Recovery::Account(None),
+    };
+    let reply = Ready(Arc::new(Mutex::new(Some(Err(failure)))));
+    drop(app.handle_chat_ui(Action::Ready(attempt, reply)));
     let replacement_notice = app.status.as_ref().unwrap().message.clone();
     drop(app.handle_chat_ui(Action::AccountRestored(
         card,
