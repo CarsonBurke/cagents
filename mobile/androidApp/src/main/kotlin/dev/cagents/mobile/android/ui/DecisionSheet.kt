@@ -273,6 +273,7 @@ fun DecisionSheet(
             // Never more than there is: with the keyboard up on a phone on its
             // side, the title gives way before the answers do.
             val all = (height - statusBar - TITLE_BAR).coerceAtLeast(MIN_ROOM).coerceAtMost(height)
+            val answersWidth = minOf(ANSWERS_WIDTH, maxWidth * ANSWERS_WIDTH_SHARE)
             Column(Modifier.widthIn(max = if (fit == Fit.Beside) maxWidth else SHEET_MEASURE)) {
                 DecisionPanel(
                     requests, request, decision, state, features, enabled, onAnswer,
@@ -280,7 +281,7 @@ fun DecisionSheet(
                     onStop = onStop,
                     room = when (fit) {
                         Fit.Stacked -> Room(room, preferred = screen * if (screen < 700.dp) 0.5f else 0.42f, fit)
-                        else -> Room(all, preferred = height, fit)
+                        else -> Room(all, preferred = height, fit, answersWidth = answersWidth)
                     },
                 )
                 trailing()
@@ -295,14 +296,18 @@ private val ABOVE_THE_SHEET = 120.dp
 /** The conversation's title bar, which stays above the sheet however short the screen. */
 private val TITLE_BAR = 64.dp
 
-/** The least width at which a short sheet sets its answers beside the request. */
-private val BESIDE_WIDTH = 600.dp
+/**
+ * The least width at which a short sheet sets its answers beside the
+ * request: a phone on its side, even with the list beside the conversation.
+ */
+private val BESIDE_WIDTH = 440.dp
 
 /** The most of a short sheet the answers take beneath the request, leaving the rest to the request. */
-private const val ANSWERS_SHARE = 0.6f
+private const val ANSWERS_SHARE = 0.5f
 
-/** How wide the answers are beside the request. */
+/** How wide the answers are beside the request, at most, and as a share of the sheet's width. */
 private val ANSWERS_WIDTH = 300.dp
+private const val ANSWERS_WIDTH_SHARE = 0.42f
 
 /** The least the sheet takes however little the screen leaves. */
 private val MIN_ROOM = 160.dp
@@ -320,7 +325,7 @@ private const val LINES_AT_A_TIME = 50
  * The sheet's height: [limit], the most it may take, and [preferred], the
  * most its request should, so the conversation stays in view on a large screen.
  */
-private data class Room(val limit: Dp, val preferred: Dp, val fit: Fit)
+private data class Room(val limit: Dp, val preferred: Dp, val fit: Fit, val answersWidth: Dp = ANSWERS_WIDTH)
 
 /** How the request and its answers share the sheet. */
 private enum class Fit {
@@ -490,7 +495,7 @@ private fun DecisionPanel(
                 inline(Modifier)
             }
             VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-            actions(Modifier.width(ANSWERS_WIDTH))
+            actions(Modifier.width(room.answersWidth))
         }
         return
     }
