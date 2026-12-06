@@ -1833,6 +1833,27 @@ exit 1
         self.assertEqual(watcher.wait(timeout=HANG_GUARD), 0)
         self.assertIsNone(process.poll(), "a watcher whose session ended stopped something")
 
+    def test_the_watcher_enforces_ttl_after_the_compositor_socket_is_lost(self):
+        started = int(time.time())
+        runtime, process = self.session("socket-lost", state="live", record=self.living_owner() | {
+            "lifetime": "kept", "ttl": 600, "started_at": started})
+        (self.sessions / "cagents-socket-lost").write_text(f"dead {runtime} {process.pid}\n")
+        watcher = subprocess.Popen([str(self.runner), "__watch-instance", "socket-lost", str(runtime)],
+                                   env=self.env | {"CAGENTS_INSTANCE_WATCH_SECONDS": "0.05"})
+        self.addCleanup(lambda: (watcher.kill(), watcher.wait()))
+        wait_until(lambda: watcher.poll() is not None or (
+            self.harness_calls.exists() and "--json list" in self.harness_calls.read_text()),
+            "the watcher did not inspect the compositor")
+        self.assertIsNone(watcher.poll(), "socket loss ended the watcher")
+        self.assertIsNone(process.poll())
+
+        record = runtime / "cagents-run-development.owner"
+        expired = record.with_suffix(".expired")
+        expired.write_text(record.read_text().replace(f"started_at={started}\n", f"started_at={started - 601}\n"))
+        expired.replace(record)
+        self.assert_stopped(runtime, process)
+        self.assertEqual(watcher.wait(timeout=HANG_GUARD), 0)
+
     def test_storage_unused_for_the_given_days_is_removed_but_not_running_or_unnamed(self):
         old = time.time() - 10 * 86400
         roots = [self.xdg, self.root / "config", self.root / "state", self.root / "cache"]
