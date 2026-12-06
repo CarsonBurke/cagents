@@ -5500,3 +5500,52 @@ fn oversized_terminal_inventory_lists_through_the_connection_writer() {
         );
     });
 }
+
+#[test]
+fn capability_hello_answers_only_clients_that_offered_capabilities() {
+    use crate::terminal_ipc::{capabilities::Capability, write_frame};
+
+    let (proof, host) = panic_test_host("capability-hello");
+    for offer in [
+        None,
+        Some(Capabilities::default()),
+        Some(Capabilities::supported()),
+    ] {
+        let (mut client, daemon) = UnixStream::pair().unwrap();
+        client.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).unwrap();
+        let host = Arc::clone(&host);
+        let server = thread::spawn(move || serve(daemon, 1, host));
+        let connect = ClientEnvelope {
+            version: PROTOCOL_VERSION,
+            request_id: 1,
+            proof: None,
+            request: ClientRequest::Connect {
+                expected_host: Some(proof.clone()),
+                resume: Vec::new(),
+            },
+        };
+        match offer {
+            Some(offer) => write_frame(&mut client, &offer.with_frame(connect)).unwrap(),
+            None => write_frame(&mut client, &connect).unwrap(),
+        }
+        let hello = read_hello::<ServerEnvelope>(&mut client, MAX_FRAME_BYTES)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hello.envelope.request_id, Some(1));
+        assert!(matches!(
+            hello.envelope.message,
+            ServerMessage::Response {
+                response: ServerResponse::Connected { proof: connected, .. },
+            } if connected == proof
+        ));
+        assert_eq!(
+            hello
+                .capabilities
+                .unwrap()
+                .map(|names| names.contains(Capability::WorkspaceSequence)),
+            offer.map(|names| names.contains(Capability::WorkspaceSequence)),
+        );
+        drop(client);
+        server.join().unwrap();
+    }
+}

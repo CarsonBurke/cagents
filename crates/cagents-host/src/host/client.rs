@@ -15,7 +15,9 @@ use crate::{
         PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode, ResumeCursor, SHUTDOWN_VERSION,
         ServerEnvelope, ServerEnvelopeRef, ServerMessage, ServerResponse, ShutdownOperation,
         ShutdownOutcome, TerminalDescriptor, TerminalScroll, TerminalSnapshot, TerminalVisibility,
-        WireTerminalEvent, read_frame_with_limit, validate_proof,
+        WireTerminalEvent,
+        capabilities::{Capabilities, Hello, read_hello},
+        validate_proof,
     },
 };
 
@@ -68,8 +70,8 @@ impl Read for HandshakeReader<'_> {
 fn read_handshake_frame(
     stream: &mut UnixStream,
     deadline: Instant,
-) -> Result<Option<ClientEnvelope>, FrameError> {
-    read_frame_with_limit(
+) -> Result<Option<Hello<ClientEnvelope>>, FrameError> {
+    read_hello(
         &mut HandshakeReader { stream, deadline },
         MAX_CLIENT_FRAME_BYTES,
     )
@@ -345,12 +347,21 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
             // An older CLI's requests are read as it encoded them; see
             // `REQUEST_FIELDS_DECODED_WITHOUT`.
             crate::terminal_ipc::decoding_from(protocol.unwrap_or(PROTOCOL_VERSION), || {
-                codec.read::<ClientEnvelope>(&mut reader)
+                codec.read::<ClientEnvelope>(&mut reader).map(|envelope| {
+                    envelope.map(|envelope| Hello {
+                        envelope,
+                        capabilities: Ok(None),
+                    })
+                })
             })
         } else {
             read_handshake_frame(&mut reader, handshake_deadline)
         };
-        let Ok(Some(envelope)) = frame else {
+        let Ok(Some(Hello {
+            envelope,
+            capabilities: offer,
+        })) = frame
+        else {
             break;
         };
         if protocol.is_none() {
@@ -439,6 +450,26 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
                 break;
             }
             connected = true;
+            // Resuming terminal clients use the original handshake. Its reply
+            // was sized without room for a trailer.
+            let capabilities = if older.is_none() && resume.is_empty() {
+                let Ok(offer) = offer else {
+                    let _ = push_error(
+                        &delivery,
+                        &host,
+                        envelope.request_id,
+                        ProtocolError::new(
+                            ProtocolErrorCode::InvalidRequest,
+                            "invalid capability offer",
+                            false,
+                        ),
+                    );
+                    break;
+                };
+                offer.map(|offer| Capabilities::supported().intersect(offer))
+            } else {
+                None
+            };
             let hold = (!resume.is_empty()).then(|| delivery.replay_hold());
             let (resumed, replay) = match prepare_resume(
                 &host,
@@ -454,16 +485,20 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
                     break;
                 }
             };
-            if push_response(
-                &delivery,
-                &proof,
-                envelope.request_id,
-                ServerResponse::Connected {
-                    proof: proof.clone(),
-                    resumed,
-                },
-            )
-            .is_err()
+            let response = ServerResponse::Connected {
+                proof: proof.clone(),
+                resumed,
+            };
+            if delivery
+                .push(
+                    super::delivery::Outbound::response(
+                        &proof,
+                        envelope.request_id,
+                        response.into(),
+                    )
+                    .with_capabilities(capabilities),
+                )
+                .is_err()
             {
                 break;
             }
