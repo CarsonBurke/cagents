@@ -554,6 +554,10 @@ watch_instance_lifetime() {
         # says nothing about the session.
         case $(session_state "cagents-$name") in
             live | asleep | unknown) ;;
+            dead)
+                if session_compositor_exited "cagents-$name" "$runtime"; then
+                    exit 0
+                fi ;;
             *) exit 0 ;;
         esac
         if owner_alive "$record"; then
