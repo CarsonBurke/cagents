@@ -16210,7 +16210,18 @@ fn a_previous_turns_untagged_idle_cannot_time_out_the_next_claude_prompt() {
 
 #[test]
 fn an_acknowledged_stop_allows_idle_recovery_before_claude_confirms_start() {
-    for idle_first in [false, true] {
+    #[derive(PartialEq)]
+    enum IdleAt {
+        BeforeStop,
+        BeforeAcknowledgement,
+        AfterAcknowledgement,
+    }
+
+    for idle_at in [
+        IdleAt::BeforeStop,
+        IdleAt::BeforeAcknowledgement,
+        IdleAt::AfterAcknowledgement,
+    ] {
         let mut adapter = Claude {
             ready: true,
             ..Default::default()
@@ -16224,18 +16235,22 @@ fn an_acknowledged_stop_allows_idle_recovery_before_claude_confirms_start() {
         assert!(!adapter.turn_start.is_confirmed());
 
         let idle = json!({"type":"system","subtype":"session_state_changed","state":"idle"});
-        let interrupt = adapter.command(Command::Interrupt).unwrap();
-        if idle_first {
+        if idle_at == IdleAt::BeforeStop {
             adapter.receive(idle.clone()).unwrap();
             assert_eq!(adapter.outcome_deadline(), None);
         }
+        let interrupt = adapter.command(Command::Interrupt).unwrap();
+        if idle_at == IdleAt::BeforeAcknowledgement {
+            adapter.receive(idle.clone()).unwrap();
+        }
+        assert_eq!(adapter.outcome_deadline(), None);
         adapter
             .receive(reply(
                 interrupt.writes[0]["request_id"].as_str().unwrap(),
                 json!({"still_queued":[]}),
             ))
             .unwrap();
-        if !idle_first {
+        if idle_at == IdleAt::AfterAcknowledgement {
             adapter.receive(idle).unwrap();
         }
 
@@ -16297,6 +16312,46 @@ fn idle_and_an_old_stop_reply_cannot_settle_the_next_claude_prompt() {
             .unwrap();
         assert!(adapter.idle_result.is_none());
         assert!(adapter.activity.is_busy());
+    }
+}
+
+#[test]
+fn exact_receipts_allow_idle_recovery_without_async_input() {
+    for state in ["queued", "completed"] {
+        let mut adapter = Claude {
+            ready: true,
+            ..Default::default()
+        };
+        let sent = adapter
+            .send_prompt("Check the report".into(), Vec::new(), PromptMode::Send)
+            .unwrap();
+        let id = &sent.writes[0]["uuid"];
+        assert!(adapter.submissions.is_empty());
+
+        let receipt =
+            |id: &Value| json!({"type":"command_lifecycle","command_uuid":id,"state":state});
+        let idle = json!({"type":"system","subtype":"session_state_changed","state":"idle"});
+        adapter.receive(receipt(&json!("unrelated"))).unwrap();
+        let mut child_receipt = receipt(id);
+        child_receipt["parent_tool_use_id"] = json!("child");
+        adapter.receive(child_receipt).unwrap();
+        adapter.receive(idle.clone()).unwrap();
+        assert_eq!(adapter.outcome_deadline(), None);
+
+        let received = adapter.receive(receipt(id)).unwrap();
+        assert!(!received.events.contains(&Event::TurnStartConfirmed));
+        assert_eq!(adapter.outcome_deadline(), None);
+        adapter.receive(idle).unwrap();
+        let recovered = adapter
+            .expire_outcome(adapter.outcome_deadline().unwrap())
+            .unwrap();
+        assert!(recovered.events.contains(&Event::TurnSettled));
+        assert_eq!(last_status(&recovered), Some((false, "Claude is idle")));
+        assert!(
+            adapter
+                .send_prompt("Next".into(), Vec::new(), PromptMode::Send)
+                .is_ok()
+        );
     }
 }
 

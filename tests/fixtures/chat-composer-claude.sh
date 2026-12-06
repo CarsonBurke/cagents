@@ -467,8 +467,10 @@ plan_answered() {
 }
 
 # Optional raw stream: each line of fixture-frames.jsonl is one stream-json
-# frame, emitted in order on every turn before its answer, with "@TURN@" in any
-# string replaced by the turn number so IDs stay unique. Assistant and user
+# frame, emitted in order on every turn before its answer. "@TURN@" and
+# "@COMMAND@" stand for the turn number and submitted command UUID.
+# With fixture-frames-before-start present, the replay supplies all output for
+# the prompt, including any echo, lifecycle receipt or result. Assistant and user
 # frames are also recorded in the synthetic history, as Claude records them;
 # system frames, such as a background task's lifecycle, are live only. A frame
 # with "_history": true is only recorded, as Claude records a queued
@@ -496,6 +498,7 @@ frames_ended=0
 # "frames" line marks, so a scene may then replace the file for the next
 # conversation without this one reading those.
 frames_turn() {
+    local command_uuid=$1
     log_turn frames
     open_tools=
     frames_ended=0
@@ -561,7 +564,8 @@ frames_turn() {
             printf '%s\n' "fixture: the provider exited with status $status mid-turn" >&2
             exit "$status"
         fi
-        frame=$(printf '%s' "$spec" | jq -c --arg turn "$turn" 'walk(if type == "string" then gsub("@TURN@"; $turn) else . end)')
+        frame=$(printf '%s' "$spec" | jq -c --arg turn "$turn" --arg command "$command_uuid" \
+            'walk(if type == "string" then gsub("@TURN@"; $turn) | gsub("@COMMAND@"; $command) else . end)')
         if [ "$(printf '%s' "$frame" | jq -r '._history // false')" = true ]; then
             if [ "$(printf '%s' "$frame" | jq -r '._linked // false')" = true ]; then
                 persist_record "$(printf '%s' "$frame" | jq -c 'del(._history, ._linked)')"
@@ -1316,6 +1320,10 @@ while next_frame; do
                 turn=$((turn + 1))
                 log_turn started "[$frame]"
                 persist_record "$frame"
+                if [ -f "$frames_file" ] && [ -e "$config/fixture-frames-before-start" ]; then
+                    frames_turn "$uuid"
+                    continue
+                fi
                 printf '%s\n' "$frame"
                 jq -cn --arg uuid "$uuid" \
                     '{type:"command_lifecycle",command_uuid:$uuid,state:"started"}'
@@ -1365,7 +1373,7 @@ while next_frame; do
                 if [ -f "$tools_file" ]; then tools_turn; fi
                 if [ -n "$long_history" ] && [ "$turn" -eq 1 ]; then long_history_turn; fi
                 if [ -f "$frames_file" ]; then
-                    frames_turn
+                    frames_turn "$uuid"
                     if [ "$frames_ended" = 1 ]; then continue; fi
                 fi
                 taken=$once_file.$$

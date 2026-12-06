@@ -1142,8 +1142,11 @@ struct Claude {
     turn_start: TurnStart,
     /// The command that owns this result, even after the start is confirmed.
     turn_prompt: Option<String>,
-    /// An idle report may arrive before the current Stop acknowledgement
-    /// or before the turn's result.
+    /// A lifecycle receipt identified the current prompt, even if it was
+    /// sent without async input and has no queue entry.
+    turn_prompt_received: bool,
+    /// An idle report may arrive before the person presses Stop, before its
+    /// acknowledgement, or before the turn's result.
     idle_result: Option<IdleResult>,
     retired_prompts: VecDeque<String>,
     root_message_starts: VecDeque<[u8; 32]>,
@@ -2038,6 +2041,7 @@ impl Claude {
     fn advance_attention_generation(&mut self) {
         self.attention_generation = self.attention_generation.wrapping_add(1);
         self.turn_start.reset();
+        self.turn_prompt_received = false;
         self.idle_result = None;
         if let Some(prompt) = self.turn_prompt.take() {
             self.retired_prompts.push_back(prompt);
@@ -2699,6 +2703,7 @@ impl Claude {
             self.start_turn(&mut step);
             self.turn_carriers.observe(&id);
             self.turn_prompt = Some(id.clone());
+            self.turn_prompt_received = false;
             self.turn_start.submit(id);
             self.status(true, WORKING, &mut step);
         }
@@ -7164,10 +7169,13 @@ impl Claude {
                 if let Some(id) = frame["command_uuid"].as_str() {
                     // Claude Code 2.1.325 also refuses a command outright.
                     let dropped = matches!(state, "cancelled" | "discarded" | "refused");
-                    if matches!(state, "queued" | "started")
-                        && self.turn_prompt.as_deref() == Some(id)
-                    {
-                        self.idle_result = None;
+                    if !child && self.turn_prompt.as_deref() == Some(id) {
+                        if matches!(state, "queued" | "started" | "completed") {
+                            self.turn_prompt_received = true;
+                        }
+                        if matches!(state, "queued" | "started") {
+                            self.idle_result = None;
+                        }
                     }
                     if dropped
                         && self
@@ -9366,7 +9374,7 @@ struct HeldStopNotice {
 }
 
 enum IdleResult {
-    /// An untagged idle observed while this turn's Stop is pending.
+    /// An untagged idle that needs a Stop acknowledgement for this turn.
     AwaitingStop,
     WaitingForResult(Instant),
 }
@@ -9862,13 +9870,14 @@ impl Claude {
                         if exact_command
                             || self.turn_start.is_confirmed()
                             || self.interruption == Some(true)
-                            || self.turn_prompt.as_ref().is_some_and(|id| {
-                                self.submissions.get(id).is_some_and(|prompt| prompt.admitted)
-                                    || self.accepted_user_prompts.contains(id)
-                            })
+                            || self.turn_prompt_received
+                            || self
+                                .turn_prompt
+                                .as_ref()
+                                .is_some_and(|id| self.accepted_user_prompts.contains(id))
                         {
                             self.arm_idle_result_grace();
-                        } else if self.interruption == Some(false) {
+                        } else {
                             self.idle_result.get_or_insert(IdleResult::AwaitingStop);
                         }
                     }
