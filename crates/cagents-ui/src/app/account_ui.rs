@@ -16515,6 +16515,74 @@ mod app_tests {
     }
 
     #[test]
+    fn queued_check_now_starts_when_the_running_account_is_forgotten() {
+        let directory = tempfile::tempdir().unwrap();
+        let provider = Provider::Codex;
+        let key = uuid::Uuid::from_u128(2226);
+        let running = Account::linked(provider, key, directory.path().to_path_buf()).id();
+        let requested = Account::system(provider).id();
+
+        for visible in [true, false] {
+            let mut app = context_inspector_test_app(false);
+            app.settings.show_status_bar = true;
+            app.refresh_ui.focused = true;
+            app.account_ui.set_cli_for_test(provider, true);
+            let mut registry = app.account_ui.registry.clone();
+            for provider in Account::PROVIDERS {
+                registry.set_default(&Account::system(provider));
+            }
+            registry
+                .link(provider, key, directory.path().to_path_buf(), None, None, 0)
+                .unwrap();
+            app.account_ui.set_registry(registry.clone());
+            let now = now_ms();
+            app.account_ui.now_ms = now;
+            app.account_ui
+                .set_session_usage_fixture(&requested, Some(20.0));
+            app.account_ui
+                .account_mut(&requested)
+                .unwrap()
+                .schedule_for_test()
+                .observe(now);
+            let installed = BTreeMap::from([(provider, true)]);
+            let task = app.probe_account(&running, Trigger::Manual, now).unwrap();
+            drop(task);
+            let old = app.account_ui.pending_probe_for_test(&running).unwrap();
+
+            drop(app.update(Message::AccountUi(Action::Refresh(requested.clone()))));
+            finish_discovery(&mut app, installed.clone());
+            let state = app.account_ui.account(&requested).unwrap();
+            assert_eq!(state.queued, Some(Trigger::Manual));
+            assert!(state.probe.pending_for_test().is_none());
+
+            app.settings.show_status_bar = visible;
+            assert_eq!(app.accounts_surface_visible(), visible);
+            registry.unregister(key).unwrap();
+            drop(app.update(Message::AccountUi(Action::RegistryLoaded(Ok(registry)))));
+            assert!(app.account_ui.account(&running).is_none());
+            finish_discovery(&mut app, installed);
+            let state = app.account_ui.account(&requested).unwrap();
+            let check = state
+                .probe
+                .pending_for_test()
+                .expect("the queued Check now starts even with fresh usage");
+            assert_eq!(check.trigger(), Trigger::Manual);
+            assert!(check.force());
+            assert!(state.queued.is_none());
+
+            drop(app.update(Message::AccountUi(Action::ProbeFinished(
+                old.answered(Outcome::Busy, false),
+            ))));
+            assert!(
+                app.account_ui
+                    .pending_probe_for_test(&requested)
+                    .unwrap()
+                    .same(&check)
+            );
+        }
+    }
+
+    #[test]
     fn device_account_transport_failure_answers_a_queued_manual_refresh() {
         use crate::app::tests::{DAEMON_OUTAGE, DAEMON_OUTAGE_ERROR};
 
