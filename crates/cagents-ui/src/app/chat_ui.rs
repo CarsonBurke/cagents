@@ -19451,7 +19451,14 @@ impl Cagents {
                             } else {
                                 self.chat_ui.capacity_offers.remove(&target.card);
                             }
-                            self.fail_runtime(target.card, failure.message.clone());
+                            self.fail_runtime_with(
+                                target.card,
+                                failure.message.clone(),
+                                terminal_failure::Failure::ChatStart {
+                                    source: Box::new(attempt.session.clone()),
+                                    message: failure.message.clone(),
+                                },
+                            );
                             if update_refused
                                 || blocked.is_some_and(blocked_recovery::Reopen::reopens)
                             {
