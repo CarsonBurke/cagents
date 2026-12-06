@@ -7619,8 +7619,10 @@ impl Runtime {
                 .filter_map(|placed| items.get(placed.index))
         };
         // A step shown as a failure is drawn as one rather than on the
-        // strip.
-        if steps().any(|item| self.failure_ui.item(&item.id).is_none()) {
+        // strip, which is drawn while it has other work to show; the
+        // thoughts among the steps are not work of their own.
+        let work = || turn.work().filter_map(|placed| items.get(placed.index));
+        if work().any(|item| self.failure_ui.item(&item.id).is_none()) {
             visit(Placement::Row(TurnPart::Steps, None));
         } else {
             steps().for_each(|item| visit(Placement::Unplaced(item)));
@@ -8077,6 +8079,15 @@ impl Runtime {
                         // A message keeps the row it has alone, its
                         // recipient and how it stands.
                         let row = match cached.coordination.as_deref() {
+                            // A thought among the steps is drawn as one
+                            // among prose is, folded to its first line.
+                            _ if placed_step.slot == turn::Slot::Thinking => self.text_view(
+                                placed_step.index,
+                                item,
+                                cached,
+                                turn::Slot::Thinking,
+                                settings,
+                            ),
                             Some(coordinated) if turn.messages => {
                                 let raw = self
                                     .row_expanded(item)
@@ -8128,10 +8139,21 @@ impl Runtime {
                             .then(|| self.step_detail(item, cached, settings));
                         self.coordination_card(item, coordinated, raw)
                     }
-                    (_, ItemContent::Text { .. }) => {
+                    // A thought is a row of the timeline, whose glyph sits
+                    // where the words around it start.
+                    (_, ItemContent::Text { .. }) if slot == turn::Slot::Thinking => {
                         self.text_view(turn.prose[prose].index, item, cached, slot, settings)
                     }
-                    (_, ItemContent::Image { .. }) => self.image_preview(item, cached),
+                    (_, ItemContent::Text { .. }) => step::on_timeline_edge(self.text_view(
+                        turn.prose[prose].index,
+                        item,
+                        cached,
+                        slot,
+                        settings,
+                    )),
+                    (_, ItemContent::Image { .. }) => {
+                        step::on_timeline_edge(self.image_preview(item, cached))
+                    }
                     // Anything else in the answer slot is a step the grouping
                     // did not recognize, drawn the way a step is.
                     _ => self.step_view(item, cached, settings),
@@ -8140,7 +8162,15 @@ impl Runtime {
             }
             TurnPart::Gallery { prompt, .. } => {
                 let pictures = self.turn_gallery(turn, part);
-                scroll::item(&pictures[0].id, self.gallery_view(&pictures, prompt))
+                let gallery = self.gallery_view(&pictures, prompt);
+                // The reader's own pictures are on their side, as their words
+                // are; the agent's start where its words do.
+                let gallery = if prompt {
+                    gallery
+                } else {
+                    step::on_timeline_edge(gallery)
+                };
+                scroll::item(&pictures[0].id, gallery)
             }
         }
     }
@@ -9390,8 +9420,9 @@ impl Runtime {
             )
         };
         if slot == turn::Slot::Commentary {
-            // Notes written between steps recede, so the answer the turn
-            // ends with is what stands out.
+            // Notes written between steps are the agent speaking to the
+            // reader, as its answer is, so they keep the answer's ink; it is
+            // the timeline of what it did around them that recedes.
             return widget::container(prose_actions(prose::view(
                 cached,
                 settings,
@@ -9400,12 +9431,6 @@ impl Runtime {
             )))
             .max_width(design::READABLE_MEASURE)
             .width(Length::Fill)
-            .class(cosmic::theme::Container::custom(|theme| {
-                widget::container::Style {
-                    text_color: Some(design::narration_color(theme)),
-                    ..Default::default()
-                }
-            }))
             .into();
         }
         if slot == turn::Slot::Thinking {
@@ -9491,7 +9516,7 @@ impl Runtime {
                     .class(cosmic::theme::Container::custom(move |theme| {
                         widget::container::Style {
                             background: expanded.then(|| design::sunken(theme).into()),
-                            text_color: Some(design::muted_color(theme)),
+                            text_color: Some(design::timeline_color(theme)),
                             border: iced::Border {
                                 radius: if expanded {
                                     design::RADIUS_M.into()
@@ -9573,7 +9598,7 @@ fn pause_line(millis: u64) -> Element<'static, Message> {
         .padding(iced::Padding::ZERO.top(step::GAP_XS))
         .class(cosmic::theme::Container::custom(|theme| {
             widget::container::Style {
-                text_color: Some(design::muted_color(theme)),
+                text_color: Some(design::timeline_color(theme)),
                 ..Default::default()
             }
         }))

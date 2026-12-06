@@ -4,6 +4,8 @@ use crate::agent::{ActivityState, Provider};
 use crate::model::LaunchRecipe;
 use serde::{Deserialize, Serialize};
 pub mod acp_levels;
+#[cfg(any(test, feature = "ui", feature = "test-support"))]
+pub mod command_reading;
 pub mod compose;
 #[cfg(any(test, feature = "ui", feature = "test-support"))]
 pub mod coordination;

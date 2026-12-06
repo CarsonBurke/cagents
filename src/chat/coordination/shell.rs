@@ -23,6 +23,9 @@ pub(crate) struct Simple {
     /// Whether it runs only if the command before it failed, as after `||`,
     /// so the line does not say that it ran.
     pub(crate) guarded: bool,
+    /// Whether it sends output into a file, which no other field records:
+    /// a redirection that writes, past `/dev/null` and a descriptor.
+    pub(crate) writes: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -106,6 +109,9 @@ fn commands_at(line: &str, depth: usize) -> Option<Vec<Simple>> {
                     }
                     "<<<" => current.stdin = Stdin::Text(format!("{target}\n")),
                     "<" => current.stdin = Stdin::File(target),
+                    ">" | ">>" | ">|" | "<>" | ">&" if target != "/dev/null" => {
+                        current.writes = true
+                    }
                     _ => {}
                 }
             }

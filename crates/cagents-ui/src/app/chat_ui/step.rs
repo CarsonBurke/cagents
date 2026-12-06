@@ -26,6 +26,20 @@ pub(super) const GAP_S: f32 = space::S;
 pub(super) const GAP_M: f32 = space::M;
 pub(super) const GAP_L: f32 = design::GRID_UNIT * 7.0;
 
+/// Where a transcript's words start: at the leading glyph of the timeline's
+/// rows, which sit inside their own hover fill, so an agent's narration, its
+/// lists and code and the glyphs of the work between them share one left
+/// edge rather than two a few pixels apart.
+pub(super) const TIMELINE_EDGE: f32 = GAP_S;
+
+/// `content` set on the timeline's left edge; see [`TIMELINE_EDGE`].
+pub(super) fn on_timeline_edge(content: Element<'static, Message>) -> Element<'static, Message> {
+    widget::container(content)
+        .padding(iced::Padding::from([0.0, TIMELINE_EDGE]))
+        .width(Length::Fill)
+        .into()
+}
+
 /// The rail a turn's steps hang from, and the space between it and them.
 ///
 /// A continuous hairline down the left of the strip is what turns a list of
@@ -59,6 +73,18 @@ fn kind_glyph(content: &ItemContent) -> Icon {
             ..
         } => Icon::Attention,
         ItemContent::Delivery { .. } => Icon::Chat,
+    }
+}
+
+/// The glyph for a step, where a shell command that only read, searched or
+/// listed takes the glyph of what it did rather than the terminal's.
+fn step_glyph(item: &chat::Item, reading: Option<&chat::command_reading::Reading>) -> Icon {
+    use chat::command_reading::Kind;
+    match reading.map(|reading| &reading.kind) {
+        Some(Kind::Read(_)) => Icon::TextFile,
+        Some(Kind::Search { .. }) => Icon::Search,
+        Some(Kind::List(_)) => Icon::Folder,
+        Some(Kind::Run) | None => kind_glyph(&item.content),
     }
 }
 
@@ -396,7 +422,8 @@ impl Runtime {
     /// A collapsed strip's line as it is drawn. A lone step on one file
     /// names it as its open row does, so the two never disagree.
     fn strip_headline(&self, turn: &turn::Turn) -> disclosure::Headline {
-        let [only] = turn.steps.as_slice() else {
+        let mut work = turn.work();
+        let (Some(only), None) = (work.next(), work.next()) else {
             return disclosure::Headline::Text(turn.summary.clone());
         };
         let Some(item) = self.step_items().get(only.index) else {
@@ -410,6 +437,24 @@ impl Runtime {
                 turn::headline(line),
                 turn.state_suffix()
             ));
+        }
+        // A shell command names what it did as its row does.
+        if let Some(said) = cached
+            .and_then(|cached| cached.reading_of(item))
+            .map(|reading| self.command_said(item, reading))
+        {
+            return if said.path {
+                disclosure::Headline::Path {
+                    verb: said.verb.to_owned(),
+                    path: format!("{}{}", said.label, turn.state_suffix()),
+                }
+            } else {
+                disclosure::Headline::Text(format!(
+                    "{}{}",
+                    turn::headline(said.line()),
+                    turn.state_suffix()
+                ))
+            };
         }
         let title = cached.and_then(|cached| cached.title_of(item));
         match self.named_file(item, title) {
@@ -535,13 +580,15 @@ impl Runtime {
             None => {
                 let text = self.strip_headline(turn);
                 let name = text.plain();
-                let mut kinds = turn.steps.iter().filter_map(|step| {
+                let mut kinds = turn.work().filter_map(|step| {
                     self.step_items().get(step.index).map(|item| {
-                        self.presentation_cache()
-                            .get(self.cache_key(item))
+                        let cached = self.presentation_cache().get(self.cache_key(item));
+                        cached
                             .and_then(|cached| cached.coordination.as_deref())
                             .and_then(Coordinated::glyph)
-                            .unwrap_or_else(|| kind_glyph(&item.content))
+                            .unwrap_or_else(|| {
+                                step_glyph(item, cached.and_then(|cached| cached.reading_of(item)))
+                            })
                     })
                 });
                 let first = kinds.next().unwrap_or(Icon::Utilities);
@@ -710,6 +757,77 @@ impl Runtime {
         Some((verb, turn::shown_path(&label, directory).into_owned()))
     }
 
+    /// How a shell command's row tells what it did, with the paths it
+    /// names placed as the conversation's other rows place them: from the
+    /// directory it moved to, the one it ran in, or the conversation's.
+    pub(super) fn command_said(
+        &self,
+        item: &chat::Item,
+        reading: &chat::command_reading::Reading,
+    ) -> turn::Said {
+        let ItemContent::Command {
+            working_directory,
+            status,
+            ..
+        } = &item.content
+        else {
+            return turn::command_said(reading, ToolStatus::Succeeded, &str::to_owned, None);
+        };
+        let conversation = self.session.launch.recipe.working_directory.as_path();
+        let ran_in = if working_directory.is_empty() {
+            conversation.to_path_buf()
+        } else {
+            conversation.join(working_directory)
+        };
+        let home = || std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let at = |path: &str| match path.strip_prefix("~/") {
+            Some(rest) => home().map(|home| home.join(rest)),
+            None if path == "~" => home(),
+            None => Some(ran_in.join(path)),
+        };
+        let directory = match reading.directory.as_deref() {
+            Some(directory) => at(directory),
+            None => Some(ran_in.clone()),
+        };
+        let shown = |path: &str| match directory.as_ref().map(|directory| {
+            if path.starts_with('~') {
+                at(path)
+            } else {
+                Some(directory.join(path))
+            }
+        }) {
+            Some(Some(full)) => {
+                let full = full.to_string_lossy();
+                turn::shown_path(&full, conversation).into_owned()
+            }
+            _ => path.to_owned(),
+        };
+        // Where a leading `cd` went somewhere other than where the command
+        // would have run anyway, the row says so, as the `cd` did.
+        let moved = match (&reading.directory, &directory) {
+            (None, _) => None,
+            (Some(_), Some(directory)) => {
+                let directory = directory.to_string_lossy();
+                turn::command_directory(&directory, &ran_in)
+                    .map(|_| turn::shown_path(&directory, conversation).into_owned())
+            }
+            (Some(written), None) => Some(written.clone()),
+        };
+        let mut said = turn::command_said(reading, *status, &shown, moved.as_deref());
+        // What ran names its files as written; where they lie in the
+        // conversation's own directory, that much of each path says nothing.
+        if !said.path
+            && moved.is_none()
+            && let Some(prefix) = conversation.to_str().filter(|prefix| prefix.len() > 1)
+        {
+            let prefix = format!("{}/", prefix.trim_end_matches('/'));
+            if said.label.contains(&prefix) {
+                said.label = said.label.replace(&prefix, "");
+            }
+        }
+        said
+    }
+
     /// The summary line's toggle, without the actions placed beside it.
     fn step_button(
         &self,
@@ -722,12 +840,17 @@ impl Runtime {
         // A step that worked with another agent says what it did in the
         // conversation's own names rather than reprinting its command.
         let coordinated = cached.coordination.as_deref();
-        let (verb, label, path) = match coordinated {
-            Some(coordinated) => {
+        let reading = cached.reading_of(item);
+        let said = reading
+            .filter(|_| coordinated.is_none())
+            .map(|reading| self.command_said(item, reading));
+        let (verb, label, path) = match (coordinated, said) {
+            (Some(coordinated), _) => {
                 let (verb, label) = coordinated.line(&|id| self.listed_agent_name(id));
                 (verb, label, false)
             }
-            None => match self.named_file(item, cached.title_of(item)) {
+            (None, Some(said)) => (said.verb.to_owned(), said.label, said.path),
+            (None, None) => match self.named_file(item, cached.title_of(item)) {
                 Some((verb, path)) => (verb.to_owned(), path, true),
                 None => {
                     let (verb, label) = turn::step_title(&item.content, cached.title_of(item));
@@ -737,7 +860,7 @@ impl Runtime {
         };
         let glyph = coordinated
             .and_then(Coordinated::glyph)
-            .unwrap_or_else(|| kind_glyph(&item.content));
+            .unwrap_or_else(|| step_glyph(item, reading));
         // A step still running without the transcript's one activity
         // indicator is marked as under way all the same, by a still dot.
         let status = status.or_else(|| {

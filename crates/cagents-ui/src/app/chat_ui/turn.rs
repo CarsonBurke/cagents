@@ -18,6 +18,7 @@
 use super::coordination::{Coordinated, MessageRun};
 use super::disclosure::Status;
 use super::tool_title::{Title, verb};
+use crate::chat::command_reading::{self, Reading};
 use crate::chat::{self, Item, ItemContent, Phase, Role, ToolStatus};
 use std::{
     borrow::{Borrow, Cow},
@@ -103,6 +104,9 @@ pub(super) struct Turn {
     /// What the group took in since that card, such as hidden thinking,
     /// which leaves with the message for the run it starts.
     since_card: Span,
+    /// The span before the thoughts drawn after its prose, which leave for
+    /// the work they lead to when that work opens a group of its own.
+    before_thoughts: Span,
     /// The key the reader's disclosure choice is stored under, and the
     /// collapsed strip's own line. Both are formed here, once per snapshot,
     /// because the view draws them on every frame and they change only when
@@ -141,6 +145,7 @@ impl Turn {
             span: item.map(Span::of).unwrap_or_default(),
             before_card: Span::default(),
             since_card: Span::default(),
+            before_thoughts: Span::default(),
             key: item.map(|item| item.id.clone()).unwrap_or_default(),
             summary: String::new(),
             messages: false,
@@ -182,7 +187,15 @@ impl Turn {
     /// Refused steps did not, so failures and refusals that cover every
     /// step keep the full error mark.
     fn partly_failed(&self) -> bool {
-        self.failed > 0 && self.failed + self.denied < self.steps.len()
+        self.failed > 0 && self.failed + self.denied < self.work().count()
+    }
+
+    /// The group's steps that did something, without the thoughts listed
+    /// among them: what its line counts and names.
+    pub(super) fn work(&self) -> impl Iterator<Item = &Placed> {
+        self.steps
+            .iter()
+            .filter(|placed| placed.slot != Slot::Thinking)
     }
 
     /// How long this stretch of work has taken, in milliseconds.
@@ -223,7 +236,8 @@ impl Turn {
         // nothing they could not see from the row's absence. Several steps are
         // counted, with a failure called out, because that is the one thing a
         // collapsed strip must not hide.
-        self.summary = match self.steps.as_slice() {
+        let work: Vec<Placed> = self.work().copied().collect();
+        self.summary = match work.as_slice() {
             // A group that did no work draws no strip, so it needs no line.
             [] => return,
             [only] => match items.get(only.index).map(Borrow::borrow) {
@@ -242,6 +256,8 @@ impl Turn {
                         Some(title) => title.line(),
                         None => Title::of(name, input, *status).line(),
                     }
+                } else if let Some(said) = presented.read_command(item) {
+                    said.line()
                 } else {
                     let (verb, label) = step_title(&item.content, None);
                     if verb.is_empty() {
@@ -291,7 +307,7 @@ impl Turn {
             | Some(ToolStatus::Succeeded)
             | None => "",
         };
-        let steps = self.steps.len();
+        let steps = self.work().count();
         if steps > 1 {
             let counted = |count: usize, word: &str| match count {
                 0 => None,
@@ -747,7 +763,16 @@ pub(super) fn group<'c, T: Borrow<Item>>(
             .last()
             .is_some_and(|turn| turn.messages && turn.prose.is_empty())
             && state == Open::Taking;
-        let leaves_messages = slot == Slot::Step && joins_messages;
+        // Thoughts after the messages do not make a step one of them.
+        let leaves_messages = slot == Slot::Step
+            && state == Open::Taking
+            && turns.last().is_some_and(|turn| {
+                turn.messages
+                    && turn
+                        .prose
+                        .iter()
+                        .all(|placed| placed.slot == Slot::Thinking)
+            });
         let joins_messages = message && joins_messages;
         // Each rendered group is prompt, contiguous tools, then prose. A tool
         // arriving after any visible prose must start another group; otherwise
@@ -755,13 +780,20 @@ pub(super) fn group<'c, T: Borrow<Item>>(
         // Pictures are the exception: an image is what a step produced, such
         // as a screenshot it read, so the next step joins the same group and
         // its picture joins the same gallery, beneath the rows that made them.
+        //
+        // Reasoning the reader can read is part of the work, as hidden
+        // reasoning is: a thought between two commands is listed among the
+        // group's steps rather than drawn as prose that splits it, which is
+        // what turned a long stretch of work into a column of one-step rows,
+        // one per thought.
         let resumes_tools = slot == Slot::Step
             && turns.last().is_some_and(|turn| {
                 turn.prose.iter().any(|placed| {
-                    !matches!(
-                        items[placed.index].borrow().content,
-                        ItemContent::Image { .. }
-                    )
+                    placed.slot != Slot::Thinking
+                        && !matches!(
+                            items[placed.index].borrow().content,
+                            ItemContent::Image { .. }
+                        )
                 })
             });
         if state == Open::Closed
@@ -769,7 +801,30 @@ pub(super) fn group<'c, T: Borrow<Item>>(
             || resumes_tools
             || leaves_messages
         {
-            turns.push(Turn::opened(items, index, false));
+            // The thoughts that led to this work, after what the agent said
+            // last, open its group rather than trailing the words before.
+            let led = match turns.last_mut() {
+                Some(turn) if resumes_tools || leaves_messages => {
+                    let from = turn
+                        .prose
+                        .iter()
+                        .rposition(|placed| placed.slot != Slot::Thinking)
+                        .map_or(0, |at| at + 1);
+                    let led = turn.prose.split_off(from);
+                    // Their time leaves with them.
+                    if !led.is_empty() {
+                        turn.span = turn.before_thoughts;
+                    }
+                    led
+                }
+                _ => Vec::new(),
+            };
+            let mut opened = Turn::opened(items, index, false);
+            for placed in &led {
+                opened.span.takes_in(Span::of(items[placed.index].borrow()));
+            }
+            opened.steps = led;
+            turns.push(opened);
         }
         // `turns` is non-empty: the branch above pushes when it would be, and
         // the states that skip it only occur once a group exists.
@@ -821,10 +876,46 @@ pub(super) fn group<'c, T: Borrow<Item>>(
             turn.since_card = Span::of(item);
             turn.since_card.takes_in(thought.unwrap_or_default());
         }
+        // Thoughts drawn after the group's steps, with nothing else after
+        // them, came between those steps and this one.
+        if slot == Slot::Step && !turn.messages {
+            let from = turn
+                .prose
+                .iter()
+                .rposition(|placed| placed.slot != Slot::Thinking)
+                .map_or(0, |at| at + 1);
+            if from < turn.prose.len()
+                && turn.prose[..from].iter().all(|placed| {
+                    matches!(
+                        items[placed.index].borrow().content,
+                        ItemContent::Image { .. }
+                    )
+                })
+            {
+                let led = turn.prose.split_off(from);
+                turn.steps.extend(led);
+            }
+        }
+        // A thought while the group is at work, with nothing drawn after its
+        // steps, is listed among them.
+        let among_steps = slot == Slot::Thinking
+            && state == Open::Taking
+            && !turn.messages
+            && !turn.steps.is_empty()
+            && turn.prose.is_empty();
         match slot {
+            Slot::Thinking if among_steps => turn.steps.push(Placed { index, slot }),
             Slot::Step => turn.steps.push(Placed { index, slot }),
             Slot::Card if joins_messages => turn.steps.push(Placed { index, slot }),
             Slot::Thinking | Slot::Commentary | Slot::Prose | Slot::Card => {
+                if slot == Slot::Thinking
+                    && turn
+                        .prose
+                        .last()
+                        .is_none_or(|placed| placed.slot != Slot::Thinking)
+                {
+                    turn.before_thoughts = before;
+                }
                 turn.prose.push(Placed { index, slot })
             }
         }
@@ -835,6 +926,17 @@ pub(super) fn group<'c, T: Borrow<Item>>(
         } else {
             Open::Taking
         };
+    }
+    // A thought still being written as the newest item keeps the group it
+    // is listed in at work.
+    if presented.working()
+        && let Some(turn) = turns.last_mut()
+        && turn
+            .steps
+            .last()
+            .is_some_and(|placed| placed.slot == Slot::Thinking && placed.index + 1 == items.len())
+    {
+        turn.running = true;
     }
     // Thinking that is still going on keeps its group's clock running,
     // though it draws nothing and its steps have finished.
@@ -910,6 +1012,29 @@ pub(super) trait Presented<'c> {
     fn coordinated(&self, item: &Item) -> Option<&'c Coordinated>;
     fn titled(&self, _item: &Item) -> Option<&'c Title> {
         None
+    }
+    /// What a shell command did, read once per change to it.
+    fn reading(&self, _item: &Item) -> Option<&'c Reading> {
+        None
+    }
+    /// A shell command's line, read from its kept reading or, before one
+    /// is formed, from the command itself.
+    fn read_command(&self, item: &Item) -> Option<Said> {
+        let ItemContent::Command {
+            action: chat::CommandAction::Run,
+            command,
+            status,
+            ..
+        } = &item.content
+        else {
+            return None;
+        };
+        let said =
+            |reading: &Reading| command_said(reading, *status, &|path| path.to_owned(), None);
+        Some(match self.reading(item) {
+            Some(reading) => said(reading),
+            None => said(&command_reading::read(command)),
+        })
     }
     /// Whether `incoming` opens a group of its own rather than joining the
     /// prompt whose latest typed message is `typed`, which has no activity
@@ -1079,6 +1204,103 @@ pub(super) fn step_title<'a>(
         (ItemContent::Tool { .. }, Some(title)) => (title.verb, Cow::Borrowed(&title.label)),
         (content, _) => (step_verb(content), step_label(content)),
     }
+}
+
+/// What a shell command's row says it did: read a file, searched, listed a
+/// directory, or ran something, rather than the script that did it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Said {
+    pub(super) verb: &'static str,
+    pub(super) label: String,
+    /// Whether the label is the path of the one file the command read,
+    /// which a row shows by its last components.
+    pub(super) path: bool,
+}
+
+impl Said {
+    pub(super) fn line(&self) -> String {
+        format!("{} {}", self.verb, self.label)
+    }
+}
+
+/// How a row tells a shell command, from its reading: `shown` names a path
+/// the command wrote, as the row places it.
+///
+/// `moved` is where a leading `cd` went, as the row names it, when that is
+/// not where the command would have run anyway: a command, or a search or
+/// listing that names no path, says it ran there.
+pub(super) fn command_said(
+    reading: &Reading,
+    status: ToolStatus,
+    shown: &dyn Fn(&str) -> String,
+    moved: Option<&str>,
+) -> Said {
+    use command_reading::Kind;
+    let said = |verb: &'static str, label: String, path: bool| Said { verb, label, path };
+    let here = |path: &Option<String>| {
+        path.as_deref()
+            .is_none_or(|path| matches!(path, "." | "./"))
+    };
+    let ran = |verb: &'static str| {
+        let mut label = first_line(&reading.shown).to_owned();
+        if let Some(moved) = moved {
+            label.push_str(&format!(" in {moved}"));
+        }
+        said(verb, label, false)
+    };
+    match &reading.kind {
+        // A refused command never ran; one that failed or was stopped did,
+        // and its exit code says how it ended.
+        Kind::Run if status == ToolStatus::Denied => ran("Tried to run"),
+        Kind::Run => ran(verb("Running", "Ran", "Ran").said(status)),
+        Kind::Read(files) => {
+            let read = verb("Reading", "Read", "Tried to read").said(status);
+            match files.as_slice() {
+                [file] => said(read, shown(file), true),
+                files => said(
+                    read,
+                    files
+                        .iter()
+                        .map(|file| file_name(file))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    false,
+                ),
+            }
+        }
+        Kind::Search { query, path } => {
+            let searched = verb("Searching", "Searched", "Tried to search").said(status);
+            let mut label = format!("for {query}");
+            let place = if here(path) {
+                moved.map(str::to_owned)
+            } else {
+                path.as_deref().map(shown)
+            };
+            if let Some(place) = place {
+                label.push_str(&format!(" in {place}"));
+            }
+            said(searched, label, false)
+        }
+        Kind::List(path) => {
+            let listed = verb("Listing", "Listed", "Tried to list").said(status);
+            let place = if here(path) {
+                moved.map(str::to_owned)
+            } else {
+                path.as_deref().map(shown)
+            };
+            said(listed, place.unwrap_or_else(|| "files".to_owned()), false)
+        }
+    }
+}
+
+/// A path's last component, which is how a row naming several files tells
+/// them apart.
+fn file_name(path: &str) -> &str {
+    let path = path.trim_end_matches('/');
+    path.rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(path)
 }
 
 /// Whether a step's label is the path of the one file it acted on, which a
@@ -1251,6 +1473,26 @@ fn summarize_steps<'c, T: Borrow<Item>>(
                 edits += 1;
                 edited.extend(changes.iter().map(|change| change.path.as_str()));
             }
+            ItemContent::Command {
+                action: chat::CommandAction::Run,
+                command,
+                ..
+            } => {
+                let formed;
+                let reading = match presented.reading(item) {
+                    Some(reading) => reading,
+                    None => {
+                        formed = command_reading::read(command);
+                        &formed
+                    }
+                };
+                match &reading.kind {
+                    command_reading::Kind::Run => ran += 1,
+                    command_reading::Kind::Read(files) => read += files.len(),
+                    command_reading::Kind::Search { .. } => searched += 1,
+                    command_reading::Kind::List(_) => listed += 1,
+                }
+            }
             ItemContent::Command { action, .. } => match action {
                 chat::CommandAction::Run => ran += 1,
                 chat::CommandAction::Read => read += 1,
@@ -1321,11 +1563,11 @@ fn summarize_steps<'c, T: Borrow<Item>>(
         )),
     }
     if searched > 0 {
-        parts.push(format!(
-            "{} {}",
-            said("ran", "run"),
-            counted(searched, "search", "searches")
-        ));
+        let word = said("searched", "search");
+        parts.push(match searched {
+            1 => word.to_owned(),
+            count => format!("{word} {count} times"),
+        });
     }
     if listed > 0 {
         parts.push(format!(
@@ -2382,25 +2624,190 @@ mod tests {
     }
 
     #[test]
-    fn reasoning_is_inline_prose_rather_than_a_step() {
+    fn reasoning_before_work_is_listed_among_its_steps() {
         let items = vec![
             text("u1", Role::User, Phase::Final, false),
             text("r1", Role::Assistant, Phase::Final, true),
             command("c1", ToolStatus::Succeeded),
         ];
         let turns = group(&items, &unasked(), plain);
-        assert_eq!(turns.len(), 2);
-        assert!(steps(&turns[0]).is_empty());
-        assert_eq!(steps(&turns[1]), [2]);
         assert_eq!(
-            slots(&turns[0]),
-            [(1, Slot::Thinking)],
-            "it is rendered in the transcript, in its own slot"
+            turns.len(),
+            1,
+            "the thought does not split the prompt from its work"
         );
         assert_eq!(
-            turns[1].summary, "Ran cargo check",
+            turns[0].steps,
+            [
+                Placed {
+                    index: 1,
+                    slot: Slot::Thinking
+                },
+                Placed {
+                    index: 2,
+                    slot: Slot::Step
+                }
+            ],
+            "it is listed in its own slot, where it fell"
+        );
+        assert!(slots(&turns[0]).is_empty());
+        assert_eq!(
+            turns[0].summary, "Ran cargo check",
             "and it does not count toward what the strip says was done"
         );
+    }
+
+    /// A long stretch of work that thinks between its commands was a column
+    /// of one-step rows, a thought between each: every readable thought
+    /// ended its group. The thoughts are part of the work.
+    #[test]
+    fn readable_thoughts_between_commands_keep_them_in_one_group() {
+        let items = vec![
+            text("u1", Role::User, Phase::Final, false),
+            command("c1", ToolStatus::Succeeded),
+            text("r1", Role::Assistant, Phase::Final, true),
+            command("c2", ToolStatus::Failed),
+            text("r2", Role::Assistant, Phase::Final, true),
+            command("c3", ToolStatus::Succeeded),
+            text("answer", Role::Assistant, Phase::Final, false),
+        ];
+        let turns = group(&items, &unasked(), plain);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(steps(&turns[0]), [1, 2, 3, 4, 5]);
+        assert_eq!(turns[0].work().count(), 3);
+        assert_eq!(slots(&turns[0]), [(6, Slot::Prose)]);
+        assert_eq!(turns[0].summary, "Ran 3 commands · 1 failed");
+    }
+
+    /// Narration still hands back: the work after it is a group of its own,
+    /// which the thoughts that led to it open, rather than trailing the
+    /// words before.
+    #[test]
+    fn thoughts_after_narration_open_the_work_they_led_to() {
+        for narration in [Phase::Final, Phase::Commentary] {
+            let items = vec![
+                text("u1", Role::User, Phase::Final, false),
+                command("c1", ToolStatus::Succeeded),
+                text("said", Role::Assistant, narration, false),
+                text("r1", Role::Assistant, Phase::Final, true),
+                command("c2", ToolStatus::Succeeded),
+            ];
+            let turns = group(&items, &unasked(), plain);
+            assert_eq!(turns.len(), 2, "{narration:?}");
+            assert_eq!(steps(&turns[0]), [1]);
+            assert_eq!(slots(&turns[0]).len(), 1, "only the narration");
+            assert_eq!(steps(&turns[1]), [3, 4], "{narration:?}");
+            assert_eq!(turns[1].summary, "Ran cargo check");
+        }
+    }
+
+    /// A row says where a leading `cd` took a command when that is not
+    /// where it would have run anyway, and names a search or listing of
+    /// where it already was by that alone.
+    #[test]
+    fn a_command_says_where_a_leading_cd_took_it() {
+        let said = |line: &str, status, moved| {
+            command_said(
+                &command_reading::read(line),
+                status,
+                &|path| format!("p/{path}"),
+                moved,
+            )
+        };
+        let ok = ToolStatus::Succeeded;
+        assert_eq!(
+            said("cd /else && make", ok, Some("/else")).line(),
+            "Ran make in /else"
+        );
+        assert_eq!(said("cd /work && make", ok, None).line(), "Ran make");
+        assert_eq!(said("cd src && ls", ok, Some("src")).line(), "Listed src");
+        assert_eq!(said("ls", ok, None).line(), "Listed files");
+        assert_eq!(said("rg foo .", ok, None).line(), "Searched for foo");
+        assert_eq!(
+            said("rg foo lib", ok, None).line(),
+            "Searched for foo in p/lib"
+        );
+        let read = said("cat a.rs", ToolStatus::Failed, None);
+        assert_eq!(
+            (read.line(), read.path),
+            ("Tried to read p/a.rs".to_owned(), true)
+        );
+        assert_eq!(said("cat a.rs b.rs", ok, None).line(), "Read a.rs, b.rs");
+        assert_eq!(
+            said("rm -rf x", ToolStatus::Denied, None).line(),
+            "Tried to run rm -rf x"
+        );
+    }
+
+    /// The time of thoughts that open the next group is that group's.
+    #[test]
+    fn thoughts_that_leave_for_the_next_group_take_their_time() {
+        let items = vec![
+            text("u1", Role::User, Phase::Final, false),
+            timed(command("c1", ToolStatus::Succeeded), 1_000, 2_000),
+            timed(
+                text("said", Role::Assistant, Phase::Commentary, false),
+                2_000,
+                3_000,
+            ),
+            thought("r1", "**Weighing it**\n\nTwo ways.", 3_000, 9_000),
+            timed(command("c2", ToolStatus::Succeeded), 9_000, 10_000),
+        ];
+        let turns = group(&items, &unasked(), plain);
+        assert_eq!(steps(&turns[1]), [3, 4]);
+        assert_eq!(turns[0].working_for(u64::MAX), Some(2_000));
+        assert_eq!(turns[1].working_for(u64::MAX), Some(7_000));
+    }
+
+    /// A thought still being written at the end is the group at work.
+    #[test]
+    fn a_thought_being_written_keeps_its_group_working() {
+        struct Working;
+        impl<'c> Presented<'c> for Working {
+            fn coordinated(&self, _item: &Item) -> Option<&'c Coordinated> {
+                None
+            }
+            fn working(&self) -> bool {
+                true
+            }
+        }
+        let items = vec![
+            text("u1", Role::User, Phase::Final, false),
+            command("c1", ToolStatus::Succeeded),
+            command("c2", ToolStatus::Succeeded),
+            text("r1", Role::Assistant, Phase::Final, true),
+        ];
+        let turns = group(&items, &unasked(), Working);
+        assert_eq!(steps(&turns[0]), [1, 2, 3]);
+        assert!(turns[0].running);
+        assert!(!group(&items, &unasked(), plain)[0].running);
+    }
+
+    /// Shell commands that only read, searched or listed are counted as
+    /// what they did, without the `cd` that led them.
+    #[test]
+    fn shell_commands_are_counted_by_what_they_did() {
+        let shell = |id: &str, line: &str| {
+            let mut item = command(id, ToolStatus::Succeeded);
+            let ItemContent::Command { command, .. } = &mut item.content else {
+                unreachable!()
+            };
+            *command = line.to_owned();
+            item
+        };
+        let items = vec![
+            text("u1", Role::User, Phase::Final, false),
+            shell("c1", "cd /work && sed -n '1,80p' src/a.rs"),
+            shell("c2", "cat src/b.rs src/c.rs"),
+            shell("c3", "rg -n TODO src"),
+            shell("c4", "cd /work && cargo test"),
+        ];
+        let turns = group(&items, &unasked(), plain);
+        assert_eq!(turns[0].summary, "Ran a command, read 3 files, searched");
+        let lone = group(&items[..2], &unasked(), plain);
+        assert_eq!(lone[0].summary, "Read src/a.rs");
+        let ran = group(&[items[0].clone(), items[4].clone()], &unasked(), plain);
+        assert_eq!(ran[0].summary, "Ran cargo test");
     }
 
     #[test]
@@ -2506,10 +2913,10 @@ mod tests {
             timed(command("c2", ToolStatus::Succeeded), 5_000, 6_000),
         ];
         let turns = group(&items, &unasked(), plain);
-        assert_eq!(turns.len(), 2);
-        assert_eq!(steps(&turns[0]), [2]);
-        assert_eq!(slots(&turns[0]), [(3, Slot::Thinking)]);
-        assert_eq!(steps(&turns[1]), [4]);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(steps(&turns[0]), [2, 3, 4]);
+        assert_eq!(turns[0].steps[1].slot, Slot::Thinking);
+        assert!(slots(&turns[0]).is_empty());
     }
 
     #[test]
@@ -2882,8 +3289,10 @@ mod tests {
         *text = "Progress before tool3".into();
         assert_eq!(rendered(&items), (0..items.len()).collect::<Vec<_>>());
         let turns = group(&items, &unasked(), plain);
-        let tools = turns.iter().find(|turn| steps(turn) == [2, 3]).unwrap();
-        assert_eq!(tools.key, "tool1");
+        // The thought before the first tool is listed with it, in the
+        // prompt's group.
+        let tools = turns.iter().find(|turn| steps(turn) == [1, 2, 3]).unwrap();
+        assert_eq!(tools.key, "prompt");
         assert!(tools.running);
     }
 
@@ -2993,8 +3402,14 @@ mod tests {
                 started_at: None,
                 at: None,
             }];
-            // The strip's one line drops a label's trailing space.
-            assert_eq!(group(&items, &unasked(), plain)[0].summary, row.trim_end());
+            // The strip's one line drops a label's trailing space; a shell
+            // command that only printed part of a file read it.
+            let summary = if action == CommandAction::Run {
+                "Read src/app.rs"
+            } else {
+                row.trim_end()
+            };
+            assert_eq!(group(&items, &unasked(), plain)[0].summary, summary);
         }
     }
 
@@ -3172,7 +3587,8 @@ mod tests {
         }
         let items = vec![text("u1", Role::User, Phase::Final, false), item];
         let summary = &group(&items, &unasked(), plain)[0].summary;
-        assert!(summary.starts_with("Ran cd /tmp; echo x;"), "{summary}");
+        // The leading `cd` is where it ran, which the row says otherwise.
+        assert!(summary.starts_with("Ran echo x; echo x;"), "{summary}");
         assert!(!summary.contains('\n'), "{summary}");
         assert_eq!(summary.chars().count(), SUMMARY_LIMIT, "{summary}");
         assert!(!summary.ends_with('…'));

@@ -1,0 +1,157 @@
+#!/bin/bash
+# One long Claude turn shaped like the transcript in #6937, for native
+# evidence of how a turn's activity reads: summarized thoughts between nearly
+# every step, `cd PROJECT && …` commands, narration between stretches of work,
+# a subagent and failed commands. Offline: the synthetic provider replays
+# frames written by activity-timeline-scene/frames.py.
+#
+# Run on the build host with CAGENTS_EVIDENCE_TASK naming a native-evidence
+# task, inside a ready session started WIDTH pixels wide (default 1200):
+#
+#   scripts/native-evidence start before --width 1200 --height 1100
+#   tests/fixtures/activity-timeline-scene.sh
+#   scripts/native-evidence stop
+#
+# It shoots, with the side's prefix as native-evidence does, in the dark
+# theme and then, after relaunching the app, the light one:
+#
+#   activity-dark-live             the turn holding on a running command
+#   activity-dark-finished         the answered turn, at its end
+#   activity-dark-finished-top     the same turn from its prompt
+#   activity-dark-failed-open      the first group that counts a failure, open
+#   activity-light-finished, activity-light-finished-top
+set -euo pipefail
+. "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh"
+require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixture/home}"
+require_fixture_home CLAUDE_CONFIG_DIR "$CAGENTS_EVIDENCE_TASK/fixture/home/.claude"
+
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+evidence() { "${CAGENTS_EVIDENCE_TOOL:-$here/../../scripts/native-evidence}" "$@"; }
+: "${CAGENTS_EVIDENCE_TASK:?name a native-evidence task}"
+fixture=$CAGENTS_EVIDENCE_TASK/fixture
+config=$fixture/home/.claude
+title='Report charts'
+
+width=${WIDTH:-1200}
+label=dark
+
+# Never create a provider directory except inside an existing evidence fixture.
+[ -d "$fixture/bin" ] && [ -d "$fixture/project/.git" ] && [ -d "$config" ] || {
+    printf '%s\n' 'activity-timeline-scene: start native-evidence first' >&2
+    exit 2
+}
+
+shot() {
+    evidence drive hover 1,1 >/dev/null
+    sleep 1
+    evidence shot "activity-$label-$1"
+}
+
+wait_recorded() {
+    for _ in $(seq "$2"); do
+        if rg -q "\"uuid\":\"$1" "$config/projects" 2>/dev/null; then return 0; fi
+        sleep 1
+    done
+    printf 'activity-timeline-scene: %s never arrived\n' "$1" >&2
+    return 1
+}
+
+# Where the first text run holding WORDS starts, as X,Y.
+find_text() {
+    evidence drive --json observe | /usr/bin/python3 -c '
+import json, sys
+
+def runs(node):
+    if isinstance(node, dict):
+        text = node.get("text")
+        if isinstance(text, str) and sys.argv[1] in text and "x" in node and "y" in node:
+            yield node
+        for value in node.values():
+            yield from runs(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from runs(value)
+
+found = sorted(runs(json.load(sys.stdin)), key=lambda run: run["y"])
+if found:
+    print(found[0]["x"] + 4, found[0]["y"] + 4, sep=",")
+' "$1"
+}
+
+open_channel() {
+    local opened=false
+    for _ in 1 2 3; do
+        evidence drive key ctrl+shift+p >/dev/null
+        for words in 'Search commands' 'Open settings'; do
+            if evidence drive wait "$words" --timeout 3 >/dev/null 2>&1; then opened=true; fi
+        done
+        [ "$opened" = true ] && break
+        evidence drive key Escape >/dev/null
+        sleep 1
+    done
+    [ "$opened" = true ] || { printf '%s\n' 'activity-timeline-scene: command palette did not open' >&2; exit 1; }
+    evidence drive type "# $title" >/dev/null
+    evidence drive key Return >/dev/null
+    sleep 2
+}
+
+# The app reads its theme only at startup: close the window, write the
+# theme, and start the app again.
+relaunch() {
+    evidence drive click "$((width - 33)),21" >/dev/null
+    evidence drive wait Projects --gone --timeout 20 >/dev/null || :
+    sleep 1
+    evidence env sh -c 'set -e
+        settings=$XDG_CONFIG_HOME/cagents-development/settings.toml
+        mkdir -p "${settings%/*}"
+        touch "$settings"
+        sed -i "/^app_theme *=/d" "$settings"
+        printf "app_theme = \"%s\"\n%s\n" "$1" "$(cat "$settings")" >"$settings"' sh "$1"
+    evidence relaunch >/dev/null 2>&1 &
+    evidence drive wait Projects --timeout 60 >/dev/null
+    sleep 2
+}
+
+relaunch dark
+rm -f "$config/fixture-release.activity-hold"
+/usr/bin/python3 "$here/activity-timeline-scene/frames.py" "$config/fixture-frames.jsonl.next" "$fixture/project"
+mv "$config/fixture-frames.jsonl.next" "$config/fixture-frames.jsonl"
+evidence cli project open "$fixture/project" >/dev/null
+channel=$(evidence cli --json channel spawn --repository "$fixture/project" --title "$title" |
+    /usr/bin/python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["channel"]["id"])')
+evidence cli --json agent spawn --provider claude --model haiku --surface chat \
+    --repository "$fixture/project" --channel "$channel" \
+    --prompt 'Make charts available across all reports posted to Discord.' >/dev/null
+open_channel
+
+# The turn holds on `cargo check` (step 30) until released.
+wait_recorded 'activity-30-' 120
+sleep 3
+shot live
+touch "$config/fixture-release.activity-hold"
+wait_recorded 'activity-answer-' 120
+sleep 3
+shot finished
+evidence drive scroll --at 400,400 v -- -60 >/dev/null
+sleep 1
+shot finished-top
+# Open the first group whose line counts a failure, as a reader checking
+# what went wrong would.
+at=$(find_text failed)
+if [ -n "$at" ]; then
+    evidence drive click "$at" >/dev/null
+    sleep 2
+    shot failed-open
+else
+    printf '%s\n' 'activity-timeline-scene: no group says it failed' >&2
+fi
+rm -f "$config/fixture-frames.jsonl" "$config/fixture-release.activity-hold"
+
+label=light
+relaunch light
+open_channel
+sleep 3
+shot finished
+evidence drive scroll --at 400,400 v -- -60 >/dev/null
+sleep 1
+shot finished-top

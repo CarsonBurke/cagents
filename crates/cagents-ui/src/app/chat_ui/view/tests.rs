@@ -15056,3 +15056,79 @@ fn a_stop_on_its_way_says_so_and_is_not_offered_again() {
         "a later stop has not been repeated"
     );
 }
+
+/// An agent's words start where the glyphs of the timeline's rows sit, so
+/// its narration and lists and the work between them share one left edge
+/// rather than two a few pixels apart.
+#[test]
+fn narration_starts_where_the_timeline_glyphs_do() {
+    let ran = chat::Item {
+        id: "ran".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Command {
+            label: String::new(),
+            command: "cargo check".into(),
+            working_directory: String::new(),
+            action: chat::CommandAction::Run,
+            status: chat::ToolStatus::Succeeded,
+            exit_code: Some(0),
+            duration_ms: None,
+            output: String::new(),
+        },
+        at: None,
+        started_at: None,
+    };
+    let items = [
+        said("ask", chat::Role::User, "Make the charts available."),
+        ran,
+        said("note", chat::Role::Assistant, "The build passes."),
+        said(
+            "list",
+            chat::Role::Assistant,
+            "- Charts render\n- Reports post",
+        ),
+    ];
+    let (runtime, _handle) = frame_cost::live_runtime(&items);
+    let mut element = runtime.find_turn_view_for_test();
+    let renderer = crate::app::tests::headless_renderer();
+    let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(720.0, 2000.0));
+    let texts = operated(
+        &mut element,
+        &mut tree,
+        &node,
+        &renderer,
+        PlacedTexts::default(),
+    );
+    let (_, row) = texts
+        .0
+        .iter()
+        .find(|(text, _)| text == "Ran cargo check")
+        .expect("the command's row");
+    // The row's glyph leads its words by its own width and the row's gap.
+    let glyph = row.x - f32::from(design::LEADING_ICON_SIZE) - step::GAP_S;
+    let prose = operated(
+        &mut element,
+        &mut tree,
+        &node,
+        &renderer,
+        PlacedProse::default(),
+    );
+    let at = |words: &str| {
+        prose
+            .0
+            .iter()
+            .find(|(text, _)| text == words)
+            .unwrap_or_else(|| panic!("{words:?} in {:?}", prose.0))
+            .1
+    };
+    let note = at("The build passes.");
+    assert!(
+        (note.x - glyph).abs() < 0.5,
+        "narration starts at {}, the row's glyph at {glyph}",
+        note.x
+    );
+    // A list's items hang from their bullets, which stand inside that edge.
+    let item = at("Charts render");
+    assert!(item.x > glyph + 4.0, "{} against {glyph}", item.x);
+    assert_eq!(item.x, at("Reports post").x);
+}

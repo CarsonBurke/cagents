@@ -2786,6 +2786,9 @@ struct CachedItem {
     /// What a plain tool call's row says it did, read from its input once
     /// per change to the call rather than while drawing or regrouping.
     title: Option<tool_title::Title>,
+    /// What a shell command did, as a reader would tell it: read from the
+    /// command once per change to it, like a tool call's title.
+    reading: Option<Box<chat::command_reading::Reading>>,
     /// The pull requests the prepared text links to or mentions by number,
     /// so a change of labels finds what it relabels without reading any
     /// text.
@@ -2824,6 +2827,9 @@ impl<'c> turn::Presented<'c> for Presentations<'c> {
     fn titled(&self, item: &chat::Item) -> Option<&'c tool_title::Title> {
         self.0.get(&item.id)?.title_of(item)
     }
+    fn reading(&self, item: &chat::Item) -> Option<&'c chat::command_reading::Reading> {
+        self.0.get(&item.id)?.reading_of(item)
+    }
 }
 
 /// What a live transcript's grouping reads: its presentations, and the
@@ -2841,6 +2847,9 @@ impl<'c> turn::Presented<'c> for Grouping<'c> {
     }
     fn titled(&self, item: &chat::Item) -> Option<&'c tool_title::Title> {
         self.presentations.titled(item)
+    }
+    fn reading(&self, item: &chat::Item) -> Option<&'c chat::command_reading::Reading> {
+        self.presentations.reading(item)
     }
     fn separates(&self, typed: &chat::Item, incoming: &chat::Item) -> bool {
         failure::separates_prompt(self.provider, self.failures, &typed.id, &incoming.id)
@@ -2911,6 +2920,20 @@ impl CachedItem {
             self.item
                 .as_deref()
                 .is_some_and(|formed| std::ptr::eq(formed, item) || formed.content == item.content)
+        })
+    }
+
+    /// What `item`'s shell command did, when this presentation was formed
+    /// from that very command.
+    fn reading_of(&self, item: &chat::Item) -> Option<&chat::command_reading::Reading> {
+        let ItemContent::Command { command, .. } = &item.content else {
+            return None;
+        };
+        self.reading.as_deref().filter(|_| {
+            self.item.as_deref().is_some_and(|formed| {
+                std::ptr::eq(formed, item)
+                    || matches!(&formed.content, ItemContent::Command { command: kept, .. } if kept == command)
+            })
         })
     }
 
@@ -3055,6 +3078,22 @@ impl CachedItem {
                     .and_then(|cached| cached.title.take())
                     .unwrap_or_else(|| tool_title::Title::of(name, input, *status)),
             ),
+            _ => None,
+        };
+        let reading = match content {
+            ItemContent::Command {
+                action: chat::CommandAction::Run,
+                command,
+                ..
+            } => previous
+                .as_mut()
+                .filter(|cached| {
+                    cached.item.as_ref().is_some_and(|item| {
+                        matches!(&item.content, ItemContent::Command { command: kept, .. } if kept == command)
+                    })
+                })
+                .and_then(|cached| cached.reading.take())
+                .or_else(|| Some(Box::new(chat::command_reading::read(command)))),
             _ => None,
         };
         let fresh_coordination = coordination.is_some();
@@ -3273,6 +3312,7 @@ impl CachedItem {
                 .map(|prepared| Box::new(coordination::Coordinated::from_prepared(prepared)))
                 .or(retained_coordination),
             title,
+            reading,
             pull_request_links: retained_links,
         };
         if expanded
