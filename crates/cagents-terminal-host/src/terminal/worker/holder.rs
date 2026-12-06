@@ -1856,14 +1856,23 @@ fn serve(control: UnixStream) -> i32 {
             root.reap();
         }
         if root.exit.is_some() {
+            let mut reported = false;
             loop {
-                if registry::cleanup::publish(&residence.record, recovery).is_ok()
-                    && residence.retire().is_ok()
-                {
+                let result = registry::cleanup::publish(&residence.record, recovery)
+                    .map_err(|error| format!("publish release receipt: {error}"))
+                    .and_then(|()| {
+                        residence
+                            .retire()
+                            .map_err(|error| format!("retire holder discovery: {error}"))
+                    });
+                let Err(error) = result else {
                     break;
+                };
+                if !reported {
+                    tracing::warn!(%error, "terminal holder release remains pending");
+                    reported = true;
                 }
-                // A failed durable write retains this exact small owner;
-                // callers time out honestly and can retry its receipt.
+                // Keep the holder available so a caller can retry the receipt.
                 thread::sleep(Duration::from_millis(100));
             }
         }
