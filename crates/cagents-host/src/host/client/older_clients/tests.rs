@@ -577,9 +577,9 @@ fn named_frames_cannot_be_admitted_as_baseline_requests() {
     )
     .unwrap();
     let bytes = postcard::to_stdvec(&envelope.wire()).unwrap();
-    assert!(
-        postcard::from_bytes::<ClientEnvelope>(&bytes).is_err_or(|legacy| {
-            legacy.version != PROTOCOL_VERSION && older_client(legacy.version).is_none()
-        })
-    );
+    if let Ok(legacy) = postcard::from_bytes::<ClientEnvelope>(&bytes) {
+        assert_eq!(legacy.version, 0);
+        assert_ne!(legacy.version, PROTOCOL_VERSION);
+        assert!(older_client(legacy.version).is_none());
+    }
 }
