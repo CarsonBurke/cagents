@@ -372,6 +372,29 @@ fn read_value(stdout: &mut std::process::ChildStdout, deadline: Instant) -> Opti
 mod tests {
     use super::*;
 
+    fn install_shell(home: &Path, script: &str) -> PathBuf {
+        let shell = home.join("shell");
+        // A concurrent test can fork while this file is open for writing.
+        // Keep the writer in a separate process so no such child can inherit
+        // it and make exec fail with ETXTBSY.
+        let output = Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"umask 077; printf '%s' "$2" > "$1" && /bin/chmod 700 "$1""#,
+                "install-fixture-shell",
+            ])
+            .arg(&shell)
+            .arg(script)
+            .output()
+            .expect("start the fixture shell installer");
+        assert!(
+            output.status.success(),
+            "could not install the fixture shell: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        shell
+    }
+
     #[test]
     fn the_login_order_wins_behind_what_only_the_launcher_chose() {
         // A desktop session's `/usr/bin` does not shadow a version manager's
@@ -408,11 +431,10 @@ mod tests {
     #[test]
     fn discovery_layers_interactive_tools_over_current_login_startup() {
         let home = tempfile::tempdir().unwrap();
-        let shell = home.path().join("shell");
         // Model bash with disjoint login and interactive files. The latter
         // needs the version-manager directory put on PATH by the former.
-        std::fs::write(
-            &shell,
+        let shell = install_shell(
+            home.path(),
             r#"#!/bin/sh
 case "$1" in
     -il)
@@ -429,10 +451,7 @@ case "$1" in
 esac
 eval "$3"
 "#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&shell, std::os::unix::fs::PermissionsExt::from_mode(0o700))
-            .unwrap();
+        );
         let root = home.path();
         let launcher = OsStr::new("/usr/bin:/bin");
         let default_discovery =
@@ -499,32 +518,29 @@ eval "$3"
     #[test]
     fn a_shell_that_never_answers_is_abandoned_on_time() {
         let directory = tempfile::tempdir().unwrap();
-        let shell = directory.path().join("shell");
         // Holds its output open in the background as a startup file's job
         // might, and never prints a value.
-        std::fs::write(&shell, "#!/bin/sh\nsleep 30 &\nexec sleep 30\n").unwrap();
-        std::fs::set_permissions(&shell, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-            .unwrap();
+        let shell = install_shell(directory.path(), "#!/bin/sh\nsleep 30 &\nexec sleep 30\n");
         let started = Instant::now();
         assert_eq!(
             read(&shell, directory.path(), Duration::from_millis(300)),
             None
         );
-        assert!(started.elapsed() < Duration::from_secs(5));
+        let elapsed = started.elapsed();
+        assert!(
+            (Duration::from_millis(250)..Duration::from_secs(5)).contains(&elapsed),
+            "expected the probe to wait for its deadline, elapsed: {elapsed:?}"
+        );
     }
 
     #[test]
     fn a_shell_that_refuses_a_login_command_is_asked_interactively() {
         let directory = tempfile::tempdir().unwrap();
-        let shell = directory.path().join("shell");
         // Like tcsh, which rejects `-il` with `-c`.
-        std::fs::write(
-            &shell,
+        let shell = install_shell(
+            directory.path(),
             "#!/bin/sh\n[ \"$1\" = -il ] && exit 1\nprintf '__cagents_path__%d:%s\\0' 10 /opt/i/bin\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&shell, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-            .unwrap();
+        );
         assert_eq!(
             read(&shell, directory.path(), Duration::from_secs(10)),
             Some("/opt/i/bin".into())
@@ -534,16 +550,12 @@ eval "$3"
     #[test]
     fn a_value_arrives_before_a_background_job_lets_go() {
         let directory = tempfile::tempdir().unwrap();
-        let shell = directory.path().join("shell");
         // Ignores its arguments, prints a value as the probe command would,
         // and leaves a job holding the pipe.
-        std::fs::write(
-            &shell,
+        let shell = install_shell(
+            directory.path(),
             "#!/bin/sh\nsleep 30 &\nprintf 'noise__cagents_path__%d:%s\\0' 13 /opt/demo/bin\nexec sleep 30\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&shell, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-            .unwrap();
+        );
         let started = Instant::now();
         assert_eq!(
             read(&shell, directory.path(), Duration::from_secs(10)),
