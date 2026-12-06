@@ -341,7 +341,7 @@ fn a_rate_limited_device_is_asked_again_only_after_the_reset() {
 /// than asking the device about no checkout at all.
 #[test]
 fn a_device_pull_request_is_created_in_a_checkout_of_an_open_project() {
-    let mut device = Device::new();
+    let device = Device::new();
     let app = &device.app;
     assert_eq!(
         app.device_pull_request_worktree(device.project_id, Some(&device.linked)),
@@ -355,9 +355,17 @@ fn a_device_pull_request_is_created_in_a_checkout_of_an_open_project() {
         app.device_pull_request_worktree(ProjectId::new(), None),
         Err(PROJECT_CLOSED)
     );
+}
 
-    // Closing the project forgets what its device read.
+/// A project closed while its device was being read forgets the read, and
+/// the answer, when it comes, changes nothing.
+#[test]
+fn a_device_read_of_a_closed_project_is_dropped() {
+    let mut device = Device::new();
+    assert!(device.reading());
+    device.app.sidebar_model.projects.clear();
     device.app.device_github.forget(device.project_id);
+    device.read(ready(vec![pull_request(7, "feat/reporting")]));
     assert!(
         !device
             .app
@@ -365,4 +373,87 @@ fn a_device_pull_request_is_created_in_a_checkout_of_an_open_project() {
             .projects
             .contains_key(&device.project_id)
     );
+    assert!(
+        !device
+            .app
+            .github_availability
+            .contains_key(&device.project_id)
+    );
+}
+
+/// A device that was too old is asked again ten minutes on, or at once
+/// when it's updated from this window.
+#[test]
+fn an_older_device_is_asked_again_later_or_once_updated() {
+    let older = || {
+        Err(format!(
+            "{}: unknown variant `GitHub`",
+            cagents_source_control::UNREADABLE_REQUEST
+        ))
+    };
+    let mut device = Device::new();
+    device.read(older());
+    device.load(2);
+    assert!(!device.reading());
+
+    // Ten minutes on.
+    let project = device
+        .app
+        .device_github
+        .projects
+        .get_mut(&device.project_id)
+        .unwrap();
+    let (_, at) = project.outdated.as_mut().unwrap();
+    if let Some(earlier) = Instant::now().checked_sub(OUTDATED_FOR + Duration::from_secs(1)) {
+        *at = earlier;
+        device.load(3);
+        assert!(device.reading(), "asked again");
+        device.read(older());
+    }
+
+    device.load(4);
+    assert!(!device.reading());
+    drop(device.app.device_updated_github());
+    assert!(device.reading(), "updated");
+    assert!(
+        device.app.device_github.projects[&device.project_id]
+            .outdated
+            .is_none()
+    );
+}
+
+/// A device's answer to a pull request it was asked to create. When the
+/// answer is lost, the device may have created it anyway, so the outcome is
+/// unknown rather than a failure to try again.
+#[test]
+fn a_lost_device_answer_leaves_a_pull_requests_creation_unknown() {
+    use crate::github::PullRequestCreationOutcome;
+
+    let lost = device_creation(Err("The device didn't answer".into()), Some("lab"));
+    match lost {
+        Ok(PullRequestCreationOutcome::OutcomeUnknown { failure }) => {
+            let shown = failure.to_string();
+            assert!(shown.contains("lab didn't answer"), "{shown}");
+            assert!(shown.contains("Check GitHub"), "{shown}");
+        }
+        other => panic!("{other:?}"),
+    }
+
+    let older = device_creation(
+        Err(format!(
+            "{}: unknown variant `CreatePullRequest`",
+            cagents_source_control::UNREADABLE_REQUEST
+        )),
+        Some("lab"),
+    )
+    .unwrap_err();
+    assert!(older.contains("Update lab"), "{older}");
+
+    let refused = device_creation(
+        Ok(crate::repository::RepositoryReply::PullRequestCreated(Err(
+            "the title is empty".into(),
+        ))),
+        Some("lab"),
+    );
+    assert_eq!(refused.unwrap_err(), "the title is empty");
 }

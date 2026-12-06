@@ -325,7 +325,7 @@ pr() {
             --head=*) head=${1#*=} ;;
             -B | --base) need "$#" "$1"; shift; base=$1 ;;
             --base=*) base=${1#*=} ;;
-            --title) need "$#" "$1"; shift; title=$1 ;;
+            -t | --title) need "$#" "$1"; shift; title=$1 ;;
             --title=*) title=${1#*=} ;;
             -F | --body-file) need "$#" "$1"; shift; body_file=$1 ;;
             --body-file=*) body_file=${1#*=} ;;
@@ -336,7 +336,8 @@ pr() {
             --limit=*) limit=${1#*=} ;;
             --json) need "$#" "$1"; shift; fields=$1 ;;
             --json=*) fields=${1#*=} ;;
-            -S | --search | -l | --label | -a | --assignee | --app | -q | --jq | -t | --template) need "$#" "$1"; shift ;;
+            -S | --search | -l | --label | -a | --assignee | --app | -q | --jq | -T | --template \
+                | -r | --reviewer | -b | --body) need "$#" "$1"; shift ;;
             -*) ;;
             *) number=$1 ;;
         esac
@@ -412,15 +413,25 @@ pr() {
 # open one into B. Its head commit is H's in the working directory, if that
 # is a checkout of the repository, as GitHub has it once H is pushed.
 pr_create() {
-    if [ -z "$base" ] || [ -z "$head" ] || [ -z "$title" ]; then
-        printf 'gh: the fixture forge creates a pull request only with --base, --head and --title\n' >&2
+    if [ -z "$base" ] || [ -z "$head" ] || [ -z "$title" ] || [ -z "$slug" ]; then
+        printf 'gh: the fixture forge creates a pull request only with -R, --base, --head and --title\n' >&2
         exit 1
     fi
+    case $head in
+        *:*)
+            printf 'gh: the fixture forge creates a pull request only from a branch of %s, not %s\n' "$slug" "$head" >&2
+            exit 1
+            ;;
+    esac
     case $body_file in
         -) body=$(cat) ;;
         '') body= ;;
         *) body=$(cat -- "$body_file") ;;
     esac
+    # One creation at a time, each to its own temporary file, so two
+    # can't both take a number or lose each other's seed.
+    exec 9>>"$config/fixture-forge-create.lock"
+    flock 9
     existing=$(seeded "$slug" | jq -r --arg head "$head" --arg base "$base" '
         first(.[] | select(.state == "OPEN" and .headRefName == $head
             and .baseRefName == $base) | .url) // empty')
@@ -429,9 +440,12 @@ pr_create() {
             "$head" "$base" "$existing" >&2
         exit 1
     fi
+    # gh runs wherever the app or the daemon started it, which needn't be
+    # the checkout, so the branch's commit is known only when it is there.
     oid=$(git rev-parse --verify -q "refs/heads/$head^{commit}" 2>/dev/null) \
         || oid=0000000000000000000000000000000000000000
     [ -f "$pull_requests" ] || printf '[]\n' > "$pull_requests"
+    next=$(mktemp "$pull_requests.XXXXXX")
     number=$(seeded "$slug" | jq '(map(.number) | max // 0) + 1')
     url=https://github.com/$slug/pull/$number
     updated=$(date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -443,8 +457,8 @@ pr_create() {
               isDraft: $draft, headRefName: $head, headRefOid: $oid, baseRefName: $base,
               updatedAt: $updated, createdAt: $updated, author: {login: $login},
               headRepositoryOwner: {login: $owner}, headRepository: {name: $name},
-              statusCheckRollup: []}]' "$pull_requests" > "$pull_requests.new"
-    mv -- "$pull_requests.new" "$pull_requests"
+              statusCheckRollup: []}]' "$pull_requests" > "$next"
+    mv -- "$next" "$pull_requests"
     printf '%s\n' "$url"
 }
 

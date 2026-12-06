@@ -38,9 +38,9 @@ const OUTDATED_FOR: Duration = Duration::from_secs(10 * 60);
 fn outdated(device: Option<&str>) -> String {
     match device {
         Some(device) => format!(
-            "{device} has an older cagents, which can't read GitHub for this window. Update {device} to see its pull requests."
+            "{device} has an older cagents that can't show its pull requests here. Update {device}, then refresh the project."
         ),
-        None => "This device has an older cagents, which can't read GitHub for this window. Update it to see its pull requests.".into(),
+        None => "This device has an older cagents that can't show its pull requests here. Update it, then refresh the project.".into(),
     }
 }
 
@@ -60,16 +60,25 @@ impl State {
     pub(super) fn forget(&mut self, project_id: ProjectId) {
         self.projects.remove(&project_id);
     }
-
-    /// Asks every project's device again, as once it has been updated.
-    pub(super) fn device_updated(&mut self) {
-        for project in self.projects.values_mut() {
-            project.outdated = None;
-        }
-    }
 }
 
 impl Cagents {
+    /// Asks the device again for every project it was too old to read
+    /// GitHub for, once it has been updated from this window.
+    pub(super) fn device_updated_github(&mut self) -> Task<Message> {
+        let outdated: Vec<ProjectId> = self
+            .device_github
+            .projects
+            .iter_mut()
+            .filter_map(|(id, project)| project.outdated.take().map(|_| *id))
+            .collect();
+        Task::batch(
+            outdated
+                .into_iter()
+                .map(|project_id| self.read_device_github(project_id, false)),
+        )
+    }
+
     /// Matches the checkouts a device read just listed to the pull requests
     /// already known, so their badges stay through the read, then asks the
     /// device's GitHub again. `asked` is a read someone asked for, which
@@ -324,23 +333,45 @@ impl Cagents {
 }
 
 /// `gh pr create` for a device window's dialog, run by the device's gh in
-/// `worktree`. A device too old to be asked says it should be updated.
+/// `worktree`.
 pub(super) fn create_on_device(
     worktree: PathBuf,
     request: crate::github::CreatePullRequestRequest,
 ) -> Result<crate::github::PullRequestCreationOutcome, String> {
-    cagents_source_control::answer_repository(
-        RepositoryRequest::CreatePullRequest { worktree, request },
-        &CancellationToken::default(),
+    device_creation(
+        cagents_source_control::answer_repository(
+            RepositoryRequest::CreatePullRequest { worktree, request },
+            &CancellationToken::default(),
+        ),
+        crate::device::selected().map(|device| device.name.as_str()),
     )
-    .map_err(|error| {
-        if cagents_source_control::predates_request(&error) {
-            outdated(crate::device::selected().map(|device| device.name.as_str()))
-        } else {
-            error
-        }
-    })?
-    .into_pull_request_created()
+}
+
+/// What the device said of a pull request it was asked to create. A device
+/// too old to be asked says it should be updated. Any other failure to get
+/// its answer, such as the connection dropping or the wait running out, may
+/// have come after its gh created the pull request, so the outcome is
+/// unknown and the dialog asks before trying again, rather than inviting a
+/// duplicate.
+fn device_creation(
+    answer: Result<crate::repository::RepositoryReply, String>,
+    device: Option<&str>,
+) -> Result<crate::github::PullRequestCreationOutcome, String> {
+    match answer {
+        Ok(reply) => reply.into_pull_request_created(),
+        Err(error) if cagents_source_control::predates_request(&error) => Err(outdated(device)),
+        Err(error) => Ok(crate::github::PullRequestCreationOutcome::OutcomeUnknown {
+            failure: crate::process::process_failure(
+                &crate::process::CommandSpec::new("gh"),
+                crate::process::ProcessFailureKind::Io,
+                &format!(
+                    "{} didn't answer whether it created the pull request ({error}). Check GitHub before trying again",
+                    device.unwrap_or("The device")
+                ),
+                true,
+            ),
+        }),
+    }
 }
 
 #[cfg(test)]

@@ -252,7 +252,7 @@ impl Cagents {
                 match result {
                     Ok(Success { unchanged, note }) => {
                         // Its new cagents may answer what the old one couldn't.
-                        self.device_github.device_updated();
+                        let reread = self.device_updated_github();
                         let summary = if unchanged {
                             format!(
                                 "{} already had a cagents this computer can use.",
@@ -267,12 +267,15 @@ impl Cagents {
                         });
                         // A device window reconnects on its own once the
                         // daemon answers; a failed open is tried again.
-                        let Some(offer) = state.offer.take_if(|offer| offer.device == run.device)
+                        let Some(offer) = self
+                            .device_update_ui
+                            .offer
+                            .take_if(|offer| offer.device == run.device)
                         else {
-                            return Task::none();
+                            return reread;
                         };
                         let Some(replace) = offer.retry_replace else {
-                            return Task::none();
+                            return reread;
                         };
                         let Some(index) = self
                             .device_ui
@@ -280,17 +283,18 @@ impl Cagents {
                             .iter()
                             .position(|name| *name == offer.device)
                         else {
-                            return Task::none();
+                            return reread;
                         };
                         self.report_status_notice();
-                        self.update_device(if replace {
+                        let reopen = self.update_device(if replace {
                             device_ui::Action::Device(index)
                         } else {
                             device_ui::Action::OpenDeviceWindow(index)
-                        })
+                        });
+                        Task::batch([reread, reopen])
                     }
                     Err(Failure { error, report }) => {
-                        state.run = Some(Run {
+                        self.device_update_ui.run = Some(Run {
                             status: RunStatus::Failed { error, report },
                             ..run
                         });
