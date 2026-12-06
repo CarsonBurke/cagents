@@ -791,6 +791,7 @@ fn disconnect_client(host: &SharedHost, client_id: ClientId) {
     device_stats.unwatch(client_id);
     crate::device_service::image_upload::forget_connection(client_id);
     crate::device_service::file_upload::forget_connection(client_id);
+    crate::device_service::file_download::forget_connection(client_id);
     if let Some(work) = work {
         work.unwatch(client_id);
         work.unwatch_conversation(client_id);
@@ -2068,6 +2069,13 @@ fn process_admitted_request(
                 }
                 crate::device_service::Operation::StageFilePart(part) => {
                     crate::device_service::file_upload::receive(client_id, part).map_err(
+                        |message| {
+                            ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
+                        },
+                    )?
+                }
+                crate::device_service::Operation::ReadFilePart(request) => {
+                    crate::device_service::file_download::serve(client_id, request).map_err(
                         |message| {
                             ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
                         },

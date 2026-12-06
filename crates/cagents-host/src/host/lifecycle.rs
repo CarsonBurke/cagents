@@ -77,6 +77,10 @@ impl Lifecycle {
             deadline,
             crate::device_service::file_upload::expire_idle(Instant::now()),
         );
+        let deadline = earliest(
+            deadline,
+            crate::device_service::file_download::expire_idle(Instant::now()),
+        );
         if !self.idle.enabled {
             return deadline;
         }

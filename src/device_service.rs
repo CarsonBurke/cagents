@@ -6,6 +6,7 @@ use std::path::PathBuf;
 pub const MAX_TEXT_BYTES: u64 = 512 * 1024;
 /// Leave room for the response envelope without increasing the IPC frame cap.
 pub const MAX_DEVICE_IMAGE_BYTES: usize = crate::terminal::ipc::MAX_FRAME_BYTES - 4096;
+pub mod file_download;
 pub mod file_upload;
 pub mod image_upload;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -126,6 +127,11 @@ pub enum Operation {
     /// from the computer displaying it, kept in this device's upload store
     /// once whole. Appended wire tag.
     StageFilePart(file_upload::FilePart),
+    /// One part of a file on this device that a device window opens in the
+    /// computer displaying it, answered with [`Reply::FilePart`] from a
+    /// snapshot the first part takes. Appended wire tag, since
+    /// [`crate::terminal_ipc::FILE_DOWNLOAD_PROTOCOL`].
+    ReadFilePart(file_download::PartRequest),
 }
 /// Removing a project preserves independently owned sessions. Deleting a
 /// checkout closes all sessions inside the directory that is going away.
@@ -327,6 +333,8 @@ pub enum Reply {
         received: u64,
         attachment: Option<crate::chat::Attachment>,
     },
+    /// The answer to [`Operation::ReadFilePart`]. Appended wire tag.
+    FilePart(file_download::Part),
 }
 
 /// Daemon-resolved directories used for workspace navigation. No displaying
@@ -510,6 +518,7 @@ pub fn execute(operation: Operation) -> Result<Reply, String> {
             Err("An image part needs the connection sending it.".into())
         }
         Operation::StageFilePart(_) => Err("A file part needs the connection sending it.".into()),
+        Operation::ReadFilePart(_) => Err("A file part needs the connection it is sent on.".into()),
         Operation::ReadImageAsset { reference } => {
             crate::chat::attachment_assets::read(&reference, MAX_DEVICE_IMAGE_BYTES)
                 .map(Reply::Image)

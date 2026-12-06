@@ -490,6 +490,11 @@ pub const PROTOCOL_VERSION: u16 = 279;
 /// The first protocol whose daemon answers the workspace metadata `Sequence`
 /// query. A client asks an older daemon for the whole model instead.
 pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
+/// The first protocol whose daemon answers the `ReadFilePart` device
+/// operation with `FilePart`, which carry a file on the device to a device
+/// window that opens it in its own computer's app. A window asks an older
+/// device nothing, and says to update it.
+pub const FILE_DOWNLOAD_PROTOCOL: u16 = PROTOCOL_VERSION;
 pub const CANDIDATES_PROTOCOL: u16 = 272;
 /// The first protocol whose daemon moves a pane to another project's channel,
 /// and places an agent in one, keeping it at work in its own checkout. A CLI
