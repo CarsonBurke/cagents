@@ -1146,25 +1146,21 @@ fn resolve_source(
             "Wait for the fresh agent to be idle before switching; an unsaved in-flight exchange will not be discarded.",
         ));
     }
-    let public_id = match &reported {
-        Some(report) if report.saved => Some(report.id.clone()),
-        Some(_) => {
-            return Err(retryable_unavailable(
-                "The active conversation has not been saved yet. Retry once the provider has saved it.",
-            ));
-        }
-        None => crate::agent::observe::exact_session(&process).map_err(retryable_unavailable)?,
+    let observed_id = if let Some(report) = &reported {
+        report.saved.then(|| report.id.clone())
+    } else {
+        crate::agent::observe::exact_session(&process)
+            .map_err(retryable_unavailable)?
+            .or_else(|| {
+                // A shared-server TUI can switch threads without changing argv
+                // or PID. Codex requires confirmed shared-thread selection.
+                if provider == Provider::Codex {
+                    return None;
+                }
+                let recipe = hint.as_deref().and_then(recipe_from_hint)?;
+                provider.resume_id(&recipe.arguments).map(str::to_owned)
+            })
     };
-    let observed_id = public_id.or_else(|| {
-        // A shared-server TUI can switch threads without changing argv or PID.
-        // Even an original `resume ID` is only a preview suggestion, not current
-        // authority. Codex activation requires confirmed shared-thread selection.
-        if provider == Provider::Codex {
-            return None;
-        }
-        let recipe = hint.as_deref().and_then(recipe_from_hint)?;
-        provider.resume_id(&recipe.arguments).map(str::to_owned)
-    });
     if observed_id
         .as_deref()
         .zip(selected)

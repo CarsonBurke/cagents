@@ -141,9 +141,10 @@ impl Report {
             let advanced = record.id.is_some()
                 && record.id != self.receipt_session
                 && (self.receipt_session.is_some() || ended);
-            if !record.interactive
-                || (!matches_report && (advanced || self.receipt_session.is_none()))
-            {
+            if !record.interactive || !matches_report {
+                // A return to the baseline can be a real switch with a missed
+                // hook. If we cannot prove which source is current, neither
+                // one can authorize recovery.
                 session.saved = false;
             }
             if (advanced || (matches_report && !forked))
@@ -497,13 +498,18 @@ mod tests {
                 .set_modified(sent_at + std::time::Duration::from_secs(1))
                 .unwrap();
         };
-        // A status-only rewrite of the previously seen ID cannot invalidate
-        // a hook report. A changed ID, even without a saved file, can.
+        // A conflicting receipt can be a status-only rewrite of the old
+        // ID. It can also be a missed switch back after confirming the new
+        // ID. In either case, recovery needs fresh authority.
         write_receipt(OLD);
+        assert_eq!(observe(Some(session())), None);
+        write_receipt(NEW);
         assert_eq!(
             Provider::Claude.resume_id(&observe(Some(session())).unwrap().arguments),
             Some(NEW)
         );
+        write_receipt(OLD);
+        assert_eq!(observe(Some(session())), None);
         write_receipt("a1b2c3d4-3333-4111-8111-123456789abc");
         assert_eq!(observe(Some(session())), None);
 
