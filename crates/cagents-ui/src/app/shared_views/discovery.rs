@@ -1600,7 +1600,7 @@ mod tests {
         let mut transfers = views
             .requested_transfers
             .values()
-            .copied()
+            .map(|transfer| (transfer.card, transfer.created_channel))
             .collect::<Vec<_>>();
         transfers.sort();
         let mut source_bases = views
