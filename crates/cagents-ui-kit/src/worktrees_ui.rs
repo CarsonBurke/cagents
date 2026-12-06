@@ -9,7 +9,7 @@
 //! pane shows this view; [`State::refresh`] keeps the list of rows between
 //! projects changing, so a frame builds only the rows it shows.
 use std::{
-    collections::HashMap,
+    collections::{HashMap, hash_map},
     hash::{Hash, Hasher},
 };
 
@@ -116,17 +116,13 @@ pub struct Agent {
     pub position: usize,
 }
 
-/// The channel holding a pane, as the sidebar lists it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The channel holding a pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AgentChannel {
     pub id: ChannelId,
-    pub title: String,
     /// The rank the registry gave the channel when it was created: a newer
     /// channel's is larger.
     pub ordinal: u32,
-    /// Whether the title is only the stand-in given a conversation whose
-    /// first prompt had nothing to name it by, such as "Conversation".
-    pub placeholder: bool,
 }
 
 /// The open panes working in each checkout, by project and worktree.
@@ -150,14 +146,15 @@ fn disclosure_id(row: (ProjectId, WorktreeId)) -> widget::Id {
     widget::Id::new(format!("worktrees.{:016x}.sessions", hasher.finish()))
 }
 
-/// What a checkout lists: a channel's panes in it, as the sidebar lists that
-/// channel, or a pane of no channel.
+/// What a checkout lists: the panes of a channel in it whose tabs read the
+/// same, such as a chat and the one continuing it under the channel's name,
+/// or a pane of its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Session {
     /// The pane pressing it goes to: the one that most needs the user, then
     /// the one they were last in.
     lead: CardId,
-    /// The channel's name, as the sidebar shows it, or the pane's title.
+    /// The title its panes' tabs show.
     title: String,
     provider: Option<Provider>,
     state: AgentState,
@@ -171,51 +168,38 @@ fn agent_order(agent: &Agent) -> impl Ord {
     (
         agent.state.rank(),
         agent.last_used.unwrap_or(usize::MAX),
-        std::cmp::Reverse(agent.channel.as_ref().map(|channel| channel.ordinal)),
+        std::cmp::Reverse(agent.channel.map(|channel| channel.ordinal)),
         agent.position,
         agent.card,
     )
 }
 
-/// A checkout's panes as the sessions it lists, in the order it lists them:
-/// a channel's panes in it are one session, as they are one row of the
-/// sidebar, led by the pane of it that sorts first.
+/// A checkout's panes as the sessions it lists, in the order it lists them.
+/// A channel's panes whose tabs read the same are one session, led by the
+/// one of them that sorts first: a chat opened to go on with a channel takes
+/// the channel's name, as the first one did, and is not listed twice. A pane
+/// with a title of its own is listed under it, so a session reads as the tab
+/// it goes to.
 fn sessions(agents: &[Agent]) -> Vec<Session> {
     let mut sorted: Vec<&Agent> = agents.iter().collect();
     sorted.sort_by_cached_key(|agent| agent_order(agent));
     let mut sessions: Vec<Session> = Vec::new();
-    let mut channels: HashMap<ChannelId, usize> = HashMap::new();
+    let mut alike: HashMap<(ChannelId, &str), usize> = HashMap::new();
     for agent in sorted {
-        if let Some(channel) = &agent.channel {
-            if let Some(&index) = channels.get(&channel.id) {
-                let session = &mut sessions[index];
-                session.panes += 1;
-                // Several panes are one session, named as the sidebar names
-                // their channel, unless it has only a stand-in for a name,
-                // which a pane's own title betters.
-                let named = channel.title.trim();
-                if !named.is_empty() && !channel.placeholder {
-                    if session.title != named {
-                        named.clone_into(&mut session.title);
-                    }
-                } else if (session.title.is_empty() || session.title == named)
-                    && !agent.title.is_empty()
-                {
-                    session.title.clone_from(&agent.title);
+        if let Some(channel) = agent.channel {
+            match alike.entry((channel.id, agent.title.as_str())) {
+                hash_map::Entry::Occupied(index) => {
+                    sessions[*index.get()].panes += 1;
+                    continue;
                 }
-                continue;
+                hash_map::Entry::Vacant(slot) => {
+                    slot.insert(sessions.len());
+                }
             }
-            channels.insert(channel.id, sessions.len());
         }
-        // A lone pane reads as its tab does, which already names a pane with
-        // only the provider's default title after its channel.
-        let title = match &agent.channel {
-            Some(channel) if agent.title.is_empty() => channel.title.trim(),
-            _ => agent.title.as_str(),
-        };
         sessions.push(Session {
             lead: agent.card,
-            title: title.to_owned(),
+            title: agent.title.clone(),
             provider: agent.provider,
             state: agent.state,
             panes: 1,
@@ -442,14 +426,9 @@ impl State {
         }
     }
 
-    /// Renames the listed panes and channels whose titles changed since they
-    /// were listed, without deriving who works where again. `channel` gives
-    /// a channel's title and whether it is only a stand-in.
-    pub fn retitle(
-        &mut self,
-        mut title: impl FnMut(CardId) -> Option<String>,
-        mut channel: impl FnMut(ChannelId) -> Option<(String, bool)>,
-    ) {
+    /// Renames the listed panes whose titles changed since they were
+    /// listed, without deriving who works where again.
+    pub fn retitle(&mut self, mut title: impl FnMut(CardId) -> Option<String>) {
         for (row, agents) in &mut self.agents {
             let mut renamed = false;
             for agent in agents.iter_mut() {
@@ -457,14 +436,6 @@ impl State {
                     && title != agent.title
                 {
                     agent.title = title;
-                    renamed = true;
-                }
-                if let Some(listed) = agent.channel.as_mut()
-                    && let Some((title, placeholder)) = channel(listed.id)
-                    && (title != listed.title || placeholder != listed.placeholder)
-                {
-                    listed.title = title;
-                    listed.placeholder = placeholder;
                     renamed = true;
                 }
             }
@@ -1658,10 +1629,13 @@ impl<'a> View<'a> {
             chips.push(self.disclosure(row, format!("{} more", hidden.len()), name, true));
         }
         Some(
+            // Set apart more across than down, so a session's pane count
+            // reads as its own and not as the start of the next.
             widget::row::with_children(chips)
-                .spacing(space::XXS)
+                .spacing(space::M)
                 .align_y(Alignment::Center)
                 .wrap()
+                .vertical_spacing(space::XXS)
                 .into(),
         )
     }
@@ -2300,17 +2274,15 @@ mod tests {
         sessions.iter().map(|s| s.title.as_str()).collect()
     }
 
-    fn channel(title: &str, ordinal: u32) -> AgentChannel {
+    fn channel(ordinal: u32) -> AgentChannel {
         AgentChannel {
             id: ChannelId::new(),
-            title: title.into(),
             ordinal,
-            placeholder: false,
         }
     }
 
-    fn in_channel(mut agent: Agent, channel: &AgentChannel) -> Agent {
-        agent.channel = Some(channel.clone());
+    fn in_channel(mut agent: Agent, channel: AgentChannel) -> Agent {
+        agent.channel = Some(channel);
         agent
     }
 
@@ -2324,13 +2296,13 @@ mod tests {
         let mut just_used = pane("just used", AgentState::Idle, 1);
         just_used.last_used = Some(0);
         let agents = vec![
-            in_channel(pane("", AgentState::Idle, 2), &channel("old", 1)),
+            in_channel(pane("old", AgentState::Idle, 2), channel(1)),
             used,
             pane("shell", AgentState::Shell, 9),
             pane("working", AgentState::Working, 3),
             just_used,
             pane("tab", AgentState::Idle, 7),
-            in_channel(pane("", AgentState::Idle, 8), &channel("new", 5)),
+            in_channel(pane("new", AgentState::Idle, 8), channel(5)),
             pane("asks", AgentState::Waiting(AttentionState::Approval), 4),
             pane("starting", AgentState::Starting, 5),
         ];
@@ -2358,92 +2330,56 @@ mod tests {
         );
     }
 
-    /// A channel's panes are one session named as the sidebar names the
-    /// channel, so a chat that borrows its channel's title is not listed
-    /// twice; the session goes to the pane that most needs the user.
+    /// A channel's panes whose tabs read the same are one session, so a chat
+    /// that goes on with a channel under its name is not listed twice; the
+    /// session goes to the one that most needs the user. A pane titled apart
+    /// from the rest of its channel is listed under its own title, as its tab
+    /// reads.
     #[test]
-    fn a_channels_panes_in_a_checkout_are_one_session() {
-        let channel = channel("Fix the login race…", 0);
-        let mut first = pane("Fix the login race…", AgentState::Idle, 0);
-        first.channel = Some(channel.clone());
-        let mut second = pane("Fix the login race…", AgentState::Working, 1);
-        second.channel = Some(channel.clone());
-        let mut untitled = pane("Claude chat", AgentState::Idle, 2);
-        untitled.channel = Some(AgentChannel {
-            id: ChannelId::new(),
-            title: String::new(),
-            ordinal: 0,
-            placeholder: false,
-        });
-        let alone = pane("Fix the login race…", AgentState::Idle, 3);
-        let listed = sessions(&[first, second.clone(), untitled, alone.clone()]);
+    fn a_channels_panes_that_read_the_same_are_one_session() {
+        let login = channel(0);
+        let first = in_channel(pane("Fix the login race", AgentState::Idle, 0), login);
+        let second = in_channel(pane("Fix the login race", AgentState::Working, 1), login);
+        let apart = in_channel(pane("Review the retry budget", AgentState::Idle, 2), login);
+        let elsewhere = in_channel(pane("Fix the login race", AgentState::Idle, 3), channel(0));
+        let alone = pane("Fix the login race", AgentState::Idle, 4);
+        let listed = sessions(&[
+            first,
+            second.clone(),
+            apart.clone(),
+            elsewhere,
+            alone.clone(),
+        ]);
         assert_eq!(
             titles(&listed),
-            ["Fix the login race…", "Claude chat", "Fix the login race…"]
+            [
+                "Fix the login race",
+                "Review the retry budget",
+                "Fix the login race",
+                "Fix the login race"
+            ]
         );
         assert_eq!((listed[0].lead, listed[0].panes), (second.card, 2));
         assert_eq!(listed[0].state, AgentState::Working);
-        assert_eq!((listed[2].lead, listed[2].panes), (alone.card, 1));
+        assert_eq!((listed[1].lead, listed[1].panes), (apart.card, 1));
+        assert_eq!((listed[3].lead, listed[3].panes), (alone.card, 1));
     }
 
-    /// A channel named only by a stand-in such as "Conversation" is named by
-    /// a pane of it that has a title of its own, and otherwise keeps it.
+    /// A pane renamed in a projection that moved only titles is listed under
+    /// its new name, apart from the panes that still read as it did.
     #[test]
-    fn a_placeholder_channel_is_named_by_its_panes_own_title() {
-        let mut stand_in = channel("Conversation", 0);
-        stand_in.placeholder = true;
-        let borrowed = in_channel(pane("Conversation", AgentState::Idle, 0), &stand_in);
-        let titled = in_channel(
-            pane("Review the retry budget", AgentState::Idle, 1),
-            &stand_in,
-        );
-        assert_eq!(
-            titles(&sessions(&[borrowed.clone(), titled])),
-            ["Review the retry budget"]
-        );
-        assert_eq!(titles(&sessions(&[borrowed])), ["Conversation"]);
-    }
-
-    /// A channel renamed in a projection that moved only titles is renamed
-    /// where it is listed.
-    #[test]
-    fn a_renamed_channel_is_renamed_where_it_is_listed() {
-        let listed = channel("Untitled", 0);
+    fn a_renamed_pane_is_listed_under_its_new_name() {
+        let listed = channel(0);
+        let first = in_channel(pane("Conversation", AgentState::Idle, 0), listed);
+        let second = in_channel(pane("Conversation", AgentState::Idle, 1), listed);
         let row = (ProjectId::new(), WorktreeId::new());
         let mut state = State::default();
-        state.set_agents(Agents::from([(
-            row,
-            vec![
-                in_channel(pane("Claude chat", AgentState::Idle, 0), &listed),
-                in_channel(pane("Claude chat", AgentState::Idle, 1), &listed),
-            ],
-        )]));
-        assert_eq!(titles(&state.sessions[&row]), ["Untitled"]);
-        state.retitle(
-            |_| None,
-            |channel| (channel == listed.id).then(|| ("Fix the flaky test".into(), false)),
-        );
-        assert_eq!(titles(&state.sessions[&row]), ["Fix the flaky test"]);
-    }
-
-    /// A channel's only pane in a checkout is listed under the title its tab
-    /// shows, so the session it goes to reads the same, even when the pane
-    /// was named apart from its channel.
-    #[test]
-    fn a_lone_pane_is_listed_as_its_tab_reads() {
-        let listed = channel("Add faceted search to the catalog page", 0);
-        let lone = in_channel(
-            pane("Timestamps drift after the DST change", AgentState::Idle, 0),
-            &listed,
-        );
+        state.set_agents(Agents::from([(row, vec![first, second.clone()])]));
+        assert_eq!(titles(&state.sessions[&row]), ["Conversation"]);
+        state.retitle(|card| (card == second.card).then(|| "Fix the flaky test".into()));
         assert_eq!(
-            titles(&sessions(&[lone.clone()])),
-            ["Timestamps drift after the DST change"]
-        );
-        let other = in_channel(pane("Claude chat", AgentState::Idle, 1), &listed);
-        assert_eq!(
-            titles(&sessions(&[lone, other])),
-            ["Add faceted search to the catalog page"]
+            titles(&state.sessions[&row]),
+            ["Conversation", "Fix the flaky test"]
         );
     }
 
@@ -2540,10 +2476,7 @@ mod tests {
                 position: 0,
             }],
         )]));
-        state.retitle(
-            |listed| (listed == card).then(|| "Fix the flaky test".to_owned()),
-            |_| None,
-        );
+        state.retitle(|listed| (listed == card).then(|| "Fix the flaky test".to_owned()));
         assert_eq!(state.agents()[&row][0].title, "Fix the flaky test");
     }
 

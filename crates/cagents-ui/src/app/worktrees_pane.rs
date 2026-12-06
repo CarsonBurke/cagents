@@ -3,7 +3,7 @@
 //! the sidebar's own handlers.
 use super::worktree_ui::{ResolveRoot, card_directory};
 use super::*;
-use crate::model::{ChannelId, ProjectId, WorktreeId};
+use crate::model::{ProjectId, WorktreeId};
 use crate::worktrees_ui::{Action, Agent, AgentChannel, AgentState, Agents, Effect};
 
 impl Cagents {
@@ -100,53 +100,12 @@ impl Cagents {
         if !self.worktrees_pane_open() {
             return;
         }
-        let channels = self.worktree_channels();
         let mut state = std::mem::take(&mut self.worktrees_ui);
-        state.retitle(
-            |card| {
-                self.card_state(card)
-                    .map(|card| self.card_display_title(card).to_owned())
-            },
-            |channel| {
-                channels
-                    .get(&channel)
-                    .map(|listed| (listed.title.clone(), listed.placeholder))
-            },
-        );
+        state.retitle(|card| {
+            self.card_state(card)
+                .map(|card| self.card_display_title(card).to_owned())
+        });
         self.worktrees_ui = state;
-    }
-
-    /// Every channel as the view names it: by the title the sidebar shows,
-    /// with whether that title is only a stand-in.
-    fn worktree_channels(&self) -> HashMap<ChannelId, AgentChannel> {
-        let titles = self
-            .sidebar_model
-            .projects
-            .iter()
-            .flat_map(|project| &project.channels)
-            .map(|channel| (channel.id, channel.title.as_str()))
-            .collect::<HashMap<_, _>>();
-        self.durable
-            .channels
-            .iter()
-            .map(|channel| {
-                let title = titles
-                    .get(&channel.id)
-                    .copied()
-                    .unwrap_or(channel.title.as_str());
-                let placeholder = channel.title_source != crate::model::ChannelTitleSource::Manual
-                    && crate::chat::PLACEHOLDER_TITLES.contains(&title);
-                (
-                    channel.id,
-                    AgentChannel {
-                        id: channel.id,
-                        title: title.to_owned(),
-                        ordinal: channel.ordinal,
-                        placeholder,
-                    },
-                )
-            })
-            .collect()
     }
 
     /// Every open chat and terminal, under each checkout row its directory is
@@ -162,7 +121,20 @@ impl Cagents {
                 channels.entry(*card).or_insert(channel.id);
             }
         }
-        let listed = self.worktree_channels();
+        let listed = self
+            .durable
+            .channels
+            .iter()
+            .map(|channel| {
+                (
+                    channel.id,
+                    AgentChannel {
+                        id: channel.id,
+                        ordinal: channel.ordinal,
+                    },
+                )
+            })
+            .collect::<HashMap<_, _>>();
         let last_used = self
             .tab_history
             .recent()
@@ -240,7 +212,7 @@ impl Cagents {
                 channel: channels
                     .get(&card.id)
                     .and_then(|channel| listed.get(channel))
-                    .cloned(),
+                    .copied(),
                 last_used: last_used.get(&card.id).copied(),
                 position,
             };
@@ -255,7 +227,7 @@ impl Cagents {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::ProjectChannel;
+    use crate::model::{ChannelId, ProjectChannel};
     use crate::repository::RepositoryId;
     use crate::sidebar::{SidebarProject, SidebarWorktree};
 
@@ -348,10 +320,7 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].card, shell);
         assert_eq!(listed[0].state, AgentState::Shell);
-        assert_eq!(
-            listed[0].channel.as_ref().map(|c| (c.id, c.title.as_str())),
-            Some((channel, "release"))
-        );
+        assert_eq!(listed[0].channel.map(|filed| filed.id), Some(channel));
         assert!(!agents.contains_key(&(project, main)));
 
         // A pane scoped to a checkout lists there, as the sidebar files it,

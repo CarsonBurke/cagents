@@ -5382,10 +5382,6 @@ pub enum ToolSettlementDetail {
     },
 }
 
-/// The titles [`OpeningTitle`] gives a conversation whose first prompt had
-/// nothing to name it by, until a later one does.
-pub const PLACEHOLDER_TITLES: [&str; 2] = ["Conversation", "Image conversation"];
-
 #[cfg(feature = "host")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 /// A provider-independent title inferred from user content on the daemon.
@@ -5399,8 +5395,8 @@ pub enum OpeningTitle {
 impl OpeningTitle {
     pub fn text(&self) -> &str {
         match self {
-            Self::Conversation => PLACEHOLDER_TITLES[0],
-            Self::Image => PLACEHOLDER_TITLES[1],
+            Self::Conversation => "Conversation",
+            Self::Image => "Image conversation",
             Self::Prompt(title) => title,
         }
     }
