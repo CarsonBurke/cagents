@@ -2304,13 +2304,16 @@ impl Cagents {
         cosmic::task::future(async move {
             use crate::device_service::{self, Operation, Reply};
             let reply = tokio::task::spawn_blocking(move || {
-                device_service::request_read(Operation::Discover { path: destination })
+                device_service::request_read(Operation::ProjectNavigation {
+                    repository: destination,
+                    kind: crate::model::ProjectKind::Folder,
+                })
             })
             .await
             .map_err(|error| error.to_string())
             .and_then(|reply| reply.map_err(|error| error.to_string()));
             let result = reply.and_then(|reply| match reply {
-                Reply::Project { path, .. } => Ok(path),
+                Reply::ProjectNavigation(navigation) => Ok(navigation.repository),
                 _ => Err("Unexpected device response".into()),
             });
             Message::ResumeConversation(Action::KeptDraftDirectory(attempt, result))
