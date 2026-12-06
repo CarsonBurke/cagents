@@ -1983,6 +1983,24 @@ mod tests {
         }
     }
 
+    fn published_pid(path: &std::path::Path) -> Option<libc::pid_t> {
+        let text = fs::read_to_string(path).ok()?;
+        let pid = text.strip_suffix('\n')?.parse().ok()?;
+        (pid > 0).then_some(pid)
+    }
+
+    #[test]
+    fn job_pid_is_ready_only_after_the_shell_finishes_its_line() {
+        use std::io::Write;
+
+        let mut record = tempfile::NamedTempFile::new().unwrap();
+        assert_eq!(published_pid(record.path()), None);
+        write!(record, "42").unwrap();
+        assert_eq!(published_pid(record.path()), None);
+        writeln!(record).unwrap();
+        assert_eq!(published_pid(record.path()), Some(42));
+    }
+
     #[test]
     fn a_real_holder_tree_stops_its_family_and_leaves_an_earlier_escape() {
         use std::os::unix::process::CommandExt;
@@ -1995,7 +2013,6 @@ mod tests {
             (sleep 302 & echo $! > "$DIR/orphan")
             setsid sleep 303 & echo $! > "$DIR/detached"
             setsid -f /bin/sh -c 'echo $$ > "$DIR/escaped"; exec sleep 304'
-            : > "$DIR/ready"
             exec sleep 600
         "#;
         let mut holder = std::process::Command::new("/bin/sh");
@@ -2013,21 +2030,20 @@ mod tests {
         let holder = holder.spawn().unwrap();
         let holder_pid = holder.id() as libc::pid_t;
         let mut started = Started(Vec::new(), holder);
-        let read = |name: &str| -> libc::pid_t {
-            fs::read_to_string(directory.path().join(name))
-                .unwrap()
-                .trim()
-                .parse()
-                .unwrap()
-        };
+        let mut jobs = ["root", "orphan", "detached", "escaped"]
+            .map(|name| (directory.path().join(name), None));
         wait_for("the root's jobs", || {
-            directory.path().join("ready").exists() && directory.path().join("escaped").exists()
+            for (path, job) in &mut jobs {
+                if job.is_none()
+                    && let Some(pid) = published_pid(path)
+                {
+                    started.0.push(PinnedProcess::open(pid as u32).unwrap());
+                    *job = Some(pid);
+                }
+            }
+            jobs.iter().all(|(_, job)| job.is_some())
         });
-        let [root_pid, orphan, detached, escaped] =
-            ["root", "orphan", "detached", "escaped"].map(read);
-        for pid in [root_pid, orphan, detached, escaped] {
-            started.0.push(PinnedProcess::open(pid as u32).unwrap());
-        }
+        let [root_pid, orphan, detached, escaped] = jobs.map(|(_, job)| job.unwrap());
         wait_for("the holder to adopt the orphans", || {
             [orphan, escaped]
                 .iter()
