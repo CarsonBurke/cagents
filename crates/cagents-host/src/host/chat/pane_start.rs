@@ -1957,7 +1957,22 @@ for line in sys.stdin:
                         .unwrap(),
                 );
             }
-            let prepared = prepare_omp_resume(&fixture.host, &stopped).unwrap();
+            let ServerResponse::ChatResumePrepared { session: prepared } = super::super::process(
+                &fixture.host,
+                2,
+                ClientRequest::ChatPreparePaneResume {
+                    origin: Box::new(crate::terminal_ipc::PaneResumeOrigin {
+                        registry: fixture.request.registry,
+                        card: fixture.request.card,
+                        source: stopped.clone(),
+                    }),
+                    source: stopped.clone(),
+                    with_queue: false,
+                },
+            )
+            .unwrap() else {
+                panic!("the current pane should prepare its saved conversation");
+            };
             let fresh = stopped.fresh_start().unwrap();
             assert_eq!(fresh.id, stopped.id);
             let edit = update(&fixture, &stopped, &fresh);
