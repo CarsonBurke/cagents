@@ -190,24 +190,27 @@ fn sessions(agents: &[Agent]) -> Vec<Session> {
             if let Some(&index) = channels.get(&channel.id) {
                 let session = &mut sessions[index];
                 session.panes += 1;
-                // A channel named only by a stand-in is better named by a
-                // pane of it that has a title of its own.
-                if channel.placeholder && session.title == channel.title.trim() {
+                // Several panes are one session, named as the sidebar names
+                // their channel, unless it has only a stand-in for a name,
+                // which a pane's own title betters.
+                let named = channel.title.trim();
+                if !named.is_empty() && !channel.placeholder {
+                    if session.title != named {
+                        named.clone_into(&mut session.title);
+                    }
+                } else if (session.title.is_empty() || session.title == named)
+                    && !agent.title.is_empty()
+                {
                     session.title.clone_from(&agent.title);
                 }
                 continue;
             }
             channels.insert(channel.id, sessions.len());
         }
-        // Named as the sidebar names the channel, unless the channel has no
-        // name, or only a stand-in the pane's own title betters.
+        // A lone pane reads as its tab does, which already names a pane with
+        // only the provider's default title after its channel.
         let title = match &agent.channel {
-            Some(channel)
-                if !channel.title.trim().is_empty()
-                    && !(channel.placeholder && !agent.title.is_empty()) =>
-            {
-                channel.title.trim()
-            }
+            Some(channel) if agent.title.is_empty() => channel.title.trim(),
             _ => agent.title.as_str(),
         };
         sessions.push(Session {
@@ -2405,22 +2408,43 @@ mod tests {
     /// where it is listed.
     #[test]
     fn a_renamed_channel_is_renamed_where_it_is_listed() {
-        let listed = channel("", 0);
+        let listed = channel("Untitled", 0);
         let row = (ProjectId::new(), WorktreeId::new());
         let mut state = State::default();
         state.set_agents(Agents::from([(
             row,
-            vec![in_channel(
-                pane("Claude chat", AgentState::Idle, 0),
-                &listed,
-            )],
+            vec![
+                in_channel(pane("Claude chat", AgentState::Idle, 0), &listed),
+                in_channel(pane("Claude chat", AgentState::Idle, 1), &listed),
+            ],
         )]));
-        assert_eq!(titles(&state.sessions[&row]), ["Claude chat"]);
+        assert_eq!(titles(&state.sessions[&row]), ["Untitled"]);
         state.retitle(
             |_| None,
             |channel| (channel == listed.id).then(|| ("Fix the flaky test".into(), false)),
         );
         assert_eq!(titles(&state.sessions[&row]), ["Fix the flaky test"]);
+    }
+
+    /// A channel's only pane in a checkout is listed under the title its tab
+    /// shows, so the session it goes to reads the same, even when the pane
+    /// was named apart from its channel.
+    #[test]
+    fn a_lone_pane_is_listed_as_its_tab_reads() {
+        let listed = channel("Add faceted search to the catalog page", 0);
+        let lone = in_channel(
+            pane("Timestamps drift after the DST change", AgentState::Idle, 0),
+            &listed,
+        );
+        assert_eq!(
+            titles(&sessions(&[lone.clone()])),
+            ["Timestamps drift after the DST change"]
+        );
+        let other = in_channel(pane("Claude chat", AgentState::Idle, 1), &listed);
+        assert_eq!(
+            titles(&sessions(&[lone, other])),
+            ["Add faceted search to the catalog page"]
+        );
     }
 
     /// A checkout lists a few sessions, or every active one up to a bound,
