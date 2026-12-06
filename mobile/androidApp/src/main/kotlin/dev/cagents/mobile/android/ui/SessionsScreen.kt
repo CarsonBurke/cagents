@@ -132,7 +132,7 @@ fun SessionsScreen(
                 sessions == null -> Box(Modifier.fillMaxSize().padding(padding), Alignment.Center) {
                     // Only while nothing has gone wrong yet; after a failure the banner says why and what to do.
                     val connection = remote.connection
-                    if (connection == ConnectionState.Connected ||
+                    if (connection == ConnectionState.Connected || connection == ConnectionState.Unresponsive ||
                         (connection is ConnectionState.Connecting && connection.lastFailure == null)
                     ) {
                         CircularProgressIndicator()

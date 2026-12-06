@@ -182,5 +182,13 @@ class BridgeSession(
         waiting.forEach { it.completeExceptionally(ConnectionLost(reason)) }
     }
 
-    fun close() = channel.close()
+    /** Whether [close] has been called: nothing read from here on is this connection's to act on. */
+    @kotlin.concurrent.Volatile
+    var isClosed: Boolean = false
+        private set
+
+    fun close() {
+        isClosed = true
+        channel.close()
+    }
 }

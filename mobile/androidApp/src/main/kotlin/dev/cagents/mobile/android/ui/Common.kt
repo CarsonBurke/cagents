@@ -32,6 +32,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -74,54 +75,80 @@ fun ConnectionBanner(
     onReviewHostKey: () -> Unit,
 ) {
     val outOfDate = hasData && !live && connection !is ConnectionState.NeedsAction
-    AnimatedVisibility(
-        visible = outOfDate || (connection != ConnectionState.Connected && connection != ConnectionState.Unresponsive),
-        enter = expandVertically(),
-        exit = shrinkVertically(),
-    ) {
-        if (outOfDate) {
-            OutOfDateBanner(connection, lastHeard, computer, onRetry, onSettings)
-        } else when (connection) {
-            ConnectionState.Connected, ConnectionState.Unresponsive -> Unit
-            // A failed attempt and the next one share one layout, so the banner
-            // doesn't jump as it moves between them every few seconds.
-            is ConnectionState.Connecting -> when {
-                connection.lastFailure != null ->
-                    Banner(
-                        icon = null,
-                        text = "${connection.lastFailure} Trying again…",
-                        progress = true,
-                        actions = listOf("Settings" to onSettings),
-                        actionsBelow = true,
-                    )
-                else -> Banner(icon = null, text = "Connecting…", progress = true)
-            }
-            ConnectionState.Offline ->
-                Banner(Icons.Outlined.CloudOff, "Offline", actions = listOf("Connect" to onRetry))
-            is ConnectionState.Retrying ->
-                Banner(
-                    Icons.Outlined.CloudOff,
-                    "${connection.message} Trying again…",
-                    // Settings stays at the right edge, where the attempt shows it too.
-                    actions = listOf("Retry now" to onRetry, "Settings" to onSettings),
-                    actionsBelow = true,
-                )
-            is ConnectionState.NeedsAction -> when (val failure = connection.failure) {
-                is ConnectFailure.UnknownHostKey, is ConnectFailure.HostKeyChanged ->
-                    Banner(Icons.Outlined.Key, failure.message.orEmpty(), actions = listOf("Review" to onReviewHostKey))
-                is ConnectFailure.Unauthorized ->
-                    Banner(Icons.Outlined.Key, failure.message.orEmpty(), actions = listOf("Settings" to onSettings))
-                else ->
-                    Banner(
-                        Icons.Outlined.Error,
-                        failure.message.orEmpty(),
-                        actions = listOf("Settings" to onSettings),
-                        error = true,
-                    )
-            }
+    // Connected and catching up is usually over in a moment, as on coming
+    // back to the app: only said once it takes a while.
+    val catchingUp = outOfDate && connection == ConnectionState.Connected
+    var waited by remember { mutableStateOf(false) }
+    LaunchedEffect(catchingUp) {
+        waited = false
+        if (catchingUp) {
+            delay(CATCH_UP_GRACE)
+            waited = true
+        }
+    }
+    val showOutOfDate = outOfDate && (!catchingUp || waited)
+    val visible = showOutOfDate || (!outOfDate && connection != ConnectionState.Connected && connection != ConnectionState.Unresponsive)
+    // What it said last, so it shrinks away with its text rather than empty.
+    val current = BannerContent(showOutOfDate, connection, lastHeard)
+    var last by remember { mutableStateOf(current) }
+    SideEffect { if (visible) last = current }
+    val shown = if (visible) current else last
+    AnimatedVisibility(visible = visible, enter = expandVertically(), exit = shrinkVertically()) {
+        if (shown.outOfDate) {
+            OutOfDateBanner(shown.connection, shown.lastHeard, computer, onRetry, onSettings)
+        } else {
+            StateBanner(shown.connection, onRetry, onSettings, onReviewHostKey)
         }
     }
 }
+
+/** What the connection is doing, while there is nothing older on screen to date. */
+@Composable
+private fun StateBanner(connection: ConnectionState, onRetry: () -> Unit, onSettings: () -> Unit, onReviewHostKey: () -> Unit) {
+    when (connection) {
+        ConnectionState.Connected, ConnectionState.Unresponsive -> Unit
+        // A failed attempt and the next one share one layout, so the banner
+        // doesn't jump as it moves between them every few seconds.
+        is ConnectionState.Connecting -> when {
+            connection.lastFailure != null ->
+                Banner(
+                    icon = null,
+                    text = "${connection.lastFailure} Trying again…",
+                    progress = true,
+                    actions = listOf("Settings" to onSettings),
+                    actionsBelow = true,
+                )
+            else -> Banner(icon = null, text = "Connecting…", progress = true)
+        }
+        ConnectionState.Offline ->
+            Banner(Icons.Outlined.CloudOff, "Offline", actions = listOf("Connect" to onRetry))
+        is ConnectionState.Retrying ->
+            Banner(
+                Icons.Outlined.CloudOff,
+                "${connection.message} Trying again…",
+                // Settings stays at the right edge, where the attempt shows it too.
+                actions = listOf("Retry now" to onRetry, "Settings" to onSettings),
+                actionsBelow = true,
+            )
+        is ConnectionState.NeedsAction -> when (val failure = connection.failure) {
+            is ConnectFailure.UnknownHostKey, is ConnectFailure.HostKeyChanged ->
+                Banner(Icons.Outlined.Key, failure.message.orEmpty(), actions = listOf("Review" to onReviewHostKey))
+            is ConnectFailure.Unauthorized ->
+                Banner(Icons.Outlined.Key, failure.message.orEmpty(), actions = listOf("Settings" to onSettings))
+            else ->
+                Banner(
+                    Icons.Outlined.Error,
+                    failure.message.orEmpty(),
+                    actions = listOf("Settings" to onSettings),
+                    error = true,
+                )
+        }
+    }
+}
+
+private data class BannerContent(val outOfDate: Boolean, val connection: ConnectionState, val lastHeard: TimeMark?)
+
+private val CATCH_UP_GRACE = 1.5.seconds
 
 /**
  * What the screen shows is from before the connection went: which computer
@@ -141,13 +168,16 @@ private fun OutOfDateBanner(
         is ConnectionState.Retrying -> connection.message
         else -> null
     }
+    var details by remember { mutableStateOf(false) }
     val actions = buildList {
+        if (reason != null) add((if (details) "Hide details" else "Details") to { details = !details })
         when {
             offline -> add("Connect" to onRetry)
             connection is ConnectionState.Retrying -> add("Retry now" to onRetry)
         }
-        if (reason != null) add("Settings" to onSettings)
+        if (reason != null && details) add("Settings" to onSettings)
     }
+    val place = computer.ifBlank { "the computer" }
     Surface(
         color = MaterialTheme.colorScheme.secondaryContainer,
         contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
@@ -166,10 +196,11 @@ private fun OutOfDateBanner(
                 Spacer(Modifier.width(12.dp))
                 Column(Modifier.weight(1f).padding(end = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
-                        when {
-                            offline -> "Offline"
-                            computer.isBlank() -> "Reconnecting…"
-                            else -> "Reconnecting to $computer…"
+                        when (connection) {
+                            ConnectionState.Offline -> "Offline"
+                            ConnectionState.Unresponsive -> "Waiting for $place to answer…"
+                            ConnectionState.Connected -> "Catching up with $place…"
+                            else -> "Reconnecting to $place…"
                         },
                         style = MaterialTheme.typography.titleSmall,
                     )
@@ -177,7 +208,7 @@ private fun OutOfDateBanner(
                         listOfNotNull(lastHeard?.let { "Last updated ${ageOf(it)}." }, "Actions wait until it's back.").joinToString(" "),
                         style = MaterialTheme.typography.bodyMedium,
                     )
-                    reason?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                    if (details) reason?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                 }
             }
             if (actions.isNotEmpty()) {

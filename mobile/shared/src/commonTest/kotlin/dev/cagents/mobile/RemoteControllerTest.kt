@@ -1071,4 +1071,96 @@ class RemoteControllerTest {
         // The short deadline of a check on returning, not the keepalive's.
         assertEquals(5.seconds, (testScheduler.currentTime - checkedAt).milliseconds)
     }
+
+    @Test
+    fun aConnectionStillSendingOutlastsTheKeepalivesDeadline() = runTest {
+        val controller = controller(ControllerConfig(pingInterval = 10.seconds, pingTimeout = 10.seconds, unresponsiveAfter = 3.seconds))
+        controller.start()
+        val connection = bridge.acceptWelcomed()
+        connection.ok(connection.expect("sessions.watch"))
+        connection.ok(connection.expect("notifications.watch"))
+        connection.send(sessionsEvent("working"))
+        controller.await { it.live }
+
+        // While news keeps arriving, no check is needed.
+        repeat(10) {
+            advanceTimeBy(2.seconds)
+            connection.send(sessionsEvent("working"))
+            runCurrent()
+        }
+        assertTrue(connection.isQuiet())
+
+        // Once quiet, one goes out; its answer is stuck behind a long update
+        // that takes longer than the deadline to arrive, a line at a time.
+        advanceTimeBy(10.seconds)
+        val ping = connection.next()
+        assertEquals("ping", ping.op)
+        repeat(12) {
+            advanceTimeBy(2.seconds)
+            connection.send(sessionsEvent("working"))
+            runCurrent()
+            assertTrue(controller.state.value.live)
+        }
+        connection.ok(ping)
+        runCurrent()
+        assertTrue(controller.state.value.live)
+        assertEquals(1, bridge.opens)
+    }
+
+    @Test
+    fun anUnresponsiveComputerHeardFromAgainIsLive() = runTest {
+        val controller = controller(ControllerConfig(pingInterval = 10.seconds, pingTimeout = 10.seconds, unresponsiveAfter = 3.seconds))
+        controller.start()
+        val connection = bridge.acceptWelcomed()
+        connection.ok(connection.expect("sessions.watch"))
+        connection.ok(connection.expect("notifications.watch"))
+        connection.send(sessionsEvent("working"))
+        controller.await { it.live }
+
+        assertEquals("ping", connection.next().op)
+        controller.await { it.connection == ConnectionState.Unresponsive }
+        connection.send(sessionsEvent("idle"))
+        val back = controller.await { it.live }
+        assertNull(back.lastHeard)
+    }
+
+    @Test
+    fun aRefusedSessionListLeavesNothingToCatchUpOn() = runTest {
+        val controller = controller()
+        controller.start()
+        val connection = bridge.acceptWelcomed()
+        connection.error(connection.expect("sessions.watch"), "unavailable", "Not now.")
+        connection.ok(connection.expect("notifications.watch"))
+        controller.await { it.live }
+    }
+
+    @Test
+    fun aConversationThatCantBeWatchedAgainSaysSoRatherThanWaiting() = runTest {
+        val controller = controller()
+        controller.start()
+        val first = bridge.acceptWelcomed()
+        first.loadHello(controller)
+        first.hangUp()
+        controller.await { it.conversations[S]?.stale == true }
+
+        val second = bridge.acceptWelcomed()
+        second.error(second.expect("conversation.watch"), "not_found", "This conversation is gone.")
+        val ended = controller.await { it.conversations[S]?.ended != null }.conversations.getValue(S)
+        assertTrue(!ended.stale)
+    }
+
+    @Test
+    fun anEndedConversationLetGoInTheBackgroundIsNotOutOfDate() = runTest {
+        val controller = controller(ControllerConfig(pingInterval = 10.hours, backgroundGrace = 30.seconds))
+        controller.start()
+        val connection = bridge.acceptWelcomed()
+        connection.loadHello(controller)
+        connection.send("""{"type":"event","event":"conversation_ended","data":{"session":"$S","message":"The session ended."}}""")
+        controller.await { it.conversations[S]?.ended != null }
+
+        controller.setForeground(false)
+        connection.ok(connection.expect("conversation.unwatch"))
+        runCurrent()
+        assertTrue(!controller.state.value.conversations.getValue(S).stale)
+    }
 }
