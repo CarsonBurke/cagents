@@ -717,6 +717,22 @@ impl AuthorizedKeys {
             .map_err(|_| "Could not save the phone's private notification topic".into())
     }
 
+    /// The notification generation of the restricted phone pairing with this
+    /// fingerprint: `None` when no such phone is paired, or its pairing has
+    /// none. An error only when the pairings can't be read.
+    pub fn phone_generation(&self, fingerprint: &str) -> Result<Option<uuid::Uuid>, &'static str> {
+        self.check(false)
+            .map_err(|_| "Could not read phone pairings")?;
+        let current = self.read().map_err(|_| "Could not read phone pairings")?;
+        Ok(current
+            .lines()
+            .filter_map(parse_line)
+            .find(|line| {
+                line.restricted() && is_phone_line(line) && line.key.fingerprint() == fingerprint
+            })
+            .and_then(|line| line.phone_comment().1))
+    }
+
     /// Resolve a live pairing at the point of use. Revoking the phone's SSH
     /// key also makes the pairing's topic unavailable to the relay.
     pub fn notification_topic(
