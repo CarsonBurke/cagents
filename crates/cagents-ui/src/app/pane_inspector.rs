@@ -814,18 +814,26 @@ impl Cagents {
     /// left open, including one hidden for now, but never an application
     /// page's.
     pub(super) fn saved_open_inspectors(&self) -> Vec<CardId> {
-        self.pane_inspectors.saved(|card| {
-            self.card_state(card)
-                .is_some_and(|card| offers_inspector(&card.kind))
-        })
+        self.pane_inspectors
+            .saved(|card| self.keep_inspector_choice(card))
     }
 
     /// The inspectors the user opened or closed, for a window view to save.
     pub(super) fn saved_inspector_choices(&self) -> Choices {
-        self.pane_inspectors.choices(|card| {
-            self.card_state(card)
-                .is_some_and(|card| offers_inspector(&card.kind))
-        })
+        self.pane_inspectors
+            .choices(|card| self.keep_inspector_choice(card))
+    }
+
+    fn keep_inspector_choice(&self, card: CardId) -> bool {
+        // The window can save its view before the daemon's panes arrive.
+        // Keep choices still waiting to be admitted unless retirement is known.
+        self.card_state(card).map_or_else(
+            || {
+                self.pane_inspectors.restored.contains_key(&card)
+                    && !self.shared_views.closed.contains(&card)
+            },
+            |card| offers_inspector(&card.kind),
+        )
     }
 
     /// Opens or closes the pane's inspector. A pane without one never opens
