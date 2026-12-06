@@ -343,9 +343,49 @@ def lacks_change(root, base, head, path, history):
             applies = {name: subprocess.run(["git", "apply", "--check", "-"], cwd=tree, input=patch,
                                             capture_output=True, text=True, env=outside).returncode == 0
                        for name, tree in trees.items()}
-            if applies["head"] and not applies["base"]:
+            if applies["head"] and not applies["base"] and not carried(patch, trees["head"] / path):
                 return commit, subject
     return None
+
+
+def carried(patch, file):
+    """Whether FILE plainly holds every line PATCH adds, each hunk's additions
+    in one piece beside the context it was written against.
+
+    A patch that adds code applies again wherever its context recurs, as when
+    a later change ends the same way just below it, though nothing it added
+    is gone. A hunk that only removes lines is never shown carried this way.
+    The context on one side may have changed since; that is the branch's own
+    edit beside the addition.
+    """
+    try:
+        text = Path(file).read_text()
+    except (OSError, UnicodeDecodeError):
+        return False
+    hunks, hunk = [], None
+    for line in patch.splitlines(keepends=True):
+        if line.startswith("@@"):
+            hunk = []
+            hunks.append(hunk)
+        elif hunk is not None and line[:1] in (" ", "+", "-"):
+            hunk.append((line[0], line[1:] if line.endswith("\n") else line[1:] + "\n"))
+    if not hunks:
+        return False
+    for hunk in hunks:
+        changed = [index for index, (kind, _) in enumerate(hunk) if kind != " "]
+        if not any(kind == "+" for kind, _ in hunk):
+            return False
+        first, last = changed[0], changed[-1]
+        new = lambda part: "".join(body for kind, body in part if kind != "-")
+        lead, middle, trail = new(hunk[:first]), new(hunk[first:last + 1]), new(hunk[last + 1:])
+        # A hunk that also removes lines must be whole, or a removed line put
+        # back beside the addition would pass for it.
+        if any(kind == "-" for kind, _ in hunk):
+            if lead + middle + trail not in text:
+                return False
+        elif lead + middle not in text and middle + trail not in text:
+            return False
+    return True
 
 
 def check_restorations(root, number, head):

@@ -314,6 +314,41 @@ class LandTests(unittest.TestCase):
         self.git(self.repo, "push", "-q", "origin", "feature")
         self.assertEqual(self.run_land(), 0, self.output)
 
+    def test_an_addition_whose_context_recurs_below_it_is_not_missing(self):
+        # Main adds `b` between `a` and the doc comment (#6934). The branch then
+        # adds `c` below it, which ends as `a` does, so main's addition would
+        # apply again under `c` though the branch keeps every line of it.
+        top = "fn a() {\n    if x {\n    }\n}\n\n"
+        b = "fn b() {\n    done()\n}\n\n"
+        bottom = "/// The end.\nfn z() {}\n"
+        self.advance_main("code.rs", top + bottom)
+        self.advance_main("code.rs", top + b + bottom)
+        self.git(self.repo, "fetch", "-q", "origin")
+        self.git(self.repo, "merge", "-q", "--no-edit", "origin/main")
+        (self.repo / "code.rs").write_text(top + b + "fn c() {\n    if y {\n    }\n}\n\n" + bottom)
+        self.commit("feat: add c")
+        self.git(self.repo, "push", "-q", "origin", "feature")
+        self.assertEqual(self.run_land(), 0, self.output)
+
+    def test_a_dropped_addition_whose_context_recurs_is_still_refused(self):
+        top = "fn a() {\n    if x {\n    }\n}\n\n"
+        b = "fn b() {\n    done()\n}\n\n"
+        bottom = "/// The end.\nfn z() {}\n"
+        self.advance_main("code.rs", top + bottom)
+        self.git(self.repo, "fetch", "-q", "origin")
+        self.git(self.repo, "merge", "-q", "--no-edit", "origin/main")
+        self.git(self.repo, "push", "-q", "origin", "feature")
+        self.advance_main("code.rs", top + b + bottom)
+        # A stale squash keeps the branch's older copy, which lacks `b`.
+        (self.repo / "code.rs").write_text(top + "fn c() {\n    if y {\n    }\n}\n\n" + bottom)
+        self.commit("feat: add c")
+        self.git(self.repo, "fetch", "-q", "origin")
+        self.git(self.repo, "reset", "-q", "--soft", "origin/main")
+        self.commit("feat: add c")
+        self.git(self.repo, "push", "-q", "-f", "origin", "feature")
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertIn("code.rs lacks", self.output)
+
     def test_removing_one_file_of_a_recent_larger_change_lands(self):
         other = self.root / "other"
         self.git(self.root, "clone", "-q", str(self.origin), str(other))
