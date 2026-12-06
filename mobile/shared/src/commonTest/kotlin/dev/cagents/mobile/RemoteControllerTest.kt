@@ -30,6 +30,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -1186,7 +1187,7 @@ class RemoteControllerTest {
         }
         advanceTimeBy(2.seconds)
         runCurrent()
-        assertTrue(!controller.state.value.live)
+        assertFalse(controller.state.value.live)
         assertTrue(connection.isClosedByClient())
         bridge.acceptWelcomed()
     }
@@ -1254,6 +1255,10 @@ class RemoteControllerTest {
         val away = controller.await { !it.live }
         assertEquals(ConnectionState.Connected, away.connection)
         assertEquals(0.seconds, away.lastHeard!!.elapsedNow())
+        // One sent before the computer let go of the list says what it was, not that it's current.
+        connection.send(sessionsEvent("idle"))
+        controller.await { it.sessions?.single()?.activity == Activity.Idle }
+        assertFalse(controller.state.value.live)
 
         advanceTimeBy(20.seconds)
         controller.setForeground(true)
@@ -1264,5 +1269,36 @@ class RemoteControllerTest {
         connection.send(sessionsEvent("idle"))
         val back = controller.await { it.live }
         assertNull(back.lastHeard)
+    }
+
+    @Test
+    fun returningToABusyConnectionThatNeverAnswersStillGivesUp() = runTest {
+        val controller = controller(ControllerConfig(pingInterval = 10.seconds, pingTimeout = 10.seconds, unresponsiveAfter = 3.seconds))
+        controller.start()
+        val connection = bridge.acceptWelcomed()
+        connection.ok(connection.expect("sessions.watch"))
+        connection.ok(connection.expect("notifications.watch"))
+        connection.send(sessionsEvent("working"))
+        controller.await { it.live }
+
+        assertEquals("ping", connection.next().op)
+        controller.setForeground(false)
+        repeat(2) { connection.ok(connection.next()) }
+        fun busy() {
+            advanceTimeBy(2.seconds)
+            connection.trickle(testScheduler.timeSource.markNow())
+            runCurrent()
+        }
+        repeat(5) { busy() }
+        // Back while bytes keep arriving: the check on returning waits on
+        // them, but not past three keepalive deadlines from the ping.
+        controller.setForeground(true)
+        repeat(9) {
+            busy()
+            assertEquals(ConnectionState.Connected, controller.state.value.connection)
+        }
+        busy()
+        assertTrue(controller.state.value.connection != ConnectionState.Connected)
+        bridge.acceptWelcomed()
     }
 }

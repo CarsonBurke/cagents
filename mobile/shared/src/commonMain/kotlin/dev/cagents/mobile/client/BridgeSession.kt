@@ -183,7 +183,7 @@ class BridgeSession(
         waiting.forEach { it.completeExceptionally(ConnectionLost(reason)) }
     }
 
-    /** How long nothing at all has moved on the connection: no line, and no part of one either way. */
+    /** How long nothing has arrived from the computer: no line, and no part of one. */
     fun quietFor(): Duration = minOf(lastHeard.elapsedNow(), channel.lastActivity?.elapsedNow() ?: Duration.INFINITE)
 
     /** Whether [close] has been called: nothing read from here on is this connection's to act on. */

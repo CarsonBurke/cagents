@@ -407,14 +407,9 @@ private class SshLineChannel(
 
     override suspend fun writeLine(line: String) = writeLock.withLock {
         withContext(Dispatchers.IO) {
-            // In pieces, since the link taking each one, its window opened by
-            // the computer, is the computer being there.
-            val bytes = (line + "\n").toByteArray(Charsets.UTF_8)
-            for (start in bytes.indices step WRITE_CHUNK) {
-                output.write(bytes, start, minOf(WRITE_CHUNK, bytes.size - start))
-                output.flush()
-                moved()
-            }
+            // Not activity: a dead link still takes writes until its window fills.
+            output.write((line + "\n").toByteArray(Charsets.UTF_8))
+            output.flush()
         }
     }
 
@@ -432,5 +427,3 @@ private class SshLineChannel(
         client.disconnectQuietly()
     }
 }
-
-private const val WRITE_CHUNK = 16 * 1024

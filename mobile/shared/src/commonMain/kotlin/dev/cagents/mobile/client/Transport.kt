@@ -23,9 +23,9 @@ interface LineChannel {
     fun close()
 
     /**
-     * When bytes last moved either way, partway through a line too, if this
-     * channel can tell: a long line on a slow link is still the computer
-     * being there.
+     * When bytes last arrived, partway through a line too, if this channel
+     * can tell: a long line on a slow link is still the computer being
+     * there. What the phone writes says nothing of the kind.
      */
     val lastActivity: TimeMark? get() = null
 }
