@@ -490,6 +490,7 @@ pub struct ControlClient {
     /// The envelope version this connection speaks: `PROTOCOL_VERSION`,
     /// except for an update source admitted by `from_stream_at_source_protocol`.
     protocol: u16,
+    capabilities: crate::terminal_ipc::capabilities::Capabilities,
     next_request_id: u64,
     /// Inventory edges that arrived while a correlated response was pending.
     ///
@@ -596,6 +597,11 @@ impl ControlClient {
 
     pub fn proof(&self) -> &HostSessionProof {
         &self.proof
+    }
+
+    /// Whether this connection negotiated the optional daemon operation.
+    pub fn supports(&self, capability: crate::terminal_ipc::capabilities::Capability) -> bool {
+        self.capabilities.contains(capability)
     }
 
     /// The stream and proof of a connection that has asked nothing since its
@@ -1109,7 +1115,9 @@ impl ControlClient {
     /// it again. `None` from a daemon older than
     /// [`terminal::ipc::WORKSPACE_SEQUENCE_PROTOCOL`], which can't say.
     pub fn read_workspace_sequence(&mut self) -> Result<Option<(uuid::Uuid, u64)>, ControlError> {
-        if self.protocol < terminal::ipc::WORKSPACE_SEQUENCE_PROTOCOL {
+        if !self.supports(terminal::ipc::capabilities::Capability::WorkspaceSequence)
+            && self.protocol < terminal::ipc::WORKSPACE_SEQUENCE_PROTOCOL
+        {
             return Ok(None);
         }
         match self.request_strict(ClientRequest::ReadWorkspaceMetadata {

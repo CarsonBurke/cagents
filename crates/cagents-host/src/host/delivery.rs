@@ -9,6 +9,7 @@ use crate::{
     terminal_ipc::{
         EncodedFrame, FrameCodec, FrameError, PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode,
         ServerEnvelope, ServerEnvelopeRef, ServerMessage, ServerResponse,
+        capabilities::Capabilities,
     },
 };
 
@@ -50,6 +51,7 @@ pub(crate) struct Outbound {
     proof: Arc<HostSessionProof>,
     payload: Payload,
     encoded_response: Option<Vec<u8>>,
+    capabilities: Option<Capabilities>,
 }
 
 /// Delivers one identical notification to its recipients. Only a fan-out
@@ -92,6 +94,7 @@ impl Outbound {
             proof: Arc::clone(proof),
             payload,
             encoded_response: None,
+            capabilities: None,
         }
     }
 
@@ -159,14 +162,23 @@ impl Outbound {
             proof: Arc::new(proof.clone()),
             payload: Payload::Direct(ServerMessage::Response { response }),
             encoded_response,
+            capabilities: None,
         }
     }
+
+    pub(crate) fn with_capabilities(mut self, capabilities: Option<Capabilities>) -> Self {
+        self.capabilities = capabilities;
+        self
+    }
+
     pub(crate) fn write(
         &self,
         codec: &mut FrameCodec,
         writer: &mut impl io::Write,
     ) -> Result<(), String> {
-        let result = if let Payload::Shared(publication) = &self.payload
+        let result = if let Some(capabilities) = self.capabilities {
+            codec.write(writer, &capabilities.with_frame(self.wire()))
+        } else if let Payload::Shared(publication) = &self.payload
             && self.version == PROTOCOL_VERSION
         {
             match publication
@@ -272,6 +284,7 @@ impl From<ServerEnvelope> for Outbound {
             proof: Arc::new(value.proof),
             payload: Payload::Direct(value.message),
             encoded_response: None,
+            capabilities: None,
         }
     }
 }
@@ -730,6 +743,7 @@ impl DeliveryQueue {
         state.discarded = discarded;
         state.ready.enqueue(Outbound {
             encoded_response: None,
+            capabilities: None,
             version: PROTOCOL_VERSION,
             request_id: None,
             proof,
