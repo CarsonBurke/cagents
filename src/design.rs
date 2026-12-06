@@ -272,7 +272,7 @@ pub const ELEVATION: iced::Shadow = iced::Shadow {
 ///
 /// `Container::Primary` rounds all four corners for a card floating in a
 /// layout. A navigation pane runs the full height of the window and meets its
-/// neighbour at a rule, so a rounded corner there only notches the frame:
+/// neighbour at an edge, so a rounded corner there only notches the frame:
 /// against the content beside it and the status bar beneath it. Only the
 /// top-left corner is the window's own, so it alone follows the window: round
 /// as libcosmic rounds a floating window, square when the window is
@@ -350,6 +350,12 @@ pub fn button_style() -> widget::button::Style {
 
 pub fn horizontal_rule<'a, Message: 'a>() -> cosmic::Element<'a, Message> {
     crate::separator::horizontal()
+}
+
+/// A [`horizontal_rule`] in the window's tone, continuing the window's rule
+/// across a pane on another layer.
+pub fn window_horizontal_rule<'a, Message: 'a>() -> cosmic::Element<'a, Message> {
+    crate::separator::window_horizontal()
 }
 
 pub fn vertical_rule<'a, Message: 'a>() -> cosmic::Element<'a, Message> {

@@ -115,6 +115,14 @@ pub fn rule(theme: &Theme) -> Color {
     soften(theme, base(theme), container.divider.into())
 }
 
+/// A [`rule`] as the window's background layer draws it, for a rule that
+/// runs on from the window's across a pane on another layer, such as the
+/// one beneath the header.
+pub fn window_rule(theme: &Theme) -> Color {
+    let window = theme.cosmic().background(theme.transparent);
+    soften(theme, window.base.into(), window.divider.into())
+}
+
 /// The black laid over the window behind a modal surface, such as a dialog
 /// or the workspace switcher, so that the surface is what is read. A dark
 /// theme's surfaces are near black already, and black at [`SCRIM_ALPHA`]
