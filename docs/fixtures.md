@@ -1895,7 +1895,11 @@ fixture as `bin/agy-acp` and `bin/muse-upstream`, through
 terminal pane, it is an offline interactive `agy` that holds the presence lock
 on the conversation it is in, as agy does, from its first message or `/clear`
 (or at once for `--conversation ID`), and saves each message where the ACP
-agent loads it, so the pane can switch to native chat. Every other launch,
+agent loads it, so the pane can switch to native chat. Like an agent that
+delegates, each message also opens subagent conversations' databases
+(`FAKE_AGY_SUBAGENTS` of them, 3 unless set) that stay open without a
+presence lock. It refuses a `--conversation`, `--resume` or `-r` value that
+is not a UUID. Every other launch,
 `agy acp` among them, goes on to `bin/agy-acp`. There is also a
 `bin/muse` that runs `muse-upstream` behind root options as a reader's own
 wrapper might. Each keeps its sessions in the fixture's `acp/agy` or
