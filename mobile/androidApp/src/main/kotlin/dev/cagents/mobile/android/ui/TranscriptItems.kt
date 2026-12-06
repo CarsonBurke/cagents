@@ -2,13 +2,16 @@ package dev.cagents.mobile.android.ui
 
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -37,6 +40,7 @@ import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.StopCircle
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
@@ -52,6 +56,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -59,9 +64,11 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
@@ -69,6 +76,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.cagents.mobile.client.isBlankThinking
 import dev.cagents.mobile.protocol.CommandAction
@@ -217,46 +226,137 @@ private fun AssistantText(text: String, quiet: Boolean) {
     val blocks = remember(text) { markdown.blocks(text) }
     val color = if (quiet) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface
     val style = if (quiet) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodyLarge
-    // A list item's marker takes a column of its own, and a nested list's
-    // marker sits where its parent's text starts.
-    val markerWidth = with(LocalDensity.current) { (style.fontSize * 1.5f).toDp() }
+    // A list item's marker takes a column of its own, wide enough for the
+    // answer's longest number, and a nested list's marker sits where its
+    // parent's text starts.
+    val longestMarker = remember(blocks) {
+        blocks.maxOfOrNull { (it as? MarkdownBlock.ListItem)?.marker.let { m -> if (m is ListMarker.Number) "${m.number}".length + 1 else 0 } } ?: 0
+    }
+    val markerWidth = with(LocalDensity.current) { (style.fontSize * maxOf(1.5f, 0.62f * longestMarker)).toDp() }
     val step = markerWidth + MARKER_GAP
     SelectionContainer {
         Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
             blocks.forEachIndexed { index, block ->
                 if (index > 0) {
                     // A list's items sit closer together than the blocks around them.
-                    Spacer(Modifier.height(if (block.inList && blocks[index - 1].inList) 4.dp else 8.dp))
+                    val tight = block.inList && blocks[index - 1].inList && (block as? MarkdownBlock.ListItem)?.marker != ListMarker.None
+                    Spacer(Modifier.height(if (tight) 4.dp else 8.dp))
                 }
-                when (block) {
-                    is MarkdownBlock.Code -> Code(block.text, modifier = Modifier.padding(start = step * block.depth))
-                    is MarkdownBlock.Heading -> Text(
-                        inlineMarkdown(block.text),
-                        style = if (block.level <= 2) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleSmall,
-                        color = color,
-                    )
-                    is MarkdownBlock.Paragraph -> Text(inlineMarkdown(block.text), style = style, color = color)
-                    is MarkdownBlock.ListItem -> Row(Modifier.padding(start = step * block.depth)) {
-                        Text(
-                            when (val marker = block.marker) {
-                                ListMarker.Bullet -> BULLETS[block.depth % BULLETS.size]
-                                is ListMarker.Number -> "${marker.number}${marker.delimiter}"
-                                ListMarker.None -> ""
-                            },
-                            style = style,
-                            color = color,
-                            textAlign = TextAlign.End,
-                            maxLines = 1,
-                            modifier = Modifier.widthIn(min = markerWidth),
-                        )
-                        Spacer(Modifier.width(MARKER_GAP))
-                        Text(inlineMarkdown(block.text), style = style, color = color, modifier = Modifier.weight(1f))
+                // Its own scope, so a block already shown is skipped as the answer streams on.
+                MarkdownBlockView(block, style, color, markerWidth, step)
+            }
+        }
+    }
+}
+
+@Composable
+private fun MarkdownBlockView(block: MarkdownBlock, style: TextStyle, color: Color, markerWidth: Dp, step: Dp) {
+    when (block) {
+        is MarkdownBlock.Code -> Code(block.text, modifier = Modifier.padding(start = step * block.depth))
+        is MarkdownBlock.Heading -> Text(
+            inlineMarkdown(block.text),
+            style = if (block.level <= 2) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleSmall,
+            color = color,
+        )
+        is MarkdownBlock.Paragraph -> Text(inlineMarkdown(block.text), style = style, color = color)
+        is MarkdownBlock.ListItem -> Row(Modifier.padding(start = step * block.depth)) {
+            Text(
+                when (val marker = block.marker) {
+                    ListMarker.Bullet -> BULLETS[block.depth % BULLETS.size]
+                    is ListMarker.Number -> "${marker.number}${marker.delimiter}"
+                    ListMarker.None -> ""
+                },
+                style = style,
+                color = color,
+                textAlign = TextAlign.End,
+                maxLines = 1,
+                modifier = Modifier.widthIn(min = markerWidth),
+            )
+            Spacer(Modifier.width(MARKER_GAP))
+            Text(inlineMarkdown(block.text), style = style, color = color, modifier = Modifier.weight(1f))
+        }
+        is MarkdownBlock.Quote -> Row(Modifier.padding(start = step * block.depth).height(IntrinsicSize.Min)) {
+            Box(
+                Modifier
+                    .width(3.dp)
+                    .fillMaxHeight()
+                    .background(MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(2.dp)),
+            )
+            Spacer(Modifier.width(12.dp))
+            Text(inlineMarkdown(block.text), style = style, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        MarkdownBlock.Rule -> HorizontalDivider(Modifier.padding(vertical = 4.dp))
+        is MarkdownBlock.Table -> MarkdownTable(block, Modifier.padding(start = step * block.depth))
+    }
+}
+
+/**
+ * A pipe table: each column as wide as its widest cell, up to a limit past
+ * which its cells wrap, and the whole scrolling sideways when wider than
+ * the screen.
+ */
+@Composable
+private fun MarkdownTable(table: MarkdownBlock.Table, modifier: Modifier = Modifier) {
+    val colors = MaterialTheme.colorScheme
+    val style = MaterialTheme.typography.bodyMedium
+    val horizontal = rememberScrollState()
+    val rule = colors.outlineVariant
+    val cell = @Composable { text: String, column: Int, header: Boolean ->
+        Text(
+            inlineMarkdown(text),
+            style = style,
+            fontWeight = if (header) FontWeight.SemiBold else null,
+            textAlign = when (table.alignments[column]) {
+                CellAlignment.Start -> TextAlign.Start
+                CellAlignment.Center -> TextAlign.Center
+                CellAlignment.End -> TextAlign.End
+            },
+            modifier = Modifier
+                .then(if (header) Modifier.background(colors.surfaceContainerHigh) else Modifier)
+                .drawBehind { drawLine(rule, Offset(0f, size.height), Offset(size.width, size.height), 1.dp.toPx()) }
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+        )
+    }
+    Box(
+        modifier
+            .fillMaxWidth()
+            .sidewaysScrollAffordance(horizontal, colors.background, colors.onSurfaceVariant.copy(alpha = 0.45f))
+            .horizontalScroll(horizontal),
+    ) {
+        Layout(
+            content = {
+                table.header.forEachIndexed { column, text -> cell(text, column, true) }
+                table.rows.forEach { row -> row.forEachIndexed { column, text -> cell(text, column, false) } }
+            },
+            modifier = Modifier.padding(bottom = 8.dp),
+        ) { measurables, _ ->
+            val columns = table.header.size
+            val limit = TABLE_COLUMN_LIMIT.roundToPx()
+            val widths = IntArray(columns) { column ->
+                (column until measurables.size step columns).maxOf { measurables[it].maxIntrinsicWidth(Int.MAX_VALUE) }.coerceAtMost(limit)
+            }
+            val heights = measurables.indices.chunked(columns).map { row ->
+                row.maxOf { measurables[it].minIntrinsicHeight(widths[it % columns]) }
+            }
+            val placeables = measurables.mapIndexed { i, measurable ->
+                measurable.measure(Constraints.fixed(widths[i % columns], heights[i / columns]))
+            }
+            layout(widths.sum(), heights.sum()) {
+                var y = 0
+                placeables.chunked(columns).forEachIndexed { row, cells ->
+                    var x = 0
+                    cells.forEachIndexed { column, placeable ->
+                        placeable.place(x, y)
+                        x += widths[column]
                     }
+                    y += heights[row]
                 }
             }
         }
     }
 }
+
+private val TABLE_COLUMN_LIMIT = 240.dp
 
 private val MARKER_GAP = 6.dp
 
@@ -264,7 +364,13 @@ private val MARKER_GAP = 6.dp
 private val BULLETS = listOf("•", "◦", "▪")
 
 private val MarkdownBlock.inList: Boolean
-    get() = this is MarkdownBlock.ListItem || (this is MarkdownBlock.Code && depth > 0)
+    get() = when (this) {
+        is MarkdownBlock.ListItem -> true
+        is MarkdownBlock.Code -> depth > 0
+        is MarkdownBlock.Quote -> depth > 0
+        is MarkdownBlock.Table -> depth > 0
+        else -> false
+    }
 
 @Composable
 private fun Thinking(id: String, text: String) {

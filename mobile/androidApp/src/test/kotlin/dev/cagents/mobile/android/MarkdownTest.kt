@@ -1,5 +1,6 @@
 package dev.cagents.mobile.android
 
+import dev.cagents.mobile.android.ui.CellAlignment
 import dev.cagents.mobile.android.ui.IncrementalMarkdown
 import dev.cagents.mobile.android.ui.ListMarker
 import dev.cagents.mobile.android.ui.MarkdownBlock
@@ -7,6 +8,9 @@ import dev.cagents.mobile.android.ui.MarkdownBlock.Code
 import dev.cagents.mobile.android.ui.MarkdownBlock.Heading
 import dev.cagents.mobile.android.ui.MarkdownBlock.ListItem
 import dev.cagents.mobile.android.ui.MarkdownBlock.Paragraph
+import dev.cagents.mobile.android.ui.MarkdownBlock.Quote
+import dev.cagents.mobile.android.ui.MarkdownBlock.Rule
+import dev.cagents.mobile.android.ui.MarkdownBlock.Table
 import dev.cagents.mobile.android.ui.markdownBlocks
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -160,6 +164,57 @@ class MarkdownTest {
     }
 
     @Test
+    fun aNumberInAnItemsProseStartsNoList() {
+        assertEquals(
+            listOf(ListItem(0, number(1), "Released in 2024. It shipped."), ListItem(0, bullet, "a 2. b")),
+            markdownBlocks("1. Released in\n   2024. It shipped.\n- a\n2. b"),
+        )
+    }
+
+    @Test
+    fun codeInAnItemEndsWithTheItem() {
+        assertEquals(
+            listOf(ListItem(0, number(1), "step"), Code("make", depth = 1), Paragraph("Done.")),
+            markdownBlocks("1. step\n   ```\n   make\nDone."),
+        )
+    }
+
+    @Test
+    fun readsTablesWithTheirAlignment() {
+        assertEquals(
+            listOf(
+                Paragraph("Totals:"),
+                Table(
+                    header = listOf("Invoice", "Before", "After"),
+                    alignments = listOf(CellAlignment.Start, CellAlignment.End, CellAlignment.Center),
+                    rows = listOf(listOf("`A-17`", "33.33", "33.30"), listOf("B|2", "1", ""), listOf("C", "2", "3")),
+                ),
+                Paragraph("After."),
+            ),
+            markdownBlocks(
+                "Totals:\n| Invoice | Before | After |\n|---|--:|:-:|\n| `A-17` | 33.33 | 33.30 |\n| B\\|2 | 1 |\n| C | 2 | 3 | 4 |\nAfter.",
+            ),
+        )
+        // Without a delimiter row it is text, its lines kept.
+        assertEquals(listOf(Paragraph("| a |\n| b |")), markdownBlocks("| a |\n| b |"))
+    }
+
+    @Test
+    fun readsQuotesRulesAndUnderlinedHeadings() {
+        assertEquals(
+            listOf(
+                Heading(1, "Title"),
+                Quote("quoted and lazily continued\nbroken"),
+                Rule,
+                Heading(2, "Sub heading"),
+                Rule,
+                ListItem(0, bullet, "after"),
+            ),
+            markdownBlocks("Title\n=====\n> quoted\n> and\nlazily continued  \n> broken\n\n* * *\nSub\nheading\n---\n\n---\n- after"),
+        )
+    }
+
+    @Test
     fun fencesCloseOnlyOnTheirOwnKind() {
         assertEquals(
             listOf(Code("```\nnested\n```"), Paragraph("after")),
@@ -200,6 +255,8 @@ class MarkdownTest {
         "hard  \nbreak\\\nand soft\n",
         "- a\n  - b\n    10. c\n    11. d\n  lazy\n\n  more of a\n- e\n\n1) x\n2) y\n   ```\n   z\n   ```\nafter",
         "Text\n-\n- \n1.\n1. \n* item\n***\n",
+        "| a | b |\n|:--|--:|\n| 1 | 2 |\n|3\n> q\n> r\nlazy\n\nH\n==\n- x\n  | t |\n  |---|\n  | u |\n  > in item\n___\n",
+        "1. one\n   ```\n   code\nout\n- a\n2. b\n",
         SCENE_ANSWER,
         "",
     )

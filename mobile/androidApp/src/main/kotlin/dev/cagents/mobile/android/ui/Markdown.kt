@@ -2,8 +2,9 @@ package dev.cagents.mobile.android.ui
 
 // ---------------------------------------------------------------------------
 // The Markdown an agent's answer uses, read as CommonMark reads it: fenced
-// code, headings, paragraphs, and bulleted and numbered lists, nested by
-// indentation. Inline `code`, **bold** and *emphasis* are styled when shown.
+// code, headings, paragraphs, bulleted and numbered lists nested by
+// indentation, block quotes, rules, and GitHub's pipe tables. Inline `code`,
+// **bold** and *emphasis* are styled when shown.
 // ---------------------------------------------------------------------------
 
 sealed interface MarkdownBlock {
@@ -23,7 +24,23 @@ sealed interface MarkdownBlock {
      * blank line, carries [ListMarker.None] and lines up with the first's text.
      */
     data class ListItem(val depth: Int, val marker: ListMarker, val text: String) : MarkdownBlock
+
+    /** Quoted prose, read as a paragraph is; [depth] as for [Code]. */
+    data class Quote(val text: String, val depth: Int = 0) : MarkdownBlock
+
+    /** A thematic break, drawn as a line across. */
+    data object Rule : MarkdownBlock
+
+    /** A pipe table: every row has as many cells as [header]; [depth] as for [Code]. */
+    data class Table(
+        val header: List<String>,
+        val alignments: List<CellAlignment>,
+        val rows: List<List<String>>,
+        val depth: Int = 0,
+    ) : MarkdownBlock
 }
+
+enum class CellAlignment { Start, Center, End }
 
 sealed interface ListMarker {
     data object Bullet : ListMarker
@@ -52,6 +69,10 @@ private sealed interface Leaf {
 
     /** Fenced code, closed by [length] or more of [fence]; its lines lose up to [indent] leading spaces. */
     data class Code(val depth: Int, val fence: Char, val length: Int, val indent: Int) : Leaf
+    data class Quote(val depth: Int) : Leaf
+
+    /** Lines starting with a pipe, a table once its second line is a delimiter row. */
+    data class Table(val depth: Int) : Leaf
 }
 
 /** A line that starts a list item. */
@@ -97,8 +118,13 @@ private class BlockReader private constructor(
 
     private fun read(line: String, out: MutableList<MarkdownBlock>) {
         (leaf as? Leaf.Code)?.let { code ->
-            if (closesFence(line, code)) close(out) else lines += line.dropIndent(code.indent)
-            return
+            // Code within a list item ends, with the item, at a line less indented than the item's text.
+            val leavesItem = code.depth > 0 && line.isNotBlank() && indentOf(line) < levels[code.depth - 1].contentIndent
+            if (!leavesItem) {
+                if (closesFence(line, code)) close(out) else lines += line.dropIndent(code.indent)
+                return
+            }
+            close(out)
         }
         if (line.isBlank()) {
             close(out)
@@ -110,6 +136,14 @@ private class BlockReader private constructor(
         val indent = indentOf(line)
         val trimmed = line.trimStart()
 
+        if (leaf is Leaf.Table && trimmed.startsWith('|')) {
+            lines += trimmed
+            return
+        }
+        if (leaf is Leaf.Quote && trimmed.startsWith('>')) {
+            lines += unquoted(trimmed)
+            return
+        }
         fenceOf(trimmed)?.let { (fence, length) ->
             close(out)
             leaf = Leaf.Code(keepLevelsFor(indent), fence, length, indent)
@@ -117,18 +151,43 @@ private class BlockReader private constructor(
         }
         if (isHeading(trimmed)) {
             close(out)
-            levels.clear()
+            keepLevelsFor(indent)
             out += heading(trimmed)
             return
         }
+        // A line of = or - under prose makes the prose a heading.
+        if (leaf == Leaf.Paragraph && indent < 4 && setextUnderline.matches(trimmed)) {
+            out += MarkdownBlock.Heading(if (trimmed[0] == '=') 1 else 2, prose().orEmpty())
+            leaf = Leaf.None
+            lines.clear()
+            return
+        }
+        if (thematicBreak.matches(trimmed)) {
+            close(out)
+            keepLevelsFor(indent)
+            out += MarkdownBlock.Rule
+            return
+        }
         val item = itemStart(trimmed, indent)
-        if (item != null && (leaf != Leaf.Paragraph || item.interrupts)) {
+        if (item != null && (blankBefore || !inProse() || item.interrupts || continuesList(item))) {
             close(out)
             startItem(item)
             return
         }
+        if (trimmed.startsWith('|') || trimmed.startsWith('>')) {
+            close(out)
+            val depth = keepLevelsFor(indent)
+            if (trimmed[0] == '|') {
+                leaf = Leaf.Table(depth)
+                lines += trimmed
+            } else {
+                leaf = Leaf.Quote(depth)
+                lines += unquoted(trimmed)
+            }
+            return
+        }
         // A line straight after prose carries it on, however indented.
-        if (!blankBefore && (leaf == Leaf.Paragraph || leaf is Leaf.Item)) {
+        if (!blankBefore && inProse()) {
             lines += line
             return
         }
@@ -138,6 +197,18 @@ private class BlockReader private constructor(
         lines += line
     }
 
+    /** Whether the open block is prose that a following line may carry on. */
+    private fun inProse() = leaf == Leaf.Paragraph || leaf is Leaf.Item || leaf is Leaf.Quote
+
+    /**
+     * Whether [item] is the next item of a list already open, which may
+     * follow prose directly; a list's first item must [ItemStart.interrupts].
+     */
+    private fun continuesList(item: ItemStart): Boolean {
+        val list = levels.lastOrNull { item.indent >= it.markerIndent } ?: return false
+        return item.indent < list.contentIndent && list.kind == item.kind
+    }
+
     /** Ends the open block, adding it to [out]. */
     private fun close(out: MutableList<MarkdownBlock>) {
         when (val open = leaf) {
@@ -145,6 +216,12 @@ private class BlockReader private constructor(
             Leaf.Paragraph -> prose()?.let { out += MarkdownBlock.Paragraph(it) }
             is Leaf.Item -> out += MarkdownBlock.ListItem(open.depth, open.marker, prose().orEmpty())
             is Leaf.Code -> out += MarkdownBlock.Code(lines.joinToString("\n").trimEnd('\n'), open.depth)
+            is Leaf.Quote -> prose()?.let { out += MarkdownBlock.Quote(it, open.depth) }
+            is Leaf.Table -> out += table(lines, open.depth)
+                // Not a table after all: the lines as written.
+                ?: lines.joinToString("\n").let {
+                    if (open.depth == 0) MarkdownBlock.Paragraph(it) else MarkdownBlock.ListItem(open.depth - 1, ListMarker.None, it)
+                }
         }
         leaf = Leaf.None
         lines.clear()
@@ -219,6 +296,52 @@ private fun heading(trimmed: String): MarkdownBlock {
 }
 
 private val closingHashes = Regex("""\s#+$""")
+private val setextUnderline = Regex("""(=+|-+)[ \t]*""")
+private val thematicBreak = Regex("""([-*_])[ \t]*(\1[ \t]*){2,}""")
+
+/** A quoted line's text, without its > and the space after it. */
+private fun unquoted(trimmed: String): String = trimmed.drop(1).let { if (it.startsWith(' ')) it.drop(1) else it }
+
+/** [lines] as a table, when the second is a delimiter row with a cell for each of the first's. */
+private fun table(lines: List<String>, depth: Int): MarkdownBlock.Table? {
+    if (lines.size < 2) return null
+    val header = cells(lines[0])
+    val delimiters = cells(lines[1])
+    if (delimiters.size != header.size || !delimiters.all { delimiterCell.matches(it) }) return null
+    val alignments = delimiters.map {
+        when {
+            it.startsWith(':') && it.endsWith(':') -> CellAlignment.Center
+            it.endsWith(':') -> CellAlignment.End
+            else -> CellAlignment.Start
+        }
+    }
+    // A row with too few cells is filled out, and one with too many cut short, as GitHub does.
+    val rows = lines.drop(2).map { row -> cells(row).let { it.take(header.size) + List(maxOf(0, header.size - it.size)) { "" } } }
+    return MarkdownBlock.Table(header, alignments, rows, depth)
+}
+
+private val delimiterCell = Regex(""":?-+:?""")
+
+/** A table row's cells: split at each pipe that isn't escaped, without the outer pipes. */
+private fun cells(row: String): List<String> {
+    val cells = mutableListOf<String>()
+    val cell = StringBuilder()
+    var i = 0
+    while (i < row.length) {
+        val c = row[i]
+        when {
+            c == '\\' && i + 1 < row.length && row[i + 1] == '|' -> { cell.append('|'); i++ }
+            c == '|' -> { cells += cell.toString().trim(); cell.clear() }
+            else -> cell.append(c)
+        }
+        i++
+    }
+    cells += cell.toString().trim()
+    // The pipes that open and close the row bound no cells.
+    if (row.trimStart().startsWith('|')) cells.removeAt(0)
+    if (cells.size > 1 && row.trimEnd().let { it.endsWith('|') && !it.endsWith("\\|") }) cells.removeAt(cells.lastIndex)
+    return cells
+}
 
 private val bulletStart = Regex("""^([-*+])([ \t]+|$)""")
 private val numberStart = Regex("""^(\d{1,9})([.)])([ \t]+|$)""")
