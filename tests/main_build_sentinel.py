@@ -287,6 +287,17 @@ with open({str(self.prunes)!r}, 'a') as out:
         with patch.object(sentinel.time, "time", side_effect=lambda: self.now):
             sentinel.tick(self.repo, self.state, "fixture/repository")
 
+    def slow_test_lanes(self):
+        run = subprocess.run
+
+        def run_lane(args, *parameters, **options):
+            result = run(args, *parameters, **options)
+            if Path(args[0]).name == "cargo-gate" and args[1] == "test":
+                self.now += sentinel.MAIN_FETCH_INTERVAL
+            return result
+
+        return patch.object(sentinel.subprocess, "run", side_effect=run_lane)
+
     def recorded(self):
         return [json.loads(line) for line in self.calls.read_text().splitlines()]
 
@@ -857,15 +868,7 @@ if Path('warning-' + lane).exists():
 
     def test_new_main_checks_can_run_between_slow_lanes_of_one_exact_test_pass(self):
         tested = self.with_evidence_tool()
-        run = subprocess.run
-
-        def slow_test_lane(args, *parameters, **options):
-            result = run(args, *parameters, **options)
-            if Path(args[0]).name == "cargo-gate" and args[1] == "test":
-                self.now += sentinel.MAIN_FETCH_INTERVAL
-            return result
-
-        with patch.object(sentinel.subprocess, "run", side_effect=slow_test_lane):
+        with self.slow_test_lanes():
             expected = []
             tip = tested
             for lane in sentinel.TEST_LANES:
@@ -883,7 +886,45 @@ if Path('warning-' + lane).exists():
         self.assertEqual(list(verdict["lanes"]), list(sentinel.TEST_LANES))
         self.assertIsNone(sentinel.read_verdict(self.state, tip))
         self.assertNotIn("background_tests", state)
+        self.assertEqual(self.evidence_builds(), [])
+        self.tick()
         self.assertTrue((self.state / "builds" / tip).is_dir())
+
+    def test_a_due_main_fetch_precedes_evidence_after_an_admission_deferral(self):
+        tested = self.with_evidence_tool()
+        with self.slow_test_lanes(), patch.dict(os.environ, SENTINEL_YIELD_TEST="cli"):
+            self.tick()
+        self.assertEqual(self.evidence_builds(), [])
+
+        tip = self.commit("merge during an admission deferral")
+        self.tick()
+        self.assertEqual(self.recorded_tests(), [[tested, "cli"], *[[tip, lane] for lane in sentinel.TEST_LANES]])
+        self.assertIsNone(sentinel.read_verdict(self.state, tested))
+        self.assertTrue(sentinel.read_verdict(self.state, tip)["passed"])
+        self.assertEqual(self.evidence_builds(), [tip])
+
+    def test_infrastructure_results_yield_and_an_exact_request_retries_them(self):
+        root, marker = self.stray_fixture_root()
+        (self.origin / "refused-cli").touch()
+        tested = self.commit("infrastructure refusals during tests")
+        path = self.state / "state.json"
+        with patch.dict(os.environ, TMPDIR=str(root)):
+            with self.slow_test_lanes():
+                self.tick()
+                tip = self.commit("merge before the marker refusal")
+                self.tick()
+            state = json.loads(path.read_text())
+            self.assertEqual(state["checked"], tip)
+            self.assertIsNone(sentinel.read_verdict(self.state, tested))
+            lanes = state["background_tests"]["lanes"]
+            self.assertEqual(lanes["cli"]["status"], 2)
+            self.assertEqual(lanes["host"]["stray_git_markers"], [str(marker)])
+            self.assertEqual(self.recorded_tests(), [[tested, "cli"], [tested, "host"]])
+
+            verdict = sentinel.require_tests(self.repo, self.state, tested)
+            self.assertEqual(verdict["outside_code"], ["cli"])
+            self.assertEqual(json.loads(path.read_text())["background_tests"]["lanes"], {})
+            self.assertEqual(self.recorded_tests()[2:], [[tested, lane] for lane in sentinel.TEST_LANES])
 
     def test_the_prebuild_starts_before_the_tests_without_waiting_and_on_every_tick(self):
         self.tick()

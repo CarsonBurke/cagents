@@ -877,8 +877,8 @@ priority with private Cargo jobs and opportunistic memory admission. On a
 busy host, these attempts can exit 124 and resume later. After two deferrals
 the pass joins the ordinary queue and uses the build slice's CPU weight and
 shared jobserver while holding shares.
-Checks resume the same revision. Tests reuse completed lanes only for the
-newest checked revision, including lanes that reported a code failure.
+Checks resume the same revision. Tests resume a pass with completed lanes on
+its exact revision, including lanes that reported a code failure.
 I/O priority hints apply only on schedulers that honor them. Tests that
 have released their shares keep reduced CPU priority. Native Before builds
 use ordinary queue admission and get at most three attempts per revision.
@@ -1061,7 +1061,7 @@ it uses the newest checked commit. Once a main fetch is due, the test pass
 yields after its current lane and saves completed results for that revision.
 The next tick checks main before resuming that pass. A release can request
 an exact commit's tests without waiting for the window and reuse its saved
-lane results.
+code results. It retries lanes with infrastructure or fixture-marker refusals.
 
 Each pass runs every lane's tests in the ordinary test profile on the
 sentinel's warm build directory:
