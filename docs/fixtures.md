@@ -512,7 +512,7 @@ no pull requests and no review requests except those seeded below:
 | `gh pr view N` | a seeded pull request, or gh's error for an unknown number |
 | `gh pr checks N` | gh's `no checks reported` for a seeded pull request; a seed's checks reach the app through `statusCheckRollup` in `gh pr view` and the queries below instead |
 | `gh pr create -R OWNER/NAME --base B --head H --title T --body-file -` | adds an open pull request of `H` by `fixture`, numbered after the repository's highest seed, to the seeds and prints its URL; gh's `already exists` error when `H` has an open one into `B` |
-| `gh api graphql` | seeded open pull requests and review-request history, empty search pages, and review and checkout data for pull requests with `fixtureReviewFiles` |
+| `gh api graphql` | seeded open pull requests and review-request history, empty search pages, and review and checkout data for pull requests with `fixtureReviewFiles`, whose files `markFileAsViewed` and `unmarkFileAsViewed` mark in the seed |
 | `gh api repos/OWNER/NAME/issues?creator=LOGIN&...` | the creator's most recently updated seeded pull request, with an `Etag` that changes when that row does, and gh's `HTTP 304` failure when `If-None-Match` still matches it |
 | `gh api repos/OWNER/NAME/releases` | `[]`; any other REST endpoint is `404 Not Found` |
 
@@ -674,6 +674,20 @@ cached fixture below for a read-only review with a draft. The forge enables
 fresh review reads per pull request through its `fixtureReviewFiles` array.
 To supply canonical casing for another repository, put its `OWNER/NAME` in
 `home/.config/fixture-forge-canonical-repository` inside the fixture.
+
+To review it in a window on a [fixture device](#a-device) instead, add
+`--device fixture-device` once the session has made the device's home. The
+project is then `devices/fixture-device/home/project`, made if missing, and
+the device's own gh and Git load the review there:
+
+```sh
+scripts/native-evidence env python3 -I "$PWD/tests/fixtures/offline-review-cache.py" --live --device fixture-device
+scripts/native-evidence cli --device fixture-device project open '{fixture}/devices/fixture-device/home/project'
+```
+
+Choose the device from the window's device menu, then open the pull request
+from the project as above. **Check out pull request** says to run
+`gh pr checkout` on the device, as a device window can't check one out yet.
 
 ## An accepted automation run whose reply was lost
 
