@@ -4,6 +4,8 @@ import dev.cagents.mobile.protocol.ImageAttachment
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -161,6 +163,9 @@ class DraftStore(
  * written, so a screen still open for the last one can't bring its drafts
  * back after [clear]. A write that fails is [failed], not thrown.
  */
+/** [sent], the draft of [session] on [computer], reached the computer. */
+data class Delivery(val computer: String, val session: String, val sent: Draft)
+
 class Drafts(
     private val store: DraftStore,
     private val scope: CoroutineScope,
@@ -173,8 +178,16 @@ class Drafts(
 
     fun save(computer: String, session: String, draft: Draft) = write(computer) { save(computer, session, draft) }
 
+    /** Each draft the computer has had, so a screen open on it since it was sent can let it go too. */
+    val deliveries: SharedFlow<Delivery> get() = delivered
+
+    private val delivered = MutableSharedFlow<Delivery>(extraBufferCapacity = 16)
+
     /** Forgets the draft for [session] if it is still [sent]: one written since is kept. */
-    fun delivered(computer: String, session: String, sent: Draft) = write(computer) { forget(computer, session, sent) }
+    fun delivered(computer: String, session: String, sent: Draft) {
+        write(computer) { forget(computer, session, sent) }
+        delivered.tryEmit(Delivery(computer, session, sent))
+    }
 
     fun clear() = write(null) { clear() }
 

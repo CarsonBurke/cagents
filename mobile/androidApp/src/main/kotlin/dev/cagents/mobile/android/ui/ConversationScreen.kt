@@ -105,7 +105,6 @@ import kotlinx.coroutines.launch
 private const val END_SLOP_PX = 48
 private val STOP_ARM_DELAY = 1500.milliseconds
 
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ConversationScreen(
@@ -256,6 +255,10 @@ private class ConversationWatch(private val vm: MainViewModel, private val sessi
 
     init {
         vm.openConversation(session)
+        // Sent from a screen of this conversation gone since: no longer a draft here either.
+        viewModelScope.launch {
+            keeper.deliveries.collect { sent -> if (Draft(text, image) == sent) cleared() }
+        }
         viewModelScope.launch {
             val kept = keeper.restore()
             if (text.isEmpty()) input = TextFieldValue(kept.text, TextRange(kept.text.length))
@@ -276,9 +279,17 @@ private class ConversationWatch(private val vm: MainViewModel, private val sessi
                 keeper.delivered(draft)
                 if (this.text == draft.text) input = TextFieldValue()
                 if (image === draft.image) image = null
+                // Now, so neither an earlier pause's write nor one due lingers as the draft.
+                keep()
             }
             done(delivered)
         }
+    }
+
+    private fun cleared() {
+        input = TextFieldValue()
+        image = null
+        keep()
     }
 
     /** Writes the draft now rather than once typing pauses. */

@@ -206,27 +206,30 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         onFailure: () -> Unit = {},
         block: suspend () -> Unit,
     ) = viewModelScope.launch {
-        try {
+        // What went wrong, said once the caller knows; null when it worked.
+        val failure: String? = try {
             block()
-            onSuccess()
+            null
         } catch (e: RequestFailed) {
-            onFailure()
-            _messages.send(
-                if (e.code == ErrorCode.UnknownOp) {
-                    "The computer's cagents can't do this yet. Update cagents there."
-                } else {
-                    e.message ?: "The computer refused."
-                },
-            )
+            if (e.code == ErrorCode.UnknownOp) {
+                "The computer's cagents can't do this yet. Update cagents there."
+            } else {
+                e.message ?: "The computer refused."
+            }
         } catch (e: ConnectionLost) {
-            onFailure()
-            _messages.send("Not connected to the computer. Try again once it reconnects.")
+            "Not connected to the computer. Try again once it reconnects."
         } catch (e: CancellationException) {
             onFailure()
             throw e
         } catch (e: Exception) {
+            e.message ?: "That didn't work."
+        }
+        // Outside the try, so one never reports both outcomes.
+        if (failure == null) {
+            onSuccess()
+        } else {
             onFailure()
-            _messages.send(e.message ?: "That didn't work.")
+            _messages.send(failure)
         }
     }
 }

@@ -137,7 +137,7 @@ class DraftStoreTest {
         drafts.save(HOME, "s", Draft("lost"))
         // Reads wait behind the writes asked for before them.
         assertNull(drafts.load(HOME, "s"))
-        assertIs<Throwable>(synchronized(failures) { failures.single() })
+        assertIs<java.io.IOException>(synchronized(failures) { failures.single() })
         scope.cancel()
     }
 }
