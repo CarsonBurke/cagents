@@ -279,9 +279,12 @@ fn request(request: &chat::Request) -> api::PendingRequest {
         },
         title: request.title.clone(),
         description: request.description.clone(),
+        // A note to the agent rides on the action it goes with, not as a field
+        // to fill in beside the answer.
         fields: request
             .fields
             .iter()
+            .filter(|field| field.id != chat::DENIAL_NOTE)
             .map(|field| api::RequestField {
                 id: field.id.clone(),
                 label: field.label.clone(),
@@ -290,10 +293,26 @@ fn request(request: &chat::Request) -> api::PendingRequest {
                 multiple: field.multiple,
                 secret: field.secret,
                 initial: field.initial.clone(),
+                choices_only: field.choices_only,
             })
             .collect(),
-        actions: request.actions.iter().map(choice).collect(),
+        actions: request
+            .actions
+            .iter()
+            .map(|action| api::Choice {
+                note: action.id == chat::DENY && takes_denial_note(request),
+                ..choice(action)
+            })
+            .collect(),
     }
+}
+
+/// Whether denying `request` can carry a note to the agent.
+pub(super) fn takes_denial_note(request: &chat::Request) -> bool {
+    request
+        .fields
+        .iter()
+        .any(|field| field.id == chat::DENIAL_NOTE)
 }
 
 fn choice(choice: &chat::Choice) -> api::Choice {
@@ -301,6 +320,7 @@ fn choice(choice: &chat::Choice) -> api::Choice {
         id: choice.id.clone(),
         label: choice.label.clone(),
         description: choice.description.clone(),
+        note: false,
     }
 }
 

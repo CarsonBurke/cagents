@@ -27,7 +27,10 @@ use std::{
 
 use cagents_mobile_api as api;
 
-use super::{Failure, Outbox, WatchSocket, daemon_lost, details, translate::Mirror};
+use super::{
+    Failure, Outbox, WatchSocket, daemon_lost, details,
+    translate::{self, Mirror},
+};
 use cagents::{
     chat,
     control::ControlClient,
@@ -1077,6 +1080,16 @@ pub(super) fn answerable(
         return Err(api_error(
             api::ErrorCode::BadRequest,
             "That request doesn't offer this choice.",
+        ));
+    }
+    let noted = answers.iter().any(|answer| {
+        answer.field == chat::DENIAL_NOTE
+            && answer.values.iter().any(|value| !value.trim().is_empty())
+    });
+    if noted && !(action == chat::DENY && translate::takes_denial_note(request)) {
+        return Err(api_error(
+            api::ErrorCode::BadRequest,
+            "That choice doesn't take a note.",
         ));
     }
     if let Some(unknown) = answers

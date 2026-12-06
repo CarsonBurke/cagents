@@ -162,6 +162,8 @@ Decide by features, never by comparing `server_version`.
 | --- | --- |
 | `conversation_details` | `conversation.output`, `conversation.diff`, `conversation.image` and `conversation.send_image`. |
 | `sidebar` | The `sessions` event's `projects`, and each session's `project_id`, `channel`, `worktree` and `waiting_for`. See [Sessions](#sessions). |
+| `typed_answers` | A request field's `choices_only`, which says whether a field with choices also takes a typed answer. |
+| `action_notes` | A request action's `note`, and `conversation.answer`'s `note`: a note to the agent sent with that action, such as why an approval is denied. |
 
 - An absent `features` means the computer predates the list and has no
   feature beyond what `conversation_details` says.
@@ -242,7 +244,7 @@ Detail requests return one page in the request's `ok` reply.
 | `conversation.image` | `session`, `item`, `cursor` | Reads a stored image when the item has `available` set. |
 | `conversation.send_image` | `session`, `text`, `mode`, `name`, `png_base64` | Sends one PNG with a message when the conversation has `can_attach_image` set. |
 | `conversation.interrupt` | `session` | Stops the running turn. |
-| `conversation.answer` | `session`, `request`, `action`, `answers` | Answers a pending request. |
+| `conversation.answer` | `session`, `request`, `action`, `answers`, `note` | Answers a pending request. |
 
 The `conversation.load_earlier`, `send`, `interrupt` and `answer` ops need the
 conversation to be watched. Several conversations can be watched at once.
@@ -257,6 +259,11 @@ computer may or may not have acted on it.
 each field the person filled, `{"field":"…","values":["…"]}`. A field left out
 is answered with no values. Nothing is approved by default: the person
 approves only by choosing an action.
+
+With `action_notes`, an action whose `note` is true also takes an optional
+`note`, text the person writes to the agent, such as why they deny a command
+or what to do instead. A note with any other action is refused with
+`bad_request`.
 
 ## Events
 
@@ -362,6 +369,12 @@ update it sent.
 `state.requests` holds what the conversation waits for the person to decide.
 Each request has a `kind` (`approval`, `question` or `consent`), a `title` and
 `description`, its `fields` and its `actions`.
+
+A field with `choices` takes one of them, or several when `multiple` is set.
+With `typed_answers`, a field whose `choices_only` is false also takes an
+answer the person types: one value in place of a choice, or one more value
+beside those chosen when `multiple` is set. Without the feature, offer only
+the choices. A field without choices takes typed text.
 
 ### Transcript details and images
 

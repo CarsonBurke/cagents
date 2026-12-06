@@ -4649,6 +4649,15 @@ impl Serialize for RequestKind {
     }
 }
 
+/// The [`Field`] of an approval in which the person tells the agent why
+/// they refuse, or what to do instead. Optional, and sent to the agent only
+/// with the request's [`DENY`] action; any other action takes it empty. A
+/// provider offers it where its refusal carries a message.
+pub const DENIAL_NOTE: &str = "denial_note";
+
+/// The action that refuses an approval, and sends its [`DENIAL_NOTE`].
+pub const DENY: &str = "deny";
+
 /// The prefix of a [plan request](RequestKind::Plan)'s approving actions,
 /// which name the permission mode the agent carries the plan out in, as
 /// `approve:acceptEdits`.

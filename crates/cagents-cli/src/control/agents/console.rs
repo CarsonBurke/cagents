@@ -419,12 +419,15 @@ fn console_request(request: &cagents::chat::Request) -> String {
     }
     let _ = writeln!(text, "Actions: {}", choices(&request.actions));
     let _ = write!(text, "Use /answer {} ACTION", request.id);
-    if !request.fields.is_empty() {
-        let example = request
-            .fields
-            .iter()
-            .map(|field| serde_json::json!({"field": field.id, "values": ["VALUE"]}))
-            .collect::<Vec<_>>();
+    // A note to the agent goes only with denying, so the example, which
+    // answers with any action, leaves it out.
+    let example = request
+        .fields
+        .iter()
+        .filter(|field| field.id != cagents::chat::DENIAL_NOTE)
+        .map(|field| serde_json::json!({"field": field.id, "values": ["VALUE"]}))
+        .collect::<Vec<_>>();
+    if !example.is_empty() {
         let _ = write!(text, " {}", serde_json::Value::Array(example));
     }
     text

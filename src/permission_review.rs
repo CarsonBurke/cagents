@@ -391,7 +391,13 @@ pub fn review_prompt(prompts: &[PromptContext]) -> String {
             }
             text.push('\n');
         }
-        for field in &request.fields {
+        // A note goes to the agent as the person's own words, which the
+        // reviewer, reading an untrusted transcript, must not put there.
+        for field in request
+            .fields
+            .iter()
+            .filter(|field| field.id != chat::DENIAL_NOTE)
+        {
             let _ = write!(
                 text,
                 "Field `{}`: {}",
@@ -542,6 +548,11 @@ pub fn resolve(request: &chat::Request, verdict: &Verdict) -> Result<Resolution,
         }
         if field.secret {
             return Err(format!("The field {:?} is secret", field.label));
+        }
+        if field.id == chat::DENIAL_NOTE
+            && answer.values.iter().any(|value| !value.trim().is_empty())
+        {
+            return Err(format!("{:?} is only for you to write", field.label));
         }
         if !field.multiple && answer.values.len() > 1 {
             return Err(format!("The field {:?} takes one value", field.label));
