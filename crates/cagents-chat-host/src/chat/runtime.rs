@@ -4,7 +4,10 @@ use super::native_holder::Holder;
 use super::native_holder::NativeExit;
 use super::{
     AgentAddress, Command, Event, Item, ItemContent, Phase, Snapshot, Subagent, ToolStatus,
-    protocol::{Adapter, EmbeddedFrame, HeldStop, ProcessSpec, SetupError, Step, TransportSpec},
+    protocol::{
+        Adapter, EmbeddedFrame, HeldStop, ProcessSpec, PromptAcknowledgement, SetupError, Step,
+        TransportSpec,
+    },
 };
 use crate::account::LiveReport;
 use crate::agent::ActivityState;
@@ -1153,6 +1156,7 @@ impl LocalHandle {
                     scanned: 0,
                     pending: VecDeque::new(),
                     first_model_reply: None,
+                    prompt_reply: None,
                     courier_reply: None,
                     output_read: false,
                     stdout_reserve: None,
@@ -3509,6 +3513,8 @@ struct Actor {
     pending: VecDeque<QueuedWrite>,
     /// The provider's first model and effort replies may arrive separately.
     first_model_reply: Option<CommandReply>,
+    /// The interactive caller waiting for the provider's exact prompt reply.
+    prompt_reply: Option<(String, CommandReply)>,
     /// The courier waiting to hear whether the provider took its steer.
     courier_reply: Option<CommandReply>,
     /// The provider's output ended and every frame of it was read, so it
@@ -4798,6 +4804,17 @@ impl Actor {
                 ActorCommand::IdleCompact(request) => *request,
                 _ => None,
             };
+            let interactive_prompt = matches!(
+                &command,
+                ActorCommand::Provider {
+                    run: None,
+                    command: Command::Prompt {
+                        mode: super::PromptMode::Send,
+                        ..
+                    },
+                    ..
+                }
+            );
             let scoped_interrupt = matches!(command, ActorCommand::InterruptTurn { .. });
             let interrupted_run = match &command {
                 ActorCommand::Interrupt { run, .. } => *run,
@@ -5205,6 +5222,12 @@ impl Actor {
             };
             match prepared {
                 Ok(step) => {
+                    let prompt_request = match &step.prompt_acknowledgement {
+                        Some(PromptAcknowledgement::Pending(request)) if interactive_prompt => {
+                            Some(request.clone())
+                        }
+                        _ => None,
+                    };
                     if let Some(failure) = login_recovery.as_ref()
                         && let Some(version) = self.adapter.antigravity_login_version()
                     {
@@ -5249,6 +5272,10 @@ impl Actor {
                         && self.adapter.first_model_pending()
                     {
                         self.first_model_reply = Some(reply);
+                    } else if let Some(request) = prompt_request.filter(|_| result.is_ok()) {
+                        // A session change can retire the previous request
+                        // without certifying its outcome.
+                        drop(self.prompt_reply.replace((request, reply)));
                     } else if result.is_ok()
                         && courier_steer
                         && self.adapter.courier_steer_pending()
@@ -5580,6 +5607,7 @@ impl Actor {
             detached_turn_content: None,
             execution_without_usage: None,
             execution_capture: None,
+            prompt_acknowledgement: None,
         } = step
         else {
             return Err("Unexpected provider effects in an ACP queued turn".into());
@@ -6141,6 +6169,14 @@ impl Actor {
         // conversation now takes its next message.
         if let Some((reply, outcome)) = courier_answer {
             let _ = reply.send(outcome);
+        }
+        if let Some(PromptAcknowledgement::Settled { request, result }) =
+            step.prompt_acknowledgement
+            && let Some((_, reply)) = self
+                .prompt_reply
+                .take_if(|(pending, _)| *pending == request)
+        {
+            let _ = reply.send(result.map_err(Rejection::Refused));
         }
         if self.first_model_reply.is_some()
             && !self.adapter.first_model_pending()

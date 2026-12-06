@@ -126,6 +126,9 @@ fn reports_command_out_of_memory(report: &str) -> bool {
 /// Opens the runtime's report of a provider process that exited on its own.
 pub const PROVIDER_EXITED: &str = "Provider exited with ";
 
+/// The exact Oh My Pi request was refused before it accepted the prompt.
+pub const OMP_PROMPT_REFUSED: &str = "Oh My Pi refused the prompt.";
+
 /// How the retained actor's socket transport reports a request it could not
 /// complete. Each opens its message, and the request's name may follow, as in
 /// "… during the `state` request". The runtime composes these; provider text
