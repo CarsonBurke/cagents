@@ -10048,15 +10048,24 @@ fn a_terminal_retirement_proof_requires_the_surface_in_the_committed_close() {
             ..Default::default()
         },
     };
-    app.observe_terminal_retirement(&edit(before.clone(), true), &close(registry, vec![]));
-    app.observe_terminal_retirement(&edit(before.clone(), false), &close(registry, vec![card]));
+    app.observe_terminal_retirement(2, &edit(before.clone(), true), &close(registry, vec![]));
     app.observe_terminal_retirement(
+        2,
+        &edit(before.clone(), false),
+        &close(registry, vec![card]),
+    );
+    app.observe_terminal_retirement(
+        2,
         &edit(before.clone(), true),
         &close(uuid::Uuid::new_v4(), vec![card]),
     );
     assert!(app.shared_views.terminal_retirements.is_empty());
 
-    app.observe_terminal_retirement(&edit(before.clone(), true), &close(registry, vec![card]));
+    app.shared_views.view_sequences.insert(scope.clone(), 3);
+    app.observe_terminal_retirement(2, &edit(before.clone(), true), &close(registry, vec![card]));
+    assert!(app.shared_views.terminal_retirements.is_empty());
+
+    app.observe_terminal_retirement(4, &edit(before.clone(), true), &close(registry, vec![card]));
     assert_eq!(
         app.shared_views.terminal_retirements.get(&card),
         Some(&native.id)
@@ -10078,6 +10087,7 @@ fn a_terminal_retirement_proof_requires_the_surface_in_the_committed_close() {
         native_continuity: Default::default(),
     };
     app.observe_terminal_retirement(
+        5,
         &edit(
             Pane {
                 kind: CardKind::Chat(chat),
@@ -10088,6 +10098,42 @@ fn a_terminal_retirement_proof_requires_the_surface_in_the_committed_close() {
         &close(registry, vec![card]),
     );
     assert!(app.shared_views.terminal_retirements.is_empty());
+}
+
+#[test]
+fn a_terminal_retirement_witness_cannot_outlive_its_projected_close() {
+    use crate::workspace_model::views::{Pane, Scope, View};
+
+    for replacement_registry in [false, true] {
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        let registry = uuid::Uuid::new_v4();
+        app.workspace_model.identity = registry;
+        let state = &app.durable.cards[0];
+        let CardKind::Terminal(terminal) = &state.kind else {
+            panic!("terminal fixture");
+        };
+        let pane = Pane::from_card(state, None).unwrap();
+        app.shared_views
+            .terminal_retirements
+            .insert(pane.id, terminal.id);
+        let mut snapshot = WorkspaceModel {
+            identity: registry,
+            sequence: 5,
+            ..Default::default()
+        };
+
+        if replacement_registry {
+            snapshot.identity = uuid::Uuid::new_v4();
+        } else {
+            // A normal reconnect sees that the previously retired
+            // alias is once again live in an authoritative view.
+            let mut view = View::empty(Scope::Channel(ChannelId::new()));
+            view.panes.push(pane);
+            snapshot.views.push(view);
+        }
+        assert!(app.install_workspace_model_snapshot(snapshot));
+        assert!(app.shared_views.terminal_retirements.is_empty());
+    }
 }
 
 #[test]
