@@ -532,6 +532,15 @@ impl Registry {
             .map_err(|error: uuid::Error| error.to_string())
     }
 
+    fn sequence(&self) -> Result<u64, String> {
+        self.db
+            .query_row("SELECT sequence FROM metadata WHERE key = 0", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map(|sequence| sequence as u64)
+            .map_err(|error| error.to_string())
+    }
+
     /// Metadata-only queries pin the same coherent WAL snapshot as full reads.
     pub(crate) fn metadata(
         &self,
@@ -565,6 +574,10 @@ impl Registry {
             Query::AgentLabels => Reply::AgentLabels {
                 identity,
                 labels: self.agent_labels()?,
+            },
+            Query::Sequence => Reply::Sequence {
+                identity,
+                sequence: self.sequence()?,
             },
         })
     }
@@ -2467,6 +2480,27 @@ mod tests {
             repeated.model.channels[0].title, "probe",
             "the first create's title stands; a repeat is not a retitle"
         );
+    }
+
+    /// A reader compares the metadata sequence with the model it holds, so
+    /// the two must name the same model before and after an edit.
+    #[test]
+    fn the_metadata_sequence_names_the_model_a_full_read_returns() {
+        use crate::workspace_model::metadata::{Query, Reply};
+        let (mut registry, _directory) = registry();
+        let names = |registry: &Registry| {
+            let model = registry.model().unwrap();
+            let Reply::Sequence { identity, sequence } =
+                registry.metadata(Query::Sequence).unwrap()
+            else {
+                panic!("a sequence reply")
+            };
+            assert_eq!((identity, sequence), (model.identity, model.sequence));
+            sequence
+        };
+        let before = names(&registry);
+        registry.apply(&open("/tmp/repo")).unwrap();
+        assert_eq!(names(&registry), before + 1);
     }
 
     /// A channel lives inside a project. Closing the project has to take its

@@ -484,8 +484,12 @@ pub const CONVERSATION_HISTORY_PROTOCOL: u16 = 275;
 /// nothing, and says to update it.
 pub const RECREATE_WORKTREE_PROTOCOL: u16 = 277;
 /// Version 278 adds a channel retirement that preserves a concurrent peer rename.
-pub const PROTOCOL_VERSION: u16 = 278;
 pub const UNNAMED_CHANNEL_RETIREMENT_PROTOCOL: u16 = 278;
+/// Version 279 appends the workspace metadata `Sequence` query and its reply.
+pub const PROTOCOL_VERSION: u16 = 279;
+/// The first protocol whose daemon answers the workspace metadata `Sequence`
+/// query. A client asks an older daemon for the whole model instead.
+pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 pub const CANDIDATES_PROTOCOL: u16 = 272;
 /// The first protocol whose daemon moves a pane to another project's channel,
 /// and places an agent in one, keeping it at work in its own checkout. A CLI
