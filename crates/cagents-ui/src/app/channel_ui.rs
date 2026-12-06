@@ -3147,9 +3147,15 @@ impl Cagents {
             return false;
         };
         let id = self.durable.channels[index].id;
+        let Some(CardKind::Chat(observed)) = self.card_state(card).map(|state| &state.kind) else {
+            return false;
+        };
         let Some(view) = self.workspace_model.views.iter().find(|view| {
             view.scope == crate::workspace_model::views::Scope::Channel(id)
                 && view.primary_chat() == Some(card)
+                && view.panes.iter().any(|pane| {
+                    pane.id == card && super::chat_ui::chat_can_name_pane(observed, &pane.kind)
+                })
         }) else {
             return false;
         };

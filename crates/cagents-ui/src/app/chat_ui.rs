@@ -9747,6 +9747,20 @@ struct LabelSources {
     tooled: u64,
 }
 
+/// A name belongs to the actor and provider conversation that supplied it.
+/// An attached draft can learn its first provider ID before its saved pane.
+pub(super) fn chat_can_name_pane(observed: &chat::Session, kind: &CardKind) -> bool {
+    let CardKind::Chat(canonical) = kind else {
+        return false;
+    };
+    observed.id == canonical.id
+        && observed.launch.provider == canonical.launch.provider
+        && observed.launch.recipe == canonical.launch.recipe
+        && observed.proof == canonical.proof
+        && (observed.launch.session_id == canonical.launch.session_id
+            || (canonical.launch.session_id.is_none() && canonical.proof.is_some()))
+}
+
 impl Cagents {
     /// Keeps every chat's pull request labels current with what the window
     /// holds. Run after each update: unless the projects' pull requests, their
@@ -15272,18 +15286,37 @@ impl Cagents {
         if self.shared_views.reopening.is_some() {
             return;
         }
-        let proof = self
+        let runtime = match self.cards.get(&target.card) {
+            Some(CardRuntime::Chat(runtime)) if runtime.target == target => Some(runtime.as_ref()),
+            _ => self
+                .chat_ui
+                .parked
+                .get(&target.card)
+                .map(Box::as_ref)
+                .filter(|runtime| runtime.target == target),
+        };
+        let Some(runtime) = runtime else {
+            return;
+        };
+        let Some(proof) = self
             .workspace_model
             .views
             .iter()
             .find_map(|view| match view.scope {
                 crate::workspace_model::views::Scope::Channel(id)
-                    if view.primary_chat() == Some(target.card) =>
+                    if view.primary_chat() == Some(target.card)
+                        && view.panes.iter().any(|pane| {
+                            pane.id == target.card
+                                && chat_can_name_pane(&runtime.session, &pane.kind)
+                        }) =>
                 {
                     Some((id, view.revision))
                 }
                 _ => None,
-            });
+            })
+        else {
+            return;
+        };
         let settled = self.durable.channels.iter().any(|channel| {
             channel.cards.contains(&target.card)
                 && (channel.title_source == crate::model::ChannelTitleSource::Manual
@@ -15294,7 +15327,7 @@ impl Cagents {
             && let Some(observation) = self.chat_ui.channel_names.get_mut(&target)
         {
             observation.pending = false;
-            observation.last_view = proof;
+            observation.last_view = Some(proof);
         }
     }
 
@@ -19403,19 +19436,12 @@ impl Cagents {
                         if account_removed {
                             self.chat_ui.removed_accounts.insert(target.card);
                         }
-                        let mut restore = Task::none();
-                        // A refused replacement describes that attempt. Keep
-                        // any earlier restore offer for the original account.
-                        if account_source.is_none()
-                            && let chat::Recovery::Account(removed) = failure.recovery
-                        {
-                            restore = self.offer_chat_account_restore(
-                                target.card,
-                                &attempt.session,
-                                removed,
-                                false,
-                            );
-                        }
+                        let restore_account = match failure.recovery {
+                            chat::Recovery::Account(removed) if account_source.is_none() => {
+                                Some(removed)
+                            }
+                            _ => None,
+                        };
                         // A card that cannot resume has to say what refused it
                         // and offer the action that answers that refusal, so
                         // the classification travels with the message rather
@@ -19502,7 +19528,7 @@ impl Cagents {
                             )
                         };
                         let cleanup = if account_source.is_some() {
-                            self.retire_chat(target.card, None, Some(attempt.session))
+                            self.retire_chat(target.card, None, Some(attempt.session.clone()))
                         } else {
                             Task::none()
                         };
@@ -19519,6 +19545,18 @@ impl Cagents {
                                     && matches!(&pane.kind, CardKind::Chat(canonical)
                                         if self.chat_shows_replaced_conversation(target.card, canonical))
                             });
+                        // A superseded attempt cannot restore its account on
+                        // behalf of the conversation this pane now holds.
+                        let restore = if !moved_on && let Some(removed) = restore_account {
+                            self.offer_chat_account_restore(
+                                target.card,
+                                &attempt.session,
+                                removed,
+                                false,
+                            )
+                        } else {
+                            Task::none()
+                        };
                         return Task::batch([
                             self.drain_terminal(target.card, 0),
                             if moved_on {

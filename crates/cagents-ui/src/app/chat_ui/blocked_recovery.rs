@@ -894,10 +894,38 @@ impl Cagents {
         self.chat_ui.blocked_details.remove(&card);
         self.chat_ui.fresh_offers.remove(&card);
         self.chat_ui.capacity_offers.remove(&card);
+        self.clear_chat_account_recovery(card);
         self.resolve_notice(NoticeKey::ChatAttach(card));
         // The text was written to a different conversation, so it is never
         // mistaken for a repeat of the new conversation's first message.
         self.carry_unsent_chat(card, false);
+        self.chat_ui.draft_deliveries.remove(&card);
+        self.chat_ui.resuming_on_attach.remove(&card);
+        // Update-held prompts belong to the replaced conversation. The new
+        // runtime must receive them as draft text, never as a send queue.
+        let resume = self.chat_ui.held_for_start.remove(&card);
+        let held = self
+            .chat_ui
+            .held_for_update
+            .remove(&card)
+            .unwrap_or_default();
+        if resume.is_some() || !held.is_empty() {
+            let draft = self.chat_ui.drafts.entry(card).or_default();
+            *draft = resume
+                .iter()
+                .map(|resume| resume.text.as_str())
+                .chain(held.iter().map(|prompt| prompt.text.as_str()))
+                .chain(std::iter::once(draft.as_str()))
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            for attachment in held.into_iter().flat_map(|prompt| prompt.attachments) {
+                let attachments = self.chat_ui.draft_attachments.entry(card).or_default();
+                if !attachments.contains(&attachment) {
+                    attachments.push(attachment);
+                }
+            }
+        }
         let kept = self.chat_ui.drafts.contains_key(&card)
             || self.chat_ui.draft_attachments.contains_key(&card);
         let explanation = if fresh {
