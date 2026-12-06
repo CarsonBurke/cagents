@@ -12,6 +12,9 @@ fn workspace_failure_notices_explain_when_to_retry_transport_errors() {
     use workspace_model_sync::ModelUpdate;
 
     let mut app = context_inspector_test_app(false);
+    app.workspace_model.identity = uuid::Uuid::new_v4();
+    let (publisher, requests) = workspace_model_sync::test_model_channel();
+    app.workspace_model_tx = publisher;
     for (error, expected) in [
         (
             DAEMON_OUTAGE_ERROR,
@@ -23,6 +26,14 @@ fn workspace_failure_notices_explain_when_to_retry_transport_errors() {
         app.project_ui
             .reopening
             .insert(ProjectId::new(), repository.clone());
+        assert!(
+            app.publish_model_edit(crate::workspace_model::ModelEdit::ReopenProject {
+                repository: repository.clone(),
+                name: "repo".into(),
+                kind: crate::model::ProjectKind::Git,
+            })
+        );
+        let reopen = requests.try_recv_request().unwrap().reopen.unwrap();
         for (update, heading) in [
             (
                 ModelUpdate::NavigationFailed(error.into()),
@@ -30,6 +41,8 @@ fn workspace_failure_notices_explain_when_to_retry_transport_errors() {
             ),
             (
                 ModelUpdate::ReopenFailed {
+                    reopen,
+                    registry: Some(app.workspace_model.identity),
                     repository,
                     error: error.into(),
                 },

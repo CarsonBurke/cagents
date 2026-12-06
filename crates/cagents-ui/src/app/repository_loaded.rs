@@ -438,7 +438,9 @@ impl Cagents {
                 ]);
             }
             Err(error) => {
-                self.project_ui.reopening.remove(&project_id);
+                if let Some(repository) = self.project_ui.reopening.remove(&project_id) {
+                    self.cancel_published_project_reopen(&repository);
+                }
                 let unavailable = GitHubAvailability::Failed {
                     detail: error.clone(),
                 };

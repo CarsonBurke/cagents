@@ -111,6 +111,7 @@ type Unsent = (ModelRequest, std::time::SystemTime);
 pub(super) struct ModelRequest {
     pub(super) edit: ModelEdit,
     pub(super) seed_attempt: Option<uuid::Uuid>,
+    pub(super) reopen: Option<Arc<ProjectReopen>>,
     saved_checkout_attempt: Option<uuid::Uuid>,
     placement_close: Option<(uuid::Uuid, Box<crate::workspace_model::views::Pane>)>,
     close_committed_at: Option<std::time::SystemTime>,
@@ -124,6 +125,7 @@ impl From<ModelEdit> for ModelRequest {
         Self {
             edit,
             seed_attempt,
+            reopen: None,
             saved_checkout_attempt: None,
             placement_close: None,
             close_committed_at: None,
@@ -131,6 +133,17 @@ impl From<ModelEdit> for ModelRequest {
             fixture_unchanged_edge: false,
         }
     }
+}
+
+/// Authority for a queued project reopen, kept only by this window and its
+/// publisher. An open requested before the first model can use its first joined
+/// registry. A replacement registry gets a fresh request for the same intent.
+#[derive(Debug)]
+pub struct ProjectReopen {
+    registry: Option<uuid::Uuid>,
+    cancelled: CancellationToken,
+    name: String,
+    kind: crate::model::ProjectKind,
 }
 
 /// Issued after checking the workspace hold for an edit or actor dispatch.
@@ -219,7 +232,15 @@ pub enum ModelUpdate {
     Unavailable(String),
     /// A refresh of the already observed registry from another connection.
     Read(WorkspaceModel),
+    ReopenCommitted {
+        reopen: Arc<ProjectReopen>,
+        receipt: EditReceipt,
+        edit: ModelEdit,
+        views: ViewChanges,
+    },
     ReopenFailed {
+        reopen: Arc<ProjectReopen>,
+        registry: Option<uuid::Uuid>,
         repository: PathBuf,
         error: String,
     },
@@ -1267,6 +1288,17 @@ fn publish_with_mirror(
             });
             continue;
         }
+        if let Some(reopen) = &request.reopen {
+            if reopen.cancelled.is_cancelled() {
+                continue;
+            }
+            if reopen.registry.is_some() && reopen.registry != mirror.identity() {
+                // The window may have queued this on a new registry before
+                // this publisher learned its old connection was superseded.
+                *pending = Some((request, first));
+                return Err("the publisher's connection predates this project reopen".into());
+            }
+        }
         #[cfg(feature = "development")]
         if let Some(update) = terminal_creation_fixture::update(&request, client)? {
             updates
@@ -1279,6 +1311,7 @@ fn publish_with_mirror(
         *pending = Some((request.clone(), first));
         let seed_attempt = request.seed_attempt;
         let saved_checkout_attempt = request.saved_checkout_attempt;
+        let reopen = request.reopen;
         let placement = request
             .placement_close
             .as_ref()
@@ -1288,6 +1321,7 @@ fn publish_with_mirror(
             client,
             request.clone(),
             seed_attempt,
+            reopen.clone(),
             updates,
             mirror,
             placement,
@@ -1431,8 +1465,12 @@ fn publish_with_mirror(
                             error: error.to_string(),
                         });
                     }
-                    if let ModelEdit::ReopenProject { repository, .. } = request {
+                    if let (ModelEdit::ReopenProject { repository, .. }, Some(reopen)) =
+                        (request, reopen)
+                    {
                         let _ = updates.send_blocking(ModelUpdate::ReopenFailed {
+                            reopen,
+                            registry: mirror.identity(),
                             repository,
                             error: error.to_string(),
                         });
@@ -1459,6 +1497,7 @@ fn send(
         client,
         edit,
         seed_attempt,
+        None,
         updates,
         &mut Mirror::default(),
         None,
@@ -1471,6 +1510,7 @@ fn send_with_mirror(
     client: &mut ControlClient,
     edit: ModelEdit,
     seed_attempt: Option<uuid::Uuid>,
+    reopen: Option<Arc<ProjectReopen>>,
     updates: &async_channel::Sender<ModelUpdate>,
     mirror: &mut Mirror,
     placement: Option<&crate::workspace_model::views::Pane>,
@@ -1623,6 +1663,13 @@ fn send_with_mirror(
     let update = if let Some(attempt) = seed_attempt {
         ModelUpdate::SeedCommitted {
             attempt,
+            receipt,
+            edit: request,
+            views,
+        }
+    } else if let Some(reopen) = reopen {
+        ModelUpdate::ReopenCommitted {
+            reopen,
             receipt,
             edit: request,
             views,
@@ -2234,6 +2281,24 @@ impl Cagents {
         // A registry receipt can arrive after this scope began another seed.
         // Fence it before installing rows or capturing any projection source.
         let update = match update {
+            ModelUpdate::ReopenCommitted {
+                reopen,
+                receipt,
+                edit,
+                views,
+            } => {
+                if !self.workspace_model.observes_registry(receipt.identity) {
+                    return (Task::none(), Projection::Unchanged);
+                }
+                if let ModelEdit::ReopenProject { repository, .. } = &edit {
+                    self.settle_project_reopen(repository, &reopen);
+                }
+                ModelUpdate::Committed {
+                    receipt,
+                    edit,
+                    views,
+                }
+            }
             ModelUpdate::SeedCommitted {
                 attempt,
                 receipt,
@@ -2632,8 +2697,8 @@ impl Cagents {
                 };
                 Task::batch([reconcile, activation, self.sync_chrome()])
             }
-            ModelUpdate::SeedCommitted { .. } => {
-                unreachable!("seed receipts are fenced before projection")
+            ModelUpdate::SeedCommitted { .. } | ModelUpdate::ReopenCommitted { .. } => {
+                unreachable!("scoped receipts are fenced before projection")
             }
             ModelUpdate::ConnectedClosed {
                 model,
@@ -2750,11 +2815,6 @@ impl Cagents {
                     ModelEdit::RetireEmptyChannel { home, .. }
                     | ModelEdit::RetireUnnamedChannel { home, .. } => {
                         self.channel_ui.retiring.remove(&home.channel);
-                    }
-                    ModelEdit::ReopenProject { repository, .. } => {
-                        self.project_ui
-                            .reopening
-                            .retain(|_, path| path != repository);
                     }
                     _ => {}
                 }
@@ -2969,10 +3029,18 @@ impl Cagents {
                 let closed = self.apply_closed_project_tombstones();
                 Task::batch([closed, self.reconcile_workspace_model()])
             }
-            ModelUpdate::ReopenFailed { repository, error } => {
-                self.project_ui
-                    .reopening
-                    .retain(|_, path| path != &repository);
+            ModelUpdate::ReopenFailed {
+                reopen,
+                registry,
+                repository,
+                error,
+            } => {
+                if !registry
+                    .is_some_and(|identity| self.workspace_model.observes_registry(identity))
+                    || !self.settle_project_reopen(&repository, &reopen)
+                {
+                    return Task::none();
+                }
                 self.status = Some(
                     TransientNotice::error("Could not reopen project")
                         .with_workspace_error(error)
@@ -3000,6 +3068,7 @@ impl Cagents {
         let old_seed_refusals = self.join_workspace_model(model.identity);
         self.install_workspace_model_snapshot(model);
         self.shared_views.closed.extend(closed);
+        self.rebind_published_project_reopens();
         let closed = self.apply_closed_project_tombstones();
         // Let the verified snapshot admit matching scopes before saving and
         // offering seeds. Publishing first would seed even an authoritative
@@ -5034,6 +5103,53 @@ impl Cagents {
         }
     }
 
+    pub(super) fn cancel_published_project_reopen(&mut self, repository: &Path) {
+        if let Some(reopen) = self.project_ui.published_reopens.remove(repository) {
+            reopen.cancelled.cancel();
+        }
+    }
+
+    fn rebind_published_project_reopens(&mut self) {
+        let identity = self.workspace_model.identity;
+        let reopens = self
+            .project_ui
+            .published_reopens
+            .iter()
+            .filter(|(_, reopen)| {
+                reopen.registry != Some(identity) || reopen.cancelled.is_cancelled()
+            })
+            .map(|(repository, reopen)| {
+                reopen.cancelled.cancel();
+                ModelEdit::ReopenProject {
+                    repository: repository.clone(),
+                    name: reopen.name.clone(),
+                    kind: reopen.kind,
+                }
+            })
+            .collect::<Vec<_>>();
+        // Keep the local reopen intent through the new registry's snapshot.
+        // A read-only join leaves it pending until the first writable join.
+        for edit in reopens {
+            self.publish_model_edit(edit);
+        }
+    }
+
+    fn settle_project_reopen(&mut self, repository: &Path, reopen: &Arc<ProjectReopen>) -> bool {
+        if !self
+            .project_ui
+            .published_reopens
+            .get(repository)
+            .is_some_and(|pending| Arc::ptr_eq(pending, reopen))
+        {
+            return false;
+        }
+        self.project_ui.published_reopens.remove(repository);
+        self.project_ui
+            .reopening
+            .retain(|_, path| path != repository);
+        true
+    }
+
     /// Publishes a project this window opened.
     pub(super) fn publish_project_opened(&mut self, project_id: ProjectId) {
         let Some(project) = self.sidebar_model.project(project_id) else {
@@ -5147,7 +5263,7 @@ impl Cagents {
     fn publish_model_request(
         &mut self,
         admission: &WorkspaceWriteAdmission,
-        request: ModelRequest,
+        mut request: ModelRequest,
     ) -> bool {
         let edit = &request.edit;
         #[cfg(test)]
@@ -5190,6 +5306,24 @@ impl Cagents {
                 .seed_attempts
                 .insert(scope.clone(), *attempt);
         }
+        let reopen = if let ModelEdit::ReopenProject {
+            repository,
+            name,
+            kind,
+        } = edit
+        {
+            let reopen = Arc::new(ProjectReopen {
+                registry: (self.workspace_model.identity != NO_REGISTRY)
+                    .then_some(self.workspace_model.identity),
+                cancelled: CancellationToken::new(),
+                name: name.clone(),
+                kind: *kind,
+            });
+            request.reopen = Some(Arc::clone(&reopen));
+            Some((repository.clone(), reopen))
+        } else {
+            None
+        };
         if let Err(error) = self.workspace_model_tx.enqueue(admission, request) {
             if let Some((scope, attempt)) = seed {
                 self.refuse_view_seed(
@@ -5208,6 +5342,11 @@ impl Cagents {
                 self.note_channel_retitle_unqueued(id);
             }
             return false;
+        }
+        if let Some((repository, reopen)) = reopen
+            && let Some(previous) = self.project_ui.published_reopens.insert(repository, reopen)
+        {
+            previous.cancelled.cancel();
         }
         if let Some((id, gives_name)) = retitle {
             self.note_channel_retitle_queued(id, gives_name);
