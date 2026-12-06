@@ -311,6 +311,30 @@ pub fn docked_primary_layer<'a, Message: 'static>(
         .class(docked_primary(window_rounded))
 }
 
+/// A card that floats on the window beside the content it belongs to, such
+/// as a pane's inspector: COSMIC's Primary layer with the radius and shadow
+/// of an [`elevated`] surface, and no edge, since the fill and the shadow
+/// already set it apart from the window it floats on.
+///
+/// Its content is drawn on the Primary layer, as [`docked_primary_layer`]'s
+/// is, so a hover or a selection inside it is mixed from the card's fill.
+pub fn floating_primary_layer<'a, Message: 'static>(
+    content: impl Into<cosmic::Element<'a, Message>>,
+) -> cosmic::widget::LayerContainer<'a, Message, cosmic::Renderer> {
+    cosmic::widget::layer_container(content)
+        .layer(cosmic::cosmic_theme::Layer::Primary)
+        .class(cosmic::theme::Container::custom(|theme| {
+            widget::container::Style {
+                border: iced::Border {
+                    radius: RADIUS_M.into(),
+                    ..iced::Border::default()
+                },
+                shadow: ELEVATION,
+                ..cosmic::theme::Container::primary(theme.cosmic(), theme.transparent)
+            }
+        }))
+}
+
 /// The radius libcosmic gives a floating window's corners
 /// (`cosmic::app::Application::view_main`), so content painted into a window
 /// corner meets the window's outline instead of squaring it off.

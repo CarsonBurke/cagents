@@ -26,10 +26,21 @@ use super::*;
 /// A pane narrower than this and the inspector together closes it.
 pub(super) const PANE_CONTENT_MIN_WIDTH: f32 = 360.0;
 
-/// The gap between the floating toggle and the corner of the pane's content.
-pub(super) const TOGGLE_INSET: f32 = space::XS;
+/// The gap between the inspector's card and the edges of the pane it floats
+/// in.
+pub(super) const CARD_GAP: f32 = space::S;
 
-/// Content stops a standard gap before the floating toggle's leading edge.
+/// The space inside the inspector's card around its toolbar, so its
+/// controls sit concentric with the card's corners.
+pub(super) const CARD_PADDING: f32 = space::XS;
+
+/// The gap between the floating toggle and the top of the pane's content:
+/// where the toggle sits in the open card's toolbar, so opening the
+/// inspector leaves it in place.
+pub(super) const TOGGLE_INSET: f32 = CARD_GAP + CARD_PADDING;
+
+/// Content stops a standard gap before the floating toggle's leading edge,
+/// wherever the pane puts it.
 pub(super) const TOGGLE_CLEARANCE: f32 = TOGGLE_INSET + design::PRIMARY_CONTROL_SIZE + space::S;
 
 /// Whether a pane of `kind` can have an inspector.
@@ -1043,15 +1054,8 @@ impl Cagents {
 
     /// The toggle of the pane's inspector. It is mounted once per pane, so
     /// it keeps its identity, its focus and its tooltip whether it floats
-    /// over the pane's content or sits in the open inspector. `compact`
-    /// draws it at the size of the controls on a section header, where it
-    /// sits when no activity row leads the inspector.
-    pub(super) fn pane_inspector_toggle(
-        &self,
-        card: CardId,
-        open: bool,
-        compact: bool,
-    ) -> Element<'_, Message> {
+    /// over the pane's content or ends the open inspector's toolbar.
+    pub(super) fn pane_inspector_toggle(&self, card: CardId, open: bool) -> Element<'_, Message> {
         let label = workspace_widget::shortcut_tooltip(
             workspace_widget::GlobalShortcut::ToggleInspector,
             &self.settings.keyboard_shortcuts,
@@ -1063,9 +1067,6 @@ impl Cagents {
             .id(id);
         if open {
             toggle = toggle.tone(design::Tone::Themed(design::accent_color));
-        }
-        if compact {
-            toggle = toggle.compact();
         }
         toggle.into()
     }
@@ -1110,10 +1111,14 @@ impl Cagents {
             None if toolbar_hosts_toggle => (space(), no_splitter(), space()),
             None => {
                 let toggle = widget::container(
-                    widget::container(self.pane_inspector_toggle(card, false, false))
+                    widget::container(self.pane_inspector_toggle(card, false))
                         .class(cosmic::theme::Container::custom(floating_toggle_style)),
                 )
-                .padding(TOGGLE_INSET)
+                .padding(
+                    Padding::ZERO
+                        .top(TOGGLE_INSET)
+                        .right(self.card_trailing_gap(card) + CARD_PADDING),
+                )
                 .align_x(Alignment::End)
                 .align_y(Alignment::Start)
                 .width(Length::Fill)
@@ -1121,22 +1126,16 @@ impl Cagents {
                 (space(), no_splitter(), toggle.into())
             }
             Some(InspectorLayout::Docked) => {
-                let visible = width * progress;
                 let panel = crate::interaction::reveal_width(
-                    self.pane_inspector_panel(card, width, open),
+                    self.pane_inspector_panel(card, width, open, true),
                     width,
                     progress,
                 );
-                let splitter = widget::container(self.pane_inspector_splitter(card, width))
-                    .padding(Padding::ZERO.right(visible))
-                    .align_x(Alignment::End)
-                    .width(Length::Fill)
-                    .height(Length::Fill);
-                (panel, splitter.into(), space())
+                (panel, no_splitter(), space())
             }
             Some(InspectorLayout::Overlay) => {
                 let panel = crate::interaction::reveal_width(
-                    self.pane_inspector_panel(card, width, open),
+                    self.pane_inspector_panel(card, width, open, false),
                     width,
                     progress,
                 );
@@ -1187,16 +1186,39 @@ impl Cagents {
             || Message::ContextInspector(InspectorAction::ResizeFinished),
         )
         .default_width(design::INSPECTOR_DEFAULT_WIDTH)
+        // The card's fill and shadow set it apart from the content; the
+        // handle shows only while it is pointed at, held or focused.
+        .quiet()
         .into()
     }
 
-    /// The open inspector: the pane's sections, the first of which carries
-    /// the toggle, on the navigation pane's surface, which sets it apart from
-    /// the pane's content without a rule.
-    fn pane_inspector_panel(&self, card: CardId, width: f32, open: bool) -> Element<'_, Message> {
-        let sections = self.context_sections_view(card, width, |compact| {
-            self.pane_inspector_toggle(card, open, compact)
-        });
+    /// The gap between `card`'s inspector card and the pane's trailing
+    /// edge. Against the window's edge, the strip's inset for the window's
+    /// resize border already sets the card apart, so the two make one gap.
+    pub(super) fn card_trailing_gap(&self, card: CardId) -> f32 {
+        if self.workspace.card_at_viewport_edge() == Some(card) {
+            (CARD_GAP - self.trailing_edge_inset()).max(0.0)
+        } else {
+            CARD_GAP
+        }
+    }
+
+    /// The open inspector `width` wide, gaps included: a card floating on
+    /// the pane, as tall as what it holds up to the pane's height, with
+    /// its toolbar and the toggle at its top. `resizable` puts the
+    /// inspector's resize handle on the card's leading edge, where it draws
+    /// nothing until it is pointed at.
+    fn pane_inspector_panel(
+        &self,
+        card: CardId,
+        width: f32,
+        open: bool,
+        resizable: bool,
+    ) -> Element<'_, Message> {
+        let trailing = self.card_trailing_gap(card);
+        let inner = (width - CARD_GAP - trailing).max(0.0);
+        let sections =
+            self.context_card_view(card, inner, self.pane_inspector_toggle(card, open));
         let overlay = open
             && self.pane_inspector_layout(card) == Some(InspectorLayout::Overlay)
             && !self.modal_is_open();
@@ -1211,15 +1233,39 @@ impl Cagents {
                 ))
             .then_some(Message::ClosePaneInspector(card))
         });
-        widget::container(
-            design::docked_primary_layer(sections, false)
-                .width(Length::Fill)
-                .height(Length::Fill),
+        let surface: Element<'_, Message> = widget::container(
+            design::floating_primary_layer(sections).width(Length::Fill),
         )
-        .id(card_control_id(card, "inspector.panel"))
-        .width(width)
-        .height(Length::Fill)
-        .into()
+        .padding(Padding::ZERO.left(CARD_GAP))
+        .width(Length::Fill)
+        .into();
+        // The handle stands in the gap before the card, along its straight
+        // edge between the corners, so its accent never crosses the card.
+        let handle: Element<'_, Message> = if resizable {
+            widget::container(self.pane_inspector_splitter(card, width))
+                .padding(
+                    Padding::ZERO
+                        .top(design::RADIUS_M)
+                        .bottom(design::RADIUS_M)
+                        .left((CARD_GAP - crate::splitter::WIDTH) / 2.0),
+                )
+                .height(Length::Fill)
+                .into()
+        } else {
+            iced::widget::Space::new().into()
+        };
+        widget::container(crate::interaction::layer(surface, handle))
+            .id(card_control_id(card, "inspector.panel"))
+            .padding(
+                Padding::ZERO
+                    .top(CARD_GAP)
+                    .bottom(CARD_GAP)
+                    .right(trailing),
+            )
+            .align_y(Alignment::Start)
+            .width(width)
+            .height(Length::Fill)
+            .into()
     }
 }
 

@@ -626,20 +626,12 @@ impl Cagents {
                     .map(conversation::CandidateLink::of)
             },
         );
-        // Where the panel is too short for it, the list scrolls beneath its
-        // section's header, fading into the inspector's fill.
-        let content: Element<'_, Action> = crate::interaction::overflow_fade_y(
-            widget::scrollable(
-                widget::container(list)
-                    .padding(design::list::scroll_padding(WORK_LIST_PADDING))
-                    .width(Length::Fill),
-            )
-            .direction(iced::widget::scrollable::Direction::Vertical(
-                design::scrollbar(),
-            ))
-            .width(Length::Fill),
-            design::base,
-        );
+        // At its own height: the inspector card scrolls it with the
+        // sections around it.
+        let content: Element<'_, Action> = widget::container(list)
+            .padding(design::list::scroll_padding(WORK_LIST_PADDING))
+            .width(Length::Fill)
+            .into();
         content.map(Message::PullRequestUi)
     }
 }
@@ -1482,10 +1474,10 @@ mod workload {
             drop(std::hint::black_box(app.inspector_panel_pin()))
         });
         time("sections view", &|| {
-            drop(std::hint::black_box(app.context_sections_view(
+            drop(std::hint::black_box(app.context_card_view(
                 chat,
                 360.0,
-                |compact| app.pane_inspector_toggle(chat, true, compact),
+                app.pane_inspector_toggle(chat, true),
             )))
         });
     }

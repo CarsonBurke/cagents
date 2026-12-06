@@ -4311,8 +4311,6 @@ pub enum Message {
     /// Collapses this pane's inspector from over its content.
     ClosePaneInspector(CardId),
     ContextSection(context_sections::Action),
-    /// The inspector sections were laid out at this height.
-    ContextSectionsMeasured(f32),
     ContextInspector(InspectorAction),
     SelectSettingsCategory(SettingsCategory),
     SettingsSearchChanged(String),
@@ -5109,8 +5107,6 @@ pub struct Cagents {
     /// it has been mapped. The native Opened and Resized events replace it.
     window_width: f32,
     window_height: f32,
-    /// The inspector sections' laid-out height, once they have been shown.
-    context_sections_height: Option<f32>,
     /// Whether the main window is maximized or fullscreen, so the shell offers
     /// no resize border. Tracked here rather than read from `core`, which only
     /// learns it from Wayland window states.
@@ -12079,7 +12075,7 @@ impl Cagents {
         let inspector = card.is_some() && self.pane_has_inspector(id);
         let inspector_closed = inspector && self.pane_shows_inspector_toggle(id);
         let toolbar_toggle =
-            || inspector_closed.then(|| self.pane_inspector_toggle(id, false, false));
+            || inspector_closed.then(|| self.pane_inspector_toggle(id, false));
         let toolbar_hosts_toggle = browser_session.is_some()
             || matches!(
                 self.cards.get(&id),
@@ -17143,7 +17139,6 @@ impl Application for Cagents {
             window_scale_factor,
             window_width: 1_600.0,
             window_height: 900.0,
-            context_sections_height: None,
             window_filled: false,
             window_state_observed: false,
             right_edge_tiled: false,
@@ -20502,16 +20497,6 @@ impl Cagents {
             Message::ClosePaneInspector(card) => self.close_pane_inspector_overlay(card),
             Message::ContextSection(_) if self.modal_is_open() => Task::none(),
             Message::ContextSection(action) => self.handle_context_section(action),
-            // Reported on the first layout and whenever the size changes,
-            // including the width while the inspector slides open.
-            Message::ContextSectionsMeasured(height) => {
-                // Only the inspector's view reads the height.
-                if !self.update_tail_may_close_or_commit() {
-                    projection = Projection::Unchanged;
-                }
-                self.context_sections_height = Some(height);
-                Task::none()
-            }
             Message::ContextInspector(_) if self.modal_is_open() => Task::none(),
             Message::ContextInspector(action) => {
                 // A splitter drag reports every pointer move, most of which

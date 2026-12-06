@@ -3881,7 +3881,6 @@ fn editor_input_projects_only_when_it_changes_what_the_projection_reads() {
             card,
             action: repository_widget::EditorLspAction::Hover(None),
         }),
-        Message::ContextSectionsMeasured(240.0),
         Message::Palette(palette_ui::Action::Query("note".into())),
         Message::ContextInspector(InspectorAction::Resize {
             width: app.settings.inspector_width + 0.2,
@@ -3890,7 +3889,6 @@ fn editor_input_projects_only_when_it_changes_what_the_projection_reads() {
         drop(app.update(message));
     }
     assert_eq!(projections(), before, "pane-local input projects nothing");
-    assert_eq!(app.context_sections_height, Some(240.0));
 
     // A clean file's first edit makes it block navigation. The capture
     // treats that as projected state, though no stage reads it yet, so the
@@ -12318,7 +12316,6 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         window_scale_factor: 1.0,
         window_width: 1_600.0,
         window_height: 900.0,
-        context_sections_height: None,
         window_filled: false,
         window_state_observed: false,
         right_edge_tiled: false,
