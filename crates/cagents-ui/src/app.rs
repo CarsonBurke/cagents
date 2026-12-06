@@ -16354,7 +16354,7 @@ impl Cagents {
         self.save_settings_task(false)
     }
 
-    fn save_final_settings_and_view(&mut self) -> Result<(), String> {
+    fn save_settings_now(&mut self) -> Result<(), String> {
         let mut settings = self.capture_settings_save();
         // The final SQLite view does not need a writable settings file or
         // the settings writer's lock. Reuse the capture when both can save.
@@ -21595,7 +21595,7 @@ impl Drop for Cagents {
         self.latency.abandon_pending();
         self.persist();
         self.fold_settings_drafts();
-        if let Err(error) = self.save_final_settings_and_view() {
+        if let Err(error) = self.save_settings_now() {
             crate::diagnostics::record(crate::diagnostics::Event::SettingsFailed {
                 category: crate::diagnostics::Failure::Unknown,
             });
