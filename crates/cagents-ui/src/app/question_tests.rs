@@ -309,8 +309,11 @@ fn existing_checkout_offered(meanwhile: impl FnOnce(&mut Cagents, CardId)) -> Op
     fixture.open_review(&mut pane.review);
     let generation = pane.review.selection_generation();
     meanwhile(&mut app, card);
+    let preparation = crate::model::OperationId::new();
+    app.preparing_pr_checkouts.insert(card, preparation);
     let opening = app.update(Message::PullRequestCheckoutReady {
         card,
+        preparation,
         project,
         generation,
         target: fixture.target(),

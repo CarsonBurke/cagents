@@ -2236,7 +2236,7 @@ impl State {
     /// it, so the title, which needs more room than a toolbar row has, reads
     /// in [`Self::summary`] beneath it instead of being elided to a few
     /// letters between the controls.
-    pub fn header<'a>(&'a self, modal_open: bool) -> Element<'a, Action> {
+    pub fn header<'a>(&'a self, modal_open: bool, preparing_checkout: bool) -> Element<'a, Action> {
         let Some(target) = &self.target else {
             return widget::Space::new().into();
         };
@@ -2286,6 +2286,7 @@ impl State {
                 .on_press_maybe(
                     (!modal_open
                         && !busy
+                        && !preparing_checkout
                         && !self.existing_checkout.busy()
                         && self.context.is_some()
                         && self.range.is_some())

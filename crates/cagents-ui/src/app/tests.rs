@@ -1449,8 +1449,11 @@ fn prepared_pr_checkout_rechecks_original_branch_source_and_update_admission() {
             .unwrap(),
         );
         app.update_prepared = changed == "update";
+        let preparation = crate::model::OperationId::new();
+        app.preparing_pr_checkouts.insert(card, preparation);
         drop(app.update(Message::PullRequestCheckoutReady {
             card,
+            preparation,
             project,
             generation,
             target,
