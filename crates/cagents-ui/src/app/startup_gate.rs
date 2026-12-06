@@ -1116,13 +1116,29 @@ impl Cagents {
                 .clone()
                 .map_or_else(Task::none, inspect_late_restore);
         }
+        if self.startup_gate.saving || self.startup_gate.opened != Some(inspection.context.opened) {
+            return Task::none();
+        }
+        // A newer Ready ends the confirmed restore for this daemon even if
+        // the pane inventory changed. Only an exact current inspection can
+        // use that answer to verify the panes.
+        if let Ok(observed) = &inspection.outcome
+            && observed.state == StartupState::Ready
+            && self.current_restore().is_some_and(|progress| {
+                progress.owner.proof == observed.proof && progress.owner.socket == observed.socket
+            })
+        {
+            self.startup_gate.restoring = None;
+            if self.startup_gate.daemon.as_ref().is_some_and(|previous| {
+                matches!(previous.daemon.state, StartupState::Restoring { .. })
+            }) {
+                self.startup_gate.daemon = None;
+            }
+        }
         if self.startup_gate.inspecting.as_ref() != Some(&inspection.context) {
             return Task::none();
         }
         self.startup_gate.inspecting = None;
-        if self.startup_gate.saving || self.startup_gate.opened != Some(inspection.context.opened) {
-            return Task::none();
-        }
         // Its restoring is why panes are refused, so that time does not count
         // against them, however late this answer found them already reported.
         if matches!(&inspection.outcome, Ok(observation)

@@ -808,6 +808,29 @@ fn a_changed_pane_inventory_at_the_deadline_keeps_the_confirmed_restore() {
 }
 
 #[test]
+fn a_same_daemon_ready_ends_the_restore_after_the_waiting_panes_settle() {
+    let (mut app, cards) = waiting(2);
+    drop(deliver(
+        &mut app,
+        Ok(StartupState::Restoring { awaiting: 2 }),
+    ));
+    let ready = inspection(&mut app, Ok(StartupState::Ready));
+    end_terminals(&mut app, &cards);
+    assert_eq!(app.startup_state_inspected(ready).units(), 0);
+    assert!(app.current_restore().is_none());
+    assert!(
+        app.startup_gate.daemon.is_none(),
+        "the old pane check was retired"
+    );
+    assert!(!app.startup_gate.saving);
+
+    elapse(&mut app, launcher_budget(2));
+    drop(app.verify_startup_gate());
+    assert!(app.startup_gate.saving);
+    assert_eq!(reported(&app), None);
+}
+
+#[test]
 fn ready_or_a_different_daemon_retires_the_late_inspection_without_a_retained_notice() {
     let mut replacement = fixture_proof();
     replacement.host_incarnation = "replacement".into();
