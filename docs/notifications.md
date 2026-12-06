@@ -107,3 +107,34 @@ attention ledger when **Show message previews** is enabled for desktop
 notifications. A title can come from a bounded label based on the first
 message. Alerts use generic text when a title is unavailable. The relay receives
 no separate message excerpts, request contents or workspace paths.
+
+## Phone alerts through the cagents app
+
+The cagents app can subscribe to wakes from the computers it is paired with,
+through the push service on the phone, such as Firebase Cloud Messaging or a
+UnifiedPush distributor. No ntfy topic or setup on the computer is needed. When
+the daemon records a request or failure, it wakes the phone. The app then
+connects over SSH, reads the notices and shows them itself. With
+`cagents mobile notify set --finished true`, successful completions wake the
+phone too. When you read a notice that woke the phone, on any device, the
+daemon wakes the phone again so that it can withdraw the alert.
+
+Each wake is encrypted to the phone (RFC 8291) and says only what kind it is
+(needs you, finished or cleared) beside a random marker. If the app can't reach
+the computer after a wake that says an agent needs you, it shows a generic
+“An agent needs you” alert. The push service sees the endpoint, the size and
+time of each wake, its urgency, and one of the labels `needs`, `done` or
+`clear`, but not titles, messages or which conversation woke the phone. The
+label lets a push service replace an undelivered wake with a newer one, though
+services don't always do so. The daemon limits wakes itself: a burst of notices
+sends one wake, and successive wakes to a phone are at least five seconds
+apart.
+Wakes about requests expire after an hour, and other wakes after six hours. The
+daemon honors the service's rate limits and tries a wake at most three times.
+
+The daemon signs wakes with a key stored in `mobile-push-vapid.key` beside the
+notification settings. The app's registrations are stored in
+`mobile-push.json`. Both files are readable only by you. Each registration
+belongs to one pairing. A phone can register only while paired, and the daemon
+checks the pairing again before each wake. Removing or replacing the SSH
+pairing stops the wakes and discards the registration.

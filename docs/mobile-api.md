@@ -168,6 +168,7 @@ Decide by features, never by comparing `server_version`.
 | `queue_control` | A conversation state's `controls` and `send_now`, and `conversation.remove_queued` and `conversation.send_queued_now`. See [Composing](#composing). |
 | `chat_settings` | The catalog's `models` and `permission_modes`, the state's `reasoning`, `permission_mode` and `fast_mode`, and `conversation.set_model`, `conversation.set_permission_mode`, `conversation.set_fast_mode` and `conversation.compact`. See [Composing](#composing). |
 | `slash_commands` | The catalog's `commands` and `skills`, and `conversation.send` running a message that names a command, as the desktop does. See [Composing](#composing). |
+| `push_wake` | The welcome's `push`, and `notifications.register` and `notifications.unregister`. See [Push wake](#push-wake). |
 
 - An absent `features` means the computer predates the list and has no
   feature beyond what `conversation_details` says.
@@ -255,6 +256,8 @@ Detail requests return one page in the request's `ok` reply.
 | `conversation.set_fast_mode` | `session`, `enabled` | Turns fast mode on or off. |
 | `conversation.compact` | `session` | Summarises the history to free context. |
 | `conversation.answer` | `session`, `request`, `action`, `answers`, `note` | Answers a pending request. |
+| `notifications.register` | `phone`, `endpoint`, `p256dh`, `auth` | Wakes this phone through its push service. See [Push wake](#push-wake). |
+| `notifications.unregister` | `phone` | Stops waking this phone. |
 
 The `conversation.load_earlier`, `send`, `interrupt` and `answer` ops, and
 the composing ops after `interrupt`, need the conversation to be watched.
@@ -303,6 +306,47 @@ approval or consent request.
 
 Acknowledgement uses the exact notice ID. A newer notice for the same
 conversation has its own ID.
+
+### Push wake
+
+With `push_wake`, the computer can wake the phone through its push service
+while the app isn't connected. The welcome's `push.vapid` is the computer's
+VAPID public key (RFC 8292): an uncompressed P-256 point, base64url without
+padding. Subscribe with it as the application server key, then send the
+subscription:
+
+```json
+{"type":"request","id":9,"op":"notifications.register","params":{"phone":"SHA256:Hm9y…","endpoint":"https://fcm.googleapis.com/fcm/send/…","p256dh":"BCVx…","auth":"BTBZ…"}}
+```
+
+- `phone` is the SHA-256 fingerprint of the phone's pairing key, as
+  `ssh-keygen -l` shows it. Registering fails with `not_found` unless that key
+  is paired with this computer for the app.
+- `endpoint` is the subscription's public HTTPS URL, at most 1024 bytes.
+- `p256dh` is the subscription's uncompressed P-256 public key and `auth` its
+  16-byte secret, both base64url. A malformed value fails with `bad_request`.
+- Registering again replaces the phone's subscription. `notifications.unregister`
+  with the same `phone` removes it and succeeds when there is none.
+
+Each wake is an RFC 8291 `aes128gcm` message whose plaintext is its kind, a
+colon and 16 random bytes in base64url, such as `n:3q2-7wAAAAAAAAAAAAAAAA`. It
+carries no notice. On any wake, connect and read the notices with
+`notifications.watch`, then show or withdraw alerts to match.
+
+| Kind | `Topic` | `Urgency` | Sent when |
+| --- | --- | --- | --- |
+| `n` | `needs` | `high` | An agent waits on the person or failed. |
+| `d` | `done` | `normal` | An agent finished, when the person asked to hear about that. |
+| `c` | `clear` | `normal` | A notice that woke the phone was read or resolved elsewhere. |
+
+Only after an `n` wake should a failed fetch post a generic alert, such as
+“An agent needs you”. Ignore a kind you don't know. A push service may or may
+not collapse undelivered wakes that share a `Topic`, so the phone can receive
+several wakes for one change; each just means fetch again.
+
+The computer stops waking a phone whose pairing is removed or replaced, and
+forgets a subscription its push service reports gone. Register again after
+pairing again, and whenever the push service gives the app a new subscription.
 
 ### Sessions
 
