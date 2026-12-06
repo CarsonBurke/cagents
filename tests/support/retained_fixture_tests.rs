@@ -163,3 +163,65 @@ fn a_fixture_failure_is_reported_in_the_failing_tests_captured_output() {
         "the fixture's failure escaped libtest's capture:\n{stderr}"
     );
 }
+
+#[test]
+fn fixture_scratch_is_retired_only_after_a_settled_pass() {
+    const OUTCOME: &str = "CAGENTS_TEST_RETAINED_SCRATCH_OUTCOME";
+    const PARENT: &str = "CAGENTS_TEST_RETAINED_SCRATCH_PARENT";
+    const SCRATCH: &str = "CAGENTS_TEST_RETAINED_SCRATCH_PATH";
+    if let Ok(outcome) = std::env::var(OUTCOME) {
+        let parent = std::path::PathBuf::from(std::env::var_os(PARENT).unwrap());
+        if run_isolated_with_scratch(&parent, SCRATCH, "scratch-") {
+            return;
+        }
+        let scratch = std::path::PathBuf::from(std::env::var_os(SCRATCH).unwrap());
+        let family = detached_family(&scratch, "success");
+        let processes = wait_for_family(&scratch);
+        println!("fixture scratch owners: {} {}", processes[0], processes[1]);
+        // The private supervisor owns these deliberately escaped fixture
+        // processes once the worker returns, even when it panics.
+        std::mem::forget(family);
+        assert_eq!(outcome, "pass", "intentional fixture scratch failure");
+        return;
+    }
+
+    let thread = std::thread::current();
+    let exact = thread.name().unwrap();
+    for outcome in ["pass", "fail"] {
+        let parent = tempfile::tempdir().unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", exact, "--nocapture", "--test-threads=1"])
+            .env(OUTCOME, outcome)
+            .env(PARENT, parent.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let transcript = format!("{stdout}\n{stderr}");
+        assert_eq!(output.status.success(), outcome == "pass", "{transcript}");
+        let processes = transcript
+            .split_once("fixture scratch owners: ")
+            .and_then(|(_, report)| report.lines().next())
+            .unwrap_or_else(|| panic!("missing fixture descendant report\n{transcript}"))
+            .split_whitespace()
+            .map(|pid| pid.parse().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(processes.len(), 2);
+        assert_reaped(&processes, outcome);
+        let entries = std::fs::read_dir(parent.path())
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        match outcome {
+            "pass" => assert!(entries.is_empty()),
+            _ => {
+                let [entry] = entries.as_slice() else {
+                    panic!("one failed scratch fixture")
+                };
+                assert!(entry.path().join("provider").is_file());
+                assert!(entry.path().join("grandchild").is_file());
+                assert!(transcript.contains("intentional fixture scratch failure"));
+            }
+        }
+    }
+}
