@@ -559,3 +559,27 @@ fn variants_after_the_older_protocols_are_refused_or_withheld() {
     assert!(!refusal.retryable);
     assert!(refusal.message.contains(&PROTOCOL_VERSION.to_string()));
 }
+
+#[test]
+fn named_frames_cannot_be_admitted_as_baseline_requests() {
+    use crate::terminal_ipc::{ClientEnvelope, capabilities::Capability, named::NamedEnvelope};
+
+    let envelope = NamedEnvelope::new(
+        PROTOCOL_VERSION,
+        1,
+        crate::model::HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        },
+        Capability::WorkspaceSequenceNamed,
+        (),
+    )
+    .unwrap();
+    let bytes = postcard::to_stdvec(&envelope.wire()).unwrap();
+    assert!(
+        postcard::from_bytes::<ClientEnvelope>(&bytes).is_err_or(|legacy| {
+            legacy.version != PROTOCOL_VERSION && older_client(legacy.version).is_none()
+        })
+    );
+}

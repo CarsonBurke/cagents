@@ -111,7 +111,9 @@ class LedgerContractTests(unittest.TestCase):
         self.ok("--record")
 
     def write(self, path, text):
-        (self.root / path).write_text(text)
+        destination = self.root / path
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text(text)
 
     def replace(self, path, old, new):
         file = self.root / path
@@ -240,6 +242,42 @@ class LedgerContractTests(unittest.TestCase):
         self.assertIn(f"CONFLICT (add/add): Merge conflict in {path}", result.stdout)
         unmerged = self.git("ls-files", "-u", "--", path).stdout.splitlines()
         self.assertEqual(len(unmerged), 2, unmerged)
+
+    def capability(self, name, payload=1):
+        frame = (bytes.fromhex("0000000200") + bytes([payload])).hex()
+        path = f"{CHECK.CAPABILITY_FIXTURES}/{name}.json"
+        self.write(path, json.dumps({"feature": name, "request": frame, "response": frame}))
+        return path
+
+    def test_independent_named_operations_merge_without_a_new_protocol_number(self):
+        self.write(CHECK.CAPABILITY_WIRE_SOURCE, "pub struct NamedEnvelope { pub name: String }")
+        base = self.base()
+        self.git("checkout", "-qb", "left")
+        left_path = self.capability("example.left.v1")
+        self.ok("--base-ref", base)
+        left = self.commit()
+        self.git("checkout", "-qb", "right", base)
+        right_path = self.capability("example.right.v1")
+        self.commit()
+        self.git("merge", "--no-commit", left)
+        self.ok("--base-ref", left)
+        self.assertTrue((self.root / left_path).is_file())
+        self.assertTrue((self.root / right_path).is_file())
+        self.assertEqual(list((self.root / CHECK.FIXTURES).glob("*.json")), [
+            self.root / CHECK.FIXTURES / "127.json"
+        ])
+
+    def test_named_fixture_and_carrier_shape_stay_stable(self):
+        self.write(CHECK.CAPABILITY_WIRE_SOURCE, "pub struct NamedEnvelope { pub name: String }")
+        path = self.capability("example.read.v1")
+        base = self.base()
+        self.capability("example.read.v1", payload=2)
+        self.refuses("--base-ref", base, contains="Recorded capability frames are immutable")
+        self.capability("example.read.v1")
+        self.replace(CHECK.CAPABILITY_WIRE_SOURCE, "String", "Vec<u8>")
+        self.refuses("--base-ref", base, contains="named capability envelope changed")
+        (self.root / path).unlink()
+        self.refuses("--base-ref", base, contains=path)
 
     def test_selected_source_and_snapshot_symlinks_are_refused(self):
         path = self.root / "src/agent.rs"

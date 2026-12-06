@@ -11,6 +11,8 @@ that history if a wire-format fixture is deleted. A bump cannot merge without
 deciding about the protocol it replaces. CI checks the decisions, and Rust
 tests prove each pinned source. Keep recordings only for the current protocol,
 pinned sources, and protocols used by the older-client or regression proofs.
+Named capability recordings live in a subdirectory and do not create a new
+live-update source or a retirement decision.
 
 The publisher also supplies the protocols of earlier public release tags.
 Those must still be qualified by the release being published.

@@ -2460,13 +2460,41 @@ runtime methods and standard nonserialization derives do not change the record.
 This partial contract covers the parallel protocol-number collisions reported
 in #2119. It is a source guard, not a serializer schema or a wire fingerprint.
 
-When a covered declaration changes, choose a fresh `PROTOCOL_VERSION`, then run
-`scripts/check-protocol-contract --record`. Commit the new
-`tests/fixtures/protocol-contract/<version>.json` alongside the source change.
-Keep old snapshots unchanged. Two branches choosing the same new version add
-the same snapshot path: different contracts cause a Git add/add conflict. After
-combining the source changes, choose another unused version and regenerate its
-snapshot rather than keeping one branch's stale snapshot.
+### Adding an optional daemon IPC operation
+
+Use a named capability for an additive request and reply, following
+the workspace-sequence read in `src/control/named_client.rs` and
+`crates/cagents-host/src/host/client/named.rs`. A plain ControlClient Connect
+offers its supported names and the daemon returns their intersection. An
+older peer ignores the offer and responds with the original Connected frame. The answer applies to
+that connection. The update-source and terminal-resume handshakes use the
+baseline path.
+
+Name the capability after the operation and include a revision, such as
+`workspace.sequence.named.v1`. Check the negotiated name before sending.
+The daemon checks it before dispatch and uses its ordinary proof and
+authorization checks. Use the named framing for the request and correlated
+reply, retaining an existing baseline fallback if the caller has one.
+Advertise a name only on readers that can handle it. An unsolicited extension
+needs its own subscription and a delivery gate before it can reach an
+unnegotiated connection. A stream handoff must preserve the negotiated state
+for any capabilities its new owner uses.
+
+Keep each feature's payload independent of other features' layouts. Record
+one framed request and reply in
+`tests/fixtures/wire-formats/capabilities/<feature>.json` and verify the
+bytes in Rust. Exercise the operation with and without a successful
+negotiation. Give an incompatible revision its own name and recording.
+Additive features leave `PROTOCOL_VERSION`, the numeric snapshots,
+`proven_at` and the update-source lists alone.
+
+A breaking change to the baseline, or a release that deliberately establishes
+a new baseline, takes a fresh `PROTOCOL_VERSION`. Run
+`scripts/check-protocol-contract --record`, record the numeric wire format,
+re-prove older clients, and qualify or retire the previous baseline. Preserve
+recordings required by the published and qualified update sources. When
+working beside a PR that already took a number under the earlier rule,
+preserve its artifacts until it lands or its author migrates it.
 
 Script CI compares a pull request's merge result with the merge's base parent,
 and a main push with the revision it replaced, fetching that exact object if the

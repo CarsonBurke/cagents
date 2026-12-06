@@ -17,6 +17,7 @@ use crate::{
         ShutdownOutcome, TerminalDescriptor, TerminalScroll, TerminalSnapshot, TerminalVisibility,
         WireTerminalEvent,
         capabilities::{Capabilities, Hello, read_hello},
+        named::Frame as RequestFrame,
         validate_proof,
     },
 };
@@ -33,6 +34,7 @@ use super::{
 pub(super) mod older_clients;
 use older_clients::{is_cli_peer, older_client};
 
+mod named;
 mod project_sessions;
 #[cfg(any(test, feature = "development"))]
 mod reply_fixture;
@@ -340,29 +342,36 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
     // an update. Any other older client is refused as before.
     let mut protocol = None;
     let mut older = None;
+    let mut negotiated = Capabilities::default();
     #[cfg(feature = "development")]
     let mut fixture_peer = None;
     loop {
-        let frame = if connected {
+        let (envelope, offer) = if connected {
             // An older CLI's requests are read as it encoded them; see
             // `REQUEST_FIELDS_DECODED_WITHOUT`.
-            crate::terminal_ipc::decoding_from(protocol.unwrap_or(PROTOCOL_VERSION), || {
-                codec.read::<ClientEnvelope>(&mut reader).map(|envelope| {
-                    envelope.map(|envelope| Hello {
-                        envelope,
-                        capabilities: Ok(None),
-                    })
-                })
-            })
+            let frame =
+                crate::terminal_ipc::decoding_from(protocol.unwrap_or(PROTOCOL_VERSION), || {
+                    codec.read_decoding(&mut reader, RequestFrame::decode)
+                });
+            match frame {
+                Ok(Some(RequestFrame::Baseline(envelope))) => (envelope, Ok(None)),
+                Ok(Some(RequestFrame::Named(frame))) => {
+                    if !named::serve(&host, client_id, &reader, &delivery, frame, negotiated) {
+                        break;
+                    }
+                    continue;
+                }
+                _ => break,
+            }
         } else {
-            read_handshake_frame(&mut reader, handshake_deadline)
-        };
-        let Ok(Some(Hello {
-            envelope,
-            capabilities: offer,
-        })) = frame
-        else {
-            break;
+            let Ok(Some(Hello {
+                envelope,
+                capabilities,
+            })) = read_handshake_frame(&mut reader, handshake_deadline)
+            else {
+                break;
+            };
+            (envelope, capabilities)
         };
         if protocol.is_none() {
             // After the first frame, Darwin's peer PID names the process that
@@ -502,6 +511,7 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
             {
                 break;
             }
+            negotiated = capabilities.unwrap_or_default();
             for message in replay {
                 let message = ServerEnvelope {
                     version: PROTOCOL_VERSION,
