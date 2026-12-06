@@ -10246,7 +10246,7 @@ fn a_drop_that_leaves_items_out_says_so_at_the_composer() {
             Arc::new(file_drop::Insertion {
                 text: "https://example.invalid/comparison ".into(),
                 refused: 1,
-                kept: Vec::new(),
+                ..Default::default()
             }),
             Ok(vec![image.clone()]),
         )));
@@ -11776,7 +11776,7 @@ fn a_mixed_drop_replaces_selection_once_and_keeps_its_images_after_its_own_prose
             Arc::new(file_drop::Insertion {
                 text: "https://example.invalid/comparison ".into(),
                 refused: 0,
-                kept: Vec::new(),
+                ..Default::default()
             }),
             Ok(vec![image.clone()]),
         )));

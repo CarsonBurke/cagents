@@ -415,7 +415,10 @@ where
 fn drop_insertion(dropped: &file_drop::Dropped) -> file_drop::Insertion {
     use file_drop::Spelling;
     if crate::device::is_remote() {
-        dropped.insertion_elsewhere(Spelling::Plain)
+        dropped.insertion_elsewhere(
+            Spelling::Plain,
+            "this conversation runs on another computer, so only files it can attach reach it.",
+        )
     } else {
         dropped.insertion(Spelling::Plain)
     }

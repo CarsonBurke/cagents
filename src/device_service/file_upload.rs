@@ -41,7 +41,7 @@ pub fn limit(provider: crate::agent::Provider) -> u64 {
 /// Why a file is larger than `provider` takes from a device window.
 pub fn too_large(provider: crate::agent::Provider, name: &str) -> String {
     format!(
-        "{name} is larger than the {} MiB this conversation takes from another computer.",
+        "{name} is larger than the {} MiB this conversation can be sent.",
         limit(provider) / (1024 * 1024)
     )
 }
@@ -109,8 +109,13 @@ mod receive {
     const PARTIAL: &str = ".partial";
 
     const INTERRUPTED: &str = "The file transfer was interrupted. Attach the file again.";
-    const FULL: &str = "The device's store of files sent to it is full (2 GiB or 4096 files). \
-        Files are kept for 30 days; remove some from it, or wait, then attach this one again.";
+    fn full(store: &Path) -> String {
+        format!(
+            "The device's store of files sent to it is full (2 GiB or 4096 files). Files are kept \
+             for 30 days; remove some from {} on the device, or wait, then attach this one again.",
+            store.display()
+        )
+    }
 
     /// The device's upload store, private to its account.
     pub(super) struct Store {
@@ -202,8 +207,15 @@ mod receive {
             let directory =
                 fs_safety::create_directories_beneath(&self.root, Path::new(&folder), 0o700)
                     .map_err(storage_error)?;
-            fs_safety::rename_new_between(&self.partial, temporary, &directory, OsStr::new(name))
-                .map_err(storage_error)?;
+            if let Err(error) = fs_safety::rename_new_between(
+                &self.partial,
+                temporary,
+                &directory,
+                OsStr::new(name),
+            ) {
+                let _ = fs_safety::remove_directory_within(&self.root, OsStr::new(&folder));
+                return Err(storage_error(error));
+            }
             fs_safety::sync_directory(&directory).map_err(storage_error)?;
             fs_safety::sync_directory(&self.partial).map_err(storage_error)?;
             Ok(self.root.path().join(folder).join(name))
@@ -264,8 +276,19 @@ mod receive {
             return Store::at(&path).map(std::sync::Arc::new);
         }
         let mut store = STORE.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(store) = store.as_ref() {
-            return Ok(store.clone());
+        // Someone may have removed the folder to make room; open it afresh
+        // rather than failing every later upload until the daemon restarts.
+        if let Some(held) = store.as_ref()
+            && held
+                .partial
+                .metadata()
+                .is_ok_and(|metadata| metadata.nlink() > 0)
+            && held
+                .root
+                .metadata()
+                .is_ok_and(|metadata| metadata.nlink() > 0)
+        {
+            return Ok(held.clone());
         }
         let opened = std::sync::Arc::new(Store::open()?);
         *store = Some(opened.clone());
@@ -342,8 +365,10 @@ mod receive {
                 attachment: None,
             });
         }
+        // The whole file stays reserved until it is in the store.
+        let kept = finish(upload);
         release(key);
-        finish(upload).map(|path| crate::device_service::Reply::FileStaging {
+        kept.map(|path| crate::device_service::Reply::FileStaging {
             received: part.total,
             attachment: Some(crate::chat::Attachment::file(path)),
         })
@@ -353,6 +378,10 @@ mod receive {
     /// opens its partial file.
     fn begin(key: Key, part: &FilePart) -> Result<Upload, String> {
         let store = store()?;
+        // Walking the store happens before taking the lock, so other uploads'
+        // parts don't wait on it. An upload keeps its reservation until its
+        // file is in the store, so one finishing meanwhile is still counted.
+        let (bytes, files) = store.sweep(SystemTime::now())?;
         let mut uploads = UPLOADS.lock().unwrap_or_else(PoisonError::into_inner);
         let uploads = uploads.get_or_insert_with(Uploads::default);
         if uploads.held.len() + uploads.busy.len() >= MAX_UPLOADS {
@@ -364,11 +393,10 @@ mod receive {
             .map(|upload| upload.total)
             .chain(uploads.busy.values().copied())
             .fold(0, u64::saturating_add);
-        let (bytes, files) = store.sweep(SystemTime::now())?;
         if files + uploads.held.len() + uploads.busy.len() >= MAX_STORED
             || bytes.saturating_add(reserved).saturating_add(part.total) > MAX_STORE_BYTES
         {
-            return Err(FULL.into());
+            return Err(full(store.root.path()));
         }
         let (file, temporary) =
             fs_safety::create_temporary_in(&store.partial, 0o600).map_err(storage_error)?;
@@ -776,6 +804,64 @@ mod tests {
                 "{error}"
             );
             assert!(!store.join(".partial").exists() || partials(store) == 0);
+        });
+    }
+
+    fn age(path: &std::path::Path, by: std::time::Duration) {
+        std::fs::File::open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - by)
+            .unwrap();
+    }
+
+    fn keep_one(connection: u64, name: &str) -> std::path::PathBuf {
+        let mut answer = None;
+        for part in parts(b"kept", name, Provider::Omp) {
+            answer = Some(receive(connection, part).unwrap());
+        }
+        let Some(Reply::FileStaging {
+            attachment: Some(attachment),
+            ..
+        }) = answer
+        else {
+            panic!("a one-part file is kept at once");
+        };
+        attachment.path
+    }
+
+    #[test]
+    fn a_new_upload_clears_expired_files_and_abandoned_partials() {
+        with_store(|store| {
+            let old = keep_one(9_005, "old.txt");
+            let folder = old.parent().unwrap().to_owned();
+            age(&folder, RETENTION + std::time::Duration::from_secs(60));
+            let fresh = keep_one(9_005, "fresh.txt");
+            let abandoned = store.join(".partial").join("abandoned");
+            std::fs::write(&abandoned, b"half").unwrap();
+            age(&abandoned, IDLE * 2 + std::time::Duration::from_secs(60));
+
+            keep_one(9_005, "next.txt");
+            assert!(!folder.exists(), "a folder past retention goes");
+            assert!(fresh.exists(), "a recent one stays");
+            assert!(!abandoned.exists(), "an abandoned partial file goes");
+        });
+    }
+
+    #[test]
+    fn a_full_store_refuses_a_file_and_says_where_it_is() {
+        with_store(|store| {
+            keep_one(9_006, "first.txt");
+            for _ in 1..MAX_STORED {
+                std::fs::create_dir(store.join(uuid::Uuid::new_v4().simple().to_string())).unwrap();
+            }
+            let error = receive(
+                9_006,
+                parts(b"one more", "more.txt", Provider::Omp).remove(0),
+            )
+            .unwrap_err();
+            assert!(error.contains("is full"), "{error}");
+            assert!(error.contains(&store.display().to_string()), "{error}");
+            assert_eq!(partials(store), 0);
         });
     }
 

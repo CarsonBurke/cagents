@@ -349,6 +349,8 @@ pub struct Insertion {
     /// The names of files on this computer left out of text bound for a pane
     /// that runs on another computer, which can't open them by these paths.
     pub kept: Vec<String>,
+    /// Why [`Self::kept`] was left out, from the pane's point of view.
+    pub kept_reason: &'static str,
 }
 
 impl Insertion {
@@ -377,9 +379,7 @@ impl Insertion {
                 names.len() - NAMED
             ),
         };
-        Some(format!(
-            "Left out {names}: dropped items stay on this computer, and this pane runs on another."
-        ))
+        Some(format!("Left out {names}: {}", self.kept_reason))
     }
 
     fn refused_note(&self) -> Option<String> {
@@ -419,26 +419,32 @@ impl Dropped {
     /// in bracketed paste mode, and inserting some other name than the one
     /// dropped would be worse than inserting none.
     pub fn insertion(&self, spelling: Spelling) -> Insertion {
-        self.insertion_reaching(spelling, true)
+        self.insertion_reaching(spelling, None)
     }
 
     /// The text to insert for this drop into a pane that runs on another
     /// computer: as [`Self::insertion`], but a file on this computer is left
     /// out, by name, rather than inserted as a path that computer can't open.
-    pub fn insertion_elsewhere(&self, spelling: Spelling) -> Insertion {
-        self.insertion_reaching(spelling, false)
+    /// `reason` completes the note naming them, in the pane's own terms.
+    pub fn insertion_elsewhere(&self, spelling: Spelling, reason: &'static str) -> Insertion {
+        self.insertion_reaching(spelling, Some(reason))
     }
 
-    fn insertion_reaching(&self, spelling: Spelling, files: bool) -> Insertion {
+    fn insertion_reaching(&self, spelling: Spelling, elsewhere: Option<&'static str>) -> Insertion {
         match self {
             Self::Text(text) => Insertion {
                 text: text.clone(),
                 ..Insertion::default()
             },
             Self::Items(items) => {
-                let mut insertion = Insertion::default();
+                let mut insertion = Insertion {
+                    kept_reason: elsewhere.unwrap_or_default(),
+                    ..Insertion::default()
+                };
                 for item in items {
-                    if !files && let Item::File(path) = item {
+                    if elsewhere.is_some()
+                        && let Item::File(path) = item
+                    {
                         let name = path.file_name().unwrap_or(path.as_os_str());
                         insertion.kept.push(name.to_string_lossy().into_owned());
                         continue;
@@ -549,7 +555,7 @@ mod tests {
             Insertion {
                 text: "/home/reader/notes.txt ".into(),
                 refused: 0,
-                kept: Vec::new(),
+                ..Insertion::default()
             }
         );
     }
@@ -572,15 +578,12 @@ mod tests {
             URI_LIST,
             b"file:///home/me/Downloads/\r\nhttps://example.com/a\r\nfile:///tmp/log%20one.txt\r\n",
         );
-        let insertion = dropped.insertion_elsewhere(Spelling::Shell);
+        let insertion = dropped.insertion_elsewhere(Spelling::Shell, "it runs elsewhere.");
         assert_eq!(insertion.text, "https://example.com/a ");
         assert_eq!(insertion.kept, ["Downloads", "log one.txt"]);
         assert_eq!(
             insertion.refusal().as_deref(),
-            Some(
-                "Left out Downloads and log one.txt: dropped items stay on this computer, \
-                 and this pane runs on another."
-            )
+            Some("Left out Downloads and log one.txt: it runs elsewhere.")
         );
         // Here, the same drop inserts every path.
         assert!(dropped.insertion(Spelling::Shell).kept.is_empty());
@@ -754,7 +757,7 @@ mod tests {
             Insertion {
                 text: "echo 'hi'\nthere".into(),
                 refused: 0,
-                kept: Vec::new(),
+                ..Insertion::default()
             }
         );
         assert_eq!(inserted("UTF8_STRING", b"").text, "");

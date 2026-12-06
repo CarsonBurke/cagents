@@ -6338,7 +6338,7 @@ impl Runtime {
                         match row {
                             ComposerRow::Attach => (
                                 Icon::Attachment,
-"Attach files or images…".into(),
+                                "Attach files or images…".into(),
                                 "Add to this draft".into(),
                                 None,
                             ),
