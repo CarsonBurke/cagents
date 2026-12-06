@@ -45,6 +45,7 @@ pub(super) fn isolated_retirement_worker_case() -> bool {
             if let Ok(bytes) = fs::read(private.path().join("release-obstruction")) {
                 let fault = PathBuf::from(std::ffi::OsString::from_vec(bytes));
                 if fault.starts_with(private.path()) {
+                    let _ = fs::remove_file(fault.join("discovery-link"));
                     let _ = fs::remove_dir(fault);
                 }
             }
@@ -374,6 +375,7 @@ fn completed_retirement_waits_for_exact_holder_exit_and_authenticated_receipt() 
     struct ReleaseObstruction(PathBuf);
     impl Drop for ReleaseObstruction {
         fn drop(&mut self) {
+            let _ = fs::remove_file(self.0.join("discovery-link"));
             let _ = fs::remove_dir(&self.0);
         }
     }
@@ -415,6 +417,22 @@ fn completed_retirement_waits_for_exact_holder_exit_and_authenticated_receipt() 
         }
         _ => panic!("join/release transfer falsely certified original holder exit"),
     }
+    let directory = receipt.parent().unwrap();
+    let discovery_link = receipt.join("discovery-link");
+    fs::hard_link(
+        directory.join(format!("{}.json", record.terminal)),
+        &discovery_link,
+    )
+    .unwrap();
+    // A live holder cannot have proved release while publication is blocked.
+    // Treating its in-flight discovery as the final proof gives a different
+    // error before the exact pinned holder has finished.
+    let pending_close = handle.close_with_receipt(&source, &proof);
+    fs::remove_file(discovery_link).unwrap();
+    assert_eq!(
+        pending_close,
+        Err("The original terminal holder has not exited after release".into()),
+    );
     let (started, waiting) = crossbeam_channel::bounded(1);
     thread::scope(|scope| {
         let terminal = &handle;
@@ -441,6 +459,7 @@ fn completed_retirement_waits_for_exact_holder_exit_and_authenticated_receipt() 
     wait_for_retirement_fact(|| {
         !record.holder.is_current() && !crate::daemon::child_reaper::has_outstanding_ownership()
     });
+    handle.close_with_receipt(&source, &proof).unwrap();
     let exact_bytes = fs::read(&receipt).unwrap();
     let saved = receipt.with_extension("closed.saved");
     fs::rename(&receipt, &saved).unwrap();
@@ -450,6 +469,10 @@ fn completed_retirement_waits_for_exact_holder_exit_and_authenticated_receipt() 
             TerminalRetirement::Retained(_)
         ),
         "exit alone is not the registered receipt"
+    );
+    assert_eq!(
+        handle.close_with_receipt(&source, &proof),
+        Err("The exact terminal holder exited without a matching release receipt".into()),
     );
     let mut wrong: serde_json::Value = serde_json::from_slice(&exact_bytes).unwrap();
     wrong["sources"] = serde_json::json!([vec![0u8; 32]]);
