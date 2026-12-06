@@ -71,6 +71,7 @@ pub(super) struct State {
     /// settle before it can reopen there.
     pub(super) loading: bool,
     queued_draft_check: Option<u64>,
+    kept_draft_recovery: Option<KeptDraftRecovery>,
     held_completions: Vec<(uuid::Uuid, ResumeCompletion)>,
     ask_agents_when_writable: bool,
     /// Panes put in place for conversations still being prepared to resume.
@@ -96,6 +97,15 @@ pub(super) struct State {
     /// The reader's Tab traversal setting while the picker owns Tab, which
     /// chooses where to look and must leave the keyboard in the search.
     restore_keyboard_nav: Option<bool>,
+}
+
+struct KeptDraftRecovery {
+    attempt: u64,
+    entry: SavedConversation,
+    destination: PathBuf,
+    view_generation: u64,
+    registry: uuid::Uuid,
+    device: crate::device::Device,
 }
 
 struct Selection {
@@ -499,6 +509,7 @@ pub enum Action {
         Option<ReopeningQueue>,
     ),
     QueuedDraftChecked(u64, Box<SavedConversation>, Option<ExitedQueueKey>),
+    KeptDraftDirectory(u64, Result<PathBuf, String>),
     QueueRecipientScope(
         CardId,
         u64,
@@ -1531,6 +1542,9 @@ impl Cagents {
             Action::QueuedDraftChecked(attempt, entry, returned) => {
                 self.complete_resume(ResumeCompletion::QueuedDraft(attempt, entry, returned))
             }
+            Action::KeptDraftDirectory(attempt, result) => {
+                self.finish_kept_draft_recovery(attempt, result)
+            }
             Action::Prepared(card, attempt, result, queue) => {
                 self.complete_resume(ResumeCompletion::Prepared(card, attempt, result, queue))
             }
@@ -2208,6 +2222,34 @@ impl Cagents {
         })
     }
 
+    /// The saved card's confirmed removal survives disconnects and restarts.
+    /// A chat parked in a terminal keeps a separate archive, so look up the
+    /// terminal's exact saved identity as well as the archive itself.
+    pub(super) fn kept_chat_lost_checkout(&self, entry: &SavedConversation) -> bool {
+        if self.directory_gone(&entry.session.launch.recipe.working_directory) {
+            return true;
+        }
+        if !crate::device::is_remote() {
+            return false;
+        }
+        let removed = |card: &CardState| {
+            matches!(&card.existence, Existence::Closed { tombstone }
+                if tombstone.reason.as_deref() == Some(project_ui::WORKTREE_REMOVED))
+        };
+        self.card_state(entry.card).is_some_and(removed)
+            || self
+                .durable
+                .kept_chat_drafts
+                .get(&entry.card)
+                .and_then(|draft| draft.returned_terminal)
+                .is_some_and(|terminal| {
+                    self.durable.cards.iter().any(|card| {
+                        matches!(&card.kind, CardKind::Terminal(saved) if saved.id == terminal)
+                            && removed(card)
+                    })
+                })
+    }
+
     /// Reopen pending work whose old pane no longer has a live workspace.
     /// An absent checkout can only give back an inert draft in the checkout
     /// the user chose, so its old conversation and launch stay in history.
@@ -2215,24 +2257,23 @@ impl Cagents {
         if let Some(task) = self.resume_while_workspace_held(&entry) {
             return task;
         }
-        let directory = &entry.session.launch.recipe.working_directory;
-        if crate::device::is_remote() || directory.is_dir() {
-            return if !entry.session.is_unstarted() || self.has_background_close(&entry.session) {
-                self.resume_saved_conversation(entry)
-            } else {
-                let mut session = entry.session.clone();
-                session.id = TerminalId::new();
-                self.place_resumed_conversation(entry, session, None).1
-            };
+        if self.kept_chat_lost_checkout(&entry) {
+            return self.recover_kept_chat_in_active_workspace(entry);
         }
-        self.recover_kept_chat_in_active_workspace(entry)
+        if !entry.session.is_unstarted() || self.has_background_close(&entry.session) {
+            return self.resume_saved_conversation(entry);
+        }
+        let mut session = entry.session.clone();
+        session.id = TerminalId::new();
+        self.place_resumed_conversation(entry, session, None).1
     }
 
     fn recover_kept_chat_in_active_workspace(&mut self, entry: SavedConversation) -> Task<Message> {
+        let device = crate::device::selected().cloned();
         let Some(destination) = self
             .active_workspace
             .clone()
-            .filter(|path| !self.directory_gone(path))
+            .filter(|path| device.is_some() || path.is_dir())
         else {
             self.status = Some(TransientNotice::warning(
                 "The chat’s folder is gone. Open a workspace, then use Reopen closed pane to recover its unsent work there.",
@@ -2242,6 +2283,92 @@ impl Cagents {
         if self.refuse_in_deleting_worktree(&destination) {
             return Task::none();
         }
+        let Some(device) = device else {
+            return self.move_kept_draft_to_workspace(entry, destination);
+        };
+        if self.refuse_busy_resume() {
+            return Task::none();
+        }
+
+        self.resume_ui.attempts = self.resume_ui.attempts.wrapping_add(1);
+        let attempt = self.resume_ui.attempts;
+        self.resume_ui.loading = true;
+        self.resume_ui.kept_draft_recovery = Some(KeptDraftRecovery {
+            attempt,
+            entry,
+            destination: destination.clone(),
+            view_generation: self.workspace_view_generation,
+            registry: self.workspace_model.identity,
+            device,
+        });
+        cosmic::task::future(async move {
+            use crate::device_service::{self, Operation, Reply};
+            let reply = tokio::task::spawn_blocking(move || {
+                device_service::request_read(Operation::Discover { path: destination })
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|reply| reply.map_err(|error| error.to_string()));
+            let result = reply.and_then(|reply| match reply {
+                Reply::Project { path, .. } => Ok(path),
+                _ => Err("Unexpected device response".into()),
+            });
+            Message::ResumeConversation(Action::KeptDraftDirectory(attempt, result))
+        })
+    }
+
+    fn finish_kept_draft_recovery(
+        &mut self,
+        attempt: u64,
+        result: Result<PathBuf, String>,
+    ) -> Task<Message> {
+        let Some(recovery) = self
+            .resume_ui
+            .kept_draft_recovery
+            .take_if(|recovery| recovery.attempt == attempt)
+        else {
+            return Task::none();
+        };
+        self.resume_ui.loading = false;
+        if self.refuse_workspace_write() {
+            return Task::none();
+        }
+        if self.workspace_view_generation != recovery.view_generation
+            || self.active_workspace.as_ref() != Some(&recovery.destination)
+            || self.workspace_model.identity != recovery.registry
+            || crate::device::selected() != Some(&recovery.device)
+        {
+            self.resume_error("The workspace changed. Try reopening the draft again.");
+            return Task::none();
+        }
+        match result {
+            Ok(path) if path == recovery.destination => {}
+            Ok(_) => {
+                self.resume_error("The device workspace now points to a different directory.");
+                return Task::none();
+            }
+            Err(error) => {
+                self.resume_error(&format!("Could not open the device workspace. {error}"));
+                return Task::none();
+            }
+        }
+        let Some(entry) = self.kept_chat_entry(recovery.entry.card).filter(|entry| {
+            entry.updated_at_unix_ms == recovery.entry.updated_at_unix_ms
+                && entry.session == recovery.entry.session
+        }) else {
+            return Task::none();
+        };
+        if self.refuse_in_deleting_worktree(&recovery.destination) {
+            return Task::none();
+        }
+        self.move_kept_draft_to_workspace(entry, recovery.destination)
+    }
+
+    fn move_kept_draft_to_workspace(
+        &mut self,
+        entry: SavedConversation,
+        destination: PathBuf,
+    ) -> Task<Message> {
         let session = match self.new_draft_session(entry.session.launch.provider, destination) {
             Ok(session) => session,
             Err(error) => {
@@ -2332,7 +2459,7 @@ impl Cagents {
         }
         self.resume_ui.error = None;
         if self.recoverable_queued_draft(&entry).is_some() {
-            if self.directory_gone(&entry.session.launch.recipe.working_directory) {
+            if self.kept_chat_lost_checkout(&entry) {
                 return self.recover_kept_chat_in_active_workspace(entry);
             }
             // Explicitly choosing the closed queue can recover its text even
@@ -3258,7 +3385,9 @@ impl Cagents {
             self.core.set_keyboard_nav(restore);
         }
         let state = &mut self.resume_ui;
-        if state.queued_draft_check.take().is_some() {
+        let checking_queue = state.queued_draft_check.take().is_some();
+        let checking_destination = state.kept_draft_recovery.take().is_some();
+        if checking_queue || checking_destination {
             state.loading = false;
         }
         state.open = false;
@@ -3503,6 +3632,129 @@ mod tests {
         result: Result<Option<Box<chat::Session>>, String>,
     ) -> Action {
         Action::Prepared(card, attempt, result, None)
+    }
+
+    #[test]
+    fn a_removed_device_worktree_draft_survives_reload_and_waits_for_a_current_destination() {
+        const CHILD: &str = "CAGENTS_TEST_REMOVED_DEVICE_DRAFT";
+        const TEST: &str = "app::resume_ui::tests::a_removed_device_worktree_draft_survives_reload_and_waits_for_a_current_destination";
+        if std::env::var_os(CHILD).is_none() {
+            let root = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD, "1")
+                .env("XDG_CONFIG_HOME", root.path().join("config"))
+                .env("XDG_DATA_HOME", root.path().join("data"))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        crate::device::save(crate::device::Device {
+            name: "draft-device".into(),
+            host: "fixture-device".into(),
+            executable: "cagents".into(),
+        })
+        .unwrap();
+        crate::device::select(Some("draft-device")).unwrap();
+
+        let directory = tempfile::tempdir().unwrap();
+        let source = saved(directory.path());
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let durable = Arc::make_mut(&mut app.durable);
+        durable.cards.push(CardState {
+            id: source.card,
+            generation: durable.generation,
+            title: source.title.clone(),
+            width_fraction: 0.5,
+            existence: project_ui::removed_existence(project_ui::WORKTREE_REMOVED),
+            kind: CardKind::Chat(source.session.clone()),
+        });
+        let draft = crate::model::KeptChatDraft {
+            text: "Recover the draft from the deleted checkout".into(),
+            attachments: vec![chat::Attachment::file("/device/shared-note.txt")],
+            closed_at_unix_ms: unix_millis(),
+            ..Default::default()
+        };
+        durable.kept_chat_drafts.insert(source.card, draft.clone());
+        let snapshot = app.persistent_workspace();
+        let database = directory.path().join("device-window.sqlite");
+        let boot = crate::model::BootId::new("fixture-boot");
+        let store = crate::persistence::StateStore::open(&database, boot.clone()).unwrap();
+        store
+            .save_workspace(
+                &snapshot,
+                crate::persistence::SnapshotBase {
+                    workspace: 0,
+                    cards: &std::collections::BTreeMap::new(),
+                },
+            )
+            .unwrap();
+        drop(store);
+        drop(app);
+
+        let store = crate::persistence::StateStore::open(&database, boot).unwrap();
+        let read = store.load_workspace(snapshot.id, None).unwrap().unwrap();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.workspace = Cagents::rebuild_workspace(&read);
+        app.chat_ui = chat_ui::State::for_workspace(&read);
+        app.durable = Arc::new(read);
+        let reopen = |app: &mut Cagents| {
+            drop(app.run_workspace_command(
+                crate::workspace_widget::GlobalShortcut::ReopenPane,
+                keyboard::Modifiers::empty(),
+            ));
+            let recovery = app.resume_ui.kept_draft_recovery.as_ref().unwrap();
+            assert_eq!(recovery.entry.card, source.card);
+            assert_eq!(app.durable.kept_chat_drafts[&source.card], draft);
+            recovery.attempt
+        };
+
+        let local_only = directory.path().join("local-only");
+        std::fs::create_dir(&local_only).unwrap();
+        app.active_workspace = Some(local_only);
+        let first = reopen(&mut app);
+        drop(app.update_resume(Action::KeptDraftDirectory(
+            first,
+            Err("the device directory does not exist".into()),
+        )));
+        assert_eq!(app.durable.kept_chat_drafts[&source.card], draft);
+
+        let remote_only = directory.path().join("device-only");
+        app.active_workspace = Some(remote_only.clone());
+        let second = reopen(&mut app);
+        app.workspace_view_generation = app.workspace_view_generation.wrapping_add(1);
+        drop(app.update_resume(Action::KeptDraftDirectory(second, Ok(remote_only.clone()))));
+        assert_eq!(app.durable.kept_chat_drafts[&source.card], draft);
+
+        let third = reopen(&mut app);
+        drop(app.update_resume(Action::KeptDraftDirectory(second, Ok(remote_only.clone()))));
+        assert_eq!(app.durable.kept_chat_drafts[&source.card], draft);
+        drop(app.update_resume(Action::KeptDraftDirectory(third, Ok(remote_only.clone()))));
+
+        let recovered = app.workspace.focused().unwrap();
+        assert_ne!(recovered, source.card);
+        let CardKind::Chat(session) = &app.card_state(recovered).unwrap().kind else {
+            panic!("the recovered pane is a chat draft");
+        };
+        assert!(session.is_unstarted());
+        assert_eq!(session.launch.recipe.working_directory, remote_only);
+        assert!(!remote_only.exists());
+        assert!(!app.chat_start_pending(recovered));
+        assert_eq!(app.held_chat_draft(recovered), Some(draft.text.as_str()));
+        let saved = app.persistent_workspace();
+        assert_eq!(saved.chat_draft_attachments[&recovered], draft.attachments);
+        assert!(!saved.kept_chat_drafts.contains_key(&source.card));
+        assert_eq!(
+            app.card_state(source.card).unwrap().kind,
+            CardKind::Chat(source.session)
+        );
     }
 
     /// The pane put in place for a reopen, and the attempt it waits on.
