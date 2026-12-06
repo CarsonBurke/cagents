@@ -130,7 +130,7 @@ impl Cagents {
             }
             tasks.push(self.restore_failed_draft_start_focus(target, &source));
         }
-        tasks.push(self.release_admitted_first_sends());
+        tasks.push(self.settle_first_send_holds(Some(FIRST_SEND_WORKSPACE_UNAVAILABLE)));
         Task::batch(tasks)
     }
 
@@ -140,10 +140,21 @@ impl Cagents {
     /// elsewhere. The daemon still retries a start that reaches it before the
     /// Insert does, so ordering between the two connections is not needed.
     pub(in crate::app) fn release_admitted_first_sends(&mut self) -> Task<Message> {
+        self.settle_first_send_holds(
+            self.shared_views
+                .registry_unavailable
+                .then_some(FIRST_SEND_WORKSPACE_UNAVAILABLE),
+        )
+    }
+
+    fn settle_first_send_holds(&mut self, refusal: Option<&'static str>) -> Task<Message> {
         if self.shared_views.reopening.is_some() {
-            return Task::none();
+            if refusal.is_none() {
+                return Task::none();
+            }
+        } else {
+            self.withdraw_settled_view_refusals();
         }
-        self.withdraw_settled_view_refusals();
         if self.chat_ui.admission_holds.is_empty() {
             return Task::none();
         }
@@ -162,8 +173,8 @@ impl Cagents {
                 self.chat_ui.admission_holds.remove(&card);
                 continue;
             };
-            if self.shared_views.registry_unavailable {
-                tasks.push(self.unhold_first_send(target, FIRST_SEND_WORKSPACE_UNAVAILABLE));
+            if let Some(refusal) = refusal {
+                tasks.push(self.unhold_first_send(target, refusal));
                 continue;
             }
             // A message sent while the registry was still connecting was

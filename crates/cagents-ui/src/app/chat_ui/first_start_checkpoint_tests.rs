@@ -1,6 +1,6 @@
 use super::tests::chat_runtime as runtime;
 use super::*;
-use crate::app::workspace_model_sync::{ModelRequest, test_server};
+use crate::app::workspace_model_sync::{ModelRequest, ModelUpdate, test_server};
 use crate::workspace_model::{
     ModelEdit,
     delta::{EditEffects, EditReceipt, ViewRevision},
@@ -242,6 +242,100 @@ fn an_unavailable_registry_returns_first_messages_and_keeps_their_saved_drafts()
                 Some(FIRST_SEND_WORKSPACE_UNAVAILABLE)
             );
         }
+        let writer = app.session.as_ref().unwrap();
+        writer.flush(Duration::from_secs(5)).unwrap();
+        assert_eq!(stored(&app, card), source);
+        let saved = writer
+            .operation_store()
+            .load_workspace(app.durable.id, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.chat_drafts[&card], "First prompt remains local");
+        assert_eq!(saved.chat_draft_attachments[&card], images);
+    }
+}
+
+#[test]
+fn a_writer_recovery_that_loses_its_registry_returns_waiting_first_sends() {
+    for waiting_for_channel in [false, true] {
+        let (mut app, _directory, card, composer) = fixture();
+        let source = runtime(&app, card).session.clone();
+        let images = runtime(&app, card).attachments.clone();
+        let model = crate::workspace_model::WorkspaceModel {
+            identity: uuid::Uuid::new_v4(),
+            ..Default::default()
+        };
+
+        if waiting_for_channel {
+            Arc::make_mut(&mut app.durable)
+                .channels
+                .push(crate::model::ProjectChannel {
+                    id: crate::model::ChannelId::new(),
+                    project_id: crate::model::ProjectId::new(),
+                    title: "Waiting channel".into(),
+                    title_source: Default::default(),
+                    ordinal: 1,
+                    shared: false,
+                    cards: vec![card],
+                    focused: Some(card),
+                    checkout: None,
+                });
+            app.workspace_model.identity = crate::workspace_model::NO_REGISTRY;
+            Arc::make_mut(&mut app.durable).workspace_model_identity = Some(model.identity);
+        } else {
+            drop(app.apply_workspace_model_update(test_server::connected(model.clone())));
+        }
+        let (target, attempt, result) = checkpoint(app.start_chat_draft(composer));
+        assert!(result.is_ok(), "{result:?}");
+        if waiting_for_channel {
+            drop(app.draft_start_checkpointed(target, attempt, Ok(())));
+            assert!(app.first_send_held(card));
+        }
+        drop(
+            app.apply_workspace_model_update(ModelUpdate::ConnectedReopening {
+                model: model.clone(),
+                closed: vec![],
+                proof: crate::model::HostSessionProof {
+                    host_session_id: "recovering-session".into(),
+                    boot_id: "recovering-boot".into(),
+                    host_incarnation: "recovering-incarnation".into(),
+                },
+            }),
+        );
+        assert!(app.workspace_write_held());
+        if waiting_for_channel {
+            assert!(app.first_send_held(card));
+        } else {
+            assert!(app.chat_ui.draft_checkpoints.contains_key(&card));
+        }
+
+        drop(app.update(Message::WorkspaceModelObserved(
+            test_server::unavailable_registry(),
+        )));
+        assert!(app.workspace_write_held());
+        assert!(!app.shared_views.registry_unavailable);
+        assert!(!app.first_send_held(card));
+        assert!(!app.chat_ui.draft_checkpoints.contains_key(&card));
+
+        drop(app.apply_workspace_model_update(test_server::connected(model)));
+        if !waiting_for_channel {
+            drop(app.draft_start_checkpointed(target, attempt, Ok(())));
+        }
+        assert!(!app.workspace_write_held());
+        assert!(!app.chat_start_pending(card));
+        assert!(!app.chat_composer_read_only(card));
+        no_starter(&app, card);
+        assert_eq!(runtime(&app, card).session, source);
+        assert_eq!(
+            runtime(&app, card).composer.text(),
+            "First prompt remains local"
+        );
+        assert_eq!(runtime(&app, card).attachments, images);
+        assert_eq!(
+            runtime(&app, card).error.as_deref(),
+            Some(FIRST_SEND_WORKSPACE_UNAVAILABLE)
+        );
+
         let writer = app.session.as_ref().unwrap();
         writer.flush(Duration::from_secs(5)).unwrap();
         assert_eq!(stored(&app, card), source);
