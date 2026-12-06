@@ -134,6 +134,8 @@ type Count = (String, crate::ui_controls::CountTone);
 struct Pane<'a> {
     section: Section,
     title: Cow<'a, str>,
+    /// More about the title, on hover: the branch's upstream and path.
+    tip: Option<String>,
     count: Option<Count>,
     /// What the section is about, after its title: the work whose changes
     /// or files it shows, and its glyph.
@@ -283,6 +285,7 @@ impl Cagents {
             let Pane {
                 section,
                 title,
+                tip,
                 count,
                 scope,
                 description,
@@ -296,6 +299,7 @@ impl Cagents {
                 card,
                 section,
                 title,
+                tip,
                 count,
                 scope,
                 description,
@@ -306,13 +310,15 @@ impl Cagents {
                 children.push(widget::container(body).width(Length::Fill).into());
             }
         }
+        // Arrow keys move between the rows of a section, and the list that
+        // moves them reveals a row only through a scrollable inside it.
         let sections = crate::interaction::overflow_fade_y(
             widget::scrollable(
                 widget::column::with_children(children)
                     .padding(Padding::ZERO.bottom(space::XS))
                     .width(Length::Fill),
             )
-            .id(card_control_id(card, "inspector.sections"))
+            .id(super::pane_inspector::card_sections_id(card))
             .direction(iced::widget::scrollable::Direction::Vertical(
                 design::scrollbar(),
             ))
@@ -320,6 +326,7 @@ impl Cagents {
             .height(Length::Shrink),
             design::base,
         );
+        let sections = crate::interaction::keyboard_list(sections, true);
         let body = crate::interaction::footed(
             sections,
             footer.unwrap_or_else(|| iced::widget::Space::new().into()),
@@ -356,6 +363,7 @@ impl Cagents {
         card: CardId,
         section: Section,
         title: Cow<'a, str>,
+        tip: Option<String>,
         count: Option<Count>,
         scope: Option<(widget::icon::Handle, String)>,
         description: Option<String>,
@@ -374,11 +382,11 @@ impl Cagents {
             format!("{title} section")
         };
         let mut label: Vec<Element<'a, Message>> = Vec::with_capacity(4);
-        label.push(
-            design::section_heading(title)
-                .wrapping(iced::widget::text::Wrapping::None)
-                .into(),
-        );
+        let heading = design::section_heading(title).wrapping(iced::widget::text::Wrapping::None);
+        label.push(match tip {
+            Some(tip) => crate::interaction::tooltip(heading, tip),
+            None => heading.into(),
+        });
         if let Some((count, tone)) = count {
             name.push_str(", ");
             name.push_str(description.as_deref().unwrap_or(&count));
@@ -487,6 +495,7 @@ impl Cagents {
         Pane {
             section: Section::Work,
             title: "Work".into(),
+            tip: None,
             count: (count > 0).then(|| (count.to_string(), CountTone::Neutral)),
             scope: None,
             description: None,
@@ -504,6 +513,7 @@ impl Cagents {
         Pane {
             section: Section::Mentioned,
             title: "Mentioned".into(),
+            tip: None,
             count: Some((count.to_string(), CountTone::Neutral)),
             scope: None,
             description: Some(format!(
@@ -577,25 +587,67 @@ impl Cagents {
         } else {
             Vec::new()
         };
-        // Open source control names its branch in its own first row, so the
-        // header names the work only where nothing beneath does. A remote
-        // device's panels show the device, not this work.
-        let named_beneath = open && owner && readable && view == WorkspaceView::SourceControl;
-        let header = (!named_beneath && !crate::device::is_remote())
+        // The worktree this inspector shows heads its section by its branch,
+        // with its controls on the header's row and its commit box pinned
+        // to the card. A device's files are browsed in the device tools.
+        let panel = (open
+            && owner
+            && readable
+            && !(crate::device::is_remote() && view == WorkspaceView::Files))
+            .then(|| self.workspace_panel(view, width));
+        let mut title: Cow<'_, str> = view.label().into();
+        let mut tip = None;
+        let mut controls = controls;
+        let mut body = None;
+        let mut footer = None;
+        let (mut count, mut description) = (count, description);
+        if let Some(panel) = panel {
+            if let Some((branch, about)) = panel.title {
+                title = branch.into();
+                tip = Some(about);
+                // The Uncommitted pill beneath counts the changes.
+                (count, description) = (None, None);
+            }
+            let mut leading: Vec<Element<'_, Message>> =
+                Vec::with_capacity(panel.controls.len() + 1);
+            if let Some(busy) = panel.busy {
+                leading.push(crate::interaction::tooltip(
+                    widget::container(crate::ui_controls::activity_spinner(
+                        design::COMPACT_ICON_SIZE as f32,
+                        design::accent_color,
+                    ))
+                    .center(design::COMPACT_CONTROL_SIZE),
+                    busy,
+                ));
+            }
+            leading.extend(
+                panel
+                    .controls
+                    .into_iter()
+                    .map(|control| control.map(Message::Sidebar)),
+            );
+            leading.append(&mut controls);
+            controls = leading;
+            body = Some(panel.body.map(Message::Sidebar));
+            footer = panel.footer.map(|footer| {
+                widget::container(footer.map(Message::Sidebar))
+                    .padding([space::XS, design::list::GUTTER])
+                    .width(Length::Fill)
+                    .into()
+            });
+        }
+        // The header names the work only where the branch beneath does not.
+        // A remote device's panels show the device, not this work.
+        let header = (tip.is_none() && !crate::device::is_remote())
             .then(|| {
                 scope
                     .header()
                     .map(|(icon, label)| (icon, label.into_owned()))
             })
             .flatten();
-        Pane {
-            section: Section::Workspace,
-            title: view.label().into(),
-            count,
-            scope: header,
-            description,
-            controls,
-            body: open.then(|| match scope {
+        let body = match body {
+            Some(body) => Some(body),
+            None => open.then(|| match scope {
                 pull_request_ui::WorkScope::Elsewhere {
                     repository,
                     number,
@@ -605,9 +657,20 @@ impl Cagents {
                 pull_request_ui::WorkScope::Unlisted { label } => self.unlisted_body(label),
                 pull_request_ui::WorkScope::Removed(missing) => self.removed_body(&missing),
                 _ if !owner => self.elsewhere_pane_body(card, view),
-                _ => self.workspace_body(view, width),
+                // Only a device's files reach here.
+                _ => self.device_files_body(),
             }),
-            footer: None,
+        };
+        Pane {
+            section: Section::Workspace,
+            title,
+            tip,
+            count,
+            scope: header,
+            description,
+            controls,
+            body,
+            footer,
         }
     }
 
@@ -771,27 +834,20 @@ impl Cagents {
         .into()
     }
 
-    fn workspace_body(&self, view: WorkspaceView, width: f32) -> Element<'_, Message> {
-        // A device's changes are read through its own Git and drawn as a
-        // local worktree's are; its files are browsed in the device tools.
-        if crate::device::is_remote() && view == WorkspaceView::Files {
-            return self.device_files_body();
-        }
-        match view {
-            WorkspaceView::Files => sidebar::file_panel(
-                &self.sidebar_model,
-                &self.sidebar_state,
-                width,
-                self.modal_is_open(),
-            ),
-            WorkspaceView::SourceControl => sidebar::git_panel(
-                &self.sidebar_model,
-                &self.sidebar_state,
-                width,
-                self.modal_is_open(),
-            ),
-        }
-        .map(Message::Sidebar)
+    /// The source control or files of the worktree the window shows, as
+    /// the inspector's card lays them out. A device's changes are read
+    /// through its own Git and drawn as a local worktree's are.
+    fn workspace_panel(&self, view: WorkspaceView, width: f32) -> sidebar::InspectorPanel<'_> {
+        let panel = match view {
+            WorkspaceView::Files => sidebar::files_inspector_panel,
+            WorkspaceView::SourceControl => sidebar::git_inspector_panel,
+        };
+        panel(
+            &self.sidebar_model,
+            &self.sidebar_state,
+            width,
+            self.modal_is_open(),
+        )
     }
 
     /// A remote device's files are browsed in the device tools rather than
@@ -861,6 +917,7 @@ impl Cagents {
             panes.push(Pane {
                 section: Section::Problems,
                 title: "Problems".into(),
+                tip: None,
                 count: (count > 0).then(|| (count.to_string(), tone)),
                 scope: None,
                 description: None,
@@ -882,6 +939,7 @@ impl Cagents {
             panes.push(Pane {
                 section: Section::Locations,
                 title: inspector::locations_title(*kind).into(),
+                tip: None,
                 // Folded, "0" is how the header says the request found none.
                 count: Some((locations.len().to_string(), CountTone::Neutral)),
                 scope: None,

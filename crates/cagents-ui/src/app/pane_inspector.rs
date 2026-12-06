@@ -1262,6 +1262,11 @@ impl Cagents {
     }
 }
 
+/// The scrollable of `card`'s inspector card, which holds its sections.
+pub(super) fn card_sections_id(card: CardId) -> widget::Id {
+    card_control_id(card, "inspector.sections")
+}
+
 /// Whether a pane of `kind` has an inspector where the window shows it now.
 /// `browsers_available` says whether the window is scoped to a worktree.
 fn kind_availability(kind: &CardKind, browsers_available: bool) -> Availability {

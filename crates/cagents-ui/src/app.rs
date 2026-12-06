@@ -14310,6 +14310,9 @@ impl Cagents {
             .is_some_and(|source| source.key == *key)
     }
 
+    /// Returns the editor panel's files list to its top. The inspector
+    /// card scrolls its files with its other sections, so a new filter or
+    /// page there keeps the filter field and pager where the reader is.
     fn reset_files_scroll(key: &ActiveWorktreeKey) -> Task<Message> {
         iced::widget::scrollable::scroll_to(
             sidebar::files_scroll_id(key),
