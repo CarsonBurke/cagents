@@ -4677,7 +4677,8 @@ struct TerminalTitleSource {
     reported: String,
     directory: PathBuf,
     program: String,
-    ordinal: u32,
+    /// The number the title shows, only for a tab titled as another is.
+    ordinal: Option<u32>,
     fallback: bool,
 }
 
@@ -4688,7 +4689,13 @@ impl TerminalTitleSource {
         title.is_empty()
     }
 
-    fn describes(&self, title: &str, directory: &Path, program: &str, ordinal: u32) -> bool {
+    fn describes(
+        &self,
+        title: &str,
+        directory: &Path,
+        program: &str,
+        ordinal: Option<u32>,
+    ) -> bool {
         let fallback = Self::fallback(title);
         self.reported == title
             && self.ordinal == ordinal
@@ -4724,7 +4731,6 @@ struct CardChrome {
     type_label: &'static str,
     title: String,
     title_width: f32,
-    compact_title: Option<String>,
     terminal_ordinal_suffix: Option<String>,
     terminal_title_source: Option<TerminalTitleSource>,
     focused_name: String,
@@ -4767,7 +4773,6 @@ impl CardChrome {
             type_label,
             title: title.to_owned(),
             title_width: chrome_ui::measure_tab_title(title),
-            compact_title: None,
             terminal_ordinal_suffix: None,
             terminal_title_source: None,
             caption: caption.to_owned(),
@@ -8942,6 +8947,19 @@ impl Cagents {
         {
             self.sync_terminal_ordinals();
         }
+        // Which terminal tabs show their numbers, before any is dressed.
+        let held_closed = self.closed_cards_on_the_strip();
+        let terminal_titles = self
+            .durable
+            .cards
+            .iter()
+            .filter_map(|card| {
+                self.terminal_tab_title(card, &held_closed)
+                    .map(|title| (card.id, title))
+            })
+            .collect();
+        self.chrome_ui.terminal_titles = terminal_titles;
+        self.find_ambiguous_terminals();
         // The first titled channel holding each card, as `card_display_title`
         // finds it, in one pass rather than one channel scan per chat.
         // And the first channel holding it at all, for where it works.
@@ -8955,7 +8973,6 @@ impl Cagents {
                 }
             }
         }
-        let held_closed = self.closed_cards_on_the_strip();
         let mut presentation_updates = Vec::new();
         let mut dressed = 0;
         for card in &self.durable.cards {
@@ -9104,28 +9121,24 @@ impl Cagents {
             let mut chrome = CardChrome::new(card.id, type_label, &title, &caption)
                 .with_caption_source(caption_source.into_owned())
                 .with_works_in(works_in);
-            if matches!(card.kind, CardKind::Terminal(_))
+            if let CardKind::Terminal(session) = &card.kind
                 && !self.chrome_ui.user_titles.contains_key(&card.id)
-                && let Some(ordinal) = self.chrome_ui.terminal_ordinals.get(&card.id)
+                && self.chrome_ui.terminal_ordinals.contains_key(&card.id)
             {
-                let suffix = format!(" ({ordinal})");
-                let base = title.strip_suffix(&suffix).unwrap_or(&title);
-                chrome.compact_title = Some(format!("{ordinal} {base}"));
-                chrome.terminal_ordinal_suffix = Some(suffix);
-                if let CardKind::Terminal(session) = &card.kind {
-                    let reported = self.card_display_title(card);
-                    let directory = self
-                        .terminal_working_directories
-                        .get(&card.id)
-                        .unwrap_or(&session.launch.working_directory);
-                    chrome.terminal_title_source = Some(TerminalTitleSource {
-                        reported: reported.to_owned(),
-                        directory: directory.clone(),
-                        program: session.launch.program.clone(),
-                        ordinal: *ordinal,
-                        fallback: TerminalTitleSource::fallback(reported),
-                    });
-                }
+                let ordinal = self.shown_terminal_ordinal(card.id);
+                chrome.terminal_ordinal_suffix = ordinal.map(|ordinal| format!(" ({ordinal})"));
+                let reported = self.card_display_title(card);
+                let directory = self
+                    .terminal_working_directories
+                    .get(&card.id)
+                    .unwrap_or(&session.launch.working_directory);
+                chrome.terminal_title_source = Some(TerminalTitleSource {
+                    reported: reported.to_owned(),
+                    directory: directory.clone(),
+                    program: session.launch.program.clone(),
+                    ordinal,
+                    fallback: TerminalTitleSource::fallback(reported),
+                });
             }
             Some(chrome)
         } else {
@@ -9173,6 +9186,24 @@ impl Cagents {
                 Self::wears_chrome(card, &held_closed) && !self.card_chrome.contains_key(id);
         }
         if needs_full_chrome {
+            return self.sync_chrome();
+        }
+        // A terminal retitled, moved or closed can make another's title
+        // ambiguous or plain again, which only the full pass renumbers.
+        let mut retitled = false;
+        for id in cards {
+            let title = self
+                .card_state(*id)
+                .and_then(|card| self.terminal_tab_title(card, &held_closed));
+            if self.chrome_ui.terminal_titles.get(id) != title.as_ref() {
+                retitled = true;
+                match title {
+                    Some(title) => self.chrome_ui.terminal_titles.insert(*id, title),
+                    None => self.chrome_ui.terminal_titles.remove(id),
+                };
+            }
+        }
+        if retitled && self.find_ambiguous_terminals() {
             return self.sync_chrome();
         }
         #[cfg(test)]
@@ -9242,29 +9273,96 @@ impl Cagents {
                 .terminal_working_directories
                 .get(&card.id)
                 .unwrap_or(&session.launch.working_directory);
-            if let Some(ordinal) = self.chrome_ui.terminal_ordinals.get(&card.id)
+            let ordinal = self.shown_terminal_ordinal(card.id);
+            if self.chrome_ui.terminal_ordinals.contains_key(&card.id)
                 && let Some(chrome) = self.card_chrome.get(&card.id)
                 && chrome.terminal_title_source.as_ref().is_some_and(|source| {
-                    source.describes(title, directory, &session.launch.program, *ordinal)
+                    source.describes(title, directory, &session.launch.program, ordinal)
                 })
             {
                 return Cow::Borrowed(chrome.title.as_str());
             }
-            let title = if TerminalTitleSource::fallback(title) {
-                let process = Path::new(&session.launch.program)
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy();
-                Cow::Owned(crate::names::process_title(&process, directory))
-            } else {
-                Cow::Borrowed(title)
-            };
-            if let Some(ordinal) = self.chrome_ui.terminal_ordinals.get(&card.id) {
+            let title = Self::terminal_title_or_process(session, title, directory);
+            if let Some(ordinal) = ordinal {
                 return Cow::Owned(format!("{title} ({ordinal})"));
             }
             return title;
         }
         Cow::Borrowed(title)
+    }
+
+    /// `title`, or for a terminal that reported none, the "command ·
+    /// directory" of the program it launched.
+    fn terminal_title_or_process<'a>(
+        session: &TerminalSession,
+        title: &'a str,
+        directory: &Path,
+    ) -> Cow<'a, str> {
+        if TerminalTitleSource::fallback(title) {
+            let process = Path::new(&session.launch.program)
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy();
+            Cow::Owned(crate::names::process_title(&process, directory))
+        } else {
+            Cow::Borrowed(title)
+        }
+    }
+
+    /// The number a terminal tab shows after its title: only one titled as
+    /// another tab in its scope is, which the number then tells apart.
+    fn shown_terminal_ordinal(&self, card: CardId) -> Option<u32> {
+        self.chrome_ui
+            .ambiguous_terminals
+            .contains(&card)
+            .then(|| self.chrome_ui.terminal_ordinals.get(&card).copied())
+            .flatten()
+    }
+
+    /// The scope and unnumbered title `card`'s tab would show a number
+    /// beside, or `None` for a tab that shows none: not a terminal, closed
+    /// beyond the strip, or titled by the user.
+    fn terminal_tab_title(
+        &self,
+        card: &CardState,
+        held_closed: &[CardId],
+    ) -> Option<(PathBuf, String)> {
+        let CardKind::Terminal(session) = &card.kind else {
+            return None;
+        };
+        if !Self::wears_chrome(card, held_closed)
+            || self.chrome_ui.user_titles.contains_key(&card.id)
+            || !self.chrome_ui.terminal_ordinals.contains_key(&card.id)
+        {
+            return None;
+        }
+        let directory = self
+            .terminal_working_directories
+            .get(&card.id)
+            .unwrap_or(&session.launch.working_directory);
+        let title =
+            Self::terminal_title_or_process(session, self.card_display_title(card), directory);
+        let scope = self
+            .unchanneled_card_worktree(card)
+            .unwrap_or_else(|| Path::new(""))
+            .to_owned();
+        Some((scope, title.into_owned()))
+    }
+
+    /// Finds the terminal tabs titled alike from `terminal_titles`, and
+    /// whether that changed which tabs show their number.
+    fn find_ambiguous_terminals(&mut self) -> bool {
+        let mut seen = HashMap::<(&Path, &str), CardId>::new();
+        let mut ambiguous = HashSet::new();
+        for (id, (scope, title)) in &self.chrome_ui.terminal_titles {
+            if let Some(first) = seen.insert((scope.as_path(), title.as_str()), *id) {
+                ambiguous.insert(first);
+                ambiguous.insert(*id);
+            }
+        }
+        let changed = ambiguous != self.chrome_ui.ambiguous_terminals;
+        self.chrome_ui.ambiguous_terminals = ambiguous;
+        changed
     }
 
     /// What `card`'s caption is formatted from: the editor's file, a

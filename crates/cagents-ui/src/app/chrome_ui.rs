@@ -47,6 +47,13 @@ pub(super) struct State {
     pub(super) terminal_next_ordinals: HashMap<PathBuf, u32>,
     /// Structural revision for which terminal numbers are assigned and pruned.
     pub(super) terminal_ordinals_revision: Option<u64>,
+    /// The scope and unnumbered title of each terminal tab whose number
+    /// could show, from which `ambiguous_terminals` is found.
+    pub(super) terminal_titles: HashMap<CardId, (PathBuf, String)>,
+    /// Terminal tabs titled as another in their scope is, which alone show
+    /// their number: on a tab whose title tells it apart, a number reads as
+    /// a count ("4 fish") rather than which one it is.
+    pub(super) ambiguous_terminals: HashSet<CardId>,
     /// Tab visibility follows pane focus even when a creation path already
     /// updated durable focus before applying its viewport changes.
     pub(super) tabs_focus: Option<CardId>,
@@ -706,7 +713,7 @@ mod tests {
         for reported in ["alpha", "Terminal", "/repo/alpha"] {
             app.apply_reported_title(id, reported.into());
             drop(app.sync_chrome());
-            assert_eq!(app.card_chrome[&id].title, format!("{reported} (1)"));
+            assert_eq!(app.card_chrome[&id].title, reported);
             assert!(app.core.window.header_title.starts_with(reported));
         }
     }
@@ -717,12 +724,11 @@ mod tests {
         let survivor = app.durable.cards[2].id;
         let before = app.card_chrome[&survivor].title.clone();
         assert!(before.ends_with("(3)"), "{before}");
-        assert!(
+        assert_eq!(
             app.card_chrome[&survivor]
-                .compact_title
-                .as_deref()
-                .unwrap()
-                .starts_with("3 ")
+                .terminal_ordinal_suffix
+                .as_deref(),
+            Some(" (3)")
         );
         Arc::make_mut(&mut app.durable).cards.remove(0);
         app.workspace = Cagents::rebuild_workspace(&app.durable);
@@ -743,6 +749,42 @@ mod tests {
             "retiring an ID must preserve the worktree's next ordinal"
         );
         assert_eq!(app.card_chrome[&survivor].title, before);
+    }
+
+    /// A terminal's number tells apart tabs titled alike, and only those:
+    /// beside a title that already does, it reads as a count (#6770).
+    #[test]
+    fn only_terminals_titled_alike_show_their_numbers() {
+        let mut app = tab_fixture(3, 1600.0);
+        let ids: Vec<_> = app.durable.cards.iter().map(|card| card.id).collect();
+        for id in &ids {
+            assert!(app.card_chrome[id].terminal_ordinal_suffix.is_some());
+        }
+        // An agent names its tab; the shells beside it keep their numbers.
+        app.apply_reported_title(ids[0], "agy · casmi".into());
+        drop(app.sync_scoped_chrome(&[ids[0]]));
+        assert_eq!(app.card_chrome[&ids[0]].title, "agy · casmi");
+        assert_eq!(app.card_chrome[&ids[0]].terminal_ordinal_suffix, None);
+        assert!(app.card_chrome[&ids[1]].title.ends_with(" (2)"));
+        // Once no other tab shares its title, a shell's number goes too.
+        app.apply_reported_title(ids[1], "Offline-mode cleanup".into());
+        drop(app.sync_scoped_chrome(&[ids[1]]));
+        for (id, title) in ids
+            .iter()
+            .zip(["agy · casmi", "Offline-mode cleanup", "Terminal"])
+        {
+            assert_eq!(app.card_chrome[id].title, title);
+            assert_eq!(app.card_chrome[id].terminal_ordinal_suffix, None);
+        }
+        // Titled alike again, both show the numbers they always had, and
+        // the scoped pass agrees with the full one.
+        app.apply_reported_title(ids[1], "Terminal".into());
+        drop(app.sync_scoped_chrome(&[ids[1]]));
+        assert_eq!(app.card_chrome[&ids[1]].title, "Terminal (2)");
+        assert_eq!(app.card_chrome[&ids[2]].title, "Terminal (3)");
+        drop(app.sync_chrome());
+        assert_eq!(app.card_chrome[&ids[1]].title, "Terminal (2)");
+        assert_eq!(app.card_chrome[&ids[2]].title, "Terminal (3)");
     }
 
     #[test]
@@ -1740,8 +1782,8 @@ mod tests {
             session.launch.program = "codex".into();
             card.title = title.into();
             drop(app.sync_chrome());
-            assert_eq!(app.card_chrome[&id].title, format!("{expected} (1)"));
-            assert_eq!(app.core.window.header_title, format!("{expected} (1)"));
+            assert_eq!(app.card_chrome[&id].title, expected);
+            assert!(app.core.window.header_title.starts_with(expected));
         }
         let custom = "[ ! ] Action Required documentation";
         app.chrome_ui.user_titles.insert(id, custom.into());
@@ -4857,18 +4899,13 @@ impl Cagents {
             .map(|chrome| Cow::Borrowed(chrome.caption.as_str()))
             .or_else(|| card.map(|card| card_kind_caption(&card.kind)));
         let compact = width < design::TAB_MIN_WIDTH;
-        let suffix = (!compact)
-            .then(|| chrome.and_then(|chrome| chrome.terminal_ordinal_suffix.as_deref()))
-            .flatten();
-        let visible_title = if compact {
-            chrome
-                .and_then(|chrome| chrome.compact_title.as_deref())
-                .unwrap_or(title)
-        } else {
-            suffix
-                .and_then(|suffix| title.strip_suffix(suffix))
-                .unwrap_or(title)
-        };
+        // A terminal's number, which only a tab titled as another shows,
+        // stays in sight after its title at every width while the title
+        // fades, as "(4)" rather than leading it, where it read as a count.
+        let suffix = chrome.and_then(|chrome| chrome.terminal_ordinal_suffix.as_deref());
+        let visible_title = suffix
+            .and_then(|suffix| title.strip_suffix(suffix))
+            .unwrap_or(title);
         let status = match self.cards.get(&id) {
             _ if self.close_waiting_its_turn(id) => Some(("Waiting to close", true)),
             _ if self.terminal_close_in_progress(id) => Some(("Checking before closing", true)),

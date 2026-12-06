@@ -4560,7 +4560,6 @@ fn presentation_missing_terminal_ordinal_uses_the_global_counter() {
     assert!(app.chrome_ui.terminal_ordinals[&pane.id] > existing);
     assert_eq!(app.chrome_ui.terminal_ordinals[&history.id], existing);
     let chrome = &app.card_chrome[&pane.id];
-    assert!(chrome.compact_title.is_some());
     assert!(chrome.terminal_title_source.is_some());
 }
 
