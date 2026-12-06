@@ -767,7 +767,23 @@ impl Registry {
         self.commit_delta(
             edit,
             serving,
+            None,
             |seen, sql| guard(seen, sql).map(|(guard, source)| (guard, false, source)),
+            true,
+        )
+    }
+
+    pub(super) fn apply_observed_project_reopen(
+        &mut self,
+        edit: &ModelEdit,
+        observed: crate::workspace_model::ProjectCloseObservation,
+    ) -> Result<DeltaApplied, EditError> {
+        debug_assert!(matches!(edit, ModelEdit::ReopenProject { .. }));
+        self.commit_delta(
+            edit,
+            None,
+            Some(observed),
+            |_, _| Ok(((), false, None)),
             true,
         )
     }
@@ -785,6 +801,7 @@ impl Registry {
     {
         self.commit_delta(
             edit,
+            None,
             None,
             |_, sql| guard(sql).map(|(guard, cleared)| (guard, cleared, None)),
             true,
@@ -807,6 +824,7 @@ impl Registry {
         &mut self,
         edit: &ModelEdit,
         serving: Option<&crate::model::HostSessionProof>,
+        observed_close: Option<crate::workspace_model::ProjectCloseObservation>,
         guard: impl FnOnce(
             bool,
             &rusqlite::Connection,
@@ -856,6 +874,10 @@ impl Registry {
             } => {
                 let key = repository_key(repository)?;
                 let explicit = matches!(edit, ModelEdit::ReopenProject { .. });
+                let already_open = observed_close
+                    .map(|observed| project_reopen_needed(&transaction, repository, observed))
+                    .transpose()?
+                    == Some(false);
                 let tombstoned: bool = transaction
                     .query_row(
                         "SELECT EXISTS(SELECT 1 FROM closed_projects WHERE repository = ?1)",
@@ -863,7 +885,7 @@ impl Registry {
                         |row| row.get(0),
                     )
                     .map_err(|error| error.to_string())?;
-                if tombstoned && !explicit {
+                if already_open || (tombstoned && !explicit) {
                     false
                 } else {
                     let reopened = if explicit {
@@ -1207,11 +1229,11 @@ fn close_project(
     Ok(removed || recorded)
 }
 
-pub(super) fn validate_project_reopen(
+fn project_reopen_needed(
     db: &Connection,
     repository: &Path,
     observed: crate::workspace_model::ProjectCloseObservation,
-) -> Result<(), EditError> {
+) -> Result<bool, EditError> {
     let key = repository_key(repository)?;
     let (registry, sequence) = db
         .query_row(
@@ -1246,7 +1268,9 @@ pub(super) fn validate_project_reopen(
     if !held {
         return Err(EditError::ProjectCloseChanged);
     }
-    Ok(())
+    // An earlier publication or another window already lifted this close.
+    // The receipt reports its current row without applying stale metadata.
+    Ok(close.is_some())
 }
 
 fn project_rows(db: &Connection) -> Result<Vec<ModelProject>, String> {
@@ -2557,9 +2581,7 @@ mod tests {
             through: first.sequence,
         };
         let checked = |registry: &mut Registry, observation| {
-            registry.apply_delta_guarded(&reopen, None, None, |_, db| {
-                validate_project_reopen(db, &repository, observation)
-            })
+            registry.apply_observed_project_reopen(&reopen, observation)
         };
         registry.apply(&open("/unrelated")).unwrap();
         assert!(!registry.apply(&close).unwrap().changed);
@@ -2598,7 +2620,20 @@ mod tests {
             Err(EditError::ProjectCloseChanged)
         ));
         assert!(checked(&mut registry, renewed).unwrap().changed);
-        assert!(!checked(&mut registry, renewed).unwrap().changed);
+        let peer = registry
+            .apply(&ModelEdit::OpenProject {
+                repository,
+                name: "Name chosen by the peer".into(),
+                kind: ProjectKind::Git,
+            })
+            .unwrap();
+        let receipt = checked(&mut registry, renewed).unwrap();
+        assert!(!receipt.changed);
+        assert_eq!(receipt.receipt.sequence, peer.sequence);
+        assert_eq!(
+            receipt.receipt.effects.projects[0].name,
+            "Name chosen by the peer"
+        );
     }
 
     #[test]

@@ -234,28 +234,30 @@ pub(super) fn reopen_observed_project(
         repository: repository.clone(),
         name,
         kind,
+    }
+    .canonicalized()
+    .map_err(|error| ProtocolError::new(ProtocolErrorCode::InvalidRequest, error, false))?;
+    let invalid_close = || {
+        ProtocolError::new(
+            ProtocolErrorCode::InvalidRequest,
+            EditError::ProjectCloseChanged.to_string(),
+            false,
+        )
     };
-    edit_then_guarded(
-        host,
-        origin,
-        edit,
-        None,
-        |_, db, edit| {
-            let ModelEdit::ReopenProject {
-                repository: canonical,
-                ..
-            } = edit
-            else {
-                unreachable!("expected a project reopen");
-            };
-            if canonical != &repository {
-                return Err(EditError::ProjectCloseChanged);
-            }
-            super::model::validate_project_reopen(db, canonical, observed)
-        },
-        |_, _| Ok(()),
-    )
-    .map(|(applied, ())| applied.receipt)
+    if !matches!(&edit, ModelEdit::ReopenProject { repository: canonical, .. } if canonical == &repository)
+    {
+        return Err(invalid_close());
+    }
+    let writer = writer(host)?;
+    let mut registry = writer.lock().unwrap_or_else(|p| p.into_inner());
+    let applied = registry
+        .apply_observed_project_reopen(&edit, observed)
+        .map_err(|error| match error {
+            EditError::ProjectCloseChanged => invalid_close(),
+            error => unavailable(error.to_string()),
+        })?;
+    announce_applied_edit(host, origin, &edit, &applied);
+    Ok(applied.receipt)
 }
 
 /// Commit and publish an edit, then run `then` before the writer is released,
@@ -271,7 +273,7 @@ fn edit_then<T>(
         origin,
         edit,
         None,
-        |_, _, _| Ok(()),
+        |_, _| Ok(()),
         |registry, _| then(registry),
     )
 }
@@ -281,7 +283,7 @@ fn edit_then_guarded<T, G>(
     origin: ClientId,
     edit: ModelEdit,
     resumed: Option<(&crate::workspace_model::views::Pane, &crate::chat::Session)>,
-    guard: impl FnOnce(bool, &rusqlite::Connection, &ModelEdit) -> Result<G, EditError>,
+    guard: impl FnOnce(bool, &rusqlite::Connection) -> Result<G, EditError>,
     then: impl FnOnce(&mut Registry, &DeltaApplied) -> Result<T, ProtocolError>,
 ) -> Result<(DeltaApplied, T), ProtocolError> {
     let edit = edit
@@ -387,7 +389,7 @@ fn edit_then_guarded<T, G>(
         })?
     } else if let Some((source, successor)) = retained_resume {
         apply_delta_guarded(&mut registry, &edit, Some(&serving), |seen, sql| {
-            let extra = guard(seen, sql, &edit)?;
+            let extra = guard(seen, sql)?;
             if seen {
                 return Ok(((extra, None), None));
             }
@@ -406,7 +408,7 @@ fn edit_then_guarded<T, G>(
         })?
     } else {
         apply_delta_guarded(&mut registry, &edit, Some(&serving), |seen, sql| {
-            guard(seen, sql, &edit).map(|guard| {
+            guard(seen, sql).map(|guard| {
                 (
                     guard,
                     resumed.map(|(_, session)| ChatSourceEdit::Resume(session)),
@@ -414,35 +416,47 @@ fn edit_then_guarded<T, G>(
             })
         })?
     };
-    if applied.changed {
-        let waiting = Instant::now();
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        let acquired = Instant::now();
-        state.announce_model_edit(
-            origin,
-            applied.receipt.sequence,
-            &edit,
-            &applied.receipt.effects,
-        );
-        drop(state);
-        // Closing a project pauses its automations and queues their notice,
-        // which the scheduler sends; with no schedule left it would not wake.
-        if matches!(
-            edit,
-            ModelEdit::CloseProject { .. } | ModelEdit::CloseConfirmedProject { .. }
-        ) {
-            super::automations::wake(host);
-        }
-        tracing::debug!(
-            operation = "workspace-model-edit",
-            sequence = applied.receipt.sequence,
-            host_lock_wait_us = acquired.duration_since(waiting).as_micros() as u64,
-            host_lock_hold_us = acquired.elapsed().as_micros() as u64,
-            "Published a workspace model edit"
-        );
-    }
+    announce_applied_edit(host, origin, &edit, &applied);
     let then = then(&mut registry, &applied)?;
     Ok((applied, then))
+}
+
+/// Publish while the caller still holds the workspace writer so observers
+/// receive edits in the order they commit.
+fn announce_applied_edit(
+    host: &SharedHost,
+    origin: ClientId,
+    edit: &ModelEdit,
+    applied: &DeltaApplied,
+) {
+    if !applied.changed {
+        return;
+    }
+    let waiting = Instant::now();
+    let state = host.lock().unwrap_or_else(|p| p.into_inner());
+    let acquired = Instant::now();
+    state.announce_model_edit(
+        origin,
+        applied.receipt.sequence,
+        edit,
+        &applied.receipt.effects,
+    );
+    drop(state);
+    // Closing a project pauses its automations and queues their notice.
+    // Wake the scheduler to send it even if there is no schedule left.
+    if matches!(
+        edit,
+        ModelEdit::CloseProject { .. } | ModelEdit::CloseConfirmedProject { .. }
+    ) {
+        super::automations::wake(host);
+    }
+    tracing::debug!(
+        operation = "workspace-model-edit",
+        sequence = applied.receipt.sequence,
+        host_lock_wait_us = acquired.duration_since(waiting).as_micros() as u64,
+        host_lock_hold_us = acquired.elapsed().as_micros() as u64,
+        "Published a workspace model edit"
+    );
 }
 
 fn retained_resume_update(
@@ -575,14 +589,8 @@ fn apply_delta_guarded<'edit, G>(
         .apply_chat_source_delta(edit, serving, guard)
         .map_err(|error| {
             match error {
-                EditError::ProjectCloseChanged => {
-                    return ProtocolError::new(
-                        ProtocolErrorCode::InvalidRequest,
-                        error.to_string(),
-                        false,
-                    );
-                }
-                EditError::RemovalConflict
+                EditError::ProjectCloseChanged
+                | EditError::RemovalConflict
                 | EditError::ForeignChatProof
                 | EditError::ChatPaneAlreadySaved
                 | EditError::ChangeRefused(_) => {

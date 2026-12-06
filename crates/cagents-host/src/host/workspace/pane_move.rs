@@ -88,7 +88,7 @@ pub(in crate::host) fn move_pane(
                 expected_view_revision: made.view_revision,
             },
             None,
-            |_, db, _| Registry::guard_unchanged_channel(db, &made.channel, &made.edited),
+            |_, db| Registry::guard_unchanged_channel(db, &made.channel, &made.edited),
             |_, _| Ok(()),
         );
     }
@@ -250,7 +250,7 @@ fn attempt(
             resumed
                 .as_ref()
                 .map(|(pane, source)| (*pane, source.as_ref())),
-            |seen, db, _| {
+            |seen, db| {
                 if seen {
                     return Ok(None);
                 }
@@ -368,7 +368,7 @@ fn make_channel(
         origin,
         edit,
         None,
-        |_, _, _| Ok(()),
+        |_, _| Ok(()),
         |registry, applied| {
             Ok(applied
                 .changed
