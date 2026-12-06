@@ -3053,6 +3053,13 @@ impl PullRequestDialog {
     }
 }
 
+/// A checkout as a dialog names it: its directory, which tells it from the
+/// project's other checkouts without spelling out where it is.
+fn checkout_name(path: &Path) -> std::borrow::Cow<'_, str> {
+    path.file_name()
+        .map_or_else(|| path.to_string_lossy(), |name| name.to_string_lossy())
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct WindowView {
     #[serde(default)]
@@ -7819,6 +7826,94 @@ impl Cagents {
         let task = Task::batch([self.apply_viewport(update, true, DurableChange::None), load]);
         (card_id, task)
     }
+    /// Creates the open dialog's pull request: with this computer's gh, or,
+    /// in a `remote` device window, with the device's gh in its checkout.
+    fn submit_pull_request(&mut self, remote: bool) -> Task<Message> {
+        if self
+            .pull_request_dialog
+            .as_ref()
+            .is_some_and(|dialog| !dialog.can_submit())
+        {
+            return Task::none();
+        }
+        let Some(dialog) = self.pull_request_dialog.take() else {
+            return Task::none();
+        };
+        // The draft is fenced on identity, not on liveness: a refresh
+        // that completes while the dialog is open and confirms the same
+        // repository has changed nothing the user authored against, so
+        // only a changed key or a completed refresh that revoked
+        // authority may reject the submission.
+        if self
+            .github_availability
+            .get(&dialog.project_id)
+            .and_then(GitHubAvailability::repository_key)
+            != Some(&dialog.repository)
+        {
+            self.status = Some(TransientNotice::warning(
+                "GitHub identity is stale. Refresh and reopen Create pull request.",
+            ));
+            self.pull_request_dialog = Some(dialog);
+            return Task::none();
+        }
+        let request = CreatePullRequestRequest {
+            repository: dialog.repository.clone(),
+            base: dialog.base.clone(),
+            head: dialog.head.clone(),
+            title: dialog.title.clone(),
+            body: dialog.body.0.text(),
+            draft: dialog.draft,
+            labels: Vec::new(),
+            reviewers: Vec::new(),
+        };
+        if let Err(error) = request.validate() {
+            // Kept, not discarded: the description is the longest thing
+            // the user types anywhere in the application, and a rejected
+            // title is no reason to take it away from them.
+            self.status = Some(TransientNotice::error(error.to_string()));
+            self.pull_request_dialog = Some(dialog);
+            return iced::widget::operation::focus(pull_request_dialog_focus_id())
+                .map(cosmic::Action::App);
+        }
+        let generation = self.pull_request_dialog_generation;
+        // A device window's checkouts are on the device, whose gh
+        // creates it.
+        let device_request = if remote {
+            match self.device_pull_request(dialog.project_id, dialog.worktree.as_deref(), &request)
+            {
+                Ok(device_request) => Some(device_request),
+                Err(reason) => {
+                    self.status = Some(TransientNotice::error(reason.to_owned()));
+                    self.pull_request_dialog = Some(dialog);
+                    return Task::none();
+                }
+            }
+        } else {
+            None
+        };
+        cosmic::task::future(async move {
+            let mut dialog = dialog;
+            let result = tokio::task::spawn_blocking(move || match device_request {
+                Some(device_request) => device_github::create_on_device(device_request),
+                None => GitHubService::system("gh")
+                    .create(&request, &CancellationToken::default())
+                    .map_err(|error| error.to_string()),
+            })
+            .await
+            .map_err(|error| {
+                // A worker panic does not prove that gh made no mutation.
+                dialog.retry_confirmation = Some(false);
+                format!("pull request creator join failed: {error}")
+            })
+            .and_then(|result| result);
+            Message::PullRequestCreated {
+                dialog,
+                generation,
+                result,
+            }
+        })
+    }
+
     fn open_link(&mut self, url: Url) -> Task<Message> {
         self.open_link_in(url, self.settings.link_open_destination)
     }
@@ -16998,8 +17093,8 @@ impl Cagents {
         } else {
             format!("{head} → {base}{draft}")
         };
-        let context = match &dialog.worktree {
-            Some(path) => format!("{} · {route}", path.display()),
+        let context = match dialog.worktree.as_deref() {
+            Some(path) => format!("{} · {route}", checkout_name(path)),
             None => route,
         };
         let mut rows: Vec<Element<'_, Message>> = vec![
@@ -20553,92 +20648,7 @@ impl Cagents {
                 }
                 Task::none()
             }
-            Message::SubmitPullRequest => {
-                if self
-                    .pull_request_dialog
-                    .as_ref()
-                    .is_some_and(|dialog| !dialog.can_submit())
-                {
-                    return Task::none();
-                }
-                let Some(dialog) = self.pull_request_dialog.take() else {
-                    return Task::none();
-                };
-                // The draft is fenced on identity, not on liveness: a refresh
-                // that completes while the dialog is open and confirms the same
-                // repository has changed nothing the user authored against, so
-                // only a changed key or a completed refresh that revoked
-                // authority may reject the submission.
-                if self
-                    .github_availability
-                    .get(&dialog.project_id)
-                    .and_then(GitHubAvailability::repository_key)
-                    != Some(&dialog.repository)
-                {
-                    self.status = Some(TransientNotice::warning(
-                        "GitHub identity is stale. Refresh and reopen Create pull request.",
-                    ));
-                    self.pull_request_dialog = Some(dialog);
-                    return Task::none();
-                }
-                let request = CreatePullRequestRequest {
-                    repository: dialog.repository.clone(),
-                    base: dialog.base.clone(),
-                    head: dialog.head.clone(),
-                    title: dialog.title.clone(),
-                    body: dialog.body.0.text(),
-                    draft: dialog.draft,
-                    labels: Vec::new(),
-                    reviewers: Vec::new(),
-                };
-                if let Err(error) = request.validate() {
-                    // Kept, not discarded: the description is the longest thing
-                    // the user types anywhere in the application, and a rejected
-                    // title is no reason to take it away from them.
-                    self.status = Some(TransientNotice::error(error.to_string()));
-                    self.pull_request_dialog = Some(dialog);
-                    return iced::widget::operation::focus(pull_request_dialog_focus_id())
-                        .map(cosmic::Action::App);
-                }
-                let generation = self.pull_request_dialog_generation;
-                // A device window's checkouts are on the device, whose gh
-                // creates it.
-                let device_worktree = if crate::device::is_remote() {
-                    match self
-                        .device_pull_request_worktree(dialog.project_id, dialog.worktree.as_deref())
-                    {
-                        Ok(worktree) => Some(worktree),
-                        Err(reason) => {
-                            self.status = Some(TransientNotice::error(reason.to_owned()));
-                            self.pull_request_dialog = Some(dialog);
-                            return Task::none();
-                        }
-                    }
-                } else {
-                    None
-                };
-                cosmic::task::future(async move {
-                    let mut dialog = dialog;
-                    let result = tokio::task::spawn_blocking(move || match device_worktree {
-                        Some(worktree) => device_github::create_on_device(worktree, request),
-                        None => GitHubService::system("gh")
-                            .create(&request, &CancellationToken::default())
-                            .map_err(|error| error.to_string()),
-                    })
-                    .await
-                    .map_err(|error| {
-                        // A worker panic does not prove that gh made no mutation.
-                        dialog.retry_confirmation = Some(false);
-                        format!("pull request creator join failed: {error}")
-                    })
-                    .and_then(|result| result);
-                    Message::PullRequestCreated {
-                        dialog,
-                        generation,
-                        result,
-                    }
-                })
-            }
+            Message::SubmitPullRequest => self.submit_pull_request(crate::device::is_remote()),
             Message::PullRequestCreated {
                 mut dialog,
                 generation,

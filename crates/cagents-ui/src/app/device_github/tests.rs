@@ -457,3 +457,207 @@ fn a_lost_device_answer_leaves_a_pull_requests_creation_unknown() {
     );
     assert_eq!(refused.unwrap_err(), "the title is empty");
 }
+
+impl Device {
+    /// The checkout row at `path`.
+    fn worktree_id(&self, path: &Path) -> crate::model::WorktreeId {
+        self.project()
+            .worktrees
+            .iter()
+            .find(|row| row.path == path)
+            .unwrap()
+            .id
+    }
+
+    /// Opens links in a recording system browser, returning what it opens.
+    fn record_links(&mut self) -> Arc<std::sync::Mutex<Vec<Url>>> {
+        let opened = Arc::default();
+        self.app.settings.link_open_destination = LinkOpenDestination::SystemDefault;
+        self.app.system_url_opener =
+            cagents_ui_kit::file_manager::SystemUrlOpener::Recording(Arc::clone(&opened));
+        opened
+    }
+
+    /// Whether the window has said something containing each of `parts`,
+    /// whether it's still to be reported or already shown.
+    fn said(&self, parts: &[&str]) -> bool {
+        let says = |message: &str| parts.iter().all(|part| message.contains(part));
+        self.app
+            .status
+            .as_ref()
+            .is_some_and(|notice| says(&notice.message))
+            || self
+                .app
+                .notices
+                .recent()
+                .any(|entry| says(&entry.notice.message))
+    }
+}
+
+/// Runs a task to its end, dropping the messages it sends back.
+async fn run(task: Task<Message>) {
+    use cosmic::iced::futures::StreamExt;
+    if let Some(stream) = iced::runtime::task::into_stream(task) {
+        stream.collect::<Vec<_>>().await;
+    }
+}
+
+/// A checkout that has a pull request opens it on GitHub rather than
+/// offering to create another.
+#[tokio::test]
+async fn a_device_checkout_with_a_pull_request_opens_it() {
+    let mut device = Device::new();
+    device.read(ready(vec![pull_request(7, "feat/reporting")]));
+    let opened = device.record_links();
+    let linked = device.linked.clone();
+    let url = device
+        .project()
+        .worktrees
+        .iter()
+        .find(|row| row.path == linked)
+        .and_then(|row| row.pull_request())
+        .map(|pr| pr.url.clone())
+        .expect("the checkout's pull request");
+    let task = device
+        .app
+        .route_device_sidebar_action(device_ui::SidebarRoute::PullRequest {
+            project_id: device.project_id,
+            worktree_id: Some(device.worktree_id(&linked)),
+        });
+    run(task).await;
+    assert_eq!(*opened.lock().unwrap(), vec![url]);
+    assert!(device.app.pull_request_dialog.is_none());
+}
+
+/// A device project's repository and its pull requests open on GitHub at
+/// the repository the device's gh read; before it has been read, the window
+/// says so rather than guessing.
+#[tokio::test]
+async fn a_device_project_opens_its_repository_on_github() {
+    let mut device = Device::new();
+    let opened = device.record_links();
+    let open = |device: &mut Device, page| {
+        device
+            .app
+            .route_device_sidebar_action(device_ui::SidebarRoute::GitHub {
+                project_id: device.project_id,
+                page,
+            })
+    };
+
+    run(open(&mut device, Page::Repository)).await;
+    assert!(opened.lock().unwrap().is_empty());
+    assert!(device.said(&["hasn't been read"]));
+
+    device.read(ready(Vec::new()));
+    run(open(&mut device, Page::Repository)).await;
+    run(open(&mut device, Page::PullRequests)).await;
+    assert_eq!(
+        *opened.lock().unwrap(),
+        vec![
+            Url::parse("https://github.com/o/r").unwrap(),
+            Url::parse("https://github.com/o/r/pulls").unwrap(),
+        ]
+    );
+}
+
+/// Create pull request in a device window asks the device's gh to create
+/// it in the dialog's checkout. When the device's answer is lost, the dialog
+/// comes back saying the outcome is unknown, and nothing is sent again until
+/// the user confirms they've checked GitHub.
+#[test]
+fn a_device_window_creates_its_pull_request_on_the_device() {
+    use crate::github::CreatePullRequestRequest;
+
+    let mut device = Device::new();
+    device.read(ready(Vec::new()));
+    let linked = device.linked.clone();
+    drop(
+        device
+            .app
+            .route_device_sidebar_action(device_ui::SidebarRoute::PullRequest {
+                project_id: device.project_id,
+                worktree_id: Some(device.worktree_id(&linked)),
+            }),
+    );
+    drop(
+        device
+            .app
+            .update(Message::PullRequestTitleChanged("Add reporting".into())),
+    );
+    drop(
+        device
+            .app
+            .update(Message::PullRequestBaseChanged("main".into())),
+    );
+    let submitted = device.app.pull_request_dialog.clone().expect("dialog");
+    let generation = device.app.pull_request_dialog_generation;
+
+    drop(device.app.submit_pull_request(true));
+    assert!(device.app.pull_request_dialog.is_none());
+    match device.app.device_github.created.take() {
+        Some(RepositoryRequest::CreatePullRequest {
+            worktree,
+            request:
+                CreatePullRequestRequest {
+                    repository,
+                    base,
+                    head,
+                    title,
+                    ..
+                },
+        }) => {
+            assert_eq!(worktree, linked);
+            assert_eq!(repository, key());
+            assert_eq!(
+                (base.as_str(), head.as_str(), title.as_str()),
+                ("main", "feat/reporting", "Add reporting")
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+
+    drop(device.app.update(Message::PullRequestCreated {
+        dialog: submitted,
+        generation,
+        result: device_creation(Err("the connection closed".into()), Some("lab")),
+    }));
+    let restored = device.app.pull_request_dialog.as_ref().expect("restored");
+    assert_eq!(restored.retry_confirmation, Some(false));
+    assert!(device.said(&["outcome is unknown", "lab didn't answer"]));
+
+    drop(device.app.submit_pull_request(true));
+    assert!(device.app.device_github.created.is_none(), "not confirmed");
+    assert!(device.app.pull_request_dialog.is_some());
+
+    drop(device.app.update(Message::PullRequestRetryConfirmed(true)));
+    drop(device.app.submit_pull_request(true));
+    assert!(device.app.device_github.created.is_some(), "confirmed");
+}
+
+/// A device window's Create pull request whose project left the window
+/// keeps the dialog and says why, rather than asking the device about no
+/// checkout.
+#[test]
+fn a_device_pull_request_of_a_closed_project_keeps_the_dialog() {
+    let mut device = Device::new();
+    device.read(ready(Vec::new()));
+    drop(
+        device
+            .app
+            .route_device_sidebar_action(device_ui::SidebarRoute::PullRequest {
+                project_id: device.project_id,
+                worktree_id: Some(device.worktree_id(&device.main.clone())),
+            }),
+    );
+    let dialog = device.app.pull_request_dialog.as_mut().expect("dialog");
+    dialog.worktree = None;
+    dialog.title = "Add reporting".into();
+    dialog.base = "trunk".into();
+    device.app.sidebar_model.projects.clear();
+
+    drop(device.app.submit_pull_request(true));
+    assert!(device.app.pull_request_dialog.is_some());
+    assert!(device.app.device_github.created.is_none());
+    assert!(device.said(&[PROJECT_CLOSED]));
+}
