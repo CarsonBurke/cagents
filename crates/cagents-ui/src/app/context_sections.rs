@@ -633,7 +633,14 @@ impl Cagents {
             );
             leading.append(&mut controls);
             controls = leading;
-            body = Some(panel.body.map(Message::Sidebar));
+            // Inset by the gutter the card's own rows keep, as the commit box
+            // below is, so its rows' icons and highlights line up with them.
+            body = Some(
+                widget::container(panel.body.map(Message::Sidebar))
+                    .padding([0.0, design::list::GUTTER])
+                    .width(Length::Fill)
+                    .into(),
+            );
             footer = panel.footer.map(|footer| {
                 widget::container(footer.map(Message::Sidebar))
                     .padding([space::XS, design::list::GUTTER])

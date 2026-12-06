@@ -11916,13 +11916,9 @@ fn inspector_panel<'a>(
             .into()
     })));
     if let PanelView::Git(_) = view {
-        // Inset as the rows' highlights are, so the pills line up with them.
-        body = body.push(
-            widget::container(crate::ui_controls::pill_tabs(git_view_tabs(
-                source, modal_open, view,
-            )))
-            .padding([0.0, design::list::GUTTER]),
-        );
+        body = body.push(crate::ui_controls::pill_tabs(git_view_tabs(
+            source, modal_open, view,
+        )));
     }
     body = match parts.content {
         PanelContent::None => body,
