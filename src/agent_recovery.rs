@@ -743,9 +743,9 @@ fn process_runtime_identity(
         }
         #[cfg(any(target_os = "linux", test))]
         ProcessView::Proc(root) if provider == Provider::Antigravity => {
-            if let Some(identity) = antigravity_presence_identity(root, &session_root) {
-                return Some(identity);
-            }
+            // Its open databases name no conversation, so without a held
+            // lock the command line decides.
+            return antigravity_presence_identity(root, &session_root);
         }
         _ => {}
     }
@@ -854,14 +854,40 @@ fn linux_session_file(root: &Path, provider: Provider, expected: &Path) -> Optio
 /// The conversation a live Antigravity CLI is in, by the lock it holds on it.
 ///
 /// `agy` keeps every conversation it has opened in this run as an open
-/// database, so those name none of them. It takes an exclusive lock on
-/// `presence/<id>.lock` for the one it is in, from its first message or
-/// `/clear` until it moves to another, where its argv keeps naming the
-/// conversation it started in, or none. One held lock is that conversation;
-/// more than one says nothing. A process holding none, as one that has not yet
-/// had a message, leaves its argv to say.
+/// database: those its startup listing loaded, and each subagent's, of which
+/// an orchestrating agent can have hundreds. None of them names the one the
+/// terminal shows. It takes an exclusive lock on `presence/<id>.lock` for the
+/// conversation it is in, from its first message or `/clear` until it moves to
+/// another, and a subagent's conversation never takes one; its argv keeps
+/// naming the conversation it started in, or none. One held lock is that
+/// conversation; more than one says nothing. A process holding none, as one
+/// that has not yet had a message, leaves its argv to say.
 #[cfg(all(feature = "host", any(target_os = "linux", test)))]
 fn antigravity_presence_identity(root: &Path, cli_home: &Path) -> Option<SessionIdentity> {
+    match antigravity_presence(root, cli_home) {
+        Ok(id) => id.map(SessionIdentity::Exact),
+        Err(_) => Some(SessionIdentity::Ambiguous),
+    }
+}
+
+/// Why what an Antigravity CLI holds names no single conversation.
+#[cfg(all(feature = "host", any(target_os = "linux", test)))]
+#[derive(Debug, PartialEq, Eq)]
+enum PresenceRefusal {
+    /// Its descriptors could not all be read.
+    Unreadable,
+    /// It holds locks on more than one conversation, or on one it never saved.
+    Unsettled,
+}
+
+/// Far more descriptors than any CLI keeps; past it the scan stops.
+#[cfg(all(feature = "host", any(target_os = "linux", test)))]
+const MAX_ANTIGRAVITY_DESCRIPTORS: usize = 1 << 16;
+
+/// The held lock, read in one pass over every descriptor that reads `fdinfo`
+/// only for the lock files.
+#[cfg(all(feature = "host", any(target_os = "linux", test)))]
+fn antigravity_presence(root: &Path, cli_home: &Path) -> Result<Option<String>, PresenceRefusal> {
     // The kernel reports open files by their resolved path, and the CLI's
     // directory is often linked from a dotfiles checkout.
     let canonical = |directory: &str| {
@@ -869,15 +895,14 @@ fn antigravity_presence_identity(root: &Path, cli_home: &Path) -> Option<Session
         fs::canonicalize(&path).unwrap_or(path)
     };
     let presence = canonical("presence");
-    let entries = fs::read_dir(root.join("fd")).ok()?;
+    // Descriptors that cannot be listed hide whatever lock they hold.
+    let entries = fs::read_dir(root.join("fd")).map_err(|_| PresenceRefusal::Unreadable)?;
     let mut identity: Option<String> = None;
     for (index, entry) in entries.enumerate() {
-        if index == 4096 {
-            return Some(SessionIdentity::Ambiguous);
+        if index == MAX_ANTIGRAVITY_DESCRIPTORS {
+            return Err(PresenceRefusal::Unreadable);
         }
-        let Ok(entry) = entry else {
-            return Some(SessionIdentity::Ambiguous);
-        };
+        let entry = entry.map_err(|_| PresenceRefusal::Unreadable)?;
         // A descriptor closed while the directory is read held nothing.
         let Ok(path) = fs::read_link(entry.path()) else {
             continue;
@@ -894,30 +919,29 @@ fn antigravity_presence_identity(root: &Path, cli_home: &Path) -> Option<Session
             continue;
         };
         // Only a held lock marks the conversation; the file outlives it.
-        let Some(info) = bounded_read(root.join("fdinfo").join(entry.file_name()), 4096) else {
-            return Some(SessionIdentity::Ambiguous);
-        };
+        let info = bounded_read(root.join("fdinfo").join(entry.file_name()), 4096)
+            .ok_or(PresenceRefusal::Unreadable)?;
         if !std::str::from_utf8(&info)
             .is_ok_and(|info| info.lines().any(|line| line.starts_with("lock:")))
         {
             continue;
         }
         if identity.as_deref().is_some_and(|previous| previous != id) {
-            return Some(SessionIdentity::Ambiguous);
+            return Err(PresenceRefusal::Unsettled);
         }
         identity = Some(id.to_owned());
     }
-    let id = identity?;
-    Some(
-        if canonical("conversations")
-            .join(format!("{id}.db"))
-            .is_file()
-        {
-            SessionIdentity::Exact(id)
-        } else {
-            SessionIdentity::Ambiguous
-        },
-    )
+    let Some(id) = identity else {
+        return Ok(None);
+    };
+    if canonical("conversations")
+        .join(format!("{id}.db"))
+        .is_file()
+    {
+        Ok(Some(id))
+    } else {
+        Err(PresenceRefusal::Unsettled)
+    }
 }
 
 /// The conversation the live Antigravity CLI `process` is in, when it holds
@@ -927,35 +951,42 @@ pub fn antigravity_live_conversation(
     process: &AgentProcess,
 ) -> Result<Option<String>, &'static str> {
     #[cfg(target_os = "linux")]
-    {
-        // A pid reused since it was observed settles on the next look.
-        const UNSETTLED: &str =
-            "The terminal's Antigravity process changed while it was read. Retry in a moment.";
-        // Held locks that name no single conversation stay that way until
-        // the CLI is restarted on one.
-        const AMBIGUOUS: &str = "Cagents couldn't tell which conversation Antigravity is in. \
-             Quit it and resume the one you want with `agy --conversation ID`, then switch.";
-        let root = std::path::PathBuf::from(format!("/proc/{}", process.pid));
-        let view = ProcessView::Proc(root.clone());
-        let Some(cli_home) = Provider::Antigravity.session_root(&process.launch) else {
-            return Ok(None);
-        };
-        let identity = antigravity_presence_identity(&root, &cli_home);
-        // What a reused pid holds is another process's.
-        if view.identity().map(|(_, start)| start) != Some(process.start) {
-            return Err(UNSETTLED);
-        }
-        match identity {
-            Some(SessionIdentity::Exact(id)) => Ok(Some(id)),
-            Some(_) => Err(AMBIGUOUS),
-            None => Ok(None),
-        }
-    }
+    return antigravity_conversation_at(Path::new("/proc"), process);
     #[cfg(not(target_os = "linux"))]
     {
         let _ = process;
         Ok(None)
     }
+}
+
+#[cfg(all(feature = "host", any(target_os = "linux", test)))]
+fn antigravity_conversation_at(
+    proc_root: &Path,
+    process: &AgentProcess,
+) -> Result<Option<String>, &'static str> {
+    // A pid reused since it was observed settles on the next look.
+    const CHANGED: &str =
+        "The terminal's Antigravity process changed while it was read. Retry in a moment.";
+    const UNREADABLE: &str = "Cagents couldn't read which conversation this Antigravity \
+         terminal is in. Retry in a moment.";
+    // Held locks that name no single conversation stay that way until the CLI
+    // is restarted on one.
+    const UNSETTLED: &str = "Cagents can't tell which conversation this Antigravity terminal \
+         is in. Once agy is idle, quit it, reopen the conversation you want with \
+         `agy --conversation ID`, then switch again.";
+    let root = proc_root.join(process.pid.to_string());
+    let Some(cli_home) = Provider::Antigravity.session_root(&process.launch) else {
+        return Ok(None);
+    };
+    let presence = antigravity_presence(&root, &cli_home);
+    // What a reused pid holds is another process's.
+    if ProcessView::Proc(root).identity().map(|(_, start)| start) != Some(process.start) {
+        return Err(CHANGED);
+    }
+    presence.map_err(|refusal| match refusal {
+        PresenceRefusal::Unreadable => UNREADABLE,
+        PresenceRefusal::Unsettled => UNSETTLED,
+    })
 }
 
 /// The conversation Claude Code says process `pid` holds.
@@ -3332,6 +3363,107 @@ mod tests {
             );
             assert!(antigravity_hint(directory.path(), &raw).is_none());
         }
+    }
+
+    /// Opens, as descriptors from `first` on, read-write databases for
+    /// `count` subagent conversations, as an orchestrating agy keeps them,
+    /// each with its write-ahead log and shared-memory index.
+    #[cfg(feature = "host")]
+    fn antigravity_subagent_databases(proc_root: &Path, first: u32, count: u32) {
+        use std::os::unix::fs::symlink;
+        let conversations = proc_root.join("dotfiles/antigravity-cli/conversations");
+        for index in 0..count {
+            let id = format!("5ab0{index:04x}-1111-4111-8111-123456789abc");
+            for (offset, suffix) in ["", "-wal", "-shm"].into_iter().enumerate() {
+                let database = conversations.join(format!("{id}.db{suffix}"));
+                fs::write(&database, b"").unwrap();
+                let fd = first + index * 3 + offset as u32;
+                symlink(&database, proc_root.join(format!("100/fd/{fd}"))).unwrap();
+                fs::write(
+                    proc_root.join(format!("100/fdinfo/{fd}")),
+                    "pos:\t0\nflags:\t02100002\n",
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn antigravity_subagent_databases_never_name_the_terminal_conversation() {
+        let id = "a1b2c3d4-1111-4111-8111-123456789abc";
+        // Hundreds of subagent conversations open beside the held one: the
+        // lock still says.
+        let directory = tempfile::tempdir().unwrap();
+        let raw = antigravity_fixture(directory.path(), &[], &[(5, id, true)], &[id]);
+        antigravity_subagent_databases(directory.path(), 10, 300);
+        let recipe = antigravity_hint(directory.path(), &raw).unwrap();
+        assert_eq!(recipe.arguments, ["--conversation", id]);
+        // No lock held: however many databases are open, the argv decides,
+        // naming the conversation it started in or none.
+        for count in [1, 100] {
+            for arguments in [&[][..], &["--conversation", id][..]] {
+                let directory = tempfile::tempdir().unwrap();
+                let raw = antigravity_fixture(directory.path(), arguments, &[], &[id]);
+                antigravity_subagent_databases(directory.path(), 10, count);
+                assert_eq!(
+                    antigravity_hint(directory.path(), &raw)
+                        .as_ref()
+                        .and_then(|recipe| Provider::Antigravity.resume_id(&recipe.arguments)),
+                    arguments.last().copied()
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn antigravity_live_conversation_answers_only_for_the_observed_process() {
+        let id = "a1b2c3d4-1111-4111-8111-123456789abc";
+        let other = "a1b2c3d4-2222-4111-8111-123456789abc";
+        let process = |raw: &LaunchRecipe, start| AgentProcess {
+            pid: 100,
+            start,
+            provider: Provider::Antigravity,
+            launch: raw.clone(),
+            recovery: raw.clone(),
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let raw = antigravity_fixture(directory.path(), &[], &[(7, id, true)], &[id]);
+        antigravity_subagent_databases(directory.path(), 10, 100);
+        assert_eq!(
+            antigravity_conversation_at(directory.path(), &process(&raw, 0)),
+            Ok(Some(id.to_owned()))
+        );
+        // The pid now belongs to a process started later: what it holds is
+        // not the observed agent's, so nothing is claimed.
+        let reused = antigravity_conversation_at(directory.path(), &process(&raw, 1));
+        assert!(reused.is_err_and(|message| message.contains("changed")));
+        // Nothing held yet.
+        let directory = tempfile::tempdir().unwrap();
+        let raw = antigravity_fixture(directory.path(), &[], &[], &[]);
+        antigravity_subagent_databases(directory.path(), 10, 1);
+        assert_eq!(
+            antigravity_conversation_at(directory.path(), &process(&raw, 0)),
+            Ok(None)
+        );
+        // Two held name neither.
+        let directory = tempfile::tempdir().unwrap();
+        let raw = antigravity_fixture(
+            directory.path(),
+            &[],
+            &[(7, id, true), (8, other, true)],
+            &[id, other],
+        );
+        let ambiguous = antigravity_conversation_at(directory.path(), &process(&raw, 0));
+        assert!(ambiguous.is_err_and(|message| message.contains("agy --conversation ID")));
+        // Descriptors that can't be listed may hide a lock: nothing is
+        // claimed, and nothing advises reopening agy.
+        let directory = tempfile::tempdir().unwrap();
+        let raw = antigravity_fixture(directory.path(), &[], &[], &[]);
+        fs::remove_dir(directory.path().join("100/fd")).unwrap();
+        let unreadable = antigravity_conversation_at(directory.path(), &process(&raw, 0));
+        assert!(unreadable.is_err_and(|message| message.contains("couldn't read")));
     }
 
     #[test]
