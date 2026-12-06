@@ -4166,12 +4166,6 @@ impl Cagents {
             .filter(|channel| !self.project_ui.channel_is_parked(channel))
             .map(|channel| channel.id)
             .collect::<HashSet<_>>();
-        // The mounted strip can have a newer order than the saved membership.
-        let mounted_order = if self.active_workspace.is_some() {
-            self.active_channel_order()
-        } else {
-            None
-        };
         let pending = self.listed_pending_terminal_starts();
         let mut pending_scopes = HashSet::new();
         for (_, source, change) in &self.shared_views.pending {
@@ -4221,8 +4215,12 @@ impl Cagents {
                 return false;
             }
             let ordered;
-            let listed = if let Some((channel, order)) = &mounted_order
-                && scope == &Scope::Channel(*channel)
+            // Only the mounted channel can have a newer order than its saved
+            // membership. An unrelated repository does not read that strip.
+            let listed = if active
+                && matches!(scope, Scope::Channel(_))
+                && self.active_workspace.is_some()
+                && let Some((_, order)) = self.active_channel_order()
             {
                 let open = members
                     .iter()

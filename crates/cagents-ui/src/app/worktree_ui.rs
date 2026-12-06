@@ -826,6 +826,11 @@ fn insertion_indices(
     anchor.unwrap_or((visible.len(), durable.len()))
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static MOUNTED_ORDER_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Cagents {
     /// The mounted strip orders its channel; unmounted members retain their
     /// saved order until the strip has finished restoring them.
@@ -836,6 +841,8 @@ impl Cagents {
             .channels
             .iter()
             .find(|channel| channel.id == id)?;
+        #[cfg(test)]
+        MOUNTED_ORDER_ROWS.with(|count| count.set(count.get() + self.workspace.cards().len()));
         let members = channel.cards.iter().copied().collect::<HashSet<_>>();
         let mut order = self
             .workspace

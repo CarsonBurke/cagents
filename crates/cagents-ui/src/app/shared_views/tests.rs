@@ -3573,20 +3573,36 @@ fn exact_chat_admission_tracks_attachment_without_changing_source_or_draft() {
 
 #[test]
 fn scoped_admission_preserves_unrelated_active_channel_snapshot() {
-    let (mut app, source, destination, pane) = channel_move_fixture();
+    use super::super::worktree_ui::MOUNTED_ORDER_ROWS;
+
+    let (mut app, source, _, pane) = channel_move_fixture();
     app.active_workspace = Some("/repo".into());
-    let mut next = pane.clone();
-    next.id = CardId::new();
-    if let CardKind::Browser(browser) = &mut next.kind {
-        browser.id = BrowserId::new();
-    }
-    app.workspace_model
+    let mounted = app
+        .workspace_model
         .views
         .iter_mut()
         .find(|view| view.scope == Scope::Channel(source))
-        .unwrap()
-        .panes
-        .push(next.clone());
+        .unwrap();
+    for _ in 1..24 {
+        let session = crate::app::fresh_terminal_session(
+            crate::model::LaunchRecipe::shell("/repo".into()).unwrap(),
+        );
+        mounted.panes.push(Pane {
+            id: CardId::new(),
+            kind: CardKind::Terminal(session),
+            ..pane.clone()
+        });
+    }
+    let next = mounted.panes.last().unwrap().id;
+    let order = std::iter::once(next)
+        .chain(
+            mounted
+                .panes
+                .iter()
+                .map(|pane| pane.id)
+                .filter(|&id| id != next),
+        )
+        .collect::<Vec<_>>();
     drop(app.reconcile_shared_views());
     let saved = app
         .durable
@@ -3595,23 +3611,28 @@ fn scoped_admission_preserves_unrelated_active_channel_snapshot() {
         .find(|channel| channel.id == source)
         .unwrap()
         .clone();
-    let _ = app.workspace.reorder(next.id, 0).unwrap();
-    let _ = app.workspace.focus_without_scrolling(next.id);
-    let selected = HashSet::from([Scope::Channel(destination)]);
-    app.shared_views
-        .initialized
-        .remove(&Scope::Channel(destination));
-    app.shared_views
-        .baseline
-        .remove(&Scope::Channel(destination));
+    let _ = app.workspace.reorder(next, 0).unwrap();
+    let _ = app.workspace.focus_without_scrolling(next);
+    let repository = PathBuf::from("/other/.git");
+    app.sidebar_model.projects.push(SidebarProject::new(
+        ProjectId::new(),
+        RepositoryId::new(),
+        "Another project".into(),
+        repository.clone(),
+        vec![],
+        vec![],
+    ));
+    let other = Scope::Worktree {
+        repository,
+        path: "/other".into(),
+    };
+    app.workspace_model.views.push(View::empty(other.clone()));
+    let selected = HashSet::from([other.clone()]);
 
+    MOUNTED_ORDER_ROWS.set(0);
     app.admit_existing_views_in(Some(&selected));
 
-    assert!(
-        app.shared_views
-            .initialized
-            .contains(&Scope::Channel(destination))
-    );
+    assert!(app.shared_views.initialized.contains(&other));
     let current = app
         .durable
         .channels
@@ -3623,11 +3644,13 @@ fn scoped_admission_preserves_unrelated_active_channel_snapshot() {
         "admission is a read-only eligibility check"
     );
     assert_eq!(current.focused, saved.focused);
+    assert_eq!(app.workspace.order().collect::<Vec<_>>(), order);
+    assert_eq!(app.workspace.focused(), Some(next));
     assert_eq!(
-        app.workspace.order().collect::<Vec<_>>(),
-        [next.id, pane.id]
+        MOUNTED_ORDER_ROWS.get(),
+        0,
+        "admission outside the mounted channel does not rebuild its order"
     );
-    assert_eq!(app.workspace.focused(), Some(next.id));
 }
 
 #[test]
