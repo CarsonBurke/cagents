@@ -53,6 +53,8 @@ pub(super) struct PendingCommand {
     pub(super) request: Option<String>,
     /// The first user prompt, used to name a new channel once locally queued.
     pub(super) first_prompt: Option<String>,
+    /// The provider conversation shown when a receipt-bearing prompt went.
+    pub(super) prompt_thread: Option<String>,
     /// The model or permission mode this command chooses.
     pub(super) choice: Option<Choice>,
     /// The message this command sends, kept for the composer's history once
@@ -105,6 +107,7 @@ impl PendingCommand {
                 _ => None,
             },
             first_prompt: text.clone(),
+            prompt_thread: None,
             choice: Choice::of(command),
             sent: match command {
                 Command::Slash { command } => Some(command.clone()),
@@ -133,6 +136,16 @@ impl PendingCommand {
             held: false,
             at_once: false,
         }
+    }
+
+    /// The first prompt can have an uncertain reply even though it was sent
+    /// without a delivery key. Keep its exact request for a copyable receipt.
+    pub(super) fn keep_first_receipted_prompt(&mut self, command: &Command) {
+        self.message = Some(command.clone());
+    }
+
+    pub(super) fn take_first_receipted_prompt(&mut self) -> Option<Command> {
+        self.message.take()
     }
 
     /// Whether this command moves the transcript window to an item.
@@ -544,6 +557,12 @@ impl Commands {
         self.in_flight.is_none() && self.waiting.is_empty()
     }
 
+    pub(super) fn first_prompt_awaits_receipt(&self) -> bool {
+        self.in_flight.as_ref().is_some_and(|pending| {
+            pending.queued == Some(QueuedStep::Prompt) && pending.message.is_some()
+        })
+    }
+
     #[cfg(test)]
     pub(super) fn in_flight(&self) -> Option<&PendingCommand> {
         self.in_flight.as_ref()
@@ -741,10 +760,24 @@ impl Commands {
     /// being sent again goes back to those not confirmed, as
     /// [`Outgoing::again`] says.
     pub(super) fn withdraw_messages(&mut self) -> Vec<Outgoing> {
+        self.withdraw_messages_matching(|_| true)
+    }
+
+    pub(super) fn withdraw_messages_for_thread(&mut self, thread: &str) -> Vec<Outgoing> {
+        self.withdraw_messages_matching(|pending| pending.prompt_thread.as_deref() == Some(thread))
+    }
+
+    fn withdraw_messages_matching(
+        &mut self,
+        matches: impl Fn(&PendingCommand) -> bool,
+    ) -> Vec<Outgoing> {
         let mut withdrawn = Vec::new();
         let mut again = Vec::new();
-        self.waiting
-            .retain_mut(|(pending, command)| match pending.outgoing.take() {
+        self.waiting.retain_mut(|(pending, command)| {
+            if !matches(pending) {
+                return true;
+            }
+            match pending.outgoing.take() {
                 Some(outgoing) if outgoing.again.is_some() => {
                     again.push((outgoing, command.clone()));
                     false
@@ -754,7 +787,8 @@ impl Commands {
                     false
                 }
                 None => true,
-            });
+            }
+        });
         for (outgoing, command) in again {
             self.return_unconfirmed(outgoing, command);
         }
@@ -1302,8 +1336,10 @@ mod tests {
                     sending(&mut app, card, "keep this refused message");
                     let id = chat_runtime(&app, card).commands.in_flight().unwrap().id;
                     let runtime = app.chat_runtime_mut(target).unwrap();
+                    let newer_attachment = Attachment::file("/fixture/newer.txt");
                     if has_newer_draft {
                         runtime.replace_draft(text_editor::Content::with_text("newer draft"));
+                        runtime.replace_attachments(vec![newer_attachment.clone()]);
                     }
                     let mut snapshot = (*runtime.snapshot).clone();
                     snapshot.generation += 1;
@@ -1334,14 +1370,80 @@ mod tests {
                     assert_eq!(runtime.composer.text(), "keep this refused message");
                     assert_eq!(runtime.attachments, [image.clone()]);
                     if has_newer_draft {
+                        let runtime = app.chat_runtime_mut(target).unwrap();
+                        runtime.composer_action(text_editor::Action::Move(
+                            text_editor::Motion::DocumentEnd,
+                        ));
+                        runtime.composer_action(text_editor::Action::Edit(
+                            text_editor::Edit::Insert('!'),
+                        ));
+                        assert_eq!(runtime.unsent_text(), "newer draft");
                         drop(app.update(Message::ChatUi(Action::HistoryNewer(target))));
                         let runtime = chat_runtime(&app, card);
                         assert_eq!(runtime.composer.text(), "newer draft");
-                        assert!(runtime.attachments.is_empty());
+                        assert_eq!(runtime.attachments, [newer_attachment.clone()]);
+                        drop(app.update(Message::ChatUi(Action::HistoryOlder(target))));
+                        assert_eq!(
+                            chat_runtime(&app, card).composer.text(),
+                            "keep this refused message!"
+                        );
+
+                        let runtime = app.chat_runtime_mut(target).unwrap();
+                        let sent = runtime.take_attachments();
+                        runtime.finish_history_walk_after_send(&sent);
+                        assert_eq!(sent, [image.clone()]);
+                        assert_eq!(runtime.composer.text(), "newer draft");
+                        assert_eq!(runtime.attachments, [newer_attachment]);
                     }
                     assert!(chat_runtime(&app, card).commands.in_flight().is_none());
                 }
             });
+        }
+
+        #[test]
+        fn a_late_omp_refusal_stays_with_the_conversation_that_sent_it() {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let card =
+                live_chat_for_provider(&mut app, crate::agent::Provider::Omp, Some(KNOWN_THREAD));
+            let target = sending(&mut app, card, "the previous conversation's prompt");
+            let handle = chat_runtime(&app, card).handle().unwrap().clone();
+            let mut snapshot = (*handle.snapshot()).clone();
+            snapshot.generation += 1;
+            snapshot.session_id = Some("newer-omp-thread".into());
+            handle.replace_snapshot_for_test(snapshot.clone());
+            app.chat_runtime_mut(target)
+                .unwrap()
+                .replace_draft(text_editor::Content::with_text("new conversation draft"));
+
+            settle(
+                &mut app,
+                card,
+                Err(format!(
+                    "{} Earlier prompt was refused.",
+                    chat::failure::OMP_PROMPT_REFUSED,
+                )),
+            );
+            drop(app.update(Message::ChatUi(Action::HistoryOlder(target))));
+            assert_ne!(
+                chat_runtime(&app, card).composer.text(),
+                "the previous conversation's prompt",
+            );
+            drop(app.update(Message::ChatUi(Action::HistoryNewer(target))));
+            assert_eq!(
+                chat_runtime(&app, card).composer.text(),
+                "new conversation draft"
+            );
+
+            snapshot.generation += 1;
+            snapshot.session_id = Some(KNOWN_THREAD.into());
+            show_chat_snapshot_for_test(&mut app, card, snapshot);
+            drop(app.update(Message::ChatUi(Action::HistoryOlder(target))));
+            let runtime = chat_runtime(&app, card);
+            assert_eq!(
+                runtime.composer.text(),
+                "the previous conversation's prompt"
+            );
+            assert_eq!(runtime.unsent_text(), "new conversation draft");
         }
 
         #[test]

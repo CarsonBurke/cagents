@@ -5353,9 +5353,14 @@ impl Runtime {
         self.resend = Some(queued);
     }
 
-    fn restore_refused_omp_prompt(&mut self, prompt: prompt::LocalPrompt) {
+    fn restore_refused_omp_prompt(&mut self, prompt: prompt::LocalPrompt, thread: Option<String>) {
         let text = prompt.text().to_owned();
         let attachments = prompt.attachments;
+        if self.omp_prompt_changed_thread(thread.as_deref()) {
+            self.history
+                .remember_recoverable_for(thread, text, attachments);
+            return;
+        }
         if self.has_unsent_words_or_attachments() || self.history.is_browsing() {
             self.history.remember_recoverable(text, attachments);
             self.note(
@@ -5365,6 +5370,10 @@ impl Runtime {
             self.prepend_to_draft(&text, attachments);
         }
         self.prepare_local_prompt();
+    }
+
+    fn omp_prompt_changed_thread(&self, thread: Option<&str>) -> bool {
+        thread.is_some_and(|thread| self.session.launch.session_id.as_deref() != Some(thread))
     }
 
     /// Puts `text` in the composer ahead of whatever is typed there, with the
@@ -8934,6 +8943,14 @@ impl Runtime {
         let Some(handle) = self.handle() else { return };
         let observed = handle.session();
         if let Some(id) = &observed.launch.session_id {
+            if self.session.launch.provider == Provider::Omp
+                && self.history.recovery_thread() != Some(id.as_str())
+            {
+                if self.history.recalling_recoverable() {
+                    self.restore_unsent_after_recall();
+                }
+                self.history.set_recovery_thread(id);
+            }
             self.session.launch.session_id = Some(id.clone());
         }
         self.session.learn_native_continuity_from(&observed);
@@ -16592,7 +16609,7 @@ impl Cagents {
         &mut self,
         target: Target,
         step: QueuedStep,
-        first_prompt: Option<String>,
+        mut pending: commands::PendingCommand,
         result: Result<(), String>,
     ) -> Task<Message> {
         let Some(runtime) = self.chat_card_runtime_mut(target) else {
@@ -16645,7 +16662,7 @@ impl Cagents {
                     && error.starts_with(chat::failure::OMP_PROMPT_REFUSED) =>
             {
                 let queued = runtime.queued.take().expect("first prompt still pending");
-                runtime.restore_refused_omp_prompt(queued.prompt);
+                runtime.restore_refused_omp_prompt(queued.prompt, pending.prompt_thread.take());
                 let _ = runtime.present();
                 self.persist();
                 return Task::none();
@@ -16686,7 +16703,7 @@ impl Cagents {
         if let Some(error) = error {
             match chat::failure::DeliveryOutcome::parse(&error) {
                 Some(outcome) if outcome.unknown && provider == Provider::Omp => {
-                    runtime.note(error)
+                    runtime.note(error);
                 }
                 None => runtime.note(format!(
                     "The first message arrived, but its sending reported: {error}"
@@ -16696,13 +16713,26 @@ impl Cagents {
         }
         if let Some((text, attachments)) = text {
             if unconfirmed {
-                runtime.history.remember_recoverable(text, attachments);
+                if let Some(command) = pending.take_first_receipted_prompt() {
+                    let mut outgoing = commands::Outgoing::new(
+                        text,
+                        attachments,
+                        PromptMode::Send,
+                        &runtime.snapshot,
+                    );
+                    outgoing.written = runtime.next_written;
+                    runtime.next_written += 1;
+                    runtime
+                        .commands
+                        .hold_unconfirmed(outgoing, command, false, None);
+                    runtime.prepare_local_prompt();
+                }
             } else {
                 runtime.remember_with_attachments(text, attachments);
             }
         }
         runtime.refresh();
-        if !unconfirmed && let Some(prompt) = first_prompt {
+        if !unconfirmed && let Some(prompt) = pending.first_prompt {
             self.name_channel_from_prompt(target, &prompt);
         }
         Task::none()
@@ -17333,6 +17363,14 @@ impl Cagents {
         let id = runtime.next_command;
         let mut pending = commands::PendingCommand::new(id, &command);
         pending.queued = step;
+        if runtime.session.launch.provider == Provider::Omp
+            && matches!(command, Command::Prompt { .. })
+        {
+            pending.prompt_thread = handle.session().launch.session_id;
+            if step == Some(QueuedStep::Prompt) && command.awaits_prompt_receipt(Provider::Omp) {
+                pending.keep_first_receipted_prompt(&command);
+            }
+        }
         match command {
             Command::Seek { .. } => runtime.window_held = true,
             Command::Refresh => runtime.window_held = false,
@@ -20096,7 +20134,13 @@ impl Cagents {
                         // The reader can accept the first message before its
                         // command callback reaches the UI. Preserve that
                         // execution across EOF, as the command-error path does.
-                        if runtime.queued.is_some() && !handle.has_accepted_user_input() {
+                        let awaiting_first_receipt = runtime.session.launch.provider
+                            == Provider::Omp
+                            && runtime.commands.first_prompt_awaits_receipt();
+                        if runtime.queued.is_some()
+                            && !handle.has_accepted_user_input()
+                            && !awaiting_first_receipt
+                        {
                             return self.revert_chat_draft(target, Some(error));
                         }
                         runtime.set_disconnected(true);
@@ -21429,6 +21473,9 @@ impl Cagents {
                     return Task::none();
                 };
                 let provider = runtime.session.launch.provider;
+                if pending.prompt_thread.is_some() {
+                    runtime.refresh_session();
+                }
                 let mode = match &pending.choice {
                     Some(commands::Choice::PermissionMode(mode))
                         if runtime.mode_to_remember.as_ref() == Some(mode) =>
@@ -21455,7 +21502,7 @@ impl Cagents {
                 if let Some(step) = pending.queued {
                     return Task::batch([
                         remember,
-                        self.queued_step_finished(target, step, pending.first_prompt, result),
+                        self.queued_step_finished(target, step, pending, result),
                         self.next_chat_command(target),
                         self.resume_history_navigation(target),
                     ]);
@@ -21612,10 +21659,25 @@ impl Cagents {
                         if provider == Provider::Omp
                             && error.starts_with(chat::failure::OMP_PROMPT_REFUSED) =>
                     {
-                        let later = runtime.commands.withdraw_messages();
-                        runtime.take_back_lined_up(later);
+                        if let Some(thread) = pending.prompt_thread.as_deref()
+                            && runtime.omp_prompt_changed_thread(Some(thread))
+                        {
+                            for outgoing in runtime.commands.withdraw_messages_for_thread(thread) {
+                                runtime.history.remember_recoverable_for(
+                                    Some(thread.to_owned()),
+                                    outgoing.prompt.text().to_owned(),
+                                    outgoing.prompt.attachments,
+                                );
+                            }
+                        } else {
+                            let later = runtime.commands.withdraw_messages();
+                            runtime.take_back_lined_up(later);
+                        }
                         if let Some(outgoing) = pending.outgoing.take() {
-                            runtime.restore_refused_omp_prompt(outgoing.prompt);
+                            runtime.restore_refused_omp_prompt(
+                                outgoing.prompt,
+                                pending.prompt_thread.take(),
+                            );
                         } else {
                             runtime.note(error);
                         }

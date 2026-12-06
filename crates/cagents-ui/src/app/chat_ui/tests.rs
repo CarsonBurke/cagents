@@ -22045,6 +22045,41 @@ fn a_refused_first_message_returns_the_card_to_its_draft() {
     assert_eq!(saved, &started, "a restore reopens it as a draft");
 }
 
+#[test]
+fn an_omp_first_prompt_disconnect_waits_for_its_uncertain_reply() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, opening) = starting_chat_in(&mut app, Provider::Omp, Path::new(FIXTURE_DIRECTORY));
+    let handle = fixture_handle(&app, card, Some(KNOWN_THREAD));
+    answer_start(&mut app, opening, Ok(handle));
+    assert_eq!(pending_step(&app, card), Some(QueuedStep::Prompt));
+    let target = chat_runtime(&app, card).target;
+    let started = chat_runtime(&app, card).session.clone();
+
+    drop(app.handle_chat_ui(Action::Wake(
+        target,
+        Wake::Disconnected("daemon disconnected before the receipt".into()),
+    )));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.session, started);
+    assert!(runtime.queued.is_some());
+    settle(
+        &mut app,
+        card,
+        Err(chat::failure::delivery::LOST_DELIVERY_OUTCOME.into()),
+    );
+
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.session, started);
+    assert!(!runtime.is_draft());
+    assert!(runtime.queued.is_none());
+    assert!(runtime.composer.text().is_empty());
+    let [uncertain] = runtime.commands.unconfirmed() else {
+        panic!("expected the uncertain first prompt");
+    };
+    assert_eq!(uncertain.outgoing.prompt.text(), "hello");
+    assert!(!runtime.can_retry(uncertain));
+}
+
 /// A message the transcript shows arriving was taken, whatever its
 /// sending reported, so it is neither sent again nor handed back. A
 /// conversation that is merely busy does not show that.

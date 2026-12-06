@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use cagents::{
     agent::Provider,
@@ -8,7 +8,8 @@ use cagents::{
 /// Sent prompts, recoverable submissions, and the draft set aside during recall.
 pub struct History<Editor> {
     entries: Vec<Prompt>,
-    recoverable: Vec<Prompt>,
+    recoverable: BTreeMap<Option<String>, Vec<Prompt>>,
+    recovery_thread: Option<String>,
     browse: Option<Browse<Editor>>,
 }
 
@@ -42,7 +43,8 @@ impl<Editor> Default for History<Editor> {
     fn default() -> Self {
         Self {
             entries: Vec::new(),
-            recoverable: Vec::new(),
+            recoverable: BTreeMap::new(),
+            recovery_thread: None,
             browse: None,
         }
     }
@@ -62,7 +64,7 @@ impl<Editor> History<Editor> {
     pub fn navigation(&self, on_first_line: bool) -> (bool, bool) {
         let browsing = self.is_browsing();
         (
-            (!self.entries.is_empty() || !self.recoverable.is_empty())
+            (!self.entries.is_empty() || !self.current_recoverable().is_empty())
                 && (browsing || on_first_line),
             browsing,
         )
@@ -83,8 +85,10 @@ impl<Editor> History<Editor> {
     /// Consecutive sends of the same text and files form one history entry.
     pub fn remember(&mut self, text: String, attachments: Vec<Attachment>) {
         let prompt = Prompt { text, attachments };
-        if !self.is_browsing() {
-            self.recoverable.retain(|recovered| recovered != &prompt);
+        if !self.is_browsing()
+            && let Some(recoverable) = self.recoverable.get_mut(&self.recovery_thread)
+        {
+            recoverable.retain(|recovered| recovered != &prompt);
         }
         if self.entries.last() != Some(&prompt) {
             if let Some(browse) = &mut self.browse
@@ -99,9 +103,68 @@ impl<Editor> History<Editor> {
     /// Keeps an unsent submission separate from both the live draft and the
     /// accepted prompts that a transcript refresh can reconstruct.
     pub fn remember_recoverable(&mut self, text: String, attachments: Vec<Attachment>) {
+        self.remember_recoverable_for(self.recovery_thread.clone(), text, attachments);
+    }
+
+    pub fn remember_recoverable_for(
+        &mut self,
+        thread: Option<String>,
+        text: String,
+        attachments: Vec<Attachment>,
+    ) {
         let prompt = Prompt { text, attachments };
-        if !self.recoverable.contains(&prompt) {
-            self.recoverable.push(prompt);
+        let recoverable = self.recoverable.entry(thread).or_default();
+        if !recoverable.contains(&prompt) {
+            recoverable.push(prompt);
+        }
+    }
+
+    pub fn recovery_thread(&self) -> Option<&str> {
+        self.recovery_thread.as_deref()
+    }
+
+    pub fn set_recovery_thread(&mut self, thread: &str) {
+        if self.recovery_thread() == Some(thread) {
+            return;
+        }
+        let thread = Some(thread.to_owned());
+        if self.recovery_thread.is_none()
+            && let Some(unnamed) = self.recoverable.remove(&None)
+        {
+            self.recoverable
+                .entry(thread.clone())
+                .or_default()
+                .extend(unnamed);
+        }
+        self.recovery_thread = thread;
+    }
+
+    fn current_recoverable(&self) -> &[Prompt] {
+        self.recoverable
+            .get(&self.recovery_thread)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    pub fn recalling_recoverable(&self) -> bool {
+        self.browse
+            .as_ref()
+            .is_some_and(|browse| browse.index >= self.entries.len())
+    }
+
+    pub fn update_recalled_submission(&mut self, text: String, attachments: Vec<Attachment>) {
+        let Some(index) = self
+            .browse
+            .as_ref()
+            .and_then(|browse| browse.index.checked_sub(self.entries.len()))
+        else {
+            return;
+        };
+        if let Some(prompt) = self
+            .recoverable
+            .get_mut(&self.recovery_thread)
+            .and_then(|prompts| prompts.get_mut(index))
+        {
+            *prompt = Prompt { text, attachments };
         }
     }
 
@@ -109,9 +172,12 @@ impl<Editor> History<Editor> {
     /// Its inline images still belong to its own text.
     pub fn finish_send(&mut self, sent: &[Attachment]) -> Option<Draft<Editor>> {
         let Browse { index, mut draft } = self.browse.take()?;
-        if index >= self.entries.len() {
-            // A recovered submission keeps its own files. Its send has no
-            // claim on the unrelated draft that is waiting to be restored.
+        if let Some(recovered) = index.checked_sub(self.entries.len()) {
+            // The newly submitted prompt owns the recovered entry, including
+            // any edits. Its files have no claim on the parked draft's files.
+            if let Some(prompts) = self.recoverable.get_mut(&self.recovery_thread) {
+                prompts.remove(recovered);
+            }
             return Some(draft);
         }
         draft.attachments.retain(|attachment| {
@@ -130,7 +196,7 @@ impl<Editor> History<Editor> {
         older: bool,
         capture: impl FnOnce() -> Draft<Editor>,
     ) -> Step<'_, Editor> {
-        let available = self.entries.len() + self.recoverable.len();
+        let available = self.entries.len() + self.current_recoverable().len();
         match (&mut self.browse, older) {
             (None, true) => {
                 let Some(index) = available.checked_sub(1) else {
@@ -151,7 +217,7 @@ impl<Editor> History<Editor> {
         }
         let browse = self.browse.as_ref().expect("active history walk");
         let Some(prompt) = self.entries.get(browse.index) else {
-            let recovered = &self.recoverable[browse.index - self.entries.len()];
+            let recovered = &self.current_recoverable()[browse.index - self.entries.len()];
             return Step::Recall {
                 text: &recovered.text,
                 attachments: recovered.attachments.clone(),
