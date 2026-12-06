@@ -17,6 +17,16 @@ from .determinism import EPOCH, Streams
 
 DAY = 86400
 UTILITY = ("settings", "accounts", "automations", "work")
+def channel_title(prompt):
+    """A channel's title from its first prompt, cut as the app cuts it:
+    at a word, near 80 characters, with an ellipsis."""
+    if len(prompt) <= 80:
+        return prompt
+    cut = prompt[:79]
+    end = cut.rfind(" ")
+    return (cut[:end] if end > len(cut) // 2 else cut).rstrip() + "…"
+
+
 TITLE_SOURCES = {"Prompt": 6, "Provider": 2, "Manual": 2}
 LONG_PATH_PARENT = "a-very-deeply-nested-directory-that-someone-cloned-into-for-a-client-engagement"
 
@@ -37,6 +47,8 @@ class Planner:
         self.claude = []  # Conversation specs.
         self.codex = []
         self.edge_cases = {}
+        # Cards whose title the plan chose, which their history must not rename.
+        self.kept_titles = set()
 
     def ago(self, stream, days):
         """A time before the epoch, mostly recent."""
@@ -90,6 +102,12 @@ class Planner:
                 project["worktrees"].append({
                     "id": stream.uuid4(), "path": os.path.join(project["checkout"], ".worktrees", branch),
                     "branch": branch, "removed": is_removed, "main": False})
+        busy = self.projects[0]
+        for _ in range(profile.busy_worktrees):
+            branch = branch_for(busy)
+            busy["worktrees"].append({
+                "id": stream.uuid4(), "path": os.path.join(busy["checkout"], ".worktrees", branch),
+                "branch": branch, "removed": False, "main": False})
         if removed:
             gone = next(w for p in self.projects for w in p["worktrees"] if w["removed"])
             self.edge_cases["removed-worktree"] = {"path": gone["path"]}
@@ -265,6 +283,7 @@ class Planner:
             unread_cards.append({"project": project["id"], "worktree": project["worktrees"][0]["id"],
                                  "cards": [c["id"] for c in chats[:demand]]})
         self.unread = unread_cards
+        self.plan_busy_checkout()
         # Long-lived installs keep empty channels only when someone named them:
         # startup retires the rest, and the registry clears suggested titles
         # once their conversation leaves.
@@ -315,6 +334,42 @@ class Planner:
                 rest -= share
                 if rest <= 0:
                     break
+
+    def plan_busy_checkout(self):
+        """The first project's main checkout as every channel of a long-lived
+        project works in it: one chat to a channel, every seventh joining the
+        channel before it, as a second chat whose provider never named it,
+        and every ninth channel named only by the placeholder a first prompt
+        with nothing to title gives."""
+        count = self.profile.busy_chats
+        if not count:
+            return
+        stream = self.streams("busy")
+        project = self.projects[0]
+        pool = list(content.BUSY_PROMPTS) + list(content.TOPICS)
+        stream.shuffle(pool)
+        channel = view = None
+        channels = 0
+        for number in range(count):
+            joins = view is not None and number % 7 == 6
+            if not joins:
+                placeholder = channels % 9 == 4
+                prompt = pool.pop() if pool else stream.choice(content.TOPICS)
+                channel = {"id": stream.uuid4(), "project": project["id"],
+                           "title": "Conversation" if placeholder else channel_title(prompt),
+                           "title_source": "Prompt", "cards": [], "focused": None}
+                self.channels.append(channel)
+                view = {"scope": {"channel": channel["id"]}, "project": project, "channel": channel,
+                        "panes": [], "retired": [], "edits": 0}
+                self.views.append(view)
+                channels += 1
+            card = self.new_card(stream, "chat", project, project["checkout"])
+            provider = card["kind"]["provider"]
+            card["title"] = (f"{provider.title()} chat" if joins or placeholder else channel["title"])
+            self.kept_titles.add(card["id"])
+            view["panes"].append(card["id"])
+            channel["cards"].append(card["id"])
+            channel["focused"] = channel["focused"] or card["id"]
 
     def view_path(self, view, fallback):
         if view.get("worktree"):
@@ -385,7 +440,7 @@ class Planner:
             elif details["provider"] == "codex" and len(self.codex) < profile.codex_rollouts:
                 spec = self.codex_spec(stream, details["cwd"], 120, recent=is_open)
                 details["session_id"] = spec["thread_id"]
-            if details["session_id"]:
+            if details["session_id"] and card["id"] not in self.kept_titles:
                 card["title"] = (spec["prompts"][0])[:60]
         if "long-project-path" in self.edge:
             # The long path is only an edge case once history is filed under it.

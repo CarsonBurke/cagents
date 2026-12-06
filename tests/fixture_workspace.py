@@ -460,6 +460,23 @@ class Profiles(unittest.TestCase):
             unread[json.dumps(entry["owner"])] += 1
         self.assertEqual(sorted(unread.values()), [1, 3, 9, 12, 120])
 
+    def test_busy_checkout_profile_crowds_one_main_checkout(self):
+        planner = self.plan("busy-checkout")
+        busy = planner.projects[0]
+        self.assertEqual(len(busy["worktrees"]), 256)
+        self.assertEqual(len({w["branch"] for w in busy["worktrees"]}), 256)
+        here = [c for c in planner.cards
+                if c["closed_at_ms"] is None and c["kind"]["type"] == "chat" and c["scope"] == busy["checkout"]]
+        self.assertGreaterEqual(len(here), 80)
+        channels = [c for c in planner.channels if c["project"] == busy["id"] and c["cards"]]
+        # A channel named only by the placeholder, and a channel holding a
+        # second chat its provider never named.
+        self.assertTrue(any(c["title"] == "Conversation" for c in channels))
+        by_id = {c["id"]: c for c in planner.cards}
+        self.assertTrue(any(len(c["cards"]) == 2 and by_id[c["cards"][1]]["title"].endswith(" chat")
+                            for c in channels))
+        self.assertTrue(any(c["title"].endswith("…") for c in channels))
+
     def test_website_profile_is_the_sidebar_with_projects_in_home(self):
         sidebar, website = self.plan("sidebar"), self.plan("website")
         for project in website.projects:
