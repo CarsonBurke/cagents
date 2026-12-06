@@ -3160,7 +3160,7 @@ struct WindowViewSave {
 
 impl WindowViewSave {
     fn write(
-        self,
+        &self,
         store: &crate::persistence::StateStore,
         view: &WindowView,
     ) -> Result<(), String> {
@@ -16288,6 +16288,15 @@ impl Cagents {
         })
     }
 
+    fn save_window_view_now(&self) -> Result<(), String> {
+        let Some(session) = &self.session else {
+            return Ok(());
+        };
+        let view = self.capture_window_view();
+        self.next_window_view_save()
+            .write(&session.operation_store(), &view)
+    }
+
     fn capture_settings_save(&mut self) -> Result<SettingsSave, String> {
         #[cfg(test)]
         terminal_output_tests::record_settings_capture();
@@ -16345,8 +16354,21 @@ impl Cagents {
         self.save_settings_task(false)
     }
 
-    fn save_settings_now(&mut self) -> Result<(), String> {
-        let saved = self.capture_settings_save()?.run()?;
+    fn save_final_settings_and_view(&mut self) -> Result<(), String> {
+        let mut settings = self.capture_settings_save();
+        // The final SQLite view does not need a writable settings file or
+        // the settings writer's lock. Reuse the capture when both can save.
+        let view = match &mut settings {
+            Ok(save) => save
+                .store
+                .take()
+                .map_or(Ok(()), |store| save.view_save.write(&store, &save.view)),
+            Err(_) => self.save_window_view_now(),
+        };
+        if let Err(error) = view {
+            tracing::error!(%error, "failed to persist the final window view");
+        }
+        let saved = settings?.run()?;
         self.acknowledge_settings_save(saved);
         Ok(())
     }
@@ -21573,7 +21595,7 @@ impl Drop for Cagents {
         self.latency.abandon_pending();
         self.persist();
         self.fold_settings_drafts();
-        if let Err(error) = self.save_settings_now() {
+        if let Err(error) = self.save_final_settings_and_view() {
             crate::diagnostics::record(crate::diagnostics::Event::SettingsFailed {
                 category: crate::diagnostics::Failure::Unknown,
             });
