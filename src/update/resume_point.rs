@@ -4,7 +4,7 @@ use crate::{
     chat::{Item, ItemContent, Role, Snapshot, TranscriptPart},
 };
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "ui")]
+#[cfg(any(feature = "ui", feature = "host"))]
 use std::{
     collections::HashSet,
     fs::{File, OpenOptions},
@@ -12,10 +12,10 @@ use std::{
     os::unix::fs::{FileExt, OpenOptionsExt},
 };
 
-#[cfg(feature = "ui")]
+#[cfg(any(feature = "ui", feature = "host"))]
 const CLAUDE_HISTORY_BYTES: u64 = 8 * 1024 * 1024;
 
-#[cfg(feature = "ui")]
+#[cfg(any(feature = "ui", feature = "host"))]
 pub(super) fn open_native_history(launch: &crate::chat::Launch) -> Option<(File, u64)> {
     let path = crate::agent::native_history_path(launch)?;
     crate::secure_file::reject_symlink_components(&path).ok()?;
@@ -122,7 +122,7 @@ impl ResumePoint {
     }
 }
 
-#[cfg(feature = "ui")]
+#[cfg(any(feature = "ui", feature = "host"))]
 impl ResumePoint {
     /// Check the provider's own file. A paused pane may still show a frozen
     /// pre-update transcript. Neither this read nor an unavailable file starts

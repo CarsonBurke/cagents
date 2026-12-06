@@ -498,7 +498,9 @@ pub enum Action {
     AccountPicker(Target, bool),
     /// Takes the next step of sending a draft's first message.
     DispatchQueued(Target),
-    RestoredPromptHistory(Target, uuid::Uuid, bool),
+    /// Whether saved history shows restored prompts sent; none when the
+    /// device couldn't say.
+    RestoredPromptHistory(Target, uuid::Uuid, Option<bool>),
     /// Takes back a draft's first message before its conversation has it,
     /// so the draft can be edited or moved again.
     CancelQueued(Target),
@@ -16387,7 +16389,7 @@ impl Cagents {
             && !runtime.followups.is_empty()
             && runtime.commands.outgoing().next().is_none()
         {
-            if !runtime.resume_guards.is_empty() && !crate::device::is_remote() {
+            if !runtime.resume_guards.is_empty() {
                 let turn = latest.turn_generation;
                 let checks: Vec<_> = runtime
                     .resume_guards
