@@ -4156,7 +4156,11 @@ fn writer_resolves_terminal_restoration_after_pending_closure_and_before_later_s
         terminal,
         retired_terminal_panes: Default::default(),
     };
-    runtime.snapshot_terminal_panes(Arc::new(state.clone()), Vec::new(), vec![restoration]);
+    runtime.snapshot_terminal_panes(
+        Arc::new(state.clone()),
+        Vec::new(),
+        vec![restoration.clone()],
+    );
     state.cards[1].title = "canonical shell".into();
     runtime.snapshot(Arc::new(state.clone()));
     runtime.flush(timeout).unwrap();
@@ -4166,7 +4170,7 @@ fn writer_resolves_terminal_restoration_after_pending_closure_and_before_later_s
     runtime.snapshot_terminal_panes(
         Arc::new(state.clone()),
         Vec::new(),
-        vec![restoration, restoration],
+        vec![restoration.clone(), restoration],
     );
     runtime.flush(timeout).unwrap();
     // A successful idempotent checkpoint does not change save health, so

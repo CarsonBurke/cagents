@@ -1085,7 +1085,7 @@ fn a_paired_codex_return_and_peer_close_transfer_one_recipe_in_one_checkpoint() 
         canonical.id = CardId::new();
         state.cards[0].existence = Existence::Closed {
             tombstone: Tombstone {
-                operation_id: Some(uuid::Uuid::new_v4()),
+                operation_id: Some(crate::model::OperationId::new()),
                 closed_at_unix_ms: 1,
                 reason: Some("pane closed in another client".into()),
             },
