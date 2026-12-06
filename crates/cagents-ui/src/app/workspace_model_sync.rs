@@ -32,7 +32,7 @@ impl WindowModel {
         self.views_revision
     }
 
-    fn observes_registry(&self, identity: uuid::Uuid) -> bool {
+    pub(super) fn observes_registry(&self, identity: uuid::Uuid) -> bool {
         identity != NO_REGISTRY && self.identity == identity
     }
 
@@ -491,7 +491,7 @@ pub(super) fn observe_workspace_model(
     }
 }
 
-fn connect_observer() -> Result<ControlClient, ControlError> {
+pub(super) fn connect_observer() -> Result<ControlClient, ControlError> {
     // Never start a daemon just to watch it. The window can publish edits or
     // start a terminal when it actually has work.
     let socket = crate::terminal::ipc::daemon_socket_path().map_err(ControlError::Connect)?;
@@ -3406,7 +3406,7 @@ impl Cagents {
 
     /// Installs complete views by revision. A missing scope requires a current
     /// edge or its own scoped read taken after the complete snapshot.
-    fn install_edge_views(&mut self, changes: ViewChanges, current: bool) -> bool {
+    pub(super) fn install_edge_views(&mut self, changes: ViewChanges, current: bool) -> bool {
         let floor = self.shared_views.snapshot_sequence;
         let views = &mut self.workspace_model.model.views;
         let mut changed = false;

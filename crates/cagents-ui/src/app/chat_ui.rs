@@ -517,6 +517,7 @@ pub enum Action {
     /// stopped holding it: a closed card, an abandoned start, or a start that
     /// finished for a card which could no longer hold it.
     Retired(Target, Result<(), String>),
+    FirstSendRollbackRead(Target, bool, Result<FirstSendWorkspace, String>),
     ChatCloseAccepted(Target, background_close::CloseHandoff),
     ChatCloseOutcome(
         Target,
@@ -1207,6 +1208,7 @@ impl Action {
             Self::ResumeCommitted(..) => "ResumeCommitted",
             Self::RetainedCopyCommitted(..) => "RetainedCopyCommitted",
             Self::Retired(..) => "Retired",
+            Self::FirstSendRollbackRead(..) => "FirstSendRollbackRead",
             Self::ChatCloseAccepted(..) => "ChatCloseAccepted",
             Self::ChatCloseOutcome(..) => "ChatCloseOutcome",
             Self::ChatCloseAcknowledgementsFinished { .. } => "ChatCloseAcknowledgementsFinished",
@@ -1483,6 +1485,7 @@ impl Action {
                 | Self::UnnamedAgentRunning(..)
                 | Self::UnnamedAgentEnded(..)
                 | Self::Retired(..)
+                | Self::FirstSendRollbackRead(..)
                 | Self::ChatCloseAccepted(..)
                 | Self::ChatCloseOutcome(..)
                 | Self::ChatCloseAcknowledgementsFinished { .. }
@@ -3717,6 +3720,50 @@ struct FirstSendRollback {
     draft: chat::Session,
     started: chat::Session,
     shared_source: CardKind,
+}
+
+#[derive(Clone)]
+pub enum FirstSendWorkspace {
+    View(uuid::Uuid, crate::workspace_model::delta::ViewChanges),
+    Snapshot(Box<crate::workspace_model::WorkspaceModel>),
+}
+
+impl FirstSendWorkspace {
+    fn read(
+        card: CardId,
+        scope: Option<crate::workspace_model::views::Scope>,
+    ) -> Result<Self, String> {
+        let mut client =
+            super::workspace_model_sync::connect_observer().map_err(|error| error.to_string())?;
+        if let Some(scope) = scope {
+            let identity = client
+                .workspace_registry_identity()
+                .map_err(|error| error.to_string())?;
+            let (view, sequence) = client
+                .read_workspace_view(scope.clone())
+                .map_err(|error| error.to_string())?;
+            if view
+                .as_ref()
+                .is_some_and(|view| view.panes.iter().any(|pane| pane.id == card))
+            {
+                let changes = crate::workspace_model::delta::Mirror::default()
+                    .install_at(scope, view, sequence);
+                return Ok(Self::View(identity, changes));
+            }
+        }
+        // The pane can move or close while its actor is being retired.
+        client
+            .read_workspace_model()
+            .map(|model| Self::Snapshot(Box::new(model)))
+            .map_err(|error| error.to_string())
+    }
+
+    fn registry(&self) -> uuid::Uuid {
+        match self {
+            Self::View(identity, _) => *identity,
+            Self::Snapshot(model) => model.identity,
+        }
+    }
 }
 
 impl FirstSendRollback {
@@ -16639,6 +16686,48 @@ impl Cagents {
         self.adopt_shared_draft_session(target.card, &canonical)
     }
 
+    fn read_first_send_rollback(
+        &self,
+        target: Target,
+        retired: bool,
+        delay: Duration,
+    ) -> Task<Message> {
+        let scope = self.draft_start_scope(target.card);
+        cosmic::task::future(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            let result =
+                tokio::task::spawn_blocking(move || FirstSendWorkspace::read(target.card, scope))
+                    .await
+                    .map_err(|error| error.to_string())
+                    .and_then(|result| result);
+            Message::ChatUi(Action::FirstSendRollbackRead(target, retired, result))
+        })
+    }
+
+    fn settle_first_send_rollback(&mut self, target: Target, retired: bool) -> Task<Message> {
+        let Some(rollback) = self.chat_ui.first_send_rollbacks.remove(&target.card) else {
+            return Task::none();
+        };
+        if !self.card_state(target.card).is_some_and(|state| {
+            state.existence.is_open()
+                && matches!(&state.kind, CardKind::Chat(session) if session.id == rollback.draft.id)
+        }) || !matches!(self.cards.get(&target.card), Some(CardRuntime::Chat(runtime))
+                if runtime.is_draft() && runtime.target == rollback.composer && runtime.session == rollback.draft)
+        {
+            return Task::none();
+        }
+        if retired
+            && matches!(self.canonical_first_send_pane(target.card),
+            Some(CardKind::Chat(shared)) if rollback.owns(shared))
+        {
+            self.replace_chat_conversation(target.card, rollback.draft);
+            return self.load_draft_details(rollback.composer);
+        }
+        self.restore_unadmitted_first_send(rollback.composer, rollback.shared_source)
+    }
+
     /// Takes back a first message its conversation does not have yet.
     ///
     /// A start still under way is abandoned, which retires whatever it
@@ -19392,38 +19481,64 @@ impl Cagents {
                 if !self.chat_ui.retiring.remove(&target) {
                     return Task::none();
                 }
-                let returning = if self
-                    .chat_ui
-                    .first_send_rollbacks
-                    .get(&target.card)
-                    .is_some_and(|rollback| rollback.target == target)
-                {
-                    self.chat_ui.first_send_rollbacks.remove(&target.card)
-                } else {
-                    None
-                };
                 let retired = result.is_ok();
                 if let Err(error) = result {
                     self.status = Some(TransientNotice::error(format!(
                         "A conversation this app gave up could not be confirmed stopped: {error}"
                     )));
                 }
-                if let Some(rollback) = returning
-                    && self.card_state(target.card).is_some_and(|state| state.existence.is_open()
-                        && matches!(&state.kind, CardKind::Chat(session) if session.id == rollback.draft.id))
-                    && let Some(CardRuntime::Chat(runtime)) = self.cards.get(&target.card)
-                    && runtime.is_draft()
-                    && runtime.target == rollback.composer
-                    && runtime.session == rollback.draft
+                if self
+                    .chat_ui
+                    .first_send_rollbacks
+                    .get(&target.card)
+                    .is_some_and(|rollback| rollback.target == target)
                 {
-                    if retired && matches!(self.canonical_first_send_pane(target.card),
-                        Some(CardKind::Chat(shared)) if rollback.owns(shared))
-                    {
-                        self.replace_chat_conversation(target.card, rollback.draft);
-                        return self.load_draft_details(rollback.composer);
-                    }
-                    return self.restore_unadmitted_first_send(rollback.composer, rollback.shared_source);
+                    // Retirement uses a different connection from the model observer.
+                    // Its reply can arrive before the reservation reaches this window.
+                    return self.read_first_send_rollback(target, retired, Duration::ZERO);
                 }
+            }
+            Action::FirstSendRollbackRead(target, retired, result) => {
+                if !self
+                    .chat_ui
+                    .first_send_rollbacks
+                    .get(&target.card)
+                    .is_some_and(|rollback| rollback.target == target)
+                {
+                    return Task::none();
+                }
+                let observed = match result {
+                    Ok(observed) if self.workspace_model.observes_registry(observed.registry()) => {
+                        observed
+                    }
+                    Ok(_) => {
+                        return self.read_first_send_rollback(
+                            target,
+                            retired,
+                            Duration::from_secs(5),
+                        );
+                    }
+                    Err(error) => {
+                        tracing::debug!(card = %target.card, %error, "Waiting for the shared pane after a retired first send");
+                        return self.read_first_send_rollback(
+                            target,
+                            retired,
+                            Duration::from_secs(5),
+                        );
+                    }
+                };
+                // Adopt the verified view while the hold still masks the
+                // local draft. Its revision becomes the basis of our edit.
+                let projected = match observed {
+                    FirstSendWorkspace::View(_, changes) => {
+                        self.install_edge_views(changes, false);
+                        self.reconcile_shared_views()
+                    }
+                    FirstSendWorkspace::Snapshot(model) => self.apply_workspace_model_update(
+                        super::workspace_model_sync::ModelUpdate::Read(*model),
+                    ),
+                };
+                return Task::batch([projected, self.settle_first_send_rollback(target, retired)]);
             }
             Action::ReturnedLocally(target, result) => {
                 let Some(Phase::Returning {
