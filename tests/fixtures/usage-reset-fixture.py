@@ -413,19 +413,18 @@ def server(root):
 
 
 def configure(root, provider, mode):
+    usage_modes = ("depleted", "limited", "fable-unused", "availability", "weekly-fable")
     if provider not in ("claude", "codex") or mode not in (
-            "success", "error", "disconnect", "unconfirmed", "depleted", "limited",
-            "fable-unused", "availability"):
+            "success", "error", "disconnect", "unconfirmed", *usage_modes):
         raise ValueError("unknown reset fixture provider or mode")
-    if mode in ("unconfirmed", "fable-unused", "availability") and provider != "claude":
+    if mode in ("unconfirmed", "fable-unused", "availability", "weekly-fable") and provider != "claude":
         raise ValueError(f"{mode} is a Claude-only mode")
     root = private_directory(root)
     marker = root / ".cagents-reset-fixture"
     if not marker.is_file() or marker.is_symlink():
         raise ValueError("reset mode requires the private fixture marker")
     with state_file(root / "home" / ("." + provider)) as state:
-        state["mode"] = "success" if mode in (
-            "depleted", "limited", "fable-unused", "availability") else mode
+        state["mode"] = "success" if mode in usage_modes else mode
         if mode in ("fable-unused", "availability"):
             # Fable unused: its reset has nothing to refill and is held.
             limits = state["usage"]["rate_limits"]
@@ -450,7 +449,7 @@ def configure(root, provider, mode):
                 program["grants"] = [item for item in program["grants"]
                                      if item["id"] not in extra_ids] + extra
             return
-        if mode not in ("depleted", "limited"):
+        if mode not in ("depleted", "limited", "weekly-fable"):
             return
         if provider == "claude":
             limits = state["usage"]["rate_limits"]
@@ -460,6 +459,10 @@ def configure(root, provider, mode):
             program = limits["cedar_ember"]
             program["at_limit"] = True
             program["exhausted"] = ["seven_day_overage_included"]
+            if mode == "weekly-fable":
+                account = next(item for item in program["grants"] if item["id"] == "account-fixture")
+                account["clears"] = ["seven_day", "seven_day_overage_included"]
+                return
             if mode == "limited":
                 return
             for item in program["grants"]:

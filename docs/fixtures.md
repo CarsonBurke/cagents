@@ -1049,8 +1049,9 @@ Open Accounts and capture the usage view. Spawn a synthetic Claude chat with
 `--model fable`: its initial turn reports the Fable limit and stops, providing
 the limit-card comparison. Capture the reset confirmation and cancel it first.
 On the after side, a confirmed reset updates `fixture-usage.json`, the count,
-and the next fake turn's live usage. A Fable reset preserves account windows;
-an account reset preserves Fable. No real reset is consumed. The recurring session route deliberately has no
+and the next fake turn's live usage. A Fable reset preserves account windows.
+The default Session + Weekly reset preserves Fable. No real reset is consumed.
+The recurring session route deliberately has no
 server idempotency: `session_post_count` records every submitted POST so a
 client contract can verify that an uncertain request is never sent again.
 
@@ -1078,8 +1079,8 @@ reset it emits an ordinary completed assistant reply, so the native flow can
 verify that work continues. Mode changes share the service's state lock.
 
 `usage-reset-scene.sh next-grant fable|account` selects one of the two
-existing grants as `next_grant_id`. The account grant clears both Session and
-Weekly; the Fable grant clears only its model window. The selector preserves
+existing grants as `next_grant_id`. By default, the account grant clears
+Session and Weekly. The Fable grant clears its model window. The selector preserves
 usage, counts, claims and identity, and rejects missing, exhausted, paused or
 unusable grants. It does not submit a consume. As in Claude Code, the next
 grant is only the suggested one, so it changes nothing cagents shows or
@@ -1087,6 +1088,12 @@ offers: the service accepts a claim for any usable grant and answers
 `ineligible` for a paused or unusable one. Use it to check that cagents
 ignores the suggestion; choose scope confirmations with `--scope` or the
 reset picker instead.
+
+Run `usage-reset-scene.sh mode claude weekly-fable` on a fresh seed to give the
+account grant the Weekly and Fable scopes. Accounts shows both the Fable and
+Weekly + Fable grants. In a synthetic Claude chat at the Fable limit, open the
+reset picker, select **Weekly + Fable**, and cancel the confirmation. A fake
+claim for that grant clears Weekly and Fable and leaves Session usage intact.
 
 For Claude plan-label evidence, `usage-reset-scene.sh plan NAME` accepts
 `pro`, `max5x`, `max20x`, `ultra` or `unknown`. It changes the fake profile's
