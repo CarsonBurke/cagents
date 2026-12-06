@@ -338,7 +338,6 @@ impl Handle {
             _ => Err("This actor has no retained source authority".into()),
         }
     }
-    #[cfg(any(test, feature = "test-support"))]
     pub fn provider_process(&self) -> Option<crate::daemon::holder_registry::Process> {
         match &self.0 {
             Owner::Local(local) => local.provider_process(),
