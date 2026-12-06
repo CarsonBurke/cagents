@@ -40,7 +40,6 @@ pub struct MergedWorktreeContents {
 #[derive(Debug, Clone)]
 pub enum MergedWorktreeInspection {
     Changed,
-    Acknowledged,
     Unavailable,
     Checked {
         contents: MergedWorktreeContents,
@@ -135,8 +134,7 @@ pub struct State {
     held_worktree_deletions: HashMap<WorktreeId, HeldDeletion>,
     automatic_attempts: HashMap<WorktreeId, AutomaticAttempt>,
     next_automatic_attempt: u64,
-    // Separate from the UI state so SQLite writes never hold an event-loop lock.
-    merged_notice_writes: Arc<std::sync::Mutex<HashMap<WorktreeId, u64>>>,
+    pub(super) acknowledged_merged_worktree_notices: BTreeMap<WorktreeId, String>,
     /// Numbers each device check a deletion dialog asks, for its answer.
     next_device_check: u64,
     editors: Vec<crate::external_editor::Editor>,
@@ -687,9 +685,9 @@ impl Cagents {
         {
             return Task::none();
         }
-        let Some(session) = self.session.as_ref() else {
+        if self.session.is_none() {
             return Task::none();
-        };
+        }
         let Some(repository) = self.review_repositories.get(&project_id).cloned() else {
             return Task::none();
         };
@@ -802,11 +800,10 @@ impl Cagents {
                 retained: false,
             },
         );
-        let store = session.operation_store();
         cosmic::task::future(async move {
             let inspected = request.clone();
             let inspection = tokio::task::spawn_blocking(move || {
-                inspect_merged_worktree_notice(&store, id, &inspected, created_at_unix_ms)
+                inspect_merged_worktree_notice(&inspected, created_at_unix_ms)
             })
             .await
             .unwrap_or_else(|error| {
@@ -820,6 +817,29 @@ impl Cagents {
                 inspection,
             })
         })
+    }
+
+    pub(super) fn acknowledge_merged_worktree_notices(
+        &mut self,
+        entry_id: Option<u64>,
+    ) -> Task<Message> {
+        let acknowledged = &mut self.project_ui.acknowledged_merged_worktree_notices;
+        let mut changed = false;
+        for (worktree, fingerprint) in self
+            .notices
+            .recent()
+            .filter(|entry| entry_id.is_none_or(|id| entry.id == id))
+            .filter_map(|entry| entry.notice.merged_worktree_acknowledgement())
+        {
+            if acknowledged.get(&worktree).map(String::as_str) != Some(fingerprint) {
+                acknowledged.insert(worktree, fingerprint.to_owned());
+                changed = true;
+            }
+        }
+        if changed && self.session.is_some() && !self.settings_write_blocked {
+            return self.save_settings_task(false);
+        }
+        Task::none()
     }
 
     pub(super) fn selected_project_removal_blocker(&self, project: ProjectId) -> Option<String> {
@@ -2133,23 +2153,29 @@ impl Cagents {
                 attempt.retained = !matches!(inspection, MergedWorktreeInspection::Changed);
                 // Automatic notices carry no authority to retry deletion.
                 match inspection {
-                    MergedWorktreeInspection::Acknowledged | MergedWorktreeInspection::Changed => {}
+                    MergedWorktreeInspection::Changed => {}
                     MergedWorktreeInspection::Unavailable => {
-                        self.status = Some(merged_worktree_notice(&target.label, None));
+                        self.status = Some(
+                            merged_worktree_notice(&target.label, None)
+                                .with_key(NoticeKey::MergedWorktree(id)),
+                        );
                     }
                     MergedWorktreeInspection::Checked {
                         contents,
                         fingerprint,
                     } => {
-                        self.status = Some(merged_worktree_notice(&target.label, Some(&contents)));
-                        if let Some(session) = self.session.as_ref() {
-                            return remember_merged_worktree_notice(
-                                session.operation_store(),
-                                Arc::clone(&self.project_ui.merged_notice_writes),
-                                id,
-                                generation,
-                                fingerprint,
-                            );
+                        if self
+                            .project_ui
+                            .acknowledged_merged_worktree_notices
+                            .get(&id)
+                            != Some(&fingerprint)
+                        {
+                            let notice = merged_worktree_notice(&target.label, Some(&contents))
+                                .with_key(NoticeKey::MergedWorktree(id));
+                            self.status = Some(TransientNotice {
+                                merged_worktree_fingerprint: Some(fingerprint),
+                                ..notice
+                            });
                         }
                     }
                 }
@@ -2884,12 +2910,9 @@ impl Cagents {
     }
 }
 
-/// Read the checkout before deciding whether it has changed since this window
-/// last reported it. The fingerprint names what the notice warned about, not
-/// the contents of any user files.
+/// The fingerprint names what the notice warns about without reading the
+/// contents of any user files.
 fn inspect_merged_worktree_notice(
-    store: &crate::persistence::StateStore,
-    worktree: WorktreeId,
     request: &crate::worktree_cleanup::RemovalRequest,
     created_at_unix_ms: Option<i64>,
 ) -> MergedWorktreeInspection {
@@ -2921,11 +2944,6 @@ fn inspect_merged_worktree_notice(
         return MergedWorktreeInspection::Unavailable;
     }
     let fingerprint = hasher.finalize().to_hex().to_string();
-    match store.merged_worktree_notice(worktree) {
-        Ok(Some(saved)) if saved == fingerprint => return MergedWorktreeInspection::Acknowledged,
-        Err(error) => tracing::warn!(%error, "could not read the previous merged worktree notice"),
-        _ => {}
-    }
     MergedWorktreeInspection::Checked {
         contents: MergedWorktreeContents {
             uncommitted: status.dirty.is_dirty(),
@@ -2944,33 +2962,6 @@ fn inspect_merged_worktree(
     let status = repository.status(path, &cancellation)?;
     let ignored = repository.notable_ignored_files(path, &cancellation)?;
     Ok((status, ignored))
-}
-
-fn remember_merged_worktree_notice(
-    store: Arc<crate::persistence::StateStore>,
-    writes: Arc<std::sync::Mutex<HashMap<WorktreeId, u64>>>,
-    worktree: WorktreeId,
-    generation: u64,
-    fingerprint: String,
-) -> Task<Message> {
-    iced::Task::future(async move {
-        let result = tokio::task::spawn_blocking(move || {
-            let mut written = writes.lock().expect("merged notice writer lock");
-            let latest = written.entry(worktree).or_default();
-            if generation > *latest {
-                *latest = generation;
-                store.remember_merged_worktree_notice(worktree, &fingerprint)?;
-            }
-            Ok::<_, crate::persistence::StoreError>(())
-        })
-        .await;
-        match result {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => tracing::warn!(%error, "could not save the merged worktree notice"),
-            Err(error) => tracing::warn!(%error, "merged worktree notice save task failed"),
-        }
-    })
-    .discard()
 }
 
 /// Says what deleting a merged worktree would discard. A few ignored files are
@@ -4940,7 +4931,7 @@ pub(in crate::app) mod tests {
     }
 
     #[test]
-    fn merged_worktree_notice_survives_reopen_until_the_checkout_changes() {
+    fn merged_worktree_notice_fingerprint_tracks_reported_checkout_changes() {
         let root = tempfile::tempdir().unwrap();
         let repository = root.path().join("repo");
         std::fs::create_dir(&repository).unwrap();
@@ -4970,87 +4961,45 @@ pub(in crate::app) mod tests {
                 number: 1,
             },
         };
-        let worktree = crate::repository::stable_worktree_id(&repository);
-        let database = root.path().join("session.sqlite3");
-        let open = || {
-            crate::persistence::StateStore::open(&database, crate::model::BootId::new("test"))
-                .unwrap()
+        let checked = |request: &crate::worktree_cleanup::RemovalRequest, created| {
+            let MergedWorktreeInspection::Checked {
+                contents,
+                fingerprint,
+            } = inspect_merged_worktree_notice(request, Some(created))
+            else {
+                panic!("the checkout must be inspected");
+            };
+            (contents, fingerprint)
         };
-        let inspect = |store: &crate::persistence::StateStore,
-                       request: &crate::worktree_cleanup::RemovalRequest,
-                       created| {
-            inspect_merged_worktree_notice(store, worktree, request, created)
-        };
-        let store = open();
-        let MergedWorktreeInspection::Checked {
-            contents,
-            fingerprint,
-        } = inspect(&store, &request, Some(1))
-        else {
-            panic!("an unreported checkout must be described");
-        };
+        let (contents, clean) = checked(&request, 1);
         assert!(!contents.uncommitted);
         assert!(contents.ignored.is_empty());
-        store
-            .remember_merged_worktree_notice(worktree, &fingerprint)
-            .unwrap();
-        drop(store);
-
-        let store = open();
-        assert!(matches!(
-            inspect(&store, &request, Some(1)),
-            MergedWorktreeInspection::Acknowledged
-        ));
         for cache in ["target/debug", ".next"] {
             std::fs::create_dir_all(repository.join(cache)).unwrap();
             std::fs::write(repository.join(cache).join("artifact"), "x").unwrap();
         }
-        assert!(matches!(
-            inspect(&store, &request, Some(1)),
-            MergedWorktreeInspection::Acknowledged
-        ));
-        assert!(matches!(
-            inspect(&store, &request, Some(2)),
-            MergedWorktreeInspection::Checked { .. }
-        ));
+        assert_eq!(checked(&request, 1).1, clean);
+        assert_ne!(checked(&request, 2).1, clean);
 
         std::fs::write(repository.join(".env"), "SECRET=1\n").unwrap();
         std::fs::write(repository.join("README.md"), "edited\n").unwrap();
-        let MergedWorktreeInspection::Checked {
-            contents,
-            fingerprint,
-        } = inspect(&store, &request, Some(1))
-        else {
-            panic!("a new ignored file and tracked edit must both be inspected");
-        };
+        let (contents, edited) = checked(&request, 1);
+        assert_ne!(edited, clean);
         assert!(contents.uncommitted);
         assert_eq!(contents.ignored, vec![".env".to_owned()]);
-        store
-            .remember_merged_worktree_notice(worktree, &fingerprint)
-            .unwrap();
-        assert!(matches!(
-            inspect(&store, &request, Some(1)),
-            MergedWorktreeInspection::Acknowledged
-        ));
         std::fs::write(repository.join(".env.other"), "SECRET=2\n").unwrap();
-        assert!(matches!(
-            inspect(&store, &request, Some(1)),
-            MergedWorktreeInspection::Checked { .. }
-        ));
+        assert_ne!(checked(&request, 1).1, edited);
 
         git(&repository, &["commit", "-q", "-am", "second"]);
         assert!(matches!(
-            inspect(&store, &request, Some(1)),
+            inspect_merged_worktree_notice(&request, Some(1)),
             MergedWorktreeInspection::Changed
         ));
         request.head_oid = head();
-        assert!(matches!(
-            inspect(&store, &request, Some(1)),
-            MergedWorktreeInspection::Checked { .. }
-        ));
+        assert_ne!(checked(&request, 1).1, clean);
         request.path = repository.join("missing");
         assert!(matches!(
-            inspect(&store, &request, Some(1)),
+            inspect_merged_worktree_notice(&request, Some(1)),
             MergedWorktreeInspection::Unavailable
         ));
     }
@@ -5580,6 +5529,36 @@ pub(in crate::app) mod tests {
             );
             assert_eq!(app.status.as_ref().unwrap().message, notice);
         }
+
+        // A fresh window can inspect the same checkout. The saved exact
+        // acknowledgment suppresses the newly completed inspection there.
+        let fingerprint = app
+            .status
+            .take()
+            .unwrap()
+            .merged_worktree_fingerprint
+            .unwrap();
+        assert!(
+            app.project_ui
+                .acknowledged_merged_worktree_notices
+                .is_empty()
+        );
+        app.project_ui
+            .acknowledged_merged_worktree_notices
+            .insert(linked.id, fingerprint);
+        app.project_ui
+            .automatic_attempts
+            .get_mut(&linked.id)
+            .unwrap()
+            .retained = false;
+        drop(app.handle_project_action(Action::MergedWorktreeKept {
+            target: target.clone(),
+            generation,
+            request,
+            inspection: checked_notice(vec![".env".into(), "data.db".into()]),
+        }));
+        assert!(app.status.is_none());
+        assert!(app.project_ui.automatic_attempts[&linked.id].retained);
 
         // A retained candidate must not prevent a different unseen worktree
         // from reaching the same real scheduling path.

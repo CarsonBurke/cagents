@@ -889,36 +889,6 @@ impl StateStore {
         Ok(())
     }
 
-    #[cfg(feature = "ui")]
-    pub fn merged_worktree_notice(&self, worktree: WorktreeId) -> Result<Option<String>> {
-        let inner = self.lock_inner()?;
-        ensure_open(&inner)?;
-        metadata(
-            &inner.connection,
-            &format!("merged_worktree_notice_v1:{worktree}"),
-        )
-    }
-
-    #[cfg(feature = "ui")]
-    pub fn remember_merged_worktree_notice(
-        &self,
-        worktree: WorktreeId,
-        fingerprint: &str,
-    ) -> Result<()> {
-        let mut inner = self.lock_inner()?;
-        ensure_open(&inner)?;
-        let transaction = inner
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        set_metadata(
-            &transaction,
-            &format!("merged_worktree_notice_v1:{worktree}"),
-            fingerprint,
-        )?;
-        transaction.commit()?;
-        Ok(())
-    }
-
     pub fn save_window_view(&self, value: &str) -> Result<()> {
         let mut inner = self.lock_inner()?;
         ensure_open(&inner)?;

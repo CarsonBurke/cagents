@@ -134,6 +134,57 @@ fn restart_with(
 }
 
 #[test]
+fn merged_worktree_notice_acknowledgements_follow_exact_rows_across_window_reopen() {
+    use chrome_ui::Action;
+
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("window.sqlite3");
+    let seen = WorktreeId::new();
+    let dismissed = WorktreeId::new();
+    let unread = WorktreeId::new();
+    let record = |app: &mut Cagents, worktree, fingerprint: &str| {
+        app.report_notice(TransientNotice {
+            merged_worktree_fingerprint: Some(fingerprint.to_owned()),
+            ..TransientNotice::warning("feature is merged")
+                .with_key(NoticeKey::MergedWorktree(worktree))
+        });
+        app.notices.recent().next().unwrap().id
+    };
+
+    let mut app = fixture(directory.path());
+    record(&mut app, unread, "unread");
+    let mut app = restart(app, &database, false);
+    assert!(app.project_ui.acknowledged_merged_worktree_notices.is_empty());
+
+    let replaced = record(&mut app, seen, "old");
+    let seen_entry = record(&mut app, seen, "seen");
+    let dismissed_entry = record(&mut app, dismissed, "dismissed");
+    record(&mut app, unread, "unread");
+    assert_eq!(app.notices.len(), 3, "same branch names have distinct notices");
+    drop(app.update(Message::ChromeUi(Action::ToggleNotices)));
+    app.refresh_ui.focused = false;
+    drop(app.update(Message::ChromeUi(Action::MergedWorktreeNoticeVisible(seen_entry))));
+    assert!(app.project_ui.acknowledged_merged_worktree_notices.is_empty());
+
+    app.refresh_ui.focused = true;
+    drop(app.update(Message::DismissNotice(replaced)));
+    drop(app.update(Message::ChromeUi(Action::MergedWorktreeNoticeVisible(replaced))));
+    assert!(app.project_ui.acknowledged_merged_worktree_notices.is_empty());
+    drop(app.update(Message::ChromeUi(Action::MergedWorktreeNoticeVisible(seen_entry))));
+    drop(app.update(Message::DismissNotice(dismissed_entry)));
+    let mut app = restart(app, &database, false);
+    assert_eq!(
+        app.project_ui.acknowledged_merged_worktree_notices,
+        BTreeMap::from([(seen, "seen".to_owned()), (dismissed, "dismissed".to_owned())])
+    );
+
+    record(&mut app, unread, "unread");
+    drop(app.update(Message::DismissAllNotices));
+    let app = restart(app, &database, false);
+    assert_eq!(app.project_ui.acknowledged_merged_worktree_notices[&unread], "unread");
+}
+
+#[test]
 fn saving_the_window_before_panes_arrive_preserves_their_inspector_choices() {
     let directory = tempfile::tempdir().unwrap();
     let (session, _) = SessionRuntime::open(

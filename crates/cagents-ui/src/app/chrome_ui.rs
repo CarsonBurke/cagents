@@ -2723,6 +2723,7 @@ pub enum Action {
     ToggleProjects,
     ToggleNewTab,
     ToggleNotices,
+    MergedWorktreeNoticeVisible(u64),
     ToggleAttention,
     /// Opens or closes the waiting update's popover.
     ToggleUpdate,
@@ -3563,6 +3564,16 @@ impl Cagents {
                 self.chrome_ui.focus_index = 0;
                 self.focus_popup_control(self.popup_focus_ring(Popup::Attention))
             }
+            Action::MergedWorktreeNoticeVisible(id) => {
+                if self.chrome_ui.popup == Some(Popup::Notices)
+                    && self.refresh_ui.focused
+                    && !self.modal_is_open()
+                {
+                    self.acknowledge_merged_worktree_notices(Some(id))
+                } else {
+                    Task::none()
+                }
+            }
             Action::ToggleNewTab
             | Action::ToggleNotices
             | Action::ToggleAttention
@@ -4385,6 +4396,24 @@ impl Cagents {
                     .spacing(space::XS)
                     .width(Length::Fill)
                     .into()
+            };
+            let body = if self.refresh_ui.focused
+                && let Some((worktree, fingerprint)) =
+                    entry.notice.merged_worktree_acknowledgement()
+                && self
+                    .project_ui
+                    .acknowledged_merged_worktree_notices
+                    .get(&worktree)
+                    .map(String::as_str)
+                    != Some(fingerprint)
+            {
+                let id = entry.id;
+                iced::widget::sensor(body)
+                    .key(id)
+                    .on_show(move |_| Message::ChromeUi(Action::MergedWorktreeNoticeVisible(id)))
+                    .into()
+            } else {
+                body
             };
             notices.push(super::notice_surface_with_footer(
                 entry.notice.severity,
