@@ -72,6 +72,7 @@ fn choice(id: &str) -> Choice {
         id: id.into(),
         label: id.into(),
         description: String::new(),
+        note: false,
     }
 }
 
@@ -101,6 +102,7 @@ fn state() -> ConversationState {
                 multiple: false,
                 secret: false,
                 initial: String::new(),
+                choices_only: false,
             }],
             actions: vec![choice("allow"), choice("deny")],
         }],
@@ -332,6 +334,20 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                         field: "reason".into(),
                         values: vec!["ci".into()],
                     }],
+                    note: String::new(),
+                },
+            ),
+        ),
+        (
+            "conversation.answer with note",
+            request(
+                31,
+                Call::Answer {
+                    session: session(),
+                    request: "r2".into(),
+                    action: "deny".into(),
+                    answers: Vec::new(),
+                    note: "Use the staging database instead.".into(),
                 },
             ),
         ),
@@ -456,6 +472,20 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 host: Some("desktop".into()),
                 conversation_details: true,
                 features: vec![Feature::ConversationDetails, Feature::Sidebar],
+            })),
+        ),
+        (
+            "welcome decision features",
+            server(ServerLine::Welcome(Welcome {
+                api: 1,
+                server_version: "0.1.5".into(),
+                host: Some("desktop".into()),
+                conversation_details: true,
+                features: vec![
+                    Feature::ConversationDetails,
+                    Feature::TypedAnswers,
+                    Feature::ActionNotes,
+                ],
             })),
         ),
         (
@@ -652,6 +682,92 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                         clipped: false,
                     },
                 )],
+                appends: Vec::new(),
+            }))),
+        ),
+        (
+            "event conversation question",
+            event(Event::Conversation(Box::new(ConversationUpdate {
+                session: session(),
+                reset: false,
+                read_checkpoint: None,
+                state: ConversationState {
+                    requests: vec![PendingRequest {
+                        id: "q1".into(),
+                        kind: RequestKind::Question,
+                        title: "Claude questions".into(),
+                        description: String::new(),
+                        fields: vec![
+                            RequestField {
+                                id: "Which report?".into(),
+                                label: "Which report?".into(),
+                                description: "Report".into(),
+                                choices: vec![
+                                    Choice {
+                                        id: "Newest".into(),
+                                        label: "Newest".into(),
+                                        description: "From this morning".into(),
+                                        note: false,
+                                    },
+                                    choice("Oldest"),
+                                ],
+                                multiple: false,
+                                secret: false,
+                                initial: String::new(),
+                                choices_only: false,
+                            },
+                            RequestField {
+                                id: "Which platforms?".into(),
+                                label: "Which platforms?".into(),
+                                description: "Platforms".into(),
+                                choices: vec![choice("iOS"), choice("Android")],
+                                multiple: true,
+                                secret: false,
+                                initial: String::new(),
+                                choices_only: true,
+                            },
+                        ],
+                        actions: vec![choice("allow"), choice("deny")],
+                    }],
+                    ..state()
+                },
+                order: None,
+                items: Vec::new(),
+                appends: Vec::new(),
+            }))),
+        ),
+        (
+            "event conversation approval",
+            event(Event::Conversation(Box::new(ConversationUpdate {
+                session: session(),
+                reset: false,
+                read_checkpoint: None,
+                state: ConversationState {
+                    requests: vec![PendingRequest {
+                        id: "r2".into(),
+                        kind: RequestKind::Approval,
+                        title: "Claude: Bash".into(),
+                        description: "Reset the test database\n\n```sh\nmake db-reset\n```".into(),
+                        fields: Vec::new(),
+                        actions: vec![
+                            choice("allow"),
+                            Choice {
+                                id: "allow_session".into(),
+                                label: "Allow for session".into(),
+                                description: "Allows Bash(make db-reset) until this session ends."
+                                    .into(),
+                                note: false,
+                            },
+                            Choice {
+                                note: true,
+                                ..choice("deny")
+                            },
+                        ],
+                    }],
+                    ..state()
+                },
+                order: None,
+                items: Vec::new(),
                 appends: Vec::new(),
             }))),
         ),

@@ -231,6 +231,8 @@ sealed class Call(val op: String) {
         val request: String,
         val action: String,
         val answers: List<FieldAnswer>,
+        /** A note to the agent, for an action whose [Choice.note] is set. */
+        val note: String = "",
     ) : OnSession("conversation.answer") {
         override fun params() = buildJsonObject {
             put("session", session)
@@ -246,6 +248,7 @@ sealed class Call(val op: String) {
                     }
                 })
             }
+            if (note.isNotEmpty()) put("note", note)
         }
     }
 }

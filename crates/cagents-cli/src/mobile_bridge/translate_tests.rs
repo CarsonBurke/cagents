@@ -260,6 +260,88 @@ fn a_pending_approval_reaches_the_phone_with_its_choices() {
 }
 
 #[test]
+fn a_question_says_which_fields_also_take_a_typed_answer() {
+    let choice = |label: &str| chat::Choice {
+        id: label.into(),
+        label: label.into(),
+        description: String::new(),
+    };
+    let field = |id: &str, choices_only: bool| chat::Field {
+        id: id.into(),
+        label: id.into(),
+        description: String::new(),
+        choices: vec![choice("Newest"), choice("Oldest")],
+        multiple: false,
+        secret: false,
+        initial: String::new(),
+        choices_only,
+    };
+    let mut held = snapshot(Vec::new());
+    held.requests = vec![chat::Request {
+        kind: chat::RequestKind::Question,
+        id: "q1".into(),
+        title: String::new(),
+        description: String::new(),
+        fields: vec![field("open", false), field("closed", true)],
+        actions: vec![choice("allow")],
+    }];
+    let state = conversation_state(&held);
+    let fields: Vec<_> = state.requests[0]
+        .fields
+        .iter()
+        .map(|field| (field.id.as_str(), field.choices_only))
+        .collect();
+    assert_eq!(fields, [("open", false), ("closed", true)]);
+}
+
+#[test]
+fn a_note_to_the_agent_rides_on_deny_rather_than_reaching_the_phone_as_a_field() {
+    let choice = |id: &str| chat::Choice {
+        id: id.into(),
+        label: id.into(),
+        description: String::new(),
+    };
+    let approval = |fields: Vec<chat::Field>| chat::Request {
+        kind: chat::RequestKind::Approval,
+        id: "a1".into(),
+        title: "Claude: Bash".into(),
+        description: String::new(),
+        fields,
+        actions: vec![choice("allow"), choice(chat::DENY)],
+    };
+    let note = chat::Field {
+        id: chat::DENIAL_NOTE.into(),
+        label: "Note to Claude".into(),
+        description: String::new(),
+        choices: Vec::new(),
+        multiple: false,
+        secret: false,
+        initial: String::new(),
+        choices_only: false,
+    };
+    let mut held = snapshot(Vec::new());
+    held.requests = vec![approval(vec![note]), approval(Vec::new())];
+    let state = conversation_state(&held);
+    let noted = |request: &api::PendingRequest| {
+        request
+            .actions
+            .iter()
+            .map(|action| (action.id.clone(), action.note))
+            .collect::<Vec<_>>()
+    };
+    assert!(state.requests[0].fields.is_empty());
+    assert_eq!(
+        noted(&state.requests[0]),
+        [("allow".to_owned(), false), ("deny".to_owned(), true)]
+    );
+    assert_eq!(
+        noted(&state.requests[1]),
+        [("allow".to_owned(), false), ("deny".to_owned(), false)],
+        "a provider that takes no note offers none"
+    );
+}
+
+#[test]
 fn delegated_sessions_show_their_owners_and_own_task_titles() {
     let id = TerminalId::new();
     let owner = Lineage(TerminalId::new());

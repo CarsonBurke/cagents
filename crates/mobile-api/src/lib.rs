@@ -206,6 +206,10 @@ pub enum Call {
         /// with no values.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         answers: Vec<FieldAnswer>,
+        /// What the person tells the agent with an action whose
+        /// [`Choice::note`] is set. Under [`Feature::ActionNotes`].
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        note: String,
     },
     /// List saved commands so a client can offer the ones it can run.
     #[serde(rename = "list_commands")]
@@ -346,6 +350,12 @@ pub enum Feature {
     /// `channel`, `worktree` and `waiting_for`: the desktop sidebar's
     /// arrangement of sessions.
     Sidebar,
+    /// [`RequestField::choices_only`], saying which fields with choices
+    /// also take a typed answer.
+    TypedAnswers,
+    /// [`Choice::note`] and `conversation.answer`'s `note`: refusing an
+    /// approval with a note to the agent.
+    ActionNotes,
     /// A feature from a newer server.
     #[serde(other)]
     Unknown,
@@ -828,6 +838,13 @@ pub struct RequestField {
     /// Don't echo the answer.
     pub secret: bool,
     pub initial: String,
+    /// The answer is one of `choices` (or, when `multiple`, some of them)
+    /// and nothing else. Otherwise a field with choices also takes an
+    /// answer typed in their place. A field without choices takes typed
+    /// text whatever this says. Sent under [`Feature::TypedAnswers`]; a
+    /// server before it leaves it out.
+    #[serde(default)]
+    pub choices_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -835,6 +852,10 @@ pub struct Choice {
     pub id: String,
     pub label: String,
     pub description: String,
+    /// The action also takes a note the person writes to the agent, such as
+    /// why they deny it. Sent under [`Feature::ActionNotes`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub note: bool,
 }
 
 // ---------------------------------------------------------------------------

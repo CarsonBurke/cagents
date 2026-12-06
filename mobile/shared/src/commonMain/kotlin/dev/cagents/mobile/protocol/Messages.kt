@@ -35,6 +35,12 @@ enum class Feature(override val wire: String) : WireEnum {
 
     /** Sessions placed in the desktop sidebar's projects, channels and worktrees, and what a waiting one waits for. */
     Sidebar("sidebar"),
+
+    /** [RequestField.choicesOnly]: which fields with choices also take a typed answer. */
+    TypedAnswers("typed_answers"),
+
+    /** [Choice.note]: denying an approval with a note to the agent. */
+    ActionNotes("action_notes"),
 }
 
 @Serializable
@@ -291,10 +297,21 @@ data class RequestField(
     val multiple: Boolean = false,
     val secret: Boolean = false,
     val initial: String = "",
+    /**
+     * The answer is one of [choices] and nothing else. Only meaningful under
+     * [Feature.TypedAnswers]: without it, a field with choices takes only them.
+     */
+    @SerialName("choices_only") val choicesOnly: Boolean = false,
 )
 
 @Serializable
-data class Choice(val id: String, val label: String = "", val description: String = "")
+data class Choice(
+    val id: String,
+    val label: String = "",
+    val description: String = "",
+    /** The action also takes a note to the agent, such as why it is denied. Under [Feature.ActionNotes]. */
+    val note: Boolean = false,
+)
 
 const val MAX_UPLOAD_IMAGE_BYTES = 512 * 1024
 const val MAX_DOWNLOAD_IMAGE_BYTES = 8 * 1024 * 1024

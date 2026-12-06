@@ -43,7 +43,7 @@ fn a_phone_from_before_features_still_connects_and_keeps_its_details() {
     assert!(installed.conversation_details);
     assert_eq!(
         line["features"],
-        serde_json::json!(["conversation_details", "sidebar"])
+        serde_json::json!(["conversation_details", "sidebar", "typed_answers", "action_notes"])
     );
 }
 
@@ -336,6 +336,105 @@ fn an_answer_must_choose_an_offered_action_and_known_fields() {
         answerable(&snapshot, chat::Command::Interrupt).unwrap(),
         chat::Command::Interrupt
     );
+}
+
+#[test]
+fn a_phones_note_reaches_the_host_as_the_answer_to_its_reserved_field() {
+    let field = |field: &str, value: &str| api::FieldAnswer {
+        field: field.into(),
+        values: vec![value.into()],
+    };
+    assert_eq!(
+        answer_command(
+            "r".into(),
+            chat::DENY.into(),
+            Vec::new(),
+            "Use staging".into()
+        )
+        .unwrap(),
+        chat::Command::Answer {
+            request_id: "r".into(),
+            action: chat::DENY.into(),
+            answers: vec![chat::Answer {
+                field: chat::DENIAL_NOTE.into(),
+                values: vec!["Use staging".into()],
+            }],
+        }
+    );
+    let chat::Command::Answer { answers, .. } = answer_command(
+        "r".into(),
+        "allow".into(),
+        vec![field("reason", "ci")],
+        "  ".into(),
+    )
+    .unwrap() else {
+        panic!("not an answer");
+    };
+    assert_eq!(answers.len(), 1, "a blank note adds nothing");
+    let refused = answer_command(
+        "r".into(),
+        chat::DENY.into(),
+        vec![field(chat::DENIAL_NOTE, "twice")],
+        "once".into(),
+    )
+    .unwrap_err();
+    assert_eq!(refused.code, api::ErrorCode::BadRequest);
+}
+
+#[test]
+fn only_denying_a_request_that_takes_a_note_carries_one() {
+    use conversation::answerable;
+    let field = |id: &str| chat::Field {
+        id: id.into(),
+        label: id.into(),
+        description: String::new(),
+        choices: Vec::new(),
+        multiple: false,
+        secret: false,
+        initial: String::new(),
+        choices_only: false,
+    };
+    let choice = |id: &str| chat::Choice {
+        id: id.into(),
+        label: id.into(),
+        description: String::new(),
+    };
+    let request = |id: &str, fields: Vec<chat::Field>| chat::Request {
+        kind: chat::RequestKind::Approval,
+        id: id.into(),
+        title: "Claude: Bash".into(),
+        description: String::new(),
+        fields,
+        actions: vec![choice("allow"), choice(chat::DENY)],
+    };
+    let snapshot = chat::Snapshot {
+        requests: vec![
+            request("noted", vec![field(chat::DENIAL_NOTE)]),
+            request("plain", Vec::new()),
+        ],
+        ..chat::Snapshot::default()
+    };
+    let answer = |request: &str, action: &str, note: &str| chat::Command::Answer {
+        request_id: request.into(),
+        action: action.into(),
+        answers: vec![chat::Answer {
+            field: chat::DENIAL_NOTE.into(),
+            values: vec![note.into()],
+        }],
+    };
+    assert_eq!(
+        answerable(
+            &snapshot,
+            answer("noted", chat::DENY, "Use the staging copy")
+        )
+        .unwrap(),
+        answer("noted", chat::DENY, "Use the staging copy")
+    );
+    for (request, action) in [("noted", "allow"), ("plain", chat::DENY)] {
+        let refused = answerable(&snapshot, answer(request, action, "why")).unwrap_err();
+        assert_eq!(refused.code, api::ErrorCode::BadRequest);
+        assert_eq!(refused.message, "That choice doesn't take a note.");
+    }
 }
 
 #[test]

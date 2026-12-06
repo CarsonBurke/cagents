@@ -268,6 +268,28 @@ class RecordedMessagesTest {
     }
 
     @Test
+    fun aQuestionSaysWhichFieldsTakeATypedAnswer() {
+        val welcome = assertIs<ServerLine.WelcomeLine>(server("welcome decision features")).welcome
+        assertTrue(welcome.supports(Feature.TypedAnswers))
+        assertFalse(assertIs<ServerLine.WelcomeLine>(server("welcome features")).welcome.supports(Feature.TypedAnswers))
+        val update = event<Event.Conversation>("event conversation question").update
+        val fields = update.state.requests.single().fields
+        assertEquals(listOf(false, true), fields.map { it.choicesOnly })
+        assertEquals(listOf(false, true), fields.map { it.multiple })
+        assertEquals("From this morning", fields.first().choices.first().description)
+    }
+
+    @Test
+    fun denyingAnApprovalCanCarryANoteToTheAgent() {
+        val welcome = assertIs<ServerLine.WelcomeLine>(server("welcome decision features")).welcome
+        assertTrue(welcome.supports(Feature.ActionNotes))
+        assertFalse(assertIs<ServerLine.WelcomeLine>(server("welcome features")).welcome.supports(Feature.ActionNotes))
+        val actions = event<Event.Conversation>("event conversation approval").update.state.requests.single().actions
+        assertEquals(listOf("deny"), actions.filter { it.note }.map { it.id })
+        assertEquals("Allows Bash(make db-reset) until this session ends.", actions[1].description)
+    }
+
+    @Test
     fun aFeatureFromANewerComputerIsKeptButSupportsNothingKnown() {
         val line = """{"type":"welcome","api":1,"server_version":"9","features":["teleport"]}"""
         val welcome = assertIs<ServerLine.WelcomeLine>(decodeServerLine(line)).welcome
@@ -323,6 +345,7 @@ class RecordedMessagesTest {
             "conversation.send_image" to Call.SendImage(session, "Look here", SendMode.Send, ImageAttachment("image.png", "aW1hZ2U=")),
             "conversation.interrupt" to Call.Interrupt(session),
             "conversation.answer" to Call.Answer(session, "r1", "allow", listOf(FieldAnswer("reason", listOf("ci")))),
+            "conversation.answer with note" to Call.Answer(session, "r2", "deny", emptyList(), note = "Use the staging database instead."),
         )
         val clients = recordings.filter { it.direction == "client" }
         val encoded = mutableSetOf<String>()
