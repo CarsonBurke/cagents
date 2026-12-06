@@ -233,7 +233,10 @@ impl Runtime {
         if arrived == Some(true) {
             return self.finish_restored_prompts(true);
         }
-        if !crate::device::is_remote()
+        // A device window asks the device, whose history it is; one that
+        // couldn't say waits for the conversation to show them instead.
+        let remote = crate::device::is_remote();
+        if !(remote && matches!(self.restored_wait, Some(RestoredWait::Publication { .. })))
             && let Some(batch) = self.restored_history_batch()
         {
             if matches!(&self.restored_wait, Some(RestoredWait::History(_))) {
@@ -250,10 +253,26 @@ impl Runtime {
             let session = self.session.clone();
             return Settled::Waiting(cosmic::task::future(async move {
                 let delivered = tokio::task::spawn_blocking(move || {
-                    held_prompt_history::delivered(&session, &batch.anchors, &batch.text)
+                    if remote {
+                        cagents_conversation_history::remote::delivered(
+                            session,
+                            batch.anchors.clone(),
+                            batch.text.clone(),
+                        )
+                        .inspect_err(|error| {
+                            tracing::warn!(%error, "the device couldn't say whether held messages were sent");
+                        })
+                        .ok()
+                    } else {
+                        Some(held_prompt_history::delivered(
+                            &session,
+                            &batch.anchors,
+                            &batch.text,
+                        ))
+                    }
                 })
                 .await
-                .unwrap_or(false);
+                .unwrap_or_else(|_| (!remote).then_some(false));
                 Message::ChatUi(Action::RestoredPromptHistory(target, id, delivered))
             }));
         }
@@ -305,10 +324,13 @@ impl Runtime {
         })
     }
 
+    /// Records what the saved history said of the restored prompts: sent,
+    /// not sent, or nothing, when a device couldn't say, which leaves them to
+    /// wait for the conversation to show them. Says whether they were let go.
     pub(super) fn accept_restored_history(
         &mut self,
         id: uuid::Uuid,
-        delivered: bool,
+        delivered: Option<bool>,
     ) -> Option<bool> {
         let Some(RestoredWait::History(wait)) = self.restored_wait.as_ref() else {
             return None;
@@ -316,6 +338,13 @@ impl Runtime {
         if wait.id != id {
             return None;
         }
+        let Some(delivered) = delivered else {
+            self.restored_wait = Some(RestoredWait::Publication {
+                since: Instant::now(),
+                rechecking: false,
+            });
+            return Some(false);
+        };
         let latest = self.handle().map(|handle| handle.snapshot())?;
         let matches = latest.ready
             && !latest.busy

@@ -36,6 +36,23 @@ pub fn store_path() -> Option<PathBuf> {
     crate::instance::project_dirs().map(|dirs| dirs.cache_dir().join("resume-catalog"))
 }
 
+/// The channel name the conversation `launch` resumes opens with: the first
+/// prompt in its transcript's head that names a task. `None` for a provider
+/// whose history this cannot locate by conversation, a missing, unreadable or
+/// linked transcript, or one with no such prompt within [`HEAD_BYTES`].
+/// A device's daemon answers it for a device window
+/// ([`wire::Request::OpeningName`]).
+pub fn opening_name(launch: &chat::Launch) -> Option<String> {
+    let path = crate::agent::native_history_path(launch)?;
+    first_prompt(
+        launch.provider,
+        &path,
+        HEAD_BYTES,
+        &AtomicBool::new(false),
+        crate::workspace_model::channel_title_from_prompt,
+    )
+}
+
 /// Which of `directories` no longer exist, each looked at once.
 pub fn missing_directories<'a>(
     directories: impl IntoIterator<Item = &'a Path>,

@@ -33120,7 +33120,7 @@ fn held_prompts_use_saved_history_while_reading_an_earlier_page() {
             let mut stream = iced::runtime::task::into_stream(dispatch).expect("history check");
             match tokio::time::timeout(Duration::from_secs(2), stream.next()).await {
                 Ok(Some(iced::runtime::Action::Output(cosmic::Action::App(
-                    message @ Message::ChatUi(Action::RestoredPromptHistory(_, _, true)),
+                    message @ Message::ChatUi(Action::RestoredPromptHistory(_, _, Some(true))),
                 )))) => message,
                 _ => panic!("expected matching saved history before any viewport timeout"),
             }

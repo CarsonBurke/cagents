@@ -12,7 +12,6 @@ use cosmic::iced::futures::StreamExt;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 mod view;
-pub(super) use history::{HEAD_BYTES, first_prompt};
 
 /// Conversations read before the first found ones are listed, so the newest
 /// appear at once, and between later listings.
