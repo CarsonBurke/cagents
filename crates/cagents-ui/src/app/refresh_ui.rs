@@ -85,6 +85,12 @@ impl SourceReload {
         self.due.get_or_insert(at);
     }
 
+    /// Owes a read at `at` in place of any owed sooner, so each change to a
+    /// device folder's filter waits out the typing that follows it.
+    pub(super) fn settle(&mut self, at: Instant) {
+        self.due = Some(at);
+    }
+
     /// Brings a previously scheduled poll forward without starting an
     /// extra read while a result or a mutation can supply the next one.
     pub(super) fn expedite(&mut self, at: Instant) {
@@ -581,13 +587,7 @@ impl Cagents {
             // A mutation reads the worktree again when it finishes.
             .filter(|source| !source.busy())
             .map(|source| source.key.clone())
-            .filter(|_| {
-                if remote {
-                    shown == Some(context_sections::WorkspaceView::SourceControl)
-                } else {
-                    shown.is_some()
-                }
-            });
+            .filter(|_| shown.is_some());
         match key {
             // A background read: the rows stay as they are, without the
             // "Refreshing…" state or its stand-down of row actions, which a
@@ -600,6 +600,11 @@ impl Cagents {
             }
             None => {
                 self.refresh_ui.source_reload.forget();
+                // A filter's search owed when the panel went away is not
+                // under way, so the panel must not say it is.
+                if let Some(source) = self.sidebar_model.source_control.as_mut() {
+                    source.set_reloading(false);
+                }
                 Task::none()
             }
         }

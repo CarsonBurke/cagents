@@ -502,6 +502,9 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// Version 283 adds exact pane ownership to an explicit shared chat resume.
 pub const PROTOCOL_VERSION: u16 = 283;
 pub const FILE_DOWNLOAD_PROTOCOL: u16 = 281;
+/// Version 284 appends the `ListPage` device operation and its
+/// `DirectoryPage` reply, which read a device folder a page at a time.
+pub const DIRECTORY_PAGE_PROTOCOL: u16 = 284;
 pub const CANDIDATES_PROTOCOL: u16 = 272;
 /// The first protocol whose daemon moves a pane to another project's channel,
 /// and places an agent in one, keeping it at work in its own checkout. A CLI
