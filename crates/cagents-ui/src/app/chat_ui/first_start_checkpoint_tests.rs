@@ -2629,7 +2629,7 @@ fn a_peer_closing_the_pane_ends_its_cancelled_send_rollback_read() {
     )));
     assert!(app.chat_ui.retiring.contains(&retirement));
     let read = app.handle_chat_ui(Action::Retired(retirement, Ok(())));
-    assert!(cosmic::iced::runtime::task::into_stream(read).is_some());
+    assert!(read.units() > 0);
 
     // Shared projection drops runtime state through this boundary when it
     // detaches a pane. The in-flight read can still deliver a late answer.
@@ -2641,7 +2641,7 @@ fn a_peer_closing_the_pane_ends_its_cancelled_send_rollback_read() {
         true,
         Err("workspace is offline".into()),
     ));
-    assert!(cosmic::iced::runtime::task::into_stream(late_read).is_none());
+    assert_eq!(late_read.units(), 0);
     assert!(!app.chat_start_pending(card));
 }
 
