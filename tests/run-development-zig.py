@@ -1459,7 +1459,8 @@ exit 1
         process = subprocess.Popen(["sleep", "infinity"], env={"XDG_RUNTIME_DIR": str(runtime),
                                                           "PATH": "/usr/bin:/bin"})
         self.addCleanup(lambda: (process.kill(), process.wait()))
-        (self.sessions / f"cagents-{name}").write_text(f"{state} {runtime} {process.pid}\n")
+        compositor_pid = 2147483647 if state == "dead" else process.pid
+        (self.sessions / f"cagents-{name}").write_text(f"{state} {runtime} {compositor_pid}\n")
         # The runner finds this process by its exact entry in procfs. Wait for
         # that entry before letting a sweep decide the runtime is already empty.
         environ = Path(f"/proc/{process.pid}/environ")
@@ -1673,6 +1674,24 @@ exit 1
         self.assertIn("fixture harness lost the compositor socket", result.stderr)
         self.assertTrue(runtime.is_dir())
         self.assertIsNone(process.poll())
+        self.assertNotIn("start --backend", self.harness_calls.read_text())
+
+    def test_an_aged_session_without_its_socket_keeps_its_live_compositor(self):
+        runtime, process = self.session("aged", state="live", age=120)
+        (self.sessions / "cagents-aged").write_text(f"dead {runtime} {process.pid}\n")
+
+        collected = self.run_runner("--gc")
+        self.assertEqual(collected.returncode, 0, collected.stderr)
+        self.assertTrue(runtime.is_dir())
+        self.assertIsNone(process.poll())
+
+        for flags in ([], ["--fresh-daemon"]):
+            with self.subTest(flags=flags):
+                result = self.run_runner("--browserless", "--instance", "aged", "--keep", *flags,
+                                         FAKE_HARNESS_STOP="socket-lost")
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertTrue(runtime.is_dir())
+                self.assertIsNone(process.poll())
         self.assertNotIn("start --backend", self.harness_calls.read_text())
 
     def test_only_a_private_session_runtime_is_stopped_or_swept(self):

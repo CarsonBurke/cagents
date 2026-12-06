@@ -383,6 +383,7 @@ session_state() {
 session_live() {
     case $(session_state "$1") in
         live | asleep) return 0 ;;
+        dead) ! session_compositor_exited "$1" "$(session_runtime "$1")"; return $? ;;
     esac
     return 1
 }
@@ -406,7 +407,7 @@ session_runtime() {
 # A missing IPC socket can make the harness mark a live compositor dead.
 # Use its recorded PID to confirm exit before cleaning up after a failed stop.
 session_compositor_exited() (
-    [ "$(session_runtime "$1")" = "$2" ] || return 1
+    [ -n "$2" ] && [ "$(session_runtime "$1")" = "$2" ] || return 1
     listing=$(niri-harness --json list 2>/dev/null) || return 1
     printf '%s\n' "$listing" | /usr/bin/python3 -I -B -c '
 import json
@@ -709,6 +710,7 @@ collect_instances() {
         fi
         if [ "$state" = dead ]; then
             ! recently_changed "$session_root" || continue
+            session_compositor_exited "$session" "$runtime" || continue
             if reap_instance "$name" "$runtime" "its session had ended without being stopped" &&
                 [ ! -e "$runtime" ]; then
                 printf '%s\n' "instance $name: its session had ended without being stopped; cleared what it left" >&2
