@@ -2089,6 +2089,82 @@ fn permission_denials_preserve_exact_input_and_advisory_reason() {
 }
 
 #[test]
+fn a_denial_carries_the_persons_note_to_claude() {
+    let mut adapter = Claude::default();
+    let step = adapter
+        .receive(approval(
+            "noted",
+            "Bash",
+            json!({"command":"rm -rf target"}),
+        ))
+        .unwrap();
+    let Some(Event::Request(request)) = step
+        .events
+        .iter()
+        .find(|event| matches!(event, Event::Request(_)))
+    else {
+        panic!("{:?}", step.events)
+    };
+    let [note] = request.fields.as_slice() else {
+        panic!("{:?}", request.fields)
+    };
+    assert_eq!(note.id, chat::DENIAL_NOTE);
+    assert!(note.choices.is_empty());
+    assert!(request.actions.iter().any(|action| action.id == chat::DENY));
+    let answer = |values: &[&str]| {
+        vec![Answer {
+            field: chat::DENIAL_NOTE.into(),
+            values: values.iter().map(|value| (*value).into()).collect(),
+        }]
+    };
+
+    // Allowing with the note left empty, as the desktop sends every field.
+    let allowed = adapter
+        .answer("noted".into(), "allow".into(), answer(&[""]))
+        .unwrap();
+    assert_eq!(
+        allowed.writes[0]["response"]["response"]["behavior"],
+        "allow"
+    );
+
+    adapter
+        .receive(approval(
+            "noted-2",
+            "Bash",
+            json!({"command":"rm -rf target"}),
+        ))
+        .unwrap();
+    // A note says why; allowing with one would drop it unread.
+    assert!(
+        adapter
+            .answer("noted-2".into(), "allow".into(), answer(&["careful"]))
+            .is_err()
+    );
+    let denied = adapter
+        .answer(
+            "noted-2".into(),
+            chat::DENY.into(),
+            answer(&["  Only clear target/snapshots.  "]),
+        )
+        .unwrap();
+    assert_eq!(
+        denied.writes[0]["response"]["response"],
+        json!({"behavior":"deny","message":"The user denied this request and said:\nOnly clear target/snapshots."})
+    );
+
+    adapter
+        .receive(approval("plain", "Bash", json!({"command":"ls"})))
+        .unwrap();
+    let plain = adapter
+        .answer("plain".into(), chat::DENY.into(), vec![])
+        .unwrap();
+    assert_eq!(
+        plain.writes[0]["response"]["response"]["message"],
+        "The user denied this request"
+    );
+}
+
+#[test]
 fn session_approval_only_uses_narrow_provider_rules_and_exact_input() {
     let mut adapter = Claude::default();
     let input = json!({"command":"git push origin feature"});
@@ -4625,6 +4701,31 @@ fn question_artifact_shorthand_remains_text_and_round_trips_exactly() {
             "artifacts",
             json!({"behavior":"allow","updatedInput":expected})
         )]
+    );
+}
+
+/// Skipping says how many questions it skips.
+#[test]
+fn skipping_several_questions_is_named_for_them_all() {
+    let mut adapter = Claude::default();
+    let options = json!([{"label":"First"},{"label":"Second"}]);
+    let input = json!({"questions":[
+        {"question":"Which file?","options":options},
+        {"question":"Which branch?","options":options},
+    ]});
+    let requested = adapter
+        .receive(approval("two", "AskUserQuestion", input))
+        .unwrap();
+    let Event::Request(request) = &requested.events[0] else {
+        panic!("question request");
+    };
+    assert_eq!(
+        request
+            .actions
+            .iter()
+            .map(|choice| choice.label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Submit answers", "Skip questions"]
     );
 }
 

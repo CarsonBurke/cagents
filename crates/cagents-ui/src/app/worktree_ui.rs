@@ -722,7 +722,7 @@ pub(super) fn scope_focus<'a>(
 }
 
 /// The cards some channel holds, which no worktree's strip shows.
-fn channeled_cards(state: &WorkspaceState) -> HashSet<CardId> {
+pub(super) fn channeled_cards(state: &WorkspaceState) -> HashSet<CardId> {
     state
         .channels
         .iter()

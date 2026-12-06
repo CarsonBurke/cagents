@@ -19,6 +19,7 @@ person.
 | A chat whose agent writes a bare `#339` meaning another repository's pull request, while the chat's repository has a #339 of its own | [`tests/fixtures/pull-request-reference-scope.py`](../tests/fixtures/pull-request-reference-scope.py), run through `scripts/native-evidence env python3 ...` before starting a Claude chat in the project; its header says what the turn replays |
 | A chat whose inspector lists the pull requests and worktrees it worked on | [`tests/fixtures/conversation-work.py`](#conversation-work), run through `scripts/native-evidence env python3 ...` before starting a Claude chat, or an Antigravity or Muse chat prompted with `work` |
 | The website's screenshots, in both themes from one state | [The website scene](#the-website-scene) |
+| A project of 256 worktrees whose main checkout holds over 80 open chats, some under placeholder titles, for the Worktrees view (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd>) | `scripts/native-evidence seed --profile busy-checkout`; see [Fixture workspaces](fixture-workspace.md#profiles) |
 | A Work board of fourteen GitHub projects, optionally with the account's GraphQL quota spent | [`tests/fixtures/work-board-projects.py`](#many-projects-on-the-work-board), run through `scripts/native-evidence env python3 ...` |
 | A pull request review read from cache while GitHub is unavailable, with a restored draft line comment | [`tests/fixtures/offline-review-cache.py`](#an-offline-cached-review), run through `scripts/native-evidence env python3 ...` once the app has started |
 | A fresh pull request review, with different casing in the Git remote and the forge | [The live review fixture](#a-fresh-review-from-the-offline-forge) |
@@ -322,7 +323,7 @@ width×height+left+top in its pixels:
 | `worktrees-pane` | The Worktrees pane (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd>) beside feat-webhook-retries' chat: acme-api's checkouts, from the pane's left edge | 1330x1320+1852+90 |
 | `cli` | After `tests/fixtures/website-scene.sh cli`, a terminal in acme-api after `cagents ls` and `cagents agent spawn --provider claude --worktree . --wait "Fix the token refresh race, then run the auth tests"`, run in `env PS1='$ ' bash --norc` | 2310x1420+104+142 |
 | `devices` | The status bar's device menu open, listing the scene's build-server | 780x390+2420+1610 |
-| `account-picker` | A new chat in feat-webhook-retries with its account picker open (<kbd>Ctrl</kbd>+<kbd>A</kbd>) | 1248x460+1852+1480 |
+| `account-picker` | A new chat in feat-webhook-retries with its account picker open (<kbd>Ctrl</kbd>+<kbd>E</kbd>) | 1248x460+1852+1480 |
 | `sidebar-attention` | The Projects sidebar with its attention filter (the bell) on | 520x1320+0+90 |
 | `terminals` | After `terminals` and `terminal-agents` (below), the billing-service channel's two agent terminals | 3200x1944+0+0 |
 | `pr-review` | In a task of its own, [the fresh review](#a-fresh-review-from-the-offline-forge) run with `--live --website`: #57 with the Worktrees tab and source control closed, `src/cache.rs` selected and a comment typed on new line 23 | 2668x1855+522+90 |
@@ -455,7 +456,11 @@ seed other than the fixture's own so the two computers' conversations differ.
 To see a transfer's progress, slow the link: a positive whole number in
 `devices/fixture-device/link-bytes-per-second` paces what this computer sends
 the device from the next connection on, so `400000` takes about eight seconds
-over a 3 MiB image. Remove the file for full speed.
+over a 3 MiB image. `download-bytes-per-second` paces what the device sends
+this computer the same way, so `2000000` takes about five seconds over a
+10 MiB file a device window opens here. A connection idle for a while
+banks at most a second of its rate, so a transfer that starts late is still
+paced. Remove the files for full speed.
 
 The status bar shows the build host's real processor, memory and disk load
 unless `$CAGENTS_EVIDENCE_FIXTURE/device-stats` names fixed figures, such as
@@ -498,11 +503,12 @@ no pull requests and no review requests except those seeded below:
 | `gh pr list ... --json FIELDS` | `[]`, or the seeded pull requests below; `--author @me` means `fixture` |
 | `gh pr view N` | a seeded pull request, or gh's error for an unknown number |
 | `gh pr checks N` | gh's `no checks reported` for a seeded pull request; a seed's checks reach the app through `statusCheckRollup` in `gh pr view` and the queries below instead |
+| `gh pr create -R OWNER/NAME --base B --head H --title T --body-file -` | adds an open pull request of `H` by `fixture`, numbered after the repository's highest seed, to the seeds and prints its URL; gh's `already exists` error when `H` has an open one into `B` |
 | `gh api graphql` | seeded open pull requests and review-request history, empty search pages, and review and checkout data for pull requests with `fixtureReviewFiles` |
 | `gh api repos/OWNER/NAME/issues?creator=LOGIN&...` | the creator's most recently updated seeded pull request, with an `Etag` that changes when that row does, and gh's `HTTP 304` failure when `If-None-Match` still matches it |
 | `gh api repos/OWNER/NAME/releases` | `[]`; any other REST endpoint is `404 Not Found` |
 
-Anything else, including every write, fails and names the command. A project
+Anything else, including every other write, fails and names the command. A project
 shows as connected to GitHub only when its checkout has a github.com remote,
 so add one: `git remote add origin https://github.com/OWNER/NAME`. The fixture
 sets `GIT_ALLOW_PROTOCOL=file`, so Git never fetches from or pushes to it.
@@ -1895,7 +1901,11 @@ fixture as `bin/agy-acp` and `bin/muse-upstream`, through
 terminal pane, it is an offline interactive `agy` that holds the presence lock
 on the conversation it is in, as agy does, from its first message or `/clear`
 (or at once for `--conversation ID`), and saves each message where the ACP
-agent loads it, so the pane can switch to native chat. Every other launch,
+agent loads it, so the pane can switch to native chat. Like an agent that
+delegates, each message also opens subagent conversations' databases
+(`FAKE_AGY_SUBAGENTS` of them, 3 unless set) that stay open without a
+presence lock. It refuses a `--conversation`, `--resume` or `-r` value that
+is not a UUID. Every other launch,
 `agy acp` among them, goes on to `bin/agy-acp`. There is also a
 `bin/muse` that runs `muse-upstream` behind root options as a reader's own
 wrapper might. Each keeps its sessions in the fixture's `acp/agy` or

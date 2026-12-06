@@ -161,6 +161,17 @@ pub(crate) struct DeltaApplied {
     pub(crate) receipt: crate::workspace_model::delta::EditReceipt,
 }
 
+/// A source change already admitted by the host. A client view edit alone
+/// cannot establish which allocations belong to the same draft.
+pub(super) enum ChatSourceEdit<'a> {
+    FirstSend,
+    RetainedResume {
+        previous: &'a crate::chat::Session,
+        started: &'a crate::chat::Session,
+    },
+    Resume(&'a crate::chat::Session),
+}
+
 pub(crate) struct Registry {
     db: Connection,
     path: PathBuf,
@@ -525,6 +536,15 @@ impl Registry {
             .map_err(|error: uuid::Error| error.to_string())
     }
 
+    fn sequence(&self) -> Result<u64, String> {
+        self.db
+            .query_row("SELECT sequence FROM metadata WHERE key = 0", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map(|sequence| sequence as u64)
+            .map_err(|error| error.to_string())
+    }
+
     /// Metadata-only queries pin the same coherent WAL snapshot as full reads.
     pub(crate) fn metadata(
         &self,
@@ -558,6 +578,10 @@ impl Registry {
             Query::AgentLabels => Reply::AgentLabels {
                 identity,
                 labels: self.agent_labels()?,
+            },
+            Query::Sequence => Reply::Sequence {
+                identity,
+                sequence: self.sequence()?,
             },
         })
     }
@@ -716,14 +740,27 @@ impl Registry {
         &mut self,
         edit: &ModelEdit,
         serving: Option<&crate::model::HostSessionProof>,
-        resumed: Option<&crate::chat::Session>,
+        chat_source: Option<ChatSourceEdit<'_>>,
         guard: impl FnOnce(bool, &rusqlite::Connection) -> Result<G, EditError>,
+    ) -> Result<DeltaApplied, EditError> {
+        self.apply_chat_source_delta(edit, serving, |seen, sql| {
+            guard(seen, sql).map(|guard| (guard, chat_source))
+        })
+    }
+
+    pub(super) fn apply_chat_source_delta<'edit, G>(
+        &mut self,
+        edit: &ModelEdit,
+        serving: Option<&crate::model::HostSessionProof>,
+        guard: impl FnOnce(
+            bool,
+            &rusqlite::Connection,
+        ) -> Result<(G, Option<ChatSourceEdit<'edit>>), EditError>,
     ) -> Result<DeltaApplied, EditError> {
         self.commit_delta(
             edit,
             serving,
-            resumed,
-            |seen, sql| guard(seen, sql).map(|guard| (guard, false)),
+            |seen, sql| guard(seen, sql).map(|(guard, source)| (guard, false, source)),
             true,
         )
     }
@@ -739,7 +776,12 @@ impl Registry {
     where
         E: From<String> + From<EditError>,
     {
-        self.commit_delta(edit, None, None, |_, sql| guard(sql), true)
+        self.commit_delta(
+            edit,
+            None,
+            |_, sql| guard(sql).map(|(guard, cleared)| (guard, cleared, None)),
+            true,
+        )
     }
 
     #[cfg(test)]
@@ -754,12 +796,14 @@ impl Registry {
     /// layout first unless `check_schema` is false: only for a caller that
     /// holds the store alone and checked it once already, since another
     /// process could otherwise have migrated it between edits.
-    fn commit_delta<G, E>(
+    fn commit_delta<'edit, G, E>(
         &mut self,
         edit: &ModelEdit,
         serving: Option<&crate::model::HostSessionProof>,
-        resumed: Option<&crate::chat::Session>,
-        guard: impl FnOnce(bool, &rusqlite::Connection) -> Result<(G, bool), E>,
+        guard: impl FnOnce(
+            bool,
+            &rusqlite::Connection,
+        ) -> Result<(G, bool, Option<ChatSourceEdit<'edit>>), E>,
         check_schema: bool,
     ) -> Result<DeltaApplied, E>
     where
@@ -778,11 +822,11 @@ impl Registry {
             }
             _ => false,
         };
-        let (resident_guard, provider_title_cleared) = guard(seen, &transaction)?;
+        let (resident_guard, provider_title_cleared, chat_source) = guard(seen, &transaction)?;
         let mut recorder = views::Recorder::default();
         let mut removed_channels = Vec::new();
         let changed = match edit {
-            ModelEdit::SeedView { .. } | ModelEdit::ChangeView { .. } => views::apply_with_resumed_chat(&transaction, edit, &mut recorder, serving, resumed)?,
+            ModelEdit::SeedView { .. } | ModelEdit::ChangeView { .. } => views::apply_with_chat_source(&transaction, edit, &mut recorder, serving, chat_source)?,
             ModelEdit::ResetNavigation { .. } | ModelEdit::ReorderNavigation { .. } => navigation::apply(&transaction, edit)?,
             ModelEdit::ReorderProjects { .. } | ModelEdit::SeedProjectOrder { .. } => project_order::apply(&transaction, edit)?,
             ModelEdit::AgentsChanged => {
@@ -996,8 +1040,10 @@ impl Registry {
                 }
                 retitled
             }
-            ModelEdit::RetireEmptyChannel { home, expected_view_revision } => {
-                if channel_retirement::may_retire_in(&transaction, home, *expected_view_revision)? {
+            ModelEdit::RetireEmptyChannel { home, expected_view_revision }
+            | ModelEdit::RetireUnnamedChannel { home, expected_view_revision } => {
+                let preserve_name = matches!(edit, ModelEdit::RetireUnnamedChannel { .. });
+                if channel_retirement::may_retire_in(&transaction, home, *expected_view_revision, preserve_name)? {
                     views::record_channel_removal(&transaction, home.channel, &mut recorder)?;
                     transaction.execute("DELETE FROM channels WHERE id=?1", params![home.channel.to_string()]).map_err(|e| e.to_string())? > 0
                 } else { false }
@@ -1215,7 +1261,10 @@ fn public_effects(
         | ModelEdit::SuggestChannelTitle { id, .. }
         | ModelEdit::SuggestConversationTitle { id, .. }
         | ModelEdit::DeleteChannel { id } => record_channel(db, *id, effects)?,
-        ModelEdit::RetireEmptyChannel { home, .. } => record_channel(db, home.channel, effects)?,
+        ModelEdit::RetireEmptyChannel { home, .. }
+        | ModelEdit::RetireUnnamedChannel { home, .. } => {
+            record_channel(db, home.channel, effects)?
+        }
         ModelEdit::ResetNavigation { repository }
         | ModelEdit::ReorderNavigation { repository, .. } => {
             let encoded: Option<String> = db
@@ -2455,6 +2504,27 @@ mod tests {
             repeated.model.channels[0].title, "probe",
             "the first create's title stands; a repeat is not a retitle"
         );
+    }
+
+    /// A reader compares the metadata sequence with the model it holds, so
+    /// the two must name the same model before and after an edit.
+    #[test]
+    fn the_metadata_sequence_names_the_model_a_full_read_returns() {
+        use crate::workspace_model::metadata::{Query, Reply};
+        let (mut registry, _directory) = registry();
+        let names = |registry: &Registry| {
+            let model = registry.model().unwrap();
+            let Reply::Sequence { identity, sequence } =
+                registry.metadata(Query::Sequence).unwrap()
+            else {
+                panic!("a sequence reply")
+            };
+            assert_eq!((identity, sequence), (model.identity, model.sequence));
+            sequence
+        };
+        let before = names(&registry);
+        registry.apply(&open("/tmp/repo")).unwrap();
+        assert_eq!(names(&registry), before + 1);
     }
 
     /// A channel lives inside a project. Closing the project has to take its

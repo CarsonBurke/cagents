@@ -21,6 +21,55 @@ fn the_newest_common_api_version_is_chosen() {
 }
 
 #[test]
+fn a_phone_from_before_features_still_connects_and_keeps_its_details() {
+    // What an installed app sends and reads: no features in its hello, and
+    // only the fields it knew in the welcome.
+    #[derive(serde::Deserialize)]
+    struct InstalledWelcome {
+        api: u32,
+        #[serde(default)]
+        conversation_details: bool,
+    }
+    let api::ClientLine::Hello(hello) = serde_json::from_str(
+        r#"{"type":"hello","api_min":1,"api_max":1,"client":{"name":"cagents-android","version":"0.1.0"}}"#,
+    )
+    .unwrap() else {
+        panic!("not a hello");
+    };
+    let api_version = negotiate(&hello).unwrap();
+    let line = serde_json::to_value(api::ServerLine::Welcome(welcome(api_version))).unwrap();
+    let installed: InstalledWelcome = serde_json::from_value(line.clone()).unwrap();
+    assert_eq!(installed.api, 1);
+    assert!(installed.conversation_details);
+    assert_eq!(
+        line["features"],
+        serde_json::json!([
+            "conversation_details",
+            "sidebar",
+            "typed_answers",
+            "action_notes",
+            "request_summaries"
+        ])
+    );
+}
+
+#[test]
+fn every_advertised_feature_is_named_and_the_legacy_flag_agrees() {
+    let welcome = welcome(api::API_VERSION);
+    assert!(!welcome.features.contains(&api::Feature::Unknown));
+    let mut unique = welcome.features.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), welcome.features.len());
+    assert_eq!(
+        welcome.conversation_details,
+        welcome
+            .features
+            .contains(&api::Feature::ConversationDetails)
+    );
+}
+
+#[test]
 fn lines_end_at_newlines_and_skip_blank_ones() {
     let mut input = io::Cursor::new(b"{\"a\":1}\r\n\n  \n{\"b\":2}\n{\"c\":3}".to_vec());
     let mut lines = Vec::new();
@@ -293,6 +342,105 @@ fn an_answer_must_choose_an_offered_action_and_known_fields() {
         answerable(&snapshot, chat::Command::Interrupt).unwrap(),
         chat::Command::Interrupt
     );
+}
+
+#[test]
+fn a_phones_note_reaches_the_host_as_the_answer_to_its_reserved_field() {
+    let field = |field: &str, value: &str| api::FieldAnswer {
+        field: field.into(),
+        values: vec![value.into()],
+    };
+    assert_eq!(
+        answer_command(
+            "r".into(),
+            chat::DENY.into(),
+            Vec::new(),
+            "Use staging".into()
+        )
+        .unwrap(),
+        chat::Command::Answer {
+            request_id: "r".into(),
+            action: chat::DENY.into(),
+            answers: vec![chat::Answer {
+                field: chat::DENIAL_NOTE.into(),
+                values: vec!["Use staging".into()],
+            }],
+        }
+    );
+    let chat::Command::Answer { answers, .. } = answer_command(
+        "r".into(),
+        "allow".into(),
+        vec![field("reason", "ci")],
+        "  ".into(),
+    )
+    .unwrap() else {
+        panic!("not an answer");
+    };
+    assert_eq!(answers.len(), 1, "a blank note adds nothing");
+    let refused = answer_command(
+        "r".into(),
+        chat::DENY.into(),
+        vec![field(chat::DENIAL_NOTE, "twice")],
+        "once".into(),
+    )
+    .unwrap_err();
+    assert_eq!(refused.code, api::ErrorCode::BadRequest);
+}
+
+#[test]
+fn only_denying_a_request_that_takes_a_note_carries_one() {
+    use conversation::answerable;
+    let field = |id: &str| chat::Field {
+        id: id.into(),
+        label: id.into(),
+        description: String::new(),
+        choices: Vec::new(),
+        multiple: false,
+        secret: false,
+        initial: String::new(),
+        choices_only: false,
+    };
+    let choice = |id: &str| chat::Choice {
+        id: id.into(),
+        label: id.into(),
+        description: String::new(),
+    };
+    let request = |id: &str, fields: Vec<chat::Field>| chat::Request {
+        kind: chat::RequestKind::Approval,
+        id: id.into(),
+        title: "Claude: Bash".into(),
+        description: String::new(),
+        fields,
+        actions: vec![choice("allow"), choice(chat::DENY)],
+    };
+    let snapshot = chat::Snapshot {
+        requests: vec![
+            request("noted", vec![field(chat::DENIAL_NOTE)]),
+            request("plain", Vec::new()),
+        ],
+        ..chat::Snapshot::default()
+    };
+    let answer = |request: &str, action: &str, note: &str| chat::Command::Answer {
+        request_id: request.into(),
+        action: action.into(),
+        answers: vec![chat::Answer {
+            field: chat::DENIAL_NOTE.into(),
+            values: vec![note.into()],
+        }],
+    };
+    assert_eq!(
+        answerable(
+            &snapshot,
+            answer("noted", chat::DENY, "Use the staging copy")
+        )
+        .unwrap(),
+        answer("noted", chat::DENY, "Use the staging copy")
+    );
+    for (request, action) in [("noted", "allow"), ("plain", chat::DENY)] {
+        let refused = answerable(&snapshot, answer(request, action, "why")).unwrap_err();
+        assert_eq!(refused.code, api::ErrorCode::BadRequest);
+        assert_eq!(refused.message, "That choice doesn't take a note.");
+    }
 }
 
 #[test]

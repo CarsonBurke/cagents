@@ -2729,13 +2729,21 @@ impl Claude {
         {
             return Err("This Claude request requires an unsupported local consent dialog; it cannot be generically approved or denied".into());
         }
+        // What the person told Claude in refusing; nothing else takes a note.
+        let note = denial_note(&answers)?;
+        if !note.is_empty() && action != chat::DENY {
+            return Err("A note to Claude is sent only with Deny".into());
+        }
         let response = match action.as_str() {
             "deny" => {
-                json!({"behavior":"deny", "message": if string(request, "tool_name") == "AskUserQuestion" {
-                    "The user skipped these questions"
+                let message = if string(request, "tool_name") == "AskUserQuestion" {
+                    "The user skipped these questions".to_owned()
+                } else if note.is_empty() {
+                    "The user denied this request".to_owned()
                 } else {
-                    "The user denied this request"
-                }})
+                    format!("The user denied this request and said:\n{note}")
+                };
+                json!({"behavior":"deny", "message": message})
             }
             "allow" | "allow_session" => {
                 let mut input = request["input"].clone();
@@ -2764,7 +2772,10 @@ impl Claude {
                         .as_object_mut()
                         .ok_or("Claude question input is not an object")?
                         .insert("answers".into(), Value::Object(result));
-                } else if !answers.is_empty() {
+                } else if answers
+                    .iter()
+                    .any(|answer| answer.field != chat::DENIAL_NOTE)
+                {
                     return Err("This Claude approval does not accept form answers".into());
                 }
                 let mut response = json!({"behavior":"allow", "updatedInput":input});
@@ -2892,7 +2903,8 @@ impl Claude {
         let fields = if question {
             question_fields(&request["input"])?
         } else {
-            vec![]
+            // Claude reads a refusal's message, so the person can say why.
+            vec![denial_note_field()]
         };
         let description = if question {
             "Claude is waiting for your answers.".to_owned()
@@ -2938,7 +2950,11 @@ impl Claude {
         }
         actions.push(choice(
             "deny",
-            if question { "Skip question" } else { "Deny" },
+            match fields.len() {
+                _ if !question => "Deny",
+                1 => "Skip question",
+                _ => "Skip questions",
+            },
         ));
         let event = Request {
             kind: if question {
@@ -7445,6 +7461,39 @@ fn clean_permission_text(value: &str) -> String {
         }
     }
     plain
+}
+
+/// The note a refusal of a tool call carries to Claude: the reason, or what
+/// to do instead.
+fn denial_note_field() -> Field {
+    Field {
+        id: chat::DENIAL_NOTE.into(),
+        label: "Note to Claude".into(),
+        description: "Sent only if you deny: why, or what to do instead.".into(),
+        choices: Vec::new(),
+        multiple: false,
+        secret: false,
+        initial: String::new(),
+        choices_only: false,
+    }
+}
+
+/// What the person wrote in an answer's [`chat::DENIAL_NOTE`], trimmed.
+fn denial_note(answers: &[chat::Answer]) -> Result<String, String> {
+    let mut notes = answers
+        .iter()
+        .filter(|answer| answer.field == chat::DENIAL_NOTE);
+    let Some(answer) = notes.next() else {
+        return Ok(String::new());
+    };
+    if notes.next().is_some() || answer.values.len() > 1 {
+        return Err("A refusal carries one note".into());
+    }
+    Ok(answer
+        .values
+        .first()
+        .map(|note| note.trim().to_owned())
+        .unwrap_or_default())
 }
 
 fn choice(id: &str, label: &str) -> Choice {

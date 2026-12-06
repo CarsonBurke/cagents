@@ -440,7 +440,7 @@ impl Figures {
                     handle: handle.clone(),
                     source: None,
                     path: Some(path.to_string_lossy().into_owned()),
-                    url: None,
+                    external: None,
                 })
             }
             _ => None,

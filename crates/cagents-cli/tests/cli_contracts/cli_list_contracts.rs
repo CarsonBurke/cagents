@@ -126,6 +126,7 @@ impl Listing {
                             tokens: 42_000,
                             budget: Some(168_000),
                         }),
+                        request: None,
                     }]
                 } else {
                     vec![]
@@ -1322,6 +1323,7 @@ fn account_sessions() -> Vec<agent_execution::directory::Member> {
             }),
             cache: None,
             context: None,
+            request: None,
         }
     })
     .collect()

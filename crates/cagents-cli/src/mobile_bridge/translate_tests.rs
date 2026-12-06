@@ -1,10 +1,20 @@
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use super::*;
 use cagents::{
     agent_execution::{Lineage, Origin},
-    model::{AgentId, TerminalId},
+    model::{AgentId, ChannelId, TerminalId},
+    workspace_model::{ModelChannel, ModelProject, NavigationOrder},
 };
+
+fn unnamed(_: &Path, checkout: &Path) -> String {
+    panic!("no worktree to name, but asked for {}", checkout.display())
+}
+
+/// Names a linked checkout by its directory, as Git would with no branch.
+fn by_directory(_: &Path, checkout: &Path) -> String {
+    checkout.file_name().unwrap().to_string_lossy().into_owned()
+}
 
 fn text(id: &str, body: &str) -> chat::Item {
     chat::Item {
@@ -128,6 +138,23 @@ fn nothing_is_sent_when_nothing_the_phone_shows_changed() {
 }
 
 #[test]
+fn a_turn_that_ends_after_its_last_text_is_sent_as_idle() {
+    let mut mirror = Mirror::default();
+    let mut streaming = snapshot(vec![text("a", "The answer")]);
+    streaming.busy = true;
+    mirror.update("s", &streaming, true).unwrap();
+    // The provider's result adds no text: only the turn's state changes.
+    let mut ended = streaming.clone();
+    ended.generation += 1;
+    ended.busy = false;
+    let update = mirror.update("s", &ended, false).unwrap();
+    assert!(update.items.is_empty() && update.appends.is_empty());
+    assert_eq!(update.order, None);
+    assert!(!update.state.busy);
+    assert_eq!(update.state.activity, api::Activity::Idle);
+}
+
+#[test]
 fn new_items_and_rewritten_ones_are_sent_whole_with_the_new_order() {
     let mut mirror = Mirror::default();
     mirror
@@ -233,6 +260,88 @@ fn a_pending_approval_reaches_the_phone_with_its_choices() {
 }
 
 #[test]
+fn a_question_says_which_fields_also_take_a_typed_answer() {
+    let choice = |label: &str| chat::Choice {
+        id: label.into(),
+        label: label.into(),
+        description: String::new(),
+    };
+    let field = |id: &str, choices_only: bool| chat::Field {
+        id: id.into(),
+        label: id.into(),
+        description: String::new(),
+        choices: vec![choice("Newest"), choice("Oldest")],
+        multiple: false,
+        secret: false,
+        initial: String::new(),
+        choices_only,
+    };
+    let mut held = snapshot(Vec::new());
+    held.requests = vec![chat::Request {
+        kind: chat::RequestKind::Question,
+        id: "q1".into(),
+        title: String::new(),
+        description: String::new(),
+        fields: vec![field("open", false), field("closed", true)],
+        actions: vec![choice("allow")],
+    }];
+    let state = conversation_state(&held);
+    let fields: Vec<_> = state.requests[0]
+        .fields
+        .iter()
+        .map(|field| (field.id.as_str(), field.choices_only))
+        .collect();
+    assert_eq!(fields, [("open", false), ("closed", true)]);
+}
+
+#[test]
+fn a_note_to_the_agent_rides_on_deny_rather_than_reaching_the_phone_as_a_field() {
+    let choice = |id: &str| chat::Choice {
+        id: id.into(),
+        label: id.into(),
+        description: String::new(),
+    };
+    let approval = |fields: Vec<chat::Field>| chat::Request {
+        kind: chat::RequestKind::Approval,
+        id: "a1".into(),
+        title: "Claude: Bash".into(),
+        description: String::new(),
+        fields,
+        actions: vec![choice("allow"), choice(chat::DENY)],
+    };
+    let note = chat::Field {
+        id: chat::DENIAL_NOTE.into(),
+        label: "Note to Claude".into(),
+        description: String::new(),
+        choices: Vec::new(),
+        multiple: false,
+        secret: false,
+        initial: String::new(),
+        choices_only: false,
+    };
+    let mut held = snapshot(Vec::new());
+    held.requests = vec![approval(vec![note]), approval(Vec::new())];
+    let state = conversation_state(&held);
+    let noted = |request: &api::PendingRequest| {
+        request
+            .actions
+            .iter()
+            .map(|action| (action.id.clone(), action.note))
+            .collect::<Vec<_>>()
+    };
+    assert!(state.requests[0].fields.is_empty());
+    assert_eq!(
+        noted(&state.requests[0]),
+        [("allow".to_owned(), false), ("deny".to_owned(), true)]
+    );
+    assert_eq!(
+        noted(&state.requests[1]),
+        [("allow".to_owned(), false), ("deny".to_owned(), false)],
+        "a provider that takes no note offers none"
+    );
+}
+
+#[test]
 fn delegated_sessions_show_their_owners_and_own_task_titles() {
     let id = TerminalId::new();
     let owner = Lineage(TerminalId::new());
@@ -268,8 +377,9 @@ fn delegated_sessions_show_their_owners_and_own_task_titles() {
         account: None,
         cache: None,
         context: None,
+        request: None,
     };
-    let translated = session(&member, &HashMap::new());
+    let translated = session(&member, &HashMap::new(), &mut unnamed);
     assert_eq!(translated.id, id.to_string());
     assert_eq!(translated.provider.as_deref(), Some("codex"));
     assert_eq!(translated.activity, api::Activity::Working);
@@ -296,16 +406,176 @@ fn delegated_sessions_show_their_owners_and_own_task_titles() {
         (other_agent, "android · review the fake bridge".into()),
     ]);
     assert_eq!(
-        session(&member, &labels).title.as_deref(),
+        session(&member, &labels, &mut unnamed).title.as_deref(),
         Some("rust · check the host lane")
     );
     assert_eq!(
-        session(&other, &labels).title.as_deref(),
+        session(&other, &labels, &mut unnamed).title.as_deref(),
         Some("android · review the fake bridge")
     );
     assert_eq!(
-        session(&parent, &labels).title.as_deref(),
+        session(&parent, &labels, &mut unnamed).title.as_deref(),
         Some("Fix the build")
+    );
+}
+
+#[test]
+fn a_session_names_its_place_and_what_it_waits_for() {
+    let channel = ChannelId::new();
+    let id = TerminalId::new();
+    let mut member = directory::Member {
+        session: directory::Entry {
+            id,
+            surface: directory::Surface::Terminal,
+            provider: Some(Provider::Claude),
+            title: None,
+            channel: Some(channel),
+            view_scope: None,
+            channel_repository: Some("/home/person/project".into()),
+            lineage_channel: None,
+            state: ActivityState::Question,
+            directory: Some("/home/person/project-wt/fix/src".into()),
+            worktree: Some("/home/person/project-wt/fix".into()),
+            project: Some("/home/person/project".into()),
+            project_name: Some("project".into()),
+            delegation: None,
+            relation: directory::Relation::Peer,
+            lineage: Lineage(id),
+        },
+        exited: false,
+        failure: None,
+        active_at: None,
+        limit: None,
+        account: None,
+        cache: None,
+        context: None,
+        request: None,
+    };
+    let translated = session(&member, &HashMap::new(), &mut by_directory);
+    assert_eq!(
+        translated.project_id.as_deref(),
+        Some("/home/person/project")
+    );
+    assert_eq!(translated.channel, Some(channel.to_string()));
+    assert_eq!(translated.worktree.as_deref(), Some("fix"));
+    assert_eq!(translated.activity, api::Activity::Waiting);
+    assert_eq!(translated.waiting_for, Some(api::WaitingFor::Question));
+
+    // The main checkout goes unnamed, and a wait the provider doesn't name
+    // says only that it waits.
+    member.session.worktree = Some("/home/person/project".into());
+    member.session.state = ActivityState::Waiting;
+    let translated = session(&member, &HashMap::new(), &mut unnamed);
+    assert_eq!(translated.worktree, None);
+    assert_eq!(translated.activity, api::Activity::Waiting);
+    assert_eq!(translated.waiting_for, None);
+    assert_eq!(translated.request, None);
+
+    // A waiting session says what its request asks; a plan, as the approval
+    // the phone answers it as.
+    member.session.state = ActivityState::Plan;
+    member.request = Some(cagents::chat::RequestSummary {
+        kind: cagents::chat::RequestKind::Plan,
+        summary: "Move invoices to the new ledger".into(),
+    });
+    assert_eq!(
+        session(&member, &HashMap::new(), &mut unnamed).request,
+        Some(api::RequestSummary {
+            kind: api::RequestKind::Approval,
+            summary: "Move invoices to the new ledger".into(),
+        })
+    );
+    // Once it stops waiting, or exits, a summary left behind is not sent.
+    member.session.state = ActivityState::Working;
+    assert_eq!(
+        session(&member, &HashMap::new(), &mut unnamed).request,
+        None
+    );
+    member.session.state = ActivityState::Plan;
+    member.exited = true;
+    assert_eq!(
+        session(&member, &HashMap::new(), &mut unnamed).request,
+        None
+    );
+}
+
+#[test]
+fn projects_and_channels_follow_the_desktop_sidebar_order() {
+    let project = |repository: &str, ordinal| ModelProject {
+        repository: repository.into(),
+        name: repository.rsplit('/').next().unwrap().into(),
+        kind: Default::default(),
+        ordinal,
+    };
+    let channel = |repository: &str, title: &str, ordinal, checkout: Option<&str>| ModelChannel {
+        id: ChannelId::new(),
+        repository: repository.into(),
+        title: title.into(),
+        title_source: Default::default(),
+        ordinal,
+        checkout: checkout.map(PathBuf::from),
+    };
+    let old = channel("/p/app", "old", 1, None);
+    let arranged = channel("/p/app", "arranged", 2, Some("/p/app-wt/feature"));
+    let new = channel("/p/app", "new", 3, None);
+    let docs = channel("/p/docs", "docs", 4, None);
+    let model = WorkspaceModel {
+        projects: vec![
+            project("/p/app", 1),
+            project("/p/closed", 2),
+            project("/p/docs", 3),
+        ],
+        channels: vec![old.clone(), arranged.clone(), new.clone(), docs.clone()],
+        // The person put docs first and moved `arranged` below `old`; `new`
+        // came after that arrangement.
+        project_order: vec!["/p/docs".into()],
+        navigation_orders: vec![NavigationOrder {
+            repository: "/p/app".into(),
+            items: vec![
+                NavigationItem::Worktree("/p/app-wt/feature".into()),
+                NavigationItem::Channel(old.id),
+                NavigationItem::Channel(arranged.id),
+            ],
+        }],
+        closed_projects: vec!["/p/closed".into()],
+        ..WorkspaceModel::default()
+    };
+    let projects = projects(&model, &mut by_directory);
+    let listed = projects
+        .iter()
+        .map(|project| {
+            let channels = project
+                .channels
+                .iter()
+                .map(|channel| (channel.title.as_str(), channel.worktree.as_deref()))
+                .collect::<Vec<_>>();
+            (project.id.as_str(), project.name.as_str(), channels)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        listed,
+        [
+            ("/p/docs", "docs", vec![("docs", None)]),
+            (
+                "/p/app",
+                "app",
+                vec![("new", None), ("old", None), ("arranged", Some("feature"))]
+            ),
+        ]
+    );
+    assert_eq!(projects[1].channels[0].id, new.id.to_string());
+}
+
+#[test]
+fn a_linked_worktree_is_named_by_its_branch_else_its_directory() {
+    let fixture = cagents::workspace_model::CheckoutFixture::new();
+    assert_eq!(
+        worktree_name(&fixture.repository, &fixture.linked),
+        "feature"
+    );
+    assert_eq!(
+        worktree_name(&fixture.repository, Path::new("/nowhere/gone-checkout")),
+        "gone-checkout"
     );
 }
 

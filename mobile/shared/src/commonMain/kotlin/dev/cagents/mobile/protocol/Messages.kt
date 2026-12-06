@@ -17,7 +17,34 @@ data class Welcome(
     @SerialName("server_version") val serverVersion: String,
     val host: String? = null,
     @SerialName("conversation_details") val conversationDetails: Boolean = false,
-)
+    /** The optional capabilities the computer serves, including ones this app doesn't know. */
+    val features: Set<String> = emptySet(),
+) {
+    /** Whether the computer serves [feature]; a computer from before `features` names none but details. */
+    fun supports(feature: Feature): Boolean =
+        feature.wire in features || (feature == Feature.ConversationDetails && conversationDetails)
+}
+
+/**
+ * An optional capability a computer advertises in [Welcome.features]. A
+ * control appears only when its feature is served; see docs/mobile-api.md.
+ */
+enum class Feature(override val wire: String) : WireEnum {
+    /** Reading saved output, patches and images, and sending a photo. */
+    ConversationDetails("conversation_details"),
+
+    /** Sessions placed in the desktop sidebar's projects, channels and worktrees, and what a waiting one waits for. */
+    Sidebar("sidebar"),
+
+    /** [RequestField.choicesOnly]: which fields with choices also take a typed answer. */
+    TypedAnswers("typed_answers"),
+
+    /** [Choice.note]: denying an approval with a note to the agent. */
+    ActionNotes("action_notes"),
+
+    /** What each waiting session's request asks, in a line. */
+    RequestSummaries("request_summaries"),
+}
 
 @Serializable
 data class RemoteError(
@@ -46,7 +73,29 @@ enum class ErrorCode(override val wire: String) : WireEnum {
 // ---------------------------------------------------------------------------
 
 @Serializable
-data class SessionList(val sessions: List<Session> = emptyList())
+data class SessionList(
+    val sessions: List<Session> = emptyList(),
+    /** In the desktop sidebar's order; null from a computer whose cagents predates it. */
+    val projects: List<Project>? = null,
+)
+
+/** A project open on the computer, with its channels in the desktop sidebar's order. */
+@Serializable
+data class Project(
+    val id: String,
+    val name: String = "",
+    val channels: List<ProjectChannel> = emptyList(),
+)
+
+/** A channel of a [Project]; the wire calls it `channel`. */
+@Serializable
+data class ProjectChannel(
+    val id: String,
+    /** Empty until the channel is named. */
+    val title: String = "",
+    /** The linked worktree it works in, by branch; null for the main checkout. */
+    val worktree: String? = null,
+)
 
 @Serializable
 data class Session(
@@ -57,8 +106,15 @@ data class Session(
     @SerialName("provider_label") val providerLabel: String? = null,
     val title: String? = null,
     val project: String? = null,
+    @SerialName("project_id") val projectId: String? = null,
+    val channel: String? = null,
+    /** The linked worktree it works in, by branch; null in the main checkout. */
+    val worktree: String? = null,
     val directory: String? = null,
     val activity: Activity = Activity.Unknown,
+    @SerialName("waiting_for") val waitingFor: WaitingFor? = null,
+    /** What its pending request asks, in a line, while it waits on one. */
+    val request: RequestSummary? = null,
     val exited: Boolean = false,
     val failure: String? = null,
     @SerialName("active_at") val activeAt: Long? = null,
@@ -103,6 +159,24 @@ enum class Activity(override val wire: String) : WireEnum {
 
     object Serializer : WireEnumSerializer<Activity>("Activity", entries, Unknown)
 }
+
+/** What a waiting session needs from the person, when its provider says. */
+@Serializable(with = WaitingFor.Serializer::class)
+enum class WaitingFor(override val wire: String) : WireEnum {
+    Approval("approval"),
+    Question("question"),
+    Plan("plan"),
+    Unknown("");
+
+    object Serializer : WireEnumSerializer<WaitingFor>("WaitingFor", entries, Unknown)
+}
+
+/** A pending request in one line: the question, or the tool and what it acts on. */
+@Serializable
+data class RequestSummary(
+    val kind: RequestKind = RequestKind.Unknown,
+    val summary: String = "",
+)
 
 @Serializable
 data class Agent(
@@ -235,10 +309,21 @@ data class RequestField(
     val multiple: Boolean = false,
     val secret: Boolean = false,
     val initial: String = "",
+    /**
+     * The answer is one of [choices] and nothing else. Only meaningful under
+     * [Feature.TypedAnswers]: without it, a field with choices takes only them.
+     */
+    @SerialName("choices_only") val choicesOnly: Boolean = false,
 )
 
 @Serializable
-data class Choice(val id: String, val label: String = "", val description: String = "")
+data class Choice(
+    val id: String,
+    val label: String = "",
+    val description: String = "",
+    /** The action also takes a note to the agent, such as why it is denied. Under [Feature.ActionNotes]. */
+    val note: Boolean = false,
+)
 
 const val MAX_UPLOAD_IMAGE_BYTES = 512 * 1024
 const val MAX_DOWNLOAD_IMAGE_BYTES = 8 * 1024 * 1024

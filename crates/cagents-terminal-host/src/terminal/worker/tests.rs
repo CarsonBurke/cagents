@@ -45,6 +45,7 @@ pub(super) fn isolated_retirement_worker_case() -> bool {
             if let Ok(bytes) = fs::read(private.path().join("release-obstruction")) {
                 let fault = PathBuf::from(std::ffi::OsString::from_vec(bytes));
                 if fault.starts_with(private.path()) {
+                    let _ = fs::remove_file(fault.join("discovery-link"));
                     let _ = fs::remove_dir(fault);
                 }
             }
@@ -374,6 +375,7 @@ fn completed_retirement_waits_for_exact_holder_exit_and_authenticated_receipt() 
     struct ReleaseObstruction(PathBuf);
     impl Drop for ReleaseObstruction {
         fn drop(&mut self) {
+            let _ = fs::remove_file(self.0.join("discovery-link"));
             let _ = fs::remove_dir(&self.0);
         }
     }
@@ -415,6 +417,22 @@ fn completed_retirement_waits_for_exact_holder_exit_and_authenticated_receipt() 
         }
         _ => panic!("join/release transfer falsely certified original holder exit"),
     }
+    let directory = receipt.parent().unwrap();
+    let discovery_link = receipt.join("discovery-link");
+    fs::hard_link(
+        directory.join(format!("{}.json", record.terminal)),
+        &discovery_link,
+    )
+    .unwrap();
+    // A live holder cannot have proved release while publication is blocked.
+    // Treating its in-flight discovery as the final proof gives a different
+    // error before the exact pinned holder has finished.
+    let pending_close = handle.close_with_receipt(&source, &proof);
+    fs::remove_file(discovery_link).unwrap();
+    assert_eq!(
+        pending_close,
+        Err("The original terminal holder has not exited after release".into()),
+    );
     let (started, waiting) = crossbeam_channel::bounded(1);
     thread::scope(|scope| {
         let terminal = &handle;
@@ -441,6 +459,7 @@ fn completed_retirement_waits_for_exact_holder_exit_and_authenticated_receipt() 
     wait_for_retirement_fact(|| {
         !record.holder.is_current() && !crate::daemon::child_reaper::has_outstanding_ownership()
     });
+    handle.close_with_receipt(&source, &proof).unwrap();
     let exact_bytes = fs::read(&receipt).unwrap();
     let saved = receipt.with_extension("closed.saved");
     fs::rename(&receipt, &saved).unwrap();
@@ -450,6 +469,10 @@ fn completed_retirement_waits_for_exact_holder_exit_and_authenticated_receipt() 
             TerminalRetirement::Retained(_)
         ),
         "exit alone is not the registered receipt"
+    );
+    assert_eq!(
+        handle.close_with_receipt(&source, &proof),
+        Err("The exact terminal holder exited without a matching release receipt".into()),
     );
     let mut wrong: serde_json::Value = serde_json::from_slice(&exact_bytes).unwrap();
     wrong["sources"] = serde_json::json!([vec![0u8; 32]]);
@@ -649,6 +672,111 @@ fn a_shell_location_title_gives_way_to_the_foreground_command() {
     // the row back to the location.
     worker.publish_fallback_title();
     assert_eq!(worker.display_title, fallback);
+}
+
+/// An agent recognized after the shell titled the pane takes the pane's
+/// title from then on: its own, without the glyph that animates its
+/// activity, or, while it sets none worth reading, what its provider calls
+/// its conversation, then its command. The shell's title from before it
+/// started does not outlive it (#6770).
+#[test]
+fn a_recognized_agent_replaces_the_shells_title() {
+    let directory = tempdir().unwrap();
+    let working = directory.path().canonicalize().unwrap().join("casmi");
+    std::fs::create_dir(&working).unwrap();
+    let executable = directory.path().join("claude");
+    agent_sleep_fixture(&executable);
+    let (mut worker, events) = capture_worker_for(LaunchRecipe {
+        unset_environment: Default::default(),
+        program: "/bin/sh".into(),
+        arguments: vec![
+            "-c".into(),
+            "printf ready; read line; exec \"$AGENT\" 10".into(),
+        ],
+        working_directory: working.clone(),
+        environment: BTreeMap::from([("AGENT".into(), executable.to_str().unwrap().into())]),
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut received = Vec::new();
+    while !received.ends_with(b"ready") {
+        match worker
+            .pty_rx
+            .recv_deadline(deadline)
+            .expect("the shell never reported readiness")
+        {
+            PtyMessage::Bytes(bytes) => received.extend(bytes),
+            other => panic!("the shell ended before reporting readiness: {other:?}"),
+        }
+    }
+    let titles = |events: &Receiver<TerminalEvent>| {
+        events
+            .try_iter()
+            .filter_map(|event| match event {
+                TerminalEvent::TitleChanged(title) => Some(title),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    // The shell's location title, which the agent never replaces.
+    worker.process_output(format!("\x1b]2;{}\x07", working.display()).into_bytes());
+    assert_eq!(worker.display_title, "sh · casmi");
+    worker.write_pty(b"start\n", "fixture input");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while worker.agent_process.is_none() {
+        worker.observe_foreground();
+        assert!(Instant::now() < deadline, "the agent was never recognized");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(worker.display_title, "claude · casmi");
+    let _ = titles(&events);
+
+    worker.process_output("\x1b]2;⠂ Offline-mode cleanup\x07".as_bytes().to_vec());
+    assert_eq!(titles(&events), ["Offline-mode cleanup"]);
+    // Its spinner's next frame renames nothing.
+    worker.process_output("\x1b]2;⠐ Offline-mode cleanup\x07".as_bytes().to_vec());
+    assert_eq!(titles(&events), Vec::<String>::new());
+    // A placeholder of its own gives way to its provider's name for it,
+    // until the provider reports a conversation with none, as after /clear.
+    worker.process_output("\x1b]2;✳ Claude Code\x07".as_bytes().to_vec());
+    assert_eq!(worker.display_title, "Claude Code");
+    let process = worker.agent_process.clone().unwrap();
+    let report = |worker: &mut Worker, title: Option<&str>| {
+        let (reply, result) = crossbeam_channel::bounded(1);
+        worker.handle_command(Command::ApplyAgentActivity {
+            process: Box::new(process.clone()),
+            activity: Some(crate::agent::Activity {
+                provider: crate::agent::Provider::Claude,
+                state: crate::agent::ActivityState::Idle,
+            }),
+            title: title.map(str::to_owned),
+            reply,
+            deadline: Instant::now() + Duration::from_secs(3),
+        });
+        result.recv().unwrap()
+    };
+    assert!(report(&mut worker, Some("Renew staging TLS")).is_some());
+    assert_eq!(worker.display_title, "Renew staging TLS");
+    worker.observe_foreground();
+    assert_eq!(worker.display_title, "Renew staging TLS");
+    // The shell's location title again is not the agent's.
+    worker.process_output(format!("\x1b]2;{}\x07", working.display()).into_bytes());
+    assert_eq!(worker.display_title, "Renew staging TLS");
+    report(&mut worker, None);
+    assert_eq!(worker.display_title, "claude · casmi");
+
+    // An agent that exits under a shell that sets no title leaves its own
+    // behind, which names the foreground command no longer.
+    worker.process_output("\x1b]2;⠂ Offline-mode cleanup\x07".as_bytes().to_vec());
+    assert_eq!(worker.display_title, "Offline-mode cleanup");
+    worker.adopt_agent_process(None);
+    worker.agent_provider = None;
+    worker.publish_fallback_title();
+    assert!(
+        worker.display_title.ends_with(" · casmi"),
+        "{}",
+        worker.display_title
+    );
+    worker.run();
 }
 
 #[cfg(target_os = "linux")]
@@ -1289,17 +1417,22 @@ fn completed_worker_survives_two_daemon_crashes_without_relaunching() {
         )
         .unwrap();
         wait_for_text(&handle, "completed-worker-result");
+        let events = handle.events();
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !handle.is_completed() {
-            assert!(Instant::now() < deadline, "worker did not finish");
-            thread::sleep(Duration::from_millis(10));
-        }
-        assert!(
-            handle
-                .events()
-                .try_iter()
-                .any(|event| matches!(event, TerminalEvent::Completed { exit_code: 7, .. }))
-        );
+        let exit_code = loop {
+            match events
+                .recv_deadline(deadline)
+                .expect("restored worker did not report completion")
+            {
+                TerminalEvent::Completed { exit_code, .. } => break exit_code,
+                TerminalEvent::CompletedWithoutStatus => {
+                    panic!("restored worker did not preserve its exit status");
+                }
+                _ => {}
+            }
+        };
+        assert_eq!(exit_code, 7);
+        assert!(handle.is_completed());
         assert!(
             handle
                 .inner

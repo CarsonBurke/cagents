@@ -8012,6 +8012,31 @@ fn chat_selection_commands_open_exclusive_pickers_without_changing_the_draft() {
     assert!(!chat_runtime(&app, card).account_picker);
 }
 
+/// From a focused chat, `Ctrl+E` opens the account picker, and `Ctrl+A` is
+/// Select All alone: it opens nothing even when no field took it, as from an
+/// empty message.
+#[cfg(target_os = "linux")] // Linux's default chords
+#[test]
+fn ctrl_e_opens_the_account_picker_and_ctrl_a_only_selects() {
+    use crate::app::tests::KeyPress;
+    use keyboard::key::Code;
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.account_ui.add_managed_fixture(Provider::Codex, 22);
+    let card = draft_chat(&mut app);
+    assert!(chat_runtime(&app, card).composer.is_empty());
+    let press = |letter: &str, code| {
+        KeyPress::character(letter)
+            .code(code)
+            .modifiers(keyboard::Modifiers::CTRL)
+    };
+    drop(app.update(press("a", Code::KeyA).message(false)));
+    assert!(!chat_runtime(&app, card).account_picker);
+    // The workspace reserves the picker's chord, so the event arrives
+    // captured by it.
+    drop(app.update(press("e", Code::KeyE).message(true)));
+    assert!(chat_runtime(&app, card).account_picker);
+}
+
 /// A sole signed-in account has nothing to choose: its conversation shows
 /// its usage where the account would, but neither the account shortcut nor
 /// its command opens a picker.
@@ -10246,6 +10271,7 @@ fn a_drop_that_leaves_items_out_says_so_at_the_composer() {
             Arc::new(file_drop::Insertion {
                 text: "https://example.invalid/comparison ".into(),
                 refused: 1,
+                ..Default::default()
             }),
             Ok(vec![image.clone()]),
         )));
@@ -11775,6 +11801,7 @@ fn a_mixed_drop_replaces_selection_once_and_keeps_its_images_after_its_own_prose
             Arc::new(file_drop::Insertion {
                 text: "https://example.invalid/comparison ".into(),
                 refused: 0,
+                ..Default::default()
             }),
             Ok(vec![image.clone()]),
         )));
@@ -12187,18 +12214,65 @@ fn deferred_steer_cannot_enter_a_new_turn() {
 }
 
 #[test]
-fn a_device_window_opens_its_image_chooser_and_settles_its_reply() {
-    const CHILD: &str = "CAGENTS_TEST_DEVICE_ATTACHMENT_CHOOSER";
+fn a_device_window_keeps_typing_a_mention_and_asks_the_device_for_files() {
+    const CHILD: &str = "CAGENTS_TEST_DEVICE_FILE_MENTION";
     if std::env::var_os(CHILD).is_none() {
         let directory = tempfile::tempdir().unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "app::chat_ui::tests::a_device_window_opens_its_image_chooser_and_settles_its_reply", "--nocapture"])
+            .args(["--exact", "app::chat_ui::tests::a_device_window_keeps_typing_a_mention_and_asks_the_device_for_files", "--nocapture"])
             .env(CHILD, "1")
             .env("XDG_CONFIG_HOME", directory.path().join("config"))
             .env("XDG_DATA_HOME", directory.path().join("data"))
             .env("XDG_STATE_HOME", directory.path().join("state"))
             .env("XDG_CACHE_HOME", directory.path().join("cache"))
             .output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        return;
+    }
+    let configuration = crate::device::configuration_path().unwrap();
+    std::fs::create_dir_all(configuration.parent().unwrap()).unwrap();
+    std::fs::write(
+        configuration,
+        br#"{"devices":[{"name":"fixture","host":"fixture.invalid"}]}"#,
+    )
+    .unwrap();
+    crate::device::select(Some("fixture")).unwrap();
+
+    let (mut app, card, target) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .visible
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    write(&mut app, card, "Compare @src");
+    // The mention stays in the composer, which keeps focus: no Device files
+    // dialog takes the window while the person is typing (#6112).
+    assert!(!app.device_ui.open);
+    assert_eq!(chat_runtime(&app, card).composer.text(), "Compare @src");
+    assert!(chat_runtime(&app, card).file_suggestions.is_reading());
+}
+
+#[test]
+fn a_device_window_opens_its_file_chooser_and_stages_any_file() {
+    const CHILD: &str = "CAGENTS_TEST_DEVICE_ATTACHMENT_CHOOSER";
+    if std::env::var_os(CHILD).is_none() {
+        let directory = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "app::chat_ui::tests::a_device_window_opens_its_file_chooser_and_stages_any_file",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("XDG_CONFIG_HOME", directory.path().join("config"))
+            .env("XDG_DATA_HOME", directory.path().join("data"))
+            .env("XDG_STATE_HOME", directory.path().join("state"))
+            .env("XDG_CACHE_HOME", directory.path().join("cache"))
+            .output()
+            .unwrap();
         assert!(
             output.status.success(),
             "{}",
@@ -12226,20 +12300,18 @@ fn a_device_window_opens_its_image_chooser_and_settles_its_reply() {
             .attachment_inserts
             .admission
             .pending_chooser()
-            .expect("device image chooser admitted"),
+            .expect("device file chooser admitted"),
     );
     let file = PathBuf::from("/fixture/notes.txt");
     drop(app.update(Message::ChatUi(Action::Attached(
         choice,
         Ok(Some(vec![file.clone()])),
     ))));
+    // A file other than an image is sent to the device too, not refused.
     let runtime = chat_runtime(&app, card);
     assert!(!runtime.choosing_attachments());
-    assert_eq!(runtime.attachment_inserts.count(), 0);
-    assert_eq!(
-        runtime.composer_note(),
-        Some(clipboard_image::remote_file_refusal(&file).as_str())
-    );
+    assert_eq!(runtime.attachment_inserts.count(), 1);
+    assert_eq!(runtime.composer_note(), None);
 
     drop(app.update(Message::ChatUi(Action::Attach(target))));
     let choice = attachment_inserts::Work::from_pending(
@@ -16578,8 +16650,8 @@ fn share_close_source(app: &mut Cagents, card: CardId) -> crate::workspace_model
 /// and what reopening it restores, keep what was confirmed. That holds for a
 /// first close, which takes the pane away at once, and for a close after a
 /// refusal, which waits on its pane for the daemon.
-/// Makes a shared channel the active one, for the panes opened next.
-fn active_shared_channel(app: &mut Cagents) -> crate::model::ChannelId {
+/// Places an existing conversation in the channel its shared view will publish.
+fn active_shared_channel(app: &mut Cagents, card: CardId) -> crate::model::ChannelId {
     let channel = crate::model::ChannelId::new();
     let durable = Arc::make_mut(&mut app.durable);
     durable.channels.push(crate::model::ProjectChannel {
@@ -16589,15 +16661,11 @@ fn active_shared_channel(app: &mut Cagents) -> crate::model::ChannelId {
         title_source: Default::default(),
         ordinal: 1,
         shared: true,
-        cards: vec![],
-        focused: None,
+        cards: vec![card],
+        focused: Some(card),
         checkout: None,
     });
     durable.active_channel = Some(channel);
-    // The chat starts before the registry comes online in
-    // `show_in_channel_view`, so its first message does not wait for this
-    // channel to load.
-    app.shared_views.registry_unavailable = true;
     channel
 }
 
@@ -16708,8 +16776,8 @@ fn a_chat_close_removes_the_pane_its_view_holds_and_keeps_its_confirmed_identity
     use crate::workspace_model::{ModelEdit, views::Change};
     for held in [false, true] {
         let mut app = crate::app::tests::context_inspector_test_app(false);
-        let channel = active_shared_channel(&mut app);
         let card = live_chat(&mut app, Some(KNOWN_THREAD));
+        let channel = active_shared_channel(&mut app, card);
         let confirmed = app.chat_return_session(card).unwrap();
         assert!(confirmed.launch.session_id.is_some());
         // The provider confirmed its conversation after the pane was saved.
@@ -16778,8 +16846,8 @@ fn a_chat_close_removes_the_pane_its_view_holds_and_keeps_its_confirmed_identity
 fn a_stop_leaves_a_returned_pane_another_window_gave_a_new_conversation() {
     for refused in [false, true] {
         let mut app = crate::app::tests::context_inspector_test_app(false);
-        let channel = active_shared_channel(&mut app);
         let card = live_chat(&mut app, Some(KNOWN_THREAD));
+        let channel = active_shared_channel(&mut app, card);
         let original = show_in_channel_view(&mut app, channel, card);
         drop(app.update(Message::CloseCard(card)));
         let target = app
@@ -16830,8 +16898,8 @@ fn a_stop_leaves_a_returned_pane_another_window_gave_a_new_conversation() {
 #[test]
 fn a_pane_a_view_brings_back_after_its_stop_goes_once_it_is_placed() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
-    let channel = active_shared_channel(&mut app);
     let card = live_chat(&mut app, Some(KNOWN_THREAD));
+    let channel = active_shared_channel(&mut app, card);
     show_in_channel_view(&mut app, channel, card);
     drop(app.update(Message::CloseCard(card)));
     let target = app.background_close_for_test(card).unwrap();
@@ -16874,8 +16942,8 @@ fn a_pane_a_view_brings_back_after_its_stop_goes_once_it_is_placed() {
 #[test]
 fn a_pane_given_a_new_conversation_after_its_stop_stays_when_it_comes_back() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
-    let channel = active_shared_channel(&mut app);
     let card = live_chat(&mut app, Some(KNOWN_THREAD));
+    let channel = active_shared_channel(&mut app, card);
     let original = show_in_channel_view(&mut app, channel, card);
     drop(app.update(Message::CloseCard(card)));
     let target = app.background_close_for_test(card).unwrap();
@@ -16911,8 +16979,8 @@ fn a_pane_given_a_new_conversation_after_its_stop_stays_when_it_comes_back() {
 #[test]
 fn a_refused_close_back_under_a_successor_identity_keeps_its_refusal() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
-    let channel = active_shared_channel(&mut app);
     let card = live_chat(&mut app, Some(KNOWN_THREAD));
+    let channel = active_shared_channel(&mut app, card);
     let original = show_in_channel_view(&mut app, channel, card);
     drop(app.update(Message::CloseCard(card)));
     let target = app.background_close_for_test(card).unwrap();
@@ -16955,8 +17023,8 @@ fn a_refused_close_back_under_a_successor_identity_keeps_its_refusal() {
 #[test]
 fn a_shared_pane_admitted_while_its_stop_is_asked_again_waits_for_it() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
-    let channel = active_shared_channel(&mut app);
     let card = live_chat(&mut app, Some(KNOWN_THREAD));
+    let channel = active_shared_channel(&mut app, card);
     let session = app.chat_return_session(card).unwrap();
     let original = show_in_channel_view(&mut app, channel, card);
     let open = app.persistent_workspace();
@@ -19629,6 +19697,12 @@ fn a_channel_closes_when_its_last_pane_does() {
         let channel = crate::model::ChannelId::new();
         let project = ProjectId::new();
         let repository = PathBuf::from(FIXTURE_DIRECTORY);
+        app.active_workspace = Some(repository.clone());
+        let chat = match chat_state {
+            0 => starting_chat(&mut app).0,
+            1 => failed_chat(&mut app),
+            _ => live_chat(&mut app, Some("thread")),
+        };
         app.sidebar_model.projects.push(SidebarProject::new(
             project,
             RepositoryId::new(),
@@ -19645,21 +19719,11 @@ fn a_channel_closes_when_its_last_pane_does() {
             title: String::new(),
             ordinal: 4,
             shared: true,
-            cards: vec![terminal],
-            focused: Some(terminal),
+            cards: vec![terminal, chat],
+            focused: Some(chat),
             checkout: None,
         });
         durable.active_channel = Some(channel);
-        // Already in the chat's directory, so starting it changes no scope.
-        app.active_workspace = Some(PathBuf::from(FIXTURE_DIRECTORY));
-        // The chat starts before the registry below comes online, so its
-        // first message does not wait for this channel to load.
-        app.shared_views.registry_unavailable = true;
-        let chat = match chat_state {
-            0 => starting_chat(&mut app).0,
-            1 => failed_chat(&mut app),
-            _ => live_chat(&mut app, Some("thread")),
-        };
         // A confirmed canonical Home, rather than an unregistered local
         // channel: only its authoritative disappearance permits retirement.
         let home = crate::workspace_model::ChannelIncarnation {
@@ -20225,8 +20289,8 @@ fn codex_return_keeps_its_source_when_provider_settings_change() {
     use crate::workspace_model::views::{Change, same_source_kind};
 
     let mut app = crate::app::tests::context_inspector_test_app(false);
-    let channel = active_shared_channel(&mut app);
     let card = live_chat(&mut app, Some(KNOWN_THREAD));
+    let channel = active_shared_channel(&mut app, card);
     let original = show_in_channel_view(&mut app, channel, card);
     let CardKind::Chat(session) = &original.kind else {
         unreachable!()
@@ -20389,6 +20453,8 @@ fn a_codex_chat_closed_during_its_daemon_return_closes_its_cli_too() {
 fn a_chat_replaced_by_its_provider_cli_keeps_its_channel() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let channel = crate::model::ChannelId::new();
+    app.active_workspace = Some(PathBuf::from(FIXTURE_DIRECTORY));
+    let card = failed_chat(&mut app);
     let durable = Arc::make_mut(&mut app.durable);
     durable.channels.push(crate::model::ProjectChannel {
         title_source: Default::default(),
@@ -20397,15 +20463,13 @@ fn a_chat_replaced_by_its_provider_cli_keeps_its_channel() {
         title: String::new(),
         ordinal: 0,
         shared: false,
-        cards: Vec::new(),
-        focused: None,
+        cards: vec![card],
+        focused: Some(card),
         checkout: None,
     });
     durable.active_channel = Some(channel);
-    app.active_workspace = Some(PathBuf::from(FIXTURE_DIRECTORY));
-    // A daemon with no shared registry, so the channel stays this window's.
+    // A daemon with no shared registry, so the existing channel stays local.
     app.shared_views.registry_unavailable = true;
-    let card = failed_chat(&mut app);
     let members = |app: &Cagents| {
         app.durable
             .channels
@@ -20589,7 +20653,7 @@ fn saved_draft_model_is_restored_through_shared_startup() {
         restored.workspace = Cagents::rebuild_workspace(&loaded);
         restored.durable = Arc::new(loaded);
         drop(restored.initialize_runtimes());
-        assert!(restored.chat_ui.last_models.is_empty());
+        assert!(restored.settings.chat_model_preferences.is_empty());
         assert!(restored.chat_awaiting_admission(card));
         assert!(restored.chat_awaiting_admission(started));
         if save_while_awaiting {
@@ -20665,11 +20729,11 @@ fn saved_draft_model_automatic_picks_keep_the_empty_draft() {
             None,
         ));
         if pick == 1 {
-            app.remember_chat_model(
+            drop(app.remember_chat_model(
                 Provider::Claude,
                 Some("other-model".into()),
                 Some("high".into()),
-            );
+            ));
         }
         drop(app.select_worktree(EMPTY_WORKTREE.into(), true));
         let card = app.workspace.focused().unwrap();
@@ -20850,10 +20914,10 @@ fn a_model_chosen_in_one_window_is_shown_in_the_other() {
     );
     assert_eq!(runtime.snapshot.reasoning.as_deref(), Some("low"));
     assert!(runtime.draft_model_chosen);
-    // The peer's own preference for new drafts is its own.
+    // A draft edit alone does not change the shared preference for new drafts.
     assert_ne!(
-        peer.chat_ui.last_models.get(&Provider::Claude),
-        Some(&("other-model".to_owned(), Some("low".to_owned())))
+        peer.settings.chat_model_preference(Provider::Claude),
+        Some(("other-model", Some("low")))
     );
 }
 
@@ -21084,7 +21148,11 @@ fn a_drafts_model_and_effort_survive_reopening_the_window() {
         saved.chat_draft_attachments.clone(),
     )
     .with_draft_models(saved.chat_draft_models.clone());
-    assert!(app.chat_ui.last_models.is_empty());
+    app.settings.set_chat_model_preference(
+        Provider::Claude,
+        Some("fixture-model".into()),
+        Some("high".into()),
+    );
     drop(app.open_chat_draft(card, session));
     let runtime = chat_runtime(&app, card);
     assert_eq!(
@@ -21107,8 +21175,8 @@ fn a_dropped_draft_runtime_comes_back_on_its_own_model() {
     let b = reasoning_action_draft(&mut app, Provider::Claude);
     assert_ne!(a, b);
     assert_eq!(
-        app.chat_ui.last_models[&Provider::Claude],
-        ("fixture-model".into(), Some("high".into()))
+        app.settings.chat_model_preference(Provider::Claude),
+        Some(("fixture-model", Some("high")))
     );
     app.chat_forget(a);
     let CardRuntime::Chat(runtime) = app.cards.remove(&a).unwrap() else {
@@ -21133,8 +21201,8 @@ fn a_draft_back_from_a_lost_start_keeps_its_own_model() {
     let other = reasoning_action_draft(&mut app, Provider::Codex);
     assert_ne!(card, other);
     assert_eq!(
-        app.chat_ui.last_models[&Provider::Codex],
-        ("fixture-model".into(), Some("high".into()))
+        app.settings.chat_model_preference(Provider::Codex),
+        Some(("fixture-model", Some("high")))
     );
     write(&mut app, card, "hello");
     submit(&mut app, card);
@@ -21159,26 +21227,32 @@ fn a_draft_back_from_a_lost_start_keeps_its_own_model() {
 }
 
 #[test]
-fn a_saved_draft_model_for_another_provider_is_ignored() {
-    let (mut app, card, _) = draft_app_for(Provider::Claude);
-    let expected = app.chat_draft_snapshot(Provider::Claude);
-    app.chat_ui.draft_models.insert(
-        card,
-        ChatDraftModel {
-            session: chat_runtime(&app, card).session.id,
-            provider: Provider::Codex,
-            model: Some("other-model".into()),
-            reasoning: Some("low".into()),
-        },
-    );
-    let CardRuntime::Chat(runtime) = app.cards.remove(&card).unwrap() else {
-        unreachable!()
-    };
-    drop(app.open_chat_draft(card, runtime.session.clone()));
-    let runtime = chat_runtime(&app, card);
-    assert_eq!(runtime.snapshot.selected_model, expected.selected_model);
-    assert_eq!(runtime.snapshot.reasoning, expected.reasoning);
-    assert!(!app.chat_ui.draft_models.contains_key(&card));
+fn a_saved_draft_model_for_another_provider_or_unrelated_session_is_discarded() {
+    for same_session in [true, false] {
+        let (mut app, card, _) = draft_app_for(Provider::Claude);
+        let expected = app.chat_draft_snapshot(Provider::Claude);
+        let current = chat_runtime(&app, card).session.clone();
+        let (session, provider) = if same_session {
+            (current.id, Provider::Codex)
+        } else {
+            (TerminalId::new(), Provider::Claude)
+        };
+        app.chat_ui.draft_models.insert(
+            card,
+            ChatDraftModel {
+                session,
+                provider,
+                model: Some("other-model".into()),
+                reasoning: Some("low".into()),
+            },
+        );
+        app.cards.remove(&card);
+        drop(app.open_chat_draft(card, current));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.snapshot.selected_model, expected.selected_model);
+        assert_eq!(runtime.snapshot.reasoning, expected.reasoning);
+        assert!(!app.chat_ui.draft_models.contains_key(&card));
+    }
 }
 
 #[test]
@@ -21222,8 +21296,8 @@ fn reasoning_action_default_clears_the_draft_and_its_next_draft_preference() {
         ))));
         assert!(chat_runtime(&app, card).snapshot.reasoning.is_none());
         assert_eq!(
-            app.chat_ui.last_models.get(&provider),
-            Some(&("fixture-model".into(), None))
+            app.settings.chat_model_preference(provider),
+            Some(("fixture-model", None))
         );
         drop(app.update(Message::ChatUi(Action::DraftModel(
             target,
@@ -21285,8 +21359,8 @@ fn reasoning_action_implicit_default_alias_preserves_high_and_reset_for_first_su
             assert_eq!(next.selected_model.as_deref(), Some("default"));
             assert_eq!(next.reasoning, effort);
             assert_eq!(
-                app.chat_ui.last_models.get(&provider),
-                Some(&("default".into(), effort.clone()))
+                app.settings.chat_model_preference(provider),
+                Some(("default", effort.as_deref()))
             );
             write(&mut app, card, "hello");
             submit(&mut app, card);
@@ -21329,7 +21403,7 @@ fn reasoning_action_default_targets_the_staged_live_model_and_is_remembered_on_a
                 default_reasoning: Some("low".into()),
                 aliases: Vec::new(),
             });
-        app.remember_chat_model(provider, Some("staged".into()), Some("high".into()));
+        drop(app.remember_chat_model(provider, Some("staged".into()), Some("high".into())));
         drop(app.update(Message::ChatUi(Action::Reasoning(
             target,
             "staged".into(),
@@ -21351,13 +21425,13 @@ fn reasoning_action_default_targets_the_staged_live_model_and_is_remembered_on_a
             "running"
         );
         assert_eq!(
-            app.chat_ui.last_models.get(&provider),
-            Some(&("staged".into(), Some("high".into())))
+            app.settings.chat_model_preference(provider),
+            Some(("staged", Some("high")))
         );
         settle(&mut app, card, Ok(()));
         assert_eq!(
-            app.chat_ui.last_models.get(&provider),
-            Some(&("staged".into(), None))
+            app.settings.chat_model_preference(provider),
+            Some(("staged", None))
         );
     }
 }
@@ -21379,8 +21453,8 @@ fn reasoning_action_rejects_stale_models_and_unlisted_efforts() {
         assert_eq!(runtime.snapshot.reasoning.as_deref(), Some("high"));
         assert!(runtime.commands.is_idle());
         assert_eq!(
-            app.chat_ui.last_models.get(&Provider::Codex),
-            Some(&("fixture-model".into(), Some("high".into())))
+            app.settings.chat_model_preference(Provider::Codex),
+            Some(("fixture-model", Some("high")))
         );
     }
 }
@@ -21652,9 +21726,93 @@ fn a_first_message_returns_to_its_acp_draft_when_a_model_only_choice_fails() {
 }
 
 #[test]
+fn new_chats_use_the_model_and_effort_saved_by_another_window() {
+    let (mut app, chosen, target) = reasoning_app(Provider::Claude);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    app.settings_path = Some(path.clone());
+    app.settings_write_blocked = false;
+    let mut peer = crate::app::tests::context_inspector_test_app(false);
+    let open = draft_chat_for_provider(&mut peer, Provider::Claude);
+
+    let generation = app.settings_save_generation;
+    drop(app.update(Message::ChatUi(Action::Reasoning(
+        target,
+        "fixture-model".into(),
+        Some("low".into()),
+    ))));
+    assert_eq!(app.settings_save_generation, generation + 1);
+    app.save_settings_now().unwrap();
+    let saved = crate::settings::load(&path).unwrap();
+
+    let mut restarted = crate::app::tests::context_inspector_test_app(false);
+    restarted.settings = saved.clone();
+    drop(peer.update(Message::SharedPreferencesObserved {
+        generation: peer.settings_ack_generation,
+        settings: saved,
+    }));
+    assert!(chat_runtime(&peer, open).snapshot.selected_model.is_none());
+    for window in [&mut restarted, &mut peer] {
+        let new = draft_chat_for_provider(window, Provider::Claude);
+        let runtime = chat_runtime(window, new);
+        assert_eq!(
+            runtime.snapshot.selected_model.as_deref(),
+            Some("fixture-model")
+        );
+        assert_eq!(runtime.snapshot.reasoning.as_deref(), Some("low"));
+        let other = draft_chat_for_provider(window, Provider::Codex);
+        assert!(
+            chat_runtime(window, other)
+                .snapshot
+                .selected_model
+                .is_none()
+        );
+    }
+
+    let inherited = draft_chat_for_provider(&mut peer, Provider::Claude);
+    let updated = vec![fixture_model("available", &[])];
+    drop(peer.observe_listed_models(Provider::Claude, updated.clone(), None));
+    assert!(
+        chat_runtime(&peer, inherited)
+            .snapshot
+            .selected_model
+            .is_none()
+    );
+    drop(app.observe_listed_models(Provider::Claude, updated, None));
+    assert_eq!(
+        chat_runtime(&app, chosen)
+            .snapshot
+            .selected_model
+            .as_deref(),
+        Some("fixture-model")
+    );
+    let draft = draft_chat_for_provider(&mut peer, Provider::Claude);
+    assert!(chat_runtime(&peer, draft).snapshot.selected_model.is_none());
+    assert!(chat_runtime(&peer, draft).snapshot.reasoning.is_none());
+    assert_eq!(
+        peer.settings.chat_model_preference(Provider::Claude),
+        Some(("fixture-model", Some("low")))
+    );
+}
+
+#[test]
+fn new_chat_preference_survives_an_older_drafts_first_send() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let old = queued_on(&mut app, "gpt-b", vec![fixture_model("gpt-b", &[])]);
+    assert_eq!(pending_step(&app, old), Some(QueuedStep::Model));
+    drop(app.remember_chat_model(Provider::Codex, Some("newer-choice".into()), None));
+    settle(&mut app, old, Ok(()));
+    assert_eq!(pending_step(&app, old), Some(QueuedStep::Prompt));
+    assert_eq!(
+        app.settings.chat_model_preference(Provider::Codex),
+        Some(("newer-choice", None))
+    );
+}
+
+#[test]
 fn a_new_acp_draft_filters_remembered_effort_only_after_a_reasoning_report() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
-    app.remember_chat_model(Provider::Muse, Some("spark".into()), Some("xhigh".into()));
+    drop(app.remember_chat_model(Provider::Muse, Some("spark".into()), Some("xhigh".into())));
     let mut snapshot = Snapshot {
         models: vec![fixture_model("spark", &[])],
         reasoning_observed_at: Some(Arc::default()),
@@ -21713,8 +21871,10 @@ fn an_undelivered_model_switch_is_reported_and_the_model_kept() {
         let listed = vec![fixture_model("gpt-a", &[]), fixture_model("gpt-b", &[])];
         let card = queued_on(&mut app, "gpt-b", listed);
         assert_eq!(pending_step(&app, card), Some(QueuedStep::Model));
-        let remembered = app.chat_ui.last_models.get(&Provider::Codex).cloned();
-        assert!(remembered.is_some());
+        assert_eq!(
+            app.settings.chat_model_preference(Provider::Codex),
+            Some(("gpt-b", None))
+        );
         settle(&mut app, card, Err(outcome.into()));
         assert_eq!(pending_step(&app, card), Some(QueuedStep::Prompt));
         let notes = &chat_runtime(&app, card).failures;
@@ -21727,8 +21887,8 @@ fn an_undelivered_model_switch_is_reported_and_the_model_kept() {
             "{notes:?}"
         );
         assert_eq!(
-            app.chat_ui.last_models.get(&Provider::Codex).cloned(),
-            remembered
+            app.settings.chat_model_preference(Provider::Codex),
+            Some(("gpt-b", None))
         );
         // The model may be fine, so a draft this returns to keeps offering it.
         assert_eq!(
@@ -21762,7 +21922,15 @@ fn an_undelivered_model_switch_is_reported_and_the_model_kept() {
         notes.iter().all(|note| !note.text.contains("another plan")),
         "{notes:?}"
     );
-    assert!(!app.chat_ui.last_models.contains_key(&Provider::Codex));
+    assert_eq!(
+        app.settings.chat_model_preference(Provider::Codex),
+        Some(("gpt-b", None))
+    );
+    assert!(
+        app.chat_draft_snapshot(Provider::Codex)
+            .selected_model
+            .is_none()
+    );
     // A draft this returns to shows the default the message went out on.
     assert_eq!(
         chat_runtime(&app, card)
@@ -22098,14 +22266,22 @@ fn a_model_is_remembered_once_its_conversation_takes_it() {
     );
     let target = chat_runtime(&app, card).target;
     let _ = app.update(Message::ChatUi(Action::Model(target, "gpt-b".into())));
-    assert!(!app.chat_ui.last_models.contains_key(&Provider::Codex));
+    assert!(
+        app.settings
+            .chat_model_preference(Provider::Codex)
+            .is_none()
+    );
     settle(&mut app, card, Err("fixture: refused".into()));
-    assert!(!app.chat_ui.last_models.contains_key(&Provider::Codex));
+    assert!(
+        app.settings
+            .chat_model_preference(Provider::Codex)
+            .is_none()
+    );
     let _ = app.update(Message::ChatUi(Action::Model(target, "gpt-b".into())));
     settle(&mut app, card, Ok(()));
     assert_eq!(
-        app.chat_ui.last_models.get(&Provider::Codex),
-        Some(&("gpt-b".to_owned(), None))
+        app.settings.chat_model_preference(Provider::Codex),
+        Some(("gpt-b", None))
     );
 }
 

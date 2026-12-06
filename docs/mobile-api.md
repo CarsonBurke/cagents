@@ -16,9 +16,10 @@ API version 1 covers:
 - sending, steering or queueing a message, interrupting a turn, and answering
   approvals and questions.
 
-On computers that advertise `conversation_details`, a client can also read
-saved command and tool output, reported file diffs and stored images, and send
-an image with a message.
+Further capabilities are optional, and a computer lists those it serves in
+its [features](#features). On computers with `conversation_details`, a client
+can also read saved command and tool output, reported file diffs and stored
+images, and send an image with a message.
 
 ## Connecting
 
@@ -141,12 +142,51 @@ The client's first line names the API versions it speaks:
 The server chooses the newest version both speak:
 
 ```json
-{"type":"welcome","api":1,"server_version":"0.42.0","host":"workstation"}
+{"type":"welcome","api":1,"server_version":"0.42.0","host":"workstation","conversation_details":true,"features":["conversation_details"]}
 ```
 
 When they share none, the server answers with an `unsupported_api` error
 (without an `id`) whose message says which side to update, and exits. Anything
 other than `hello` first gets a `bad_request` error and the bridge exits.
+
+### Features
+
+`features` lists the optional capabilities this computer serves, as strings.
+Show a control only when the feature behind it is listed. Where the person
+would look for a missing one, say that it needs a newer cagents on that
+computer, by the name the person knows it by, rather than offering an action
+that fails.
+Decide by features, never by comparing `server_version`.
+
+| Feature | Capability |
+| --- | --- |
+| `conversation_details` | `conversation.output`, `conversation.diff`, `conversation.image` and `conversation.send_image`. |
+| `sidebar` | The `sessions` event's `projects`, and each session's `project_id`, `channel`, `worktree` and `waiting_for`. See [Sessions](#sessions). |
+| `typed_answers` | A request field's `choices_only`, which says whether a field with choices also takes a typed answer. |
+| `action_notes` | A request action's `note`, and `conversation.answer`'s `note`: a note to the agent sent with that action, such as why an approval is denied. |
+| `request_summaries` | Each waiting session's `request`: what it asks, in a line. See [Sessions](#sessions). |
+
+- An absent `features` means the computer predates the list and has no
+  feature beyond what `conversation_details` says.
+- The order means nothing, and a client ignores a feature it doesn't know.
+- A feature can span ops, parameters, fields, events and a changed rule for
+  an existing op, so `unknown_op` can't stand in for it.
+- A computer lists a feature only when it serves all of it in the negotiated
+  API version.
+- A feature's meaning never changes. A capability that must change in a way
+  an older client can't follow gets a new name, and the computer keeps
+  serving and listing the old one for as long as it speaks this API
+  version.
+- Per-session fields, such as `terminal_watchable`, still say whether one
+  session allows the action now. A feature says the computer can do it at
+  all.
+- `conversation_details: true` is also sent on its own, for apps installed
+  before `features`. It is true exactly when `features` lists
+  `conversation_details`. Later features are only in `features`.
+
+A change that adds a feature adds its name to `Feature` in
+`crates/mobile-api`, to the bridge's list once it serves all of it, to this
+table, and to the app's `Feature`, with a recorded welcome that lists it.
 
 ## Requests
 
@@ -205,7 +245,7 @@ Detail requests return one page in the request's `ok` reply.
 | `conversation.image` | `session`, `item`, `cursor` | Reads a stored image when the item has `available` set. |
 | `conversation.send_image` | `session`, `text`, `mode`, `name`, `png_base64` | Sends one PNG with a message when the conversation has `can_attach_image` set. |
 | `conversation.interrupt` | `session` | Stops the running turn. |
-| `conversation.answer` | `session`, `request`, `action`, `answers` | Answers a pending request. |
+| `conversation.answer` | `session`, `request`, `action`, `answers`, `note` | Answers a pending request. |
 
 The `conversation.load_earlier`, `send`, `interrupt` and `answer` ops need the
 conversation to be watched. Several conversations can be watched at once.
@@ -220,6 +260,11 @@ computer may or may not have acted on it.
 each field the person filled, `{"field":"…","values":["…"]}`. A field left out
 is answered with no values. Nothing is approved by default: the person
 approves only by choosing an action.
+
+With `action_notes`, an action whose `note` is true also takes an optional
+`note`, text the person writes to the agent, such as why they deny a command
+or what to do instead. A note with any other action is refused with
+`bad_request`.
 
 ## Events
 
@@ -262,6 +307,34 @@ or `automation`), the owning session's `owner_lineage`, and `run`, its run
 state. On a listed terminal agent, `terminal_watchable: true` advertises
 `terminal.watch`. The existing `watchable` field describes
 `conversation.watch`.
+
+On a computer with the `sidebar` feature, a session also says where it is: `project_id`, the project it works in;
+`channel`, the channel it is shown in; and `worktree`, the linked worktree
+it works in, by branch, or by directory name when no branch is checked out
+there (absent in the project's main checkout). A `waiting` session whose
+provider says what it waits for has `waiting_for`: `approval`, `question`
+or `plan`.
+
+On a computer with the `request_summaries` feature, a `waiting` chat
+session whose request the computer can put in a line has `request`, with
+its `kind` (`approval`, `question` or `consent`, as for a pending request)
+and `summary`: plain text without line breaks, at most 160 characters, cut
+with an ellipsis. It is the question asked, with `(+N more)` when there are
+others, the tool and what it acts on (`Bash: cargo test`,
+`Edit src/invoice.rs`), or a plan's first line. Show it where the person
+decides what to open first; the conversation's `requests` carry the whole
+request. A terminal agent has none.
+
+The event's `projects` lists the computer's open projects in the order its
+desktop sidebar does, each with an `id` (what sessions name in
+`project_id`), a `name` and its `channels`, in the sidebar's order. A
+channel has an `id` (what sessions name in `channel`), a `title`, empty
+until it is named, and the `worktree` it works in, named as a session's
+is. A session's channel can belong to a project other than its own when it
+was moved there. A computer with nothing open sends an empty list. One
+that couldn't read its projects for this snapshot leaves `projects` out, as
+a computer without `sidebar` does; show the sessions grouped by `project`
+then.
 
 A watch sends a complete snapshot first. Changes on the computer trigger
 fresh snapshots, and several changes may be reflected in one event. The
@@ -308,9 +381,15 @@ update it sent.
 Each request has a `kind` (`approval`, `question` or `consent`), a `title` and
 `description`, its `fields` and its `actions`.
 
+A field with `choices` takes one of them, or several when `multiple` is set.
+With `typed_answers`, a field whose `choices_only` is false also takes an
+answer the person types: one value in place of a choice, or one more value
+beside those chosen when `multiple` is set. Without the feature, offer only
+the choices. A field without choices takes typed text.
+
 ### Transcript details and images
 
-A Welcome with `conversation_details: true` advertises these operations.
+The `conversation_details` feature advertises these operations.
 The transcript keeps sending compact previews. Request detail when the person
 opens a row, using an item ID from the current watch. A diff's path must be
 one of the files in that item. It selects reported edits in transcript order,
@@ -345,8 +424,11 @@ For `conversation.send_image`, encode a non-animated PNG up to 512 KiB and
 up to 256 UTF-8 bytes, and `text` is up to 64 KiB of UTF-8 text or empty.
 The ordinary client line limit still applies. The image is stored on the
 conversation's computer and goes through the same send or queue as a desktop
-attachment. Use `conversation.send_image` so an older server refuses the
-whole request with `unknown_op`.
+attachment. The computer numbers the stored image and appends its reference,
+such as `[Image 12]`, to `text`, even an empty one, unless `text` already
+contains it, so the phone need not know the number. Use
+`conversation.send_image` so an older server refuses the whole request with
+`unknown_op`.
 
 ### Terminal screens
 
@@ -395,13 +477,15 @@ A client must therefore:
 
 - ignore fields it doesn't know (in kotlinx.serialization,
   `Json { ignoreUnknownKeys = true }`);
-- send only ops, parameters and values the server's `welcome` version
-  defines, or handle `unknown_op` and `bad_request` from an older server;
+- send only ops, parameters and values the server's `welcome` version and
+  features define, or handle `unknown_op` and `bad_request` from an older
+  server;
 - map an enum value it doesn't know to an unknown case rather than failing
   (an `Unknown` case with a custom serializer or `coerceInputValues`), and an
   item `kind` it doesn't know to a placeholder;
 - ignore events it doesn't know;
-- treat `unknown_op` as a feature this computer's cagents doesn't have yet.
+- treat `unknown_op` as a feature this computer's cagents doesn't have yet,
+  and tell the person to update cagents on that computer.
 
 `crates/mobile-api/fixtures/v1.jsonl` records an example of every message.
 `tests/shared_contracts/mobile_api_contract.rs` checks that each still decodes and says the

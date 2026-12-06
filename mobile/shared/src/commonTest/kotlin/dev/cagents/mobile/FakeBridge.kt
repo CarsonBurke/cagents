@@ -18,6 +18,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 import kotlin.test.assertEquals
+import kotlin.time.TimeMark
 
 /**
  * Stands in for SSH and `cagents daemon bridge --mobile`: each connection the
@@ -65,7 +66,12 @@ class FakeConnection {
     /** Simulates a socket write that can only be interrupted by closing the transport. */
     var stallPingWrite = false
 
+    /** When part of a line last moved, as the transport would see it; set by [trickle]. */
+    private var activity: TimeMark? = null
+
     val clientSide = object : LineChannel {
+        override val lastActivity: TimeMark? get() = activity
+
         override suspend fun readLine(): String? = toClient.receiveCatching().getOrNull()
         override suspend fun writeLine(line: String) {
             writing.withLock {
@@ -109,6 +115,11 @@ class FakeConnection {
 
     fun send(line: String) {
         toClient.trySend(line)
+    }
+
+    /** Part of a long line arrives, at [now], with nothing yet to read. */
+    fun trickle(now: TimeMark) {
+        activity = now
     }
 
     fun ok(request: JsonObject) = send("""{"type":"ok","id":${request.id}}""")

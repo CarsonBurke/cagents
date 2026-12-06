@@ -17,6 +17,12 @@
  *   /clear                 moves to a new conversation at once
  *   /exit, Ctrl+D          exits
  *
+ * Like an agent that delegates, each message also starts subagent
+ * conversations (FAKE_AGY_SUBAGENTS of them, 3 unless set) whose databases,
+ * with their -wal and -shm files, stay open read-write for the rest of the
+ * run, as agy keeps them. A subagent never takes a presence lock, so the lock
+ * alone tells which conversation the terminal is in.
+ *
  * Each message and an invented reply join the conversation as the ACP agent
  * saves it (acp/agy/sessions/ID.jsonl), so a native chat opened on it shows
  * them.
@@ -29,6 +35,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -96,12 +103,47 @@ static void new_id(char *id)
     id[strcspn(id, "\n")] = 0;
 }
 
-/* Moves to conversation `id`, holding its lock and keeping its database. */
 static void save(const char *kind, const char *text);
 
+/* agy's conversation IDs are lowercase UUIDs; anything else would reach the
+ * file paths below. */
+static int valid_id(const char *id)
+{
+    if (strlen(id) != 36)
+        return 0;
+    for (int i = 0; i < 36; i++) {
+        char c = id[i];
+        if (i == 8 || i == 13 || i == 18 || i == 23 ? c != '-'
+                                                     : !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+            return 0;
+    }
+    return 1;
+}
+
+/* Opens, and keeps open for the rest of the run, the database files of a new
+ * subagent conversation, which takes no presence lock. */
+static void start_subagent(void)
+{
+    char id[64], path[PATH_MAX];
+    new_id(id);
+    static const char *suffixes[] = {"", "-wal", "-shm"};
+    for (int i = 0; i < 3; i++) {
+        snprintf(path, sizeof path, "%s/conversations/%s.db%s", data, id, suffixes[i]);
+        if (open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600) < 0) {
+            perror("agy fixture: subagent conversation");
+            exit(1);
+        }
+    }
+}
+
+/* Moves to conversation `id`, holding its lock and keeping its database. */
 static void enter(const char *id)
 {
     char path[PATH_MAX];
+    if (!valid_id(id)) {
+        fprintf(stderr, "agy fixture: %s is not a conversation ID\n", id);
+        exit(2);
+    }
     if (presence >= 0)
         close(presence);
     snprintf(conversation, sizeof conversation, "%s", id);
@@ -197,6 +239,15 @@ int main(int argc, char **argv)
         return 127;
     }
     snprintf(data, sizeof data, "%s/.gemini/antigravity-cli", home);
+    const char *requested = getenv("FAKE_AGY_SUBAGENTS");
+    int subagents = requested && *requested ? atoi(requested) : 3;
+    /* agy's runtime lifts its open-file limit to the hard one, so hundreds of
+     * subagent conversations stay open as they do there. */
+    struct rlimit files;
+    if (!getrlimit(RLIMIT_NOFILE, &files)) {
+        files.rlim_cur = files.rlim_max;
+        setrlimit(RLIMIT_NOFILE, &files);
+    }
     for (int i = 1; i + 1 < argc; i++)
         if (!strcmp(argv[i], "--conversation") || !strcmp(argv[i], "--resume")
             || !strcmp(argv[i], "-r"))
@@ -227,6 +278,8 @@ int main(int argc, char **argv)
             enter(id);
         }
         save("user_message_chunk", line);
+        for (int i = 0; i < subagents; i++)
+            start_subagent();
         char reply[256];
         snprintf(reply, sizeof reply, "Fixture reply in conversation %.8s.", conversation);
         save("agent_message_chunk", reply);

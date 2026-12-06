@@ -1121,8 +1121,8 @@ pub fn recordable_shortcut_character(
 ///
 /// The pane's content sees such a chord before the workspace does: the
 /// focused editor takes it, and the workspace's action bound to the same
-/// chord, such as reopening a closed pane on primary+Shift+Z or choosing the
-/// chat's account on primary+A, runs only when nothing there took it
+/// chord, such as reopening a closed pane on primary+Shift+Z or one the user
+/// put on primary+A, runs only when nothing there took it
 /// ([`deferred_shortcut_taken`]). A terminal and a browser page are left out:
 /// each takes every key for its program, so the chord would never reach the
 /// workspace.

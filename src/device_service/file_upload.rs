@@ -1,0 +1,908 @@
+//! Files other than images that a device window sends from the computer
+//! displaying it.
+//!
+//! A local window attaches such a file by its path, and the provider reads it
+//! there. A device's provider can't read this computer's files, so the window
+//! sends a copy in parts of at most [`PART_BYTES`], each its own device
+//! operation on one connection, as [`super::image_upload`] sends an image.
+//! Unlike an image, the device writes each part to a private partial file as
+//! it arrives rather than holding the file in memory, and once the last part
+//! arrives and its digest matches, it moves the file into a folder of its
+//! own in its upload store and answers the attachment by that path.
+//!
+//! The store keeps every upload for [`RETENTION`], counted within a hard
+//! [`MAX_STORE_BYTES`] / [`MAX_STORED`] budget: a full store refuses a new
+//! file rather than removing one a draft may still name.
+use serde::{Deserialize, Serialize};
+
+/// The most file bytes one part carries, within the device's client frame.
+pub const PART_BYTES: usize = super::image_upload::PART_BYTES;
+
+/// The longest name the device keeps for a file, in bytes.
+pub const MAX_NAME_BYTES: usize = super::image_upload::MAX_NAME_BYTES;
+
+/// The largest file a device window sends, whatever its provider allows.
+pub const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// What the device's upload store holds at most, in bytes and files.
+pub const MAX_STORE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub const MAX_STORED: usize = 4096;
+
+/// How long the device keeps a file it was sent.
+pub const RETENTION: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 60 * 60);
+
+/// The largest file `provider` takes from a device window.
+pub fn limit(provider: crate::agent::Provider) -> u64 {
+    crate::chat::AttachmentRules::for_provider(provider)
+        .max_file_bytes
+        .map_or(MAX_FILE_BYTES, |limit| limit.min(MAX_FILE_BYTES))
+}
+
+/// Why a file is larger than `provider` takes from a device window.
+pub fn too_large(provider: crate::agent::Provider, name: &str) -> String {
+    format!(
+        "{name} is larger than the {} MiB this conversation can be sent.",
+        limit(provider) / (1024 * 1024)
+    )
+}
+
+/// One part of a file on its way to the device.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FilePart {
+    /// Names this transfer among the device's uploads; a fresh one per file.
+    pub upload: uuid::Uuid,
+    /// Whose size rule the file is staged under.
+    pub provider: crate::agent::Provider,
+    /// What the file was called on the computer sending it.
+    pub name: String,
+    /// The whole file's length and lowercase SHA-256 digest.
+    pub total: u64,
+    pub sha256: String,
+    /// Where these bytes start in the file.
+    pub offset: u64,
+    pub bytes: Vec<u8>,
+}
+
+/// The name the device stores a file under: the last component of what it
+/// was called, if that is a usable file name, and `attachment` otherwise.
+#[cfg(feature = "host")]
+fn stored_name(name: &str) -> String {
+    let leaf = name.rsplit('/').next().unwrap_or_default();
+    if leaf.is_empty()
+        || leaf == "."
+        || leaf == ".."
+        || leaf.len() > MAX_NAME_BYTES
+        || leaf.chars().any(char::is_control)
+    {
+        "attachment".into()
+    } else {
+        leaf.into()
+    }
+}
+
+#[cfg(feature = "host")]
+pub use receive::{expire_idle, forget_connection, receive};
+
+#[cfg(feature = "host")]
+mod receive {
+    use super::{FilePart, MAX_STORE_BYTES, MAX_STORED, PART_BYTES, RETENTION};
+    use crate::fs_safety::{self, Root};
+    use sha2::Digest;
+    use std::{
+        collections::HashMap,
+        ffi::{OsStr, OsString},
+        fs::File,
+        io::Write,
+        os::unix::fs::MetadataExt,
+        path::{Path, PathBuf},
+        sync::{Mutex, PoisonError},
+        time::{Duration, Instant, SystemTime},
+    };
+
+    /// Files the device receives at once, from every window sending to it.
+    const MAX_UPLOADS: usize = 4;
+    /// An upload whose next part has not come by then was abandoned; see
+    /// [`super::super::image_upload`].
+    pub(super) const IDLE: Duration =
+        crate::control::DEVICE_OPERATION_DEADLINE.saturating_add(Duration::from_secs(30));
+    const STORE_DIRECTORY: &str = "chat-file-uploads";
+    const PARTIAL: &str = ".partial";
+
+    const INTERRUPTED: &str = "The file transfer was interrupted. Attach the file again.";
+    fn full(store: &Path) -> String {
+        format!(
+            "The device's store of files sent to it is full (2 GiB or 4096 files). Files are kept \
+             for 30 days; remove some from {} on the device, or wait, then attach this one again.",
+            store.display()
+        )
+    }
+
+    /// The device's upload store, private to its account.
+    pub(super) struct Store {
+        root: Root,
+        partial: Root,
+    }
+
+    impl Store {
+        fn open() -> Result<Self, String> {
+            let path = crate::instance::project_dirs()
+                .ok_or("This device has no application data folder for files sent to it.")?
+                .data_dir()
+                .join(STORE_DIRECTORY);
+            Self::at(&path)
+        }
+
+        pub(super) fn at(path: &Path) -> Result<Self, String> {
+            crate::secure_file::prepare_private_directory(path).map_err(storage_error)?;
+            crate::secure_file::reject_symlink_components(path).map_err(storage_error)?;
+            crate::secure_file::validate_owned_directory(path).map_err(storage_error)?;
+            let root = Root::open(path).map_err(storage_error)?;
+            if root.metadata().map_err(storage_error)?.mode() & 0o077 != 0 {
+                return Err("The device's store of files sent to it isn't private.".into());
+            }
+            let partial = fs_safety::create_directories_beneath(&root, Path::new(PARTIAL), 0o700)
+                .map_err(storage_error)?;
+            Ok(Self { root, partial })
+        }
+
+        /// Removes what has outlived [`RETENTION`], and partial files left
+        /// by a daemon that stopped mid-transfer, then answers what the store
+        /// holds. A partial file still being written was written within
+        /// [`IDLE`], or its upload has expired.
+        fn sweep(&self, now: SystemTime) -> Result<(u64, usize), String> {
+            let older = |modified: i64, age: Duration| {
+                let modified = SystemTime::UNIX_EPOCH
+                    + Duration::from_secs(u64::try_from(modified).unwrap_or_default());
+                now.duration_since(modified).unwrap_or_default() >= age
+            };
+            for name in self.entries(&self.partial)? {
+                if let Ok(metadata) = fs_safety::metadata_beneath(&self.partial, Path::new(&name))
+                    && older(metadata.mtime(), IDLE * 2)
+                {
+                    let _ = fs_safety::unlink_within(&self.partial, &name);
+                }
+            }
+            let (mut bytes, mut files) = (0u64, 0usize);
+            for name in self.entries(&self.root)? {
+                if name == PARTIAL || uuid::Uuid::try_parse(&name.to_string_lossy()).is_err() {
+                    continue;
+                }
+                let Ok(folder) = fs_safety::open_directory_beneath(&self.root, Path::new(&name))
+                else {
+                    continue;
+                };
+                let held = self.entries(&folder)?;
+                let modified = folder.metadata().map_err(storage_error)?.mtime();
+                if older(modified, RETENTION) {
+                    for leaf in &held {
+                        let _ = fs_safety::unlink_within(&folder, leaf);
+                    }
+                    let _ = fs_safety::remove_directory_within(&self.root, &name);
+                    continue;
+                }
+                for leaf in &held {
+                    if let Ok(metadata) = fs_safety::metadata_beneath(&folder, Path::new(leaf)) {
+                        bytes = bytes.saturating_add(metadata.len());
+                    }
+                }
+                files += 1;
+            }
+            Ok((bytes, files))
+        }
+
+        fn entries(&self, directory: &Root) -> Result<Vec<OsString>, String> {
+            fs_safety::directory_entries_beneath(directory, Path::new(""), MAX_STORED * 2)
+                .map_err(storage_error)
+        }
+
+        /// Moves a whole, synced partial file into its own folder, named as
+        /// it was sent, and answers its path.
+        fn keep(
+            &self,
+            temporary: &OsStr,
+            upload: uuid::Uuid,
+            name: &str,
+        ) -> Result<PathBuf, String> {
+            let folder = upload.simple().to_string();
+            let directory =
+                fs_safety::create_directories_beneath(&self.root, Path::new(&folder), 0o700)
+                    .map_err(storage_error)?;
+            if let Err(error) = fs_safety::rename_new_between(
+                &self.partial,
+                temporary,
+                &directory,
+                OsStr::new(name),
+            ) {
+                let _ = fs_safety::remove_directory_within(&self.root, OsStr::new(&folder));
+                return Err(storage_error(error));
+            }
+            fs_safety::sync_directory(&directory).map_err(storage_error)?;
+            fs_safety::sync_directory(&self.partial).map_err(storage_error)?;
+            Ok(self.root.path().join(folder).join(name))
+        }
+    }
+
+    fn storage_error(error: impl std::fmt::Display) -> String {
+        format!("The device couldn't store the file it was sent: {error}")
+    }
+
+    struct Upload {
+        provider: crate::agent::Provider,
+        name: String,
+        total: u64,
+        sha256: String,
+        hasher: sha2::Sha256,
+        file: File,
+        /// The partial file's name in the store's partial folder, removed
+        /// with the upload unless it was kept.
+        temporary: Option<OsString>,
+        store: std::sync::Arc<Store>,
+        written: u64,
+        touched: Instant,
+    }
+
+    impl Drop for Upload {
+        fn drop(&mut self) {
+            if let Some(temporary) = self.temporary.take() {
+                let _ = fs_safety::unlink_within(&self.store.partial, &temporary);
+            }
+        }
+    }
+
+    /// A transfer is its connection's: another connection can't continue it,
+    /// and it ends with that connection.
+    type Key = (u64, uuid::Uuid);
+
+    #[derive(Default)]
+    pub(super) struct Uploads {
+        held: HashMap<Key, Upload>,
+        /// Uploads a part is being written to outside the lock, and their
+        /// whole sizes, which the store's budget reserves.
+        busy: HashMap<Key, u64>,
+    }
+
+    static UPLOADS: Mutex<Option<Uploads>> = Mutex::new(None);
+    static STORE: Mutex<Option<std::sync::Arc<Store>>> = Mutex::new(None);
+
+    #[cfg(test)]
+    thread_local! {
+        pub(super) static TEST_STORE: std::cell::RefCell<Option<PathBuf>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    fn store() -> Result<std::sync::Arc<Store>, String> {
+        #[cfg(test)]
+        if let Some(path) = TEST_STORE.with(|path| path.borrow().clone()) {
+            return Store::at(&path).map(std::sync::Arc::new);
+        }
+        let mut store = STORE.lock().unwrap_or_else(PoisonError::into_inner);
+        // Someone may have removed the folder to make room; open it afresh
+        // rather than failing every later upload until the daemon restarts.
+        if let Some(held) = store.as_ref()
+            && held
+                .partial
+                .metadata()
+                .is_ok_and(|metadata| metadata.nlink() > 0)
+            && held
+                .root
+                .metadata()
+                .is_ok_and(|metadata| metadata.nlink() > 0)
+        {
+            return Ok(held.clone());
+        }
+        let opened = std::sync::Arc::new(Store::open()?);
+        *store = Some(opened.clone());
+        Ok(opened)
+    }
+
+    fn malformed(part: &FilePart) -> bool {
+        let end = part.offset.checked_add(part.bytes.len() as u64);
+        part.bytes.is_empty()
+            || part.bytes.len() > PART_BYTES
+            || end.is_none_or(|end| end > part.total)
+            || part.name.len() > super::MAX_NAME_BYTES
+            || part.sha256.len() != 64
+            || !part
+                .sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    }
+
+    /// Takes one part sent on `connection`, and keeps the file once it is
+    /// whole.
+    pub fn receive(
+        connection: u64,
+        part: FilePart,
+    ) -> Result<crate::device_service::Reply, String> {
+        let key = (connection, part.upload);
+        let limit = super::limit(part.provider);
+        if part.total == 0 || part.total > limit {
+            discard(key);
+            return Err(super::too_large(
+                part.provider,
+                &super::stored_name(&part.name),
+            ));
+        }
+        if malformed(&part) {
+            discard(key);
+            return Err(
+                "The device couldn't read the file it was sent. Attach the file again.".into(),
+            );
+        }
+        let mut upload = if part.offset == 0 {
+            discard(key);
+            begin(key, &part)?
+        } else {
+            take(key).ok_or(INTERRUPTED)?
+        };
+        if upload.provider != part.provider
+            || upload.name != part.name
+            || upload.total != part.total
+            || upload.sha256 != part.sha256
+            || upload.written != part.offset
+        {
+            release(key);
+            return Err(INTERRUPTED.into());
+        }
+        // Written outside the lock, so other uploads go on meanwhile.
+        let written = upload.file.write_all(&part.bytes).map_err(storage_error);
+        if let Err(error) = written {
+            release(key);
+            return Err(error);
+        }
+        upload.hasher.update(&part.bytes);
+        upload.written += part.bytes.len() as u64;
+        upload.touched = Instant::now();
+        if upload.written < upload.total {
+            let received = upload.written;
+            restore(key, upload);
+            if received == part.bytes.len() as u64 {
+                // Later parts only move an existing deadline forward.
+                crate::daemon::wake();
+            }
+            return Ok(crate::device_service::Reply::FileStaging {
+                received,
+                attachment: None,
+            });
+        }
+        // The whole file stays reserved until it is in the store.
+        let kept = finish(upload);
+        release(key);
+        kept.map(|path| crate::device_service::Reply::FileStaging {
+            received: part.total,
+            attachment: Some(crate::chat::Attachment::file(path)),
+        })
+    }
+
+    /// Starts an upload: checks the store has room for the whole file, and
+    /// opens its partial file.
+    fn begin(key: Key, part: &FilePart) -> Result<Upload, String> {
+        let store = store()?;
+        // Walking the store happens before taking the lock, so other uploads'
+        // parts don't wait on it. An upload keeps its reservation until its
+        // file is in the store, so one finishing meanwhile is still counted.
+        let (bytes, files) = store.sweep(SystemTime::now())?;
+        let mut uploads = UPLOADS.lock().unwrap_or_else(PoisonError::into_inner);
+        let uploads = uploads.get_or_insert_with(Uploads::default);
+        if uploads.held.len() + uploads.busy.len() >= MAX_UPLOADS {
+            return Err("The device is already receiving other files. Wait for them to finish, then attach this one again.".into());
+        }
+        let reserved = uploads
+            .held
+            .values()
+            .map(|upload| upload.total)
+            .chain(uploads.busy.values().copied())
+            .fold(0, u64::saturating_add);
+        if files + uploads.held.len() + uploads.busy.len() >= MAX_STORED
+            || bytes.saturating_add(reserved).saturating_add(part.total) > MAX_STORE_BYTES
+        {
+            return Err(full(store.root.path()));
+        }
+        let (file, temporary) =
+            fs_safety::create_temporary_in(&store.partial, 0o600).map_err(storage_error)?;
+        uploads.busy.insert(key, part.total);
+        Ok(Upload {
+            provider: part.provider,
+            name: part.name.clone(),
+            total: part.total,
+            sha256: part.sha256.clone(),
+            hasher: sha2::Sha256::new(),
+            file,
+            temporary: Some(temporary),
+            store,
+            written: 0,
+            touched: Instant::now(),
+        })
+    }
+
+    /// Ends whatever this transfer held, removing its partial file.
+    fn discard(key: Key) {
+        let mut uploads = UPLOADS.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(uploads) = uploads.as_mut() {
+            uploads.busy.remove(&key);
+            drop(uploads.held.remove(&key));
+        }
+    }
+
+    /// Takes an upload out of the lock while a part is written to it.
+    fn take(key: Key) -> Option<Upload> {
+        let mut uploads = UPLOADS.lock().unwrap_or_else(PoisonError::into_inner);
+        let uploads = uploads.as_mut()?;
+        let upload = uploads.held.remove(&key)?;
+        uploads.busy.insert(key, upload.total);
+        Some(upload)
+    }
+
+    fn restore(key: Key, upload: Upload) {
+        let mut uploads = UPLOADS.lock().unwrap_or_else(PoisonError::into_inner);
+        let uploads = uploads.get_or_insert_with(Uploads::default);
+        uploads.busy.remove(&key);
+        uploads.held.insert(key, upload);
+    }
+
+    fn release(key: Key) {
+        if let Some(uploads) = UPLOADS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            uploads.busy.remove(&key);
+        }
+    }
+
+    /// Keeps a whole file whose bytes match the digest it was sent with.
+    fn finish(mut upload: Upload) -> Result<PathBuf, String> {
+        let digest = format!("{:x}", std::mem::take(&mut upload.hasher).finalize());
+        if digest != upload.sha256 {
+            return Err("The file changed on its way to the device. Attach the file again.".into());
+        }
+        upload.file.sync_all().map_err(storage_error)?;
+        let temporary = upload.temporary.clone().ok_or(INTERRUPTED)?;
+        let path = upload.store.keep(
+            &temporary,
+            uuid::Uuid::new_v4(),
+            &super::stored_name(&upload.name),
+        )?;
+        upload.temporary = None;
+        Ok(path)
+    }
+
+    /// Releases abandoned uploads and returns the next deadline, if any.
+    pub fn expire_idle(now: Instant) -> Option<Instant> {
+        let mut uploads = UPLOADS.lock().unwrap_or_else(PoisonError::into_inner);
+        let uploads = uploads.as_mut()?;
+        uploads
+            .held
+            .retain(|_, upload| now.saturating_duration_since(upload.touched) < IDLE);
+        uploads
+            .held
+            .values()
+            .map(|upload| upload.touched + IDLE)
+            .min()
+    }
+
+    /// Drops what an ended connection was sending.
+    pub fn forget_connection(connection: u64) {
+        if let Some(uploads) = UPLOADS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            uploads.held.retain(|(owner, _), _| *owner != connection);
+        }
+    }
+}
+
+/// Why a file did not reach the device, in words for the person sending it.
+#[cfg(any(feature = "ui", all(test, feature = "host")))]
+pub use super::image_upload::SendError;
+
+/// Sends the file at `path` on this computer to the selected device in parts,
+/// and answers the attachment the device kept. `sent` hears how many bytes
+/// the device holds after each part, and stops the transfer by returning an
+/// error, as `active` does between reads.
+#[cfg(feature = "ui")]
+pub fn send(
+    path: &std::path::Path,
+    provider: crate::agent::Provider,
+    sent: impl FnMut(u64) -> Result<(), String>,
+    active: &dyn Fn() -> Result<(), String>,
+) -> Result<crate::chat::Attachment, SendError> {
+    let device = crate::device::selected().map_or("the device", |device| device.name.as_str());
+    let mut source = Source::open(path, provider, active)?;
+    let mut client = crate::device_service::connect_described(
+        crate::agent_execution::Authority::from_environment(),
+        crate::control::daemon_autostart_disabled(),
+        || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
+        crate::device_service::ready_client,
+        super::image_upload::failure,
+    )
+    .map_err(|error| failure_message(error, device))?;
+    send_with(&mut source, provider, device, sent, active, |operation| {
+        client
+            .device_operation(operation)
+            .map_err(super::image_upload::failure)
+    })
+}
+
+/// A file on this computer, opened once and read twice: for its digest, then
+/// for its parts. A file changed in between fails the device's digest check.
+#[cfg(any(feature = "ui", all(test, feature = "host")))]
+pub(super) struct Source {
+    file: std::fs::File,
+    name: String,
+    total: u64,
+    sha256: String,
+}
+
+#[cfg(any(feature = "ui", all(test, feature = "host")))]
+impl Source {
+    pub(super) fn open(
+        path: &std::path::Path,
+        provider: crate::agent::Provider,
+        active: &dyn Fn() -> Result<(), String>,
+    ) -> Result<Self, SendError> {
+        use sha2::Digest;
+        use std::{io::Read, os::unix::fs::OpenOptionsExt};
+        let name = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        let cannot = |error: std::io::Error| {
+            SendError::Failed(format!("Cannot read {}: {error}", path.display()))
+        };
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)
+            .map_err(cannot)?;
+        let metadata = file.metadata().map_err(cannot)?;
+        if !metadata.is_file() {
+            return Err(SendError::Refused(format!(
+                "{name} isn't a regular file, so it can't be sent to another computer."
+            )));
+        }
+        let total = metadata.len();
+        if total == 0 {
+            return Err(SendError::Refused(format!("{name} is empty.")));
+        }
+        if total > limit(provider) {
+            return Err(SendError::Refused(too_large(provider, &name)));
+        }
+        let mut hasher = sha2::Sha256::new();
+        let mut buffer = vec![0; PART_BYTES];
+        let mut read = 0u64;
+        loop {
+            active().map_err(SendError::Refused)?;
+            let count = file.read(&mut buffer).map_err(cannot)?;
+            if count == 0 {
+                break;
+            }
+            read += count as u64;
+            hasher.update(&buffer[..count]);
+        }
+        if read != total {
+            return Err(SendError::Refused(format!(
+                "{name} changed while it was read. Attach it again."
+            )));
+        }
+        std::io::Seek::rewind(&mut file).map_err(cannot)?;
+        Ok(Self {
+            file,
+            name,
+            total,
+            sha256: format!("{:x}", hasher.finalize()),
+        })
+    }
+}
+
+#[cfg(any(feature = "ui", all(test, feature = "host")))]
+pub(super) fn send_with(
+    source: &mut Source,
+    provider: crate::agent::Provider,
+    device: &str,
+    mut sent: impl FnMut(u64) -> Result<(), String>,
+    active: &dyn Fn() -> Result<(), String>,
+    mut request: impl FnMut(
+        crate::device_service::Operation,
+    ) -> Result<crate::device_service::Reply, crate::device_service::Failure>,
+) -> Result<crate::chat::Attachment, SendError> {
+    use std::io::Read;
+    let name = super::image_upload::within(&source.name, MAX_NAME_BYTES).to_owned();
+    let upload = uuid::Uuid::new_v4();
+    let lost = || {
+        SendError::Failed(format!(
+            "{device} didn't keep the file it was sent. Attach the file again."
+        ))
+    };
+    let mut offset = 0u64;
+    let mut buffer = vec![0; PART_BYTES];
+    while offset < source.total {
+        active().map_err(SendError::Refused)?;
+        let want = (source.total - offset).min(PART_BYTES as u64) as usize;
+        source.file.read_exact(&mut buffer[..want]).map_err(|_| {
+            SendError::Refused(format!(
+                "{} changed while it was sent. Attach it again.",
+                source.name
+            ))
+        })?;
+        let part = FilePart {
+            upload,
+            provider,
+            name: name.clone(),
+            total: source.total,
+            sha256: source.sha256.clone(),
+            offset,
+            bytes: buffer[..want].to_vec(),
+        };
+        offset += want as u64;
+        let reply = request(crate::device_service::Operation::StageFilePart(part))
+            .map_err(|failure| failure_message(failure, device))?;
+        let crate::device_service::Reply::FileStaging {
+            received,
+            attachment,
+        } = reply
+        else {
+            return Err(SendError::Failed(format!(
+                "{device} answered the file transfer with something else. Attach the file again."
+            )));
+        };
+        if received != offset {
+            return Err(SendError::Failed(format!(
+                "{device} lost part of the file. Attach the file again."
+            )));
+        }
+        sent(received).map_err(SendError::Refused)?;
+        if let Some(attachment) = attachment {
+            if offset != source.total || attachment.reference.is_some() {
+                return Err(lost());
+            }
+            return Ok(attachment);
+        }
+    }
+    Err(lost())
+}
+
+#[cfg(any(feature = "ui", all(test, feature = "host")))]
+fn failure_message(failure: crate::device_service::Failure, device: &str) -> SendError {
+    use crate::device_service::Failure;
+    match failure {
+        Failure::Refused(message) => SendError::Refused(message),
+        Failure::Incompatible(actual) if actual < crate::terminal::ipc::PROTOCOL_VERSION => {
+            SendError::Refused(format!(
+                "{device} runs an older version of cagents that can't receive files from this window. Update it from the device banner, or run `cagents device update {device}`, then attach the file again."
+            ))
+        }
+        Failure::Incompatible(_) => SendError::Refused(format!(
+            "{device} runs a newer version of cagents than this computer. Update cagents here, then attach the file again."
+        )),
+        Failure::Failed(error) => {
+            SendError::Failed(format!("Couldn't send the file to {device}: {error}"))
+        }
+    }
+}
+
+#[cfg(all(test, feature = "host"))]
+mod tests {
+    use super::{receive::*, *};
+    use crate::{agent::Provider, device_service::Reply};
+
+    fn digest(bytes: &[u8]) -> String {
+        use sha2::Digest;
+        format!("{:x}", sha2::Sha256::digest(bytes))
+    }
+
+    fn parts(bytes: &[u8], name: &str, provider: Provider) -> Vec<FilePart> {
+        let upload = uuid::Uuid::new_v4();
+        let mut offset = 0;
+        bytes
+            .chunks(PART_BYTES)
+            .map(|chunk| {
+                let part = FilePart {
+                    upload,
+                    provider,
+                    name: name.into(),
+                    total: bytes.len() as u64,
+                    sha256: digest(bytes),
+                    offset,
+                    bytes: chunk.to_vec(),
+                };
+                offset += chunk.len() as u64;
+                part
+            })
+            .collect()
+    }
+
+    fn with_store<T>(test: impl FnOnce(&std::path::Path) -> T) -> T {
+        let directory = tempfile::tempdir().unwrap();
+        let store = directory.path().join("uploads");
+        TEST_STORE.with(|path| *path.borrow_mut() = Some(store.clone()));
+        let result = test(&store);
+        TEST_STORE.with(|path| *path.borrow_mut() = None);
+        result
+    }
+
+    fn partials(store: &std::path::Path) -> usize {
+        std::fs::read_dir(store.join(".partial")).unwrap().count()
+    }
+
+    #[test]
+    fn a_file_arrives_whole_across_parts_in_a_folder_of_its_own() {
+        with_store(|store| {
+            let bytes: Vec<u8> = (0..PART_BYTES * 2 + 17).map(|n| (n % 251) as u8).collect();
+            let connection = 9_001;
+            let mut answers = Vec::new();
+            for part in parts(&bytes, "logs/build output.txt", Provider::Omp) {
+                answers.push(receive(connection, part).unwrap());
+            }
+            let Some(Reply::FileStaging {
+                received,
+                attachment: Some(attachment),
+            }) = answers.pop()
+            else {
+                panic!("the last part keeps the file");
+            };
+            assert_eq!(received, bytes.len() as u64);
+            assert_eq!(
+                answers,
+                [1, 2].map(|n| Reply::FileStaging {
+                    received: (PART_BYTES * n) as u64,
+                    attachment: None,
+                })
+            );
+            assert!(attachment.reference.is_none());
+            assert!(attachment.path.starts_with(store));
+            assert_eq!(attachment.path.file_name().unwrap(), "build output.txt");
+            assert_eq!(std::fs::read(&attachment.path).unwrap(), bytes);
+            assert_eq!(partials(store), 0);
+        });
+    }
+
+    #[test]
+    fn a_digest_mismatch_or_a_lost_part_keeps_nothing() {
+        with_store(|store| {
+            let bytes = vec![3u8; PART_BYTES + 5];
+            let mut sent = parts(&bytes, "a.bin", Provider::Omp);
+            for part in &mut sent {
+                part.sha256 = digest(b"other");
+            }
+            receive(9_002, sent[0].clone()).unwrap();
+            let error = receive(9_002, sent[1].clone()).unwrap_err();
+            assert!(error.contains("changed on its way"), "{error}");
+            let sent = parts(&bytes, "a.bin", Provider::Omp);
+            let error = receive(9_002, sent[1].clone()).unwrap_err();
+            assert!(error.contains("interrupted"), "{error}");
+            assert_eq!(partials(store), 0);
+            assert_eq!(
+                std::fs::read_dir(store).unwrap().count(),
+                1,
+                "only the partial folder"
+            );
+        });
+    }
+
+    #[test]
+    fn an_ended_connection_removes_its_partial_file() {
+        with_store(|store| {
+            let bytes = vec![1u8; PART_BYTES + 1];
+            receive(9_003, parts(&bytes, "a.bin", Provider::Omp).remove(0)).unwrap();
+            assert_eq!(partials(store), 1);
+            forget_connection(9_003);
+            assert_eq!(partials(store), 0);
+        });
+    }
+
+    #[test]
+    fn a_file_over_the_providers_limit_is_refused_before_any_byte_is_kept() {
+        with_store(|store| {
+            let mut part = parts(b"x", "big.pdf", Provider::Claude).remove(0);
+            part.total = limit(Provider::Claude) + 1;
+            let error = receive(9_004, part).unwrap_err();
+            assert!(
+                error.contains("big.pdf is larger than the 20 MiB"),
+                "{error}"
+            );
+            assert!(!store.join(".partial").exists() || partials(store) == 0);
+        });
+    }
+
+    fn age(path: &std::path::Path, by: std::time::Duration) {
+        std::fs::File::open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - by)
+            .unwrap();
+    }
+
+    fn keep_one(connection: u64, name: &str) -> std::path::PathBuf {
+        let mut answer = None;
+        for part in parts(b"kept", name, Provider::Omp) {
+            answer = Some(receive(connection, part).unwrap());
+        }
+        let Some(Reply::FileStaging {
+            attachment: Some(attachment),
+            ..
+        }) = answer
+        else {
+            panic!("a one-part file is kept at once");
+        };
+        attachment.path
+    }
+
+    #[test]
+    fn a_new_upload_clears_expired_files_and_abandoned_partials() {
+        with_store(|store| {
+            let old = keep_one(9_005, "old.txt");
+            let folder = old.parent().unwrap().to_owned();
+            age(&folder, RETENTION + std::time::Duration::from_secs(60));
+            let fresh = keep_one(9_005, "fresh.txt");
+            let abandoned = store.join(".partial").join("abandoned");
+            std::fs::write(&abandoned, b"half").unwrap();
+            age(&abandoned, IDLE * 2 + std::time::Duration::from_secs(60));
+
+            keep_one(9_005, "next.txt");
+            assert!(!folder.exists(), "a folder past retention goes");
+            assert!(fresh.exists(), "a recent one stays");
+            assert!(!abandoned.exists(), "an abandoned partial file goes");
+        });
+    }
+
+    #[test]
+    fn a_full_store_refuses_a_file_and_says_where_it_is() {
+        with_store(|store| {
+            keep_one(9_006, "first.txt");
+            for _ in 1..MAX_STORED {
+                std::fs::create_dir(store.join(uuid::Uuid::new_v4().simple().to_string())).unwrap();
+            }
+            let error = receive(
+                9_006,
+                parts(b"one more", "more.txt", Provider::Omp).remove(0),
+            )
+            .unwrap_err();
+            assert!(error.contains("is full"), "{error}");
+            assert!(error.contains(&store.display().to_string()), "{error}");
+            assert_eq!(partials(store), 0);
+        });
+    }
+
+    #[test]
+    fn stored_names_are_one_usable_component() {
+        assert_eq!(stored_name("../../etc/passwd"), "passwd");
+        assert_eq!(stored_name("notes.md"), "notes.md");
+        assert_eq!(stored_name(".."), "attachment");
+        assert_eq!(stored_name("a/"), "attachment");
+        assert_eq!(stored_name("bad\nname"), "attachment");
+    }
+
+    #[test]
+    fn sending_reads_a_local_file_in_parts_and_takes_the_devices_attachment() {
+        with_store(|_| {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("report.csv");
+            let bytes: Vec<u8> = (0..PART_BYTES + 99).map(|n| (n % 13) as u8).collect();
+            std::fs::write(&path, &bytes).unwrap();
+            let active = || Ok(());
+            let mut source = Source::open(&path, Provider::Omp, &active).unwrap();
+            let mut progress = Vec::new();
+            let attachment = send_with(
+                &mut source,
+                Provider::Omp,
+                "build-server",
+                |received| {
+                    progress.push(received);
+                    Ok(())
+                },
+                &active,
+                |operation| {
+                    let crate::device_service::Operation::StageFilePart(part) = operation else {
+                        panic!("file parts only");
+                    };
+                    receive(9_005, part).map_err(crate::device_service::Failure::Refused)
+                },
+            )
+            .unwrap();
+            assert_eq!(progress, [PART_BYTES as u64, bytes.len() as u64]);
+            assert_eq!(std::fs::read(&attachment.path).unwrap(), bytes);
+        });
+    }
+}

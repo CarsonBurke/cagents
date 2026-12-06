@@ -6,7 +6,7 @@
 //! names each daemon variant: a new one fails to compile here until someone
 //! decides how a phone sees it.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, path::Path};
 
 use cagents_mobile_api as api;
 
@@ -16,6 +16,7 @@ use cagents::{
     chat,
     model::AgentId,
     notifications,
+    workspace_model::{self, NavigationItem, WorkspaceModel},
 };
 
 /// Tool output is clipped to its last this many bytes: the end of a build or
@@ -26,9 +27,85 @@ const INPUT_HEAD_BYTES: usize = 2 * 1024;
 /// A delivered report is often the point of a conversation, so it keeps more.
 const DELIVERY_HEAD_BYTES: usize = 32 * 1024;
 
+/// Names a linked worktree, given its project's repository and the
+/// checkout's path, by its branch or else its directory. Reading the branch
+/// touches Git's files, so the overview passes one that reads each checkout
+/// once per snapshot, and tests pass their own.
+pub type NameWorktree<'a> = dyn FnMut(&Path, &Path) -> String + 'a;
+
+/// How a phone names a checkout: absent for the project's main checkout.
+fn worktree(repository: &Path, checkout: &Path, name: &mut NameWorktree<'_>) -> Option<String> {
+    (!workspace_model::main_checkout_location(repository, checkout))
+        .then(|| name(repository, checkout))
+}
+
+/// A linked worktree's branch, or its directory's name when no branch is
+/// checked out there, as the desktop sidebar labels it.
+pub fn worktree_name(repository: &Path, checkout: &Path) -> String {
+    workspace_model::checkout_branch(repository, checkout).unwrap_or_else(|| {
+        checkout.file_name().map_or_else(
+            || path_text(checkout),
+            |name| name.to_string_lossy().into_owned(),
+        )
+    })
+}
+
+/// The open projects and their channels in the order the desktop sidebar
+/// lists them: the shared project order, then each project's saved
+/// navigation order, with channels it doesn't hold yet first, newest first.
+pub fn projects(model: &WorkspaceModel, name: &mut NameWorktree<'_>) -> Vec<api::Project> {
+    model
+        .projects_in_order()
+        .into_iter()
+        .filter(|project| !model.closed_projects.contains(&project.repository))
+        .map(|project| {
+            let mut newest_first = model
+                .channels
+                .iter()
+                .filter(|channel| channel.repository == project.repository)
+                .collect::<Vec<_>>();
+            newest_first.sort_by_key(|channel| std::cmp::Reverse(channel.ordinal));
+            let mut order = model
+                .navigation_orders
+                .iter()
+                .find(|order| order.repository == project.repository)
+                .map(|order| order.items.clone())
+                .unwrap_or_default();
+            let fallback = newest_first
+                .iter()
+                .map(|channel| NavigationItem::Channel(channel.id))
+                .collect::<Vec<_>>();
+            workspace_model::merge_navigation_fallback(&mut order, &fallback);
+            let channels = order
+                .iter()
+                .filter_map(|item| match item {
+                    NavigationItem::Channel(id) => {
+                        newest_first.iter().find(|channel| channel.id == *id)
+                    }
+                    NavigationItem::Worktree(_) => None,
+                })
+                .map(|channel| api::Channel {
+                    id: channel.id.to_string(),
+                    title: channel.title.clone(),
+                    worktree: channel
+                        .checkout
+                        .as_deref()
+                        .and_then(|checkout| worktree(&project.repository, checkout, name)),
+                })
+                .collect();
+            api::Project {
+                id: path_text(&project.repository),
+                name: project.name.clone(),
+                channels,
+            }
+        })
+        .collect()
+}
+
 pub fn session(
     member: &directory::Member,
     agent_labels: &HashMap<AgentId, String>,
+    name: &mut NameWorktree<'_>,
 ) -> api::Session {
     let entry = &member.session;
     api::Session {
@@ -47,8 +124,24 @@ pub fn session(
             .or(entry.title.as_ref())
             .cloned(),
         project: entry.project_name.clone(),
+        project_id: entry.project.as_deref().map(path_text),
+        channel: entry.channel.map(|channel| channel.to_string()),
+        worktree: entry
+            .project
+            .as_deref()
+            .zip(entry.worktree.as_deref())
+            .and_then(|(repository, checkout)| worktree(repository, checkout, name)),
         directory: entry.directory.as_ref().map(|path| path_text(path)),
         activity: activity(entry.state),
+        waiting_for: waiting_for(entry.state),
+        request: member
+            .request
+            .as_ref()
+            .filter(|_| activity(entry.state) == api::Activity::Waiting && !member.exited)
+            .map(|request| api::RequestSummary {
+                kind: request_kind(request.kind),
+                summary: request.summary.clone(),
+            }),
         exited: member.exited,
         failure: member.failure.clone(),
         active_at: member.active_at,
@@ -105,6 +198,18 @@ pub fn activity(state: ActivityState) -> api::Activity {
         | ActivityState::Approval
         | ActivityState::Question
         | ActivityState::Plan => api::Activity::Waiting,
+    }
+}
+
+fn waiting_for(state: ActivityState) -> Option<api::WaitingFor> {
+    match state {
+        ActivityState::Approval => Some(api::WaitingFor::Approval),
+        ActivityState::Question => Some(api::WaitingFor::Question),
+        ActivityState::Plan => Some(api::WaitingFor::Plan),
+        ActivityState::Unknown
+        | ActivityState::Idle
+        | ActivityState::Working
+        | ActivityState::Waiting => None,
     }
 }
 
@@ -171,20 +276,27 @@ pub fn conversation_state(snapshot: &chat::Snapshot) -> api::ConversationState {
     }
 }
 
+fn request_kind(kind: chat::RequestKind) -> api::RequestKind {
+    match kind {
+        // The mobile app answers a plan by its actions, as an approval.
+        chat::RequestKind::Approval | chat::RequestKind::Plan => api::RequestKind::Approval,
+        chat::RequestKind::Question => api::RequestKind::Question,
+        chat::RequestKind::Consent => api::RequestKind::Consent,
+    }
+}
+
 fn request(request: &chat::Request) -> api::PendingRequest {
     api::PendingRequest {
         id: request.id.clone(),
-        kind: match request.kind {
-            // The mobile app answers a plan by its actions, as an approval.
-            chat::RequestKind::Approval | chat::RequestKind::Plan => api::RequestKind::Approval,
-            chat::RequestKind::Question => api::RequestKind::Question,
-            chat::RequestKind::Consent => api::RequestKind::Consent,
-        },
+        kind: request_kind(request.kind),
         title: request.title.clone(),
         description: request.description.clone(),
+        // A note to the agent rides on the action it goes with, not as a field
+        // to fill in beside the answer.
         fields: request
             .fields
             .iter()
+            .filter(|field| field.id != chat::DENIAL_NOTE)
             .map(|field| api::RequestField {
                 id: field.id.clone(),
                 label: field.label.clone(),
@@ -193,10 +305,26 @@ fn request(request: &chat::Request) -> api::PendingRequest {
                 multiple: field.multiple,
                 secret: field.secret,
                 initial: field.initial.clone(),
+                choices_only: field.choices_only,
             })
             .collect(),
-        actions: request.actions.iter().map(choice).collect(),
+        actions: request
+            .actions
+            .iter()
+            .map(|action| api::Choice {
+                note: action.id == chat::DENY && takes_denial_note(request),
+                ..choice(action)
+            })
+            .collect(),
     }
+}
+
+/// Whether denying `request` can carry a note to the agent.
+pub(super) fn takes_denial_note(request: &chat::Request) -> bool {
+    request
+        .fields
+        .iter()
+        .any(|field| field.id == chat::DENIAL_NOTE)
 }
 
 fn choice(choice: &chat::Choice) -> api::Choice {
@@ -204,6 +332,7 @@ fn choice(choice: &chat::Choice) -> api::Choice {
         id: choice.id.clone(),
         label: choice.label.clone(),
         description: choice.description.clone(),
+        note: false,
     }
 }
 

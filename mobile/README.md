@@ -13,15 +13,30 @@ What it does:
 - **Conversations.** Follow a chat as it streams. Commands, edits and tool
   calls stay one line each until you tap them. On supported computers, open
   saved output, full file patches and stored images when you need them.
+- **Older computers.** The app shows only what the computer's cagents
+  serves. Where a newer one would do more, such as opening a command's
+  output, it says to update cagents on that computer, by name.
 - **Decisions.** Answer approvals and questions with the options the agent
   offers. Nothing is approved by default.
 - **Messages.** Send a message. While a turn runs, steer it now or queue the
   message for after it, or stop the turn. Use the attachment button to send
   a photo to a conversation that accepts images.
+- **App lock.** Opening the app, or coming back to it after a minute away,
+  asks for your fingerprint, face or screen lock. A link that opened the
+  app, such as a pairing code, waits behind the lock. Turn it off under
+  Settings, Security, which asks first. On a phone without a screen lock,
+  the app explains that it can't ask and lets you in. From Android 13,
+  Recents shows no picture of the app while the lock is on.
 - **Reconnection.** The app stops watching in the background and keeps an
   existing connection for up to 30 seconds if Android allows it. When you
   return, the app checks the connection or reconnects, then resumes watching
   what you had open. Repeated failures while you are using the app back off.
+  Once the computer has sent nothing for 10 seconds, and whenever the
+  phone's network changes, the app checks that it still answers. A slow
+  link still sending isn't taken for a lost one, but an answer 30 seconds
+  late gets a fresh connection. While it doesn't answer, or the connection is
+  being made again, each screen says when it was last updated, and answers,
+  messages and Stop wait until the app has caught up.
 
 The app lists terminal agents. The API supports a read-only terminal view
 that the app does not yet display.
@@ -199,6 +214,7 @@ build host, in the task's tool copy (`.worktrees/cev-NAME-tool`, made by
 export CAGENTS_EVIDENCE_TASK=~/.local/state/cev/NAME
 tests/fixtures/sidebar-rail-scene.sh seed      # once: projects and channels
 tests/fixtures/mobile-scene.sh live            # the agents a phone would see
+tests/fixtures/mobile-scene.sh decisions       # optional: a long command, a patch, several requests
 scripts/mobile-emulator start                  # waits for the emulator slot; 2 cores, 2 GiB
 scripts/mobile-emulator install androidApp-debug.apk
 scripts/mobile-pair-fixture start "$CAGENTS_EVIDENCE_TASK/target-before/dev-runtime" \
@@ -227,7 +243,8 @@ server, and its systemd scope is capped at 4 GiB and emptied when it ends.
 
 The scene has chats waiting on an approval and on a question, one at work
 that streams its answer on `stream`, finished and failed ones, and terminal
-agents. `mobile-emulator shot` uses the emulator's own capture: with software
+agents. `decisions` adds chats waiting on a long command with a session
+grant, on a patch, and on several requests at once. `mobile-emulator shot` uses the emulator's own capture: with software
 rendering, `adb shell screencap` can keep returning the launch splash.
 A debug build's first screen after an install can take half a minute to draw
 while the guest compiles it; wait for it rather than reading the splash as a

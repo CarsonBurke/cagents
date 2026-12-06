@@ -43,7 +43,8 @@ pub use moment::{Calendar, timestamp_ms};
 
 pub use display::{
     COUNT_BADGE_HEIGHT, CountShape, CountTone, badge, bounded_badge, change_counts, comment_card,
-    count_badge, count_badge_width_bound, count_pill, display_path, on_accent_color, sentence,
+    count_badge, count_badge_width_bound, count_pill, display_path, home_folder, on_accent_color,
+    path_from_home, sentence,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use gauge::activity_animates;

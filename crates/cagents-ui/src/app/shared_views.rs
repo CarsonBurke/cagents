@@ -447,6 +447,13 @@ pub(super) struct AwaitedMove {
     /// Where the pane was shown when the person chose to move it back. Moved
     /// anywhere else since, it stays where they put it.
     pub(super) from: Scope,
+    published: Option<crate::workspace_model::ChannelIncarnation>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RequestedTransfer {
+    card: CardId,
+    created_channel: Option<crate::workspace_model::ChannelIncarnation>,
 }
 
 #[derive(Default)]
@@ -534,6 +541,8 @@ pub(super) struct State {
     pub(super) seed_attempts: HashMap<Scope, uuid::Uuid>,
     /// Settled seeds whose local differences still need their first publication.
     deferred_seed_publications: HashSet<Scope>,
+    /// Layout changes that must wait for this seed's alias adoption.
+    seeded_alias_layouts: HashMap<Scope, SeededAliasLayout>,
     /// Definitive failures stay held until an explicit retry or a new registry.
     pub(super) seed_failures: HashMap<Scope, String>,
     pub(super) pending: Vec<(uuid::Uuid, Scope, Change)>,
@@ -541,7 +550,7 @@ pub(super) struct State {
     /// A later watcher snapshot must not redefine the origin of a stale edit.
     source_bases: HashMap<uuid::Uuid, (uuid::Uuid, PathBuf)>,
     /// Explicit moves wait for host acceptance before changing local membership.
-    requested_transfers: HashMap<uuid::Uuid, CardId>,
+    requested_transfers: HashMap<uuid::Uuid, RequestedTransfer>,
     /// Acknowledged moves whose outstanding edits still need the writable owner.
     deferred_transfer_updates: HashSet<CardId>,
     /// Old-scope receipts that cannot settle a retry against the destination.
@@ -605,6 +614,77 @@ pub(super) struct State {
     view_index: view_index::ViewIndex,
     projection_view_facts: projection_view_facts::ProjectionViewFacts,
     settled_publication: Option<settled_publication::Inputs>,
+}
+
+#[derive(Clone, Debug)]
+struct SeededAliasLayout {
+    aliases: HashSet<CardId>,
+    changes: Vec<Change>,
+}
+
+impl SeededAliasLayout {
+    fn defers(&self, change: &Change) -> bool {
+        // Moves and insertions share an order, even when the alias is only
+        // one of their anchors.
+        matches!(change, Change::Move { .. } | Change::Insert { .. })
+            || matches!(change, Change::Update { pane, .. } if self.aliases.contains(&pane.id))
+    }
+
+    fn canonical_change(
+        &self,
+        change: &Change,
+        view: &View,
+        adoptions: Option<&HashMap<CardId, CardId>>,
+    ) -> Option<Change> {
+        let canonical_id = |id| {
+            if self.aliases.contains(&id) {
+                adoptions?.get(&id).copied()
+            } else {
+                Some(id)
+            }
+        };
+        let pane = |id| {
+            let id = canonical_id(id)?;
+            view.panes.iter().find(|pane| pane.id == id)
+        };
+        match change {
+            Change::Insert { pane, before } if !self.aliases.contains(&pane.id) => {
+                Some(Change::Insert {
+                    pane: pane.clone(),
+                    // An independent creation still gets its ordinary
+                    // append fallback if its proposed anchor cannot adopt.
+                    before: before.map(|id| canonical_id(id).unwrap_or(id)),
+                })
+            }
+            Change::InsertIfEmpty { .. } => Some(change.clone()),
+            Change::Move { id, before } => Some(Change::Move {
+                id: pane(*id)?.id,
+                before: match before {
+                    Some(anchor) if self.aliases.contains(anchor) => Some(pane(*anchor)?.id),
+                    _ => *before,
+                },
+            }),
+            Change::Update {
+                before,
+                pane: edited,
+            } => {
+                let canonical = pane(edited.id)?.clone();
+                let mut updated = canonical.clone();
+                if before.user_title != edited.user_title {
+                    updated.user_title = edited.user_title.clone();
+                    updated.title = edited.title.clone();
+                }
+                if before.width_fraction != edited.width_fraction {
+                    updated.width_fraction = edited.width_fraction;
+                }
+                (updated != canonical).then_some(Change::Update {
+                    before: canonical,
+                    pane: updated,
+                })
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -736,7 +816,9 @@ impl State {
     }
 
     pub(super) fn requested_transfer_card(&self, operation: uuid::Uuid) -> Option<CardId> {
-        self.requested_transfers.get(&operation).copied()
+        self.requested_transfers
+            .get(&operation)
+            .map(|transfer| transfer.card)
     }
 
     pub(super) fn is_requested_transfer(&self, operation: uuid::Uuid) -> bool {
@@ -827,6 +909,7 @@ impl State {
             seeding,
             seed_attempts,
             deferred_seed_publications,
+            seeded_alias_layouts,
             seed_failures,
             pending,
             source_bases,
@@ -884,6 +967,7 @@ impl State {
             seeding: seeding.clone(),
             seed_attempts: seed_attempts.clone(),
             deferred_seed_publications: deferred_seed_publications.clone(),
+            seeded_alias_layouts: seeded_alias_layouts.clone(),
             seed_failures: seed_failures.clone(),
             pending: pending.clone(),
             source_bases: source_bases.clone(),
@@ -2058,9 +2142,23 @@ impl Cagents {
         if let Some(held) = self.unsaved_terminal_pane(scope, id) {
             return Some(LocalPane::Held(held));
         }
+        let first_send_kind = || {
+            let source = self.shared_first_send_source(card)?;
+            Some(
+                self.workspace_model
+                    .views
+                    .iter()
+                    .find(|view| &view.scope == scope)
+                    .and_then(|view| view.panes.iter().find(|pane| pane.id == id))
+                    .map_or(source, |pane| &pane.kind),
+            )
+        };
         Some(LocalPane::Card {
             card,
-            kind: self.held_reopening_kind(scope, id).unwrap_or(&card.kind),
+            kind: self
+                .held_reopening_kind(scope, id)
+                .or_else(first_send_kind)
+                .unwrap_or(&card.kind),
             title: self
                 .held_reported_title(scope, id)
                 .unwrap_or(card.title.as_str()),
@@ -2511,7 +2609,7 @@ impl Cagents {
                 .shared_views
                 .requested_transfers
                 .values()
-                .any(|pending| *pending == card)
+                .any(|pending| pending.card == card)
             || self
                 .shared_views
                 .pending
@@ -2757,29 +2855,60 @@ impl Cagents {
             return Task::none();
         };
         let from = from.scope.clone();
-        let main = self
-            .sidebar_model
-            .project(project)
-            .map(worktree_ui::project_main_checkout);
+        let Some(home) = self.sidebar_model.project(project) else {
+            return Task::none();
+        };
+        let repository = home.repository.clone();
+        let checkout = (worktree_ui::project_main_checkout(home) != checkout).then_some(checkout);
+        if self
+            .protect_channel_creation(project, checkout.as_deref())
+            .is_none()
+        {
+            return Task::none();
+        }
         let title = self
             .card_state(card)
             .map(|card| card.title.clone())
             .unwrap_or_default();
-        let Some(channel) = self.create_channel(
-            project,
+        let channel = crate::model::ChannelId::new();
+        // The destination is only useful after the registry accepts it. Keep
+        // the intent here without persisting an unpublished local channel.
+        if !self.publish_model_edit(ModelEdit::CreateChannel {
+            id: channel,
+            repository,
             title,
-            crate::model::ChannelTitleSource::Prompt,
-            (main.as_ref() != Some(&checkout)).then_some(checkout),
-        ) else {
+            title_source: crate::model::ChannelTitleSource::Prompt,
+            checkout,
+        }) {
+            self.report_move_refusal(
+                "The workspace connection is unavailable. Try again once cagents reconnects."
+                    .into(),
+            );
             return Task::none();
-        };
+        }
+        self.sidebar_state.reveal_project(project);
         self.shared_views.moves_awaiting_channel.push(AwaitedMove {
             card,
             channel,
             from,
+            published: None,
         });
         self.settle_moves_awaiting_channel()
             .unwrap_or_else(Task::none)
+    }
+
+    pub(super) fn reject_move_back_channel(
+        &mut self,
+        channel: crate::model::ChannelId,
+        error: String,
+    ) {
+        let previous = self.shared_views.moves_awaiting_channel.len();
+        self.shared_views
+            .moves_awaiting_channel
+            .retain(|awaited| awaited.channel != channel);
+        if self.shared_views.moves_awaiting_channel.len() != previous {
+            self.report_move_refusal(error);
+        }
     }
 
     /// Moves each pane waiting for its channel once the registry publishes
@@ -2791,31 +2920,43 @@ impl Cagents {
             return None;
         }
         let mut moves = Vec::new();
-        for awaited in std::mem::take(&mut self.shared_views.moves_awaiting_channel) {
-            let AwaitedMove {
-                card,
-                channel,
-                ref from,
-            } = awaited;
-            if !self.durable.channels.iter().any(|made| made.id == channel) {
+        for mut awaited in std::mem::take(&mut self.shared_views.moves_awaiting_channel) {
+            let card = awaited.card;
+            let channel = awaited.channel;
+            let current = self.workspace_model.channel(channel).map(|row| {
+                crate::workspace_model::ChannelIncarnation {
+                    registry: self.workspace_model.identity,
+                    channel,
+                    creation_ordinal: row.ordinal,
+                }
+            });
+            if awaited.published.is_some_and(|held| Some(held) != current) {
+                self.report_move_refusal(
+                    "The destination channel was removed before the move could start".into(),
+                );
                 continue;
             }
+            awaited.published = current;
             // Wait out what holds every move for a moment.
-            if self.workspace_model.channel(channel).is_none()
-                || self.workspace_write_held()
-                || self.pane_move_lifecycle_pending(card)
-            {
+            let Some(home) = current.filter(|_| {
+                !self.workspace_write_held() && !self.pane_move_lifecycle_pending(card)
+            }) else {
                 self.shared_views.moves_awaiting_channel.push(awaited);
                 continue;
-            }
+            };
             let still_there = self
                 .pane_transfer_source(card)
-                .is_some_and(|(source, _)| &source.scope == from);
+                .is_some_and(|(source, _)| source.scope == awaited.from);
             if still_there {
-                moves.push(self.start_pane_transfer(card, channel));
+                moves.push(self.start_pane_transfer(card, channel, Some(home)));
             }
-            if !self.pane_transfer_pending(card) {
-                self.retire_left_channel(Some(channel));
+            if !self
+                .shared_views
+                .requested_transfers
+                .values()
+                .any(|transfer| transfer.created_channel == Some(home))
+            {
+                self.retire_failed_move_channel(home);
             }
         }
         Some(Task::batch(moves))
@@ -2825,14 +2966,18 @@ impl Cagents {
         self.shared_views
             .requested_transfers
             .values()
-            .any(|pending| *pending == card)
+            .any(|pending| pending.card == card)
     }
 
     #[cfg(test)]
     pub(super) fn mark_pane_moving(&mut self, card: CardId) {
-        self.shared_views
-            .requested_transfers
-            .insert(uuid::Uuid::new_v4(), card);
+        self.shared_views.requested_transfers.insert(
+            uuid::Uuid::new_v4(),
+            RequestedTransfer {
+                card,
+                created_channel: None,
+            },
+        );
     }
 
     pub(super) fn can_move_pane_to_channel(
@@ -2851,7 +2996,7 @@ impl Cagents {
         if self.workspace_inputs_blocked() {
             return Task::none();
         }
-        self.start_pane_transfer(card, channel)
+        self.start_pane_transfer(card, channel, None)
     }
 
     /// Asks the registry to move `card` into `channel`, the person having
@@ -2860,6 +3005,7 @@ impl Cagents {
         &mut self,
         card: CardId,
         channel: crate::model::ChannelId,
+        created_channel: Option<crate::workspace_model::ChannelIncarnation>,
     ) -> Task<Message> {
         if self.refuse_workspace_write() {
             return Task::none();
@@ -2888,9 +3034,13 @@ impl Cagents {
             destination: Scope::Channel(channel),
             before: None,
         };
-        self.shared_views
-            .requested_transfers
-            .insert(operation, card);
+        self.shared_views.requested_transfers.insert(
+            operation,
+            RequestedTransfer {
+                card,
+                created_channel,
+            },
+        );
         if !self.publish_model_edit(ModelEdit::ChangeView {
             scope,
             expected_revision,
@@ -2909,10 +3059,22 @@ impl Cagents {
     }
 
     pub(super) fn reject_pane_transfer(&mut self, operation: uuid::Uuid, error: String) {
-        if !self.shared_views.is_requested_transfer(operation) {
+        let Some(transfer) = self
+            .shared_views
+            .requested_transfers
+            .get(&operation)
+            .copied()
+        else {
             return;
-        }
+        };
         self.shared_views.refused(operation);
+        if let Some(home) = transfer.created_channel {
+            self.retire_failed_move_channel(home);
+        }
+        self.report_move_refusal(error);
+    }
+
+    fn report_move_refusal(&mut self, error: String) {
         self.report_notice(
             TransientNotice::warning("Could not move pane")
                 .with_workspace_error(error)
@@ -3015,10 +3177,6 @@ impl Cagents {
             .contains_key(scope)
         {
             return FirstSendAdmission::Refused;
-        }
-        // Without a registry there is no shared view to wait for.
-        if self.shared_views.registry_unavailable {
-            return FirstSendAdmission::Admitted;
         }
         // A retried seed keeps its refusal's reason until its receipt.
         if self.shared_views.seed_failures.contains_key(scope)
@@ -3451,6 +3609,12 @@ impl Cagents {
             };
             let mut unqueued = Vec::new();
             for change in changes {
+                if let Some(layout) = self.shared_views.seeded_alias_layouts.get_mut(&scope)
+                    && layout.defers(&change)
+                {
+                    layout.changes.push(change);
+                    continue;
+                }
                 // A Remove is every window's instruction to close the pane. A
                 // pane still open here has only lost its local placement.
                 if let Change::Remove { id } = &change
@@ -3498,49 +3662,8 @@ impl Cagents {
                     }
                     change => change,
                 };
-                if let Change::Insert { pane, .. } = &change
-                    && matches!(pane.kind, CardKind::Chat(_))
-                {
-                    self.shared_views.attached.insert(pane.id);
-                }
-                let creation = match &change {
-                    Change::Insert { pane, .. }
-                        if self.durable.pending_terminal_creations.contains(&pane.id) =>
-                    {
-                        Some(pane.id)
-                    }
-                    _ => None,
-                };
-                let operation = creation.map_or_else(uuid::Uuid::new_v4, |card| card.as_uuid());
-                self.shared_views
-                    .pending
-                    .push((operation, scope.clone(), change.clone()));
-                let queued = self.publish_admitted_model_edit(
-                    admission,
-                    ModelEdit::ChangeView {
-                        scope: scope.clone(),
-                        expected_revision: revision,
-                        operation,
-                        change,
-                    },
-                );
-                // A new terminal counts as sent only once its Insert is
-                // queued: until then no view has been asked to hold it, so
-                // none that lacks it closes it, and the next reconciliation
-                // derives its Insert again (#4490).
-                match creation {
-                    Some(card) if queued => {
-                        self.shared_views.sent_creations.insert(card);
-                        self.shared_views.unqueued_creations.remove(&card);
-                    }
-                    Some(card) => {
-                        self.shared_views
-                            .pending
-                            .retain(|(id, _, _)| *id != operation);
-                        self.shared_views.unqueued_creations.insert(card);
-                        unqueued.push(card);
-                    }
-                    None => {}
+                if let Err(card) = self.enqueue_view_change(admission, &scope, revision, change) {
+                    unqueued.push(card);
                 }
             }
             if !settled {
@@ -3559,21 +3682,13 @@ impl Cagents {
                         Pane::from_card(card, self.durable.card_scopes.get(&id).cloned())
                     })
                 {
-                    let operation = uuid::Uuid::new_v4();
                     pane.pending_terminal_start = true;
                     let change = Change::InsertIfEmpty { pane };
-                    self.shared_views
-                        .pending
-                        .push((operation, scope.clone(), change.clone()));
-                    self.publish_admitted_model_edit(
-                        admission,
-                        ModelEdit::ChangeView {
-                            scope: scope.clone(),
-                            expected_revision: revision,
-                            operation,
-                            change,
-                        },
-                    );
+                    if let Some(layout) = self.shared_views.seeded_alias_layouts.get_mut(&scope) {
+                        layout.changes.push(change);
+                    } else {
+                        let _ = self.enqueue_view_change(admission, &scope, revision, change);
+                    }
                 }
             }
         }
@@ -3590,7 +3705,7 @@ impl Cagents {
                     *id == operation
                         && matches!(change, Change::Update { pane, .. } | Change::UpdateTerminalSource { pane, .. }
                             if self.shared_views.deferred_transfer_updates.contains(&pane.id)
-                                || self.shared_views.requested_transfers.values().any(|card| *card == pane.id))
+                                || self.shared_views.requested_transfers.values().any(|transfer| transfer.card == pane.id))
                 })
             {
                 self.shared_views.deferred_transfer_receipts.insert(operation);
@@ -3613,6 +3728,55 @@ impl Cagents {
         }
     }
 
+    fn enqueue_view_change(
+        &mut self,
+        admission: &super::workspace_model_sync::WorkspaceWriteAdmission,
+        scope: &Scope,
+        revision: u64,
+        change: Change,
+    ) -> Result<bool, CardId> {
+        if let Change::Insert { pane, .. } = &change
+            && matches!(pane.kind, CardKind::Chat(_))
+        {
+            self.shared_views.attached.insert(pane.id);
+        }
+        let creation = match &change {
+            Change::Insert { pane, .. }
+                if self.durable.pending_terminal_creations.contains(&pane.id) =>
+            {
+                Some(pane.id)
+            }
+            _ => None,
+        };
+        let operation = creation.map_or_else(uuid::Uuid::new_v4, |card| card.as_uuid());
+        self.shared_views
+            .pending
+            .push((operation, scope.clone(), change.clone()));
+        let queued = self.publish_admitted_model_edit(
+            admission,
+            ModelEdit::ChangeView {
+                scope: scope.clone(),
+                expected_revision: revision,
+                operation,
+                change,
+            },
+        );
+        // A new terminal counts as sent only once its Insert is queued. An
+        // unqueued creation keeps its pending reservation so it can retry.
+        if let Some(card) = creation {
+            if !queued {
+                self.shared_views
+                    .pending
+                    .retain(|(id, _, _)| *id != operation);
+                self.shared_views.unqueued_creations.insert(card);
+                return Err(card);
+            }
+            self.shared_views.sent_creations.insert(card);
+            self.shared_views.unqueued_creations.remove(&card);
+        }
+        Ok(queued)
+    }
+
     fn publish_seeded_view_changes(
         &mut self,
         admission: &super::workspace_model_sync::WorkspaceWriteAdmission,
@@ -3631,6 +3795,7 @@ impl Cagents {
             }
         }
         self.rebase_seeded_panes(&scope, &panes);
+        self.stage_seeded_alias_layout(&scope, &panes);
         self.publish_projected_view_changes(
             admission,
             LocalViews {
@@ -3641,6 +3806,41 @@ impl Cagents {
             },
             ViewProjection::Selected(&[scope]),
         );
+    }
+
+    fn stage_seeded_alias_layout(&mut self, scope: &Scope, panes: &[Pane]) {
+        let Some(view) = self
+            .workspace_model
+            .views
+            .iter()
+            .find(|view| view.scope == *scope)
+        else {
+            return;
+        };
+        let resources: HashSet<_> = view
+            .panes
+            .iter()
+            .filter_map(|pane| projection_resource(&pane.kind))
+            .collect();
+        let shared_ids: HashSet<_> = view.panes.iter().map(|pane| pane.id).collect();
+        let aliases: HashSet<_> = panes
+            .iter()
+            .filter(|pane| {
+                !shared_ids.contains(&pane.id)
+                    && projection_resource(&pane.kind)
+                        .is_some_and(|resource| resources.contains(&resource))
+            })
+            .map(|pane| pane.id)
+            .collect();
+        if !aliases.is_empty() {
+            self.shared_views.seeded_alias_layouts.insert(
+                scope.clone(),
+                SeededAliasLayout {
+                    aliases,
+                    changes: Vec::new(),
+                },
+            );
+        }
     }
 
     fn publish_deferred_seed_changes(
@@ -3743,7 +3943,7 @@ impl Cagents {
             .shared_views
             .requested_transfers
             .values()
-            .copied()
+            .map(|transfer| transfer.card)
             .chain(acknowledged)
             .chain(std::mem::take(
                 &mut self.shared_views.deferred_transfer_updates,
@@ -4673,7 +4873,7 @@ impl Cagents {
                 }
             }
         }
-        let owned = if !presentation {
+        let mut owned = if !presentation {
             views
                 .iter()
                 .flat_map(|view| view.panes.iter().map(|pane| pane.id))
@@ -4686,7 +4886,8 @@ impl Cagents {
                 .collect::<HashSet<_>>()
         };
         if let Some(topology) = topology {
-            self.prepare_shared_aliases_in(&views, &owned, selected, topology);
+            let adoptions = self.prepare_shared_aliases_in(&views, &owned, selected, topology);
+            self.publish_adopted_seed_layouts(&mut views, &mut owned, selected, &adoptions);
         }
         if !presentation {
             phase.mark("shared_aliases");
@@ -4873,7 +5074,7 @@ impl Cagents {
     #[cfg(test)]
     fn prepare_shared_aliases(&mut self, views: &[View], owned: &HashSet<CardId>) {
         let kept = self.kept_view_topology();
-        self.prepare_shared_aliases_in(views, owned, None, &kept.scope_topology());
+        let _ = self.prepare_shared_aliases_in(views, owned, None, &kept.scope_topology());
         // Outside a reconciliation, no projection follows to take the
         // detached aliases out of the strip.
         self.remove_detached_from_strip();
@@ -4885,7 +5086,7 @@ impl Cagents {
         owned: &HashSet<CardId>,
         selected: Option<&HashSet<Scope>>,
         topology: &ViewScopeTopology<'_>,
-    ) {
+    ) -> HashMap<Scope, HashMap<CardId, CardId>> {
         self.shared_views.reset_blocked_scopes();
         let display_index = views::ManagedDisplayIndex::new(&self.workspace_model);
         let fenced_before = std::mem::replace(
@@ -4925,6 +5126,10 @@ impl Cagents {
                     let copy = self.is_retained_chat_copy(alias);
                     let ready = self.shared_views.initialized.contains(&view.scope)
                         && !self.shared_views.seeding.contains(&view.scope)
+                        && !self
+                            .shared_views
+                            .deferred_seed_publications
+                            .contains(&view.scope)
                         && match &view.scope {
                             Scope::Channel(id) => self
                                 .durable
@@ -5002,6 +5207,7 @@ impl Cagents {
                 }
             }
         }
+        let mut adopted_for_layout = HashMap::<Scope, HashMap<CardId, CardId>>::new();
         for (scope, alias, shared, move_draft) in adoptions {
             if self.shared_views.blocked.contains(&scope) {
                 continue;
@@ -5042,6 +5248,74 @@ impl Cagents {
             }
             self.detach_shared_pane(alias);
             self.remove_shared_channel_member(alias);
+            if self.shared_views.seeded_alias_layouts.contains_key(&scope) {
+                adopted_for_layout
+                    .entry(scope)
+                    .or_default()
+                    .insert(alias, shared.id);
+            }
+        }
+        adopted_for_layout
+    }
+
+    fn publish_adopted_seed_layouts(
+        &mut self,
+        views: &mut [View],
+        owned: &mut HashSet<CardId>,
+        selected: Option<&HashSet<Scope>>,
+        adoptions: &HashMap<Scope, HashMap<CardId, CardId>>,
+    ) {
+        if self.shared_views.seeded_alias_layouts.is_empty() {
+            return;
+        }
+        let Some(admission) = self.workspace_write_admission() else {
+            return;
+        };
+        for view in views {
+            if selected.is_some_and(|scopes| !scopes.contains(&view.scope)) {
+                continue;
+            }
+            let Some(layout) = self.shared_views.seeded_alias_layouts.remove(&view.scope) else {
+                continue;
+            };
+            for change in &layout.changes {
+                let Some(change) =
+                    layout.canonical_change(change, view, adoptions.get(&view.scope))
+                else {
+                    continue;
+                };
+                let mut projected = view.clone();
+                let Ok(changed) = projected.apply(&change) else {
+                    continue;
+                };
+                // Even an insertion already reflected by the view needs its
+                // ordinary receipt to settle a pending creation or default.
+                if !changed
+                    && !matches!(change, Change::Insert { .. } | Change::InsertIfEmpty { .. })
+                {
+                    continue;
+                }
+                let inserted = match &change {
+                    Change::Insert { pane, .. } | Change::InsertIfEmpty { pane } if changed => {
+                        Some(pane.id)
+                    }
+                    _ => None,
+                };
+                match self.enqueue_view_change(&admission, &view.scope, view.revision, change) {
+                    Ok(true) => {
+                        if let Some(card) = inserted {
+                            owned.insert(card);
+                        }
+                        *view = projected;
+                    }
+                    Ok(false) => {}
+                    Err(card) => {
+                        if let Some(panes) = self.shared_views.baseline.get_mut(&view.scope) {
+                            panes.retain(|pane| pane.id != card);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -5649,11 +5923,17 @@ impl Cagents {
             }
             match existing {
                 Some((true, saved)) => {
-                    // The daemon can publish the conversation a resume in this
-                    // window started before that start replies. The start owns
-                    // the card's runtime, with its transcript and draft, and
-                    // puts the conversation in the card itself once it is saved.
-                    let resuming = matches!(&pane.kind, CardKind::Chat(session) if self.chat_resume_in_flight(pane.id, session));
+                    // A resume can be published before its reply. A first send
+                    // can still see its original draft before admission. Both
+                    // keep the runtime and local checkpoint that own the start.
+                    let rolling_back = matches!(&pane.kind, CardKind::Chat(session)
+                        if self.first_send_rollback_covers(pane.id, session));
+                    let keeps_chat_start = rolling_back
+                        || matches!(&pane.kind, CardKind::Chat(session)
+                        if self.chat_resume_in_flight(pane.id, session)
+                            || (session.is_unstarted()
+                                && matches!(self.card_state(pane.id).and_then(|card| self.shared_first_send_source(card)),
+                                    Some(CardKind::Chat(source)) if source.id == session.id)));
                     if *saved != pane.kind
                         && matches!(self.cards.get(&pane.id), Some(CardRuntime::Repository(runtime)) if runtime.is_dirty() || runtime.is_saving())
                     {
@@ -5666,12 +5946,13 @@ impl Cagents {
                     // a window still showing the stopped conversation it
                     // replaced would otherwise keep showing it, with actions
                     // that no longer apply to what the pane holds.
-                    let replaced = matches!(&pane.kind, CardKind::Chat(canonical)
+                    let replaced = !rolling_back
+                        && matches!(&pane.kind, CardKind::Chat(canonical)
                         if self.chat_shows_replaced_conversation(pane.id, canonical));
                     if replaced {
                         self.release_replaced_conversation(pane.id);
                     }
-                    if (*saved != pane.kind || replaced) && !resuming {
+                    if (*saved != pane.kind || replaced) && !keeps_chat_start {
                         // Runtime metadata can change, but an exact live actor
                         // remains attached unless the session identity changes.
                         let same_session = !replaced
@@ -5703,12 +5984,11 @@ impl Cagents {
                             // descriptor, which may already name a started
                             // conversation. Text written to a started
                             // conversation is not handed to a different one.
-                            if matches!(pane.kind, CardKind::Chat(_))
+                            if let CardKind::Chat(canonical) = &pane.kind
                                 && matches!(self.cards.get(&pane.id),
                                     Some(CardRuntime::Chat(runtime)) if runtime.session.is_unstarted())
                             {
-                                let started = matches!(&pane.kind, CardKind::Chat(canonical) if !canonical.is_unstarted());
-                                self.carry_unsent_chat(pane.id, started);
+                                self.carry_unsent_chat_to_shared(pane.id, canonical);
                             } else if let CardKind::Chat(canonical) = &pane.kind
                                 && matches!(self.cards.get(&pane.id), Some(CardRuntime::Chat(runtime))
                                 if self.workspace_model.chat_pane_keeps_draft(
@@ -5741,7 +6021,7 @@ impl Cagents {
                     let changed = self.card_state(pane.id).is_some_and(|current| {
                         (!reported && !keep_live && current.title != pane.title)
                             || !keep_live && current.width_fraction != pane.width_fraction
-                            || (!resuming && current.kind != *kind)
+                            || (!keeps_chat_start && current.kind != *kind)
                     });
                     if changed && let Some(current) = self.card_state_mut(pane.id) {
                         if !reported && !keep_live {
@@ -5750,7 +6030,7 @@ impl Cagents {
                         if !keep_live {
                             current.width_fraction = pane.width_fraction;
                         }
-                        if !resuming {
+                        if !keeps_chat_start {
                             current.kind = kind.into_owned();
                         }
                     }
@@ -5760,7 +6040,7 @@ impl Cagents {
                     // replacing it would discard the first start's reply.
                     // A different canonical descriptor still needs attachment.
                     let starting = matches!(&pane.kind, CardKind::Chat(session) if self.chat_start_matches(pane.id, session));
-                    if resuming || self.holds_reopen(pane.id) {
+                    if keeps_chat_start || self.holds_reopen(pane.id) {
                         // Its start attaches the card, or the close it waits
                         // behind does once it has stopped its conversation.
                     } else if !self.cards.contains_key(&pane.id) && !starting {

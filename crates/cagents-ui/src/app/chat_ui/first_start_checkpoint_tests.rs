@@ -1,6 +1,6 @@
 use super::tests::chat_runtime as runtime;
 use super::*;
-use crate::app::workspace_model_sync::{ModelRequest, test_server};
+use crate::app::workspace_model_sync::{ModelRequest, ModelUpdate, test_server};
 use crate::workspace_model::{
     ModelEdit,
     delta::{EditEffects, EditReceipt, ViewRevision},
@@ -169,6 +169,187 @@ fn no_starter(app: &Cagents, card: CardId) {
 }
 
 #[test]
+fn an_unavailable_registry_returns_first_messages_and_keeps_their_saved_drafts() {
+    for (waiting_for_channel, reconnects_before_receipt) in
+        [(false, false), (false, true), (true, false)]
+    {
+        let (mut app, _directory, card, composer) = fixture();
+        let source = runtime(&app, card).session.clone();
+        let images = runtime(&app, card).attachments.clone();
+        if waiting_for_channel {
+            Arc::make_mut(&mut app.durable)
+                .channels
+                .push(crate::model::ProjectChannel {
+                    id: crate::model::ChannelId::new(),
+                    project_id: crate::model::ProjectId::new(),
+                    title: "Waiting channel".into(),
+                    title_source: Default::default(),
+                    ordinal: 1,
+                    shared: false,
+                    cards: vec![card],
+                    focused: Some(card),
+                    checkout: None,
+                });
+            app.workspace_model.identity = crate::workspace_model::NO_REGISTRY;
+        }
+        let connected_model = reconnects_before_receipt.then(|| {
+            let model = crate::workspace_model::WorkspaceModel {
+                identity: uuid::Uuid::new_v4(),
+                ..Default::default()
+            };
+            drop(app.apply_workspace_model_update(test_server::connected(model.clone())));
+            model
+        });
+        let (target, attempt, result) = checkpoint(app.start_chat_draft(composer));
+        assert!(result.is_ok(), "{result:?}");
+        if waiting_for_channel {
+            drop(app.draft_start_checkpointed(target, attempt, Ok(())));
+            assert!(app.first_send_held(card));
+        }
+
+        drop(app.update(Message::WorkspaceModelObserved(
+            test_server::unavailable_registry(),
+        )));
+        assert!(!app.chat_ui.draft_checkpoints.contains_key(&card));
+        if let Some(model) = connected_model {
+            drop(app.apply_workspace_model_update(test_server::connected(model)));
+            assert!(!app.shared_views.registry_unavailable);
+        }
+        if !waiting_for_channel {
+            drop(app.draft_start_checkpointed(target, attempt, Ok(())));
+        }
+        assert!(!app.first_send_held(card));
+        assert!(!app.chat_start_pending(card));
+        assert!(!app.chat_composer_read_only(card));
+        no_starter(&app, card);
+        assert_eq!(runtime(&app, card).session, source);
+        assert_eq!(
+            runtime(&app, card).composer.text(),
+            "First prompt remains local"
+        );
+        assert_eq!(runtime(&app, card).attachments, images);
+        assert_eq!(
+            runtime(&app, card).error.as_deref(),
+            Some(FIRST_SEND_WORKSPACE_UNAVAILABLE)
+        );
+
+        if !reconnects_before_receipt {
+            let retry = app.start_chat_draft(composer);
+            assert_eq!(retry.units(), 0);
+            assert!(!app.chat_ui.draft_checkpoints.contains_key(&card));
+            assert_eq!(
+                runtime(&app, card).composer_note(),
+                Some(FIRST_SEND_WORKSPACE_UNAVAILABLE)
+            );
+        }
+        let writer = app.session.as_ref().unwrap();
+        writer.flush(Duration::from_secs(5)).unwrap();
+        assert_eq!(stored(&app, card), source);
+        let saved = writer
+            .operation_store()
+            .load_workspace(app.durable.id, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.chat_drafts[&card], "First prompt remains local");
+        assert_eq!(saved.chat_draft_attachments[&card], images);
+    }
+}
+
+#[test]
+fn a_writer_recovery_that_loses_its_registry_returns_waiting_first_sends() {
+    for waiting_for_channel in [false, true] {
+        let (mut app, _directory, card, composer) = fixture();
+        let source = runtime(&app, card).session.clone();
+        let images = runtime(&app, card).attachments.clone();
+        let model = crate::workspace_model::WorkspaceModel {
+            identity: uuid::Uuid::new_v4(),
+            ..Default::default()
+        };
+
+        if waiting_for_channel {
+            Arc::make_mut(&mut app.durable)
+                .channels
+                .push(crate::model::ProjectChannel {
+                    id: crate::model::ChannelId::new(),
+                    project_id: crate::model::ProjectId::new(),
+                    title: "Waiting channel".into(),
+                    title_source: Default::default(),
+                    ordinal: 1,
+                    shared: false,
+                    cards: vec![card],
+                    focused: Some(card),
+                    checkout: None,
+                });
+            app.workspace_model.identity = crate::workspace_model::NO_REGISTRY;
+            Arc::make_mut(&mut app.durable).workspace_model_identity = Some(model.identity);
+        } else {
+            drop(app.apply_workspace_model_update(test_server::connected(model.clone())));
+        }
+        let (target, attempt, result) = checkpoint(app.start_chat_draft(composer));
+        assert!(result.is_ok(), "{result:?}");
+        if waiting_for_channel {
+            drop(app.draft_start_checkpointed(target, attempt, Ok(())));
+            assert!(app.first_send_held(card));
+        }
+        drop(
+            app.apply_workspace_model_update(ModelUpdate::ConnectedReopening {
+                model: model.clone(),
+                closed: vec![],
+                proof: crate::model::HostSessionProof {
+                    host_session_id: "recovering-session".into(),
+                    boot_id: "recovering-boot".into(),
+                    host_incarnation: "recovering-incarnation".into(),
+                },
+            }),
+        );
+        assert!(app.workspace_write_held());
+        if waiting_for_channel {
+            assert!(app.first_send_held(card));
+        } else {
+            assert!(app.chat_ui.draft_checkpoints.contains_key(&card));
+        }
+
+        drop(app.update(Message::WorkspaceModelObserved(
+            test_server::unavailable_registry(),
+        )));
+        assert!(app.workspace_write_held());
+        assert!(!app.shared_views.registry_unavailable);
+        assert!(!app.first_send_held(card));
+        assert!(!app.chat_ui.draft_checkpoints.contains_key(&card));
+
+        drop(app.apply_workspace_model_update(test_server::connected(model)));
+        if !waiting_for_channel {
+            drop(app.draft_start_checkpointed(target, attempt, Ok(())));
+        }
+        assert!(!app.workspace_write_held());
+        assert!(!app.chat_start_pending(card));
+        assert!(!app.chat_composer_read_only(card));
+        no_starter(&app, card);
+        assert_eq!(runtime(&app, card).session, source);
+        assert_eq!(
+            runtime(&app, card).composer.text(),
+            "First prompt remains local"
+        );
+        assert_eq!(runtime(&app, card).attachments, images);
+        assert_eq!(
+            runtime(&app, card).error.as_deref(),
+            Some(FIRST_SEND_WORKSPACE_UNAVAILABLE)
+        );
+
+        let writer = app.session.as_ref().unwrap();
+        writer.flush(Duration::from_secs(5)).unwrap();
+        assert_eq!(stored(&app, card), source);
+        let saved = writer
+            .operation_store()
+            .load_workspace(app.durable.id, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.chat_drafts[&card], "First prompt remains local");
+        assert_eq!(saved.chat_draft_attachments[&card], images);
+    }
+}
+
+#[test]
 fn first_start_waits_for_real_identity_and_prompt_checkpoint_before_publishing_or_starting() {
     let (mut app, _directory, card, target) = fixture();
     let source = runtime(&app, card).session.clone();
@@ -321,6 +502,38 @@ fn first_start_waits_for_real_identity_and_prompt_checkpoint_before_publishing_o
     let restored = store.load_workspace(app.durable.id, None).unwrap().unwrap();
     assert_eq!(restored.chat_drafts[&card], "First prompt remains local");
     assert_eq!(restored.chat_draft_attachments[&card], images);
+}
+
+#[test]
+fn a_catalog_refresh_keeps_the_model_captured_by_a_pending_first_send() {
+    let provider = Provider::Claude;
+    let (mut app, _directory, card, target) = fixture_for_provider(provider);
+    app.settings
+        .set_chat_model_preference(provider, Some("remembered".into()), Some("low".into()));
+    let inherited = app.chat_draft_snapshot(provider);
+    app.chat_runtime_mut(target).unwrap().snapshot = Arc::new(inherited);
+    let task = app.start_chat_draft(target);
+    assert!(app.chat_ui.draft_checkpoints.contains_key(&card));
+
+    drop(app.observe_listed_models(
+        provider,
+        vec![chat::Model {
+            id: "new-catalog-model".into(),
+            label: "New catalog model".into(),
+            reasoning: vec![],
+        }],
+        None,
+    ));
+    let (target, attempt, result) = checkpoint(task);
+    assert!(result.is_ok(), "{result:?}");
+    drop(app.draft_start_checkpointed(target, attempt, result));
+    let runtime = runtime(&app, card);
+    assert_eq!(runtime.snapshot.models[0].id, "new-catalog-model");
+    assert_eq!(
+        runtime.queued.as_ref().unwrap().model,
+        Some(("remembered".into(), Some("low".into())))
+    );
+    assert!(app.chat_ui.attempt(card).is_some());
 }
 
 #[test]
@@ -2424,3 +2637,290 @@ fn accepted_reply_without_user_publication_completion_first_is_a_control() {
 
 #[path = "first_start_checkpoint_tests/passive_peer_tests.rs"]
 mod passive_peer_tests;
+
+fn read_retired_first_send(app: &mut Cagents, target: Target, view: View) {
+    let verified = super::FirstSendWorkspace::View(
+        app.workspace_model.identity,
+        crate::workspace_model::delta::Mirror::default().install_at(
+            view.scope.clone(),
+            Some(view),
+            app.workspace_model.sequence + 1,
+        ),
+    );
+    drop(app.handle_chat_ui(Action::FirstSendRollbackRead(target, true, Ok(verified))));
+}
+
+#[test]
+fn cancelling_a_shared_first_send_waits_for_its_own_retirement() {
+    use crate::workspace_model::views::{Change, Scope};
+    for (received_handle, delayed_edge) in [(false, false), (true, false), (false, true)] {
+        let (mut app, _directory, card, target) = fixture_for_provider(Provider::Claude);
+        let channel = crate::model::ChannelId::new();
+        Arc::make_mut(&mut app.durable)
+            .channels
+            .push(crate::model::ProjectChannel {
+                id: channel,
+                project_id: ProjectId::new(),
+                title: "First send".into(),
+                title_source: Default::default(),
+                ordinal: 1,
+                shared: false,
+                cards: vec![card],
+                focused: Some(card),
+                checkout: None,
+            });
+        app.workspace_model.identity = uuid::Uuid::new_v4();
+        let requests = shared_channel(&mut app, channel, card);
+        let (target, attempt, result) = checkpoint(app.start_chat_draft(target));
+        drop(app.draft_start_checkpointed(target, attempt, result));
+        let started = app.chat_ui.attempt(card).unwrap();
+        let start_target = started.target;
+        let draft = started.session.clone();
+        let mut late_handle = None;
+        let admitted = if received_handle || delayed_edge {
+            let handle = super::tests::fixture_handle(&app, card, None);
+            handle.replace_snapshot_for_test(Snapshot::default());
+            let hosted = handle.session();
+            if received_handle {
+                let view = app
+                    .workspace_model
+                    .views
+                    .iter_mut()
+                    .find(|view| view.scope == Scope::Channel(channel))
+                    .unwrap();
+                view.panes[0].kind = CardKind::Chat(draft.clone());
+                drop(app.handle_chat_ui(Action::Ready(
+                    start_target,
+                    Ready(Arc::new(Mutex::new(Some(Ok(handle))))),
+                )));
+            } else {
+                late_handle = Some(handle);
+            }
+            hosted
+        } else {
+            draft.clone()
+        };
+        let view = app
+            .workspace_model
+            .views
+            .iter_mut()
+            .find(|view| view.scope == Scope::Channel(channel))
+            .unwrap();
+        let mut authoritative = view.clone();
+        authoritative.revision += 1;
+        authoritative.panes[0].kind = CardKind::Chat(admitted.clone());
+        if !delayed_edge {
+            *view = authoritative.clone();
+            drop(app.reconcile_shared_views());
+        }
+        while requests.try_recv().is_ok() {}
+
+        let composer = runtime(&app, card).target;
+        drop(app.handle_chat_ui(Action::CancelQueued(composer)));
+        assert!(app.chat_start_pending(card));
+        assert_eq!(
+            runtime(&app, card).composer.text(),
+            "First prompt remains local"
+        );
+        assert_eq!(
+            app.persistent_workspace().chat_drafts[&card],
+            "First prompt remains local"
+        );
+        drop(app.reconcile_shared_views());
+        if !delayed_edge {
+            assert_eq!(
+                app.card_state(card).unwrap().kind,
+                CardKind::Chat(admitted.clone())
+            );
+        }
+        assert!(requests.try_recv().is_err());
+        if !received_handle {
+            let result = late_handle.ok_or_else(|| chat::StartFailure::retry("lost reply"));
+            drop(app.handle_chat_ui(Action::Ready(
+                start_target,
+                Ready(Arc::new(Mutex::new(Some(result)))),
+            )));
+        }
+        let retirement = app.chat_ui.first_send_rollbacks[&card].target;
+        assert!(app.chat_ui.retiring.contains(&retirement));
+        let stale = app.chat_ui.next_target(card);
+        drop(app.handle_chat_ui(Action::Retired(stale, Ok(()))));
+        assert!(app.chat_start_pending(card));
+        assert!(requests.try_recv().is_err());
+        drop(app.handle_chat_ui(Action::Retired(retirement, Ok(()))));
+        assert!(app.chat_start_pending(card));
+        assert!(requests.try_recv().is_err());
+        if delayed_edge {
+            assert_ne!(
+                app.workspace_model
+                    .views
+                    .iter()
+                    .find(|view| view.scope == authoritative.scope)
+                    .unwrap()
+                    .panes[0]
+                    .kind,
+                authoritative.panes[0].kind
+            );
+        }
+        read_retired_first_send(&mut app, retirement, authoritative);
+        assert!(!app.chat_start_pending(card));
+        assert_eq!(
+            app.card_state(card).unwrap().kind,
+            CardKind::Chat(draft.clone())
+        );
+        if received_handle || delayed_edge {
+            let edits = std::iter::from_fn(|| requests.try_recv().ok()).collect::<Vec<_>>();
+            assert!(edits.iter().any(|edit| matches!(edit, ModelEdit::ChangeView {
+                change: Change::Update { before, pane }, ..
+            } if before.kind == CardKind::Chat(admitted.clone()) && pane.kind == CardKind::Chat(draft.clone()))),
+                "received handle: {received_handle}, delayed edge: {delayed_edge}, edits: {edits:?}");
+        }
+    }
+}
+
+#[test]
+fn a_peer_closing_the_pane_ends_its_cancelled_send_rollback_read() {
+    let (mut app, _directory, card, target) = fixture_for_provider(Provider::Claude);
+    let channel = crate::model::ChannelId::new();
+    Arc::make_mut(&mut app.durable)
+        .channels
+        .push(crate::model::ProjectChannel {
+            id: channel,
+            project_id: ProjectId::new(),
+            title: "First send".into(),
+            title_source: Default::default(),
+            ordinal: 1,
+            shared: false,
+            cards: vec![card],
+            focused: Some(card),
+            checkout: None,
+        });
+    app.workspace_model.identity = uuid::Uuid::new_v4();
+    let _requests = shared_channel(&mut app, channel, card);
+    let (target, attempt, result) = checkpoint(app.start_chat_draft(target));
+    drop(app.draft_start_checkpointed(target, attempt, result));
+    let composer = runtime(&app, card).target;
+    drop(app.handle_chat_ui(Action::CancelQueued(composer)));
+    let retirement = app.chat_ui.first_send_rollbacks[&card].target;
+    drop(app.handle_chat_ui(Action::Ready(
+        retirement,
+        Ready(Arc::new(Mutex::new(Some(Err(chat::StartFailure::retry(
+            "lost first-send reply",
+        )))))),
+    )));
+    assert!(app.chat_ui.retiring.contains(&retirement));
+    let read = app.handle_chat_ui(Action::Retired(retirement, Ok(())));
+    assert!(read.units() > 0);
+
+    // Shared projection drops runtime state through this boundary when it
+    // detaches a pane. The in-flight read can still deliver a late answer.
+    app.shared_chat_detach(card);
+    assert!(!app.chat_ui.first_send_rollbacks.contains_key(&card));
+
+    let late_read = app.handle_chat_ui(Action::FirstSendRollbackRead(
+        retirement,
+        true,
+        Err("workspace is offline".into()),
+    ));
+    assert_eq!(late_read.units(), 0);
+    assert!(!app.chat_start_pending(card));
+}
+
+#[test]
+fn giving_up_a_first_send_before_admission_restores_the_authoritative_draft() {
+    use crate::workspace_model::views::{Change, Pane, Scope};
+    for (waiting_for_seed, cancel) in [(true, true), (false, true), (false, false)] {
+        let (mut app, _directory, card, composer) = fixture_for_provider(Provider::Claude);
+        let source = runtime(&app, card).session.clone();
+        let images = runtime(&app, card).attachments.clone();
+        let channel = crate::model::ChannelId::new();
+        Arc::make_mut(&mut app.durable)
+            .channels
+            .push(crate::model::ProjectChannel {
+                id: channel,
+                project_id: ProjectId::new(),
+                title: "First send".into(),
+                title_source: Default::default(),
+                ordinal: 1,
+                shared: false,
+                cards: vec![card],
+                focused: Some(card),
+                checkout: None,
+            });
+        app.workspace_model.identity = uuid::Uuid::new_v4();
+        let (requests, seed) = if waiting_for_seed {
+            let (publisher, requests) = test_model_channel();
+            app.workspace_model_tx = publisher;
+            app.persist();
+            let seed = requests.try_recv().expect("the original draft is seeding");
+            let mut view = View::empty(channel);
+            view.revision = 1;
+            view.panes
+                .push(Pane::from_card(app.card_state(card).unwrap(), None).unwrap());
+            (requests, Some((seed, view)))
+        } else {
+            (shared_channel(&mut app, channel, card), None)
+        };
+        let (target, attempt, result) = checkpoint(app.start_chat_draft(composer));
+        drop(app.draft_start_checkpointed(target, attempt, result));
+        let candidate = runtime(&app, card).session.clone();
+        assert_ne!(candidate.id, source.id);
+        assert_eq!(app.first_send_held(card), waiting_for_seed);
+        let start = app.chat_ui.attempt(card).map(|attempt| attempt.target);
+        if cancel {
+            drop(app.handle_chat_ui(Action::CancelQueued(composer)));
+        }
+        if let Some(start) = start {
+            drop(app.handle_chat_ui(Action::Ready(
+                start,
+                Ready(Arc::new(Mutex::new(Some(Err(chat::StartFailure::retry(
+                    "fixture host refused before reserving the candidate",
+                )))))),
+            )));
+            assert!(app.chat_start_pending(card));
+            app.persist();
+            drop(app.handle_chat_ui(Action::Retired(start, Ok(()))));
+            assert!(app.chat_start_pending(card));
+            let view = app
+                .workspace_model
+                .views
+                .iter()
+                .find(|view| view.scope == Scope::Channel(channel))
+                .unwrap()
+                .clone();
+            read_retired_first_send(&mut app, start, view);
+        }
+        if let Some((seed, view)) = seed {
+            acknowledge_seed(&mut app, seed, view);
+        }
+        app.persist();
+        app.session
+            .as_ref()
+            .unwrap()
+            .flush(Duration::from_secs(5))
+            .unwrap();
+        assert!(!app.chat_start_pending(card));
+        assert_eq!(runtime(&app, card).session, source);
+        assert_eq!(stored(&app, card), source);
+        assert_eq!(
+            runtime(&app, card).composer.text(),
+            "First prompt remains local"
+        );
+        assert_eq!(runtime(&app, card).attachments, images);
+        assert_eq!(
+            app.workspace_model
+                .views
+                .iter()
+                .find(|view| view.scope == Scope::Channel(channel))
+                .unwrap()
+                .panes[0]
+                .kind,
+            CardKind::Chat(source)
+        );
+        assert!(
+            !std::iter::from_fn(|| requests.try_recv().ok()).any(|edit| matches!(edit,
+            ModelEdit::ChangeView { change: Change::Update { pane, .. }, .. }
+                if matches!(&pane.kind, CardKind::Chat(session) if session.id == candidate.id)))
+        );
+    }
+}

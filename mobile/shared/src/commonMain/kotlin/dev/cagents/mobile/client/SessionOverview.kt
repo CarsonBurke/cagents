@@ -1,7 +1,6 @@
 package dev.cagents.mobile.client
 
 import dev.cagents.mobile.protocol.Activity
-import dev.cagents.mobile.protocol.AgentOwner
 import dev.cagents.mobile.protocol.Notice
 import dev.cagents.mobile.protocol.NoticeKind
 import dev.cagents.mobile.protocol.Session
@@ -41,17 +40,8 @@ data class SessionOverview(
 
     companion object {
         fun of(sessions: List<Session>, notices: List<Notice>): SessionOverview {
-            val lineages = sessions.mapTo(HashSet()) { it.lineage }
-            fun ownerOf(session: Session): String? = session.agent
-                ?.takeIf { it.owner == AgentOwner.Session }
-                ?.ownerLineage
-                ?.takeIf { it != session.lineage && it in lineages }
-
-            val agentsByOwner = sessions.filter { ownerOf(it) != null }.groupBy { ownerOf(it)!! }
             val newestFirst = compareByDescending<Session> { it.activeAt ?: 0L }
-            val entries = sessions
-                .filter { ownerOf(it) == null }
-                .map { SessionEntry(it, agentsByOwner[it.lineage].orEmpty().sortedWith(newestFirst)) }
+            val entries = nestAgents(sessions)
 
             val bySession = sessions.associateBy { it.id }
             // Notices arrive newest first. Only those asking something of the

@@ -103,7 +103,53 @@ enum Command {
     Register(Weak<State>, Vec<PathBuf>, mpsc::SyncSender<()>),
     Remove(uuid::Uuid),
     Events,
+    #[cfg(all(test, target_os = "linux"))]
+    InspectNativeWatches(PathBuf, mpsc::SyncSender<usize>),
 }
+
+/// Samples the kernel between coordinator operations. A test thread reading
+/// fdinfo directly can otherwise catch a rebuild between unwatch and watch.
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn native_watch_count(path: &Path) -> usize {
+    let service = SERVICE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .expect("document watch service is running")
+        .clone();
+    let (reply, response) = mpsc::sync_channel(1);
+    service
+        .send(Command::InspectNativeWatches(path.to_owned(), reply))
+        .expect("document watch service accepts inspection");
+    response
+        .recv()
+        .expect("document watch inspection completed")
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn count_kernel_watches(path: &Path) -> usize {
+    use std::os::unix::fs::MetadataExt;
+
+    let inode = path.metadata().unwrap().ino();
+    std::fs::read_dir("/proc/self/fdinfo")
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+        .map(|text| {
+            text.lines()
+                .filter(|line| {
+                    line.starts_with("inotify wd:")
+                        && line.split_whitespace().any(|part| {
+                            part.strip_prefix("ino:")
+                                .and_then(|value| u64::from_str_radix(value, 16).ok())
+                                == Some(inode)
+                        })
+                })
+                .count()
+        })
+        .sum()
+}
+
 #[derive(Default)]
 struct Pending {
     queued: bool,
@@ -258,6 +304,11 @@ fn run(commands: mpsc::Receiver<Command>, wake: mpsc::Sender<Command>) {
                 changes = Some(std::mem::take(
                     &mut *pending.lock().unwrap_or_else(|p| p.into_inner()),
                 ));
+            }
+            #[cfg(all(test, target_os = "linux"))]
+            Command::InspectNativeWatches(path, reply) => {
+                let _ = reply.send(count_kernel_watches(&path));
+                continue;
             }
         }
         entries.retain(|_, entry| entry.state.strong_count() > 0);

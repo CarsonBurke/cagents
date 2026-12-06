@@ -225,6 +225,13 @@ pub fn open_existing_private_file_readonly(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+/// Validate a file opened through a retained directory without changing it.
+pub(crate) fn validate_private_open_file(path: &Path, file: &File) -> io::Result<()> {
+    let metadata = file.metadata()?;
+    validate_owned_regular_file(path, &metadata)?;
+    require_private_link(path, &metadata)
+}
+
 fn require_private_link(path: &Path, metadata: &fs::Metadata) -> io::Result<()> {
     if metadata.mode() & 0o077 != 0 || metadata.nlink() != 1 {
         return Err(storage_error(

@@ -4,7 +4,7 @@
 #
 #   scripts/mobile-pair-fixture start CAGENTS_BIN_DIR [--host ADDRESS]... [--port PORT]
 #                                     [--host-key ed25519|ecdsa|rsa] [--certificate]
-#                                     [--evidence-task TASK]
+#                                     [--evidence-task TASK] [--without-features]
 #   scripts/mobile-pair-fixture code              # prints a new pairing code, writes code.png
 #   scripts/mobile-pair-fixture requests          # the phone's request, once it has asked
 #   scripts/mobile-pair-fixture allow | decline   # answer it, as the desktop's popover does
@@ -38,6 +38,11 @@
 # TASK/target-before/dev-runtime. NATIVE_EVIDENCE names the tool to run
 # (default: the task's tool copy from `--remote`, else this checkout's).
 #
+# --without-features plays a computer whose cagents predates the welcome's
+# feature list (docs/mobile-api.md, "Features"): the phone's bridges answer
+# with neither `features` nor `conversation_details`, so the app shows what
+# it does for an older computer.
+#
 # --host-key picks the host key's type, ed25519 by default; pairing codes
 # need ed25519, but a computer set up by hand may have any. --certificate
 # also gives sshd a host certificate for it, signed by a throwaway CA, which
@@ -62,6 +67,9 @@ bridge_command() {
     else
         printf 'env HOME=%s/home XDG_RUNTIME_DIR=%s/run %s/cagents daemon bridge --mobile' "$base" "$base" "$bin"
     fi
+    if [ "${without_features:-false}" = true ]; then
+        printf ' | /usr/bin/python3 -I -u %s/without-features.py' "$base"
+    fi
 }
 [ $# -ge 1 ] || die "usage: see the comment at the top of $0"
 command=$1
@@ -78,6 +86,7 @@ start)
     key_type=ed25519
     certificate=false
     evidence_task=
+    without_features=false
     while [ $# -gt 0 ]; do
         case $1 in
             --host) hosts+=("$2"); shift 2 ;;
@@ -95,6 +104,7 @@ start)
                 shift 2
                 ;;
             --certificate) certificate=true; shift ;;
+            --without-features) without_features=true; shift ;;
             *) die "unknown option $1" ;;
         esac
     done
@@ -130,6 +140,7 @@ EOF
         printf 'key_type=%q\n' "$key_type"
         printf 'hosts=(%s)\n' "$(printf '%q ' "${hosts[@]}")"
         printf 'evidence_task=%q\n' "$evidence_task"
+        printf 'without_features=%q\n' "$without_features"
         if [ -n "$evidence_task" ]; then
             tool=${NATIVE_EVIDENCE:-}
             if [ -z "$tool" ]; then
@@ -142,6 +153,23 @@ EOF
             printf 'evidence_tool=%q\n' "$(cd "$(dirname "$tool")" && pwd)/${tool##*/}"
         fi
     } >"$state"
+    if $without_features; then
+        # The bridge's welcome, as a computer from before features sent it;
+        # every other line passes through as it comes.
+        cat >"$base/without-features.py" <<'PY'
+import json, sys
+out = sys.stdout.buffer
+for line in iter(sys.stdin.buffer.readline, b""):
+    if b'"welcome"' in line:
+        message = json.loads(line)
+        if message.get("type") == "welcome":
+            message.pop("features", None)
+            message.pop("conversation_details", None)
+            line = json.dumps(message, separators=(",", ":")).encode() + b"\n"
+    out.write(line)
+    out.flush()
+PY
+    fi
     sshd=$(command -v sshd || echo /usr/sbin/sshd)
     "$sshd" -f "$base/sshd_config" -E "$base/sshd.log"
     for _ in $(seq 50); do [ -s "$base/sshd.pid" ] && break; sleep 0.1; done

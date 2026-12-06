@@ -29,6 +29,7 @@ mod context_sections;
 mod daemon_health_ui;
 mod daemon_recovery;
 mod daemon_stop;
+mod device_github;
 mod device_load_ui;
 mod device_reconnect;
 mod device_ui;
@@ -298,6 +299,18 @@ pub struct StartedTerminal {
     save_failure: Option<terminal_save::Failure>,
 }
 
+#[derive(Debug, Clone)]
+pub enum RestoredAgentAttachment {
+    Attached(Box<StartedTerminal>),
+    Absent(Box<TerminalSession>),
+}
+
+impl RestoredAgentAttachment {
+    fn attached(started: StartedTerminal) -> Self {
+        Self::Attached(Box::new(started))
+    }
+}
+
 const TOOLBAR_FOCUS_ID: &str = "cagents-workspace-toolbar";
 const NOTICE_ROW_HEIGHT: f32 = design::ROW_HEIGHT;
 const BROWSER_TOOLBAR_HEIGHT: f32 = design::ROW_HEIGHT;
@@ -394,6 +407,10 @@ enum NoticeKey {
     UpdateVerification(String),
     /// Deleting this channel, which stopped short.
     ChannelDelete(crate::model::ChannelId),
+    /// Opening this device file in this computer's app.
+    DeviceFileOpen(uuid::Uuid),
+    /// Reviewing a merged checkout before removing it.
+    MergedWorktree(crate::model::WorktreeId),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -405,6 +422,7 @@ struct TransientNotice {
     /// bug report or a search; drawn beneath the message.
     details: Option<String>,
     key: Option<NoticeKey>,
+    merged_worktree_fingerprint: Option<String>,
     /// Whether this is the only answer to something the reader asked for. The
     /// daemon's health banner stands in for reports nobody asked for, but it
     /// can't say that this request failed, and goes once the daemon answers.
@@ -455,7 +473,10 @@ impl NoticeLog {
         // Recorded while paused, a confirmation's countdown starts with the
         // resume: `resume` moves every deadline on by the pause's length.
         let counted_from = self.paused_at.unwrap_or(now);
-        let expires_at = (notice.severity == NoticeSeverity::Success
+        // A device file's copy in progress stays until it resolves: the
+        // person waits on it, however long the link takes.
+        let in_progress = matches!(notice.key, Some(NoticeKey::DeviceFileOpen(_)));
+        let expires_at = ((notice.severity == NoticeSeverity::Success && !in_progress)
             || notice.key == Some(NoticeKey::ClipboardRead))
         .then(|| counted_from + NOTICE_SUCCESS_LIFETIME);
         // A keyed notice takes over its key's entry, whatever either says, so
@@ -733,6 +754,7 @@ impl TransientNotice {
             message: message.into(),
             details: None,
             key: None,
+            merged_worktree_fingerprint: None,
             answers_request: false,
         }
     }
@@ -769,6 +791,13 @@ impl TransientNotice {
     fn with_key(mut self, key: NoticeKey) -> Self {
         self.key = Some(key);
         self
+    }
+
+    fn merged_worktree_acknowledgement(&self) -> Option<(crate::model::WorktreeId, &str)> {
+        let Some(NoticeKey::MergedWorktree(worktree)) = self.key else {
+            return None;
+        };
+        Some((worktree, self.merged_worktree_fingerprint.as_deref()?))
     }
 
     fn with_details(mut self, details: impl Into<String>) -> Self {
@@ -3060,6 +3089,8 @@ struct WindowView {
     settings_category: Option<SettingsCategory>,
     #[serde(default)]
     settings_search: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    acknowledged_merged_worktree_notices: BTreeMap<crate::model::WorktreeId, String>,
 }
 
 /// Captured on the event loop; all storage work runs on the blocking pool.
@@ -3071,7 +3102,8 @@ struct SettingsSave {
     view: WindowView,
     store: Option<Arc<crate::persistence::StateStore>>,
     lane: Arc<std::sync::Mutex<Option<SettingsSaved>>>,
-    reset: bool,
+    chat_preferences: HashMap<settings::ChatPreference, u64>,
+    reset_generation: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -3098,11 +3130,21 @@ impl SettingsSave {
                 .save_window_view(&value)
                 .map_err(|error| error.to_string())?;
         }
-        if self.reset {
+        let already_saved = lane.as_ref().map_or(0, |saved| saved.generation);
+        if self
+            .reset_generation
+            .is_some_and(|generation| generation > already_saved)
+        {
             settings::save(&self.path, &self.desired)
         } else {
             let base = lane.as_ref().map_or(&self.base, |saved| &saved.settings);
-            settings::save_merged(&self.path, base, &self.desired)
+            let explicit =
+                self.chat_preferences
+                    .into_iter()
+                    .filter_map(|(preference, generation)| {
+                        (generation > already_saved).then_some(preference)
+                    });
+            settings::save_merged_with_chat_preferences(&self.path, base, &self.desired, explicit)
         }
         .map_err(|error| error.to_string())?;
         let saved = SettingsSaved {
@@ -3870,12 +3912,12 @@ pub enum Message {
         terminal: TerminalId,
         result: Result<Option<TerminalSurface>, String>,
     },
-    /// `None` when the terminal is no longer hosted and would have to be
-    /// launched again, which waits until its card is opened.
+    /// A background restore either attached a terminal or checked that its
+    /// saved recipe is available to relaunch when someone opens the card.
     RestoredAgentAttached {
         card: CardId,
         terminal: TerminalId,
-        result: Result<Option<StartedTerminal>, String>,
+        result: Result<RestoredAgentAttachment, String>,
     },
     TerminalHandoffsCommitted {
         result: Result<Vec<(TerminalSession, Result<(), String>)>, String>,
@@ -3907,6 +3949,11 @@ pub enum Message {
         project_id: ProjectId,
         generation: u64,
         result: Result<crate::device_service::Navigation, crate::device_service::ReadFailure>,
+    },
+    /// What a device's gh read of a project's GitHub came to.
+    DeviceGitHubRead {
+        project_id: ProjectId,
+        result: Result<crate::repository::GitHubRead, String>,
     },
     RepositoryLoaded {
         open_cards: bool,
@@ -4016,6 +4063,7 @@ pub enum Message {
     StartupReported(Result<(), String>),
     VerifyStartupPanes,
     StartupStateInspected(startup_gate::Inspection),
+    LateStartupStateInspected(startup_gate::LateInspection),
     StartupPanesSaved(Result<SettingsSaved, String>, Result<(), String>),
     UiUpdate(instance::UiUpdateRequest),
     #[cfg(target_os = "linux")]
@@ -4165,6 +4213,12 @@ pub enum Message {
     /// A file link opened in its system application: the file's name, and
     /// what the opener reported.
     SystemFileOpened(String, Result<(), String>),
+    /// Bytes of a device file being opened here that have arrived, of how
+    /// many.
+    DeviceFileProgress(uuid::Uuid, u64, u64),
+    /// A device file being opened here was copied to this computer, or why
+    /// it wasn't.
+    DeviceFileFetched(uuid::Uuid, Result<PathBuf, String>),
     FileRevealed(Result<file_manager::RevealOutcome, String>),
     NewBrowser,
     ExternalUrlOpened(Result<(), String>),
@@ -4673,6 +4727,21 @@ struct CardLabels {
     unavailable: &'static str,
 }
 
+/// What a terminal tab whose number could show is titled, resolved once per
+/// projection: before any tab is dressed, which tabs show their numbers
+/// depends on every tab's title in the scope.
+#[derive(Debug, PartialEq, Eq)]
+struct TerminalTabTitle {
+    /// The checkout whose terminals are numbered together.
+    scope: PathBuf,
+    /// The title as its pane reports it, before a launch fallback.
+    reported: String,
+    /// The title as the narrowest surface naming the tab shows it: a sidebar
+    /// row or the workspace switcher drops the checkout's own directory
+    /// ("fish · casmi" reads "fish"), so tabs alike there are told apart too.
+    key: String,
+}
+
 /// Inputs that can change a terminal's presentation. Ordinary runtime wakes
 /// reuse the numbered title instead of allocating it again for every pane.
 #[derive(Debug)]
@@ -4680,7 +4749,8 @@ struct TerminalTitleSource {
     reported: String,
     directory: PathBuf,
     program: String,
-    ordinal: u32,
+    /// The number the title shows, only for a tab titled as another is.
+    ordinal: Option<u32>,
     fallback: bool,
 }
 
@@ -4691,7 +4761,13 @@ impl TerminalTitleSource {
         title.is_empty()
     }
 
-    fn describes(&self, title: &str, directory: &Path, program: &str, ordinal: u32) -> bool {
+    fn describes(
+        &self,
+        title: &str,
+        directory: &Path,
+        program: &str,
+        ordinal: Option<u32>,
+    ) -> bool {
         let fallback = Self::fallback(title);
         self.reported == title
             && self.ordinal == ordinal
@@ -4727,7 +4803,6 @@ struct CardChrome {
     type_label: &'static str,
     title: String,
     title_width: f32,
-    compact_title: Option<String>,
     terminal_ordinal_suffix: Option<String>,
     terminal_title_source: Option<TerminalTitleSource>,
     focused_name: String,
@@ -4770,7 +4845,6 @@ impl CardChrome {
             type_label,
             title: title.to_owned(),
             title_width: chrome_ui::measure_tab_title(title),
-            compact_title: None,
             terminal_ordinal_suffix: None,
             terminal_title_source: None,
             caption: caption.to_owned(),
@@ -4926,6 +5000,7 @@ pub struct Cagents {
     startup_gate: startup_gate::State,
     device_ui: device_ui::State,
     device_update_ui: device_update_ui::State,
+    device_github: device_github::State,
     phone_ui: phone_ui::State,
     workspace: Workspace,
     durable: Arc<WorkspaceState>,
@@ -5062,6 +5137,7 @@ pub struct Cagents {
     settings: AppSettings,
     settings_base: AppSettings,
     settings_save_generation: u64,
+    pending_chat_preferences: HashMap<settings::ChatPreference, u64>,
     settings_ack_generation: u64,
     settings_reset_generation: Option<u64>,
     settings_save_lane: Arc<std::sync::Mutex<Option<SettingsSaved>>>,
@@ -5104,6 +5180,8 @@ pub struct Cagents {
     browser_parent_lifetime: Option<Arc<ParentWindowLifetime>>,
     /// Hands URLs to the system browser; tests record them instead.
     system_url_opener: file_manager::SystemUrlOpener,
+    /// Device files being copied here to open in this computer's apps.
+    device_file_opens: HashMap<uuid::Uuid, file_ui::DeviceFileOpen>,
     /// Compositor scale, before the user's interface scale multiplier.
     window_scale_factor: f32,
     /// Starts at an estimate, because the pane density and the strip's viewport
@@ -5540,6 +5618,9 @@ impl Cagents {
         if let Some(view) = &view {
             self.worktree_offsets.clone_from(&view.worktree_offsets);
             self.channel_offsets.clone_from(&view.channel_offsets);
+            self.project_ui
+                .acknowledged_merged_worktree_notices
+                .clone_from(&view.acknowledged_merged_worktree_notices);
         }
         let saved_scope = (
             self.durable.active_worktree.clone(),
@@ -5661,6 +5742,7 @@ impl Cagents {
                 return Task::none();
             }
             self.project_ui.closed.remove(&repository);
+            self.cancel_published_project_reopen(&repository);
             self.project_ui.reopening.insert(project_id, repository);
         }
         self.repository_load_sequence = self.repository_load_sequence.wrapping_add(1);
@@ -6025,14 +6107,18 @@ impl Cagents {
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
                 if existing_only {
-                    return attach_initial_terminal(card, session, sender).map(Some);
+                    return attach_initial_terminal(card, session, sender)
+                        .map(RestoredAgentAttachment::attached);
                 }
                 let connect =
                     || crate::terminal::connect_ready_daemon().map_err(|error| error.to_string());
-                let Some((recovered, mode)) = restored_attachment(shared, session, connect)? else {
-                    return Ok(None);
+                let Some((recovered, mode)) =
+                    restored_attachment(shared, session.clone(), connect)?
+                else {
+                    return Ok(RestoredAgentAttachment::Absent(Box::new(session)));
                 };
-                open_terminal(None, card, recovered, mode, config, sender, false, None).map(Some)
+                open_terminal(None, card, recovered, mode, config, sender, false, None)
+                    .map(RestoredAgentAttachment::attached)
             })
             .await
             .map_err(|error| format!("terminal worker join failed: {error}"))
@@ -6196,7 +6282,7 @@ impl Cagents {
                 if let Some(failure) = started.save_failure {
                     self.record_terminal_save_failure(card, failure);
                 }
-                self.startup_terminal_attached(card);
+                self.startup_terminal_attempt_settled(card);
                 if let Some(proof) = started.session.continuity.live_proof().filter(|_| !unsaved) {
                     // A replacement daemon cannot own the previous
                     // daemon's in-memory receipts.
@@ -8943,6 +9029,22 @@ impl Cagents {
         {
             self.sync_terminal_ordinals();
         }
+        // Which terminal tabs show their numbers, before any is dressed.
+        let held_closed = self.closed_cards_on_the_strip();
+        let terminal_titles = {
+            let roots = self.indexed_worktree_roots();
+            let channeled = worktree_ui::channeled_cards(&self.durable);
+            self.durable
+                .cards
+                .iter()
+                .filter_map(|card| {
+                    self.terminal_tab_title(card, &held_closed, &roots, &channeled)
+                        .map(|title| (card.id, title))
+                })
+                .collect()
+        };
+        self.chrome_ui.terminal_titles = terminal_titles;
+        self.find_ambiguous_terminals();
         // The first titled channel holding each card, as `card_display_title`
         // finds it, in one pass rather than one channel scan per chat.
         // And the first channel holding it at all, for where it works.
@@ -8956,7 +9058,6 @@ impl Cagents {
                 }
             }
         }
-        let held_closed = self.closed_cards_on_the_strip();
         let mut presentation_updates = Vec::new();
         let mut dressed = 0;
         for card in &self.durable.cards {
@@ -9083,8 +9184,18 @@ impl Cagents {
                 .set(self.shared_views.chrome_cards_visited.get() + 1);
         }
         let type_label = self.card_labels(Some(&card.kind)).type_label;
+        // A terminal's title was resolved for this projection already.
+        let reported = self
+            .chrome_ui
+            .terminal_titles
+            .get(&card.id)
+            .map(|title| title.reported.as_str());
         let title = self.repository_chrome_with(card, || {
-            self.card_display_title_with_chat_title(card, || self.chat_channel_title(card, channel))
+            reported.unwrap_or_else(|| {
+                self.card_display_title_with_chat_title(card, || {
+                    self.chat_channel_title(card, channel)
+                })
+            })
         });
         let presentation = if matches!(card.kind, CardKind::Browser(_))
             && self
@@ -9105,28 +9216,24 @@ impl Cagents {
             let mut chrome = CardChrome::new(card.id, type_label, &title, &caption)
                 .with_caption_source(caption_source.into_owned())
                 .with_works_in(works_in);
-            if matches!(card.kind, CardKind::Terminal(_))
+            if let CardKind::Terminal(session) = &card.kind
                 && !self.chrome_ui.user_titles.contains_key(&card.id)
-                && let Some(ordinal) = self.chrome_ui.terminal_ordinals.get(&card.id)
+                && self.chrome_ui.terminal_ordinals.contains_key(&card.id)
             {
-                let suffix = format!(" ({ordinal})");
-                let base = title.strip_suffix(&suffix).unwrap_or(&title);
-                chrome.compact_title = Some(format!("{ordinal} {base}"));
-                chrome.terminal_ordinal_suffix = Some(suffix);
-                if let CardKind::Terminal(session) = &card.kind {
-                    let reported = self.card_display_title(card);
-                    let directory = self
-                        .terminal_working_directories
-                        .get(&card.id)
-                        .unwrap_or(&session.launch.working_directory);
-                    chrome.terminal_title_source = Some(TerminalTitleSource {
-                        reported: reported.to_owned(),
-                        directory: directory.clone(),
-                        program: session.launch.program.clone(),
-                        ordinal: *ordinal,
-                        fallback: TerminalTitleSource::fallback(reported),
-                    });
-                }
+                let ordinal = self.shown_terminal_ordinal(card.id);
+                chrome.terminal_ordinal_suffix = ordinal.map(|ordinal| format!(" ({ordinal})"));
+                let reported = reported.unwrap_or_else(|| self.card_display_title(card));
+                let directory = self
+                    .terminal_working_directories
+                    .get(&card.id)
+                    .unwrap_or(&session.launch.working_directory);
+                chrome.terminal_title_source = Some(TerminalTitleSource {
+                    reported: reported.to_owned(),
+                    directory: directory.clone(),
+                    program: session.launch.program.clone(),
+                    ordinal,
+                    fallback: TerminalTitleSource::fallback(reported),
+                });
             }
             Some(chrome)
         } else {
@@ -9174,6 +9281,35 @@ impl Cagents {
                 Self::wears_chrome(card, &held_closed) && !self.card_chrome.contains_key(id);
         }
         if needs_full_chrome {
+            return self.sync_chrome();
+        }
+        // A terminal retitled, moved or closed can make another's title
+        // ambiguous or plain again, which only the full pass renumbers.
+        let mut retitled = false;
+        let titles = {
+            let roots = self.indexed_worktree_roots();
+            let channeled = worktree_ui::channeled_cards(&self.durable);
+            cards
+                .iter()
+                .map(|id| {
+                    let title = self.card_state(*id).and_then(|card| {
+                        self.terminal_tab_title(card, &held_closed, &roots, &channeled)
+                    });
+                    (*id, title)
+                })
+                .collect::<Vec<_>>()
+        };
+        for (id, title) in titles {
+            let id = &id;
+            if self.chrome_ui.terminal_titles.get(id) != title.as_ref() {
+                retitled = true;
+                match title {
+                    Some(title) => self.chrome_ui.terminal_titles.insert(*id, title),
+                    None => self.chrome_ui.terminal_titles.remove(id),
+                };
+            }
+        }
+        if retitled && self.find_ambiguous_terminals() {
             return self.sync_chrome();
         }
         #[cfg(test)]
@@ -9243,29 +9379,101 @@ impl Cagents {
                 .terminal_working_directories
                 .get(&card.id)
                 .unwrap_or(&session.launch.working_directory);
-            if let Some(ordinal) = self.chrome_ui.terminal_ordinals.get(&card.id)
+            let ordinal = self.shown_terminal_ordinal(card.id);
+            if self.chrome_ui.terminal_ordinals.contains_key(&card.id)
                 && let Some(chrome) = self.card_chrome.get(&card.id)
                 && chrome.terminal_title_source.as_ref().is_some_and(|source| {
-                    source.describes(title, directory, &session.launch.program, *ordinal)
+                    source.describes(title, directory, &session.launch.program, ordinal)
                 })
             {
                 return Cow::Borrowed(chrome.title.as_str());
             }
-            let title = if TerminalTitleSource::fallback(title) {
-                let process = Path::new(&session.launch.program)
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy();
-                Cow::Owned(crate::names::process_title(&process, directory))
-            } else {
-                Cow::Borrowed(title)
-            };
-            if let Some(ordinal) = self.chrome_ui.terminal_ordinals.get(&card.id) {
+            let title = Self::terminal_title_or_process(session, title, directory);
+            if let Some(ordinal) = ordinal {
                 return Cow::Owned(format!("{title} ({ordinal})"));
             }
             return title;
         }
         Cow::Borrowed(title)
+    }
+
+    /// `title`, or for a terminal that reported none, the "command ·
+    /// directory" of the program it launched.
+    fn terminal_title_or_process<'a>(
+        session: &TerminalSession,
+        title: &'a str,
+        directory: &Path,
+    ) -> Cow<'a, str> {
+        if TerminalTitleSource::fallback(title) {
+            let process = Path::new(&session.launch.program)
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy();
+            Cow::Owned(crate::names::process_title(&process, directory))
+        } else {
+            Cow::Borrowed(title)
+        }
+    }
+
+    /// The number a terminal tab shows after its title: only one titled as
+    /// another tab in its scope is, which the number then tells apart.
+    fn shown_terminal_ordinal(&self, card: CardId) -> Option<u32> {
+        self.chrome_ui
+            .ambiguous_terminals
+            .contains(&card)
+            .then(|| self.chrome_ui.terminal_ordinals.get(&card).copied())
+            .flatten()
+    }
+
+    /// What `card`'s tab is titled, or `None` for a tab that shows no
+    /// number: not a terminal, closed beyond the strip, or titled by the user.
+    fn terminal_tab_title<'a>(
+        &'a self,
+        card: &'a CardState,
+        held_closed: &[CardId],
+        roots: &impl worktree_ui::ResolveRoot<'a>,
+        channeled: &HashSet<CardId>,
+    ) -> Option<TerminalTabTitle> {
+        let CardKind::Terminal(session) = &card.kind else {
+            return None;
+        };
+        if !Self::wears_chrome(card, held_closed)
+            || self.chrome_ui.user_titles.contains_key(&card.id)
+            || !self.chrome_ui.terminal_ordinals.contains_key(&card.id)
+        {
+            return None;
+        }
+        let directory = self
+            .terminal_working_directories
+            .get(&card.id)
+            .unwrap_or(&session.launch.working_directory);
+        let reported = self.card_display_title(card);
+        let title = Self::terminal_title_or_process(session, reported, directory);
+        let scope = self.unchanneled_card_worktree_indexed(card, roots);
+        // As `pane_row_title` shows it, beside the checkout's own row.
+        let place = scope.filter(|_| !channeled.contains(&card.id));
+        let key = self.titled_beside_place(card, &title, place).to_owned();
+        Some(TerminalTabTitle {
+            scope: scope.unwrap_or_else(|| Path::new("")).to_owned(),
+            reported: reported.to_owned(),
+            key,
+        })
+    }
+
+    /// Finds the terminal tabs titled alike from `terminal_titles`, and
+    /// whether that changed which tabs show their number.
+    fn find_ambiguous_terminals(&mut self) -> bool {
+        let mut seen = HashMap::<(&Path, &str), CardId>::new();
+        let mut ambiguous = HashSet::new();
+        for (id, title) in &self.chrome_ui.terminal_titles {
+            if let Some(first) = seen.insert((title.scope.as_path(), title.key.as_str()), *id) {
+                ambiguous.insert(first);
+                ambiguous.insert(*id);
+            }
+        }
+        let changed = ambiguous != self.chrome_ui.ambiguous_terminals;
+        self.chrome_ui.ambiguous_terminals = ambiguous;
+        changed
     }
 
     /// What `card`'s caption is formatted from: the editor's file, a
@@ -12854,7 +13062,10 @@ impl Cagents {
             Some(CardRuntime::Loading) if self.terminal_retry_pending(id) => self
                 .terminal_retry_view(id)
                 .expect("retry presentation exists"),
-            Some(CardRuntime::Loading) if self.startup_terminal_gave_up(id) => {
+            Some(CardRuntime::Loading)
+                if self.startup_terminal_gave_up(id)
+                    || self.restored_terminal_waiting_for_registry(id) =>
+            {
                 widget::container(
                     widget::container(
                         widget::column::with_children(vec![
@@ -15843,6 +16054,10 @@ impl Cagents {
             channel_offsets: self.channel_offsets.clone(),
             settings_category: Some(self.settings_category),
             settings_search: self.settings_search.clone(),
+            acknowledged_merged_worktree_notices: self
+                .project_ui
+                .acknowledged_merged_worktree_notices
+                .clone(),
         };
         if let Some(channel) = self.durable.active_channel {
             view.channel_offsets
@@ -15862,13 +16077,16 @@ impl Cagents {
             view,
             store: self.session.as_ref().map(SessionRuntime::operation_store),
             lane: Arc::clone(&self.settings_save_lane),
-            reset: self.settings_reset_generation.is_some(),
+            chat_preferences: self.pending_chat_preferences.clone(),
+            reset_generation: self.settings_reset_generation,
         })
     }
 
     fn acknowledge_settings_save(&mut self, saved: SettingsSaved) {
         if saved.generation >= self.settings_ack_generation {
             self.settings_ack_generation = saved.generation;
+            self.pending_chat_preferences
+                .retain(|_, generation| *generation > saved.generation);
             self.settings_base = saved.settings;
             self.settings_path = Some(saved.path);
             if self
@@ -15878,6 +16096,16 @@ impl Cagents {
                 self.settings_reset_generation = None;
             }
         }
+    }
+
+    fn save_chat_preference(&mut self, preference: settings::ChatPreference) -> Task<Message> {
+        // An unreadable settings file still permits a local choice.
+        if self.settings_path.is_none() || self.settings_write_blocked {
+            return Task::none();
+        }
+        self.pending_chat_preferences
+            .insert(preference, self.settings_save_generation + 1);
+        self.save_settings_task(false)
     }
 
     fn save_settings_now(&mut self) -> Result<(), String> {
@@ -17112,6 +17340,7 @@ impl Application for Cagents {
             session_recovery: session_recovery::State::default(),
             settings_base: settings.clone(),
             settings_save_generation: 0,
+            pending_chat_preferences: HashMap::new(),
             settings_ack_generation: 0,
             settings_reset_generation: None,
             settings_save_lane: Arc::new(std::sync::Mutex::new(None)),
@@ -17142,6 +17371,7 @@ impl Application for Cagents {
             #[cfg(feature = "integrated-browser")]
             browser_parent_lifetime: None,
             system_url_opener: file_manager::SystemUrlOpener::default(),
+            device_file_opens: HashMap::new(),
             window_scale_factor,
             window_width: 1_600.0,
             window_height: 900.0,
@@ -17173,6 +17403,7 @@ impl Application for Cagents {
             operation_recovery: Default::default(),
             device_ui: device_ui::State::default(),
             device_update_ui: device_update_ui::State::default(),
+            device_github: device_github::State::default(),
             phone_ui: phone_ui::State::default(),
             account_ui: account_ui::State::installation().into(),
             sign_ins: account_ui::SignIns::default(),
@@ -18438,18 +18669,15 @@ impl Cagents {
                 result,
             } => {
                 match result {
-                    Ok(Some(started)) => self.terminal_started(card, TerminalStartIntent::Background, terminal, Ok(started)),
-                    // Nobody is looking at this card, so its failure is not
-                    // shown here. Opening it starts the terminal again and
-                    // reports whatever still stands in the way; a startup gate
-                    // reports it rather than waiting for that.
-                    result => {
+                    Ok(RestoredAgentAttachment::Attached(started)) => self.terminal_started(card, TerminalStartIntent::Background, terminal, Ok(*started)),
+                    Ok(RestoredAgentAttachment::Absent(source)) => {
+                        self.startup_terminal_confirmed_absent(card, *source);
+                        self.finish_terminal_start(card)
+                    }
+                    Err(reason) => {
                         if self.card_state(card).is_some_and(|state| matches!(&state.kind, CardKind::Terminal(session) if session.id == terminal)) {
                             self.startup_gate.initial_panes.settled(card, terminal);
                         }
-                        let reason = result.err().unwrap_or_else(|| {
-                            "the terminal service no longer hosts it; open it to relaunch".into()
-                        });
                         self.startup_attach_failed(card, terminal, reason);
                         self.finish_terminal_start(card)
                     }
@@ -18486,9 +18714,17 @@ impl Cagents {
                 {
                     return Task::none();
                 }
-                let insertion = payload
-                    .decode()
-                    .insertion(crate::file_drop::Spelling::Shell);
+                // A device's shell can't open this computer's files.
+                let dropped = payload.decode();
+                let insertion = if crate::device::is_remote() {
+                    dropped.insertion_elsewhere(
+                        crate::file_drop::Spelling::Shell,
+                        "this terminal runs on another computer and can't open files from this one. \
+                         Drop them on a conversation to send them there.",
+                    )
+                } else {
+                    dropped.insertion(crate::file_drop::Spelling::Shell)
+                };
                 if !insertion.text.is_empty()
                     && let Err(error) =
                         handle.paste(insertion.text.as_str(), crate::terminal::PasteOrigin::Drop)
@@ -18574,6 +18810,9 @@ impl Cagents {
                 generation,
                 result,
             } => self.device_project_loaded(project_id, generation, result),
+            Message::DeviceGitHubRead { project_id, result } => {
+                self.device_github_read(project_id, result)
+            }
             Message::RepositoryLoaded {
                 open_cards,
                 project_id,
@@ -19110,6 +19349,7 @@ impl Cagents {
             }
             Message::VerifyStartupPanes => self.verify_startup_gate(),
             Message::StartupStateInspected(state) => self.startup_state_inspected(state),
+            Message::LateStartupStateInspected(state) => self.late_restore_inspected(state),
             Message::StartupPanesSaved(settings, saved) => {
                 self.startup_panes_saved(settings, saved)
             }
@@ -19182,12 +19422,14 @@ impl Cagents {
                         into.confirmations = settings.confirmations.clone();
                         into.providers = settings.providers.clone();
                         into.chat_permission_modes = settings.chat_permission_modes.clone();
+                        into.chat_model_preferences = settings.chat_model_preferences.clone();
                         into.sidebar_worktrees_when_shown = settings.sidebar_worktrees_when_shown;
                     };
                     if let Some(saved) = lane.as_mut() {
                         adopt(&mut saved.settings);
                     }
                     drop(lane);
+                    self.observe_chat_model_preferences(&settings);
                     adopt(&mut self.settings);
                     adopt(&mut self.settings_base);
                     self.settings_draft.adopt_shared_preferences(&settings);
@@ -19937,6 +20179,11 @@ impl Cagents {
                 }
                 Task::none()
             }
+            Message::DeviceFileProgress(id, received, total) => {
+                self.device_file_progress(id, received, total);
+                Task::none()
+            }
+            Message::DeviceFileFetched(id, result) => self.device_file_fetched(id, result),
             Message::NewBrowser => self.add_browser(
                 Url::parse("https://github.com/").expect("default browser URL is valid"),
             ),
@@ -20356,12 +20603,29 @@ impl Cagents {
                         .map(cosmic::Action::App);
                 }
                 let generation = self.pull_request_dialog_generation;
+                // A device window's checkouts are on the device, whose gh
+                // creates it.
+                let device_worktree = if crate::device::is_remote() {
+                    match self
+                        .device_pull_request_worktree(dialog.project_id, dialog.worktree.as_deref())
+                    {
+                        Ok(worktree) => Some(worktree),
+                        Err(reason) => {
+                            self.status = Some(TransientNotice::error(reason.to_owned()));
+                            self.pull_request_dialog = Some(dialog);
+                            return Task::none();
+                        }
+                    }
+                } else {
+                    None
+                };
                 cosmic::task::future(async move {
                     let mut dialog = dialog;
-                    let result = tokio::task::spawn_blocking(move || {
-                        GitHubService::system("gh")
+                    let result = tokio::task::spawn_blocking(move || match device_worktree {
+                        Some(worktree) => device_github::create_on_device(worktree, request),
+                        None => GitHubService::system("gh")
                             .create(&request, &CancellationToken::default())
-                            .map_err(|error| error.to_string())
+                            .map_err(|error| error.to_string()),
                     })
                     .await
                     .map_err(|error| {
@@ -20390,7 +20654,14 @@ impl Cagents {
                         Some(candidate) => self.promote_candidate(candidate, url.to_string()),
                         None => Task::none(),
                     };
-                    Task::batch([promoted, self.open_link(url)])
+                    // The device's next read would show it; this one shows
+                    // it now.
+                    let reread = if crate::device::is_remote() {
+                        self.read_device_github(dialog.project_id, false)
+                    } else {
+                        Task::none()
+                    };
+                    Task::batch([promoted, self.open_link(url), reread])
                 }
                 Ok(PullRequestCreationOutcome::NotCreated { failure }) => {
                     self.status = Some(TransientNotice::error(failure.to_string()));
@@ -20813,18 +21084,24 @@ impl Cagents {
                 }
                 Task::none()
             }
-            Message::DismissStatus | Message::DismissAllNotices => {
+            message @ (Message::DismissStatus | Message::DismissAllNotices) => {
+                let saved = if matches!(message, Message::DismissAllNotices) {
+                    self.acknowledge_merged_worktree_notices(None)
+                } else {
+                    Task::none()
+                };
                 self.status = None;
                 self.notices.clear();
                 // An update or save-health notice can keep the popup open
                 // after the Dismiss all control that held focus is gone.
                 let reconciled = self.reconcile_notice_popup();
-                Task::batch([reconciled, self.refocus_notices()])
+                Task::batch([saved, reconciled, self.refocus_notices()])
             }
             Message::DismissNotice(id) => {
+                let saved = self.acknowledge_merged_worktree_notices(Some(id));
                 self.notices.dismiss(id);
                 let reconciled = self.reconcile_notice_popup();
-                Task::batch([reconciled, self.refocus_notices()])
+                Task::batch([saved, reconciled, self.refocus_notices()])
             }
             Message::ExpireNotices => {
                 // Nothing is due while the countdown is paused, which also
@@ -21363,83 +21640,26 @@ fn load_repository_github(
     GitHubAvailability,
     Option<review_request_ui::RepositoryBinding>,
 ) {
-    let service = RepositoryService::system("git");
-    let mut binding = None;
-    let availability = (|| {
-        let remotes = service
-            .remotes(&repository.selected_path, cancellation)
-            .map_err(|error| GitHubAvailability::Failed {
-                detail: error.to_string(),
-            })?;
-        let binding = binding.insert(review_request_ui::RepositoryBinding::from_remotes(
-            &repository.selected_path,
-            &remotes,
-        ));
-        if !github
-            .has_associated_remote(&remotes, cancellation)
-            .map_err(GitHubAvailability::from_error)?
-        {
-            return Err(GitHubAvailability::NotAssociated);
-        }
-        let key = github
-            .resolve_repository_cached(
-                &repository.selected_path,
-                &remotes,
-                revalidate,
-                cancellation,
-            )
-            .map_err(GitHubAvailability::from_error)?;
-        let resolved = binding
-            .resolved
-            .insert(review_request_ui::ResolvedRepository {
-                key: key.clone(),
-                authenticated: false,
-            });
-        let validator = match github.sidebar_probe(&key, revalidate, cancellation) {
-            // The probe was answered as this account, so it is signed in.
-            crate::github::SidebarProbe::Unchanged(listed) => {
-                resolved.authenticated = true;
-                return Ok(github_ready(key, listed));
+    let remotes =
+        match RepositoryService::system("git").remotes(&repository.selected_path, cancellation) {
+            Ok(remotes) => remotes,
+            Err(error) => {
+                let detail = error.to_string();
+                return (GitHubAvailability::Failed { detail }, None);
             }
-            crate::github::SidebarProbe::Read(validator) => validator,
         };
-        let auth = github
-            .auth_status(&key, cancellation)
-            .map_err(GitHubAvailability::from_error)?;
-        if auth.state != crate::github::GhAuthState::Authenticated {
-            return Err(GitHubAvailability::Unauthenticated);
-        }
-        resolved.authenticated = true;
-        let listed = github
-            .sidebar_listing(
-                &key,
-                validator,
-                sidebar::PULL_REQUEST_LIST_LIMIT,
-                cancellation,
-            )
-            .map_err(GitHubAvailability::from_error)?;
-        Ok(github_ready(key, listed))
-    })()
-    .unwrap_or_else(|unavailable| unavailable);
-    (availability, binding)
-}
-
-fn github_ready(
-    repository_key: GitHubRepoKey,
-    listed: crate::github::SidebarListing,
-) -> GitHubAvailability {
-    GitHubAvailability::Ready {
-        repository_key,
-        pull_requests: listed
-            .pull_requests
-            .into_iter()
-            .map(|pull_request| {
-                let checks = pull_request.check_summaries();
-                (pull_request, checks)
-            })
-            .collect(),
-        read: listed.read,
-    }
+    let mut binding =
+        review_request_ui::RepositoryBinding::from_remotes(&repository.selected_path, &remotes);
+    let read = github.read_repository(
+        &repository.selected_path,
+        &remotes,
+        revalidate,
+        cancellation,
+    );
+    binding.resolved = read
+        .resolved
+        .map(|(key, authenticated)| review_request_ui::ResolvedRepository { key, authenticated });
+    (read.availability, Some(binding))
 }
 
 const SHARED_TERMINAL_DISCONNECTED: &str =

@@ -461,10 +461,29 @@ pub fn upload(
     )
     .map_err(|message| error(api::ErrorCode::Unavailable, &message))?;
     Ok(chat::Command::Prompt {
-        text,
+        text: with_reference(text, &attachment),
         attachments: vec![attachment],
         mode,
     })
+}
+
+/// The daemon sends an image where the text names it, and refuses text that
+/// leaves an attached image unnamed. The phone cannot know the number the
+/// computer's image store assigns, so the bridge, which stages the one image,
+/// names it: after the text, unless the text already does.
+fn with_reference(mut text: String, attachment: &chat::Attachment) -> String {
+    let Some(reference) = &attachment.reference else {
+        return text;
+    };
+    let token = reference.token();
+    if !text.contains(&token) {
+        if !text.is_empty() && !text.ends_with(char::is_whitespace) {
+            // On a line of its own, it cannot fall on a closing code fence.
+            text.push(if text.contains('\n') { '\n' } else { ' ' });
+        }
+        text.push_str(&token);
+    }
+    text
 }
 
 fn decode_upload(encoded: &str) -> Result<Vec<u8>, api::Error> {
@@ -524,24 +543,90 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
+    fn png(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut writer = png::Encoder::new(&mut bytes, width, height)
+            .write_header()
+            .unwrap();
+        writer
+            .write_image_data(&vec![0; width as usize * height as usize])
+            .unwrap();
+        writer.finish().unwrap();
+        bytes
+    }
+
     #[test]
     fn upload_verifies_png_bytes_and_refuses_dimensions_before_decoding_pixels() {
-        let png = |width, height| {
-            let mut bytes = Vec::new();
-            let mut writer = png::Encoder::new(&mut bytes, width, height)
-                .write_header()
-                .unwrap();
-            writer
-                .write_image_data(&vec![0; width as usize * height as usize])
-                .unwrap();
-            writer.finish().unwrap();
-            bytes
-        };
         let valid = png(1, 1);
         assert_eq!(decode_upload(&STANDARD.encode(&valid)).unwrap(), valid);
         assert!(decode_upload(&STANDARD.encode(png(MAX_UPLOAD_EDGE + 1, 1))).is_err());
         assert!(decode_upload(&STANDARD.encode(&valid[..valid.len() / 2])).is_err());
         assert!(decode_upload(&STANDARD.encode(vec![0; api::MAX_UPLOAD_IMAGE_BYTES + 1])).is_err());
+    }
+
+    #[test]
+    fn upload_names_the_staged_image_in_text_that_does_not() {
+        let snapshot = chat::Snapshot {
+            capabilities: chat::Capabilities {
+                attachments: true,
+                ..chat::Capabilities::default()
+            },
+            ..chat::Snapshot::default()
+        };
+        let send = |text: &str| {
+            let chat::Command::Prompt {
+                text, attachments, ..
+            } = upload(
+                &snapshot,
+                text.into(),
+                "photo.png".into(),
+                &STANDARD.encode(png(1, 1)),
+                api::SendMode::Send,
+            )
+            .unwrap()
+            else {
+                panic!("an upload is a prompt");
+            };
+            let [attachment] = attachments.as_slice() else {
+                panic!("an upload carries one image");
+            };
+            (text, attachment.reference.as_ref().unwrap().token())
+        };
+        // The store has already numbered one image, so the phone's would-be
+        // `[Image 1]` names another image and the upload's own is appended.
+        chat::attachment_assets::with_test_image(|_| {
+            assert_eq!(
+                send("What is wrong here? [Image 1]"),
+                (
+                    "What is wrong here? [Image 1] [Image 2]".into(),
+                    "[Image 2]".into()
+                )
+            );
+            assert_eq!(
+                send("See [Image 3], the left edge."),
+                ("See [Image 3], the left edge.".into(), "[Image 3]".into())
+            );
+            assert_eq!(send(""), ("[Image 4]".into(), "[Image 4]".into()));
+        });
+    }
+
+    #[test]
+    fn a_reference_follows_the_text_without_joining_its_last_line() {
+        let attachment = chat::attachment_assets::with_test_image(|image| image);
+        let token = attachment.reference.as_ref().unwrap().token();
+        let appended = |text: &str| with_reference(text.into(), &attachment);
+        assert_eq!(appended("Look"), format!("Look {token}"));
+        assert_eq!(appended("Look\n"), format!("Look\n{token}"));
+        assert_eq!(
+            appended("```\ncode\n```"),
+            format!("```\ncode\n```\n{token}")
+        );
+        assert_eq!(
+            appended(&format!("{token} first")),
+            format!("{token} first")
+        );
+        let file = chat::Attachment::file("/tmp/notes.txt");
+        assert_eq!(with_reference("Look".into(), &file), "Look");
     }
 
     #[test]

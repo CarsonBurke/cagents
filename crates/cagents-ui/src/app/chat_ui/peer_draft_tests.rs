@@ -291,6 +291,137 @@ fn attempt_target(peer: &Peer) -> Target {
     }
 }
 
+#[test]
+fn a_peers_retained_resume_keeps_this_windows_unsent_draft() {
+    use crate::workspace_model::{
+        ModelEdit,
+        delta::{ChatTransferSource, EditEffects, ViewRevision},
+        views::ChatPaneSuccession,
+    };
+
+    for proven in [false, true] {
+        let mut peer = peer();
+        let mut stopped = started(&peer.draft);
+        stopped.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+        stopped.native_continuity = chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+        let handle = ClientHandle::fixture(
+            stopped.clone(),
+            Snapshot {
+                session_id: stopped.launch.session_id.clone(),
+                exited: true,
+                ..Snapshot::default()
+            },
+        );
+        stopped.proof = handle.proof();
+        drop(project(
+            &mut peer.app,
+            peer.channel,
+            peer.card,
+            CardKind::Chat(stopped.clone()),
+        ));
+        let attach = attempt_target(&peer);
+        drop(peer.app.handle_chat_ui(Action::Ready(
+            attach,
+            Ready(Arc::new(Mutex::new(Some(Ok(Arc::new(handle)))))),
+        )));
+        assert_eq!(
+            super::tests::chat_runtime(&peer.app, peer.card).session,
+            stopped
+        );
+        write(&mut peer.app, peer.card, "Keep this unsent note");
+        const FILE: &str = "/project/draft.txt";
+        let Some(CardRuntime::Chat(runtime)) = peer.app.cards.get_mut(&peer.card) else {
+            unreachable!("the stopped chat attached");
+        };
+        runtime.replace_attachments(vec![Attachment::file(FILE)]);
+
+        let mut resumed = stopped.clone();
+        resumed.id = TerminalId::new();
+        let ancestor = chat::Session {
+            id: TerminalId::new(),
+            ..stopped.clone()
+        };
+        let scope = Scope::Channel(peer.channel);
+        let view = peer
+            .app
+            .workspace_model
+            .views
+            .iter_mut()
+            .find(|view| view.scope == scope)
+            .unwrap();
+        view.chat_pane_successions.push(ChatPaneSuccession {
+            pane: peer.card,
+            previous: ancestor.id,
+            current: stopped.id,
+        });
+        let before = view.panes[0].clone();
+        let pane = Pane {
+            kind: CardKind::Chat(resumed.clone()),
+            ..before.clone()
+        };
+        let revision = view.revision;
+        let edit = ModelEdit::ChangeView {
+            scope: scope.clone(),
+            expected_revision: revision,
+            operation: uuid::Uuid::new_v4(),
+            change: Change::Update { before, pane },
+        };
+        let update = test_server::observed(
+            &peer.app.workspace_model,
+            peer.app.workspace_model.sequence + 1,
+            edit,
+            EditEffects {
+                views: vec![ViewRevision {
+                    scope,
+                    before: Some(revision),
+                    after: Some(revision + 1),
+                }],
+                chat_transfer_source: proven.then(|| {
+                    Box::new(ChatTransferSource {
+                        previous: stopped.id,
+                        current: resumed.clone(),
+                    })
+                }),
+                ..EditEffects::default()
+            },
+        );
+        drop(peer.app.apply_workspace_model_update(update));
+        assert_eq!(
+            peer.app
+                .workspace_model
+                .chat_pane_keeps_draft(peer.card, &ancestor, &resumed),
+            proven
+        );
+        let attached = attempt_target(&peer);
+        let handle = ClientHandle::fixture(
+            resumed.clone(),
+            Snapshot {
+                session_id: resumed.launch.session_id.clone(),
+                ready: true,
+                ..Snapshot::default()
+            },
+        );
+        drop(peer.app.handle_chat_ui(Action::Ready(
+            attached,
+            Ready(Arc::new(Mutex::new(Some(Ok(Arc::new(handle)))))),
+        )));
+        let runtime = super::tests::chat_runtime(&peer.app, peer.card);
+        assert_eq!(runtime.session.id, resumed.id);
+        assert_eq!(
+            runtime.composer.text(),
+            if proven { "Keep this unsent note" } else { "" }
+        );
+        assert_eq!(
+            runtime.attachments,
+            if proven {
+                vec![Attachment::file(FILE)]
+            } else {
+                vec![]
+            }
+        );
+    }
+}
+
 /// The other window's start failed or was cancelled while this one was still
 /// attaching: it returns to the draft, and the late answer changes nothing.
 #[test]
@@ -365,6 +496,119 @@ fn a_start_given_up_after_attaching_returns_the_window_to_the_draft() {
     ));
 
     assert_back_on_the_draft(&peer);
+}
+
+#[test]
+fn a_returned_draft_recovers_its_model_and_effort_after_attaching() {
+    for (allocates, shows_candidate, shared_choice, delivered) in [
+        (false, false, None, false),
+        (true, false, None, false),
+        (true, true, None, false),
+        (true, true, Some(("peer-model", "medium")), false),
+        (true, true, None, true),
+    ] {
+        let mut peer = peer();
+        // Older drafts saved their choice with the window, separately from
+        // the shared session descriptor.
+        peer.app.chat_ui.draft_models.insert(
+            peer.card,
+            ChatDraftModel {
+                session: peer.draft.id,
+                provider: Provider::Claude,
+                model: Some("saved-model".into()),
+                reasoning: Some("low".into()),
+            },
+        );
+        drop(peer.app.open_chat_draft(peer.card, peer.draft.clone()));
+        drop(peer.app.remember_chat_model(
+            Provider::Claude,
+            Some("other-model".into()),
+            Some("high".into()),
+        ));
+        if allocates {
+            let mut candidate = peer.draft.clone();
+            candidate.id = TerminalId::new();
+            peer.app.workspace_model.views[0]
+                .chat_pane_successions
+                .push(crate::workspace_model::views::ChatPaneSuccession {
+                    pane: peer.card,
+                    previous: peer.draft.id,
+                    current: candidate.id,
+                });
+            if shows_candidate {
+                drop(project(
+                    &mut peer.app,
+                    peer.channel,
+                    peer.card,
+                    CardKind::Chat(candidate.clone()),
+                ));
+                let runtime = draft_runtime(&peer.app, peer.card);
+                assert_eq!(
+                    runtime.snapshot.selected_model.as_deref(),
+                    Some("other-model")
+                );
+                assert!(!runtime.draft_model_chosen);
+            }
+            peer.draft = candidate;
+        }
+        let (operation, _) = attached_with_update_pending(&mut peer);
+        let attached = peer.app.card_state(peer.card).unwrap().kind.clone();
+        drop(project(&mut peer.app, peer.channel, peer.card, attached));
+        peer.app
+            .acknowledge_view_edit(Scope::Channel(peer.channel), Some(operation));
+        assert!(peer.app.shared_views.pending.is_empty());
+
+        if delivered {
+            // The next unstarted descriptor on this allocation is a new
+            // conversation once its former first message is in history.
+            super::show_chat_snapshot_for_test(
+                &mut peer.app,
+                peer.card,
+                Snapshot {
+                    session_id: Some("provider-conversation".into()),
+                    items: vec![Arc::new(chat::Item {
+                        started_at: None,
+                        id: "first".into(),
+                        role: chat::Role::User,
+                        content: chat::ItemContent::Text {
+                            text: "the peer's first message".into(),
+                            thinking: false,
+                            phase: Default::default(),
+                        },
+                        at: None,
+                    })],
+                    ..Snapshot::default()
+                },
+            );
+        }
+
+        let mut returned = peer.draft.clone();
+        if let Some((model, effort)) = shared_choice {
+            draft_choice::set(&mut returned, &(Some(model.into()), Some(effort.into())));
+        }
+        drop(project(
+            &mut peer.app,
+            peer.channel,
+            peer.card,
+            CardKind::Chat(returned),
+        ));
+
+        assert!(
+            peer.app.chat_is_draft(peer.card),
+            "the draft should return with allocates={allocates}, shows_candidate={shows_candidate}, shared_choice={shared_choice:?}"
+        );
+        let runtime = draft_runtime(&peer.app, peer.card);
+        let fallback = if delivered {
+            ("other-model", "high")
+        } else {
+            ("saved-model", "low")
+        };
+        let (model, effort) = shared_choice.unwrap_or(fallback);
+        assert_eq!(runtime.snapshot.selected_model.as_deref(), Some(model));
+        assert_eq!(runtime.snapshot.reasoning.as_deref(), Some(effort));
+        assert_eq!(runtime.draft_model_chosen, !delivered);
+        assert_eq!(runtime.unsent_text(), "not sent yet");
+    }
 }
 
 /// The other window gave the start up first, so the host refuses this window's
@@ -1642,50 +1886,28 @@ fn a_refused_first_start_catches_up_after_the_winner_is_proven() {
         assert_ne!(rejected.id, peer.draft.id);
         assert!(draft_runtime(&peer.app, peer.card).queued.is_some());
 
-        let (operation, scope, change) = peer
-            .app
-            .shared_views
-            .pending
-            .iter()
-            .find(|(_, _, change)| {
+        assert!(
+            !peer.app.shared_views.pending.iter().any(|(_, _, change)| {
                 matches!(change, Change::Update { pane, .. }
                 if pane.id == peer.card && pane.kind == CardKind::Chat(rejected.clone()))
-            })
-            .cloned()
-            .expect("checkpoint publishes its candidate");
+            }),
+            "a local checkpoint cannot publish its candidate ahead of admission"
+        );
         let mut winner = peer.draft.clone();
         winner.id = TerminalId::new();
-        let mut model = peer.app.workspace_model.clone();
-        model.sequence += 1;
-        let view = model
-            .views
-            .iter_mut()
-            .find(|view| view.scope == scope)
-            .unwrap();
-        view.revision += 1;
-        view.panes
-            .iter_mut()
-            .find(|pane| pane.id == peer.card)
-            .unwrap()
-            .kind = CardKind::Chat(winner.clone());
-        drop(
-            peer.app
-                .apply_workspace_model_update(test_server::conflicted_view(
-                    scope,
-                    operation,
-                    change,
-                    &model,
-                    "The workspace view changed",
-                )),
-        );
-        assert!(
-            !peer
-                .app
-                .shared_views
-                .pending
-                .iter()
-                .any(|(id, _, _)| *id == operation)
-        );
+        peer.app.workspace_model.views[0]
+            .chat_pane_successions
+            .push(crate::workspace_model::views::ChatPaneSuccession {
+                pane: peer.card,
+                previous: peer.draft.id,
+                current: winner.id,
+            });
+        drop(project(
+            &mut peer.app,
+            peer.channel,
+            peer.card,
+            CardKind::Chat(winner.clone()),
+        ));
         assert_eq!(draft_runtime(&peer.app, peer.card).session, winner);
         assert_eq!(attempt_target(&peer), rejected_target);
 

@@ -52,6 +52,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
@@ -64,16 +66,28 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.cagents.mobile.android.BuildConfig
 import dev.cagents.mobile.android.data.ConnectionSettings
 import dev.cagents.mobile.android.ssh.PhoneKeyUnusable
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.material3.Switch
+import androidx.compose.ui.semantics.Role
+import androidx.lifecycle.compose.LifecycleResumeEffect
+import dev.cagents.mobile.android.lock.AppLock
+import dev.cagents.mobile.android.lock.PromptOutcome
+import dev.cagents.mobile.android.lock.hasScreenLock
+import dev.cagents.mobile.android.lock.openScreenLockSettings
+import dev.cagents.mobile.android.lock.rememberUnlockPrompt
+import dev.cagents.mobile.android.lock.unlockRequest
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
     vm: MainViewModel,
+    lock: AppLock,
     snackbar: SnackbarHostState,
     canGoBack: Boolean,
     onBack: () -> Unit,
-    onConnected: () -> Unit,
+    /** Saved and reconnecting; [firstRun] when this set the app up. */
+    onConnected: (firstRun: Boolean) -> Unit,
     onScan: () -> Unit,
 ) {
     val saved by vm.settings.collectAsStateWithLifecycle()
@@ -123,6 +137,9 @@ fun SettingsScreen(
                 .padding(padding)
                 .imePadding()
                 .verticalScroll(rememberScrollState())
+                // A form stays readable on a tablet rather than stretching across it.
+                .wrapContentWidth(Alignment.CenterHorizontally)
+                .widthIn(max = 640.dp)
                 .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -167,6 +184,7 @@ fun SettingsScreen(
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                ComputerVersion(vm)
                 OutlinedButton(onClick = onScan, modifier = Modifier.fillMaxWidth()) {
                     Icon(Icons.Outlined.QrCodeScanner, null, Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
@@ -177,6 +195,7 @@ fun SettingsScreen(
             if (manual) {
                 SectionTitle("Computer")
                 if (!firstRun) {
+                    ComputerVersion(vm)
                     OutlinedButton(onClick = onScan, modifier = Modifier.fillMaxWidth()) {
                         Icon(Icons.Outlined.QrCodeScanner, null, Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
@@ -233,7 +252,7 @@ fun SettingsScreen(
                 Button(
                     onClick = {
                         vm.saveSettings(draft)
-                        onConnected()
+                        onConnected(firstRun)
                     },
                     enabled = draft.isComplete && (changed || firstRun),
                     modifier = Modifier.fillMaxWidth().height(48.dp),
@@ -276,6 +295,11 @@ fun SettingsScreen(
                 } else {
                     OutlinedButton(onClick = { vm.forgetHostKey() }) { Text("Forget this computer's key") }
                 }
+            }
+
+            if (!firstRun) {
+                HorizontalDivider(Modifier.padding(vertical = 8.dp))
+                AppLockSection(lock, snackbar)
             }
 
             Spacer(Modifier.height(8.dp))
@@ -442,7 +466,86 @@ private fun PhoneKeyProblem(problem: Throwable, busy: Boolean, onTryAgain: () ->
     }
 }
 
+/**
+ * Whether the app asks for the person when it opens. Turning it off asks
+ * first, so someone handed the unlocked app can't switch it off for later.
+ */
+@Composable
+private fun AppLockSection(lock: AppLock, snackbar: SnackbarHostState) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val enabled by lock.enabled.collectAsStateWithLifecycle()
+    var secure by remember { mutableStateOf(context.hasScreenLock()) }
+    // Back from the system's settings, perhaps with a screen lock now.
+    LifecycleResumeEffect(Unit) {
+        secure = context.hasScreenLock()
+        onPauseOrDispose {}
+    }
+    val prompt = rememberUnlockPrompt { outcome ->
+        lock.promptEnded(confirmed = outcome == PromptOutcome.Confirmed)
+        when (outcome) {
+            PromptOutcome.Confirmed -> lock.setEnabled(false)
+            PromptOutcome.Dismissed -> Unit
+            PromptOutcome.NoCredential -> {
+                secure = false
+                lock.setEnabled(false)
+            }
+            is PromptOutcome.Failed -> scope.launch { snackbar.showSnackbar(outcome.message) }
+        }
+    }
+    val change = { on: Boolean ->
+        when {
+            on -> lock.setEnabled(true)
+            secure -> {
+                lock.promptStarted()
+                prompt(unlockRequest("Turn off app lock", "Confirm it's you"))
+            }
+            else -> lock.setEnabled(false)
+        }
+    }
+
+    SectionTitle("Security")
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .toggleable(value = enabled, role = Role.Switch, onValueChange = change)
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text("App lock", style = MaterialTheme.typography.titleMedium)
+            Text(
+                when {
+                    !enabled -> "Off. Anyone using this phone while it's unlocked can open cagents and steer your agents."
+                    secure -> "Asks for your fingerprint, face or screen lock when cagents opens, and after a minute away."
+                    else -> "This phone has no screen lock, so cagents can't ask for one. Anyone using the phone can open cagents."
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Spacer(Modifier.width(16.dp))
+        // The row toggles; the switch only shows it.
+        Switch(checked = enabled, onCheckedChange = null)
+    }
+    if (enabled && !secure) {
+        OutlinedButton(onClick = { context.openScreenLockSettings() }) { Text("Set a screen lock") }
+    }
+}
+
 @Composable
 private fun SectionTitle(text: String) {
     Text(text, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+}
+
+/** The cagents release the computer runs, once it has answered; the app's own beside it. */
+@Composable
+private fun ComputerVersion(vm: MainViewModel) {
+    val remote by vm.remote.collectAsStateWithLifecycle()
+    val version = remote.welcome?.serverVersion ?: return
+    Text(
+        "cagents $version on the computer",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
 }

@@ -12,6 +12,9 @@ fn workspace_failure_notices_explain_when_to_retry_transport_errors() {
     use workspace_model_sync::ModelUpdate;
 
     let mut app = context_inspector_test_app(false);
+    app.workspace_model.identity = uuid::Uuid::new_v4();
+    let (publisher, requests) = workspace_model_sync::test_model_channel();
+    app.workspace_model_tx = publisher;
     for (error, expected) in [
         (
             DAEMON_OUTAGE_ERROR,
@@ -23,6 +26,14 @@ fn workspace_failure_notices_explain_when_to_retry_transport_errors() {
         app.project_ui
             .reopening
             .insert(ProjectId::new(), repository.clone());
+        assert!(
+            app.publish_model_edit(crate::workspace_model::ModelEdit::ReopenProject {
+                repository: repository.clone(),
+                name: "repo".into(),
+                kind: crate::model::ProjectKind::Git,
+            })
+        );
+        let reopen = requests.try_recv_request().unwrap().reopen.unwrap();
         for (update, heading) in [
             (
                 ModelUpdate::NavigationFailed(error.into()),
@@ -30,6 +41,8 @@ fn workspace_failure_notices_explain_when_to_retry_transport_errors() {
             ),
             (
                 ModelUpdate::ReopenFailed {
+                    reopen,
+                    registry: Some(app.workspace_model.identity),
                     repository,
                     error: error.into(),
                 },
@@ -1951,7 +1964,7 @@ pub(super) fn headless_renderer() -> cosmic::Renderer {
 }
 
 /// Every accessibility node `element` exposes when laid out within `size`.
-fn accessible_nodes<M>(
+pub(super) fn accessible_nodes<M>(
     element: &mut cosmic::Element<'_, M>,
     renderer: &cosmic::Renderer,
     size: iced::Size,
@@ -3164,6 +3177,26 @@ fn modal_backdrop_dismisses_without_leaking_clicks_or_dismissing_surface_padding
                 .any(|message| matches!(message, Message::NewTerminal))
         );
     }
+}
+
+#[test]
+fn a_device_file_open_in_progress_waits_for_its_outcome() {
+    let now = Instant::now();
+    let key = NoticeKey::DeviceFileOpen(uuid::Uuid::new_v4());
+    let mut log = NoticeLog::default();
+    log.record_at(
+        TransientNotice::success("Opening report.pdf from fw16… 10%").with_key(key.clone()),
+        now,
+    );
+    log.record_at(TransientNotice::success("Copied."), now);
+    log.expire(now + NOTICE_SUCCESS_LIFETIME * 10);
+    let remaining = log
+        .recent()
+        .map(|entry| entry.notice.message.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(remaining, ["Opening report.pdf from fw16… 10%"]);
+    log.resolve(key);
+    assert!(log.is_empty());
 }
 
 /// A key names one operation on one object: raising it again replaces
@@ -7015,7 +7048,7 @@ fn an_attached_agent_stays_hibernated_until_its_card_is_opened() {
     let _ = app.update(Message::RestoredAgentAttached {
         card,
         terminal: session.id,
-        result: Ok(Some(StartedTerminal {
+        result: Ok(RestoredAgentAttachment::attached(StartedTerminal {
             handle: unconnected_surface(directory.path(), session.id),
             session: session.clone(),
             spawned: false,
@@ -7066,7 +7099,7 @@ fn an_agent_opened_during_its_row_attach_keeps_one_connection() {
     let _ = app.update(Message::RestoredAgentAttached {
         card,
         terminal: session.id,
-        result: Ok(Some(started())),
+        result: Ok(RestoredAgentAttachment::attached(started())),
     });
     assert_eq!(app.terminal_starts_in_flight(), 1);
     // The card is being opened, so the row's attach is not kept hibernated.
@@ -12280,6 +12313,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         settings_draft: SettingsDraft::from_settings(&settings),
         settings_base: settings.clone(),
         settings_save_generation: 0,
+        pending_chat_preferences: HashMap::new(),
         settings_ack_generation: 0,
         settings_reset_generation: None,
         settings_save_lane: Arc::new(std::sync::Mutex::new(None)),
@@ -12314,6 +12348,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         #[cfg(feature = "integrated-browser")]
         browser_parent_lifetime: None,
         system_url_opener: file_manager::SystemUrlOpener::default(),
+        device_file_opens: Default::default(),
         window_scale_factor: 1.0,
         window_width: 1_600.0,
         window_height: 900.0,
@@ -12351,6 +12386,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         operation_recovery: Default::default(),
         device_ui: device_ui::State::default(),
         device_update_ui: device_update_ui::State::default(),
+        device_github: device_github::State::default(),
         phone_ui: phone_ui::State::default(),
         account_ui: account_ui::Accounts::default(),
         sign_ins: account_ui::SignIns::default(),

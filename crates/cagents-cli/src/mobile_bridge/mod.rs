@@ -107,12 +107,7 @@ fn serve(socket: &Path, input: &mut impl BufRead, outbox: &Outbox) -> Result<(),
             .register_mobile_bridge(endpoints)
             .map_err(|error| format!("Could not register the phone connection: {error}"))?;
     }
-    outbox.send(api::ServerLine::Welcome(api::Welcome {
-        api: api_version,
-        server_version: cagents::version().into(),
-        host: cagents::mobile::host_name(),
-        conversation_details: true,
-    }));
+    outbox.send(api::ServerLine::Welcome(welcome(api_version)));
     let mut bridge = Bridge::new(socket.to_owned(), control, outbox.clone());
     loop {
         let line = match read_line(input) {
@@ -162,6 +157,61 @@ fn read_hello(input: &mut impl BufRead, outbox: &Outbox) -> Result<Option<api::H
             outbox.error(None, bad_request("Expected hello first."));
             Ok(None)
         }
+    }
+}
+
+/// The optional capabilities this bridge serves. A feature goes here in the
+/// change that makes the bridge serve all of it.
+const FEATURES: &[api::Feature] = &[
+    api::Feature::ConversationDetails,
+    api::Feature::Sidebar,
+    api::Feature::TypedAnswers,
+    api::Feature::ActionNotes,
+    api::Feature::RequestSummaries,
+];
+
+/// The command a phone's `conversation.answer` sends. The host reads a note
+/// to the agent as the answer to its reserved field, which the phone never
+/// sees, so the phone sends the note only as `note`; `answerable` then checks
+/// the action takes one.
+fn answer_command(
+    request: String,
+    action: String,
+    answers: Vec<api::FieldAnswer>,
+    note: String,
+) -> Result<chat::Command, api::Error> {
+    if answers
+        .iter()
+        .any(|answer| answer.field == chat::DENIAL_NOTE)
+    {
+        return Err(bad_request(
+            "Send a note to the agent as the answer's note.",
+        ));
+    }
+    Ok(chat::Command::Answer {
+        request_id: request,
+        action,
+        answers: answers
+            .into_iter()
+            .map(|answer| chat::Answer {
+                field: answer.field,
+                values: answer.values,
+            })
+            .chain((!note.trim().is_empty()).then(|| chat::Answer {
+                field: chat::DENIAL_NOTE.to_owned(),
+                values: vec![note],
+            }))
+            .collect(),
+    })
+}
+
+fn welcome(api_version: u32) -> api::Welcome {
+    api::Welcome {
+        api: api_version,
+        server_version: cagents::version().into(),
+        host: cagents::mobile::host_name(),
+        conversation_details: FEATURES.contains(&api::Feature::ConversationDetails),
+        features: FEATURES.to_vec(),
     }
 }
 
@@ -638,21 +688,12 @@ impl Bridge {
                 request,
                 action,
                 answers,
-            } => self.command(
-                id,
-                &session,
-                chat::Command::Answer {
-                    request_id: request,
-                    action,
-                    answers: answers
-                        .into_iter()
-                        .map(|answer| chat::Answer {
-                            field: answer.field,
-                            values: answer.values,
-                        })
-                        .collect(),
-                },
-            ),
+                note,
+            } => {
+                let command =
+                    answer_command(request, action, answers, note).map_err(Failure::Refused)?;
+                self.command(id, &session, command)
+            }
             api::Call::ListCommands {} | api::Call::RunCommand { .. } => {
                 Err(Failure::Refused(api::Error {
                     open_url: None,

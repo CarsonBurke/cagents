@@ -877,8 +877,8 @@ priority with private Cargo jobs and opportunistic memory admission. On a
 busy host, these attempts can exit 124 and resume later. After two deferrals
 the pass joins the ordinary queue and uses the build slice's CPU weight and
 shared jobserver while holding shares.
-Checks resume the same revision. Tests reuse completed lanes only for the
-newest checked revision, including lanes that reported a code failure.
+Checks resume the same revision. Tests resume a pass with completed lanes on
+its exact revision, including lanes that reported a code failure.
 I/O priority hints apply only on schedulers that honor them. Tests that
 have released their shares keep reduced CPU priority. Native Before builds
 use ordinary queue admission and get at most three attempts per revision.
@@ -1057,8 +1057,11 @@ Once the newest checked commit compiles, the sentinel starts its release
 prebuild. The watcher starts another automatic test run at least an hour
 after its last reported run finished. During that hour it still checks the
 newest tips, reports failures, and bisects breakages. When the window opens,
-it uses the newest checked commit. A release can request an exact commit's
-tests without waiting for the window.
+it uses the newest checked commit. Once a main fetch is due, the test pass
+yields after its current lane and saves completed results for that revision.
+The next tick checks main before resuming that pass. A release can request
+an exact commit's tests without waiting for the window and reuse its saved
+code results. It retries lanes with infrastructure or fixture-marker refusals.
 
 Each pass runs every lane's tests in the ordinary test profile on the
 sentinel's warm build directory:
@@ -1077,9 +1080,10 @@ artifacts' production identity. The integrated application exercises the
 browser engine's thread guard through its integration contracts. The shared
 library, transcript and Git watcher test targets run in the browserless lane.
 `verdicts/SHA.json` in the state directory records each lane's exit status and
-time, and `logs/SHA-test-LANE.log` its output. Main moves faster than the tests
-run, so only the newest checked commit is tested, when it compiled; while main
-does not compile, nothing is tested. On failure the sentinel keeps one issue
+time, and `logs/SHA-test-LANE.log` its output. Automatic passes start on the
+newest checked commit when it compiles and keep testing that revision across
+new merges. An automatic pass pauses while main fails compilation. On failure
+the sentinel keeps one issue
 titled **Main test sentinel: test failure**, as for compilation, quoting each
 failing test with its output and each lane's command, and comments when a later
 commit passes. A lane that stops with a status other than Cargo's 101, such as

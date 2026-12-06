@@ -583,11 +583,9 @@ impl KeyboardShortcuts {
                 new_native_thread: chords(&["Ctrl+T", "Ctrl+Shift+N"]),
                 chat_permissions: chords(&["Ctrl+O"]),
                 chat_model: chords(&["Ctrl+M"]),
-                // `Ctrl+A` still selects a message being written: the
-                // workspace leaves the chord to a focused text field or
-                // editor first, and opens the picker only when nothing there
-                // took it, such as from an empty message.
-                chat_account: chords(&["Ctrl+A"]),
+                // `Ctrl+A` stays Select All; `Ctrl+E` acts only in a chat
+                // pane, so a shell still gets its end of line.
+                chat_account: chords(&["Ctrl+E"]),
                 toggle_inspector: chords(&["Alt+I"]),
                 open_settings: chords(&["Ctrl+Comma"]),
                 move_pane_left: chords(&["Alt+Shift+Left"]),
@@ -639,9 +637,8 @@ impl KeyboardShortcuts {
                 // keeps the pickers off both.
                 chat_permissions: chords(&["Cmd+Shift+O"]),
                 chat_model: chords(&["Cmd+Shift+M"]),
-                // Select All yields to the picker only where nothing is
-                // being written, as on Linux.
-                chat_account: chords(&["Cmd+A"]),
+                // Command+A stays Select All, as on Linux.
+                chat_account: chords(&["Cmd+E"]),
                 toggle_inspector: chords(&["Cmd+Option+I"]),
                 open_settings: chords(&["Cmd+Comma"]),
                 move_pane_left: chords(&["Cmd+Option+Shift+Left"]),
@@ -2248,6 +2245,18 @@ pub struct AppSettings {
     /// [`Provider::executable`]: crate::agent::Provider::executable
     #[serde(default)]
     pub chat_permission_modes: BTreeMap<String, String>,
+    /// The model and effort last chosen for each provider's new chats, by
+    /// executable name. Windows merge this table by provider, with each
+    /// model and its effort saved together.
+    #[serde(default)]
+    pub chat_model_preferences: BTreeMap<String, ChatModelPreference>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatModelPreference {
+    model: String,
+    #[serde(default)]
+    reasoning: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -2257,6 +2266,7 @@ impl Default for AppSettings {
             confirmations: BTreeMap::new(),
             providers: BTreeMap::new(),
             chat_permission_modes: BTreeMap::new(),
+            chat_model_preferences: BTreeMap::new(),
             schema_version: SETTINGS_SCHEMA_VERSION,
             palette_recents: Vec::new(),
             max_hot_cards: 6,
@@ -2522,7 +2532,7 @@ struct V2TomlSettings {
 /// `shortcut_defaults_revision`; one without it predates the first change of
 /// defaults and is at revision 1. Loading a file at an older revision moves
 /// every action still bound to that revision's default onto this build's.
-pub const SHORTCUT_DEFAULTS_REVISION: u32 = 9;
+pub const SHORTCUT_DEFAULTS_REVISION: u32 = 10;
 
 /// The first revision, and the one a file without a recorded revision is at.
 const FIRST_SHORTCUT_DEFAULTS_REVISION: u32 = 1;
@@ -2606,9 +2616,10 @@ struct RetiredShortcutDefault {
 /// and `Alt+I`, and the account picker joins `Ctrl+M` and `Ctrl+O` on
 /// `Ctrl+U`. Creating a terminal, clone or channel keeps `Ctrl+Shift`, as a
 /// family beside `Ctrl+T` for a thread.
-/// Revision 9 moves the account picker to `Ctrl+A`, which the workspace now
-/// leaves to a focused text field or editor first, so it still selects what
-/// is being written.
+/// Revision 9 moves the account picker to `Ctrl+A`, which the workspace
+/// leaves to a focused text field or editor first.
+/// Revision 10 moves the account picker to `Ctrl+E`, returning `Ctrl+A` to
+/// Select All everywhere.
 const LINUX_RETIRED_SHORTCUT_DEFAULTS: &[RetiredShortcutDefault] = &[
     RetiredShortcutDefault {
         action: "new_terminal",
@@ -2710,18 +2721,31 @@ const LINUX_RETIRED_SHORTCUT_DEFAULTS: &[RetiredShortcutDefault] = &[
         retired_in: 9,
         chords: &["Ctrl+U"],
     },
+    RetiredShortcutDefault {
+        action: "chat_account",
+        retired_in: 10,
+        chords: &["Ctrl+A"],
+    },
 ];
 
 /// macOS's table first shipped with revision 6, so no file holds an earlier
 /// macOS default to move off. A revision that changes it records the chords it
 /// replaces here, as Linux's history does.
 ///
-/// Revision 9 moves the account picker to `Cmd+A`, as on Linux.
-const MACOS_RETIRED_SHORTCUT_DEFAULTS: &[RetiredShortcutDefault] = &[RetiredShortcutDefault {
-    action: "chat_account",
-    retired_in: 9,
-    chords: &["Cmd+Shift+A"],
-}];
+/// Revision 9 moves the account picker to `Cmd+A`, and revision 10 to
+/// `Cmd+E`, as on Linux.
+const MACOS_RETIRED_SHORTCUT_DEFAULTS: &[RetiredShortcutDefault] = &[
+    RetiredShortcutDefault {
+        action: "chat_account",
+        retired_in: 9,
+        chords: &["Cmd+Shift+A"],
+    },
+    RetiredShortcutDefault {
+        action: "chat_account",
+        retired_in: 10,
+        chords: &["Cmd+A"],
+    },
+];
 
 /// Every default a revision replaced on this platform, oldest revision first.
 const RETIRED_SHORTCUT_DEFAULTS: &[RetiredShortcutDefault] = match ShortcutPlatform::CURRENT {
@@ -3193,6 +3217,40 @@ impl AppSettings {
         true
     }
 
+    /// The model and effort new conversations of `provider` prefer.
+    pub fn chat_model_preference(
+        &self,
+        provider: crate::agent::Provider,
+    ) -> Option<(&str, Option<&str>)> {
+        self.chat_model_preferences
+            .get(provider.executable())
+            .map(|choice| (choice.model.as_str(), choice.reasoning.as_deref()))
+    }
+
+    /// Records a model and effort for future conversations, or clears the
+    /// preference when the provider's default is chosen.
+    pub fn set_chat_model_preference(
+        &mut self,
+        provider: crate::agent::Provider,
+        model: Option<String>,
+        reasoning: Option<String>,
+    ) -> bool {
+        if self.chat_model_preference(provider)
+            == model.as_deref().map(|model| (model, reasoning.as_deref()))
+        {
+            return false;
+        }
+        if let Some(model) = model {
+            self.chat_model_preferences.insert(
+                provider.executable().to_owned(),
+                ChatModelPreference { model, reasoning },
+            );
+        } else {
+            self.chat_model_preferences.remove(provider.executable());
+        }
+        true
+    }
+
     /// Sets how every project shows its checkouts. Hiding them remembers the
     /// visible mode they had, which [`Self::toggled_sidebar_worktrees`]
     /// returns to.
@@ -3578,14 +3636,33 @@ fn settings_lock(path: &Path) -> Result<crate::instance::OwnedLock, SettingsErro
     Ok(crate::instance::owned_file_lock(lock, libc::LOCK_EX)?)
 }
 
+/// A provider preference the reader chose explicitly, even if it equals the
+/// window's last observation of the settings file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ChatPreference {
+    Model(crate::agent::Provider),
+    PermissionMode(crate::agent::Provider),
+}
+
 /// Applies only fields this window changed since its last successful save.
-/// Nested shortcut tables merge by action; list-valued preferences and
-/// [`ATOMIC_SETTINGS`] are replaced whole.
+/// Nested shortcut tables merge by action. List-valued preferences, terminal
+/// themes and each provider's chat model preference are replaced whole.
 /// A chord this window bound replaces another window's conflicting binding.
 pub fn save_merged(
     path: impl AsRef<Path>,
     base: &AppSettings,
     desired: &AppSettings,
+) -> Result<(), SettingsError> {
+    save_merged_with_chat_preferences(path, base, desired, std::iter::empty())
+}
+
+/// Merges explicit chat choices with the regular settings edits under the
+/// same file lock. The selected provider's value follows the explicit choice.
+pub fn save_merged_with_chat_preferences(
+    path: impl AsRef<Path>,
+    base: &AppSettings,
+    desired: &AppSettings,
+    preferences: impl IntoIterator<Item = ChatPreference>,
 ) -> Result<(), SettingsError> {
     let path = path.as_ref();
     let _lock = settings_lock(path)?;
@@ -3595,28 +3672,70 @@ pub fn save_merged(
         &toml::Value::try_from(base)?,
         &toml::Value::try_from(desired)?,
         &mut current,
-        &ATOMIC_SETTINGS,
+        MergePolicy::Settings,
     );
     let mut merged = current.try_into::<AppSettings>()?;
+    for preference in preferences {
+        match preference {
+            ChatPreference::Model(provider) => copy_chat_preference(
+                &mut merged.chat_model_preferences,
+                &desired.chat_model_preferences,
+                provider,
+            ),
+            ChatPreference::PermissionMode(provider) => copy_chat_preference(
+                &mut merged.chat_permission_modes,
+                &desired.chat_permission_modes,
+                provider,
+            ),
+        }
+    }
     merged
         .keyboard_shortcuts
         .yield_conflicts_to(&desired.keyboard_shortcuts);
     save_unlocked(path, &merged.validate()?)
 }
 
-/// Settings chosen as a whole. Merging a palette color by color could save
-/// one that neither window chose.
-const ATOMIC_SETTINGS: [&str; 2] = ["terminal_theme", "custom_terminal_theme"];
+fn copy_chat_preference<T: Clone>(
+    merged: &mut BTreeMap<String, T>,
+    desired: &BTreeMap<String, T>,
+    provider: crate::agent::Provider,
+) {
+    let key = provider.executable();
+    if let Some(choice) = desired.get(key) {
+        merged.insert(key.to_owned(), choice.clone());
+    } else {
+        merged.remove(key);
+    }
+}
 
-/// Writes into `current` what changed from `base` to `desired`. Keys named in
-/// `atomic` apply at this level only. A changed entry that `current` lacks is
-/// written whole, even when it is a table the window edited one field of:
-/// its other fields may be required, so a partial table could not load.
+#[derive(Clone, Copy)]
+enum MergePolicy {
+    Settings,
+    ChatModelPreferences,
+    Nested,
+}
+
+impl MergePolicy {
+    fn child(self, key: &str) -> Option<Self> {
+        match (self, key) {
+            // Each palette and each provider's model/effort pair are chosen
+            // together. Merging their fields could invent a choice.
+            (Self::Settings, "terminal_theme" | "custom_terminal_theme")
+            | (Self::ChatModelPreferences, _) => None,
+            (Self::Settings, "chat_model_preferences") => Some(Self::ChatModelPreferences),
+            _ => Some(Self::Nested),
+        }
+    }
+}
+
+/// Writes into `current` what changed from `base` to `desired`. A changed
+/// entry that `current` lacks is written whole. Even when a window edits
+/// only one field of a table, the other fields may be required to load it.
 fn merge_changed_fields(
     base: &toml::Value,
     desired: &toml::Value,
     current: &mut toml::Value,
-    atomic: &[&str],
+    policy: MergePolicy,
 ) {
     if base == desired {
         return;
@@ -3631,9 +3750,9 @@ fn merge_changed_fields(
             if previous == Some(value) {
                 continue;
             }
-            match (previous, current.get_mut(key)) {
-                (Some(previous), Some(current)) if !atomic.contains(&key.as_str()) => {
-                    merge_changed_fields(previous, value, current, &[]);
+            match (previous, current.get_mut(key), policy.child(key)) {
+                (Some(previous), Some(current), Some(policy)) => {
+                    merge_changed_fields(previous, value, current, policy);
                 }
                 _ => {
                     current.insert(key.clone(), value.clone());
@@ -5637,7 +5756,7 @@ mod tests {
         let mut desired = base.clone();
         desired["entries"]["kept"]["size"] = 2.into();
         let mut current: toml::Value = toml::toml! { [entries] }.into();
-        merge_changed_fields(&base, &desired, &mut current, &[]);
+        merge_changed_fields(&base, &desired, &mut current, MergePolicy::Nested);
         assert_eq!(current, desired);
     }
 
@@ -6195,7 +6314,7 @@ next_column = ["Alt+W", "Alt+Right"]
     fn revision_8_moves_shortcuts_still_on_their_default_off_shift() {
         let revision_7 = [
             ("cycle_pane_width", "Alt+Shift+R", "Alt+W"),
-            ("chat_account", "Ctrl+Shift+A", "Ctrl+A"),
+            ("chat_account", "Ctrl+Shift+A", "Ctrl+E"),
             ("toggle_inspector", "Ctrl+Shift+I", "Alt+I"),
         ];
         let load_revision_7 = |extend: &dyn Fn(&mut toml::Table)| {
@@ -6236,23 +6355,24 @@ next_column = ["Alt+W", "Alt+Right"]
         // A new chord another action holds stays with it, and the action
         // that would have moved onto it keeps its old chord.
         let loaded = load_revision_7(&|shortcuts| {
-            shortcuts.insert("new_terminal".into(), vec!["Ctrl+A"].into());
+            shortcuts.insert("new_terminal".into(), vec!["Ctrl+E"].into());
             shortcuts.insert("open_settings".into(), vec!["Alt+I"].into());
         });
         let shortcuts = &loaded.keyboard_shortcuts;
-        assert_eq!(shortcuts.new_terminal, ["Ctrl+A"]);
+        assert_eq!(shortcuts.new_terminal, ["Ctrl+E"]);
         assert_eq!(shortcuts.chat_account, ["Ctrl+Shift+A"]);
         assert_eq!(shortcuts.open_settings, ["Alt+I"]);
         assert_eq!(shortcuts.toggle_inspector, ["Ctrl+Shift+I"]);
         assert_eq!(shortcuts.cycle_pane_width, ["Alt+W"]);
     }
 
-    /// Revision 9 moves the account picker from `Ctrl+U` to `Ctrl+A` when it
-    /// is still on that default, keeps a chord the user chose, and gives the
-    /// sidebar's new actions their defaults only where no action holds them.
+    /// A revision-8 table moves the account picker off `Ctrl+U`, past
+    /// revision 9's `Ctrl+A`, to `Ctrl+E` when it is still on that default,
+    /// keeps a chord the user chose, and gives the sidebar's new actions
+    /// their defaults only where no action holds them.
     #[cfg(target_os = "linux")] // Linux's defaults history
     #[test]
-    fn revision_9_moves_the_account_picker_to_ctrl_a() {
+    fn a_revision_8_table_moves_the_account_picker_off_ctrl_u() {
         let load_revision_8 = |listed: &[(&str, &[&str])]| {
             let directory = tempfile::tempdir().unwrap();
             let path = path_in(&directory);
@@ -6278,7 +6398,7 @@ next_column = ["Alt+W", "Alt+Right"]
         // this build's defaults.
         let loaded = load_revision_8(&[]);
         assert_eq!(loaded.keyboard_shortcuts, KeyboardShortcuts::default());
-        assert_eq!(loaded.keyboard_shortcuts.chat_account, ["Ctrl+A"]);
+        assert_eq!(loaded.keyboard_shortcuts.chat_account, ["Ctrl+E"]);
         assert_eq!(loaded.keyboard_shortcuts.filter_attention, ["Alt+A"]);
         assert_eq!(loaded.keyboard_shortcuts.open_project, ["Ctrl+Shift+O"]);
         assert!(loaded.keyboard_shortcuts.toggle_checkouts.is_empty());
@@ -6291,21 +6411,84 @@ next_column = ["Alt+W", "Alt+Right"]
         let loaded = load_revision_8(&[("chat_account", &["F9"])]);
         assert_eq!(loaded.keyboard_shortcuts.chat_account, ["F9"]);
 
-        // Another action the user put on `Ctrl+A` keeps it, and the picker
+        // Another action the user put on `Ctrl+E` keeps it, and the picker
         // keeps `Ctrl+U`; one on `Alt+A` or `Ctrl+Shift+O` keeps that, and
         // the new action starts unbound rather than take it.
         let loaded = load_revision_8(&[
-            ("new_terminal", &["Ctrl+A"]),
+            ("new_terminal", &["Ctrl+E"]),
             ("clone_pane", &["Alt+A"]),
             ("new_channel", &["Ctrl+Shift+O"]),
         ]);
         let shortcuts = &loaded.keyboard_shortcuts;
-        assert_eq!(shortcuts.new_terminal, ["Ctrl+A"]);
+        assert_eq!(shortcuts.new_terminal, ["Ctrl+E"]);
         assert_eq!(shortcuts.chat_account, ["Ctrl+U"]);
         assert_eq!(shortcuts.clone_pane, ["Alt+A"]);
         assert!(shortcuts.filter_attention.is_empty());
         assert_eq!(shortcuts.new_channel, ["Ctrl+Shift+O"]);
         assert!(shortcuts.open_project.is_empty());
+    }
+
+    /// Revision 10 moves the account picker from `Ctrl+A` back off Select All
+    /// to `Ctrl+E` when it is still on that default, and otherwise leaves the
+    /// user's choice and any action already on `Ctrl+E` alone.
+    #[cfg(target_os = "linux")] // Linux's defaults history
+    #[test]
+    fn revision_10_moves_the_account_picker_off_select_all() {
+        let load_revision_9 = |listed: &[(&str, &[&str])]| {
+            let directory = tempfile::tempdir().unwrap();
+            let path = path_in(&directory);
+            let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+            document.insert("shortcut_defaults_revision".into(), 9.into());
+            let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+            shortcuts.insert("chat_account".into(), vec!["Ctrl+A"].into());
+            for (action, chords) in listed {
+                shortcuts.insert((*action).into(), chords.to_vec().into());
+            }
+            fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
+            let loaded = load(&path).unwrap();
+            save(&path, &loaded).unwrap();
+            assert_eq!(load(&path).unwrap(), loaded);
+            loaded
+        };
+
+        // Still on the revision-9 default, the picker moves, and nothing
+        // binds `Ctrl+A` any more.
+        let loaded = load_revision_9(&[]);
+        assert_eq!(loaded.keyboard_shortcuts, KeyboardShortcuts::default());
+        assert_eq!(loaded.keyboard_shortcuts.chat_account, ["Ctrl+E"]);
+        assert!(
+            loaded
+                .keyboard_shortcuts
+                .actions()
+                .iter()
+                .all(|chords| !chords.iter().any(|chord| chord == "Ctrl+A")),
+            "Ctrl+A is Select All again"
+        );
+        assert_eq!(
+            loaded.shortcut_defaults_revision,
+            SHORTCUT_DEFAULTS_REVISION
+        );
+
+        // A chord the user added to the default stays as they set it.
+        let loaded = load_revision_9(&[("chat_account", &["Ctrl+A", "F9"])]);
+        assert_eq!(loaded.keyboard_shortcuts.chat_account, ["Ctrl+A", "F9"]);
+
+        // An action the user put on `Ctrl+E` keeps it, and the picker keeps
+        // `Ctrl+A` rather than end up unbound.
+        let loaded = load_revision_9(&[("new_terminal", &["Ctrl+E"])]);
+        assert_eq!(loaded.keyboard_shortcuts.new_terminal, ["Ctrl+E"]);
+        assert_eq!(loaded.keyboard_shortcuts.chat_account, ["Ctrl+A"]);
+
+        // A hand-written table that leaves the picker out held it on `Ctrl+A`
+        // too, and reads as the new default without listing it.
+        let directory = tempfile::tempdir().unwrap();
+        let path = path_in(&directory);
+        let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+        document.insert("shortcut_defaults_revision".into(), 9.into());
+        document.insert("keyboard_shortcuts".into(), toml::Table::new().into());
+        fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
+        let loaded = load(&path).unwrap();
+        assert_eq!(loaded.keyboard_shortcuts.chat_account, ["Ctrl+E"]);
     }
 
     /// A table written before commands could be run from a shortcut gains
@@ -6338,23 +6521,30 @@ next_column = ["Alt+W", "Alt+Right"]
         assert!(loaded.keyboard_shortcuts.run_command.is_empty());
     }
 
-    /// macOS's account picker moved off `Cmd+Shift+A` at revision 9, and the
-    /// chord it left is free in the table that replaced it.
+    /// macOS's account picker moved off `Cmd+Shift+A` at revision 9 and off
+    /// `Cmd+A`, Select All, at revision 10, and neither chord it left is held
+    /// in the table that replaced it.
     #[test]
-    fn macos_retires_the_account_pickers_shift_chord_at_revision_9() {
-        let retired = MACOS_RETIRED_SHORTCUT_DEFAULTS
-            .iter()
-            .find(|retired| retired.action == "chat_account" && retired.retired_in == 9)
-            .expect("the macOS account picker's revision-8 chord is retired");
-        assert_eq!(retired.chords, ["Cmd+Shift+A"]);
-        let mac = KeyboardShortcuts::for_platform(ShortcutPlatform::MacOs);
-        assert_eq!(mac.chat_account, ["Cmd+A"]);
-        assert!(
-            mac.actions()
+    fn macos_retires_the_account_pickers_earlier_chords() {
+        let retired = |revision| {
+            MACOS_RETIRED_SHORTCUT_DEFAULTS
                 .iter()
-                .all(|chords| !chords.iter().any(|chord| chord == "Cmd+Shift+A")),
-            "no macOS default holds the retired chord"
-        );
+                .find(|retired| retired.action == "chat_account" && retired.retired_in == revision)
+                .unwrap_or_else(|| panic!("the macOS account picker's chord before {revision}"))
+                .chords
+        };
+        assert_eq!(retired(9), ["Cmd+Shift+A"]);
+        assert_eq!(retired(10), ["Cmd+A"]);
+        let mac = KeyboardShortcuts::for_platform(ShortcutPlatform::MacOs);
+        assert_eq!(mac.chat_account, ["Cmd+E"]);
+        for old in ["Cmd+Shift+A", "Cmd+A"] {
+            assert!(
+                mac.actions()
+                    .iter()
+                    .all(|chords| !chords.iter().any(|chord| chord == old)),
+                "no macOS default holds the retired {old}"
+            );
+        }
         assert_eq!(
             mac.fault_on(ShortcutPlatform::MacOs).map(|f| f.action),
             None
@@ -6435,7 +6625,7 @@ next_column = ["Alt+W", "Alt+Right"]
         let loaded = load_sparse(&[("chat_model", &["Alt+M"])]);
         let shortcuts = &loaded.keyboard_shortcuts;
         assert_eq!(shortcuts.chat_model, ["Alt+M"]);
-        assert_eq!(shortcuts.chat_account, ["Ctrl+A"]);
+        assert_eq!(shortcuts.chat_account, ["Ctrl+E"]);
         assert_eq!(shortcuts.toggle_inspector, ["Alt+I"]);
         assert_eq!(shortcuts.cycle_pane_width, ["Alt+W"]);
         assert_eq!(
@@ -6446,12 +6636,12 @@ next_column = ["Alt+W", "Alt+Right"]
         // A listed action holds the new chords: the omitted actions keep the
         // chords they had at revision 7 rather than ending up unbound.
         let loaded = load_sparse(&[
-            ("new_terminal", &["Ctrl+A"]),
+            ("new_terminal", &["Ctrl+E"]),
             ("open_settings", &["Alt+I"]),
             ("next_workspace", &["Alt+W"]),
         ]);
         let shortcuts = &loaded.keyboard_shortcuts;
-        assert_eq!(shortcuts.new_terminal, ["Ctrl+A"]);
+        assert_eq!(shortcuts.new_terminal, ["Ctrl+E"]);
         assert_eq!(shortcuts.open_settings, ["Alt+I"]);
         assert_eq!(shortcuts.next_workspace, ["Alt+W"]);
         assert_eq!(shortcuts.chat_account, ["Ctrl+Shift+A"]);
@@ -6642,10 +6832,10 @@ next_column = ["Alt+W", "Alt+Right"]
         shortcuts.remove("chat_account");
         shortcuts.remove("chat_model");
         shortcuts.insert("chat_permissions".into(), Vec::<String>::new().into());
-        shortcuts.insert("new_terminal".into(), vec!["Ctrl+A"].into());
+        shortcuts.insert("new_terminal".into(), vec!["Ctrl+E"].into());
         fs::write(&path, toml::to_string_pretty(&document).unwrap()).unwrap();
         let loaded = load(&path).unwrap();
-        assert_eq!(loaded.keyboard_shortcuts.new_terminal, ["Ctrl+A"]);
+        assert_eq!(loaded.keyboard_shortcuts.new_terminal, ["Ctrl+E"]);
         assert!(loaded.keyboard_shortcuts.chat_account.is_empty());
         assert_eq!(loaded.keyboard_shortcuts.chat_model, ["Ctrl+M"]);
         assert!(loaded.keyboard_shortcuts.chat_permissions.is_empty());
@@ -8469,6 +8659,57 @@ new_thread = "Alt+Shift+G"
         legacy.remove("chat_permission_modes");
         fs::write(&path, toml::to_string(&legacy).unwrap()).unwrap();
         assert!(load(&path).unwrap().chat_permission_modes.is_empty());
+    }
+
+    #[test]
+    fn chat_model_preferences_merge_by_provider_with_each_choice_intact() {
+        use crate::agent::Provider;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = path_in(&directory);
+        let legacy = toml::Value::try_from(AppSettings::default()).unwrap();
+        let mut legacy = legacy.as_table().unwrap().clone();
+        legacy.remove("chat_model_preferences");
+        fs::write(&path, toml::to_string(&legacy).unwrap()).unwrap();
+        let mut base = load(&path).unwrap();
+        assert!(base.chat_model_preferences.is_empty());
+        base.chat_model_preferences.insert(
+            "future_agent".into(),
+            ChatModelPreference {
+                model: "future-model".into(),
+                reasoning: None,
+            },
+        );
+        base.set_chat_model_preference(Provider::Claude, Some("a".into()), Some("low".into()));
+        save(&path, &base).unwrap();
+
+        let mut first = base.clone();
+        first.set_chat_model_preference(Provider::Claude, Some("a".into()), Some("high".into()));
+        first.set_chat_model_preference(Provider::Codex, Some("c".into()), None);
+        save_merged(&path, &base, &first).unwrap();
+        let mut second = base.clone();
+        second.set_chat_model_preference(Provider::Claude, Some("b".into()), Some("low".into()));
+        save_merged(&path, &base, &second).unwrap();
+
+        let saved = load(&path).unwrap();
+        assert_eq!(
+            saved.chat_model_preference(Provider::Claude),
+            Some(("b", Some("low")))
+        );
+        assert_eq!(
+            saved.chat_model_preference(Provider::Codex),
+            Some(("c", None))
+        );
+        assert_eq!(
+            saved.chat_model_preferences.get("future_agent"),
+            base.chat_model_preferences.get("future_agent")
+        );
+
+        let mut cleared = saved.clone();
+        assert!(cleared.set_chat_model_preference(Provider::Claude, None, None));
+        assert!(!cleared.set_chat_model_preference(Provider::Claude, None, None));
+        save_merged(&path, &saved, &cleared).unwrap();
+        assert_eq!(load(&path).unwrap(), cleared);
     }
 
     #[test]

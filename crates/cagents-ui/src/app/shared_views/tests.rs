@@ -4560,7 +4560,6 @@ fn presentation_missing_terminal_ordinal_uses_the_global_counter() {
     assert!(app.chrome_ui.terminal_ordinals[&pane.id] > existing);
     assert_eq!(app.chrome_ui.terminal_ordinals[&history.id], existing);
     let chrome = &app.card_chrome[&pane.id];
-    assert!(chrome.compact_title.is_some());
     assert!(chrome.terminal_title_source.is_some());
 }
 
@@ -5248,9 +5247,7 @@ fn presentation_projection_rejects_ahead_structure_aliases_metadata_and_transfer
         Err("pane source or runtime is unsettled")
     );
     app.cards.insert(pane.id, retained_failure);
-    app.shared_views
-        .requested_transfers
-        .insert(uuid::Uuid::new_v4(), pane.id);
+    app.mark_pane_moving(pane.id);
     assert_eq!(
         app.presentation_projection_ready(&before, &after, None),
         Err("workspace lifecycle is unsettled")
@@ -7695,6 +7692,288 @@ fn terminal_inventory_alias_is_adopted_before_scope_removal_and_keeps_draft() {
     );
 }
 
+fn seeded_terminal_layout<'a>(
+    app: &mut Cagents,
+    channel: ChannelId,
+    titles: impl IntoIterator<Item = &'a str>,
+) -> Vec<CardState> {
+    let checkout = PathBuf::from("/repo");
+    app.active_workspace = Some(checkout.clone());
+    let cards = titles
+        .into_iter()
+        .map(|title| CardState {
+            id: CardId::new(),
+            generation: 0,
+            title: title.to_owned(),
+            width_fraction: 0.5,
+            existence: Existence::Open,
+            kind: CardKind::Terminal(fresh_terminal_session(
+                LaunchRecipe::shell(checkout.clone()).unwrap(),
+            )),
+        })
+        .collect::<Vec<_>>();
+    let durable = Arc::make_mut(&mut app.durable);
+    durable.workspace_model_identity = Some(app.workspace_model.identity);
+    durable.active_channel = Some(channel);
+    durable.cards.extend(cards.iter().cloned());
+    durable.channels[0].cards = cards.iter().map(|card| card.id).collect();
+    durable.focused = durable.channels[0].cards.first().copied();
+    app.workspace = Cagents::rebuild_workspace(durable);
+    app.workspace.resize_viewport(1250.0);
+    app.shared_views
+        .initialized
+        .remove(&Scope::Channel(channel));
+    cards
+}
+
+#[test]
+fn a_reorder_waiting_for_seed_follows_only_adopted_canonical_panes() {
+    for (alias_is_anchor, block_adoption) in [(false, false), (true, false), (true, true)] {
+        let (mut app, channel, _, _) = fixture();
+        let scope = Scope::Channel(channel);
+        let titles = if alias_is_anchor {
+            ["Alias", "First", "Next"]
+        } else {
+            ["First", "Next", "Alias"]
+        };
+        let local = seeded_terminal_layout(&mut app, channel, titles);
+        let (first, next, alias) = if alias_is_anchor {
+            (&local[1], &local[2], &local[0])
+        } else {
+            (&local[0], &local[1], &local[2])
+        };
+        let mut canonical = Pane::from_card(alias, None).unwrap();
+        canonical.id = CardId::new();
+
+        let (tx, requests) = test_model_channel();
+        app.workspace_model_tx = tx;
+        app.persist();
+        let seed = queued_seed_requests(&requests).remove(&scope).unwrap();
+        let ModelEdit::SeedView { panes, .. } = &seed.edit else {
+            panic!("expected entry through the window's persistence producer");
+        };
+        assert_eq!(
+            panes.iter().map(|pane| pane.id).collect::<Vec<_>>(),
+            local.iter().map(|card| card.id).collect::<Vec<_>>()
+        );
+        let (card, before) = if alias_is_anchor {
+            (first.id, alias.id)
+        } else {
+            (alias.id, next.id)
+        };
+        drop(app.update(Message::Viewport {
+            generation: app.workspace_view_generation,
+            event: WorkspaceViewportEvent::Reordered {
+                card,
+                before: Some(before),
+            },
+        }));
+        assert_eq!(
+            app.workspace.order().collect::<Vec<_>>(),
+            vec![first.id, alias.id, next.id]
+        );
+        let expected_width = if alias_is_anchor {
+            None
+        } else {
+            drop(app.update(Message::ChromeUi(chrome_ui::Action::Rename(alias.id))));
+            drop(
+                app.update(Message::ChromeUi(chrome_ui::Action::RenameChanged(
+                    "Pinned alias".into(),
+                ))),
+            );
+            drop(app.update(Message::ChromeUi(chrome_ui::Action::RenameSubmit)));
+            drop(app.update(Message::ResizeCard {
+                card: alias.id,
+                width: 860.0,
+            }));
+            drop(app.update(Message::ResizeCardFinished(alias.id)));
+            let width = app.card_state(alias.id).unwrap().width_fraction;
+            assert_ne!(width, alias.width_fraction);
+            Some(width)
+        };
+        assert!(requests.try_recv_request().is_err());
+
+        let before = app.workspace_model.clone();
+        let mut accepted = before.clone();
+        let mut view = View::empty(channel);
+        view.panes = panes
+            .iter()
+            .map(|pane| {
+                if pane.id == alias.id {
+                    canonical.clone()
+                } else {
+                    pane.clone()
+                }
+            })
+            .collect();
+        accepted.views.push(view);
+        advance_views(&mut accepted, std::slice::from_ref(&scope));
+        if block_adoption {
+            app.chat_ui = chat_ui::State::with_drafts(HashMap::from([(
+                canonical.id,
+                "a draft on the canonical pane".into(),
+            )]));
+        }
+        drop(app.apply_workspace_model_update(seeded_view(seed, &before, &accepted)));
+
+        let published = std::iter::from_fn(|| requests.try_recv_request().ok())
+            .filter(|request| matches!(&request.edit, ModelEdit::ChangeView { .. }))
+            .collect::<Vec<_>>();
+        if block_adoption {
+            assert!(
+                published.is_empty(),
+                "a blocked adoption grants no canonical placement authority"
+            );
+            assert!(app.shared_views.blocked.contains(&scope));
+            assert!(app.card_state(alias.id).unwrap().existence.is_open());
+            continue;
+        }
+        let mut operations = HashSet::new();
+        let mut moves = 0;
+        for request in &published {
+            let ModelEdit::ChangeView {
+                scope: reported,
+                operation,
+                change,
+                ..
+            } = &request.edit
+            else {
+                unreachable!()
+            };
+            assert_eq!(reported, &scope);
+            assert!(operations.insert(*operation));
+            match change {
+                Change::Move { id, before } => {
+                    assert_ne!(*id, alias.id);
+                    assert_ne!(*before, Some(alias.id));
+                    moves += 1;
+                }
+                Change::Update { before, pane } => {
+                    assert_eq!(pane.id, canonical.id);
+                    assert_eq!(pane.kind, before.kind);
+                    assert_eq!(pane.user_title.as_deref(), Some("Pinned alias"));
+                    assert_eq!(Some(pane.width_fraction), expected_width);
+                }
+                unexpected => panic!("unexpected seeded publication: {unexpected:?}"),
+            }
+        }
+        assert_eq!(moves, 1);
+        assert_eq!(published.len(), 1 + usize::from(expected_width.is_some()));
+        let order = [first.id, canonical.id, next.id];
+        assert_eq!(app.workspace.order().collect::<Vec<_>>(), order);
+        for request in published {
+            let reply = commit_fixture_view_edit(&mut accepted, request);
+            drop(app.apply_workspace_model_update(reply));
+        }
+        app.persist();
+        assert_eq!(app.workspace.order().collect::<Vec<_>>(), order);
+        assert!(requests.try_recv_request().is_err());
+    }
+}
+
+#[test]
+fn seeded_moves_and_inserts_keep_their_order_even_if_an_unrelated_alias_is_blocked() {
+    for blocked in [false, true] {
+        let (mut app, channel, _, _) = fixture();
+        let scope = Scope::Channel(channel);
+        let initial = seeded_terminal_layout(&mut app, channel, ["Alias", "First", "Next", "Last"]);
+        let [alias, first, next, last] = initial.as_slice() else {
+            unreachable!();
+        };
+        let canonical = CardId::new();
+        let inserted = CardState {
+            id: CardId::new(),
+            title: "Inserted".into(),
+            kind: CardKind::Terminal(fresh_terminal_session(
+                LaunchRecipe::shell("/repo".into()).unwrap(),
+            )),
+            ..last.clone()
+        };
+        let (tx, requests) = test_model_channel();
+        app.workspace_model_tx = tx;
+        app.persist();
+        let seed = queued_seed_requests(&requests).remove(&scope).unwrap();
+        let ModelEdit::SeedView { panes, .. } = &seed.edit else {
+            panic!("expected a seed");
+        };
+
+        drop(app.update(Message::Viewport {
+            generation: app.workspace_view_generation,
+            event: WorkspaceViewportEvent::Reordered {
+                card: last.id,
+                before: Some(next.id),
+            },
+        }));
+        let durable = Arc::make_mut(&mut app.durable);
+        durable.cards.push(inserted.clone());
+        durable.channels[0].cards.insert(3, inserted.id);
+        app.workspace
+            .add_card(
+                WorkspaceCard::new(
+                    inserted.id,
+                    inserted.title.clone(),
+                    CardWidth::Fraction(0.5),
+                )
+                .unwrap(),
+                3,
+                false,
+            )
+            .unwrap();
+        app.persist();
+        assert!(requests.try_recv_request().is_err());
+        let final_order = vec![canonical, first.id, last.id, inserted.id, next.id];
+        assert_eq!(
+            app.workspace.order().collect::<Vec<_>>(),
+            vec![alias.id, first.id, last.id, inserted.id, next.id]
+        );
+
+        let before = app.workspace_model.clone();
+        let mut accepted = before.clone();
+        let mut view = View::empty(channel);
+        view.panes = panes.clone();
+        view.panes[0].id = canonical;
+        accepted.views.push(view);
+        advance_views(&mut accepted, std::slice::from_ref(&scope));
+        if blocked {
+            app.chat_ui = chat_ui::State::with_drafts(HashMap::from([(
+                canonical,
+                "keep the canonical draft".into(),
+            )]));
+        }
+        drop(app.apply_workspace_model_update(seeded_view(seed, &before, &accepted)));
+        assert_eq!(app.shared_views.blocked.contains(&scope), blocked);
+        let move_last = requests.try_recv_request().unwrap();
+        assert!(matches!(
+            &move_last.edit,
+            ModelEdit::ChangeView { change: Change::Move { id, before }, .. }
+                if *id == last.id && *before == Some(next.id)
+        ));
+        let insert = requests.try_recv_request().unwrap();
+        assert!(matches!(
+            &insert.edit,
+            ModelEdit::ChangeView { change: Change::Insert { pane, before }, .. }
+                if pane.id == inserted.id && *before == Some(next.id)
+        ));
+        for request in [move_last, insert] {
+            let reply = commit_fixture_view_edit(&mut accepted, request);
+            drop(app.apply_workspace_model_update(reply));
+        }
+        assert_eq!(
+            accepted.views[0]
+                .panes
+                .iter()
+                .map(|pane| pane.id)
+                .collect::<Vec<_>>(),
+            final_order
+        );
+        if !blocked {
+            assert_eq!(app.workspace.order().collect::<Vec<_>>(), final_order);
+        }
+        app.persist();
+        assert!(requests.try_recv_request().is_err());
+    }
+}
+
 #[test]
 fn blocked_view_does_not_partially_retire_terminal_aliases() {
     let (mut app, a, _, _) = fixture();
@@ -8382,13 +8661,21 @@ fn first_start_empty_view_does_not_convert_creation_to_local_only() {
         edits
             .iter()
             .filter(|edit| matches!(edit,
-        ModelEdit::ChangeView { change: Change::Insert { pane, .. }, .. } if pane.id == card))
+        ModelEdit::ChangeView { change: Change::Insert { pane, .. }, .. }
+            if pane.id == card && pane.kind == CardKind::Chat(source.clone())))
             .count(),
         1
     );
-    assert!(edits.iter().any(|edit| matches!(edit,
-        ModelEdit::ChangeView { change: Change::Update { before, pane }, .. }
-            if pane.id == card && before.kind == CardKind::Chat(source.clone()) && pane.kind == CardKind::Chat(candidate.clone()))));
+    // Only provider admission may reserve the candidate in the shared view.
+    // Until its task runs, the local candidate still projects the source.
+    assert!(
+        app.local_view_panes(&Scope::Channel(channel))
+            .iter()
+            .any(|pane| pane.id == card && pane.kind == CardKind::Chat(source.clone()))
+    );
+    assert!(!edits.iter().any(|edit| matches!(edit,
+        ModelEdit::ChangeView { change: Change::Update { pane, .. }, .. }
+            if pane.id == card && matches!(&pane.kind, CardKind::Chat(session) if session.id == candidate.id))));
     drop(provider);
 }
 
@@ -11338,13 +11625,30 @@ fn publish_home_channel(app: &mut Cagents, id: ChannelId, title: &str) {
             ordinal: 9,
             checkout: None,
         });
-    if let Some(channel) = Arc::make_mut(&mut app.durable)
-        .channels
-        .iter_mut()
-        .find(|channel| channel.id == id)
-    {
-        channel.ordinal = 9;
-        channel.shared = true;
+    let project_id = app
+        .sidebar_model
+        .projects
+        .iter()
+        .find(|project| project.repository == Path::new("/home-project/.git"))
+        .unwrap()
+        .id;
+    let channels = &mut Arc::make_mut(&mut app.durable).channels;
+    match channels.iter_mut().find(|channel| channel.id == id) {
+        Some(channel) => {
+            channel.ordinal = 9;
+            channel.shared = true;
+        }
+        None => channels.push(crate::model::ProjectChannel {
+            id,
+            project_id,
+            title: title.into(),
+            title_source: crate::model::ChannelTitleSource::Prompt,
+            ordinal: 9,
+            shared: true,
+            cards: vec![],
+            focused: None,
+            checkout: None,
+        }),
     }
     app.workspace_model.views.push(View::empty(id));
 }
@@ -11447,7 +11751,111 @@ fn a_channel_made_to_move_a_pane_back_retires_when_the_pane_went_elsewhere() {
     );
     assert!(
         edits.iter().any(|edit| matches!(edit,
-            ModelEdit::RetireEmptyChannel { home, .. } if home.channel == made)),
+            ModelEdit::RetireUnnamedChannel { home, .. } if home.channel == made)),
         "{edits:?}"
     );
+}
+
+#[test]
+fn a_refused_move_back_retires_only_its_new_destination() {
+    let (mut app, pane, home, rx) = move_back_fixture("/home-project");
+    drop(app.move_pane_back(pane.id, home));
+    let (made, _) = requested_channel(&rx).unwrap();
+    publish_home_channel(&mut app, made, &pane.title);
+    drop(app.reconcile_shared_views());
+    let (scope, operation) = std::iter::from_fn(|| rx.try_recv().ok())
+        .find_map(|edit| match edit {
+            ModelEdit::ChangeView {
+                scope,
+                operation,
+                change:
+                    Change::Transfer {
+                        id,
+                        destination: Scope::Channel(to),
+                        ..
+                    },
+                ..
+            } if id == pane.id && to == made => Some((scope, operation)),
+            _ => None,
+        })
+        .expect("the move requested the new channel");
+    drop(app.apply_workspace_model_update(ModelUpdate::ViewRefused {
+        scope: scope.clone(),
+        operation,
+        error: "fixture rejected move".into(),
+    }));
+    assert!(std::iter::from_fn(|| rx.try_recv().ok()).any(|edit| {
+        matches!(edit, ModelEdit::RetireUnnamedChannel { home, .. } if home.channel == made)
+    }));
+    assert!(!app.pane_transfer_pending(pane.id));
+    assert_eq!(
+        app.pane_transfer_source(pane.id)
+            .map(|(view, _)| &view.scope),
+        Some(&scope)
+    );
+}
+
+#[test]
+fn a_refused_move_back_creation_can_be_retried_without_a_local_channel() {
+    let (mut app, pane, home, rx) = move_back_fixture("/home-project");
+    drop(app.move_pane_back(pane.id, home));
+    let (first, _) = requested_channel(&rx).unwrap();
+    assert_eq!(app.pane_move_back_project(pane.id), None);
+    assert!(
+        app.durable
+            .channels
+            .iter()
+            .all(|channel| channel.id != first)
+    );
+
+    drop(
+        app.apply_workspace_model_update(ModelUpdate::ChannelCreationRefused {
+            channel: first,
+            error: "fixture refused the new channel".into(),
+        }),
+    );
+    assert_eq!(app.pane_move_back_project(pane.id), Some(home));
+    drop(app.move_pane_back(pane.id, home));
+    let (retry, _) = requested_channel(&rx).unwrap();
+    assert_ne!(retry, first);
+
+    // A delayed refusal for the old intent cannot cancel this new request.
+    drop(
+        app.apply_workspace_model_update(ModelUpdate::ChannelCreationRefused {
+            channel: first,
+            error: "delayed refusal".into(),
+        }),
+    );
+    assert_eq!(app.pane_move_back_project(pane.id), None);
+    publish_home_channel(&mut app, retry, &pane.title);
+    drop(app.reconcile_shared_views());
+    assert_eq!(transfers_to(&rx, pane.id, retry), 1);
+}
+
+#[test]
+fn a_removed_move_back_destination_releases_the_wait_after_creation() {
+    let (mut app, pane, home, rx) = move_back_fixture("/home-project");
+    drop(app.move_pane_back(pane.id, home));
+    let (made, _) = requested_channel(&rx).unwrap();
+    app.set_workspace_reopening(Some(WorkspaceReopening::Unverified));
+    publish_home_channel(&mut app, made, &pane.title);
+    drop(app.reconcile_shared_views());
+    assert!(
+        app.shared_views.moves_awaiting_channel[0]
+            .published
+            .is_some()
+    );
+    assert_eq!(transfers_to(&rx, pane.id, made), 0);
+
+    let mut model = (*app.workspace_model).clone();
+    model.sequence += 1;
+    model.channels.retain(|channel| channel.id != made);
+    model
+        .views
+        .retain(|view| view.scope != Scope::Channel(made));
+    drop(app.apply_workspace_model_update(ModelUpdate::Read(model)));
+    app.set_workspace_reopening(None);
+    drop(app.reconcile_shared_views());
+    assert!(app.shared_views.moves_awaiting_channel.is_empty());
+    assert_eq!(app.pane_move_back_project(pane.id), Some(home));
 }

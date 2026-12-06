@@ -42,7 +42,8 @@ pub(in crate::app) struct Resolved {
     pub(in crate::app) source: Option<(Arc<chat::Item>, Origin)>,
     /// A literal file path the reader may copy; never a managed asset hint.
     pub(in crate::app) path: Option<String>,
-    pub(in crate::app) url: Option<Url>,
+    /// Where Open externally sends it.
+    pub(in crate::app) external: Option<External>,
 }
 
 /// Encoded PNG offered to the clipboard, shared rather than copied as it moves
@@ -287,7 +288,7 @@ pub(in crate::app) fn resolve(runtime: &Runtime, image: Id) -> Option<Resolved> 
         // A preview reduced to its tile or column is copied whole.
         source: (!whole).then(|| (item.clone(), Origin::of(runtime))),
         path: copyable_path(runtime, &item.content),
-        url: None,
+        external: None,
     })
 }
 
@@ -340,10 +341,8 @@ impl Cagents {
                 }
                 None => Task::none(),
             },
-            ImageCommand::OpenExternally => match resolved.url {
-                Some(url) => cosmic::task::future(async move {
-                    Message::ExternalLinkOpened(open_external(url).await)
-                }),
+            ImageCommand::OpenExternally => match resolved.external {
+                Some(external) => self.open_image_externally(external),
                 None => Task::none(),
             },
         }

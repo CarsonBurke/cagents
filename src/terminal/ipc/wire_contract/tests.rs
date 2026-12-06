@@ -49,6 +49,9 @@ fn workspace_delta_requests_and_receipts_round_trip_as_framed_messages() {
         ClientRequest::ReadWorkspaceMetadata {
             query: crate::workspace_model::metadata::Query::AgentLabels,
         },
+        ClientRequest::ReadWorkspaceMetadata {
+            query: crate::workspace_model::metadata::Query::Sequence,
+        },
         ClientRequest::ReadWorkspaceSnapshot,
         ClientRequest::ReadWorkspaceView {
             scope: scope.clone(),
@@ -91,6 +94,10 @@ fn workspace_delta_requests_and_receipts_round_trip_as_framed_messages() {
                 crate::model::AgentId::new(),
                 "reviewer · Review the one-row cards".into(),
             )],
+        },
+        Reply::Sequence {
+            identity,
+            sequence: 12,
         },
     ] {
         let mut frame = Vec::new();

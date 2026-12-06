@@ -623,23 +623,27 @@ fn run(initialized: bool) {
     let start_target = creator.chat_ui.attempt(card).unwrap().target;
     assert_ne!(candidate.id, source.id);
     assert!(candidate.is_unstarted());
-    let change = std::iter::from_fn(|| published.try_recv().ok())
-        .find_map(|edit| match edit {
-            ModelEdit::ChangeView {
-                scope: edit_scope,
-                change: change @ Change::Update { .. },
-                ..
-            } if edit_scope == scope
-                && matches!(&change, Change::Update { before, pane }
-                if before.id == card && before.kind == CardKind::Chat(source.clone())
-                    && pane.kind == CardKind::Chat(candidate.clone())) =>
-            {
-                Some(change)
-            }
-            _ => None,
-        })
-        .expect("checkpoint reducer must really publish unstarted B replacing A");
+    assert!(
+        !std::iter::from_fn(|| published.try_recv().ok()).any(|edit| matches!(edit,
+            ModelEdit::ChangeView { change: Change::Update { pane, .. }, .. }
+                if pane.id == card && pane.kind == CardKind::Chat(candidate.clone())
+        )),
+        "the sender must leave the candidate's publication to the host"
+    );
+    let change = Change::Update {
+        before: pane_a.clone(),
+        pane: Pane {
+            kind: CardKind::Chat(candidate.clone()),
+            ..pane_a
+        },
+    };
     assert!(view.apply(&change).unwrap());
+    view.chat_pane_successions
+        .push(crate::workspace_model::views::ChatPaneSuccession {
+            pane: card,
+            previous: source.id,
+            current: candidate.id,
+        });
     view.revision += 1;
     peer.workspace_model.views = vec![view.clone()];
     // In the regression, capture the actual peer projection's task now and do

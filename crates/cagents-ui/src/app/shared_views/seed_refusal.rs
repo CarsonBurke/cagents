@@ -23,6 +23,7 @@ impl Cagents {
         self.shared_views.seeding.remove(scope);
         self.shared_views.seed_attempts.remove(scope);
         self.shared_views.deferred_seed_publications.remove(scope);
+        self.shared_views.seeded_alias_layouts.remove(scope);
     }
 
     pub(in crate::app) fn forget_project_view_seeds(&mut self, repository: &Path) {
@@ -37,6 +38,9 @@ impl Cagents {
         self.shared_views
             .deferred_seed_publications
             .retain(|scope| !belongs(scope));
+        self.shared_views
+            .seeded_alias_layouts
+            .retain(|scope, _| !belongs(scope));
     }
 
     pub(in crate::app) fn refuse_view_seed(

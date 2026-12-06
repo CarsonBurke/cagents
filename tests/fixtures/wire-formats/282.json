@@ -2500,6 +2500,14 @@
               "Container": "cagents::agent_execution::directory::ContextUsage"
             }
           }
+        ],
+        [
+          "request",
+          {
+            "Option": {
+              "Container": "cagents::chat::request_summary::RequestSummary"
+            }
+          }
         ]
       ]
     },
@@ -8166,6 +8174,20 @@
         ]
       ]
     },
+    "cagents::chat::request_summary::RequestSummary": {
+      "Struct": [
+        [
+          "kind",
+          {
+            "Container": "cagents::chat::RequestKind"
+          }
+        ],
+        [
+          "summary",
+          "Str"
+        ]
+      ]
+    },
     "cagents::close_proof::CloseProofReply": {
       "Enum": [
         [
@@ -9775,6 +9797,27 @@
               ]
             ]
           }
+        ],
+        [
+          "RecreateWorktree",
+          {
+            "Struct": [
+              [
+                "repository",
+                "Str"
+              ],
+              [
+                "path",
+                "Str"
+              ],
+              [
+                "branch",
+                {
+                  "Option": "Str"
+                }
+              ]
+            ]
+          }
         ]
       ]
     },
@@ -10171,6 +10214,22 @@
           {
             "Newtype": "Str"
           }
+        ],
+        [
+          "StageFilePart",
+          {
+            "Newtype": {
+              "Container": "cagents::device_service::file_upload::FilePart"
+            }
+          }
+        ],
+        [
+          "ReadFilePart",
+          {
+            "Newtype": {
+              "Container": "cagents::device_service::file_download::PartRequest"
+            }
+          }
         ]
       ]
     },
@@ -10415,6 +10474,33 @@
           {
             "Newtype": "Str"
           }
+        ],
+        [
+          "FileStaging",
+          {
+            "Struct": [
+              [
+                "received",
+                "U64"
+              ],
+              [
+                "attachment",
+                {
+                  "Option": {
+                    "Container": "cagents::chat::Attachment"
+                  }
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "FilePart",
+          {
+            "Newtype": {
+              "Container": "cagents::device_service::file_download::Part"
+            }
+          }
         ]
       ]
     },
@@ -10462,6 +10548,80 @@
                 "Str"
               ]
             ]
+          }
+        ]
+      ]
+    },
+    "cagents::device_service::file_download::Part": {
+      "Struct": [
+        [
+          "total",
+          "U64"
+        ],
+        [
+          "sha256",
+          "Str"
+        ],
+        [
+          "bytes",
+          {
+            "Seq": "U8"
+          }
+        ]
+      ]
+    },
+    "cagents::device_service::file_download::PartRequest": {
+      "Struct": [
+        [
+          "download",
+          "Bytes"
+        ],
+        [
+          "root",
+          "Str"
+        ],
+        [
+          "path",
+          "Str"
+        ],
+        [
+          "offset",
+          "U64"
+        ]
+      ]
+    },
+    "cagents::device_service::file_upload::FilePart": {
+      "Struct": [
+        [
+          "upload",
+          "Bytes"
+        ],
+        [
+          "provider",
+          {
+            "Container": "cagents::agent::Provider"
+          }
+        ],
+        [
+          "name",
+          "Str"
+        ],
+        [
+          "total",
+          "U64"
+        ],
+        [
+          "sha256",
+          "Str"
+        ],
+        [
+          "offset",
+          "U64"
+        ],
+        [
+          "bytes",
+          {
+            "Seq": "U8"
           }
         ]
       ]
@@ -19009,6 +19169,23 @@
               ]
             ]
           }
+        ],
+        [
+          "RetireUnnamedChannel",
+          {
+            "Struct": [
+              [
+                "home",
+                {
+                  "Container": "cagents::workspace_model::ChannelIncarnation"
+                }
+              ],
+              [
+                "expected_view_revision",
+                "U64"
+              ]
+            ]
+          }
         ]
       ]
     },
@@ -19381,6 +19558,10 @@
         [
           "AgentLabels",
           "Unit"
+        ],
+        [
+          "Sequence",
+          "Unit"
         ]
       ]
     },
@@ -19448,6 +19629,21 @@
                     ]
                   }
                 }
+              ]
+            ]
+          }
+        ],
+        [
+          "Sequence",
+          {
+            "Struct": [
+              [
+                "identity",
+                "Bytes"
+              ],
+              [
+                "sequence",
+                "U64"
               ]
             ]
           }

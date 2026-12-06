@@ -244,7 +244,8 @@ fn model_access(edit: &ModelEdit) -> Access<'static> {
         | ModelEdit::SuggestConversationTitle { .. }
         | ModelEdit::RetiredChannelWorkChanged
         // Only a channel whose view holds no pane.
-        | ModelEdit::RetireEmptyChannel { .. } => Access::Open,
+        | ModelEdit::RetireEmptyChannel { .. }
+        | ModelEdit::RetireUnnamedChannel { .. } => Access::Open,
         ModelEdit::CloseProject { .. }
         | ModelEdit::CloseConfirmedProject { .. }
         | ModelEdit::DeleteChannel { .. }
@@ -338,6 +339,8 @@ fn device_access(operation: &DeviceOperation) -> Access<'static> {
         | O::ReadImageAsset { .. }
         | O::ImageAssetSizes(_)
         | O::StageImagePart(_)
+        | O::StageFilePart(_)
+        | O::ReadFilePart(_)
         | O::AccountReset { .. }
         // The proof checks StartupState and reports that it cannot establish
         // absence while the daemon's inventory is incomplete.
@@ -355,6 +358,10 @@ fn device_access(operation: &DeviceOperation) -> Access<'static> {
             | GitOperation::Worktrees
             | GitOperation::CreateWorktree { .. }
             | GitOperation::CreateWorktreeFromBranch { .. }
+            // Makes a checkout where one is missing, as creating one does.
+            // It replaces only that worktree's own record, whose folder is
+            // already gone, so no checkout a recovery holds is removed.
+            | GitOperation::RecreateWorktree { .. }
             | GitOperation::Diff { .. }
             | GitOperation::Stage { .. }
             | GitOperation::Unstage { .. }

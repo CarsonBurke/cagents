@@ -72,6 +72,7 @@ fn choice(id: &str) -> Choice {
         id: id.into(),
         label: id.into(),
         description: String::new(),
+        note: false,
     }
 }
 
@@ -101,6 +102,7 @@ fn state() -> ConversationState {
                 multiple: false,
                 secret: false,
                 initial: String::new(),
+                choices_only: false,
             }],
             actions: vec![choice("allow"), choice("deny")],
         }],
@@ -332,6 +334,20 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                         field: "reason".into(),
                         values: vec!["ci".into()],
                     }],
+                    note: String::new(),
+                },
+            ),
+        ),
+        (
+            "conversation.answer with note",
+            request(
+                31,
+                Call::Answer {
+                    session: session(),
+                    request: "r2".into(),
+                    action: "deny".into(),
+                    answers: Vec::new(),
+                    note: "Use the staging database instead.".into(),
                 },
             ),
         ),
@@ -425,6 +441,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 server_version: "0.1.3".into(),
                 host: Some("desktop".into()),
                 conversation_details: false,
+                features: Vec::new(),
             })),
         ),
         (
@@ -434,6 +451,55 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 server_version: "0.1.3".into(),
                 host: Some("desktop".into()),
                 conversation_details: true,
+                features: Vec::new(),
+            })),
+        ),
+        (
+            "welcome features",
+            server(ServerLine::Welcome(Welcome {
+                api: 1,
+                server_version: "0.1.4".into(),
+                host: Some("desktop".into()),
+                conversation_details: true,
+                features: vec![Feature::ConversationDetails],
+            })),
+        ),
+        (
+            "welcome sidebar",
+            server(ServerLine::Welcome(Welcome {
+                api: 1,
+                server_version: "0.1.5".into(),
+                host: Some("desktop".into()),
+                conversation_details: true,
+                features: vec![Feature::ConversationDetails, Feature::Sidebar],
+            })),
+        ),
+        (
+            "welcome request summaries",
+            server(ServerLine::Welcome(Welcome {
+                api: 1,
+                server_version: "0.2.9".into(),
+                host: Some("desktop".into()),
+                conversation_details: true,
+                features: vec![
+                    Feature::ConversationDetails,
+                    Feature::Sidebar,
+                    Feature::RequestSummaries,
+                ],
+            })),
+        ),
+        (
+            "welcome decision features",
+            server(ServerLine::Welcome(Welcome {
+                api: 1,
+                server_version: "0.1.5".into(),
+                host: Some("desktop".into()),
+                conversation_details: true,
+                features: vec![
+                    Feature::ConversationDetails,
+                    Feature::TypedAnswers,
+                    Feature::ActionNotes,
+                ],
             })),
         ),
         (
@@ -478,8 +544,13 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     provider_label: Some("Codex".into()),
                     title: Some("Fix the build".into()),
                     project: Some("cagents".into()),
+                    project_id: None,
+                    channel: None,
+                    worktree: None,
                     directory: Some("/home/person/cagents".into()),
                     activity: Activity::Working,
+                    waiting_for: None,
+                    request: None,
                     exited: false,
                     failure: Some("Usage limit reached".into()),
                     active_at: Some(1_700_000_000_000),
@@ -492,6 +563,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     watchable: true,
                     terminal_watchable: false,
                 }],
+                projects: None,
             })),
         ),
         (
@@ -629,6 +701,92 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
             }))),
         ),
         (
+            "event conversation question",
+            event(Event::Conversation(Box::new(ConversationUpdate {
+                session: session(),
+                reset: false,
+                read_checkpoint: None,
+                state: ConversationState {
+                    requests: vec![PendingRequest {
+                        id: "q1".into(),
+                        kind: RequestKind::Question,
+                        title: "Claude questions".into(),
+                        description: String::new(),
+                        fields: vec![
+                            RequestField {
+                                id: "Which report?".into(),
+                                label: "Which report?".into(),
+                                description: "Report".into(),
+                                choices: vec![
+                                    Choice {
+                                        id: "Newest".into(),
+                                        label: "Newest".into(),
+                                        description: "From this morning".into(),
+                                        note: false,
+                                    },
+                                    choice("Oldest"),
+                                ],
+                                multiple: false,
+                                secret: false,
+                                initial: String::new(),
+                                choices_only: false,
+                            },
+                            RequestField {
+                                id: "Which platforms?".into(),
+                                label: "Which platforms?".into(),
+                                description: "Platforms".into(),
+                                choices: vec![choice("iOS"), choice("Android")],
+                                multiple: true,
+                                secret: false,
+                                initial: String::new(),
+                                choices_only: true,
+                            },
+                        ],
+                        actions: vec![choice("allow"), choice("deny")],
+                    }],
+                    ..state()
+                },
+                order: None,
+                items: Vec::new(),
+                appends: Vec::new(),
+            }))),
+        ),
+        (
+            "event conversation approval",
+            event(Event::Conversation(Box::new(ConversationUpdate {
+                session: session(),
+                reset: false,
+                read_checkpoint: None,
+                state: ConversationState {
+                    requests: vec![PendingRequest {
+                        id: "r2".into(),
+                        kind: RequestKind::Approval,
+                        title: "Claude: Bash".into(),
+                        description: "Reset the test database\n\n```sh\nmake db-reset\n```".into(),
+                        fields: Vec::new(),
+                        actions: vec![
+                            choice("allow"),
+                            Choice {
+                                id: "allow_session".into(),
+                                label: "Allow for session".into(),
+                                description: "Allows Bash(make db-reset) until this session ends."
+                                    .into(),
+                                note: false,
+                            },
+                            Choice {
+                                note: true,
+                                ..choice("deny")
+                            },
+                        ],
+                    }],
+                    ..state()
+                },
+                order: None,
+                items: Vec::new(),
+                appends: Vec::new(),
+            }))),
+        ),
+        (
             "event conversation_ended",
             event(Event::ConversationEnded {
                 session: session(),
@@ -691,8 +849,13 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     provider_label: Some("Claude Code".into()),
                     title: None,
                     project: None,
+                    project_id: None,
+                    channel: None,
+                    worktree: None,
                     directory: None,
                     activity: Activity::Working,
+                    waiting_for: None,
+                    request: None,
                     exited: false,
                     failure: None,
                     active_at: None,
@@ -700,6 +863,108 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     watchable: false,
                     terminal_watchable: true,
                 }],
+                projects: None,
+            })),
+        ),
+        (
+            "event sessions in channels",
+            event(Event::Sessions(Sessions {
+                sessions: vec![Session {
+                    id: session(),
+                    lineage: session(),
+                    surface: Surface::Chat,
+                    provider: Some("claude".into()),
+                    provider_label: Some("Claude Code".into()),
+                    title: Some("Review the migration".into()),
+                    project: Some("cagents".into()),
+                    project_id: Some("/home/person/cagents/.git".into()),
+                    channel: Some("4b1d6f0e-2a8c-4e1f-9b3d-7c5a2e8f1d40".into()),
+                    worktree: Some("fix/migration".into()),
+                    directory: Some("/home/person/cagents-fix-migration".into()),
+                    activity: Activity::Waiting,
+                    waiting_for: Some(WaitingFor::Approval),
+                    request: None,
+                    exited: false,
+                    failure: None,
+                    active_at: Some(1_700_000_000_000),
+                    agent: None,
+                    watchable: true,
+                    terminal_watchable: false,
+                }],
+                projects: Some(vec![Project {
+                    id: "/home/person/cagents/.git".into(),
+                    name: "cagents".into(),
+                    channels: vec![
+                        Channel {
+                            id: "4b1d6f0e-2a8c-4e1f-9b3d-7c5a2e8f1d40".into(),
+                            title: "Migration".into(),
+                            worktree: Some("fix/migration".into()),
+                        },
+                        Channel {
+                            id: "9e2c4a71-5d3b-4f80-a6e2-1b7d9c3f5e28".into(),
+                            title: String::new(),
+                            worktree: None,
+                        },
+                    ],
+                }]),
+            })),
+        ),
+        (
+            "event sessions with request summaries",
+            event(Event::Sessions(Sessions {
+                sessions: vec![
+                    Session {
+                        id: session(),
+                        lineage: session(),
+                        surface: Surface::Chat,
+                        provider: Some("claude".into()),
+                        provider_label: Some("Claude Code".into()),
+                        title: Some("Fix the invoice totals".into()),
+                        project: Some("shop".into()),
+                        project_id: None,
+                        channel: None,
+                        worktree: None,
+                        directory: Some("/home/person/shop".into()),
+                        activity: Activity::Waiting,
+                        waiting_for: Some(WaitingFor::Approval),
+                        request: Some(RequestSummary {
+                            kind: RequestKind::Approval,
+                            summary: "Bash: rm -rf target/snapshots && cargo test".into(),
+                        }),
+                        exited: false,
+                        failure: None,
+                        active_at: Some(1_700_000_000_000),
+                        agent: None,
+                        watchable: true,
+                        terminal_watchable: false,
+                    },
+                    Session {
+                        id: "5c0e9b7a-1d2f-4a3b-8c4d-6e7f8a9b0c1d".into(),
+                        lineage: "5c0e9b7a-1d2f-4a3b-8c4d-6e7f8a9b0c1d".into(),
+                        surface: Surface::Chat,
+                        provider: Some("codex".into()),
+                        provider_label: Some("Codex".into()),
+                        title: Some("Publish the crate".into()),
+                        project: Some("shop".into()),
+                        project_id: None,
+                        channel: None,
+                        worktree: None,
+                        directory: Some("/home/person/shop".into()),
+                        activity: Activity::Waiting,
+                        waiting_for: Some(WaitingFor::Question),
+                        request: Some(RequestSummary {
+                            kind: RequestKind::Question,
+                            summary: "Which registry should I publish to? (+1 more)".into(),
+                        }),
+                        exited: false,
+                        failure: None,
+                        active_at: Some(1_700_000_000_000),
+                        agent: None,
+                        watchable: true,
+                        terminal_watchable: false,
+                    },
+                ],
+                projects: None,
             })),
         ),
         (
@@ -898,6 +1163,18 @@ fn a_reader_tolerates_what_a_later_version_adds() {
     };
     assert_eq!(sessions.sessions[0].surface, Surface::Unknown);
     assert_eq!(sessions.sessions[0].activity, Activity::Unknown);
+
+    let ServerLine::Welcome(welcome) = serde_json::from_value(json!({
+        "type": "welcome", "api": 1, "server_version": "9.0.0",
+        "features": ["conversation_details", "teleport"]
+    }))
+    .unwrap() else {
+        panic!("a welcome");
+    };
+    assert_eq!(
+        welcome.features,
+        [Feature::ConversationDetails, Feature::Unknown]
+    );
 
     let item: Item = serde_json::from_value(json!({
         "id": "x", "role": "narrator", "kind": "hologram", "colour": "blue"

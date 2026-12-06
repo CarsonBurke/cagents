@@ -1155,6 +1155,28 @@ fn a_question_offers_a_box_to_type_in_only_where_the_agent_takes_typed_text() {
         })
         .collect();
     assert_eq!(typed_into, ["open", "plain"], "{:?}", inputs.0);
+
+    // This view denies without a note, so it offers no box for one.
+    let approval = chat::Request {
+        kind: chat::RequestKind::Approval,
+        id: "run".into(),
+        title: "Claude: Bash".into(),
+        description: String::new(),
+        fields: vec![field(chat::DENIAL_NOTE, vec![], false)],
+        actions: vec![choice("allow"), choice(chat::DENY)],
+    };
+    let mut element = request_view(
+        target,
+        &approval,
+        &answers,
+        None,
+        true,
+        RequestSurface::Transcript,
+        None,
+    );
+    let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(520.0, 1000.0));
+    let inputs = operated(&mut element, &mut tree, &node, &renderer, Inputs::default());
+    assert!(inputs.0.is_empty(), "{:?}", inputs.0);
 }
 
 #[test]
@@ -8524,6 +8546,7 @@ fn queued_and_notice_widgets_copy_through_logical_catalog() {
         resolved_text: "Queued message".into(),
         model: None,
         draft: runtime.session.clone(),
+        shared_source: None,
         chosen: (None, None),
         since: None,
         rechecking: false,
@@ -11172,6 +11195,38 @@ fn the_safe_answer_comes_first_and_enter_never_grants() {
         Some("allow")
     );
     assert_eq!(ordered_answers(&claude)[0].id, "allow");
+}
+
+/// Codex names its decisions only by label. "Allow and remember" keeps a rule
+/// past the session, so it is drawn with the broad grants, never before
+/// allowing for the session as though it were allowing once.
+#[test]
+fn a_grant_that_is_remembered_is_the_broadest_answer() {
+    let labelled = |id: &str, label: &str| chat::Choice {
+        id: id.into(),
+        label: label.into(),
+        description: String::new(),
+    };
+    let codex = chat::Request {
+        kind: chat::RequestKind::Approval,
+        id: "codex".into(),
+        title: "Command approval".into(),
+        description: "Needs network\ncargo fetch\nWorking directory: /srv/app".into(),
+        fields: vec![],
+        actions: vec![
+            labelled("decision-0", "Allow once"),
+            labelled("decision-1", "Allow for session"),
+            labelled("decision-2", "Allow and remember"),
+            labelled("decision-3", "Deny"),
+        ],
+    };
+    assert_eq!(
+        ordered_answers(&codex)
+            .iter()
+            .map(|choice| choice.id.as_str())
+            .collect::<Vec<_>>(),
+        ["decision-3", "decision-0", "decision-1", "decision-2"]
+    );
 }
 
 /// A plan is approved by its primary answer, in the provider's order, with

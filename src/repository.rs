@@ -43,10 +43,15 @@ mod discard_checkout;
 pub use discard_checkout::DiscardCheckout;
 #[cfg(feature = "host")]
 pub use discard_checkout::check_checkout_location;
+mod mention_files;
+pub use mention_files::{
+    MAX_MENTION_FILES_BYTES, MENTION_FILES_ARGUMENTS, MentionFilesDigest, MentionFilesRead,
+    MentionFilesUnavailable, mention_files_failure, mention_paths,
+};
 mod request;
 #[cfg(target_os = "macos")]
 pub(crate) use complete_inventory::resolved_git_executable;
-pub use request::{RepositoryReply, RepositoryRequest};
+pub use request::{GitHubRead, RepositoryReply, RepositoryRequest};
 mod pr_checkout;
 mod pr_creation;
 #[cfg(any(test, feature = "test-support"))]
@@ -7064,6 +7069,12 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     #[doc(hidden)]
     pub fn executor(&self) -> &E {
         &self.executor
+    }
+
+    /// A GitHub CLI service whose commands run under this service's
+    /// executor, and so under its limits.
+    pub fn github(&self, gh: impl Into<PathBuf>) -> crate::github::GitHubService<E> {
+        crate::github::GitHubService::new(gh, Arc::clone(&self.executor))
     }
 
     /// Runs one Git command, recording a failure to *launch* it. The exit code

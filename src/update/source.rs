@@ -927,6 +927,10 @@ pub(crate) const RELEASED_SOURCES: &[ReleasedSource] = &[
         protocol: 272,
         release: "0.2.7",
     },
+    ReleasedSource {
+        protocol: 273,
+        release: "0.2.8",
+    },
 ];
 
 /// Protocols retired since live-update qualification began, with their reasons.
@@ -1211,12 +1215,32 @@ pub(crate) const RETIRED_SOURCES: &[(u16, &str)] = &[
         "the intermediate protocol from #6423 has no release qualified for live update",
     ),
     (
-        273,
-        "the intermediate protocol from #6637 has no release qualified for live update",
-    ),
-    (
         274,
         "the intermediate protocol from #6629 has no release qualified for live update",
+    ),
+    (
+        275,
+        "the intermediate protocol from #6743 has no release qualified for live update",
+    ),
+    (
+        276,
+        "the intermediate protocol from #6717 has no release qualified for live update",
+    ),
+    (
+        277,
+        "the intermediate protocol from #6804 has no release qualified for live update",
+    ),
+    (
+        278,
+        "the intermediate protocol from #6777 has no release qualified for live update",
+    ),
+    (
+        279,
+        "the intermediate protocol from #6831 has no release qualified for live update",
+    ),
+    (
+        281,
+        "the intermediate protocol from #6823 has no release qualified for live update",
     ),
 ];
 
@@ -2126,6 +2150,7 @@ mod admission_message_tests {
                 218,
                 253,
                 272,
+                273,
                 crate::terminal_ipc::PROTOCOL_VERSION
             ]
         );
@@ -2148,7 +2173,7 @@ mod admission_message_tests {
                  protocol 191 (0.1.3+local.e8bbb84f2), protocol 198 (0.2.0–0.2.3), \
                  protocol 203 (0.2.4+local.cf5aa63a2), protocol 208 (0.2.4 local builds), \
                  protocol 209 (0.2.4 local builds), protocol 218 (0.2.4), protocol 253 (0.2.6), \
-                 protocol 272 (0.2.7) and protocol {}.",
+                 protocol 272 (0.2.7), protocol 273 (0.2.8) and protocol {}.",
                 crate::terminal_ipc::PROTOCOL_VERSION
             )));
             assert!(message.contains("did not request preparation or shutdown"));

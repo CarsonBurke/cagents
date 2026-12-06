@@ -94,6 +94,11 @@ impl Registry {
             return Ok(false);
         }
         *pane = adopted;
+        // The caller has just started and authenticated this continuation.
+        // A full view read must also let peers keep their unsent composer.
+        if stopped.id != started.id {
+            record_succession(&tx, id, stopped.id, started.id, true)?;
+        }
         view.revision = store::next_revision(&tx)?;
         terminal_retention::sync_view_pins(&tx, &view.panes)?;
         store::store(&tx, &view)?;
@@ -164,18 +169,22 @@ pub(super) fn chat_pane_successions(
         .collect()
 }
 
-pub(super) fn record_transfer(
+pub(super) fn record_succession(
     db: &Connection,
     pane: crate::model::CardId,
     previous: crate::model::TerminalId,
     current: crate::model::TerminalId,
+    resumed: bool,
 ) -> Result<(), String> {
     let pane = pane.to_string();
     let previous = previous.to_string();
     let current = current.to_string();
+    // Resume can carry the same conversation across several moves. A first
+    // send establishes custody from its direct draft only: that allocation
+    // may have been reused for a new conversation since the last attempt.
     db.execute(
-        "DELETE FROM chat_pane_successions WHERE pane=?1 AND current<>?2",
-        params![pane, previous],
+        "DELETE FROM chat_pane_successions WHERE pane=?1 AND (current<>?2 OR NOT ?3)",
+        params![pane, previous, resumed],
     )
     .map_err(|error| error.to_string())?;
     db.execute(

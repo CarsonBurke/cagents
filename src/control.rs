@@ -1104,6 +1104,24 @@ impl ControlClient {
         }
     }
 
+    /// The shared model's identity and sequence, which name exactly one
+    /// [`WorkspaceModel`]: a reader holding the model they name need not read
+    /// it again. `None` from a daemon older than
+    /// [`terminal::ipc::WORKSPACE_SEQUENCE_PROTOCOL`], which can't say.
+    pub fn read_workspace_sequence(&mut self) -> Result<Option<(uuid::Uuid, u64)>, ControlError> {
+        if self.protocol < terminal::ipc::WORKSPACE_SEQUENCE_PROTOCOL {
+            return Ok(None);
+        }
+        match self.request_strict(ClientRequest::ReadWorkspaceMetadata {
+            query: crate::workspace_model::metadata::Query::Sequence,
+        })? {
+            ServerResponse::WorkspaceMetadata(
+                crate::workspace_model::metadata::Reply::Sequence { identity, sequence },
+            ) => Ok(Some((identity, sequence))),
+            response => Err(unexpected_response("the workspace sequence", &response)),
+        }
+    }
+
     /// Stable names for managed agents, without loading their conversations.
     pub fn read_agent_labels(
         &mut self,
@@ -1133,6 +1151,15 @@ impl ControlClient {
         &mut self,
         edit: ModelEdit,
     ) -> Result<crate::workspace_model::delta::EditReceipt, ControlError> {
+        if matches!(&edit, ModelEdit::RetireUnnamedChannel { .. })
+            && self.protocol() < crate::terminal::ipc::UNNAMED_CHANNEL_RETIREMENT_PROTOCOL
+        {
+            return Err(ControlError::Remote {
+                code: crate::terminal::ipc::ProtocolErrorCode::InvalidRequest,
+                message: "Update cagents to retire an unused move destination safely".into(),
+                retryable: false,
+            });
+        }
         match self.request_strict(ClientRequest::ApplyWorkspaceEdit { edit })? {
             ServerResponse::WorkspaceEdit(receipt) => Ok(receipt),
             response => Err(unexpected_response("a workspace edit receipt", &response)),

@@ -152,6 +152,7 @@ impl Cagents {
         let shared = &self.shared_views;
         shared.blocked.is_empty()
             && shared.seeding.is_empty()
+            && shared.seeded_alias_layouts.is_empty()
             && shared.seed_failures.is_empty()
             && shared.pending.is_empty()
             && shared.requested_transfers.is_empty()

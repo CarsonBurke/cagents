@@ -10,8 +10,9 @@
 # and its session running:
 #
 #   tests/fixtures/sidebar-rail-scene.sh seed   # once: the projects and channels
-#   tests/fixtures/mobile-scene.sh live         # each session: the agents
+#   tests/fixtures/mobile-scene.sh live         # the agents; again, only those missing
 #   tests/fixtures/mobile-scene.sh stream       # the working chat streams its answer
+#   tests/fixtures/mobile-scene.sh decisions    # optional: more kinds of decision
 #
 # Then pair the phone with scripts/mobile-pair-fixture start ...
 # --evidence-task "$CAGENTS_EVIDENCE_TASK", which runs its bridge in this
@@ -43,23 +44,69 @@ channel_id() {
         jq -r --arg title "$2" '[.. | objects | select(.title? == $title) | (.id // .channel_id)] | first // empty'
 }
 
-# chat PROJECT CHANNEL PROMPT: a chat agent that reads the frames written
-# just before it, which its first turn opens as it starts.
+# The chat agents an earlier `live` spawned, a line of PROMPT, a tab and the
+# agent's ID each, so running it again keeps them rather than showing
+# every chat twice. (A chat's title isn't its prompt, so the listing can't
+# tell.)
+spawned=$fixture/mobile-scene.agents
+
+# titled JSON TITLE: whether a session listing names a session TITLE that
+# hasn't exited, as a terminal agent is titled from
+# fixture-terminal-turns.json.
+titled() {
+    jq -e --arg title "$2" 'any(.data.sessions[]; .title == $title and .state != "exited")' <<<"$1" >/dev/null
+}
+
+# remember PROMPT AGENT: records that AGENT was spawned for PROMPT, in
+# place of any earlier one.
+remember() {
+    { awk -F '\t' -v prompt="$1" '$1 != prompt' "$spawned" 2>/dev/null || true; printf '%s\t%s\n' "$1" "$2"; } >"$spawned.new"
+    mv -- "$spawned.new" "$spawned"
+}
+
+# chat PROJECT CHANNEL PROMPT [STATE]: a chat agent that reads the frames
+# written just before it, which its first turn opens as it starts. The one
+# an earlier run left in the channel stays unless it exited, and says so
+# when it is no longer in STATE.
 chat() {
-    local project=$projects/$1 channel
+    local project=$projects/$1 channel agent listing state spawned_json
     channel=$(channel_id "$project" "$2")
     [ -n "$channel" ] || { printf 'mobile-scene: no channel %s in %s; run sidebar-rail-scene.sh seed\n' "$2" "$1" >&2; return 1; }
-    evidence cli agent spawn --provider claude --model haiku --surface chat \
-        --repository "$project" --channel "$channel" --prompt "$3" >/dev/null
+    agent=$(awk -F '\t' -v prompt="$3" '$1 == prompt { id = $2 } END { print id }' "$spawned" 2>/dev/null || true)
+    if [ -n "$agent" ]; then
+        listing=$(evidence cli --json ls --channel "$channel")
+        state=$(jq -r --arg agent "$agent" 'first(.data.sessions[] | select(.agent == $agent) | .state) // empty' <<<"$listing")
+        if [ -n "$state" ] && [ "$state" != exited ]; then
+            printf 'mobile-scene: kept "%s" from an earlier run\n' "$3" >&2
+            if [ -n "${4:-}" ] && [ "$state" != "$4" ]; then
+                printf 'mobile-scene: it is %s now, not %s; a fresh native-evidence task starts it again\n' "$state" "$4" >&2
+            fi
+            return 0
+        fi
+    fi
+    spawned_json=$(evidence cli --json agent spawn --provider claude --model haiku --surface chat \
+        --repository "$project" --channel "$channel" --prompt "$3")
+    # Recorded before anything else can fail, so a run that stops later
+    # still keeps this agent rather than starting another.
+    if ! agent=$(jq -er '.data.agent.id' <<<"$spawned_json"); then
+        printf 'mobile-scene: spawned "%s" but found no agent ID in:\n%s\n' "$3" "$spawned_json" >&2
+        return 1
+    fi
+    remember "$3" "$agent"
     sleep 4
 }
 
-# terminal PROJECT PROMPT: Claude Code's interactive CLI in a terminal of
+# terminal PROJECT PROMPT TITLE LISTING: Claude Code's interactive CLI in a terminal of
 # its own, which the daemon adopts as a terminal agent. (`agent spawn
 # --surface terminal` would start a chat with a console view instead.) An
 # adopted terminal belongs to no channel; the fixture's interactive claude
-# plays the prompt's turns from fixture-terminal-turns.json.
+# plays the prompt's turns from fixture-terminal-turns.json. One LISTING
+# (\`ls --all\`) shows as TITLE is kept rather than started again.
 terminal() {
+    if titled "$4" "$3"; then
+        printf 'mobile-scene: kept "%s" from an earlier run\n' "$3" >&2
+        return 0
+    fi
     evidence cli terminal spawn --cwd "$projects/$1" -- claude "$2" >/dev/null
 }
 
@@ -81,19 +128,26 @@ JSON
 JSON
     chat glacier-ml "Eval harness" "Run the full evaluation suite against the new tokenizer"
 
+    # A second failure, so a section holds more than one card to clear at once.
+    cat >"$frames" <<'JSON'
+{"type":"result","uuid":"m-failed2-@TURN@","subtype":"error_during_execution","is_error":true,"errors":["Chrome failed to start: no display for the login test's browser."]}
+{"_end":true}
+JSON
+    chat atlas "Flaky login test" "Find why the login test fails on CI one run in ten"
+
     cat >"$frames" <<'JSON'
 {"type":"assistant","uuid":"m-approve-@TURN@-a","message":{"id":"m-approve-@TURN@-a","role":"assistant","content":[{"type":"text","text":"The rail badges are drawn twice when a channel has both unread and waiting agents. I've fixed the count; now I need to clear the stale build output before the snapshot tests will pass."}]}}
 {"type":"control_request","request_id":"m-permission-@TURN@","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"m-tool-@TURN@","input":{"command":"rm -rf target/snapshots && cargo test -p cagents-ui-kit rail::","description":"Clear stale snapshots and rerun the rail tests"}}}
 {"_sleep":3600}
 JSON
-    chat cagents "Sidebar rail" "Fix the rail badge counting waiting agents twice"
+    chat cagents "Sidebar rail" "Fix the rail badge counting waiting agents twice" waiting
 
     cat >"$frames" <<'JSON'
 {"type":"assistant","uuid":"m-question-@TURN@-a","message":{"id":"m-question-@TURN@-a","role":"assistant","content":[{"type":"text","text":"I found three crash reports for resume on iOS 18. They have different stacks, so I'd like to start with the one that matters most to you."}]}}
 {"type":"control_request","request_id":"m-question-@TURN@","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","tool_use_id":"m-qtool-@TURN@","input":{"questions":[{"question":"Which crash report should I start with?","header":"Report","multiSelect":false,"options":[{"label":"Newest","description":"From this morning's TestFlight build"},{"label":"Most frequent","description":"Seen 40 times this week"},{"label":"Oldest open","description":"Reported by a customer in October"}]}]}}}
 {"_sleep":3600}
 JSON
-    chat ferry "Crash on resume" "Find why the app crashes when resuming from the background"
+    chat ferry "Crash on resume" "Find why the app crashes when resuming from the background" waiting
 
     # Terminal agents: one at work, one stopped at a permission prompt.
     cat >"$config/fixture-terminal-turns.json" <<'JSON'
@@ -117,8 +171,10 @@ JSON
   }
 }
 JSON
-    terminal edge-proxy "Renew the staging TLS certificates"
-    terminal journal "Clean up the offline-mode branch"
+    local sessions
+    sessions=$(evidence cli --json ls --all)
+    terminal edge-proxy "Renew the staging TLS certificates" "Renew staging TLS" "$sessions"
+    terminal journal "Clean up the offline-mode branch" "Offline-mode cleanup" "$sessions"
 
     # The working chat: a plan, a command and an edit, then it waits for
     # `stream` and streams a long answer.
@@ -150,6 +206,14 @@ pub fn total(lines: &[Line]) -> Decimal {
 }
 ```
 
+| File | What changed |
+|---|---|
+| `src/invoice.rs` | Sums the exact amounts and rounds once, at the total, with banker's rounding |
+| `tests/rounding.rs` | `many_lines` checks a 100-line invoice of `0.333` totals `33.30` |
+
+> The tax export still rounds each line on its own, so its total can differ
+> from the invoice's by a cent.
+
 ## Still to check
 
 1. The tax export reads per-line amounts, so it may now disagree with the
@@ -161,12 +225,43 @@ report any invoice whose total moved.
 MD
     printf '0.25\n6\n' >"$config/fixture-stream-reply"
     rm -f -- "$config/fixture-release.mobile-stream"
-    chat billing-service "Invoice rounding" "Fix the invoice rounding drift on large invoices"
+    chat billing-service "Invoice rounding" "Fix the invoice rounding drift on large invoices" working
+    rm -f -- "$frames"
+}
+
+# Decisions the phone's sheet reads differently, beside live's one approval
+# and one question: a long command with a session grant, a patch, and a chat
+# holding several requests at once (a multi-select question, a form of two
+# questions and an approval), as Claude asks parallel tool calls.
+cmd_decisions() {
+    cat >"$frames" <<'JSON'
+{"type":"assistant","uuid":"m-long-@TURN@-a","message":{"id":"m-long-@TURN@-a","role":"assistant","content":[{"type":"text","text":"The webhook signatures fail because the test keys rotated. I'll replay last night's failed deliveries against staging with the new secret."}]}}
+{"type":"control_request","request_id":"m-long-@TURN@","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"m-long-tool-@TURN@","input":{"command":"STRIPE_WEBHOOK_SECRET=$(op read 'op://staging/stripe/webhook-secret') ./scripts/replay-webhooks --since 2026-12-04T18:00:00Z --until 2026-12-05T06:00:00Z --status failed --endpoint https://staging.billing.example.test/webhooks/stripe --concurrency 4 --dry-run=false | tee /tmp/replay-$(date +%s).log","description":"Replay last night's failed Stripe deliveries against staging"},"permission_suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"./scripts/replay-webhooks:*"}],"behavior":"allow","destination":"localSettings"}]}}
+{"_sleep":3600}
+JSON
+    chat billing-service "Stripe webhooks" "Replay the Stripe webhooks that failed overnight"
+
+    cat >"$frames" <<'JSON'
+{"type":"assistant","uuid":"m-patch-@TURN@-a","message":{"id":"m-patch-@TURN@-a","role":"assistant","content":[{"type":"text","text":"Deltas for a closed message are still applied, which duplicates its last line. I'll drop them where they arrive."}]}}
+{"type":"control_request","request_id":"m-patch-@TURN@","request":{"subtype":"can_use_tool","tool_name":"Edit","tool_use_id":"m-patch-tool-@TURN@","input":{"file_path":"crates/cagents-ui-transcript/src/stream.rs","old_string":"    fn apply(&mut self, delta: Delta) {\n        let item = self.items.entry(delta.item).or_default();\n        item.text.push_str(&delta.text);\n    }","new_string":"    fn apply(&mut self, delta: Delta) {\n        // A closed message is whole; a late delta would repeat its end.\n        if self.closed.contains(&delta.item) {\n            return;\n        }\n        let item = self.items.entry(delta.item).or_default();\n        item.text.push_str(&delta.text);\n    }"}}}
+{"_sleep":3600}
+JSON
+    chat cagents "Transcript pipeline" "Fix the duplicated last line after a message closes"
+
+    cat >"$frames" <<'JSON'
+{"type":"assistant","uuid":"m-many-@TURN@-a","message":{"id":"m-many-@TURN@-a","role":"assistant","content":[{"type":"text","text":"The release notes draft is ready. Before I publish, I need a few answers and one command."}]}}
+{"type":"control_request","request_id":"m-many-@TURN@-q1","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","tool_use_id":"m-many-q1-@TURN@","input":{"questions":[{"question":"Which platforms should the notes cover?","header":"Platforms","multiSelect":true,"options":[{"label":"iOS","description":"Version 4.12, in review"},{"label":"Android","description":"Version 4.12, rolled out to 20%"},{"label":"Web","description":"Deployed Tuesday"},{"label":"Desktop"}]}]}}}
+{"type":"control_request","request_id":"m-many-@TURN@-q2","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","tool_use_id":"m-many-q2-@TURN@","input":{"questions":[{"question":"How should the search change be described?","header":"Search","multiSelect":false,"options":[{"label":"As a new feature","description":"Search now covers attachments"},{"label":"As a fix","description":"Search no longer misses attachments"}]},{"question":"Who should be credited?","header":"Credits","multiSelect":false,"options":[{"label":"The whole team"},{"label":"Nobody by name"}]}]}}}
+{"type":"control_request","request_id":"m-many-@TURN@-cmd","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"m-many-cmd-@TURN@","input":{"command":"gh release create v4.12.0 --notes-file RELEASE_NOTES.md --draft","description":"Create the draft release on GitHub"}}}
+{"_sleep":3600}
+JSON
+    chat atlas "Release notes" "Write and publish the 4.12 release notes"
     rm -f -- "$frames"
 }
 
 case ${1:-} in
     live) cmd_live ;;
+    decisions) cmd_decisions ;;
     stream) touch "$config/fixture-release.mobile-stream" ;;
-    *) sed -n '2,24p' "$0" >&2; exit 2 ;;
+    *) sed -n '2,25p' "$0" >&2; exit 2 ;;
 esac

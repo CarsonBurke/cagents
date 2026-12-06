@@ -1991,7 +1991,8 @@ fn mentions(choice: &chat::Choice, needle: &str) -> bool {
 
 fn stake(choice: &chat::Choice) -> Stake {
     const REFUSALS: [&str; 5] = ["deny", "decline", "reject", "cancel", "abort"];
-    const BREADTH: [&str; 3] = ["session", "always", "every"];
+    // Codex's "Allow and remember" keeps a rule past the session.
+    const BREADTH: [&str; 4] = ["session", "always", "every", "remember"];
     if REFUSALS.iter().any(|word| mentions(choice, word)) {
         Stake::Refuse
     } else if BREADTH.iter().any(|word| mentions(choice, word)) {
@@ -5412,10 +5413,6 @@ impl Runtime {
                                 copy,
                             ]))
                         }
-                        // An empty message has nothing to select, so Select
-                        // All is left to the workspace, which opens the
-                        // account picker on the same chord.
-                        Some(text_editor::Binding::SelectAll) if self.composer.is_empty() => None,
                         binding => binding,
                     }
                 })
@@ -6338,11 +6335,7 @@ impl Runtime {
                         match row {
                             ComposerRow::Attach => (
                                 Icon::Attachment,
-                                if crate::device::is_remote() {
-                                    "Attach images…".into()
-                                } else {
-                                    "Attach files or images…".into()
-                                },
+                                "Attach files or images…".into(),
                                 "Add to this draft".into(),
                                 None,
                             ),
@@ -9728,7 +9721,13 @@ pub(super) fn request_view<'a>(
             target,
         ));
     }
-    for field in &request.fields {
+    // The note a denial can carry is written on the phone and by agents; this
+    // view denies without one, so it offers no box for it.
+    for field in request
+        .fields
+        .iter()
+        .filter(|field| field.id != chat::DENIAL_NOTE)
+    {
         rows.push(match &plan {
             Some(plan) if request.kind == chat::RequestKind::Plan => {
                 feedback_view(target, request, field, plan, answers, available)

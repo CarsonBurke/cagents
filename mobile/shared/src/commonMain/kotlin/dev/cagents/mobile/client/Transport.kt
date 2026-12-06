@@ -1,5 +1,7 @@
 package dev.cagents.mobile.client
 
+import kotlin.time.TimeMark
+
 /**
  * A way to reach `cagents daemon bridge --mobile`, such as an SSH connection
  * running it as the remote command.
@@ -19,6 +21,13 @@ interface LineChannel {
 
     /** Closes the connection; a pending [readLine] then returns null or throws. */
     fun close()
+
+    /**
+     * When bytes last arrived, partway through a line too, if this channel
+     * can tell: a long line on a slow link is still the computer being
+     * there. What the phone writes says nothing of the kind.
+     */
+    val lastActivity: TimeMark? get() = null
 }
 
 /**
@@ -58,8 +67,13 @@ sealed class ConnectFailure(message: String, cause: Throwable? = null) : Excepti
         override val retry get() = false
     }
 
-    /** The bridge refused to start or speak with this app. */
-    class Refused(message: String) : ConnectFailure(message) {
-        override val retry get() = false
+    /**
+     * The bridge refused to start or speak with this app. A [passing] one
+     * may not refuse next time, as when cagents isn't running on the
+     * computer yet: it is tried again, as a dropped connection is, rather
+     * than waiting for the person.
+     */
+    class Refused(message: String, private val passing: Boolean = false) : ConnectFailure(message) {
+        override val retry get() = passing
     }
 }

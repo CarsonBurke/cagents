@@ -17,6 +17,7 @@ use cagents::{
     control::{ControlClient, ControlError},
     model::HostSessionProof,
     terminal::ipc::MobileWatch,
+    workspace_model::WorkspaceModel,
 };
 
 pub(super) struct Watch {
@@ -64,16 +65,19 @@ impl Watch {
                     }
                     control.watch_mobile(topic).map_err(daemon_lost)?;
                     // Register before reading so a racing change arms another read.
-                    let initial = snapshot(&mut control, topic)
+                    let mut overview = Overview::new(topic);
+                    let initial = overview
+                        .snapshot(&mut control)
                         .map_err(|error| Failure::DaemonLost(lost(&error)))?;
-                    Ok((control, initial))
+                    Ok((control, overview, initial))
                 };
                 match open() {
-                    Ok((mut control, event)) => {
+                    Ok((mut control, mut overview, event)) => {
                         publish.ok(id);
                         publish
                             .send_while_watched(&watching, api::ServerLine::Event(event.clone()));
-                        if let Err(error) = follow(&mut control, topic, event, &publish, &watching)
+                        if let Err(error) =
+                            follow(&mut control, &mut overview, event, &publish, &watching)
                         {
                             publish.close_while_watched(&watching, lost(&error));
                         }
@@ -111,37 +115,89 @@ impl Drop for Watch {
     }
 }
 
-fn snapshot(control: &mut ControlClient, topic: MobileWatch) -> Result<api::Event, ControlError> {
-    match topic {
-        MobileWatch::Sessions => {
-            let members = control.mobile_sessions()?;
-            let labels: HashMap<_, _> = if members
-                .iter()
-                .any(|member| member.session.delegation.is_some())
-            {
-                control.read_agent_labels()?.1.into_iter().collect()
-            } else {
-                HashMap::new()
-            };
-            let sessions = members
-                .iter()
-                .map(|member| translate::session(member, &labels))
-                .collect();
-            Ok(api::Event::Sessions(api::Sessions { sessions }))
-        }
-        MobileWatch::Notifications => {
-            let notices = translate::notices(&control.read_notifications()?);
-            Ok(api::Event::Notifications(api::Notifications { notices }))
-        }
-        MobileWatch::Conversation(_) | MobileWatch::BridgePresence => {
-            unreachable!("only session and notification watches project an overview")
+/// One watch's reads of its topic.
+struct Overview {
+    topic: MobileWatch,
+    /// The shared model the last sessions snapshot arranged its projects by.
+    /// Most sessions changes are session activity, which leaves the model
+    /// alone, so a snapshot reads the model again only once its identity or
+    /// sequence moves on.
+    model: Option<WorkspaceModel>,
+}
+
+impl Overview {
+    fn new(topic: MobileWatch) -> Self {
+        Self { topic, model: None }
+    }
+
+    fn snapshot(&mut self, control: &mut ControlClient) -> Result<api::Event, ControlError> {
+        match self.topic {
+            MobileWatch::Sessions => sessions(control, &mut self.model),
+            MobileWatch::Notifications => {
+                let notices = translate::notices(&control.read_notifications()?);
+                Ok(api::Event::Notifications(api::Notifications { notices }))
+            }
+            MobileWatch::Conversation(_) | MobileWatch::BridgePresence => {
+                unreachable!("only session and notification watches project an overview")
+            }
         }
     }
 }
 
+fn sessions(
+    control: &mut ControlClient,
+    model: &mut Option<WorkspaceModel>,
+) -> Result<api::Event, ControlError> {
+    let members = control.mobile_sessions()?;
+    let labels: HashMap<_, _> = if members
+        .iter()
+        .any(|member| member.session.delegation.is_some())
+    {
+        control.read_agent_labels()?.1.into_iter().collect()
+    } else {
+        HashMap::new()
+    };
+    // The daemon announces a sessions change for every model edit, so
+    // a renamed, reordered or new channel reaches the phone too. The
+    // sidebar's arrangement refines the list: without it the phone
+    // groups sessions by project name, so failing to read it mustn't
+    // cost the list itself. Worktree names come from each checkout's HEAD,
+    // which no model edit announces, so they're resolved on every snapshot
+    // even when the model is the one held.
+    let model = current_model(control, model);
+    let mut names = HashMap::new();
+    let mut name = |repository: &Path, checkout: &Path| {
+        names
+            .entry(checkout.to_owned())
+            .or_insert_with(|| translate::worktree_name(repository, checkout))
+            .clone()
+    };
+    let sessions = members
+        .iter()
+        .map(|member| translate::session(member, &labels, &mut name))
+        .collect();
+    let projects = model.map(|model| translate::projects(model, &mut name));
+    Ok(api::Event::Sessions(api::Sessions { sessions, projects }))
+}
+
+/// The shared model as it is now: `held` while the daemon names it current,
+/// else read again. A sequence read follows the sessions read that rearmed
+/// the watch, so an edit it misses announces another change. A daemon that
+/// can't name its sequence, or a read that fails, costs only the full read.
+fn current_model<'a>(
+    control: &mut ControlClient,
+    held: &'a mut Option<WorkspaceModel>,
+) -> Option<&'a WorkspaceModel> {
+    let current = control.read_workspace_sequence().ok().flatten();
+    if current.is_none() || held.as_ref().map(|model| (model.identity, model.sequence)) != current {
+        *held = control.read_workspace_model().ok();
+    }
+    held.as_ref()
+}
+
 fn follow(
     control: &mut ControlClient,
-    topic: MobileWatch,
+    overview: &mut Overview,
     mut last: api::Event,
     outbox: &Outbox,
     active: &AtomicBool,
@@ -151,7 +207,7 @@ fn follow(
         if !outbox.wait_for_room(active) {
             return Ok(());
         }
-        let event = snapshot(control, topic)?;
+        let event = overview.snapshot(control)?;
         if event != last {
             last = event.clone();
             outbox.send_while_watched(active, api::ServerLine::Event(event));
@@ -329,6 +385,201 @@ mod tests {
             matches!(line(), api::ServerLine::Event(api::Event::Notifications(event))
             if event.notices.len() == 1)
         );
+        drop(watch);
+        daemon.join().unwrap();
+        assert!(lines.outgoing.try_recv().is_err());
+    }
+
+    /// Session activity, the most frequent sessions change, leaves the model
+    /// alone: the bridge asks for its sequence and reuses the model it holds.
+    /// An edit advances the sequence and the model is read again, and a
+    /// failed read leaves the sidebar's arrangement out but keeps the watch.
+    #[test]
+    fn sessions_watch_rereads_the_model_only_after_it_changes() {
+        use cagents::{
+            agent_execution::{Reply, directory},
+            terminal::ipc::{ProtocolError, ProtocolErrorCode},
+            workspace_model::{ModelProject, metadata},
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("daemon");
+        let listener = UnixListener::bind(&path).unwrap();
+        let proof = HostSessionProof {
+            host_session_id: HostSessionId::new("fixture-session"),
+            boot_id: BootId::new("fixture-boot"),
+            host_incarnation: HostIncarnation::new("fixture-daemon"),
+        };
+        let (outbox, lines) = Outbox::new();
+        let (finished, finish) = mpsc::channel();
+        let deadline = Duration::from_secs(5);
+        let identity = uuid::Uuid::from_u128(7);
+        let model = move |sequence, name: &str| WorkspaceModel {
+            identity,
+            sequence,
+            projects: vec![ModelProject {
+                repository: "/p/app".into(),
+                name: name.into(),
+                kind: Default::default(),
+                ordinal: 1,
+            }],
+            ..Default::default()
+        };
+        let daemon_proof = proof.clone();
+        let daemon = thread::spawn(move || {
+            let (mut wire, _) = listener.accept().unwrap();
+            wire.set_read_timeout(Some(deadline)).unwrap();
+            let request =
+                |wire: &mut UnixStream| read_frame::<ClientEnvelope>(wire).unwrap().unwrap();
+            let reply = |wire: &mut UnixStream, id: Option<u64>, message| {
+                write_frame(
+                    wire,
+                    &ServerEnvelope {
+                        version: PROTOCOL_VERSION,
+                        request_id: id,
+                        proof: daemon_proof.clone(),
+                        message,
+                    },
+                )
+                .unwrap();
+            };
+            let respond = |wire: &mut UnixStream, id, response| {
+                reply(wire, Some(id), ServerMessage::Response { response });
+            };
+            let connect = request(&mut wire);
+            respond(
+                &mut wire,
+                connect.request_id,
+                ServerResponse::Connected {
+                    proof: daemon_proof.clone(),
+                    resumed: Vec::new(),
+                },
+            );
+            let topic = MobileWatch::Sessions;
+            let subscribe = request(&mut wire);
+            assert_eq!(subscribe.request, ClientRequest::WatchMobile { topic });
+            respond(&mut wire, subscribe.request_id, ServerResponse::Accepted);
+            // Each snapshot lists the sessions, then asks which model is
+            // current, answered here with `sequence`.
+            let sessions_then_sequence = |wire: &mut UnixStream, sequence| {
+                let list = request(wire);
+                assert!(
+                    matches!(list.request, ClientRequest::Agent { .. }),
+                    "{:?}",
+                    list.request
+                );
+                respond(
+                    wire,
+                    list.request_id,
+                    ServerResponse::Agent(Reply::Context(directory::Context {
+                        sessions: directory::Sessions {
+                            caller: None,
+                            scope: directory::Scope::All,
+                            sessions: Vec::new(),
+                        },
+                        lineage_channel: None,
+                    })),
+                );
+                let current = request(wire);
+                assert_eq!(
+                    current.request,
+                    ClientRequest::ReadWorkspaceMetadata {
+                        query: metadata::Query::Sequence
+                    }
+                );
+                respond(
+                    wire,
+                    current.request_id,
+                    ServerResponse::WorkspaceMetadata(metadata::Reply::Sequence {
+                        identity,
+                        sequence,
+                    }),
+                );
+            };
+            let read_model = |wire: &mut UnixStream| {
+                let read = request(wire);
+                assert_eq!(read.request, ClientRequest::ReadWorkspaceModel);
+                read.request_id
+            };
+
+            sessions_then_sequence(&mut wire, 1);
+            let read = read_model(&mut wire);
+            respond(
+                &mut wire,
+                read,
+                ServerResponse::WorkspaceModel {
+                    model: model(1, "App"),
+                },
+            );
+
+            // A session went idle: the model is still at 1, so the next
+            // request is the following change's session list, not a model read.
+            reply(&mut wire, None, ServerMessage::MobileChanged { topic });
+            sessions_then_sequence(&mut wire, 1);
+
+            // The project was renamed.
+            reply(&mut wire, None, ServerMessage::MobileChanged { topic });
+            sessions_then_sequence(&mut wire, 2);
+            let read = read_model(&mut wire);
+            respond(
+                &mut wire,
+                read,
+                ServerResponse::WorkspaceModel {
+                    model: model(2, "Renamed"),
+                },
+            );
+
+            // Another edit, whose read fails.
+            reply(&mut wire, None, ServerMessage::MobileChanged { topic });
+            sessions_then_sequence(&mut wire, 3);
+            let read = read_model(&mut wire);
+            reply(
+                &mut wire,
+                Some(read),
+                ServerMessage::Error(ProtocolError::new(
+                    ProtocolErrorCode::Internal,
+                    "the model is unreadable",
+                    false,
+                )),
+            );
+
+            // Nothing is held after the failure, so even an unchanged
+            // sequence reads the model again.
+            reply(&mut wire, None, ServerMessage::MobileChanged { topic });
+            sessions_then_sequence(&mut wire, 3);
+            let read = read_model(&mut wire);
+            respond(
+                &mut wire,
+                read,
+                ServerResponse::WorkspaceModel {
+                    model: model(3, "Renamed"),
+                },
+            );
+            finished.send(()).unwrap();
+            assert!(read_frame::<ClientEnvelope>(&mut wire).unwrap().is_none());
+        });
+
+        let watch = Watch::start(&path, &proof, MobileWatch::Sessions, 1, &outbox)
+            .unwrap_or_else(|_| panic!("the watch opened"));
+        let line = || match lines.outgoing.recv_timeout(deadline).unwrap() {
+            Outgoing::Line(line) => line,
+            Outgoing::Exit => panic!("the bridge exited"),
+            Outgoing::TerminalScreen(_) => panic!("unexpected terminal screen"),
+        };
+        let projects = || match line() {
+            api::ServerLine::Event(api::Event::Sessions(sessions)) => sessions
+                .projects
+                .map(|projects| projects.into_iter().map(|project| project.name).collect()),
+            other => panic!("expected sessions, got {other:?}"),
+        };
+        assert!(matches!(line(), api::ServerLine::Ok { id: 1, .. }));
+        assert_eq!(projects(), Some(vec!["App".to_owned()]));
+        // The idle flip changed nothing the phone shows, so the next event is
+        // the rename.
+        assert_eq!(projects(), Some(vec!["Renamed".to_owned()]));
+        assert_eq!(projects(), None);
+        assert_eq!(projects(), Some(vec!["Renamed".to_owned()]));
+        finish.recv_timeout(deadline).unwrap();
         drop(watch);
         daemon.join().unwrap();
         assert!(lines.outgoing.try_recv().is_err());

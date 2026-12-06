@@ -474,8 +474,33 @@ use crate::{
 /// Version 275 appends the `ConversationHistory` device operation and reply,
 /// which list a device's provider histories for a device window's Resume
 /// conversation. A window asks an older device nothing, and says to update it.
-pub const PROTOCOL_VERSION: u16 = 275;
 pub const CONVERSATION_HISTORY_PROTOCOL: u16 = 275;
+/// Version 276 appends the `StageFilePart` device operation and its
+/// `FileStaging` reply, which carry a file other than an image that a device
+/// window sends from its own computer to the device in parts.
+///
+/// Version 277 appends `GitOperation::RecreateWorktree`, which checks a removed
+/// worktree's own branch out again where it was. A window asks an older device
+/// nothing, and says to update it.
+pub const RECREATE_WORKTREE_PROTOCOL: u16 = 277;
+/// Version 278 adds a channel retirement that preserves a concurrent peer rename.
+pub const UNNAMED_CHANNEL_RETIREMENT_PROTOCOL: u16 = 278;
+/// Version 279 appends the workspace metadata `Sequence` query and its reply.
+///
+/// The first protocol whose daemon answers the workspace metadata `Sequence`
+/// query. A client asks an older daemon for the whole model instead.
+pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
+/// Version 281 appends the `ReadFilePart` device operation and its `FilePart`
+/// reply, which carry a file on the device to a device window that opens it in
+/// its own computer's app. A window asks an older device nothing, and says to
+/// update it.
+///
+/// Version 282 appends `Member::request`, a line saying what a waiting native
+/// chat's first pending request asks, which a phone's Attention list shows.
+/// Every reply carrying a `Member` is already refused to the candidate line's
+/// CLI, so no older client decodes it.
+pub const PROTOCOL_VERSION: u16 = 282;
+pub const FILE_DOWNLOAD_PROTOCOL: u16 = 281;
 pub const CANDIDATES_PROTOCOL: u16 = 272;
 /// The first protocol whose daemon moves a pane to another project's channel,
 /// and places an agent in one, keeping it at work in its own checkout. A CLI

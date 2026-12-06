@@ -1,5 +1,6 @@
 mod session_links;
 use super::*;
+use crate::account::cache::CatalogObservation;
 use crate::account::{Account, AccountId};
 use crate::agent::{Activity, Provider};
 use crate::app::account_ui::ChatAccounts;
@@ -517,6 +518,7 @@ pub enum Action {
     /// stopped holding it: a closed card, an abandoned start, or a start that
     /// finished for a card which could no longer hold it.
     Retired(Target, Result<(), String>),
+    FirstSendRollbackRead(Target, bool, Result<FirstSendWorkspace, String>),
     ChatCloseAccepted(Target, background_close::CloseHandoff),
     ChatCloseOutcome(
         Target,
@@ -1207,6 +1209,7 @@ impl Action {
             Self::ResumeCommitted(..) => "ResumeCommitted",
             Self::RetainedCopyCommitted(..) => "RetainedCopyCommitted",
             Self::Retired(..) => "Retired",
+            Self::FirstSendRollbackRead(..) => "FirstSendRollbackRead",
             Self::ChatCloseAccepted(..) => "ChatCloseAccepted",
             Self::ChatCloseOutcome(..) => "ChatCloseOutcome",
             Self::ChatCloseAcknowledgementsFinished { .. } => "ChatCloseAcknowledgementsFinished",
@@ -1483,6 +1486,7 @@ impl Action {
                 | Self::UnnamedAgentRunning(..)
                 | Self::UnnamedAgentEnded(..)
                 | Self::Retired(..)
+                | Self::FirstSendRollbackRead(..)
                 | Self::ChatCloseAccepted(..)
                 | Self::ChatCloseOutcome(..)
                 | Self::ChatCloseAcknowledgementsFinished { .. }
@@ -1675,6 +1679,8 @@ const REPLACED_DRAFT: &str = "This draft changed in another window. Nothing was 
 const PANE_MOVING: &str = "This pane is still moving to another channel. Nothing was started; your draft is retained, so send it again once the pane has moved.";
 
 const ALREADY_STARTED: &str = "This conversation has already started, so it can't start again here. Copy your draft into a new chat and send it there.";
+const FIRST_SEND_WORKSPACE_UNAVAILABLE: &str =
+    "The workspace was unavailable. Your draft is still here. Send it again after reconnecting.";
 
 /// The save intent is private until this exact writer accepts it. Neither
 /// shared views nor a provider may borrow a candidate from a pending save.
@@ -1903,6 +1909,7 @@ pub(super) struct State {
     abandoned: HashMap<Target, chat::Session>,
     /// Conversations being given up in the background after their card left.
     retiring: HashSet<Target>,
+    first_send_rollbacks: HashMap<CardId, FirstSendRollback>,
     /// Conversations the reader closed, still stopping after their pane left.
     background_closes: HashMap<Target, background_close::Closing>,
     chat_close_acknowledgements_pending: bool,
@@ -2007,9 +2014,8 @@ pub(super) struct State {
     /// Cards refused because the account list does not name their account,
     /// whose home is still on the device and can be restored.
     restorable_accounts: HashMap<CardId, RestorableAccount>,
-    /// The model last chosen for each provider, and its effort, which a new
-    /// conversation of that provider starts on.
-    last_models: HashMap<Provider, (String, Option<String>)>,
+    /// Remembered models that a launch refused in this window.
+    rejected_draft_models: HashMap<Provider, String>,
     /// What the reader last copied or cut from a composer, when it named the
     /// draft's images, which pasting it into another draft brings along.
     copied_images: Option<draft_images::Copied>,
@@ -2035,6 +2041,7 @@ impl Default for State {
             explicit_starts: HashMap::new(),
             abandoned: HashMap::new(),
             retiring: HashSet::new(),
+            first_send_rollbacks: HashMap::new(),
             background_closes: HashMap::new(),
             chat_close_acknowledgements_pending: false,
             close_refused: HashSet::new(),
@@ -2074,7 +2081,7 @@ impl Default for State {
             blocked_details: HashMap::new(),
             removed_accounts: HashSet::new(),
             restorable_accounts: HashMap::new(),
-            last_models: HashMap::new(),
+            rejected_draft_models: HashMap::new(),
             copied_images: None,
             dictation: dictation::Shared::default(),
         }
@@ -3692,6 +3699,8 @@ struct Queued {
     /// The draft as its start was asked for, which the card goes back to if
     /// the conversation never takes the message.
     draft: chat::Session,
+    /// The pane the host has yet to replace with the reserved allocation.
+    shared_source: Option<CardKind>,
     /// The model and effort that draft showed, which it shows again then,
     /// rather than whatever another draft of its provider has chosen since.
     chosen: (Option<String>, Option<String>),
@@ -3704,6 +3713,77 @@ struct Queued {
     /// has loaded into the shared workspace (see [`held_first_send`]).
     admission: Option<held_first_send::Hold>,
 }
+
+/// The restored composer waits to publish its draft until this start's
+/// actor has been proved stopped.
+struct FirstSendRollback {
+    target: Target,
+    composer: Target,
+    draft: chat::Session,
+    started: chat::Session,
+    shared_source: CardKind,
+}
+
+#[derive(Clone)]
+pub enum FirstSendWorkspace {
+    View(uuid::Uuid, crate::workspace_model::delta::ViewChanges),
+    Snapshot(Box<crate::workspace_model::WorkspaceModel>),
+}
+
+impl FirstSendWorkspace {
+    fn read(
+        card: CardId,
+        scope: Option<crate::workspace_model::views::Scope>,
+    ) -> Result<Self, String> {
+        let mut client =
+            super::workspace_model_sync::connect_observer().map_err(|error| error.to_string())?;
+        if let Some(scope) = scope {
+            let identity = client
+                .workspace_registry_identity()
+                .map_err(|error| error.to_string())?;
+            let (view, sequence) = client
+                .read_workspace_view(scope.clone())
+                .map_err(|error| error.to_string())?;
+            if view
+                .as_ref()
+                .is_some_and(|view| view.panes.iter().any(|pane| pane.id == card))
+            {
+                let changes = crate::workspace_model::delta::Mirror::default()
+                    .install_at(scope, view, sequence);
+                return Ok(Self::View(identity, changes));
+            }
+        }
+        // The pane can move or close while its actor is being retired.
+        client
+            .read_workspace_model()
+            .map(|model| Self::Snapshot(Box::new(model)))
+            .map_err(|error| error.to_string())
+    }
+
+    fn registry(&self) -> uuid::Uuid {
+        match self {
+            Self::View(identity, _) => *identity,
+            Self::Snapshot(model) => model.identity,
+        }
+    }
+}
+
+impl FirstSendRollback {
+    fn owns(&self, session: &chat::Session) -> bool {
+        if self.draft == *session || self.started == *session {
+            return true;
+        }
+        if session.is_unstarted() && session.id == self.draft.id {
+            // The host reserves the exact candidate before the restored
+            // composer puts its model choice back on that draft.
+            let mut reserved = self.draft.clone();
+            reserved.launch.draft_model = None;
+            return reserved == *session;
+        }
+        chat::is_confirmed_identity_update(&self.started, session)
+    }
+}
+
 impl Queued {
     fn submission_text<'a>(&'a self, snapshot: &Snapshot) -> &'a str {
         // A provider command learned during startup takes precedence over a
@@ -4703,7 +4783,7 @@ impl Runtime {
         result: Result<file_suggestions::ReadResult, file_suggestions::ReadError>,
     ) -> Option<f32> {
         let checkout = &self.session.launch.recipe.working_directory;
-        let token = if matches!(&result, Ok(file_suggestions::ReadResult::Listed(_))) {
+        let token = if matches!(&result, Ok(file_suggestions::ReadResult::Listed(..))) {
             self.completion_token().filter(|token| token.sigil == '@')
         } else {
             None
@@ -9303,6 +9383,29 @@ fn draft_snapshot(
     }
 }
 
+/// A catalog can arrive after the draft opened. Keep a remembered choice
+/// while availability is unknown, and use the provider default if a list
+/// arrives without that model.
+fn supported_draft_preference<'a>(
+    provider: Provider,
+    catalog: Option<&CatalogObservation>,
+    model: &'a str,
+    reasoning: Option<&'a str>,
+) -> (Option<&'a str>, Option<&'a str>) {
+    if catalog.is_some_and(|catalog| {
+        !catalog.models.is_empty() && !catalog.models.iter().any(|listed| listed.id == model)
+    }) {
+        return (None, None);
+    }
+    let reasoning = reasoning.filter(|effort| {
+        !provider.speaks_acp()
+            || catalog
+                .and_then(|catalog| catalog.reported_reasoning(model))
+                .is_none_or(|levels| levels.iter().any(|level| level.as_str() == *effort))
+    });
+    (Some(model), reasoning)
+}
+
 /// The permission modes a draft for `provider` offers before its
 /// conversation lists its own.
 fn draft_permission_modes(provider: Provider) -> Vec<String> {
@@ -10230,13 +10333,6 @@ impl Cagents {
         let Some(word) = runtime.file_completion_word() else {
             return Task::none();
         };
-        if crate::device::is_remote() {
-            return if runtime.file_suggestions.show_device_notice() {
-                self.update_device(super::device_ui::Action::Open)
-            } else {
-                Task::none()
-            };
-        }
         let checkout = &runtime.session.launch.recipe.working_directory;
         let opened = previous_word != Some(word);
         let Some(request) = runtime
@@ -10352,7 +10448,7 @@ impl Cagents {
             // The refusal answered the previous launch; this one was never tried.
             runtime.release_start_block();
         }
-        self.remember_chat_model(provider, model, reasoning);
+        let remember = self.remember_chat_model(provider, model, reasoning);
         if moved.is_some() {
             self.clear_chat_account_recovery(target.card);
         }
@@ -10363,6 +10459,7 @@ impl Cagents {
             Task::none()
         };
         Task::batch([
+            remember,
             skills,
             self.save_snapshot_soon(),
             iced::widget::operation::focus(card_control_id(target.card, "chat-composer"))
@@ -10377,17 +10474,18 @@ impl Cagents {
         provider: Provider,
         model: Option<String>,
         reasoning: Option<String>,
-    ) {
-        match model {
-            Some(model) => {
-                self.chat_ui
-                    .last_models
-                    .insert(provider, (model, reasoning));
-            }
-            None => {
-                self.chat_ui.last_models.remove(&provider);
-            }
-        }
+    ) -> Task<Message> {
+        self.chat_ui.rejected_draft_models.remove(&provider);
+        self.settings
+            .set_chat_model_preference(provider, model, reasoning);
+        self.save_chat_preference(crate::settings::ChatPreference::Model(provider))
+    }
+
+    pub(super) fn observe_chat_model_preferences(&mut self, settings: &AppSettings) {
+        self.chat_ui.rejected_draft_models.retain(|provider, _| {
+            self.settings.chat_model_preference(*provider)
+                == settings.chat_model_preference(*provider)
+        });
     }
 
     /// Starts new conversations of `provider` in `mode`, which the reader
@@ -10395,15 +10493,11 @@ impl Cagents {
     /// one task, and leaving it returns to the mode it replaced, so a new
     /// conversation never starts in it.
     fn remember_chat_permission_mode(&mut self, provider: Provider, mode: &str) -> Task<Message> {
-        if mode == PLAN_MODE || !self.settings.set_chat_permission_mode(provider, mode) {
+        if mode == PLAN_MODE {
             return Task::none();
         }
-        // Settings this window could not read keep the choice for its own
-        // session, without warning about a save on every choice.
-        if self.settings_path.is_none() || self.settings_write_blocked {
-            return Task::none();
-        }
-        self.save_settings_task(false)
+        self.settings.set_chat_permission_mode(provider, mode);
+        self.save_chat_preference(crate::settings::ChatPreference::PermissionMode(provider))
     }
 
     /// Puts the new, unconfigured draft `session` in the permission mode last
@@ -10422,31 +10516,36 @@ impl Cagents {
             .map(|catalog| catalog.models.clone())
             .unwrap_or_default();
         let (model, reasoning) = self
-            .chat_ui
-            .last_models
-            .get(&provider)
-            .cloned()
-            .map_or((None, None), |(model, reasoning)| (Some(model), reasoning));
-        let reasoning = reasoning.filter(|effort| {
-            !provider.speaks_acp()
-                || model
-                    .as_deref()
-                    .and_then(|model| catalog?.reported_reasoning(model))
-                    .is_none_or(|levels| levels.contains(effort))
-        });
-        draft_snapshot(provider, models, model, reasoning)
+            .settings
+            .chat_model_preference(provider)
+            .filter(|(model, _)| {
+                self.chat_ui
+                    .rejected_draft_models
+                    .get(&provider)
+                    .is_none_or(|rejected| rejected.as_str() != *model)
+            })
+            .map_or((None, None), |(model, reasoning)| {
+                supported_draft_preference(provider, catalog, model, reasoning)
+            });
+        draft_snapshot(
+            provider,
+            models,
+            model.map(str::to_owned),
+            reasoning.map(str::to_owned),
+        )
     }
 
-    /// Stops offering `model` to new drafts of `provider`, as a conversation
-    /// of that provider would not take it.
-    fn forget_chat_model(&mut self, provider: Provider, model: &str) {
+    /// A specific launch can refuse a model its provider offers elsewhere.
+    /// Suppress it here without clearing the person's shared preference.
+    fn reject_draft_model(&mut self, provider: Provider, model: &str) {
         if self
-            .chat_ui
-            .last_models
-            .get(&provider)
+            .settings
+            .chat_model_preference(provider)
             .is_some_and(|(remembered, _)| remembered == model)
         {
-            self.chat_ui.last_models.remove(&provider);
+            self.chat_ui
+                .rejected_draft_models
+                .insert(provider, model.to_owned());
         }
     }
 
@@ -11538,6 +11637,7 @@ impl Cagents {
     /// Brings the models every draft offers up to date with the catalog.
     pub(super) fn refresh_chat_drafts(&mut self) {
         let catalogs = &self.account_ui;
+        let checkpoints = &self.chat_ui.draft_checkpoints;
         for card in self.cards.values_mut() {
             let CardRuntime::Chat(runtime) = card else {
                 continue;
@@ -11546,11 +11646,38 @@ impl Cagents {
                 continue;
             }
             let provider = runtime.session.launch.provider;
-            let Some(catalog) = catalogs.catalog(provider) else {
+            let Some(catalog) = catalogs.catalog_observation(provider) else {
                 continue;
             };
+            let current = (
+                runtime.snapshot.selected_model.as_deref(),
+                runtime.snapshot.reasoning.as_deref(),
+            );
+            // A submitted draft already captured what it will send. New
+            // catalog metadata can arrive while its identity saves.
+            let available = match current {
+                (Some(model), reasoning)
+                    if !runtime.draft_model_chosen
+                        && runtime.queued.is_none()
+                        && !checkpoints.contains_key(&runtime.target.card) =>
+                {
+                    supported_draft_preference(provider, Some(catalog), model, reasoning)
+                }
+                _ => current,
+            };
+            if available != current {
+                let (model, reasoning) = (
+                    available.0.map(str::to_owned),
+                    available.1.map(str::to_owned),
+                );
+                let snapshot = Arc::make_mut(&mut runtime.snapshot);
+                snapshot.selected_model = model;
+                snapshot.reasoning = reasoning;
+            }
             if runtime.snapshot.models != catalog.models {
-                Arc::make_mut(&mut runtime.snapshot).models = catalog.models.clone();
+                Arc::make_mut(&mut runtime.snapshot)
+                    .models
+                    .clone_from(&catalog.models);
             }
         }
     }
@@ -11684,7 +11811,7 @@ impl Cagents {
                 "Another window already started this conversation. Your message is kept in its composer and was not sent.",
             ));
         }
-        self.carry_unsent_chat(card, true);
+        self.carry_unsent_chat_to_shared(card, session);
         self.clear_chat_account_recovery(card);
         self.cards.remove(&card);
         self.lifecycle.remove(card);
@@ -11708,9 +11835,9 @@ impl Cagents {
         {
             return false;
         }
-        self.chat_ui.peer_started.remove(&card);
         self.chat_ui.phases.remove(&card);
         self.carry_unsent_chat(card, false);
+        self.chat_ui.peer_started.remove(&card);
         self.cards.remove(&card);
         self.lifecycle.remove(card);
         self.resolve_notice(NoticeKey::ChatAttach(card));
@@ -11740,6 +11867,32 @@ impl Cagents {
             .draft_checkpoints
             .get(&card)
             .map(|pending| &pending.candidate)
+    }
+
+    pub(super) fn shared_first_send_source(&self, card: &CardState) -> Option<&CardKind> {
+        if let Some(rollback) = self.chat_ui.first_send_rollbacks.get(&card.id)
+            && matches!(&card.kind, CardKind::Chat(session) if session.id == rollback.draft.id)
+        {
+            return Some(&rollback.shared_source);
+        }
+        let (CardKind::Chat(saved), Some(CardRuntime::Chat(runtime))) =
+            (&card.kind, self.cards.get(&card.id))
+        else {
+            return None;
+        };
+        let queued = runtime
+            .queued
+            .as_ref()
+            .filter(|queued| saved == &queued.draft)?;
+        queued.shared_source.as_ref()
+    }
+
+    pub(super) fn first_send_rollback_covers(&self, card: CardId, session: &chat::Session) -> bool {
+        self.chat_ui.first_send_rollbacks.get(&card).is_some_and(|rollback| {
+            rollback.owns(session)
+                || (session.is_unstarted()
+                    && matches!(&rollback.shared_source, CardKind::Chat(source) if source.id == session.id))
+        })
     }
 
     pub(in crate::app) fn chat_is_draft(&self, card: CardId) -> bool {
@@ -12879,13 +13032,20 @@ impl Cagents {
         self.chat_ui.blocked_starts.remove(&card);
         self.chat_ui.blocked_details.remove(&card);
         let mut snapshot = self.chat_draft_snapshot(session.launch.provider);
-        // A choice made in another draft, such as the one this card held
-        // before a peer replaced it, is not this draft's.
-        let saved_model = self
-            .chat_ui
-            .draft_models
-            .remove(&card)
-            .filter(|saved| saved.applies_to(&session));
+        // A reservation can arrive before the peer's started descriptor.
+        // Hold the previous choice through that gap without applying it to
+        // an unstarted descriptor with a different identity.
+        let awaiting_successor = self.chat_ui.draft_models.get(&card).is_some_and(|saved| {
+            Self::shared_chat_succeeds_draft_model(&self.workspace_model, card, saved, &session)
+        });
+        let saved_model = if awaiting_successor {
+            None
+        } else {
+            self.chat_ui
+                .draft_models
+                .remove(&card)
+                .filter(|saved| saved.applies_to(&session))
+        };
         // The draft's own record is the latest choice any window made; this
         // window's saved one is for a draft saved before drafts kept theirs.
         let chosen = draft_choice::get(&session)
@@ -13413,6 +13573,7 @@ impl Cagents {
         // Dropping a phase also fences a late attachment result. Unlike
         // abandoned creator starts, it grants no authority to close an actor.
         self.chat_ui.phases.remove(&card);
+        self.chat_ui.first_send_rollbacks.remove(&card);
         self.forget_settled_reopening_checkpoint(card);
         self.release_draft_start_capture(card);
         self.chat_ui.parked.remove(&card);
@@ -13421,6 +13582,7 @@ impl Cagents {
 
     pub(super) fn chat_forget(&mut self, card: CardId) {
         self.chat_ui.fresh_starts.remove(&card);
+        self.chat_ui.first_send_rollbacks.remove(&card);
         self.chat_ui.completed_queues.remove(&card);
         self.forget_settled_reopening_checkpoint(card);
         self.dictation_forget(card);
@@ -13446,6 +13608,45 @@ impl Cagents {
         }
     }
 
+    /// Holds a window-local choice through attachment to a confirmed first
+    /// send. An unstarted projection can also be a later fresh conversation,
+    /// so it cannot adopt the previous allocation's model on its own.
+    pub(super) fn carry_unsent_chat_to_shared(&mut self, card: CardId, session: &chat::Session) {
+        let started = !session.is_unstarted();
+        let follows_start = started
+            && matches!(self.cards.get(&card), Some(CardRuntime::Chat(runtime))
+            if self.workspace_model.chat_pane_keeps_draft(card, &runtime.session, session));
+        self.carry_unsent_chat(card, started);
+        if started
+            && let Some(model) = self.chat_ui.draft_models.get_mut(&card)
+            && Self::shared_chat_succeeds_draft_model(&self.workspace_model, card, model, session)
+        {
+            model.session = session.id;
+        }
+        if follows_start {
+            self.chat_ui.peer_started.insert(card, session.id);
+        }
+    }
+
+    fn shared_chat_succeeds_draft_model(
+        workspace: &crate::workspace_model::WorkspaceModel,
+        card: CardId,
+        model: &ChatDraftModel,
+        session: &chat::Session,
+    ) -> bool {
+        model.session != session.id
+            && model.provider == session.launch.provider
+            && workspace.views.iter().any(|view| {
+                view.chat_pane_successions.contains(
+                    &crate::workspace_model::views::ChatPaneSuccession {
+                        pane: card,
+                        previous: model.session,
+                        current: session.id,
+                    },
+                )
+            })
+    }
+
     /// Captures the unsent text and attachments of `card`'s chat runtime, which is
     /// about to be dropped while the card lives on, so whatever runtime the
     /// card builds next opens with them rather than losing them.
@@ -13461,9 +13662,16 @@ impl Cagents {
             } else {
                 self.chat_ui.restored_draft_queues.remove(&card);
             }
+            // A peer's start can still return to its draft. Keep the saved
+            // choice until that draft can check its identity again.
             if let Some(model) = runtime.draft_model() {
                 self.chat_ui.draft_models.insert(card, model);
-            } else if !runtime.session.is_unstarted() {
+            } else if !runtime.session.is_unstarted()
+                && (self.chat_ui.peer_started.get(&card) != Some(&runtime.session.id)
+                    || runtime
+                        .handle()
+                        .is_some_and(|handle| handle.has_accepted_user_input()))
+            {
                 self.chat_ui.draft_models.remove(&card);
             }
             let (draft, attachments) = runtime.persistent_draft();
@@ -13532,6 +13740,7 @@ impl Cagents {
     /// process with nothing able to read it back.
     pub(super) fn chat_discard(&mut self, card: CardId) {
         self.chat_ui.default_chats.remove(&card);
+        self.chat_ui.peer_started.remove(&card);
         // A late preparation answer for it then finds nothing to start.
         self.forget_reopening(card);
         // A start still in flight is not dropped with the card: whatever it
@@ -13607,6 +13816,7 @@ impl Cagents {
         self.chat_start_in_flight(card)
             || self.first_send_held(card)
             || self.chat_ui.fresh_starts.contains_key(&card)
+            || self.chat_ui.first_send_rollbacks.contains_key(&card)
     }
     /// Whether `card` has a start under way that removing it must wait out.
     /// A reopened conversation still being prepared starts once that ends.
@@ -14565,6 +14775,16 @@ impl Cagents {
         end: fn(Option<Arc<ClientHandle>>, Option<chat::Session>) -> Result<(), String>,
     ) -> Task<Message> {
         let target = self.chat_ui.next_target(card);
+        self.end_chat_at(target, handle, session, end)
+    }
+
+    fn end_chat_at(
+        &mut self,
+        target: Target,
+        handle: Option<Arc<ClientHandle>>,
+        session: Option<chat::Session>,
+        end: fn(Option<Arc<ClientHandle>>, Option<chat::Session>) -> Result<(), String>,
+    ) -> Task<Message> {
         self.chat_ui.retiring.insert(target);
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || end(handle, session))
@@ -15383,6 +15603,9 @@ impl Cagents {
         if !source.is_unstarted() {
             return self.decline_send(target, ALREADY_STARTED);
         }
+        if self.shared_views.registry_unavailable {
+            return self.decline_send(target, FIRST_SEND_WORKSPACE_UNAVAILABLE);
+        }
         let Some(writer) = self.session.as_ref() else {
             if let Some(runtime) = self.chat_card_runtime_mut(target) {
                 runtime.error = Some(
@@ -15796,6 +16019,8 @@ impl Cagents {
             .draft_checkpoints
             .remove(&target.card)
             .expect("matching checkpoint");
+        let allow_local =
+            pending.scope.is_none() || self.durable.local_only_cards.contains(&target.card);
         let Some(runtime) = self.chat_card_runtime_mut(target) else {
             return Task::none();
         };
@@ -15810,6 +16035,7 @@ impl Cagents {
             resolved_text: pending.resolved_text,
             model: pending.model,
             draft: pending.candidate.clone(),
+            shared_source: (!allow_local).then(|| CardKind::Chat(pending.source.clone())),
             chosen,
             since: None,
             rechecking: false,
@@ -15821,15 +16047,14 @@ impl Cagents {
         runtime.model_picker = None;
         runtime.close_account_picker();
         runtime.session = pending.candidate.clone();
-        // Only the accepted checkpoint authorizes B's public projection and
-        // the first provider handshake. No fallback or first prompt precedes it.
+        // The checkpoint saves the candidate here. Only the host's reservation
+        // publishes it to the shared pane, together with its draft lineage.
         self.commit_chat_session(target.card, pending.candidate.clone());
         let pane_start = crate::terminal_ipc::PaneChatStart {
             registry: pending.registry,
             card: target.card,
             source: pending.source,
-            allow_local: pending.scope.is_none()
-                || self.durable.local_only_cards.contains(&target.card),
+            allow_local,
         };
         if !pane_start.allow_local
             && let Some(scope) = &pending.scope
@@ -16278,7 +16503,7 @@ impl Cagents {
                 runtime.note(format!(
                     "This conversation does not offer {model}, so this message will use its default model."
                 ));
-                self.forget_chat_model(provider, &model);
+                self.reject_draft_model(provider, &model);
             } else {
                 // The models it lists arrive in a later snapshot, which
                 // brings this back; this is for the one that never comes.
@@ -16358,7 +16583,7 @@ impl Cagents {
                             queued.chosen = (None, None);
                         }
                         if let Some(model) = model {
-                            self.forget_chat_model(provider, &model);
+                            self.reject_draft_model(provider, &model);
                         }
                     }
                 }
@@ -16425,9 +16650,12 @@ impl Cagents {
         let Some(runtime) = self.chat_card_runtime_mut(target) else {
             return Task::none();
         };
-        let Some(mut chosen) = runtime.queued.as_ref().map(|queued| queued.chosen.clone()) else {
+        let Some(queued) = runtime.queued.as_ref() else {
             return Task::none();
         };
+        let mut chosen = queued.chosen.clone();
+        let shared_source = queued.shared_source.clone();
+        let started = runtime.session.clone();
         if provider.speaks_acp()
             && let (Some(model), Some(effort), Some(handle)) =
                 (&chosen.0, &chosen.1, runtime.handle())
@@ -16466,12 +16694,111 @@ impl Cagents {
         runtime.set_disconnected(false);
         runtime.error = error;
         runtime.refresh();
-        self.replace_chat_conversation(target.card, draft.clone());
         self.observe_agent_activity_for_card(target.card, None);
-        Task::batch([
-            self.retire_chat(target.card, handle, Some(draft)),
-            self.load_draft_details(target),
-        ])
+        let Some(shared_source) = shared_source else {
+            self.replace_chat_conversation(target.card, draft);
+            return Task::batch([
+                self.retire_chat(target.card, handle, Some(started)),
+                self.load_draft_details(target),
+            ]);
+        };
+        let retirement = self.chat_ui.next_target(target.card);
+        self.chat_ui.first_send_rollbacks.insert(
+            target.card,
+            FirstSendRollback {
+                target: retirement,
+                composer: target,
+                draft,
+                started: started.clone(),
+                shared_source,
+            },
+        );
+        // Save the restored composer under the existing allocation. The
+        // running descriptor stays in the shared view until teardown proves
+        // the writer can accept the draft again.
+        self.persist();
+        self.end_chat_at(retirement, handle, Some(started), retire_conversation)
+    }
+
+    fn canonical_first_send_pane(&self, card: CardId) -> Option<&CardKind> {
+        self.workspace_model.views.iter().find_map(|view| {
+            view.panes
+                .iter()
+                .find(|pane| pane.id == card)
+                .map(|pane| &pane.kind)
+        })
+    }
+
+    /// A local candidate has no authority to replace the original shared
+    /// draft. Put the composer and its saved identity back on the original
+    /// draft, or follow the peer that changed the pane in the meantime.
+    fn restore_unadmitted_first_send(&mut self, target: Target, source: CardKind) -> Task<Message> {
+        let CardKind::Chat(source) = source else {
+            return self.reconcile_shared_views();
+        };
+        let canonical = match self.canonical_first_send_pane(target.card) {
+            Some(CardKind::Chat(shared)) if shared.id == source.id && shared.is_unstarted() => {
+                shared.clone()
+            }
+            Some(_) => return self.reconcile_shared_views(),
+            None => source.clone(),
+        };
+        let Some(runtime) = self.chat_card_runtime_mut(target) else {
+            return Task::none();
+        };
+        runtime.session = source;
+        self.replace_chat_conversation(target.card, canonical.clone());
+        self.adopt_shared_draft_session(target.card, &canonical)
+    }
+
+    fn read_first_send_rollback(
+        &self,
+        target: Target,
+        retired: bool,
+        delay: Duration,
+    ) -> Task<Message> {
+        let scope = self.draft_start_scope(target.card);
+        cosmic::task::future(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            let result =
+                tokio::task::spawn_blocking(move || FirstSendWorkspace::read(target.card, scope))
+                    .await
+                    .map_err(|error| error.to_string())
+                    .and_then(|result| result);
+            Message::ChatUi(Action::FirstSendRollbackRead(target, retired, result))
+        })
+    }
+
+    fn settle_first_send_rollback(&mut self, target: Target, retired: bool) -> Task<Message> {
+        let Some(rollback) = self.chat_ui.first_send_rollbacks.remove(&target.card) else {
+            return Task::none();
+        };
+        if !self.card_state(target.card).is_some_and(|state| {
+            state.existence.is_open()
+                && matches!(&state.kind, CardKind::Chat(session) if session.id == rollback.draft.id)
+        }) || !matches!(self.cards.get(&target.card), Some(CardRuntime::Chat(runtime))
+                if runtime.is_draft() && runtime.target == rollback.composer && runtime.session == rollback.draft)
+        {
+            return Task::none();
+        }
+        if retired
+            && matches!(self.canonical_first_send_pane(target.card),
+            Some(CardKind::Chat(shared)) if rollback.owns(shared))
+        {
+            if matches!(self.card_state(target.card).map(|state| &state.kind),
+                Some(CardKind::Chat(saved)) if saved == &rollback.draft)
+            {
+                // An early Cancel can already have this draft locally while
+                // the daemon holds the descriptor its start produced.
+                self.persist();
+            } else {
+                self.replace_chat_conversation(target.card, rollback.draft);
+            }
+            return self.load_draft_details(rollback.composer);
+        }
+        self.restore_unadmitted_first_send(rollback.composer, rollback.shared_source)
     }
 
     /// Takes back a first message its conversation does not have yet.
@@ -16484,25 +16811,45 @@ impl Cagents {
         let Some(runtime) = self.chat_card_runtime_mut(target) else {
             return Task::none();
         };
-        if runtime.queued.is_none()
-            || runtime
-                .commands
-                .iter()
-                .any(|pending| pending.queued == Some(QueuedStep::Prompt))
+        let Some(queued) = &runtime.queued else {
+            return Task::none();
+        };
+        if runtime
+            .commands
+            .iter()
+            .any(|pending| pending.queued == Some(QueuedStep::Prompt))
         {
             return Task::none();
         }
         if runtime.is_draft() {
-            runtime.unqueue();
+            let shared_source = queued.shared_source.clone();
+            let draft = runtime.unqueue().expect("cancel has a queued draft");
             self.chat_ui.admission_holds.remove(&target.card);
             if let Some(Phase::Starting(attempt)) = self.chat_ui.phases.remove(&target.card)
                 && attempt.reopening_admission.is_none()
             {
                 self.chat_ui
                     .abandoned
-                    .insert(attempt.target, attempt.session);
+                    .insert(attempt.target, attempt.session.clone());
+                if let Some(shared_source) = shared_source {
+                    self.chat_ui.first_send_rollbacks.insert(
+                        target.card,
+                        FirstSendRollback {
+                            target: attempt.target,
+                            composer: target,
+                            draft,
+                            started: attempt.session,
+                            shared_source,
+                        },
+                    );
+                    self.persist();
+                    return Task::none();
+                }
             }
-            return self.adopt_stored_draft_session(target.card);
+            return match shared_source {
+                Some(source) => self.restore_unadmitted_first_send(target, source),
+                None => self.adopt_stored_draft_session(target.card),
+            };
         }
         self.revert_chat_draft(target, None)
     }
@@ -18132,6 +18479,19 @@ impl Cagents {
                     // Whatever the start produced is given up now; a failed
                     // start is still checked against the inventory, because a
                     // lost reply is not proof the daemon started nothing.
+                    if let Some(rollback) = self.chat_ui.first_send_rollbacks.get_mut(&target.card)
+                        && rollback.target == target
+                    {
+                        if let Ok(handle) = &result {
+                            rollback.started = handle.session();
+                        }
+                        return self.end_chat_at(
+                            target,
+                            result.ok(),
+                            Some(session),
+                            retire_conversation,
+                        );
+                    }
                     return self.retire_chat(target.card, result.ok(), Some(session));
                 }
                 // Drain replica-only debt while the current start phase still
@@ -18836,7 +19196,14 @@ impl Cagents {
                                 Provider::Antigravity,
                                 &attempt.session.launch.recipe,
                             );
+                        let mut returning = None;
                         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card) {
+                            returning = runtime.queued.as_ref().and_then(|queued| {
+                                queued
+                                    .shared_source
+                                    .clone()
+                                    .map(|source| (runtime.target, queued.draft.clone(), source))
+                            });
                             runtime.unqueue();
                             runtime.capacity_refusal = (failure.recovery
                                 == chat::Recovery::Capacity)
@@ -18846,6 +19213,27 @@ impl Cagents {
                             // disappear when the home becomes available again.
                             runtime.error = (!needs_link).then_some(failure.message);
                         }
+                        let retire = if let Some((composer, draft, shared_source)) = returning {
+                            self.chat_ui.first_send_rollbacks.insert(
+                                target.card,
+                                FirstSendRollback {
+                                    target,
+                                    composer,
+                                    draft,
+                                    started: attempt.session.clone(),
+                                    shared_source,
+                                },
+                            );
+                            self.persist();
+                            self.end_chat_at(
+                                target,
+                                None,
+                                Some(attempt.session.clone()),
+                                retire_conversation,
+                            )
+                        } else {
+                            self.retire_chat(target.card, None, Some(attempt.session.clone()))
+                        };
                         let restore = match failure.recovery {
                             chat::Recovery::Account(removed) => self.offer_chat_account_restore(
                                 target.card,
@@ -18856,10 +19244,7 @@ impl Cagents {
                             chat::Recovery::UpdateRecovery => self.update_refused(),
                             _ => Task::none(),
                         };
-                        return Task::batch([
-                            self.retire_chat(target.card, None, Some(attempt.session)),
-                            restore,
-                        ]);
+                        return Task::batch([retire, restore]);
                     }
                     Err(failure)
                         if failure.recovery == chat::Recovery::AccountSwitchSourceClosed
@@ -19166,15 +19551,67 @@ impl Cagents {
                 if self.chat_ui.background_closes.contains_key(&target) {
                     return self.background_close_finished(target, result);
                 }
-                // Nothing is on screen for this conversation, so only a
-                // failure to end it is worth saying anything about.
-                if self.chat_ui.retiring.remove(&target)
-                    && let Err(error) = result
-                {
+                if !self.chat_ui.retiring.remove(&target) {
+                    return Task::none();
+                }
+                let retired = result.is_ok();
+                if let Err(error) = result {
                     self.status = Some(TransientNotice::error(format!(
                         "A conversation this app gave up could not be confirmed stopped: {error}"
                     )));
                 }
+                if self
+                    .chat_ui
+                    .first_send_rollbacks
+                    .get(&target.card)
+                    .is_some_and(|rollback| rollback.target == target)
+                {
+                    // Retirement uses a different connection from the model observer.
+                    // Its reply can arrive before the reservation reaches this window.
+                    return self.read_first_send_rollback(target, retired, Duration::ZERO);
+                }
+            }
+            Action::FirstSendRollbackRead(target, retired, result) => {
+                if !self
+                    .chat_ui
+                    .first_send_rollbacks
+                    .get(&target.card)
+                    .is_some_and(|rollback| rollback.target == target)
+                {
+                    return Task::none();
+                }
+                let observed = match result {
+                    Ok(observed) if self.workspace_model.observes_registry(observed.registry()) => {
+                        observed
+                    }
+                    Ok(_) => {
+                        return self.read_first_send_rollback(
+                            target,
+                            retired,
+                            Duration::from_secs(5),
+                        );
+                    }
+                    Err(error) => {
+                        tracing::debug!(card = %target.card, %error, "Waiting for the shared pane after a retired first send");
+                        return self.read_first_send_rollback(
+                            target,
+                            retired,
+                            Duration::from_secs(5),
+                        );
+                    }
+                };
+                // Adopt the verified view while the hold still masks the
+                // local draft. Its revision becomes the basis of our edit.
+                let projected = match observed {
+                    FirstSendWorkspace::View(_, changes) => {
+                        self.install_edge_views(changes, false);
+                        self.reconcile_shared_views()
+                    }
+                    FirstSendWorkspace::Snapshot(model) => self.apply_workspace_model_update(
+                        super::workspace_model_sync::ModelUpdate::Read(*model),
+                    ),
+                };
+                return Task::batch([projected, self.settle_first_send_rollback(target, retired)]);
             }
             Action::ReturnedLocally(target, result) => {
                 let Some(Phase::Returning {
@@ -19333,6 +19770,17 @@ impl Cagents {
                     }
                     wake => wake,
                 };
+                if let Some(started) = self.chat_ui.peer_started.get(&target.card)
+                    && self.chat_ui.draft_models.contains_key(&target.card)
+                    && self.chat_runtime(target).is_some_and(|runtime| {
+                        runtime.session.id == *started
+                            && runtime
+                                .handle()
+                                .is_some_and(|handle| handle.has_accepted_user_input())
+                    })
+                {
+                    self.chat_ui.draft_models.remove(&target.card);
+                }
                 // Ready refreshes the new handle. An early disconnect
                 // carries a reason the handle's liveness cannot recover.
                 if self.chat_start_pending(target.card) {
@@ -20919,12 +21367,15 @@ impl Cagents {
                     }
                     _ => Task::none(),
                 };
-                if result.is_ok()
-                    && let Some(commands::Choice::Model { model, reasoning }) =
-                        pending.choice.clone()
-                {
-                    self.remember_chat_model(provider, Some(model), reasoning);
-                }
+                // A first send applies the draft's existing choice. An older
+                // draft sent now must not replace the latest model preference.
+                let remember_model = match (result.is_ok(), pending.queued, &pending.choice) {
+                    (true, None, Some(commands::Choice::Model { model, reasoning })) => {
+                        self.remember_chat_model(provider, Some(model.clone()), reasoning.clone())
+                    }
+                    _ => Task::none(),
+                };
+                let remember = Task::batch([remember, remember_model]);
                 if let Some(step) = pending.queued {
                     return Task::batch([
                         remember,
@@ -22056,9 +22507,9 @@ impl Cagents {
                         &(Some(model.clone()), reasoning.clone()),
                     );
                     let session = runtime.session.clone();
-                    self.remember_chat_model(provider, Some(model), reasoning);
+                    let remember = self.remember_chat_model(provider, Some(model), reasoning);
                     self.replace_chat_conversation(target.card, session);
-                    return Task::batch([self.save_snapshot_soon(), refocus]);
+                    return Task::batch([self.save_snapshot_soon(), remember, refocus]);
                 }
                 let command = Command::SetModel { model, reasoning };
                 if let Some(refusal) = self.chat_choice_refusal(target, &command) {

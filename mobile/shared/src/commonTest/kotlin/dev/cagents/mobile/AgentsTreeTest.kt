@@ -1,0 +1,126 @@
+package dev.cagents.mobile
+
+import dev.cagents.mobile.client.AgentsTree
+import dev.cagents.mobile.client.Tally
+import dev.cagents.mobile.protocol.Activity
+import dev.cagents.mobile.protocol.Agent
+import dev.cagents.mobile.protocol.AgentOwner
+import dev.cagents.mobile.protocol.Project
+import dev.cagents.mobile.protocol.ProjectChannel
+import dev.cagents.mobile.protocol.Session
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+
+class AgentsTreeTest {
+    private fun session(
+        id: String,
+        activity: Activity = Activity.Idle,
+        at: Long = 0,
+        project: String? = null,
+        channel: String? = null,
+        exited: Boolean = false,
+        owner: String? = null,
+        name: String? = null,
+    ) = Session(
+        id = id,
+        lineage = "L$id",
+        activity = activity,
+        activeAt = at,
+        projectId = project,
+        project = name,
+        channel = channel,
+        exited = exited,
+        agent = owner?.let { Agent(id = "agent-$id", owner = AgentOwner.Session, ownerLineage = "L$it") },
+    )
+
+    private val projects = listOf(
+        Project("/docs", "docs", listOf(ProjectChannel("c-docs", "Guides"))),
+        Project(
+            "/app",
+            "app",
+            listOf(ProjectChannel("c-new", "Newest"), ProjectChannel("c-fix", "Fix", worktree = "fix/rounding"), ProjectChannel("c-empty", "")),
+        ),
+    )
+
+    @Test
+    fun keepsTheSidebarsProjectAndChannelOrder() {
+        val tree = AgentsTree.of(
+            listOf(
+                session("a", project = "/app", channel = "c-fix"),
+                session("b", project = "/docs", channel = "c-docs"),
+                session("c", project = "/app", channel = "c-new"),
+            ),
+            projects,
+        )
+        assertEquals(listOf("docs", "app"), tree.projects.map { it.name })
+        assertEquals(listOf("c-new", "c-fix", "c-empty"), tree.projects[1].channels.map { it.id })
+        assertEquals("fix/rounding", tree.projects[1].channels[1].worktree)
+        // An empty channel is still listed, as the sidebar lists it.
+        assertTrue(tree.projects[1].channels[2].entries.isEmpty())
+        assertEquals(listOf("a"), tree.projects[1].channels[1].entries.map { it.session.id })
+    }
+
+    @Test
+    fun ordersAChannelsSessionsAsTheSidebarCountsThem() {
+        val tree = AgentsTree.of(
+            listOf(
+                session("idle-old", Activity.Idle, 1, "/app", "c-new"),
+                session("idle-new", Activity.Idle, 5, "/app", "c-new"),
+                session("ended", Activity.Unknown, 9, "/app", "c-new", exited = true),
+                session("waits", Activity.Waiting, 2, "/app", "c-new"),
+                session("works", Activity.Working, 3, "/app", "c-new"),
+            ),
+            projects,
+        )
+        assertEquals(
+            listOf("works", "waits", "idle-new", "idle-old", "ended"),
+            tree.projects[1].channels[0].entries.map { it.session.id },
+        )
+    }
+
+    @Test
+    fun placesSessionsOutsideChannelsAfterThemAndUnknownOnesElsewhere() {
+        val tree = AgentsTree.of(
+            listOf(
+                session("loose", project = "/app"),
+                session("gone-channel", project = "/app", channel = "c-deleted"),
+                session("shell"),
+                session("other-project", project = "/closed"),
+                // Moved into another project's channel: shown where its channel is.
+                session("moved", project = "/app", channel = "c-docs"),
+            ),
+            projects,
+        )
+        assertEquals(listOf("gone-channel", "loose"), tree.projects[1].loose.map { it.session.id })
+        assertEquals(listOf("moved"), tree.projects[0].channels[0].entries.map { it.session.id })
+        assertEquals(setOf("shell", "other-project"), tree.elsewhere.map { it.session.id }.toSet())
+    }
+
+    @Test
+    fun nestsAgentsAndCountsThemInTheGroupsTally() {
+        val tree = AgentsTree.of(
+            listOf(
+                session("lead", Activity.Working, 1, "/app", "c-new"),
+                session("helper", Activity.Waiting, 2, "/app", "c-fix", owner = "lead"),
+                session("done", Activity.Idle, 3, "/app", "c-new", exited = true),
+            ),
+            projects,
+        )
+        val channel = tree.projects[1].channels[0]
+        assertEquals(listOf("helper"), channel.entries.first().agents.map { it.id })
+        assertEquals(Tally(sessions = 3, working = 1, waiting = 1), channel.tally)
+        assertEquals(channel.tally, tree.projects[1].tally)
+    }
+
+    @Test
+    fun anOlderComputerGroupsByProjectName() {
+        val tree = AgentsTree.of(
+            listOf(session("a", name = "web"), session("b", name = "api"), session("c")),
+            projects = null,
+        )
+        assertEquals(listOf("api", "web"), tree.projects.map { it.name })
+        assertTrue(tree.projects.all { it.channels.isEmpty() })
+        assertEquals(listOf("c"), tree.elsewhere.map { it.session.id })
+    }
+}

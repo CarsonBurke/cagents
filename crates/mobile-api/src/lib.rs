@@ -206,6 +206,10 @@ pub enum Call {
         /// with no values.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         answers: Vec<FieldAnswer>,
+        /// What the person tells the agent with an action whose
+        /// [`Choice::note`] is set. Under [`Feature::ActionNotes`].
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        note: String,
     },
     /// List saved commands so a client can offer the ones it can run.
     #[serde(rename = "list_commands")]
@@ -318,8 +322,45 @@ pub struct Welcome {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
     /// The server supports the transcript detail and image attachment ops.
+    /// Kept for phones from before [`Welcome::features`]; it is set exactly
+    /// when `features` holds [`Feature::ConversationDetails`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub conversation_details: bool,
+    /// The optional capabilities this server serves. A client shows a
+    /// control only when the feature behind it is here; a server from before
+    /// this field sends none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<Feature>,
+}
+
+/// An optional capability, advertised in [`Welcome::features`].
+///
+/// A feature may span ops, parameters, fields and changed behaviour of an
+/// existing op, which is why a client can't learn it from `unknown_op`. Its
+/// meaning never changes once a release advertises it: a capability that
+/// must change incompatibly gets a new name, and the server may keep
+/// advertising the old one while it still serves it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Feature {
+    /// `conversation.output`, `conversation.diff`, `conversation.image`
+    /// and `conversation.send_image`.
+    ConversationDetails,
+    /// The `sessions` event's `projects`, and each session's `project_id`,
+    /// `channel`, `worktree` and `waiting_for`: the desktop sidebar's
+    /// arrangement of sessions.
+    Sidebar,
+    /// [`RequestField::choices_only`], saying which fields with choices
+    /// also take a typed answer.
+    TypedAnswers,
+    /// [`Choice::note`] and `conversation.answer`'s `note`: refusing an
+    /// approval with a note to the agent.
+    ActionNotes,
+    /// Each waiting session's `request`: what it asks, in a line.
+    RequestSummaries,
+    /// A feature from a newer server.
+    #[serde(other)]
+    Unknown,
 }
 
 /// One bounded detail page. Omit `cursor` for the first request and echo
@@ -464,6 +505,36 @@ pub enum CommandAccepts {
 pub struct Sessions {
     /// Every session the daemon hosts, whoever started it.
     pub sessions: Vec<Session>,
+    /// The computer's open projects and their channels, in the order its
+    /// desktop sidebar lists them. A session names its channel in `channel`
+    /// and its project in `project_id`. Absent from a server that predates
+    /// it, which an app tells apart from a computer with no projects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects: Option<Vec<Project>>,
+}
+
+/// A project open on the computer, as its desktop sidebar lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Project {
+    /// Stable for the project; sessions name it in `project_id`.
+    pub id: String,
+    pub name: String,
+    /// In the sidebar's order: the person's arrangement, else newest first.
+    pub channels: Vec<Channel>,
+}
+
+/// A channel of a project: a named place its sessions are grouped in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Channel {
+    /// Sessions in the channel name it in `channel`.
+    pub id: String,
+    /// Empty until the channel is named.
+    pub title: String,
+    /// The linked worktree the channel works in, by its branch, or by its
+    /// directory's name when no branch is checked out there. Absent for the
+    /// project's main checkout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
 }
 
 /// A provider conversation: a native chat, or a provider CLI in a terminal.
@@ -485,9 +556,28 @@ pub struct Session {
     /// The open project's display name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// The project the session works in, as [`Project::id`] names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    /// The channel the session is shown in, as [`Channel::id`] names it.
+    /// Its project may differ from `project_id` when a session was moved
+    /// to another project's channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    /// The linked worktree containing `directory`, named as
+    /// [`Channel::worktree`] is. Absent in the project's main checkout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directory: Option<String>,
     pub activity: Activity,
+    /// What a `waiting` session waits for, when its provider says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_for: Option<WaitingFor>,
+    /// What a `waiting` session's request asks, when the computer can say
+    /// in a line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<RequestSummary>,
     /// The provider has exited; its conversation may still be readable.
     pub exited: bool,
     /// The provider's last reported failure, such as a usage limit.
@@ -524,6 +614,30 @@ pub enum Activity {
     /// It needs the person: an approval, a question, or its turn ended
     /// waiting for an answer.
     Waiting,
+    #[serde(other)]
+    Unknown,
+}
+
+/// A waiting session's pending request in a line, such as the question it
+/// asks, or the tool it would run and what on: `Bash: cargo test`,
+/// `Edit src/lib.rs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestSummary {
+    pub kind: RequestKind,
+    /// Plain text, one line of at most 160 characters, cut with an ellipsis.
+    pub summary: String,
+}
+
+/// What a waiting session needs from the person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitingFor {
+    /// To allow or refuse an action.
+    Approval,
+    /// To answer a question.
+    Question,
+    /// To review the plan it made.
+    Plan,
     #[serde(other)]
     Unknown,
 }
@@ -740,6 +854,13 @@ pub struct RequestField {
     /// Don't echo the answer.
     pub secret: bool,
     pub initial: String,
+    /// The answer is one of `choices` (or, when `multiple`, some of them)
+    /// and nothing else. Otherwise a field with choices also takes an
+    /// answer typed in their place. A field without choices takes typed
+    /// text whatever this says. Sent under [`Feature::TypedAnswers`]; a
+    /// server before it leaves it out.
+    #[serde(default)]
+    pub choices_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -747,6 +868,10 @@ pub struct Choice {
     pub id: String,
     pub label: String,
     pub description: String,
+    /// The action also takes a note the person writes to the agent, such as
+    /// why they deny it. Sent under [`Feature::ActionNotes`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub note: bool,
 }
 
 // ---------------------------------------------------------------------------

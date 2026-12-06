@@ -5,12 +5,18 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Build
+import android.os.SystemClock
 import android.provider.Settings as AndroidSettings
 import android.util.Log
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
+import dev.cagents.mobile.android.data.DraftStore
+import dev.cagents.mobile.android.data.Drafts
 import dev.cagents.mobile.android.data.SettingsStore
+import dev.cagents.mobile.android.lock.AppLock
+import dev.cagents.mobile.android.lock.StoredLockPreferences
+import dev.cagents.mobile.android.lock.hasScreenLock
 import dev.cagents.mobile.android.ssh.HostKeyStore
 import dev.cagents.mobile.android.ssh.Pairing
 import dev.cagents.mobile.android.ssh.PhoneKey
@@ -54,6 +60,9 @@ class AppGraph(private val app: Application) {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     val settings = SettingsStore(app)
     val hostKeys = HostKeyStore(app)
+    val drafts = Drafts(DraftStore(File(app.filesDir, "drafts")), scope, current = { settings.settings.value.computer }) {
+        Log.w("cagents", "Couldn't keep a draft", it)
+    }
     val controller = RemoteController(
         scope = scope,
         transport = SshBridgeTransport(
@@ -62,6 +71,15 @@ class AppGraph(private val app: Application) {
             hostKeys = hostKeys,
         ),
         config = ControllerConfig(clientVersion = BuildConfig.VERSION_NAME),
+    )
+    /** Conversations the app's own notifications ask to open. */
+    val conversationLinks = ConversationLinks()
+    /** Asks for the person before the app shows anything; see [AppLock]. */
+    val lock = AppLock(
+        preferences = StoredLockPreferences(app),
+        guarding = { settings.settings.value.isComplete },
+        deviceSecure = { app.hasScreenLock() },
+        now = SystemClock::elapsedRealtime,
     )
     val pairing = Pairing(
         phoneKey = { PhoneKey.get(app) },
@@ -80,23 +98,36 @@ class AppGraph(private val app: Application) {
 
     init {
         ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
-            override fun onStart(owner: LifecycleOwner) =
+            override fun onStart(owner: LifecycleOwner) {
+                lock.onForeground()
                 controller.setForeground(true, connect = settings.settings.value.isComplete)
+            }
 
-            override fun onStop(owner: LifecycleOwner) = controller.setForeground(false)
+            override fun onStop(owner: LifecycleOwner) {
+                lock.onBackground()
+                controller.setForeground(false)
+            }
         })
 
-        // A network coming back is worth more than the rest of a backoff.
+        // A network coming back is worth more than the rest of a backoff. A
+        // network lost or replaced, as on leaving Wi-Fi, leaves a connection
+        // made over it hanging, so check it at once rather than at the next keepalive.
         app.getSystemService(ConnectivityManager::class.java)?.registerDefaultNetworkCallback(
             object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    if (ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(
-                            androidx.lifecycle.Lifecycle.State.STARTED,
-                        )
-                    ) {
+                    if (visible()) {
+                        controller.checkConnection()
                         controller.retryNow()
                     }
                 }
+
+                override fun onLost(network: Network) {
+                    if (visible()) controller.checkConnection()
+                }
+
+                private fun visible() = ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(
+                    androidx.lifecycle.Lifecycle.State.STARTED,
+                )
             },
         )
 

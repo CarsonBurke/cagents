@@ -4,7 +4,7 @@
 use super::worktree_ui::{ResolveRoot, card_directory};
 use super::*;
 use crate::model::{ProjectId, WorktreeId};
-use crate::worktrees_ui::{Action, Agent, AgentState, Agents, Effect};
+use crate::worktrees_ui::{Action, Agent, AgentChannel, AgentState, Agents, Effect};
 
 impl Cagents {
     /// Shows the Work pane on its checkouts, where the user is.
@@ -109,7 +109,8 @@ impl Cagents {
     }
 
     /// Every open chat and terminal, under each checkout row its directory is
-    /// in, working agents first. A pane in a channel counts as much as one
+    /// in, with its channel and how recently the user was in it, for the
+    /// view to order and group. A pane in a channel counts as much as one
     /// outside every channel: the view answers who works in a checkout, not
     /// where their pane is filed.
     fn worktree_agents(&self) -> Agents {
@@ -120,19 +121,34 @@ impl Cagents {
                 channels.entry(*card).or_insert(channel.id);
             }
         }
-        let titles = self
-            .sidebar_model
-            .projects
+        let listed = self
+            .durable
+            .channels
             .iter()
-            .flat_map(|project| &project.channels)
-            .map(|channel| (channel.id, channel.title.as_str()))
+            .map(|channel| {
+                (
+                    channel.id,
+                    AgentChannel {
+                        id: channel.id,
+                        ordinal: channel.ordinal,
+                    },
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        let last_used = self
+            .tab_history
+            .recent()
+            .iter()
+            .enumerate()
+            .map(|(rank, card)| (*card, rank))
             .collect::<HashMap<_, _>>();
         let mut agents = Agents::new();
-        for card in self
+        for (position, card) in self
             .durable
             .cards
             .iter()
-            .filter(|card| card.existence.is_open())
+            .enumerate()
+            .filter(|(_, card)| card.existence.is_open())
         {
             let activity = self.sidebar_state.card_activity(card.id);
             let (provider, state) = match (&card.kind, activity) {
@@ -195,21 +211,14 @@ impl Cagents {
                 state,
                 channel: channels
                     .get(&card.id)
-                    .and_then(|channel| titles.get(channel))
-                    .map(|title| (*title).to_owned()),
+                    .and_then(|channel| listed.get(channel))
+                    .copied(),
+                last_used: last_used.get(&card.id).copied(),
+                position,
             };
             for row in rows {
                 agents.entry(*row).or_default().push(agent.clone());
             }
-        }
-        for working in agents.values_mut() {
-            working.sort_by_key(|agent| match agent.state {
-                AgentState::Working => 0,
-                AgentState::Waiting(_) => 1,
-                AgentState::Starting => 2,
-                AgentState::Idle => 3,
-                AgentState::Shell => 4,
-            });
         }
         agents
     }
@@ -311,7 +320,7 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].card, shell);
         assert_eq!(listed[0].state, AgentState::Shell);
-        assert_eq!(listed[0].channel.as_deref(), Some("release"));
+        assert_eq!(listed[0].channel.map(|filed| filed.id), Some(channel));
         assert!(!agents.contains_key(&(project, main)));
 
         // A pane scoped to a checkout lists there, as the sidebar files it,
@@ -336,6 +345,12 @@ mod tests {
         drop(app.project_workspace(false));
         assert_ne!(app.workspace.focused(), Some(shell));
         assert_eq!(app.worktrees_current(), Some((project, main)));
+        // And lists it as a pane the user has been in, for its order.
+        assert!(
+            app.worktrees_ui.agents()[&(project, main)][0]
+                .last_used
+                .is_some()
+        );
     }
 
     #[test]

@@ -3,24 +3,43 @@ package dev.cagents.mobile.android.ui
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import dev.cagents.mobile.android.data.CollapsedGroups
+import dev.cagents.mobile.android.data.DismissedProblems
+import dev.cagents.mobile.android.data.PreferencesSetStore
+import dev.cagents.mobile.android.data.SeenNotices
 import dev.cagents.mobile.android.data.ConnectionSettings
 import dev.cagents.mobile.android.graph
 import dev.cagents.mobile.android.ssh.PhoneKey
 import dev.cagents.mobile.android.ssh.Replacement
+import dev.cagents.mobile.client.AgentsTree
+import dev.cagents.mobile.client.AttentionEntry
+import dev.cagents.mobile.client.AttentionInbox
 import dev.cagents.mobile.client.ConnectFailure
 import dev.cagents.mobile.client.ConnectionLost
 import dev.cagents.mobile.client.RemoteState
 import dev.cagents.mobile.client.RequestFailed
+import dev.cagents.mobile.client.computerName
+import dev.cagents.mobile.client.unknownOpHint
 import dev.cagents.mobile.protocol.Call
 import dev.cagents.mobile.protocol.ErrorCode
 import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.FieldAnswer
 import dev.cagents.mobile.protocol.SendMode
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.launchIn
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.Flow
@@ -38,6 +57,132 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     val remote: StateFlow<RemoteState> = controller.state
     val settings: StateFlow<ConnectionSettings> = graph.settings.settings
+
+    /** The sessions as the computer's sidebar arranges them; null until the first list arrives. */
+    val tree: StateFlow<AgentsTree?> = remote
+        .map { it.sessions to it.projects }
+        .distinctUntilChanged()
+        .map { (sessions, projects) -> sessions?.let { AgentsTree.of(it, projects) } }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    private val agentsPrefs = PreferencesSetStore(app.getSharedPreferences("agents", android.content.Context.MODE_PRIVATE))
+    private val attentionPrefs = PreferencesSetStore(app.getSharedPreferences("attention", android.content.Context.MODE_PRIVATE))
+
+    // Each keeps the set of the computer whose sessions show, which can lag
+    // the settings while a switch closes the old connection.
+    private val collapsedGroups = CollapsedGroups(agentsPrefs, settings.value.computer, remote.value.computerChanges)
+    private val seenNotices = SeenNotices(attentionPrefs, settings.value.computer, remote.value.computerChanges)
+    private val dismissedProblems = DismissedProblems(attentionPrefs, settings.value.computer, remote.value.computerChanges)
+
+    /** What [inbox] was made from: whether the computer had listed its sessions, and how many times the computer had changed. */
+    private class Attention(val inbox: AttentionInbox, val loaded: Boolean, val computerChanges: Int)
+
+    private val attention: StateFlow<Attention> = remote
+        .map { Triple(it.sessions, it.notices, it.computerChanges) }
+        .distinctUntilChanged()
+        .combine(dismissedProblems.values) { (sessions, notices, changes), dismissed ->
+            Attention(AttentionInbox.of(sessions.orEmpty(), notices, dismissed), loaded = sessions != null, changes)
+        }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, Attention(AttentionInbox(emptyList(), emptyList(), emptyList()), false, remote.value.computerChanges))
+
+    /** What needs the person, for Attention and its badge. */
+    val inbox: StateFlow<AttentionInbox> = attention
+        .map { it.inbox }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, attention.value.inbox)
+
+    /** The projects and channels collapsed in Agents. */
+    val collapsed: StateFlow<Set<String>> = collapsedGroups.collapsed
+
+    fun toggleCollapsed(group: String) = collapsedGroups.toggle(group, remote.value.computerChanges)
+
+    /** Whether Attention has anything waiting or new since the person last looked. */
+    val attentionUnseen: StateFlow<Boolean> = combine(inbox, seenNotices.values) { inbox, seen -> inbox.unseen(seen) }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
+    /** The person is looking at Attention's list as it shows now: its news is seen. */
+    fun attentionSeen() {
+        val shown = attention.value
+        // Not before the computer said what there is, nor with nothing
+        // showing: the notices may not have arrived yet, and the set would
+        // forget what was seen. Only what shows, so the set doesn't grow
+        // with cleared notices; an ID once cleared doesn't come back.
+        if (shown.loaded && shown.inbox.news.isNotEmpty()) seenNotices.set(shown.inbox.news, shown.computerChanges)
+    }
+
+    /**
+     * Clears [entries], as each card's Clear would: acknowledges their
+     * notices on the computer, a few at a time, and dismisses here the
+     * problems their sessions still report. Says once what couldn't be
+     * cleared.
+     */
+    fun clear(entries: List<AttentionEntry>) {
+        // Only what still shows, and as of the computer it shows from: a
+        // card of the last computer's, tapped as a switch lands, clears
+        // nothing of the new one's.
+        val shown = attention.value
+        val showing = shown.inbox.run { needsYou + failed + finished }.mapTo(HashSet()) { it.key }
+        val clearing = entries.filter { it.clearable && it.key in showing }
+        if (clearing.isEmpty()) return
+        val changes = shown.computerChanges
+        val problems = clearing.mapNotNullTo(HashSet()) { it.problem }
+        if (problems.isNotEmpty()) dismissedProblems.update(changes) { it + problems }
+        val notices = clearing.flatMap { it.notices }.distinct()
+        if (notices.isEmpty()) return
+        viewModelScope.launch {
+            val acknowledging = Semaphore(ACKNOWLEDGING_AT_ONCE)
+            val failures = notices
+                .map { notice -> async { acknowledging.withPermit { failureOf { controller.acknowledge(notice) } } } }
+                .awaitAll()
+                .filterNotNull()
+            if (failures.isEmpty()) return@launch
+            val why = failures.first()
+            _messages.send(if (notices.size == 1) why else "Couldn't clear ${failures.size} of ${notices.size}. $why")
+        }
+    }
+
+    init {
+        // However the computer changes, by hand or by pairing, its own
+        // groups and Attention show once its sessions do.
+        remote
+            .map { it.computerChanges }
+            .distinctUntilChanged()
+            .onEach { changes ->
+                val computer = settings.value.computer
+                collapsedGroups.load(computer, changes)
+                seenNotices.load(computer, changes)
+                dismissedProblems.load(computer, changes)
+            }
+            .launchIn(viewModelScope)
+        // A dismissed problem is forgotten once its session no longer
+        // reports it, so the same one coming back later shows again.
+        remote
+            .map { state -> state.sessions?.let(AttentionInbox::problems) to state.computerChanges }
+            .distinctUntilChanged()
+            .flowOn(Dispatchers.Default)
+            .onEach { (problems, changes) ->
+                if (problems != null) dismissedProblems.update(changes) { it intersect problems }
+            }
+            .launchIn(viewModelScope)
+    }
+
+    /**
+     * What a destination's frame shows of the connection. It leaves out the
+     * conversations, so their streaming doesn't redraw a list beside them.
+     */
+    val link: StateFlow<Link> = remote
+        .map(::Link)
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, Link(remote.value))
+
+    /** A conversation the app's own notification asked for, until it is shown. */
+    val requestedConversation: StateFlow<String?> = graph.conversationLinks.requested
+
+    fun conversationOpened(session: String) {
+        graph.conversationLinks.opened(session)
+    }
 
     private val _phoneKey = MutableStateFlow<Result<PhoneKeyInfo>?>(null)
     val phoneKey: StateFlow<Result<PhoneKeyInfo>?> = _phoneKey.asStateFlow()
@@ -89,6 +234,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         return offeredLinks.remove(offer)
     }
 
+    /** Shows [message] briefly, as for a control the computer can't serve yet. */
+    fun tell(message: String) {
+        _messages.trySend(message)
+    }
+
     private val _messages = Channel<String>(Channel.BUFFERED)
     /** Short messages for a snackbar, such as why an action failed. */
     val messages = _messages.receiveAsFlow()
@@ -138,6 +288,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val old = graph.settings.settings.value
         graph.settings.save(new)
         val changed = !old.sameComputer(graph.settings.settings.value)
+        // Drafts were written to the old computer's conversations.
+        if (changed) graph.drafts.clear()
         // Closing the old connection may wait on the network.
         viewModelScope.launch(Dispatchers.Default) { controller.restart(computerChanged = changed) }
     }
@@ -172,8 +324,24 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun retryNow() = controller.retryNow()
 
-    fun openConversation(session: String) = controller.open(session)
-    fun closeConversation(session: String) = controller.close(session)
+    /** How many screens show each conversation: the same one can be open from Agents and from Attention. */
+    private val openScreens = mutableMapOf<String, Int>()
+
+    fun openConversation(session: String) {
+        openScreens[session] = (openScreens[session] ?: 0) + 1
+        controller.open(session)
+    }
+
+    /** Stops following [session] once no screen shows it. */
+    fun closeConversation(session: String) {
+        val left = (openScreens[session] ?: 1) - 1
+        if (left > 0) {
+            openScreens[session] = left
+            return
+        }
+        openScreens -= session
+        controller.close(session)
+    }
     suspend fun refreshConversationForRead(session: String) = controller.refreshConversationForRead(session)
     suspend fun readConversation(session: String, checkpoint: String) =
         controller.readConversation(session, checkpoint)
@@ -183,6 +351,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun send(session: String, text: String, mode: SendMode, image: ImageAttachment?, done: (Boolean) -> Unit) =
         act(onSuccess = { done(true) }, onFailure = { done(false) }) { controller.send(session, text, mode, image) }
 
+    /** Where drafts are kept: for each conversation of each computer, in order, outliving screens. */
+    val drafts get() = graph.drafts
+
     suspend fun readDetail(request: Call.ReadDetail) = controller.readDetail(request)
 
 
@@ -190,31 +361,48 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun loadEarlier(session: String) = act { controller.loadEarlier(session) }
 
-    fun answer(session: String, request: String, action: String, answers: List<FieldAnswer>, done: () -> Unit) =
-        act(onSuccess = { done() }, onFailure = { done() }) { controller.answer(session, request, action, answers) }
-
-    fun acknowledge(notice: String) = act { controller.acknowledge(notice) }
+    /** Answers a request; [done] says whether the computer took it. */
+    fun answer(session: String, request: String, action: String, answers: List<FieldAnswer>, note: String = "", done: (Boolean) -> Unit) =
+        act(onSuccess = { done(true) }, onFailure = { done(false) }) { controller.answer(session, request, action, answers, note) }
 
     private fun act(
         onSuccess: () -> Unit = {},
         onFailure: () -> Unit = {},
         block: suspend () -> Unit,
     ) = viewModelScope.launch {
-        try {
-            block()
+        val failure = try {
+            failureOf(block)
+        } catch (e: CancellationException) {
+            onFailure()
+            throw e
+        }
+        // Outside the try, so one never reports both outcomes.
+        if (failure == null) {
             onSuccess()
-        } catch (e: RequestFailed) {
+        } else {
             onFailure()
-            _messages.send(
-                if (e.code == ErrorCode.UnknownOp) {
-                    "The computer's cagents can't do this yet. Update cagents there."
-                } else {
-                    e.message ?: "The computer refused."
-                },
-            )
-        } catch (e: ConnectionLost) {
-            onFailure()
-            _messages.send("Not connected to the computer. Try again once it reconnects.")
+            _messages.send(failure)
         }
     }
+
+    /** Runs [block] and says what went wrong, for the person; null when it worked. */
+    private suspend fun failureOf(block: suspend () -> Unit): String? = try {
+        block()
+        null
+    } catch (e: RequestFailed) {
+        if (e.code == ErrorCode.UnknownOp) {
+            unknownOpHint(settings.value.let { computerName(it.name, remote.value.welcome?.host, it.host) })
+        } else {
+            e.message ?: "The computer refused."
+        }
+    } catch (e: ConnectionLost) {
+        "Not connected to the computer. Try again once it reconnects."
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        e.message ?: "That didn't work."
+    }
 }
+
+/** How many notices Clear all acknowledges at once, so a long section doesn't flood the connection. */
+private const val ACKNOWLEDGING_AT_ONCE = 4

@@ -6,8 +6,10 @@ import dev.cagents.mobile.protocol.ErrorCode
 import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.RemoteError
 import dev.cagents.mobile.protocol.Event
+import dev.cagents.mobile.protocol.Feature
 import dev.cagents.mobile.protocol.FieldAnswer
 import dev.cagents.mobile.protocol.Notice
+import dev.cagents.mobile.protocol.Project
 import dev.cagents.mobile.protocol.SendMode
 import dev.cagents.mobile.protocol.Session
 import dev.cagents.mobile.protocol.Welcome
@@ -58,6 +60,13 @@ sealed interface ConnectionState {
     data class Connecting(val lastFailure: String? = null) : ConnectionState
     data object Connected : ConnectionState
 
+    /**
+     * Connected, but the computer has sent nothing for a while with a
+     * keepalive waiting on it. It may answer yet, or the connection may be
+     * gone, which the keepalive's deadline then decides.
+     */
+    data object Unresponsive : ConnectionState
+
     /** The last attempt failed; another follows after a backoff. */
     data class Retrying(val message: String, val attempt: Int, val delay: Duration) : ConnectionState
 
@@ -71,17 +80,64 @@ data class RemoteState(
     val welcome: Welcome? = null,
     /** Null until the first list arrives. */
     val sessions: List<Session>? = null,
+    /**
+     * The computer's projects and channels in its sidebar's order, null
+     * until they arrive or from a computer whose cagents predates them.
+     */
+    val projects: List<Project>? = null,
     /** Unacknowledged notices, newest first. */
     val notices: List<Notice> = emptyList(),
     /** The conversations the app follows, by session ID. They are watched again after a reconnect. */
     val conversations: Map<String, Conversation> = emptyMap(),
-)
+    /**
+     * Whether [sessions] came over the connection that is up now. False
+     * from when a connection ends until the next one sends the list again.
+     */
+    val caughtUp: Boolean = false,
+    /**
+     * When the computer was last heard from, set once what is shown stopped
+     * being [live]: what it shows is as of then.
+     */
+    val lastHeard: TimeMark? = null,
+    /**
+     * How many times the computer changed since the app started, counted
+     * once what is shown can no longer be the old one's. Whatever the app
+     * keeps for each computer follows this, rather than the settings, so
+     * nothing of the old computer is kept as the new one's.
+     */
+    val computerChanges: Int = 0,
+) {
+    /**
+     * Whether what is shown is up to date and an action reaches the
+     * computer: connected, answering, and caught up since connecting.
+     */
+    val live: Boolean get() = connection == ConnectionState.Connected && caughtUp
+
+    /**
+     * Whether the computer serves [feature], as the last one that answered
+     * said. False before any has, so a control appears only once it would work.
+     */
+    fun supports(feature: Feature): Boolean = welcome?.supports(feature) == true
+
+    /**
+     * Whether the computer answered without [feature], so its cagents needs
+     * updating for it. False before any has answered: nothing is known missing.
+     */
+    fun lacks(feature: Feature): Boolean = welcome?.supports(feature) == false
+}
 
 data class ControllerConfig(
     val clientName: String = "cagents-android",
     val clientVersion: String = "0.1.0",
-    val pingInterval: Duration = 25.seconds,
-    val pingTimeout: Duration = 15.seconds,
+    /** How often to check, in the foreground, that the computer still answers. */
+    val pingInterval: Duration = 10.seconds,
+    /** How long a check may wait for its answer before the connection counts as gone. */
+    val pingTimeout: Duration = 10.seconds,
+    /**
+     * How long the computer may stay silent with a check waiting before the
+     * app says it isn't answering and holds actions, short of dropping it.
+     */
+    val unresponsiveAfter: Duration = 3.seconds,
     val backoffStart: Duration = 1.seconds,
     val backoffMax: Duration = 30.seconds,
     /** How long we keep an existing connection if the network stays available in the background. */
@@ -245,7 +301,9 @@ class RemoteController(
         }
         // Hidden at once, while the old connection closes, so nothing of it
         // can be opened meanwhile.
-        if (computerChanged) _state.value = RemoteState(connection = ConnectionState.Connecting())
+        if (computerChanged) {
+            _state.value = RemoteState(connection = ConnectionState.Connecting(), computerChanges = _state.value.computerChanges)
+        }
         stopping.withLock {
             disconnect()
             locked {
@@ -253,7 +311,7 @@ class RemoteController(
                 if (computerChanged) {
                     resyncing.clear()
                     recoveries.clear()
-                    _state.value = RemoteState()
+                    _state.value = RemoteState(computerChanges = _state.value.computerChanges + 1)
                 }
                 restarts--
                 startLocked()
@@ -298,6 +356,12 @@ class RemoteController(
         // away and back, which may be no change at all.
         _state.value.conversations.keys.forEach { sync(it, SyncKind.Settle) }
     }
+
+    /**
+     * Checks at once that the connection still answers, as when the phone's
+     * network changed under it, rather than waiting for the next keepalive.
+     */
+    fun checkConnection() = locked { resumeChecks?.trySend(Unit) }
 
     /** Follows a conversation, now and after every reconnect. */
     fun open(session: String) {
@@ -346,8 +410,8 @@ class RemoteController(
 
     suspend fun interrupt(session: String) = call(Call.Interrupt(session))
     suspend fun loadEarlier(session: String) = call(Call.LoadEarlier(session))
-    suspend fun answer(session: String, request: String, action: String, answers: List<FieldAnswer>) =
-        call(Call.Answer(session, request, action, answers))
+    suspend fun answer(session: String, request: String, action: String, answers: List<FieldAnswer>, note: String = "") =
+        call(Call.Answer(session, request, action, answers, note))
 
     /** Refresh the read checkpoint without replacing the existing watch. */
     suspend fun refreshConversationForRead(session: String) {
@@ -456,7 +520,7 @@ class RemoteController(
                         "Is it awake, and is this phone on its network or on Tailscale?",
                 )
             }
-        val bridge = BridgeSession(channel, config.clientName, config.clientVersion)
+        val bridge = BridgeSession(channel, config.clientName, config.clientVersion, timeSource)
         var queue: Channel<Sync>? = null
         try {
             val welcome = withTimeoutOrNull(config.handshakeTimeout) { bridge.handshake() }
@@ -470,7 +534,7 @@ class RemoteController(
             val syncQueue = Channel<Sync>(Channel.UNLIMITED).also { queue = it }
             val resumes = Channel<Unit>(Channel.CONFLATED)
             return coroutineScope {
-                val reader = async { bridge.run { event -> handle(event) } }
+                val reader = async { bridge.run { event -> handle(bridge, event) } }
                 locked {
                     resyncing.clear()
                     recoveries.clear()
@@ -480,10 +544,16 @@ class RemoteController(
                 }
                 _state.update { it.copy(connection = ConnectionState.Connected, welcome = welcome) }
                 launch(start = CoroutineStart.UNDISPATCHED) {
-                    watchOverview(bridge, Call.WatchSessions, Call.UnwatchSessions)
+                    watchOverview(
+                        bridge, Call.WatchSessions, Call.UnwatchSessions,
+                        // Let go, the list no longer hears what changes there.
+                        lettingGo = { outOfDate(bridge) },
+                        // Without a list to wait for, there is nothing more to catch up on.
+                        refused = { caughtUp(bridge) },
+                    )
                 }
                 launch(start = CoroutineStart.UNDISPATCHED) {
-                    watchOverview(bridge, Call.WatchNotifications, Call.UnwatchNotifications)
+                    watchOverview(bridge, Call.WatchNotifications, Call.UnwatchNotifications, lettingGo = {}, refused = {})
                 }
                 launch {
                     // Opened before this connection, or while it was being made.
@@ -497,6 +567,7 @@ class RemoteController(
                     // A cancelled writer can still be blocked in SSH until the socket closes.
                     bridge.close()
                     coroutineContext.cancelChildren()
+                    lost(bridge)
                 }
             }
         } finally {
@@ -512,7 +583,7 @@ class RemoteController(
         }
     }
 
-    private suspend fun watchOverview(bridge: BridgeSession, watch: Call, unwatch: Call) {
+    private suspend fun watchOverview(bridge: BridgeSession, watch: Call, unwatch: Call, lettingGo: () -> Unit, refused: () -> Unit) {
         var requested = false
         try {
             foreground.collectLatest { looking ->
@@ -520,10 +591,12 @@ class RemoteController(
                 // A new foreground state supersedes a reply still in flight.
                 // Unwatch is sent even if the original watch has not answered.
                 requested = looking
+                if (!looking) lettingGo()
                 try {
                     bridge.call(if (looking) watch else unwatch)
                 } catch (_: RequestFailed) {
                     // The other subscription and conversation watches can continue.
+                    if (looking) refused()
                 }
             }
         } catch (_: ConnectionLost) {
@@ -565,7 +638,11 @@ class RemoteController(
                     watched += session
                     Call.WatchConversation(session)
                 }
-                !wanted && watched.remove(session) -> Call.UnwatchConversation(session)
+                !wanted && watched.remove(session) -> {
+                    // Let go, it no longer hears what changes there.
+                    if (held != null) markStale(session)
+                    Call.UnwatchConversation(session)
+                }
                 else -> continue
             }
             replies.entries.removeAll { it.value.isCompleted }
@@ -591,7 +668,14 @@ class RemoteController(
     private suspend fun keepalive(bridge: BridgeSession, resumes: ReceiveChannel<Unit>) {
         while (true) {
             val checkingOnReturn = if (foreground.value) {
-                withTimeoutOrNull(config.pingInterval) { resumes.receive() } != null
+                // Only once the connection has been quiet a while: what it sends shows it is there.
+                var resumed = false
+                while (!resumed) {
+                    val wait = config.pingInterval - bridge.quietFor()
+                    if (!wait.isPositive()) break
+                    resumed = withTimeoutOrNull(wait) { resumes.receive() } != null
+                }
+                resumed
             } else {
                 resumes.receive()
                 true
@@ -605,6 +689,24 @@ class RemoteController(
         resumes: ReceiveChannel<Unit>,
         checkingOnReturn: Boolean,
     ): Boolean = coroutineScope {
+        val sent = timeSource.markNow()
+        /** How long nothing has moved since [since]. */
+        fun quiet(since: TimeMark = sent) = minOf(since.elapsedNow(), bridge.quietFor())
+
+        // Silence while the check waits says, before its deadline, that the
+        // computer may be gone; anything heard meanwhile says it isn't.
+        val silence = launch {
+            while (true) {
+                val wait = config.unresponsiveAfter - quiet()
+                if (wait.isPositive()) {
+                    answering(bridge)
+                    delay(wait)
+                } else {
+                    unresponsive(bridge)
+                    delay(UNRESPONSIVE_POLL)
+                }
+            }
+        }
         // Time the reply independently so we can close the channel even if writing the ping stalls.
         val reply = async {
             try {
@@ -617,34 +719,115 @@ class RemoteController(
             }
         }
         val resumeTimeout = minOf(config.pingTimeout, 5.seconds)
+
+        /**
+         * The reply, or null once nothing at all has been heard for [limit]
+         * since [since]: a reply queued behind a long update on a slow link
+         * is still coming.
+         */
+        suspend fun replyWithin(limit: Duration, since: TimeMark = sent, wait: suspend () -> Boolean?): Boolean? {
+            while (true) {
+                // However busy the connection, an answer stuck behind it this
+                // long is one that isn't coming: a fresh connection is.
+                val left = minOf(limit - quiet(since), config.pingTimeout * PING_GIVE_UP - sent.elapsedNow())
+                if (!left.isPositive()) return null
+                withTimeoutOrNull(left) { wait() }?.let { return it }
+            }
+        }
         val answered = if (checkingOnReturn) {
-            withTimeoutOrNull(resumeTimeout) { reply.await() }
+            replyWithin(resumeTimeout) { reply.await() }
         } else {
-            withTimeoutOrNull(config.pingTimeout) {
-                select<Boolean> {
+            replyWithin(config.pingTimeout) {
+                select<Boolean?> {
                     reply.onAwait { it }
                     // A ping already in flight doubles as the resume probe.
-                    resumes.onReceive { withTimeoutOrNull(resumeTimeout) { reply.await() } ?: false }
+                    resumes.onReceive { replyWithin(resumeTimeout, timeSource.markNow()) { reply.await() } ?: false }
                 }
             }
         }
+        silence.cancel()
         if (answered != true) {
             bridge.close()
             reply.cancel()
+        } else {
+            answering(bridge)
         }
         answered == true
     }
 
+    /** The connection [bridge] stopped answering for now: what is shown is as of the last it sent. */
+    private fun unresponsive(bridge: BridgeSession) = _state.update { state ->
+        if (current !== bridge || state.connection != ConnectionState.Connected) return@update state
+        // Heard from since it was found quiet.
+        if (bridge.quietFor() < config.unresponsiveAfter) return@update state
+        state.copy(connection = ConnectionState.Unresponsive, lastHeard = lastHeardAfter(state, bridge))
+    }
+
+    /** The connection [bridge] answers again, having missed nothing: it was never lost. */
+    private fun answering(bridge: BridgeSession) = _state.update { state ->
+        if (current !== bridge || bridge.isClosed || state.connection != ConnectionState.Unresponsive) return@update state
+        state.copy(connection = ConnectionState.Connected, lastHeard = state.lastHeard.takeUnless { state.caughtUp })
+    }
+
+    /**
+     * The connection [bridge] ended. Until the next one is caught up, the
+     * sessions and every conversation held are as of its last word.
+     */
+    private fun lost(bridge: BridgeSession) = _state.update { state ->
+        state.copy(
+            caughtUp = false,
+            lastHeard = lastHeardAfter(state, bridge),
+            conversations = state.conversations.mapValues { (_, held) -> held.markedStale() },
+        )
+    }
+
+    /** What [bridge] shows has stopped being current, while the connection itself goes on. */
+    private fun outOfDate(bridge: BridgeSession) = _state.update { state ->
+        // Current until now, when it stops hearing.
+        if (bridge.isClosed || !state.caughtUp) state else state.copy(caughtUp = false, lastHeard = state.lastHeard ?: timeSource.markNow())
+    }
+
+    /** What [bridge] shows is current, as long as it is still the connection. */
+    private fun caughtUp(bridge: BridgeSession, change: (RemoteState) -> RemoteState = { it }) = _state.update { state ->
+        // Checked within the update: once lost() has run, this connection's word is out of date.
+        if (bridge.isClosed) state else change(state).copy(caughtUp = true, lastHeard = null)
+    }
+
+    /** When what is shown dates from as [bridge] stops being live: now's last word, or an earlier one already out of date. */
+    private fun lastHeardAfter(state: RemoteState, bridge: BridgeSession): TimeMark =
+        if (state.live) bridge.lastHeard else state.lastHeard ?: bridge.lastHeard
+
+    private fun markStale(session: String) = _state.update { state ->
+        val held = state.conversations[session] ?: return@update state
+        val marked = held.markedStale()
+        if (marked === held) state else state.copy(conversations = state.conversations + (session to marked))
+    }
+
+    /**
+     * Out of date until watched again, unless it has ended: then there is
+     * nothing more to hear, and the notice saying so is what it shows.
+     */
+    private fun Conversation.markedStale() = if (stale || ended != null) this else copy(stale = true)
+
     private fun markEnded(session: String, message: String) {
         _state.update { state ->
             val held = state.conversations[session] ?: return@update state
-            state.copy(conversations = state.conversations + (session to held.copy(ended = message)))
+            state.copy(conversations = state.conversations + (session to held.copy(ended = message, stale = false)))
         }
     }
 
-    private fun handle(event: Event) {
+    private fun handle(bridge: BridgeSession, event: Event) {
+        // Anything heard says the computer is there.
+        answering(bridge)
         when (event) {
-            is Event.Sessions -> _state.update { it.copy(sessions = event.sessions) }
+            // A list from the connection up now: what was out of date is caught up.
+            // One still in flight as the list is let go brings it no more up to date.
+            is Event.Sessions ->
+                if (foreground.value) {
+                    caughtUp(bridge) { it.copy(sessions = event.sessions, projects = event.projects) }
+                } else {
+                    _state.update { it.copy(sessions = event.sessions, projects = event.projects) }
+                }
             is Event.Notifications -> _state.update { it.copy(notices = event.notices) }
             is Event.Conversation -> {
                 val update = event.update
@@ -714,6 +897,12 @@ class RemoteController(
         }
 
         const val MAX_RECOVERIES = 3
+
+        /** How many keepalive deadlines an answer may take while the connection stays busy. */
+        const val PING_GIVE_UP = 3
+
+        /** How often a check that has gone unanswered looks for the computer being heard again. */
+        val UNRESPONSIVE_POLL = 500.milliseconds
         const val UNREADABLE = "This app can't read part of this conversation. Update the app."
     }
 

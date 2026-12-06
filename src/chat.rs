@@ -16,6 +16,8 @@ pub mod pricing;
 pub mod prompt_cache;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod readable;
+mod request_summary;
+pub use request_summary::{RequestSummary, SUMMARY_CHARS};
 
 /// Grace periods shared with clients that must wait for confirmed teardown.
 pub const INTERRUPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -4648,6 +4650,15 @@ impl Serialize for RequestKind {
         serializer.serialize_unit_variant("RequestKind", kind as u32, name)
     }
 }
+
+/// The [`Field`] of an approval in which the person tells the agent why
+/// they refuse, or what to do instead. Optional, and sent to the agent only
+/// with the request's [`DENY`] action; any other action takes it empty. A
+/// provider offers it where its refusal carries a message.
+pub const DENIAL_NOTE: &str = "denial_note";
+
+/// The action that refuses an approval, and sends its [`DENIAL_NOTE`].
+pub const DENY: &str = "deny";
 
 /// The prefix of a [plan request](RequestKind::Plan)'s approving actions,
 /// which name the permission mode the agent carries the plan out in, as

@@ -789,7 +789,7 @@ impl Cagents {
     /// The channel's worktree is out of reach. Its panes run in the main
     /// checkout, whose changes are not this channel's, so nothing is offered
     /// to commit until the worktree is back.
-    fn removed_body(
+    pub(super) fn removed_body(
         &self,
         missing: &super::channel_ui::missing_checkout::Missing,
     ) -> Element<'_, Message> {
@@ -805,14 +805,28 @@ impl Cagents {
                 .into(),
         ];
         if missing.recreatable() {
+            // A device window waits on the device to make it, as the banner
+            // does.
+            let recreating = self.recreating_device_worktree(&missing.path);
             body.push(
-                crate::ui_controls::button::secondary("Recreate worktree")
-                    .id(widget::Id::new("inspector.missing-checkout.recreate"))
-                    .name(format!("Recreate {}", missing.label()))
-                    .on_press_maybe((!self.modal_is_open()).then_some(Message::MissingCheckout(
+                crate::ui_controls::button::secondary(if recreating {
+                    "Recreating worktree…"
+                } else {
+                    "Recreate worktree"
+                })
+                .keep_room_for(["Recreating worktree…"])
+                .id(widget::Id::new("inspector.missing-checkout.recreate"))
+                .name(if recreating {
+                    format!("Recreating {}", missing.label())
+                } else {
+                    format!("Recreate {}", missing.label())
+                })
+                .on_press_maybe((!self.modal_is_open() && !recreating).then_some(
+                    Message::MissingCheckout(
                         super::channel_ui::missing_checkout::Action::Recreate(missing.channel),
-                    )))
-                    .into(),
+                    ),
+                ))
+                .into(),
             );
         }
         widget::container(

@@ -4,7 +4,8 @@
 # With $FIXTURE/home/.config/fixture-forge present it answers as a gh signed in
 # to github.com whose repositories have only the seeded pull requests below,
 # using the output shapes the app's parsers in src/github.rs expect from the
-# real CLI. Nothing here reaches the network.
+# real CLI. `gh pr create` adds to those seeds. Nothing here reaches the
+# network.
 #
 # Optional, with the switch on:
 #   home/.config/fixture-forge-prs.json  An array of pull requests in the shape
@@ -313,7 +314,7 @@ pr_not_found() {
 pr() {
     subcommand=${1:-}
     [ "$#" -eq 0 ] || shift
-    slug= state=open head= author= limit=30 fields= number=
+    slug= state=open head= author= limit=30 fields= number= base= title= body_file= draft=false
     while [ "$#" -gt 0 ]; do
         case $1 in
             -R | --repo) need "$#" "$1"; shift; slug=${1#github.com/} ;;
@@ -322,13 +323,21 @@ pr() {
             --state=*) state=${1#*=} ;;
             -H | --head) need "$#" "$1"; shift; head=$1 ;;
             --head=*) head=${1#*=} ;;
+            -B | --base) need "$#" "$1"; shift; base=$1 ;;
+            --base=*) base=${1#*=} ;;
+            -t | --title) need "$#" "$1"; shift; title=$1 ;;
+            --title=*) title=${1#*=} ;;
+            -F | --body-file) need "$#" "$1"; shift; body_file=$1 ;;
+            --body-file=*) body_file=${1#*=} ;;
+            -d | --draft) draft=true ;;
             -A | --author) need "$#" "$1"; shift; author=$1 ;;
             --author=*) author=${1#*=} ;;
             -L | --limit) need "$#" "$1"; shift; limit=$1 ;;
             --limit=*) limit=${1#*=} ;;
             --json) need "$#" "$1"; shift; fields=$1 ;;
             --json=*) fields=${1#*=} ;;
-            -S | --search | -B | --base | -l | --label | -a | --assignee | --app | -q | --jq | -t | --template) need "$#" "$1"; shift ;;
+            -S | --search | -l | --label | -a | --assignee | --app | -q | --jq | -T | --template \
+                | -r | --reviewer | -b | --body) need "$#" "$1"; shift ;;
             -*) ;;
             *) number=$1 ;;
         esac
@@ -342,6 +351,7 @@ pr() {
             # Without --json gh prints a table for people, which the app never reads.
             [ -n "$fields" ] || unsupported pr "$subcommand" without --json
             ;;
+        create) ;;
         *) unsupported pr "$subcommand" ;;
     esac
     check_seed
@@ -372,6 +382,11 @@ pr() {
                     and ($author == "" or .author.login == $author)))
                 | .[:$limit]' | select_fields "$fields"
             ;;
+        create)
+            trace "pr create repository=$slug"
+            require_graphql_quota
+            pr_create
+            ;;
         view | checks)
             trace "pr $subcommand repository=$slug"
             require_graphql_quota
@@ -390,6 +405,61 @@ pr() {
             fi
             ;;
     esac
+}
+
+# `gh pr create -R OWNER/NAME --base B --head H --title T --body-file -`, as
+# the app runs it: adds an open pull request of H, by the signed-in account,
+# to the seeds and prints its URL, or fails as gh does when H already has an
+# open one into B. Its head commit is H's in the working directory, if that
+# is a checkout of the repository, as GitHub has it once H is pushed.
+pr_create() {
+    if [ -z "$base" ] || [ -z "$head" ] || [ -z "$title" ] || [ -z "$slug" ]; then
+        printf 'gh: the fixture forge creates a pull request only with -R, --base, --head and --title\n' >&2
+        exit 1
+    fi
+    case $head in
+        *:*)
+            printf 'gh: the fixture forge creates a pull request only from a branch of %s, not %s\n' "$slug" "$head" >&2
+            exit 1
+            ;;
+    esac
+    case $body_file in
+        -) body=$(cat) ;;
+        '') body= ;;
+        *) body=$(cat -- "$body_file") ;;
+    esac
+    # One creation at a time, each to its own temporary file, so two
+    # can't both take a number or lose each other's seed.
+    exec 9>>"$config/fixture-forge-create.lock"
+    flock 9
+    existing=$(seeded "$slug" | jq -r --arg head "$head" --arg base "$base" '
+        first(.[] | select(.state == "OPEN" and .headRefName == $head
+            and .baseRefName == $base) | .url) // empty')
+    if [ -n "$existing" ]; then
+        printf 'a pull request for branch "%s" into branch "%s" already exists:\n%s\n' \
+            "$head" "$base" "$existing" >&2
+        exit 1
+    fi
+    # gh runs wherever the app or the daemon started it, which needn't be
+    # the checkout, so the branch's commit is known only when it is there.
+    oid=$(git rev-parse --verify -q "refs/heads/$head^{commit}" 2>/dev/null) \
+        || oid=0000000000000000000000000000000000000000
+    [ -f "$pull_requests" ] || printf '[]\n' > "$pull_requests"
+    next=$(mktemp "$pull_requests.XXXXXX")
+    number=$(seeded "$slug" | jq '(map(.number) | max // 0) + 1')
+    url=https://github.com/$slug/pull/$number
+    updated=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    jq --argjson number "$number" --arg url "$url" --arg title "$title" \
+        --arg body "$body" --argjson draft "$draft" --arg head "$head" --arg oid "$oid" \
+        --arg base "$base" --arg updated "$updated" --arg login "$login" \
+        --arg owner "${slug%%/*}" --arg name "${slug#*/}" '
+        . + [{number: $number, url: $url, title: $title, body: $body, state: "OPEN",
+              isDraft: $draft, headRefName: $head, headRefOid: $oid, baseRefName: $base,
+              updatedAt: $updated, createdAt: $updated, author: {login: $login},
+              headRepositoryOwner: {login: $owner}, headRepository: {name: $name},
+              statusCheckRollup: []}]' "$pull_requests" > "$next"
+    mv -- "$next" "$pull_requests"
+    printf '%s\n' "$url"
 }
 
 review_read() {

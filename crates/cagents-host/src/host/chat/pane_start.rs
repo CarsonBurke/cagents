@@ -370,7 +370,7 @@ impl Reservation {
                     pane: desired,
                 },
             };
-            let applied = crate::host::workspace::apply_delta(&mut registry, &edit)?;
+            let applied = crate::host::workspace::apply_first_send_delta(&mut registry, &edit)?;
             let published = registry
                 .view_snapshot(&view.scope)
                 .map_err(unavailable)?
@@ -674,6 +674,45 @@ mod tests {
     #[test]
     fn distinct_first_send_candidates_admit_exactly_one_provider() {
         real_provider_admission(false);
+    }
+
+    #[test]
+    fn a_first_send_reservation_publishes_its_draft_succession() {
+        use crate::{
+            terminal_ipc::ServerMessage,
+            workspace_model::{delta::Mirror, views::ChatPaneSuccession},
+        };
+
+        let fixture = Fixture::new();
+        let before = fixture.model();
+        let mut mirror = Mirror::for_model(&before);
+        let watcher = {
+            let mut state = fixture.host.lock().unwrap();
+            let queue = state.register_client(3);
+            state.watch_model(3).unwrap();
+            queue
+        };
+        let candidate = fixture.candidate();
+        let _capacity = capacity::Reservation::new(&fixture.host, &candidate).unwrap();
+        let _claim = Reservation::new(&fixture.host, &fixture.request, &candidate).unwrap();
+        let after = fixture.model();
+        let expected = ChatPaneSuccession {
+            pane: fixture.request.card,
+            previous: fixture.request.source.id,
+            current: candidate.id,
+        };
+        assert_eq!(after.views[0].chat_pane_successions, [expected]);
+
+        watcher.close_after_drain();
+        let (edit, effects) = std::iter::from_fn(|| watcher.pop())
+            .find_map(|delivery| match delivery.into_message() {
+                ServerMessage::WorkspaceModelEdited { edit, effects, .. } => Some((edit, effects)),
+                _ => None,
+            })
+            .expect("the reservation publishes the candidate's view edge");
+        let applied = mirror.apply(&edit, &effects);
+        assert!(applied.unresolved.is_empty());
+        assert_eq!(applied.changes.views, after.views);
     }
 
     #[test]

@@ -58,6 +58,36 @@ fn fixture() -> (tempfile::TempDir, SharedHost, Arc<DeliveryQueue>) {
     (directory, Arc::new(HostLock::new(state)), delivery)
 }
 
+#[test]
+fn watching_distinguishes_a_missing_registry_from_a_missing_writer() {
+    let mut state = HostState::new(HostSessionProof {
+        host_session_id: HostSessionId::new("no-workspace-registry"),
+        boot_id: BootId::new("boot"),
+        host_incarnation: HostIncarnation::new("incarnation"),
+    });
+    state.register_client(1);
+    let host = Arc::new(HostLock::new(state));
+
+    let refusal = process_request(&host, 1, ClientRequest::WatchWorkspaceModel).unwrap_err();
+    assert_eq!(
+        refusal.message,
+        crate::workspace_model::REGISTRY_UNAVAILABLE
+    );
+    assert!(!refusal.retryable);
+
+    let refusal = subscriber_snapshot(&host, None).unwrap_err();
+    assert_eq!(refusal.message, WORKSPACE_WRITER_UNAVAILABLE);
+
+    let (_directory, partial, _delivery) = fixture();
+    {
+        let mut state = partial.lock().unwrap();
+        state.workspace_registry = None;
+        assert!(state.model_path().is_some());
+    }
+    let refusal = process_request(&partial, 1, ClientRequest::WatchWorkspaceModel).unwrap_err();
+    assert_eq!(refusal.message, WORKSPACE_WRITER_UNAVAILABLE);
+}
+
 struct Terminal(TerminalHandle);
 impl Drop for Terminal {
     fn drop(&mut self) {
@@ -843,8 +873,7 @@ fn an_edit_rebases_only_a_typed_precondition_refusal() {
             false,
         ),
     ] {
-        let result =
-            apply_delta_guarded::<()>(&mut registry, &edit, None, None, |_, _| Err(failure));
+        let result = apply_delta_guarded::<()>(&mut registry, &edit, None, |_, _| Err(failure));
         let refusal = result.expect_err("the edit was refused");
         assert_eq!(refusal.code, code);
         assert_eq!(refusal.message, Registry::VIEW_SOURCE_CONFLICT);

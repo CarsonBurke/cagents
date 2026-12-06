@@ -398,6 +398,11 @@ pub(super) fn list(
             placement.remove(&live.id);
             continue;
         }
+        let request = live
+            .chat
+            .as_ref()
+            .filter(|_| !live.exited)
+            .and_then(|chat| chat.request_summary(Some(&live.directory)));
         let entry = Entry {
             id: live.id,
             surface: live.surface,
@@ -410,13 +415,17 @@ pub(super) fn list(
             provider: live.provider,
             // Channel metadata supplies a fallback when the provider has no
             // title, except where it would name the caller's own channel, or
-            // every member of one alike.
-            title: live.title.or_else(|| {
-                channel
-                    .filter(|channel| !members && Some(*channel) != caller_channel)
-                    .and_then(|channel| model.channel(channel))
-                    .map(|channel| channel.title.clone())
-            }),
+            // every member of one alike. A terminal agent's own title comes
+            // last, as the desktop names a pane by its agent's channel first.
+            title: live
+                .title
+                .or_else(|| {
+                    channel
+                        .filter(|channel| !members && Some(*channel) != caller_channel)
+                        .and_then(|channel| model.channel(channel))
+                        .map(|channel| channel.title.clone())
+                })
+                .or(live.terminal_title),
             state: live.state,
             directory: Some(live.directory),
             worktree,
@@ -477,6 +486,7 @@ pub(super) fn list(
                 .as_ref()
                 .filter(|_| standing)
                 .and_then(|chat| ContextUsage::from_usage(&chat.usage())),
+            request,
             failure: live.failure.map(|failure| {
                 let mut failure = match live.provider {
                     Some(provider) => {
@@ -610,6 +620,7 @@ fn saved_chats(
                 provider: Some(session.launch.provider),
                 title: Some(pane.user_title.as_ref().unwrap_or(&pane.title).clone())
                     .filter(|title| !title.is_empty()),
+                terminal_title: None,
                 state: ActivityState::Idle,
                 directory: session.launch.recipe.working_directory.clone(),
                 exited: true,

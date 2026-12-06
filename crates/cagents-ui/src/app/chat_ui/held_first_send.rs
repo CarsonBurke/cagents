@@ -96,15 +96,42 @@ impl Cagents {
         let Some(runtime) = self.chat_card_runtime_mut(target) else {
             return Task::none();
         };
+        let source = runtime
+            .queued
+            .as_ref()
+            .and_then(|queued| queued.shared_source.clone());
         runtime.unqueue();
         runtime.view_refused = Some(scope.clone());
         runtime.error = Some(refusal(scope).into());
-        let shown = runtime.session.clone();
         self.chat_ui.view_refusals.insert(target.card);
-        Task::batch([
-            self.adopt_stored_draft_session(target.card),
-            self.restore_failed_draft_start_focus(target, &shown),
-        ])
+        self.restore_held_first_send(target, source)
+    }
+
+    /// An unavailable registry cannot reserve a new chat. Give back both
+    /// saved messages waiting for admission and saves still awaiting receipts.
+    /// The old receipt must remain harmless after the registry reconnects.
+    pub(in crate::app) fn refuse_first_sends_without_registry(&mut self) -> Task<Message> {
+        let saving = self
+            .chat_ui
+            .draft_checkpoints
+            .values()
+            .filter(|pending| {
+                matches!(self.chat_ui.phases.get(&pending.target.card),
+                Some(Phase::SavingDraft { target }) if *target == pending.target)
+            })
+            .map(|pending| (pending.target, pending.source.clone()))
+            .collect::<Vec<_>>();
+        let mut tasks = Vec::with_capacity(saving.len() + 1);
+        for (target, source) in saving {
+            self.chat_ui.phases.remove(&target.card);
+            self.release_draft_start_capture(target.card);
+            if let Some(runtime) = self.chat_card_runtime_mut(target) {
+                runtime.error = Some(FIRST_SEND_WORKSPACE_UNAVAILABLE.into());
+            }
+            tasks.push(self.restore_failed_draft_start_focus(target, &source));
+        }
+        tasks.push(self.settle_first_send_holds(Some(FIRST_SEND_WORKSPACE_UNAVAILABLE)));
+        Task::batch(tasks)
     }
 
     /// Starts each held first message whose scope this reconcile admitted,
@@ -113,10 +140,21 @@ impl Cagents {
     /// elsewhere. The daemon still retries a start that reaches it before the
     /// Insert does, so ordering between the two connections is not needed.
     pub(in crate::app) fn release_admitted_first_sends(&mut self) -> Task<Message> {
+        self.settle_first_send_holds(
+            self.shared_views
+                .registry_unavailable
+                .then_some(FIRST_SEND_WORKSPACE_UNAVAILABLE),
+        )
+    }
+
+    fn settle_first_send_holds(&mut self, refusal: Option<&'static str>) -> Task<Message> {
         if self.shared_views.reopening.is_some() {
-            return Task::none();
+            if refusal.is_none() {
+                return Task::none();
+            }
+        } else {
+            self.withdraw_settled_view_refusals();
         }
-        self.withdraw_settled_view_refusals();
         if self.chat_ui.admission_holds.is_empty() {
             return Task::none();
         }
@@ -135,6 +173,10 @@ impl Cagents {
                 self.chat_ui.admission_holds.remove(&card);
                 continue;
             };
+            if let Some(refusal) = refusal {
+                tasks.push(self.unhold_first_send(target, refusal));
+                continue;
+            }
             // A message sent while the registry was still connecting was
             // bound to none, and starts in whichever registry this window
             // then joined; one bound to a registry this window has since left
@@ -159,9 +201,7 @@ impl Cagents {
             }
             // The reconcile publishes a scope's new panes; this only covers a
             // pane whose scope was admitted without its projection changing.
-            if !self.shared_views.registry_unavailable
-                && !self.shared_views.attached.contains(&card)
-            {
+            if !self.shared_views.attached.contains(&card) {
                 self.publish_new_managed_pane(scope.clone(), card);
             }
             match self.first_send_admission(card, &scope) {
@@ -211,13 +251,31 @@ impl Cagents {
         let Some(runtime) = self.chat_card_runtime_mut(target) else {
             return Task::none();
         };
+        let source = runtime
+            .queued
+            .as_ref()
+            .and_then(|queued| queued.shared_source.clone());
         runtime.unqueue();
         runtime.error = Some(error.into());
-        let shown = runtime.session.clone();
-        Task::batch([
-            self.adopt_stored_draft_session(target.card),
-            self.restore_failed_draft_start_focus(target, &shown),
-        ])
+        self.restore_held_first_send(target, source)
+    }
+
+    fn restore_held_first_send(
+        &mut self,
+        target: Target,
+        source: Option<CardKind>,
+    ) -> Task<Message> {
+        let restored = match source {
+            Some(source) => self.restore_unadmitted_first_send(target, source),
+            None => self.adopt_stored_draft_session(target.card),
+        };
+        let focus = self
+            .chat_card_runtime_mut(target)
+            .map(|runtime| runtime.session.clone())
+            .map_or_else(Task::none, |session| {
+                self.restore_failed_draft_start_focus(target, &session)
+            });
+        Task::batch([restored, focus])
     }
 
     /// Offers the refused scope to the shared workspace again and sends the

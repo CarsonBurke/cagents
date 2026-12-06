@@ -1,7 +1,7 @@
 //! Workspace SQL owns its own serialized connection. HostState is borrowed only
 //! for resident admission, subscription and publication, never for layout SQL.
 use super::{
-    model::{DeltaApplied, EditError, Registry},
+    model::{ChatSourceEdit, DeltaApplied, EditError, Registry},
     state::{ClientId, SharedHost},
 };
 use crate::{
@@ -133,10 +133,16 @@ pub(super) fn subscriber_snapshot(
             // writer has returned, its next subscription belongs on a fresh connection.
             return Err(unavailable(WORKSPACE_WRITER_UNAVAILABLE));
         }
-        let writer = state
-            .workspace_registry
-            .clone()
-            .ok_or_else(|| unavailable(WORKSPACE_WRITER_UNAVAILABLE))?;
+        let writer = state.workspace_registry.clone().ok_or_else(|| {
+            // Reopening observers were handled above. A registry can also
+            // open without a writer, so a watch only reports permanent
+            // absence if the base registry itself is missing.
+            unavailable(if watcher.is_some() && state.model_path().is_none() {
+                crate::workspace_model::REGISTRY_UNAVAILABLE
+            } else {
+                WORKSPACE_WRITER_UNAVAILABLE
+            })
+        })?;
         if let Some(watcher) = watcher {
             state.subscribe_model(watcher);
         }
@@ -245,6 +251,10 @@ fn edit_then_guarded<T, G>(
     let edit = edit
         .canonicalized()
         .map_err(|error| ProtocolError::new(ProtocolErrorCode::InvalidRequest, error, false))?;
+    // Classifying a named retained resume may read durable recovery records.
+    // Carry the checked pair into the transaction without repeating that read
+    // while holding the workspace writer or HostState.
+    let retained_resume = retained_resume_update(&edit);
     let writer = writer(host)?;
     // Always acquire this mutex outside HostState. Retain it through
     // publication so concurrent layout requests publish in commit order.
@@ -308,9 +318,9 @@ fn edit_then_guarded<T, G>(
             ..
         }
     ) {
-        apply_delta_guarded(&mut registry, &edit, Some(&serving), None, |seen, sql| {
+        apply_delta_guarded(&mut registry, &edit, Some(&serving), |seen, sql| {
             if seen {
-                return Ok(None);
+                return Ok((None, None));
             }
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
             state.validate_view_removal(&edit)?;
@@ -337,16 +347,36 @@ fn edit_then_guarded<T, G>(
                     return Err(EditError::RemovalConflict);
                 }
             }
-            Ok(Some((state, recovery)))
+            Ok((Some((state, recovery)), None))
+        })?
+    } else if let Some((source, successor)) = retained_resume {
+        apply_delta_guarded(&mut registry, &edit, Some(&serving), |seen, sql| {
+            let extra = guard(seen, sql)?;
+            if seen {
+                return Ok(((extra, None), None));
+            }
+            // The proof identifies our daemon. Only the hosted actor can
+            // establish the exact descriptor it gave the window after start.
+            let state = host.lock().unwrap_or_else(|p| p.into_inner());
+            let source = state
+                .chats
+                .get(&successor.id)
+                .is_some_and(|record| record.current_session() == *successor)
+                .then_some(ChatSourceEdit::RetainedResume {
+                    previous: source,
+                    started: successor,
+                });
+            Ok(((extra, source.is_some().then_some(state)), source))
         })?
     } else {
-        apply_delta_guarded(
-            &mut registry,
-            &edit,
-            Some(&serving),
-            resumed.map(|(_, session)| session),
-            guard,
-        )?
+        apply_delta_guarded(&mut registry, &edit, Some(&serving), |seen, sql| {
+            guard(seen, sql).map(|guard| {
+                (
+                    guard,
+                    resumed.map(|(_, session)| ChatSourceEdit::Resume(session)),
+                )
+            })
+        })?
     };
     if applied.changed {
         let waiting = Instant::now();
@@ -377,6 +407,23 @@ fn edit_then_guarded<T, G>(
     }
     let then = then(&mut registry, &applied)?;
     Ok((applied, then))
+}
+
+fn retained_resume_update(
+    edit: &ModelEdit,
+) -> Option<(&crate::chat::Session, &crate::chat::Session)> {
+    let ModelEdit::ChangeView {
+        change: Change::Update { before, pane },
+        ..
+    } = edit
+    else {
+        return None;
+    };
+    let (CardKind::Chat(source), CardKind::Chat(successor)) = (&before.kind, &pane.kind) else {
+        return None;
+    };
+    (source.id != successor.id && crate::chat::is_retained_resume_commit(source, successor))
+        .then_some((source, successor))
 }
 
 fn apply_title(
@@ -423,19 +470,31 @@ pub(super) fn edit(
     .map(|(_, model)| model)
 }
 
+#[cfg(test)]
 pub(super) fn apply_delta(
     registry: &mut Registry,
     edit: &ModelEdit,
 ) -> Result<DeltaApplied, ProtocolError> {
-    apply_delta_guarded(registry, edit, None, None, |_, _| Ok(()))
+    apply_delta_guarded(registry, edit, None, |_, _| Ok(((), None)))
 }
 
-fn apply_delta_guarded<G>(
+pub(super) fn apply_first_send_delta(
+    registry: &mut Registry,
+    edit: &ModelEdit,
+) -> Result<DeltaApplied, ProtocolError> {
+    apply_delta_guarded(registry, edit, None, |_, _| {
+        Ok(((), Some(ChatSourceEdit::FirstSend)))
+    })
+}
+
+fn apply_delta_guarded<'edit, G>(
     registry: &mut Registry,
     edit: &ModelEdit,
     serving: Option<&HostSessionProof>,
-    resumed: Option<&crate::chat::Session>,
-    guard: impl FnOnce(bool, &rusqlite::Connection) -> Result<G, EditError>,
+    guard: impl FnOnce(
+        bool,
+        &rusqlite::Connection,
+    ) -> Result<(G, Option<ChatSourceEdit<'edit>>), EditError>,
 ) -> Result<DeltaApplied, ProtocolError> {
     if let ModelEdit::ChangeView {
         scope,
@@ -477,7 +536,7 @@ fn apply_delta_guarded<G>(
         }
     }
     registry
-        .apply_delta_guarded(edit, serving, resumed, guard)
+        .apply_chat_source_delta(edit, serving, guard)
         .map_err(|error| {
             match error {
                 EditError::RemovalConflict

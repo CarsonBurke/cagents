@@ -405,6 +405,18 @@ fn local_candidate_known(
     .map_err(|error| error.to_string())
 }
 
+pub(super) fn holds_current_allocation(
+    db: &Connection,
+    pane: CardId,
+    allocation: TerminalId,
+) -> Result<bool, String> {
+    Ok(allocation_binding(db, allocation)?
+        == Some(AllocationBinding {
+            pane,
+            current: allocation,
+        }))
+}
+
 pub(super) fn allocation_in(
     db: &Connection,
     allocation: TerminalId,

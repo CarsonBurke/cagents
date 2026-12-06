@@ -15,7 +15,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -24,9 +23,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.Send
@@ -57,6 +54,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
@@ -71,19 +70,28 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
+import dev.cagents.mobile.android.data.ConnectionSettings
+import dev.cagents.mobile.android.data.Draft
+import dev.cagents.mobile.android.data.DraftKeeper
 import dev.cagents.mobile.client.ConnectionState
 import dev.cagents.mobile.client.Conversation
 import dev.cagents.mobile.client.RemoteState
+import dev.cagents.mobile.client.computerName
+import dev.cagents.mobile.client.photoHint
 import dev.cagents.mobile.protocol.ConversationState
+import dev.cagents.mobile.protocol.Feature
 import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.PlanStatus
 import dev.cagents.mobile.protocol.SendMode
@@ -93,8 +101,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filter
-import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
+import kotlin.time.TimeMark
 
 /** How far from the newest item still counts as at the end. */
 private const val END_SLOP_PX = 48
@@ -106,17 +115,21 @@ fun ConversationScreen(
     vm: MainViewModel,
     session: String,
     snackbar: SnackbarHostState,
-    onBack: () -> Unit,
+    /** Null while the list shows beside the conversation, which needs no way back to it. */
+    onBack: (() -> Unit)?,
     onSettings: () -> Unit,
 ) {
     // Watched for as long as this screen is on the back stack: across
     // configuration changes, not just while composed.
     val watch = viewModel(key = "watch/$session") { ConversationWatch(vm, session) }
+    // Kept before Android may end the app in the background.
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { watch.keep() }
     // Only what this screen shows, so the session list and other
     // conversations changing don't recompose it.
     val view by remember(session) {
-        vm.remote.map { ConversationView.of(it, session) }.distinctUntilChanged()
-    }.collectAsStateWithLifecycle(remember(session) { ConversationView.of(vm.remote.value, session) })
+        combine(vm.remote, vm.settings) { remote, settings -> ConversationView.of(remote, settings, session) }
+            .distinctUntilChanged()
+    }.collectAsStateWithLifecycle(remember(session) { ConversationView.of(vm.remote.value, vm.settings.value, session) })
     val conversation = view.conversation
     val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsStateWithLifecycle()
     val visible = lifecycleState == Lifecycle.State.RESUMED
@@ -142,6 +155,10 @@ fun ConversationScreen(
     // Whether the transcript keeps to the newest item as items arrive. Only
     // the person scrolling changes it, and sending a message turns it back on.
     var follow by rememberSaveable(session) { mutableStateOf(true) }
+    // What it shows is current, and an answer, message or stop reaches the
+    // computer: not while the connection is gone, or since it came back but
+    // before the conversation was sent afresh.
+    val live = view.live && conversation?.stale == false
 
     Scaffold(
         snackbarHost = { SnackbarHost(snackbar) },
@@ -149,14 +166,16 @@ fun ConversationScreen(
             Column {
                 TopAppBar(
                     navigationIcon = {
-                        IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Back") }
+                        onBack?.let { IconButton(onClick = it) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Back") } }
                     },
                     title = {
                         Column {
                             Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             if (conversation?.loaded == true) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                    ActivityMark(state.activity, state.exited, Modifier.size(14.dp))
+                                    CompositionLocalProvider(LocalLive provides live) {
+                                        ActivityMark(state.activity, state.exited, Modifier.size(14.dp))
+                                    }
                                     Spacer(Modifier.width(6.dp))
                                     Text(
                                         listOfNotNull(
@@ -177,6 +196,9 @@ fun ConversationScreen(
                 ConnectionBanner(
                     connection = view.connection,
                     hasData = conversation?.loaded == true,
+                    live = live,
+                    lastHeard = view.lastHeard,
+                    computer = view.computer,
                     onRetry = vm::retryNow,
                     onSettings = onSettings,
                     onReviewHostKey = vm::reviewHostKey,
@@ -187,7 +209,9 @@ fun ConversationScreen(
         bottomBar = {
             Column(Modifier.imePadding().navigationBarsPadding()) {
                 if (conversation != null) {
-                    BottomPanel(vm, session, conversation, view.connection == ConnectionState.Connected, view.details, watch) { follow = true }
+                    // An ended conversation has nothing to update the computer for.
+                    val caps = if (conversation.ended == null && !state.exited) view.capabilities else view.capabilities.withoutHints()
+                    BottomPanel(vm, session, conversation, view.directory, live, caps, watch) { follow = true }
                 }
             }
         },
@@ -197,7 +221,9 @@ fun ConversationScreen(
                 conversation == null || (!conversation.loaded && conversation.ended == null) ->
                     Box(Modifier.fillMaxSize(), Alignment.Center) { CircularProgressIndicator() }
                 else -> Transcript(
-                    vm, session, conversation, view.details && conversation.ended == null && !state.exited, follow,
+                    vm, session, conversation,
+                    if (conversation.ended == null && !state.exited) view.capabilities else view.capabilities.none(),
+                    follow,
                 ) { follow = it }
             }
         }
@@ -208,34 +234,129 @@ fun ConversationScreen(
  * What a conversation's screen shows of the remote state. Its conversation
  * is the controller's own, which stays the same object until it changes.
  */
-private data class ConversationView(
+internal data class ConversationView(
     val conversation: Conversation?,
     val listedTitle: String?,
     val providerLabel: String?,
+    /** Where the session works, which a command runs in unless its request names another. */
+    val directory: String?,
     val connection: ConnectionState,
-    val details: Boolean,
+    val capabilities: Capabilities,
+    val live: Boolean,
+    val lastHeard: TimeMark?,
 ) {
+    val computer: String get() = capabilities.computer
+
     companion object {
-        fun of(remote: RemoteState, session: String): ConversationView {
+        fun of(remote: RemoteState, settings: ConnectionSettings, session: String): ConversationView {
             val listed = remote.sessions?.firstOrNull { it.id == session }
             return ConversationView(
-                remote.conversations[session], listed?.let(::sessionTitle), listed?.providerLabel,
-                remote.connection, remote.welcome?.conversationDetails == true,
+                remote.conversations[session], listed?.let(::sessionTitle), listed?.providerLabel, listed?.directory,
+                remote.connection, Capabilities.of(remote, settings), remote.live, remote.lastHeard,
             )
         }
     }
 }
 
-/** Follows one conversation from when its screen opens until it leaves the back stack. */
+/**
+ * What the computer's cagents can do for this screen, by feature, and which
+ * features it answered without, so a control can say to update [computer]
+ * instead of failing. A later feature is another [Feature], not another
+ * parameter down the screen.
+ */
+@Immutable
+internal data class Capabilities(
+    private val served: Set<Feature> = emptySet(),
+    private val missing: Set<Feature> = emptySet(),
+    val computer: String = "",
+) {
+    /** Whether the computer serves [feature]. */
+    fun can(feature: Feature): Boolean = feature in served
+
+    /** The computer to update for [feature], when it answered without it; else null. */
+    fun updateFor(feature: Feature): String? = computer.takeIf { feature in missing }
+
+    /** Serves nothing and says nothing, as for a conversation that has ended. */
+    fun none(): Capabilities = Capabilities(computer = computer)
+
+    /** Serves what it does, without saying what an update would add. */
+    fun withoutHints(): Capabilities = copy(missing = emptySet())
+
+    companion object {
+        fun of(remote: RemoteState, settings: ConnectionSettings): Capabilities = Capabilities(
+            served = Feature.entries.filterTo(mutableSetOf(), remote::supports),
+            missing = Feature.entries.filterTo(mutableSetOf(), remote::lacks),
+            computer = computerName(settings.name, remote.welcome?.host, settings.host),
+        )
+    }
+}
+
+/**
+ * Follows one conversation from when its screen opens until it leaves the
+ * back stack, and holds what the person is writing to it. That draft is
+ * kept on the phone, so it is there again after leaving the conversation or
+ * Android ending the app.
+ */
 private class ConversationWatch(private val vm: MainViewModel, private val session: String) : ViewModel() {
+    var input by mutableStateOf(TextFieldValue())
+    val text: String get() = input.text
     var image by mutableStateOf<ImageAttachment?>(null)
     var sending by mutableStateOf(false)
+        private set
+
+    /** Whether the draft kept before has been read back. Until then the field waits, so nothing typed is lost to it. */
+    var restored by mutableStateOf(false)
+        private set
+
+    /** For the computer it was opened on, even if the phone is set up for another meanwhile. */
+    private val keeper = DraftKeeper(vm.drafts, vm.settings.value.computer, session, viewModelScope)
 
     init {
         vm.openConversation(session)
+        // Sent from a screen of this conversation gone since: no longer a draft here either.
+        viewModelScope.launch {
+            keeper.deliveries.collect { sent -> if (Draft(text, image) == sent) cleared() }
+        }
+        viewModelScope.launch {
+            val kept = keeper.restore()
+            if (text.isEmpty()) input = TextFieldValue(kept.text, TextRange(kept.text.length))
+            if (image == null) image = kept.image
+            restored = true
+            snapshotFlow { Draft(text, image) }.collect(keeper::edited)
+        }
     }
 
-    override fun onCleared() = vm.closeConversation(session)
+    /** Sends the draft as [text]; [done] says whether the computer took it. */
+    fun send(text: String, mode: SendMode, done: (Boolean) -> Unit) {
+        val draft = Draft(this.text, image)
+        sending = true
+        vm.send(session, text, mode, draft.image) { delivered ->
+            sending = false
+            if (delivered) {
+                // Also once this screen has gone: the draft kept as it went is forgotten.
+                keeper.delivered(draft)
+                if (this.text == draft.text) input = TextFieldValue()
+                if (image === draft.image) image = null
+                // Now, so neither an earlier pause's write nor one due lingers as the draft.
+                keep()
+            }
+            done(delivered)
+        }
+    }
+
+    private fun cleared() {
+        input = TextFieldValue()
+        image = null
+        keep()
+    }
+
+    /** Writes the draft now rather than once typing pauses. */
+    fun keep() = keeper.keep(Draft(text, image))
+
+    override fun onCleared() {
+        keep()
+        vm.closeConversation(session)
+    }
 }
 
 @Composable
@@ -243,7 +364,7 @@ private fun Transcript(
     vm: MainViewModel,
     session: String,
     conversation: Conversation,
-    details: Boolean,
+    caps: Capabilities,
     follow: Boolean,
     onFollow: (Boolean) -> Unit,
 ) {
@@ -251,6 +372,8 @@ private fun Transcript(
     // item grows upwards from the composer.
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
+    val details = caps.can(Feature.ConversationDetails)
+    val updateOn = caps.updateFor(Feature.ConversationDetails)
     var detail by remember(session) { mutableStateOf<TranscriptDetail?>(null) }
     detail?.takeIf { details }?.let { selected ->
         key(selected) { TranscriptDetailDialog(vm, session, selected) { detail = null } }
@@ -295,7 +418,12 @@ private fun Transcript(
             modifier = Modifier.fillMaxSize(),
         ) {
             items(reversed, key = { it.id }, contentType = { it.body::class }) { item ->
-                TranscriptItem(item, if (details) ({ detail = it }) else null)
+                // Only the newest item of a working turn may still be arriving.
+                val streaming = conversation.state.busy && item.id == newest
+                TranscriptItem(
+                    item, if (details) ({ detail = it }) else null, streaming,
+                    updateOn = updateOn,
+                )
             }
             val state = conversation.state
             if (state.hasEarlier || state.loadingEarlier) {
@@ -381,39 +509,56 @@ private fun PlanStrip(state: ConversationState) {
     }
 }
 
-/** What waits for the person, what is queued, and the composer. */
+/**
+ * What waits for the person, what is queued, and the composer. While the
+ * agent waits on a decision, the decision takes the composer's place until
+ * the person chooses to reply instead.
+ */
 @Composable
 private fun BottomPanel(
     vm: MainViewModel,
     session: String,
     conversation: Conversation,
+    directory: String?,
     connected: Boolean,
-    details: Boolean,
+    caps: Capabilities,
     watch: ConversationWatch,
     onSent: () -> Unit,
 ) {
     val state = conversation.state
-    Surface(tonalElevation = 2.dp) {
+    val decisions = rememberDecisionSheetState(session)
+    val requests = state.requests
+    // Answered or withdrawn: the next decision opens as a sheet again.
+    LaunchedEffect(requests.isEmpty()) { if (requests.isEmpty()) decisions.replying = false }
+    val blocked = state.readOnly ?: when {
+        conversation.ended != null -> "This conversation can't be followed right now."
+        state.exited -> "This conversation has ended."
+        else -> null
+    }
+    val deciding = requests.isNotEmpty() && blocked == null && !decisions.replying
+
+    Surface(tonalElevation = if (deciding) 0.dp else 2.dp) {
         Column {
             conversation.ended?.let { message ->
                 Notice(message, action = "Try again") { vm.rewatch(session) }
             }
             state.error?.let { Notice(it, error = true) }
 
-            if (state.requests.isNotEmpty()) {
-                // Up to most of a tall screen, so a question whose choices are
-                // described still shows its answers' buttons without scrolling.
-                val limit = maxOf(420.dp, LocalConfiguration.current.screenHeightDp.dp * 0.62f)
-                Column(Modifier.heightIn(max = limit).verticalScroll(rememberScrollState()).padding(top = 8.dp)) {
-                    state.requests.forEachIndexed { index, request ->
-                        key(request.id) {
-                            RequestCard(request, index) { action, answers, done ->
-                                vm.answer(session, request.id, action, answers, done)
-                            }
-                        }
-                    }
-                }
+            if (deciding) {
+                DecisionSheet(
+                    requests = requests,
+                    state = decisions,
+                    directory = directory,
+                    features = DecisionFeatures.of(caps),
+                    enabled = connected,
+                    onAnswer = { request, action, answers, note, done -> vm.answer(session, request, action, answers, note, done) },
+                    onReply = { decisions.replying = true },
+                    // Only for a request that can't be answered here: otherwise deciding is how the wait ends.
+                    onStop = { vm.interrupt(session); Unit }.takeIf { state.busy && connected },
+                )
+                return@Column
             }
+            if (requests.isNotEmpty() && blocked == null) DecisionReminder(requests, decisions)
 
             if (state.queued.isNotEmpty()) {
                 Column(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
@@ -433,11 +578,6 @@ private fun BottomPanel(
                 }
             }
 
-            val blocked = state.readOnly ?: when {
-                conversation.ended != null -> "This conversation can't be followed right now."
-                state.exited -> "This conversation has ended."
-                else -> null
-            }
             if (blocked != null) {
                 Text(
                     blocked,
@@ -446,7 +586,7 @@ private fun BottomPanel(
                     modifier = Modifier.fillMaxWidth().padding(16.dp),
                 )
             } else {
-                Composer(vm, session, state, connected, details, watch, onSent)
+                Composer(vm, session, state, connected, caps, watch, waiting = requests.isNotEmpty(), onSent)
             }
         }
     }
@@ -477,11 +617,12 @@ private fun Composer(
     session: String,
     state: ConversationState,
     connected: Boolean,
-    details: Boolean,
+    caps: Capabilities,
     watch: ConversationWatch,
+    /** Whether the agent waits on a decision, which a stop wouldn't end. */
+    waiting: Boolean,
     onSent: () -> Unit,
 ) {
-    var text by rememberSaveable(session) { mutableStateOf("") }
     var mode by rememberSaveable(session) { mutableStateOf(SendMode.Steer) }
     var preparing by remember { mutableStateOf(false) }
     var imageError by remember { mutableStateOf<String?>(null) }
@@ -504,6 +645,7 @@ private fun Composer(
             }
         }
     }
+    val text = watch.text
     val image = watch.image
     val sending = watch.sending
     // Stop takes Send's place once the text clears; a second tap meant for
@@ -518,8 +660,9 @@ private fun Composer(
     }
     val busy = state.busy
     val hasDraft = text.isNotBlank() || image != null
-    val canAttach = details && state.canAttachImage
-    val canSend = connected && hasDraft && !sending && !preparing && (state.ready || busy)
+    val canAttach = caps.can(Feature.ConversationDetails) && state.canAttachImage
+    val photosOn = caps.updateFor(Feature.ConversationDetails)
+    val canSend = connected && hasDraft && !sending && !preparing && watch.restored && (state.ready || busy)
         && (image == null || canAttach)
 
     Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
@@ -535,6 +678,13 @@ private fun Composer(
             }
         }
         imageError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+        if (image != null && !canAttach && connected) {
+            Text(
+                "This conversation can’t take a photo now. Remove it to send.",
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
         AnimatedVisibility(visible = busy && hasDraft) {
             SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
                 listOf(SendMode.Steer to "Steer now", SendMode.Queue to "After this turn").forEachIndexed { index, (value, label) ->
@@ -547,7 +697,15 @@ private fun Composer(
             }
         }
         Row(verticalAlignment = Alignment.Bottom) {
-            if (canAttach) {
+            if (photosOn != null) {
+                // Where the photo button would be, say what would bring it.
+                IconButton(onClick = { vm.tell(photoHint(photosOn)) }) {
+                    Icon(
+                        Icons.Outlined.AttachFile, "Attach image, needs a newer cagents on $photosOn",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                    )
+                }
+            } else if (canAttach) {
                 if (preparing) {
                     CircularProgressIndicator(Modifier.padding(12.dp).size(20.dp), strokeWidth = 2.dp)
                 } else {
@@ -558,12 +716,14 @@ private fun Composer(
                 }
             }
             OutlinedTextField(
-                value = text,
-                onValueChange = { text = it },
+                value = watch.input,
+                onValueChange = { watch.input = it },
+                readOnly = !watch.restored,
                 placeholder = {
                     Text(
                         when {
                             !connected -> "Waiting for the connection…"
+                            waiting -> "Reply without deciding"
                             busy -> "Steer or queue a message"
                             !state.ready -> "Starting…"
                             else -> "Message"
@@ -575,7 +735,7 @@ private fun Composer(
                 modifier = Modifier.weight(1f),
             )
             Spacer(Modifier.width(8.dp))
-            if (busy && !hasDraft) {
+            if (busy && !hasDraft && !waiting) {
                 FilledTonalIconButton(
                     onClick = { vm.interrupt(session) },
                     enabled = connected && stopArmed,
@@ -588,16 +748,11 @@ private fun Composer(
             } else {
                 FilledIconButton(
                     onClick = {
-                        watch.sending = true
                         stopArmed = false
                         lastSend++
-                        val sent = text
-                        vm.send(session, sent.trim(), if (busy) mode else SendMode.Send, image) { delivered ->
-                            watch.sending = false
+                        watch.send(text.trim(), if (busy) mode else SendMode.Send) { delivered ->
                             if (delivered) {
                                 onSent()
-                                if (text == sent) text = ""
-                                if (watch.image === image) watch.image = null
                                 // Count the delay from when the text cleared and Stop appeared.
                                 lastSend++
                             }

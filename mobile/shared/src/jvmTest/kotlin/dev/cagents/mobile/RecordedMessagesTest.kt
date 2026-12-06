@@ -10,6 +10,7 @@ import dev.cagents.mobile.protocol.DetailKind
 import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.ErrorCode
 import dev.cagents.mobile.protocol.Event
+import dev.cagents.mobile.protocol.Feature
 import dev.cagents.mobile.protocol.FieldAnswer
 import dev.cagents.mobile.protocol.ItemBody
 import dev.cagents.mobile.protocol.NoticeKind
@@ -21,9 +22,12 @@ import dev.cagents.mobile.protocol.SendMode
 import dev.cagents.mobile.protocol.ServerLine
 import dev.cagents.mobile.protocol.Surface
 import dev.cagents.mobile.protocol.ToolStatus
+import dev.cagents.mobile.protocol.WaitingFor
 import dev.cagents.mobile.protocol.decodeServerLine
 import dev.cagents.mobile.protocol.encodeHello
 import dev.cagents.mobile.protocol.encodeRequest
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
@@ -119,6 +123,39 @@ class RecordedMessagesTest {
         assertEquals(AgentOwner.Session, agent.owner)
         assertEquals(RunState.Running, agent.run)
         assertEquals(session.lineage, agent.ownerLineage)
+    }
+
+    @Test
+    fun sessionsSayWhereTheyAreInTheSidebarsOrder() {
+        assertTrue(assertIs<ServerLine.WelcomeLine>(server("welcome sidebar")).welcome.supports(Feature.Sidebar))
+        assertFalse(assertIs<ServerLine.WelcomeLine>(server("welcome features")).welcome.supports(Feature.Sidebar))
+        assertNull(event<Event.Sessions>("event sessions").projects)
+        val event = event<Event.Sessions>("event sessions in channels")
+        val session = event.sessions.single()
+        val project = assertNotNull(event.projects).single()
+        assertEquals(project.id, session.projectId)
+        assertEquals("cagents", project.name)
+        assertEquals(listOf("Migration", ""), project.channels.map { it.title })
+        assertEquals(project.channels.first().id, session.channel)
+        assertEquals("fix/migration", project.channels.first().worktree)
+        assertNull(project.channels.last().worktree)
+        assertEquals("fix/migration", session.worktree)
+        assertEquals(Activity.Waiting, session.activity)
+        assertEquals(WaitingFor.Approval, session.waitingFor)
+    }
+
+    @Test
+    fun waitingSessionsSayWhatTheyAsk() {
+        assertTrue(
+            assertIs<ServerLine.WelcomeLine>(server("welcome request summaries")).welcome.supports(Feature.RequestSummaries),
+        )
+        assertFalse(assertIs<ServerLine.WelcomeLine>(server("welcome sidebar")).welcome.supports(Feature.RequestSummaries))
+        assertNull(event<Event.Sessions>("event sessions in channels").sessions.single().request)
+        val (approval, question) = event<Event.Sessions>("event sessions with request summaries").sessions
+        assertEquals(RequestKind.Approval, approval.request?.kind)
+        assertEquals("Bash: rm -rf target/snapshots && cargo test", approval.request?.summary)
+        assertEquals(RequestKind.Question, question.request?.kind)
+        assertEquals("Which registry should I publish to? (+1 more)", question.request?.summary)
     }
 
     @Test
@@ -231,11 +268,56 @@ class RecordedMessagesTest {
     }
 
     @Test
+    fun featuresDecodeAndAnInstalledAppStillReadsDetails() {
+        val welcome = assertIs<ServerLine.WelcomeLine>(server("welcome features")).welcome
+        assertEquals(setOf("conversation_details"), welcome.features)
+        assertTrue(welcome.supports(Feature.ConversationDetails))
+        // An app from before features knew only the flag, and ignores the list.
+        val recording = recordings.single { it.name == "welcome features" }
+        val installed = LenientJson.decodeFromJsonElement(InstalledWelcome.serializer(), recording.message)
+        assertTrue(installed.conversationDetails)
+        val old = assertIs<ServerLine.WelcomeLine>(server("welcome")).welcome
+        assertEquals(emptySet(), old.features)
+        assertFalse(old.supports(Feature.ConversationDetails))
+    }
+
+    @Test
+    fun aQuestionSaysWhichFieldsTakeATypedAnswer() {
+        val welcome = assertIs<ServerLine.WelcomeLine>(server("welcome decision features")).welcome
+        assertTrue(welcome.supports(Feature.TypedAnswers))
+        assertFalse(assertIs<ServerLine.WelcomeLine>(server("welcome features")).welcome.supports(Feature.TypedAnswers))
+        val update = event<Event.Conversation>("event conversation question").update
+        val fields = update.state.requests.single().fields
+        assertEquals(listOf(false, true), fields.map { it.choicesOnly })
+        assertEquals(listOf(false, true), fields.map { it.multiple })
+        assertEquals("From this morning", fields.first().choices.first().description)
+    }
+
+    @Test
+    fun denyingAnApprovalCanCarryANoteToTheAgent() {
+        val welcome = assertIs<ServerLine.WelcomeLine>(server("welcome decision features")).welcome
+        assertTrue(welcome.supports(Feature.ActionNotes))
+        assertFalse(assertIs<ServerLine.WelcomeLine>(server("welcome features")).welcome.supports(Feature.ActionNotes))
+        val actions = event<Event.Conversation>("event conversation approval").update.state.requests.single().actions
+        assertEquals(listOf("deny"), actions.filter { it.note }.map { it.id })
+        assertEquals("Allows Bash(make db-reset) until this session ends.", actions[1].description)
+    }
+
+    @Test
+    fun aFeatureFromANewerComputerIsKeptButSupportsNothingKnown() {
+        val line = """{"type":"welcome","api":1,"server_version":"9","features":["teleport"]}"""
+        val welcome = assertIs<ServerLine.WelcomeLine>(decodeServerLine(line)).welcome
+        assertEquals(setOf("teleport"), welcome.features)
+        Feature.entries.forEach { assertFalse(welcome.supports(it)) }
+    }
+
+    @Test
     fun detailPagesKeepTheRequestIdAndPayload() {
         val old = assertIs<ServerLine.WelcomeLine>(server("welcome")).welcome
         assertEquals(false, old.conversationDetails)
         val current = assertIs<ServerLine.WelcomeLine>(server("welcome conversation details")).welcome
         assertTrue(current.conversationDetails)
+        assertTrue(current.supports(Feature.ConversationDetails))
         val output = assertIs<ServerLine.Ok>(server("ok output page"))
         assertEquals(20L, output.id)
         assertEquals("Done\n", output.page?.text)
@@ -277,6 +359,7 @@ class RecordedMessagesTest {
             "conversation.send_image" to Call.SendImage(session, "Look here", SendMode.Send, ImageAttachment("image.png", "aW1hZ2U=")),
             "conversation.interrupt" to Call.Interrupt(session),
             "conversation.answer" to Call.Answer(session, "r1", "allow", listOf(FieldAnswer("reason", listOf("ci")))),
+            "conversation.answer with note" to Call.Answer(session, "r2", "deny", emptyList(), note = "Use the staging database instead."),
         )
         val clients = recordings.filter { it.direction == "client" }
         val encoded = mutableSetOf<String>()
@@ -295,3 +378,12 @@ class RecordedMessagesTest {
         assertEquals(calls.keys + "hello", encoded, "every op the app sends has a recording")
     }
 }
+
+private val LenientJson = Json { ignoreUnknownKeys = true }
+
+/** The welcome as the app read it before `features`. */
+@Serializable
+private data class InstalledWelcome(
+    val api: Int,
+    @SerialName("conversation_details") val conversationDetails: Boolean = false,
+)

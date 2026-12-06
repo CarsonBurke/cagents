@@ -94,7 +94,7 @@ Launch **cagents** from the application menu, or run `cagents ui`.
 | --- | --- |
 | New terminal | `Ctrl+Shift+T` |
 | New native thread tab | `Ctrl+T` or `Ctrl+Shift+N` |
-| Choose native chat account | `Ctrl+A` in a chat, unless a text field or a message being written takes it as Select All |
+| Choose native chat account | `Ctrl+E` |
 | Choose native chat model | `Ctrl+M` |
 | Choose native chat permission mode | `Ctrl+O` |
 | Command palette | `Ctrl+Shift+P` |

@@ -20,6 +20,7 @@ pub(super) fn may_retire_in(
     tx: &Transaction<'_>,
     home: &ChannelIncarnation,
     expected_view_revision: u64,
+    preserve_name: bool,
 ) -> Result<bool, String> {
     let identity: String = tx
         .query_row("SELECT identity FROM metadata WHERE key=0", [], |row| {
@@ -46,6 +47,20 @@ pub(super) fn may_retire_in(
             return Err("The channel incarnation changed".into());
         }
         Some(_) => {}
+    }
+    if preserve_name
+        && tx
+            .query_row(
+                "SELECT title_source=?2 AND title<>'' FROM channels WHERE id=?1",
+                (
+                    home.channel.to_string(),
+                    crate::model::ChannelTitleSource::Manual as i64,
+                ),
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(|error| error.to_string())?
+    {
+        return Ok(false);
     }
     let view = super::views::read(tx, &Scope::Channel(home.channel))?;
     if view.revision != expected_view_revision || !view.panes.is_empty() {

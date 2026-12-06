@@ -1,0 +1,279 @@
+package dev.cagents.mobile.android.ui
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.HelpOutline
+import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.DoneAll
+import androidx.compose.material.icons.outlined.ErrorOutline
+import androidx.compose.material.icons.outlined.MarkChatUnread
+import androidx.compose.material.icons.outlined.PanTool
+import androidx.compose.material.icons.outlined.PauseCircle
+import androidx.compose.material.icons.automirrored.outlined.Reply
+import androidx.compose.material.icons.outlined.StopCircle
+import androidx.compose.material.icons.outlined.Checklist
+import androidx.compose.material.icons.outlined.Warning
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ElevatedCard
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedCard
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.cagents.mobile.client.Ask
+import dev.cagents.mobile.client.AttentionEntry
+import dev.cagents.mobile.protocol.Surface as SessionSurface
+
+/**
+ * What needs the person: requests waiting on them first, then failures,
+ * then what finished since they last looked. Each says what it asks.
+ */
+@Composable
+fun AttentionScreen(
+    vm: MainViewModel,
+    snackbar: SnackbarHostState,
+    selected: String?,
+    onOpen: (String) -> Unit,
+    onSettings: () -> Unit,
+) {
+    val inbox by vm.inbox.collectAsStateWithLifecycle()
+    val now = rememberNow()
+    DestinationScaffold("Attention", vm, snackbar, onSettings) { remote, padding ->
+        // Showing, the news in it is seen, and so is news that arrives while
+        // it shows; but not while a conversation opened from it holds the
+        // person's eye beside it, as on a tablet.
+        LaunchedEffect(inbox, selected, remote.loaded) { if (selected == null) vm.attentionSeen() }
+        val clearOne = remember(vm) { { entry: AttentionEntry -> vm.clear(listOf(entry)) } }
+        val channels = remember(remote.projects) {
+            remote.projects.orEmpty().flatMap { project -> project.channels.map { it.id to it.title } }.toMap()
+        }
+        if (inbox.isEmpty) {
+            EmptyState(
+                Icons.Outlined.DoneAll,
+                "Nothing needs you",
+                "Approvals, questions, failures and finished work from your agents appear here.",
+                Modifier.padding(padding),
+            )
+        } else {
+            LazyColumn(
+                contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = padding.calculateBottomPadding() + 16.dp),
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                section("Needs you", inbox.needsYou, channels, selected, now, live = remote.live, onOpen, onClear = clearOne, onClearAll = null)
+                section("Failed", inbox.failed, channels, selected, now, live = remote.live, onOpen, onClear = clearOne, onClearAll = vm::clear)
+                section("Finished", inbox.finished, channels, selected, now, live = remote.live, onOpen, onClear = clearOne, onClearAll = vm::clear)
+            }
+        }
+    }
+}
+
+private fun LazyListScope.section(
+    title: String,
+    entries: List<AttentionEntry>,
+    channels: Map<String, String>,
+    selected: String?,
+    now: Long,
+    live: Boolean,
+    onOpen: (String) -> Unit,
+    onClear: (AttentionEntry) -> Unit,
+    /** Clears the section's news at once; null where nothing can be cleared in bulk. */
+    onClearAll: ((List<AttentionEntry>) -> Unit)?,
+) {
+    if (entries.isEmpty()) return
+    item(key = "section/$title", contentType = "section") {
+        val clearable = entries.count { it.clearable }
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(start = 16.dp, end = 8.dp, top = 12.dp)
+                .defaultMinSize(minHeight = 48.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(
+                Modifier.weight(1f).semantics(mergeDescendants = true) { heading() },
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(title, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+                Spacer(Modifier.width(8.dp))
+                Text("${entries.size}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            // Only with more than one: a single card has its own Clear.
+            if (onClearAll != null && clearable > 1) {
+                TextButton(
+                    onClick = { onClearAll(entries) },
+                    enabled = live || entries.none { it.clearable && it.notices.isNotEmpty() },
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 48.dp)
+                        .semantics { contentDescription = "Clear all $clearable ${title.lowercase()}" },
+                ) { Text("Clear all") }
+            }
+        }
+    }
+    items(entries, key = { it.key }, contentType = { "entry" }) { entry ->
+        AttentionCard(entry, channels, selected == entry.session?.id, now, live, onOpen, onClear)
+    }
+}
+
+/** What [ask] says, as the card's headline: what is asked, not that something is. */
+fun askHeadline(ask: Ask): String = when (ask) {
+    Ask.Approval -> "Wants your approval"
+    Ask.Question -> "Asks you a question"
+    Ask.Plan -> "Has a plan for you to review"
+    Ask.Consent -> "Asks for your consent"
+    Ask.Reply -> "Waiting for your reply"
+    Ask.Messages -> "Sent messages for you"
+    Ask.Automation -> "An automation needs you"
+    Ask.Failed -> "Failed"
+    Ask.Problem -> "Stopped by a problem"
+    Ask.NotResumed -> "Didn't resume when the computer restarted"
+    Ask.Interrupted -> "Stopped before saying how it went"
+    Ask.Finished -> "Finished"
+    Ask.Stopped -> "Stopped"
+}
+
+private fun askIcon(ask: Ask): ImageVector = when (ask) {
+    Ask.Approval, Ask.Consent -> Icons.Outlined.PanTool
+    Ask.Question -> Icons.AutoMirrored.Outlined.HelpOutline
+    Ask.Plan -> Icons.Outlined.Checklist
+    Ask.Reply -> Icons.AutoMirrored.Outlined.Reply
+    Ask.Messages -> Icons.Outlined.MarkChatUnread
+    Ask.Automation -> Icons.Outlined.PauseCircle
+    Ask.Failed, Ask.NotResumed, Ask.Interrupted -> Icons.Outlined.ErrorOutline
+    Ask.Problem -> Icons.Outlined.Warning
+    Ask.Finished -> Icons.Outlined.CheckCircle
+    Ask.Stopped -> Icons.Outlined.StopCircle
+}
+
+@Composable
+private fun AttentionCard(
+    entry: AttentionEntry,
+    channels: Map<String, String>,
+    selected: Boolean,
+    now: Long,
+    live: Boolean,
+    onOpen: (String) -> Unit,
+    onClear: (AttentionEntry) -> Unit,
+) {
+    val status = LocalStatusColors.current
+    val session = entry.session
+    val accent: Color = when {
+        entry.ask.needsAnswer -> status.attention
+        entry.ask == Ask.Finished -> status.success
+        entry.ask == Ask.Stopped -> MaterialTheme.colorScheme.onSurfaceVariant
+        else -> MaterialTheme.colorScheme.error
+    }
+    val target = session?.takeIf { it.watchable }?.id
+    val place = listOfNotNull(
+        session?.project?.takeIf { it.isNotBlank() },
+        session?.channel?.let(channels::get)?.ifBlank { "New channel" },
+    ).joinToString(" / ")
+    val title = session?.let(::sessionTitle) ?: "On the computer"
+    val context = listOfNotNull(
+        place.ifBlank { null },
+        session?.providerLabel,
+        relativeAge(session?.activeAt, now),
+    ).joinToString(" · ").ifBlank { null }
+    val elsewhere = when {
+        target != null -> null
+        session?.surface == SessionSurface.Terminal -> "Answer it in its terminal on the computer."
+        session != null && entry.ask.needsAnswer -> "Answer it on the computer."
+        else -> null
+    }
+
+    val content: @Composable () -> Unit = {
+        Row(Modifier.padding(start = 16.dp, top = 12.dp, bottom = if (entry.clearable) 4.dp else 12.dp, end = 12.dp)) {
+            Icon(askIcon(entry.ask), null, tint = accent, modifier = Modifier.padding(top = 2.dp).size(22.dp))
+            Spacer(Modifier.width(14.dp))
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                // What is asked, then of which agent: the name is what tells
+                // one card from another, so it gets the room.
+                Text(
+                    askHeadline(entry.ask),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = accent,
+                )
+                Text(
+                    title,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                context?.let {
+                    Text(
+                        it,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                entry.detail?.let {
+                    Text(it, style = MaterialTheme.typography.bodyMedium, maxLines = 4, overflow = TextOverflow.Ellipsis)
+                }
+                elsewhere?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                if (entry.clearable) {
+                    // A notice is cleared on the computer, so here and on the
+                    // desktop alike, and waits for the connection; a problem
+                    // with none is only dismissed here.
+                    TextButton(
+                        onClick = { onClear(entry) },
+                        enabled = live || entry.notices.isEmpty(),
+                        modifier = Modifier.align(Alignment.End).defaultMinSize(minHeight = 48.dp),
+                    ) { Text("Clear") }
+                }
+            }
+        }
+    }
+    val modifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = 12.dp, vertical = 4.dp)
+        .semantics { this.selected = selected }
+    // A card with nothing to open on the phone isn't a button.
+    when {
+        target != null && entry.ask.needsAnswer -> ElevatedCard(
+            onClick = { onOpen(target) },
+            modifier = modifier.semantics { onClick(label = "Open conversation") { onOpen(target); true } },
+            colors = if (selected) CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer) else CardDefaults.elevatedCardColors(),
+        ) { content() }
+        target != null -> OutlinedCard(
+            onClick = { onOpen(target) },
+            modifier = modifier.semantics { onClick(label = "Open conversation") { onOpen(target); true } },
+            colors = if (selected) CardDefaults.outlinedCardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer) else CardDefaults.outlinedCardColors(),
+        ) { content() }
+        else -> OutlinedCard(modifier = modifier) { content() }
+    }
+}

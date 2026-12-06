@@ -147,20 +147,35 @@ pub fn title(text: &str) -> String {
 /// Content is already plain text from the producer. Bound/control-filter it
 /// without interpreting literal code punctuation as a second Markdown layer.
 pub fn plain_preview(text: &str) -> String {
-    bounded_words(&without_controls(text), PREVIEW_LIMIT)
+    line(text, PREVIEW_LIMIT)
 }
 
 /// [`plain_preview`] of `text` followed by `ending`, with `text` cut rather
 /// than `ending` when both do not fit, as for a reason before the command
 /// that answers it.
 pub fn plain_preview_ending_with(text: &str, ending: &str) -> String {
-    let ending = plain_preview(ending);
-    let room = PREVIEW_LIMIT.saturating_sub(ending.chars().count() + 1);
-    let text = bounded_words(&without_controls(text), room);
-    match (text.is_empty(), ending.is_empty()) {
-        (true, _) => ending,
-        (_, true) => text,
-        _ => format!("{text} {ending}"),
+    line_ending_with(text, ending, PREVIEW_LIMIT)
+}
+
+/// Plain `text` as one line of at most `limit` characters: control and
+/// terminal sequences removed, whitespace runs and line breaks collapsed to a
+/// space, and an ellipsis where it was cut.
+pub fn line(text: &str, limit: usize) -> String {
+    bounded_words(&without_controls(text), limit)
+}
+
+/// [`line`] of `text` followed by `ending`, with `text` cut rather than
+/// `ending` when both do not fit in `limit` characters.
+pub fn line_ending_with(text: &str, ending: &str, limit: usize) -> String {
+    let ending = line(ending, limit);
+    if ending.is_empty() {
+        return line(text, limit);
+    }
+    let text = line(text, limit.saturating_sub(ending.chars().count() + 1));
+    if text.is_empty() {
+        ending
+    } else {
+        format!("{text} {ending}")
     }
 }
 

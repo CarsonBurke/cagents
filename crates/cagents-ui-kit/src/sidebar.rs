@@ -148,7 +148,7 @@ const MAX_VISIBLE_CHANGE_ROWS: usize = 200;
 /// nothing downstream can tell the difference from the [`Vec`] alone.
 /// `app.rs`'s `ListPullRequestsRequest` reads this rather than repeating the
 /// number, so the page size and the surfaces that qualify it cannot drift.
-pub const PULL_REQUEST_LIST_LIMIT: u16 = 50;
+pub const PULL_REQUEST_LIST_LIMIT: u16 = crate::github::SIDEBAR_PULL_REQUEST_LIMIT;
 
 /// The responsive density selected by the application from its available
 /// width. Compact mode is the `COMPACT_WIDTH` rail: it keeps every command it
@@ -10658,9 +10658,9 @@ pub fn device_menu_commands(
 
 /// The commands a project or checkout row's menu lists, before grouping.
 /// A device window lists only what runs on the device, and says where: its
-/// files open in cagents' own browser, and the commands that need this
-/// computer's Git or GitHub, which a device window can't run yet, are left
-/// out rather than offered as dead ends.
+/// files open in cagents' own browser, its GitHub commands use the device's
+/// gh, and this computer's editors are left out rather than offered as dead
+/// ends.
 fn project_menu_commands(
     project_id: ProjectId,
     worktree_id: Option<WorktreeId>,
@@ -10698,7 +10698,7 @@ fn project_menu_commands(
                 None,
                 ProjectCommand::NewWorktreeFromBranch,
             ));
-            if github_ready && local {
+            if github_ready {
                 commands.push((
                     "Open or create pull request…".into(),
                     None,
@@ -10723,7 +10723,7 @@ fn project_menu_commands(
             ProjectCommand::OpenEditor(editor.id.clone()),
         )
     }));
-    if github_ready && local {
+    if github_ready {
         commands.push((
             "Open repository on GitHub".to_owned(),
             None,

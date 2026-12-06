@@ -46,7 +46,8 @@ sealed interface ServerLine {
 }
 
 sealed interface Event {
-    data class Sessions(val sessions: List<Session>) : Event
+    /** [projects] is null from a computer whose cagents predates them. */
+    data class Sessions(val sessions: List<Session>, val projects: List<Project>? = null) : Event
     data class Notifications(val notices: List<Notice>) : Event
     data class TerminalScreenUpdated(val screen: TerminalScreen) : Event
     data class TerminalWatchEnded(val ending: TerminalEnded) : Event
@@ -83,7 +84,7 @@ fun decodeServerLine(line: String): ServerLine {
 }
 
 private fun decodeEvent(name: String?, data: JsonElement): Event = when (name) {
-    "sessions" -> Event.Sessions(WireJson.decodeFromJsonElement<SessionList>(data).sessions)
+    "sessions" -> WireJson.decodeFromJsonElement<SessionList>(data).let { Event.Sessions(it.sessions, it.projects) }
     "notifications" -> Event.Notifications(WireJson.decodeFromJsonElement<NoticeList>(data).notices)
     "conversation" -> Event.Conversation(WireJson.decodeFromJsonElement(data))
     "terminal_screen" -> Event.TerminalScreenUpdated(WireJson.decodeFromJsonElement(data))
@@ -230,6 +231,8 @@ sealed class Call(val op: String) {
         val request: String,
         val action: String,
         val answers: List<FieldAnswer>,
+        /** A note to the agent, for an action whose [Choice.note] is set. */
+        val note: String = "",
     ) : OnSession("conversation.answer") {
         override fun params() = buildJsonObject {
             put("session", session)
@@ -245,6 +248,7 @@ sealed class Call(val op: String) {
                     }
                 })
             }
+            if (note.isNotEmpty()) put("note", note)
         }
     }
 }
