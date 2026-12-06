@@ -1495,6 +1495,11 @@ impl RenderStreamFixture {
         self.handle.inner.published.mark_completed();
     }
 
+    /// Reports the agent the worker would observe in the foreground.
+    pub fn set_agent_activity(&self, activity: Option<crate::agent::Activity>) {
+        self.handle.inner.published.set_agent_activity(activity);
+    }
+
     pub fn acknowledged_generation(&self) -> u64 {
         self.handle
             .inner
