@@ -554,8 +554,8 @@ fn select_terminal_adoption(
     // records its predecessor's close. The adoption transaction checks the
     // old card's generation and moves its recipe with that tombstone.
     let matching_closure = source.existence == stored
-        || (closes_with_snapshot && stored.is_open() && !is_snapshot_absence(&source.existence));
-    if source.existence.is_open()
+        || (closes_with_snapshot && stored.is_open() && is_explicit_close(&source.existence));
+    if !matches!(source.existence, Existence::Closed { .. })
         || !matching_closure
         || !matches!(&source.kind, CardKind::Terminal(session) if session.id == terminal)
     {
