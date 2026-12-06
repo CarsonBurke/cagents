@@ -5692,6 +5692,7 @@ impl Cagents {
                 return Task::none();
             }
             self.project_ui.closed.remove(&repository);
+            self.cancel_published_project_reopen(&repository);
             self.project_ui.reopening.insert(project_id, repository);
         }
         self.repository_load_sequence = self.repository_load_sequence.wrapping_add(1);

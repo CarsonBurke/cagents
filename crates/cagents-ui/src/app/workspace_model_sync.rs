@@ -137,11 +137,13 @@ impl From<ModelEdit> for ModelRequest {
 
 /// Authority for a queued project reopen, kept only by this window and its
 /// publisher. An open requested before the first model can use its first joined
-/// registry; a later connection change cancels that request.
+/// registry. A replacement registry gets a fresh request for the same intent.
 #[derive(Debug)]
 pub struct ProjectReopen {
     registry: Option<uuid::Uuid>,
     cancelled: CancellationToken,
+    name: String,
+    kind: crate::model::ProjectKind,
 }
 
 /// Issued after checking the workspace hold for an edit or actor dispatch.
@@ -3035,22 +3037,12 @@ impl Cagents {
         self.validate_reopening_chat_proof(
             proof.filter(|_| self.durable.workspace_model_identity == Some(model.identity)),
         );
-        if self.workspace_model.identity != NO_REGISTRY
-            && self.workspace_model.identity != model.identity
-        {
-            let reopens = std::mem::take(&mut self.project_ui.published_reopens);
-            for reopen in reopens.values() {
-                reopen.cancelled.cancel();
-            }
-            self.project_ui
-                .reopening
-                .retain(|_, path| !reopens.contains_key(path));
-        }
         self.shared_views.registry_unavailable = false;
         self.browser_agents.reconnected();
         let old_seed_refusals = self.join_workspace_model(model.identity);
         self.install_workspace_model_snapshot(model);
         self.shared_views.closed.extend(closed);
+        self.rebind_published_project_reopens();
         let closed = self.apply_closed_project_tombstones();
         // Let the verified snapshot admit matching scopes before saving and
         // offering seeds. Publishing first would seed even an authoritative
@@ -5077,6 +5069,35 @@ impl Cagents {
         }
     }
 
+    pub(super) fn cancel_published_project_reopen(&mut self, repository: &Path) {
+        if let Some(reopen) = self.project_ui.published_reopens.remove(repository) {
+            reopen.cancelled.cancel();
+        }
+    }
+
+    fn rebind_published_project_reopens(&mut self) {
+        let identity = self.workspace_model.identity;
+        let reopens = self
+            .project_ui
+            .published_reopens
+            .iter()
+            .filter(|(_, reopen)| reopen.registry.is_some_and(|registry| registry != identity))
+            .map(|(repository, reopen)| {
+                reopen.cancelled.cancel();
+                ModelEdit::ReopenProject {
+                    repository: repository.clone(),
+                    name: reopen.name.clone(),
+                    kind: reopen.kind,
+                }
+            })
+            .collect::<Vec<_>>();
+        // Keep the local reopen intent through the new registry's snapshot.
+        // A read-only join leaves it pending until the first writable join.
+        for edit in reopens {
+            self.publish_model_edit(edit);
+        }
+    }
+
     fn settle_project_reopen(&mut self, repository: &Path, reopen: &Arc<ProjectReopen>) -> bool {
         if !self
             .project_ui
@@ -5249,11 +5270,18 @@ impl Cagents {
                 .seed_attempts
                 .insert(scope.clone(), *attempt);
         }
-        let reopen = if let ModelEdit::ReopenProject { repository, .. } = edit {
+        let reopen = if let ModelEdit::ReopenProject {
+            repository,
+            name,
+            kind,
+        } = edit
+        {
             let reopen = Arc::new(ProjectReopen {
                 registry: (self.workspace_model.identity != NO_REGISTRY)
                     .then_some(self.workspace_model.identity),
                 cancelled: CancellationToken::new(),
+                name: name.clone(),
+                kind: *kind,
             });
             request.reopen = Some(Arc::clone(&reopen));
             Some((repository.clone(), reopen))

@@ -5820,7 +5820,7 @@ fn an_unchanged_explicit_open_acknowledges_the_pending_reopen() {
 }
 
 #[test]
-fn a_project_reopen_reply_from_the_previous_registry_cannot_settle_a_new_open() {
+fn an_outstanding_project_reopen_survives_a_replacement_registrys_tombstone() {
     let (mut app, project, repository) = app_with_project();
     let mut old = registry(Vec::new());
     old.projects.push(held_project(&repository));
@@ -5832,15 +5832,18 @@ fn a_project_reopen_reply_from_the_previous_registry_cannot_settle_a_new_open() 
     let previous_reopen = Arc::clone(previous.reopen.as_ref().unwrap());
 
     let mut current = registry(Vec::new());
-    current.projects.push(held_project(&repository));
+    current.closed_projects.push(repository.clone());
     drop(app.apply_workspace_model_update(connected(current.clone())));
     assert!(previous_reopen.cancelled.is_cancelled());
-    assert!(!app.project_ui.is_reopening(&repository));
-    assert!(drain(&requests).is_empty());
-
-    app.project_ui.reopening.insert(project, repository.clone());
-    app.publish_project_opened(project);
+    assert!(app.project_ui.is_reopening(&repository));
+    assert!(!app.project_ui.closing.contains_key(&project));
+    assert!(app.sidebar_model.project(project).is_some());
     let requested = requests.try_recv_request().unwrap();
+    assert_eq!(requested.edit, previous.edit);
+    assert_eq!(
+        requested.reopen.as_ref().unwrap().registry,
+        Some(current.identity)
+    );
     app.status = None;
     drop(app.apply_workspace_model_update(ModelUpdate::ReopenFailed {
         reopen: previous_reopen,
@@ -5865,12 +5868,63 @@ fn a_project_reopen_reply_from_the_previous_registry_cannot_settle_a_new_open() 
         requested,
         EditReceipt {
             identity: current.identity,
-            sequence: current.sequence,
-            effects: EditEffects::default(),
+            sequence: current.sequence + 1,
+            effects: EditEffects {
+                projects: vec![held_project(&repository)],
+                ..EditEffects::default()
+            },
         },
         vec![],
     )));
     assert!(!app.project_ui.is_reopening(&repository));
+    assert!(app.workspace_model.project(&repository).is_some());
+}
+
+#[test]
+fn a_delayed_reopen_reply_cannot_settle_a_new_picker_load_before_it_publishes() {
+    let (mut app, project, repository) = app_with_project();
+    let mut model = registry(Vec::new());
+    model.projects.push(held_project(&repository));
+    drop(app.apply_workspace_model_update(connected(model.clone())));
+    let requests = intercept_publishes(&mut app);
+    app.project_ui.reopening.insert(project, repository.clone());
+    app.publish_project_opened(project);
+    let old = requests.try_recv_request().unwrap();
+    let old_reopen = Arc::clone(old.reopen.as_ref().unwrap());
+
+    drop(app.project_load_task(repository.clone(), Some(project), false, None));
+    let generation = app.repository_generations[&project];
+    drop(app.update(Message::RepositoryLoaded {
+        open_cards: false,
+        project_id: project,
+        generation,
+        result: Err("the checkout was temporarily unavailable".into()),
+    }));
+    assert!(!app.project_ui.is_reopening(&repository));
+    assert!(old_reopen.cancelled.is_cancelled());
+
+    let picker = ProjectId::new();
+    drop(app.project_load_task(repository.clone(), Some(picker), true, None));
+    assert_eq!(app.project_ui.reopening.get(&picker), Some(&repository));
+    assert!(drain(&requests).is_empty());
+    app.status = None;
+    drop(app.apply_workspace_model_update(ModelUpdate::ReopenFailed {
+        reopen: old_reopen,
+        registry: Some(model.identity),
+        repository: repository.clone(),
+        error: "the old request was refused".into(),
+    }));
+    drop(app.apply_workspace_model_update(published(
+        old,
+        EditReceipt {
+            identity: model.identity,
+            sequence: model.sequence,
+            effects: EditEffects::default(),
+        },
+        vec![],
+    )));
+    assert_eq!(app.project_ui.reopening.get(&picker), Some(&repository));
+    assert!(app.status.is_none());
 }
 
 #[test]
