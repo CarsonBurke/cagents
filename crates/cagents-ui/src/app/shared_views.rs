@@ -456,6 +456,13 @@ struct RequestedTransfer {
     created_channel: Option<crate::workspace_model::ChannelIncarnation>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DeferredDefaultPane {
+    pub(super) scope: Scope,
+    pub(super) directory: PathBuf,
+    pub(super) intent: TerminalStartIntent,
+}
+
 #[derive(Default)]
 pub(super) struct State {
     /// Panes going back to the project they work in, each waiting for the
@@ -580,12 +587,12 @@ pub(super) struct State {
     /// active strip's projection takes them out in its one edit, and
     /// `finish_shared_viewport_projection` takes out any left.
     strip_detached: HashSet<CardId>,
-    pub creating_default: bool,
+    pub creating_default: Option<TerminalStartIntent>,
     /// An automatic empty pane waiting for this scope's shared panes, bound
     /// to the scope and directory that asked so navigating elsewhere cannot
     /// replay it into another channel.
-    pub deferred_default: Option<(Scope, PathBuf)>,
-    pub defaults: Revisioned<HashMap<CardId, TerminalSession>>,
+    pub deferred_default: Option<DeferredDefaultPane>,
+    pub defaults: Revisioned<HashMap<CardId, TerminalStartIntent>>,
     default_requests: HashSet<CardId>,
     /// Saved channels waiting for their project or their registry row.
     pub(super) awaiting_saved_checkouts: HashMap<Scope, SavedCheckoutWait>,
@@ -1505,6 +1512,24 @@ impl Cagents {
         }
     }
 
+    fn accept_terminal_creation(&mut self, card: CardId) -> Option<TerminalStartIntent> {
+        let default = if self.shared_views.defaults.contains_key(&card) {
+            self.shared_views.defaults.remove(&card)
+        } else {
+            None
+        };
+        self.shared_views.default_requests.remove(&card);
+        self.shared_views.sent_creations.remove(&card);
+        if self.durable.pending_terminal_creations.contains(&card) {
+            Arc::make_mut(&mut self.durable)
+                .pending_terminal_creations
+                .remove(&card);
+            Some(TerminalStartIntent::Open)
+        } else {
+            default
+        }
+    }
+
     /// A terminal start that has to wait. An automatic or explicit creation
     /// waits for the registry to accept its pane, and a restored terminal this
     /// window may share waits for the registry to say whether it does.
@@ -2402,7 +2427,7 @@ impl Cagents {
         }
         let selected: HashSet<_> = before.panes.iter().map(|pane| pane.id).collect();
         if self.navigation_save.is_some()
-            || self.shared_views.creating_default
+            || self.shared_views.creating_default.is_some()
             || self.shared_views.deferred_default.is_some()
             || !self.shared_views.requested_transfers.is_empty()
             || self.shared_views.adoptions.iter().any(|adoption| {
@@ -5778,30 +5803,12 @@ impl Cagents {
                 }
             }
             let pane: &Pane = &projected;
-            let accepted_default = listed.contains(&pane.id);
-            if accepted_default {
-                let automatic = if self.shared_views.defaults.contains_key(&pane.id) {
-                    self.shared_views.defaults.remove(&pane.id)
-                } else {
-                    None
-                };
-                self.shared_views.default_requests.remove(&pane.id);
-                self.shared_views.sent_creations.remove(&pane.id);
-                let explicit = self.durable.pending_terminal_creations.contains(&pane.id)
-                    && Arc::make_mut(&mut self.durable)
-                        .pending_terminal_creations
-                        .remove(&pane.id);
-                if (automatic.is_some() || explicit)
-                    && let CardKind::Terminal(session) = &pane.kind
-                {
-                    self.shared_views.attached.insert(pane.id);
-                    let intent = if explicit {
-                        TerminalStartIntent::Open
-                    } else {
-                        TerminalStartIntent::Background
-                    };
-                    tasks.push(self.start_terminal(pane.id, session.clone(), true, intent));
-                }
+            if listed.contains(&pane.id)
+                && let Some(intent) = self.accept_terminal_creation(pane.id)
+                && let CardKind::Terminal(session) = &pane.kind
+            {
+                self.shared_views.attached.insert(pane.id);
+                tasks.push(self.start_terminal(pane.id, session.clone(), true, intent));
             }
             // A terminal this window restored as its own saved terminal can be
             // listed in a view later, through its own seed or once its folder

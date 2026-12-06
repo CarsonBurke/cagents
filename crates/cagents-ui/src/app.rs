@@ -6694,9 +6694,9 @@ impl Cagents {
             Exposure::Visible,
             Residency::Hydrating { epoch: 1 },
         );
-        let intent = if self.shared_views.creating_default {
-            self.shared_views.defaults.insert(card_id, session.clone());
-            TerminalStartIntent::Background
+        let intent = if let Some(intent) = self.shared_views.creating_default {
+            self.shared_views.defaults.insert(card_id, intent);
+            intent
         } else {
             if session.continuity.live_proof().is_none() {
                 self.reserve_terminal_creation(card_id);

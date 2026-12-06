@@ -856,19 +856,14 @@ impl Cagents {
         })
     }
 
-    /// Opens channel `id` as navigation alone; a caller that also changed the
-    /// workspace saves it. Only a channel this window just `created` is known
-    /// to be empty before its shared view loads.
-    fn open_channel_with_default(&mut self, id: ChannelId, created: bool) -> Task<Message> {
-        self.show_channel_with_default(id, created, DurableChange::Navigation)
-    }
-
     /// Shows channel `id` with a default pane when it holds none, recording
-    /// the switch as `change`.
+    /// the switch as `change`. Only a newly created channel is known to be
+    /// empty before its shared view loads.
     fn show_channel_with_default(
         &mut self,
         id: ChannelId,
         created: bool,
+        intent: TerminalStartIntent,
         change: DurableChange,
     ) -> Task<Message> {
         let scope = self.show_channel(id, change);
@@ -876,7 +871,7 @@ impl Cagents {
             return scope;
         }
         let default = if created {
-            self.ensure_new_channel_default_pane()
+            self.ensure_new_channel_default_pane(intent)
         } else {
             self.ensure_default_pane()
         };
@@ -1063,7 +1058,12 @@ impl Cagents {
                 else {
                     return Task::none();
                 };
-                let scope = self.open_channel_with_default(id, true);
+                let scope = self.show_channel_with_default(
+                    id,
+                    true,
+                    TerminalStartIntent::Open,
+                    DurableChange::Navigation,
+                );
                 self.persist();
                 Task::batch([
                     scope,
@@ -1076,7 +1076,12 @@ impl Cagents {
             // A channel being deleted is not somewhere to go; its row offers
             // nothing, and this refuses anything that raced it.
             Action::Open(id) if self.channel_ui.is_deleting(id) => Task::none(),
-            Action::Open(id) => self.open_channel_with_default(id, false),
+            Action::Open(id) => self.show_channel_with_default(
+                id,
+                false,
+                TerminalStartIntent::Background,
+                DurableChange::Navigation,
+            ),
             Action::Delete(id) => self.begin_channel_deletion(id, false),
             Action::RequestDelete(id) => self.begin_channel_deletion(id, true),
             Action::ConfirmDelete => {
