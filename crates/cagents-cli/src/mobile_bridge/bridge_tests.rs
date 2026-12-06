@@ -41,7 +41,10 @@ fn a_phone_from_before_features_still_connects_and_keeps_its_details() {
     let installed: InstalledWelcome = serde_json::from_value(line.clone()).unwrap();
     assert_eq!(installed.api, 1);
     assert!(installed.conversation_details);
-    assert_eq!(line["features"], serde_json::json!(["conversation_details"]));
+    assert_eq!(
+        line["features"],
+        serde_json::json!(["conversation_details"])
+    );
 }
 
 #[test]
@@ -54,7 +57,9 @@ fn every_advertised_feature_is_named_and_the_legacy_flag_agrees() {
     assert_eq!(unique.len(), welcome.features.len());
     assert_eq!(
         welcome.conversation_details,
-        welcome.features.contains(&api::Feature::ConversationDetails)
+        welcome
+            .features
+            .contains(&api::Feature::ConversationDetails)
     );
 }
 
