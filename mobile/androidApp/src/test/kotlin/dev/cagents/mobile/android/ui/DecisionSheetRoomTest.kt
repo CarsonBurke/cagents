@@ -55,9 +55,13 @@ class DecisionSheetRoomTest {
         val noting = tight.keep(noting = true)
         assertTrue(noting > 0.dp && noting < tight.limit / 2)
 
-        // However short the sheet, the request's headline stays above a note.
+        // On the shortest sheet the request's headline stays above a note...
         val keyboard = roomFor(200.dp, 480.dp, titleBar, statusBar, 411.dp)
         assertEquals(REQUEST_FLOOR, keyboard.keep(noting = true))
+        // ...unless there isn't room for both, when the note takes it all.
+        val large = roomFor(147.dp, 880.dp, titleBar, statusBar, 411.dp)
+        assertEquals(147.dp - statusBar, large.limit)
+        assertEquals(0.dp, large.keep(noting = true))
     }
 
     @Test

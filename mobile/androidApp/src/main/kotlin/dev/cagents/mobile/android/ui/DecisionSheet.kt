@@ -352,6 +352,12 @@ internal const val REQUEST_SHARE = 0.3f
 /** The least of the request that stays in view, its headline, while a note is written. */
 internal val REQUEST_FLOOR = 56.dp
 
+/** What a note and its buttons take on a short sheet. */
+internal val NOTE_ROOM = 112.dp
+
+/** Less of the request than this isn't worth showing; the answers have it. */
+private val SLIVER = 32.dp
+
 /** How many lines of a command or patch the sheet shows before offering the whole request. */
 private const val INLINE_LINES = 120
 
@@ -370,6 +376,9 @@ internal data class Room(val limit: Dp, val preferred: Dp, val fit: Fit, val ans
      */
     fun keep(noting: Boolean): Dp = when {
         fit == Fit.Tight && !noting -> limit * ANSWERS_SHARE
+        // Too short for the headline and a note, as with a phone's large
+        // keyboard up on its side: the note being written takes it all.
+        noting && limit < REQUEST_FLOOR + NOTE_ROOM -> 0.dp
         else -> minOf(REQUEST_IN_VIEW, maxOf(REQUEST_FLOOR, limit * REQUEST_SHARE), limit)
     }
 }
@@ -532,7 +541,7 @@ private fun DecisionPanel(
     val actions: @Composable (Modifier) -> Unit = { modifier ->
         // Scrolling only in what's left when even the answers don't fit.
         Column(modifier.verticalScroll(rememberScrollState())) {
-            Actions(decision, answers, features, live, sending, state, request, send, onReply, onStop, compact = fit != null && fit != Fit.Stacked)
+            Actions(decision, answers, features, live, sending, state, request, send, onReply, onStop, compact = fit == Fit.Beside)
         }
     }
 
@@ -618,7 +627,8 @@ private fun RequestOverAnswers(
         val topHeight = top.sumOf { it.height }
         val bottom = answersPart.map { it.measure(loose.copy(maxHeight = answersRoom(most, topHeight, keep.roundToPx()))) }
         val bottomHeight = bottom.sumOf { it.height }
-        val middle = bodyPart.map { it.measure(loose.copy(maxHeight = (most - topHeight - bottomHeight).coerceAtLeast(0))) }
+        val left = (most - topHeight - bottomHeight).let { if (it < SLIVER.roundToPx()) 0 else it }
+        val middle = bodyPart.map { it.measure(loose.copy(maxHeight = left)) }
         val placed = top + middle + bottom
         val width = (placed.maxOfOrNull { it.width } ?: 0).coerceIn(constraints.minWidth, constraints.maxWidth)
         layout(width, placed.sumOf { it.height }.coerceIn(constraints.minHeight, most)) {
@@ -1164,6 +1174,9 @@ private fun ButtonLabel(label: String) {
     )
 }
 
+/** The most width a note's send button takes beside the note. */
+private val SEND_WIDTH = 200.dp
+
 /** How small a button's label may shrink to keep to one line. */
 private const val LABEL_SHRINK = 0.8f
 
@@ -1194,9 +1207,9 @@ private fun SecondaryButton(label: String, enabled: Boolean, sending: Boolean, m
 /**
  * Refusing with a note to the agent: what to do instead, sent with the
  * refusal. The note may run to several lines, so the keyboard's enter key
- * starts a new one and the button sends it. [compact], on a short sheet,
- * sets the note between its back and send buttons, so both stay in view
- * with the keyboard up.
+ * starts a new one and the button sends it. [compact], on a short, wide
+ * sheet such as a phone on its side, sets the note between its back and
+ * send buttons, so both stay in view with the keyboard up.
  */
 @Composable
 private fun NoteComposer(
@@ -1238,10 +1251,10 @@ private fun NoteComposer(
                 Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Back to the answers")
             }
         }
-        // Beside the note, the button takes at most a third of the row and
-        // its label shrinks to fit, so the note keeps room at any font size.
-        field(Modifier.weight(2f))
-        if (compact) Box(Modifier.weight(1f, fill = false).padding(bottom = 4.dp)) { sendButton() }
+        field(Modifier.weight(1f))
+        // Beside the note, the button's label shrinks to fit a capped width,
+        // so the note keeps room at any font size.
+        if (compact) Box(Modifier.widthIn(max = SEND_WIDTH).padding(bottom = 4.dp)) { sendButton() }
     }
     if (!compact) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
