@@ -330,6 +330,7 @@ pub fn parse_usage(response: &Value, observed_at: u64) -> UsageSnapshot {
         observed_at,
         source: UsageSource::Probe,
         plan,
+        codex_partial_observations: Default::default(),
         codex_plan_observed_at: None,
         plan_display_name: metadata.display_name,
         rate_limit_tier: metadata.rate_limit_tier,

@@ -859,6 +859,7 @@ mod tests {
             observed_at,
             source: UsageSource::Live,
             plan: None,
+            codex_partial_observations: Default::default(),
             codex_plan_observed_at: None,
             plan_display_name: None,
             rate_limit_tier: None,
