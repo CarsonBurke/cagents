@@ -209,6 +209,7 @@ fn install_at(root: &Path, name: &str) -> io::Result<()> {
     let result = (|| {
         serde_json::to_writer_pretty(&mut temporary, &settings)?;
         temporary.write_all(b"\n")?;
+        temporary.sync_all()?;
         if original.is_some() {
             // A concurrent edit should get another install attempt at the next
             // launch. The account lock serializes cagents' own installers.
