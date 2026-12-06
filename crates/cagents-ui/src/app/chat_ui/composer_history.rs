@@ -1,5 +1,5 @@
 use super::*;
-use cagents_ui_composer::history::{Draft, History, Step};
+use cagents_ui_composer::history::{Draft, History, Prompt, Step};
 
 pub(super) type PromptHistory = History<EditorDraft>;
 
@@ -56,6 +56,26 @@ impl Runtime {
             self.history
                 .update_recalled_submission(self.composer.text(), self.attachments.clone());
         }
+    }
+
+    pub(super) fn show_refused_prompt(&mut self, text: String, attachments: Vec<Attachment>) {
+        let composer = text_editor::Content::with_text(&text);
+        self.history.show_recoverable(
+            Prompt {
+                text,
+                attachments: attachments.clone(),
+            },
+            Draft {
+                editor: EditorDraft {
+                    composer: std::mem::take(&mut self.composer),
+                    undo: std::mem::replace(&mut self.composer_undo, draft_images::History::new()),
+                    detached: std::mem::take(&mut self.detached_attachments),
+                },
+                attachments: std::mem::take(&mut self.attachments),
+            },
+        );
+        self.replace_attachments(attachments);
+        self.replace_draft(composer);
     }
 
     /// Replaces the unsent draft, including any draft set aside during recall.

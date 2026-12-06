@@ -111,12 +111,28 @@ impl<Editor> History<Editor> {
         thread: Option<String>,
         text: String,
         attachments: Vec<Attachment>,
-    ) {
+    ) -> usize {
         let prompt = Prompt { text, attachments };
         let recoverable = self.recoverable.entry(thread).or_default();
-        if !recoverable.contains(&prompt) {
-            recoverable.push(prompt);
+        if let Some(index) = recoverable.iter().position(|held| *held == prompt) {
+            return index;
         }
+        let index = recoverable.len();
+        recoverable.push(prompt);
+        index
+    }
+
+    /// Displays the declined submission while keeping its conversation scope.
+    pub fn show_recoverable(&mut self, prompt: Prompt, draft: Draft<Editor>) {
+        let index = self.remember_recoverable_for(
+            self.recovery_thread.clone(),
+            prompt.text,
+            prompt.attachments,
+        );
+        self.browse = Some(Browse {
+            index: self.entries.len() + index,
+            draft,
+        });
     }
 
     pub fn recovery_thread(&self) -> Option<&str> {
@@ -131,10 +147,8 @@ impl<Editor> History<Editor> {
         if self.recovery_thread.is_none()
             && let Some(unnamed) = self.recoverable.remove(&None)
         {
-            self.recoverable
-                .entry(thread.clone())
-                .or_default()
-                .extend(unnamed);
+            let named = self.recoverable.entry(thread.clone()).or_default();
+            drop(named.splice(..0, unnamed));
         }
         self.recovery_thread = thread;
     }

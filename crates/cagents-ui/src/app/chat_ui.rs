@@ -5367,7 +5367,7 @@ impl Runtime {
                 "At the start of the composer, press Up to recall the refused prompt.".into(),
             );
         } else {
-            self.prepend_to_draft(&text, attachments);
+            self.show_refused_prompt(text, attachments);
         }
         self.prepare_local_prompt();
     }
@@ -8946,7 +8946,8 @@ impl Runtime {
             if self.session.launch.provider == Provider::Omp
                 && self.history.recovery_thread() != Some(id.as_str())
             {
-                if self.history.recalling_recoverable() {
+                if self.history.recovery_thread().is_some() && self.history.recalling_recoverable()
+                {
                     self.restore_unsent_after_recall();
                 }
                 self.history.set_recovery_thread(id);
@@ -20469,6 +20470,16 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
+                if runtime.session.launch.provider == Provider::Omp {
+                    let recovering = runtime.history.recalling_recoverable();
+                    runtime.refresh_session();
+                    if recovering && !runtime.history.recalling_recoverable() {
+                        runtime.note_attempt(
+                            "The provider switched conversations. Review the draft and send again.",
+                        );
+                        return Task::none();
+                    }
+                }
                 if runtime.choosing_attachments() {
                     runtime.note_attempt(CHOOSING_REFUSAL);
                     return Task::none();

@@ -1447,6 +1447,65 @@ mod tests {
         }
 
         #[test]
+        fn an_omp_refusal_already_in_the_composer_cannot_send_after_a_thread_change() {
+            chat::attachment_assets::with_test_image(|image| {
+                for wake_first in [false, true] {
+                    let mut app = crate::app::tests::context_inspector_test_app(false);
+                    let card = live_chat_for_provider(
+                        &mut app,
+                        crate::agent::Provider::Omp,
+                        Some(KNOWN_THREAD),
+                    );
+                    let target = chat_runtime(&app, card).target;
+                    app.chat_runtime_mut(target)
+                        .unwrap()
+                        .replace_attachments(vec![image.clone()]);
+                    sending(&mut app, card, "Keep this with the original thread.");
+                    settle(
+                        &mut app,
+                        card,
+                        Err(format!(
+                            "{} An extension is running.",
+                            chat::failure::OMP_PROMPT_REFUSED,
+                        )),
+                    );
+                    let runtime = chat_runtime(&app, card);
+                    assert_eq!(
+                        runtime.composer.text(),
+                        "Keep this with the original thread."
+                    );
+                    assert_eq!(runtime.attachments, [image.clone()]);
+                    let handle = runtime.handle().unwrap().clone();
+                    let mut snapshot = (*handle.snapshot()).clone();
+                    snapshot.generation += 1;
+                    snapshot.session_id = Some("new-omp-thread".into());
+                    if wake_first {
+                        show_chat_snapshot_for_test(&mut app, card, snapshot.clone());
+                    } else {
+                        handle.replace_snapshot_for_test(snapshot.clone());
+                    }
+
+                    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+                    let runtime = chat_runtime(&app, card);
+                    assert!(runtime.commands.in_flight().is_none());
+                    assert!(runtime.composer.is_empty());
+                    assert!(runtime.attachments.is_empty());
+
+                    snapshot.generation += 1;
+                    snapshot.session_id = Some(KNOWN_THREAD.into());
+                    show_chat_snapshot_for_test(&mut app, card, snapshot);
+                    drop(app.update(Message::ChatUi(Action::HistoryOlder(target))));
+                    let runtime = chat_runtime(&app, card);
+                    assert_eq!(
+                        runtime.composer.text(),
+                        "Keep this with the original thread."
+                    );
+                    assert_eq!(runtime.attachments, [image.clone()]);
+                }
+            });
+        }
+
+        #[test]
         fn accepted_prompt_keeps_the_newer_draft_while_browsing_history() {
             for echoed in [false, true] {
                 let mut app = crate::app::tests::context_inspector_test_app(false);
