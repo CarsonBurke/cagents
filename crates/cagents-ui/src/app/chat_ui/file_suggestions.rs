@@ -7,28 +7,57 @@ use std::time::{Duration, Instant};
 use tokio::process::Command;
 
 use super::completion;
+use crate::repository::{
+    MentionFilesDigest, MentionFilesRead, MentionFilesUnavailable, RepositoryRequest,
+    mention_files_failure, mention_paths,
+};
+
+/// What a device's answer means for the composer.
+fn device_result(read: MentionFilesRead) -> Result<ReadResult, ReadError> {
+    let reason = match read {
+        MentionFilesRead::Unchanged => return Ok(ReadResult::Unchanged),
+        MentionFilesRead::Listed { paths, digest } => {
+            return Ok(ReadResult::Listed(paths.into(), Some(digest)));
+        }
+        MentionFilesRead::Unavailable(MentionFilesUnavailable::NotRepository) => {
+            Failure::NotRepository
+        }
+        MentionFilesRead::Unavailable(MentionFilesUnavailable::CheckoutMissing) => {
+            Failure::CheckoutUnavailable
+        }
+        MentionFilesRead::Unavailable(MentionFilesUnavailable::TooLarge) => Failure::TooLarge,
+    };
+    Err(ReadError {
+        reason,
+        detail: format!("the device answered {reason:?}"),
+    })
+}
 
 /// Recheck on composer input so even checkouts without file watches stay
 /// current, while a burst of typing shares one listing.
 const MAX_AGE: Duration = Duration::from_secs(2);
-/// A device's listing comes over its connection with the rest of a
-/// source-control snapshot, so a device window rechecks less often.
-const DEVICE_MAX_AGE: Duration = Duration::from_secs(15);
+/// A device's listing comes over its connection, so a device window
+/// rechecks less often; an unchanged listing answers with no paths.
+const DEVICE_MAX_AGE: Duration = Duration::from_secs(10);
 const INITIAL_RETRY_DELAY: Duration = Duration::from_millis(250);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
-/// A device's read crosses its connection, which may be slow to answer.
-const DEVICE_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Past the device's own deadline for an operation, so a read that times out
+/// here has ended there too.
+const DEVICE_READ_TIMEOUT: Duration =
+    crate::control::DEVICE_OPERATION_DEADLINE.saturating_add(Duration::from_secs(10));
 
 /// The allocation identifies one read, even across leaving and returning to
-/// the same checkout while its old read is still running.
+/// the same checkout while its old read is still running. A device window's
+/// read carries the digest of the listing it holds.
 #[derive(Debug, Clone)]
-pub struct Request(Arc<PathBuf>);
+pub struct Request(Arc<PathBuf>, Option<MentionFilesDigest>);
 
 #[derive(Clone)]
 pub enum ReadResult {
     Unchanged,
-    Listed(Arc<[String]>),
+    /// The paths, and the device's digest of them in a device window.
+    Listed(Arc<[String]>, Option<MentionFilesDigest>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +67,10 @@ enum Failure {
     GitUnavailable,
     CheckoutUnavailable,
     ListingFailed,
+    /// The listing is too large to send from a device.
+    TooLarge,
+    /// The device couldn't be asked, or couldn't answer.
+    DeviceUnavailable,
 }
 
 #[derive(Debug, Clone)]
@@ -54,6 +87,8 @@ impl Failure {
             Self::GitUnavailable => "Could not start Git to list files",
             Self::CheckoutUnavailable => "Git could not open the working folder",
             Self::ListingFailed => "Git could not list files in the working folder",
+            Self::TooLarge => "This checkout has too many files to suggest from the device",
+            Self::DeviceUnavailable => "Couldn't get the file list from the device",
         }
     }
 }
@@ -63,13 +98,10 @@ impl Request {
         let mut git = Command::new("git");
         // Git enters the checkout after exec, so a stalled mount is covered
         // by the read deadline as well as a stall during the listing itself.
-        git.env("LC_ALL", "C").arg("-C").arg(&*self.0).args([
-            "ls-files",
-            "-z",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-        ]);
+        git.env("LC_ALL", "C")
+            .arg("-C")
+            .arg(&*self.0)
+            .args(crate::repository::MENTION_FILES_ARGUMENTS);
         git
     }
 
@@ -78,76 +110,43 @@ impl Request {
         previous: Option<Arc<[String]>>,
     ) -> Result<ReadResult, ReadError> {
         if crate::device::is_remote() {
-            return self.read_device(previous).await;
+            return self.read_device().await;
         }
         Self::read_with(&mut self.command(), previous).await
     }
 
     /// A device window's conversation works in a checkout on the device, so
-    /// the device's Git lists it: the same listing, from the source-control
-    /// snapshot the device's Files and Changes read.
-    async fn read_device(&self, previous: Option<Arc<[String]>>) -> Result<ReadResult, ReadError> {
-        use crate::repository::{RepositoryRequest, SnapshotOptions, SnapshotRead};
-        let worktree = (*self.0).clone();
-        let cancellation = crate::process::CancellationToken::default();
-        let reader = cancellation.clone();
+    /// the device's Git lists it. The device answers why a listing can't be
+    /// had as a value, and an idle checkout's listing as unchanged.
+    async fn read_device(&self) -> Result<ReadResult, ReadError> {
+        let request = RepositoryRequest::MentionFiles {
+            worktree: (*self.0).clone(),
+            previous: self.1,
+        };
+        // The device answers within its own operation deadline, which this
+        // outlasts, so a read is never started while another still runs.
         let read = tokio::task::spawn_blocking(move || {
             cagents_source_control::answer_repository(
-                RepositoryRequest::Snapshot {
-                    worktree,
-                    options: SnapshotOptions {
-                        untracked_changes: false,
-                        untracked_files: true,
-                    },
-                    previous: None,
-                    files: true,
-                },
-                &reader,
+                request,
+                &crate::process::CancellationToken::default(),
             )?
-            .into_snapshot()
+            .into_mention_files()
         });
-        let snapshot = match tokio::time::timeout(DEVICE_READ_TIMEOUT, read).await {
-            Err(_) => {
-                cancellation.cancel();
-                return Err(ReadError {
-                    reason: Failure::TimedOut,
-                    detail: "the device's file listing timed out".into(),
-                });
-            }
-            Ok(Err(error)) => {
-                return Err(ReadError {
-                    reason: Failure::ListingFailed,
-                    detail: error.to_string(),
-                });
-            }
-            Ok(Ok(Err(error))) => {
-                return Err(ReadError {
-                    reason: if error.contains("not a git repository") {
-                        Failure::NotRepository
-                    } else if error.starts_with("The device checkout could not be found") {
-                        Failure::CheckoutUnavailable
-                    } else {
-                        Failure::ListingFailed
-                    },
-                    detail: error,
-                });
-            }
-            Ok(Ok(Ok(SnapshotRead::Unchanged))) => return Ok(ReadResult::Unchanged),
-            Ok(Ok(Ok(SnapshotRead::Changed { snapshot, .. }))) => snapshot,
-        };
-        let mut paths: Vec<String> = snapshot
-            .files
-            .paths
-            .iter()
-            .filter_map(|path| path.as_os_str().to_str().map(str::to_owned))
-            .collect();
-        paths.sort_unstable();
-        paths.dedup();
-        Ok(if previous.as_deref() == Some(paths.as_slice()) {
-            ReadResult::Unchanged
-        } else {
-            ReadResult::Listed(paths.into())
-        })
+        match tokio::time::timeout(DEVICE_READ_TIMEOUT, read).await {
+            Err(_) => Err(ReadError {
+                reason: Failure::TimedOut,
+                detail: "the device's file listing timed out".into(),
+            }),
+            Ok(Err(error)) => Err(ReadError {
+                reason: Failure::ListingFailed,
+                detail: error.to_string(),
+            }),
+            Ok(Ok(Err(error))) => Err(ReadError {
+                reason: Failure::DeviceUnavailable,
+                detail: error,
+            }),
+            Ok(Ok(Ok(read))) => device_result(read),
+        }
     }
 
     async fn read_with(
@@ -166,25 +165,10 @@ impl Request {
             })?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            // Git also uses exit 128 for errors such as unsafe ownership,
-            // broken worktree metadata, and failure to enter the directory.
-            // Warnings, such as one about the configuration, can precede
-            // the fatal line.
-            let fatal = stderr.lines().find(|line| line.starts_with("fatal: "));
-            let reason = match fatal.unwrap_or_default() {
-                line if output.status.code() == Some(128)
-                    && (line
-                        == "fatal: not a git repository (or any of the parent directories): .git"
-                        || line.starts_with(
-                            "fatal: not a git repository (or any parent up to mount point ",
-                        )) =>
-                {
-                    Failure::NotRepository
-                }
-                line if line.starts_with("fatal: cannot change to ") => {
-                    Failure::CheckoutUnavailable
-                }
-                _ => Failure::ListingFailed,
+            let reason = match mention_files_failure(output.status.code(), &output.stderr) {
+                Some(MentionFilesUnavailable::NotRepository) => Failure::NotRepository,
+                Some(MentionFilesUnavailable::CheckoutMissing) => Failure::CheckoutUnavailable,
+                Some(MentionFilesUnavailable::TooLarge) | None => Failure::ListingFailed,
             };
             return Err(ReadError {
                 reason,
@@ -195,22 +179,12 @@ impl Request {
                 ),
             });
         }
-        // Git can list a tracked path once per index stage. Canonical order
-        // also lets a file move from untracked to tracked without replacing
-        // an otherwise identical listing and its match cache.
         tokio::task::spawn_blocking(move || {
-            let mut paths: Vec<_> = output
-                .stdout
-                .split(|byte| *byte == 0)
-                .filter(|path| !path.is_empty())
-                .filter_map(|path| std::str::from_utf8(path).ok().map(str::to_owned))
-                .collect();
-            paths.sort_unstable();
-            paths.dedup();
+            let paths = mention_paths(&output.stdout);
             if previous.as_deref() == Some(paths.as_slice()) {
                 ReadResult::Unchanged
             } else {
-                ReadResult::Listed(paths.into())
+                ReadResult::Listed(paths.into(), None)
             }
         })
         .await
@@ -237,6 +211,8 @@ struct Finished {
     refresh_at: Instant,
     next_retry_delay: Duration,
     listing: Option<Listing>,
+    /// The device's digest of [`Self::listing`], in a device window.
+    digest: Option<MentionFilesDigest>,
     failure: Option<Failure>,
 }
 
@@ -277,10 +253,11 @@ impl State {
             // More letters in the same mention cannot restart that probe. A
             // listing that timed out keeps its backoff: each new mention
             // would otherwise restart a scan that already took the deadline.
+            // Nor does it rescan a listing too large to send.
             if opened
-                && finished
-                    .failure
-                    .is_some_and(|failure| failure != Failure::TimedOut)
+                && finished.failure.is_some_and(|failure| {
+                    !matches!(failure, Failure::TimedOut | Failure::TooLarge)
+                })
             {
                 finished.next_retry_delay = INITIAL_RETRY_DELAY;
             } else if finished.failure == Some(Failure::NotRepository) || now < finished.refresh_at
@@ -288,7 +265,12 @@ impl State {
                 return None;
             }
         }
-        let request = Request(Arc::new(checkout.to_owned()));
+        let digest = self
+            .finished
+            .as_ref()
+            .filter(|finished| finished.listing.is_some())
+            .and_then(|finished| finished.digest);
+        let request = Request(Arc::new(checkout.to_owned()), digest);
         self.pending = Some(request.clone());
         Some(request)
     }
@@ -316,6 +298,7 @@ impl State {
             refresh_at: now,
             next_retry_delay: INITIAL_RETRY_DELAY,
             listing: None,
+            digest: None,
             failure: None,
         });
         finished.failure = result.as_ref().err().map(|error| error.reason);
@@ -326,6 +309,9 @@ impl State {
             } else {
                 MAX_AGE
             }
+        } else if finished.failure == Some(Failure::TooLarge) {
+            // Its size won't change with the next keystroke.
+            MAX_RETRY_DELAY
         } else {
             let delay = finished.next_retry_delay;
             finished.next_retry_delay = (delay * 2).min(MAX_RETRY_DELAY);
@@ -333,7 +319,8 @@ impl State {
         };
         finished.refresh_at = now + delay;
         match result {
-            Ok(ReadResult::Listed(paths)) => {
+            Ok(ReadResult::Listed(paths, digest)) => {
+                finished.digest = digest;
                 finished.listing = Some(Listing {
                     paths,
                     matches: RefCell::default(),
@@ -424,7 +411,7 @@ mod tests {
     }
 
     fn listed<const N: usize>(paths: [&str; N]) -> ReadResult {
-        ReadResult::Listed(Arc::new(paths.map(str::to_owned)))
+        ReadResult::Listed(Arc::new(paths.map(str::to_owned)), None)
     }
 
     fn listing_failed() -> Result<ReadResult, ReadError> {
@@ -432,6 +419,75 @@ mod tests {
             reason: Failure::ListingFailed,
             detail: "listing failed".into(),
         })
+    }
+
+    #[test]
+    fn a_devices_answer_names_its_reason_and_carries_its_digest() {
+        use crate::repository::{MentionFilesDigest, MentionFilesRead, MentionFilesUnavailable};
+        let checkout = Path::new("/device/checkout");
+        let now = Instant::now();
+        let mut state = State::default();
+        let digest = MentionFilesDigest::of(b"src/a.rs\0");
+        let request = state.begin(checkout, now, true).unwrap();
+        assert_eq!(request.1, None, "a first read has nothing to compare with");
+        let listed = device_result(MentionFilesRead::Listed {
+            paths: vec!["src/a.rs".into()],
+            digest,
+        });
+        assert!(state.finish(checkout, request, listed, now));
+        assert_eq!(rows(&state, checkout, "a"), ["src/a.rs"]);
+        let request = state.begin(checkout, now + MAX_AGE * 10, false).unwrap();
+        assert_eq!(
+            request.1,
+            Some(digest),
+            "a refresh names the listing it holds"
+        );
+        assert!(!state.finish(
+            checkout,
+            request,
+            device_result(MentionFilesRead::Unchanged),
+            now
+        ));
+        assert_eq!(rows(&state, checkout, "a"), ["src/a.rs"]);
+
+        for (reason, failure, message) in [
+            (
+                MentionFilesUnavailable::NotRepository,
+                Failure::NotRepository,
+                "File suggestions need a Git repository",
+            ),
+            (
+                MentionFilesUnavailable::CheckoutMissing,
+                Failure::CheckoutUnavailable,
+                "Git could not open the working folder",
+            ),
+            (
+                MentionFilesUnavailable::TooLarge,
+                Failure::TooLarge,
+                "This checkout has too many files to suggest from the device",
+            ),
+        ] {
+            let result = device_result(MentionFilesRead::Unavailable(reason));
+            assert!(matches!(&result, Err(error) if error.reason == failure));
+            let mut state = State::default();
+            let request = state.begin(checkout, now, true).unwrap();
+            state.finish(checkout, request, result, now);
+            assert_eq!(state.failure_message(checkout), Some(message));
+        }
+
+        // A listing too large to send isn't asked for again by each mention.
+        let mut state = State::default();
+        let request = state.begin(checkout, now, true).unwrap();
+        let too_large = device_result(MentionFilesRead::Unavailable(
+            MentionFilesUnavailable::TooLarge,
+        ));
+        state.finish(checkout, request, too_large, now);
+        assert!(
+            state
+                .begin(checkout, now + Duration::from_secs(1), true)
+                .is_none()
+        );
+        assert!(state.begin(checkout, now + MAX_RETRY_DELAY, true).is_some());
     }
 
     #[tokio::test]
@@ -466,7 +522,7 @@ mod tests {
             .expect("a new mention retries immediately");
         assert!(state.begin(checkout, completed, true).is_none());
         let result = request.read(None).await;
-        assert!(matches!(&result, Ok(ReadResult::Listed(paths)) if paths.is_empty()));
+        assert!(matches!(&result, Ok(ReadResult::Listed(paths, None)) if paths.is_empty()));
         state.finish(checkout, request, result, completed);
         assert_eq!(state.failure_message(checkout), None);
         assert!(
@@ -704,7 +760,7 @@ mod tests {
         let request = State::default()
             .begin(checkout, Instant::now(), false)
             .unwrap();
-        let ReadResult::Listed(paths) = request.read(None).await.unwrap() else {
+        let ReadResult::Listed(paths, None) = request.read(None).await.unwrap() else {
             panic!("first read lists paths")
         };
         assert_eq!(

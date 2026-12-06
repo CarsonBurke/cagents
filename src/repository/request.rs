@@ -20,6 +20,12 @@ pub enum RepositoryRequest {
         files: bool,
     },
     History(HistoryRequest),
+    /// [`RepositoryService::mention_files`]: the files a composer suggests
+    /// for an `@` mention in `worktree`, which may be a folder within one.
+    MentionFiles {
+        worktree: PathBuf,
+        previous: Option<MentionFilesDigest>,
+    },
     /// The paths one commit changed against its first parent.
     CommitFiles {
         worktree: PathBuf,
@@ -71,6 +77,7 @@ pub enum RepositoryReply {
     Mutation(MutationOutcome),
     Commit(CommitOutcome),
     Push(PushOutcome),
+    MentionFiles(MentionFilesRead),
 }
 
 impl RepositoryRequest {
@@ -78,6 +85,7 @@ impl RepositoryRequest {
     pub fn worktree(&self) -> &Path {
         match self {
             Self::Snapshot { worktree, .. }
+            | Self::MentionFiles { worktree, .. }
             | Self::CommitFiles { worktree, .. }
             | Self::BranchComparison { worktree, .. }
             | Self::Abort { worktree, .. }
@@ -99,6 +107,7 @@ impl RepositoryRequest {
         !matches!(
             self,
             Self::Snapshot { .. }
+                | Self::MentionFiles { .. }
                 | Self::History(_)
                 | Self::CommitFiles { .. }
                 | Self::BranchComparison { .. }
@@ -122,6 +131,7 @@ impl RepositoryRequest {
             | Self::Skip { worktree, .. } => worktree,
             Self::Discard(_)
             | Self::Snapshot { .. }
+            | Self::MentionFiles { .. }
             | Self::History(_)
             | Self::CommitFiles { .. }
             | Self::BranchComparison { .. }
@@ -141,6 +151,13 @@ impl RepositoryReply {
         match self {
             Self::Snapshot(read) => Ok(read),
             _ => Err(unexpected("a snapshot")),
+        }
+    }
+
+    pub fn into_mention_files(self) -> Result<MentionFilesRead, String> {
+        match self {
+            Self::MentionFiles(read) => Ok(read),
+            _ => Err(unexpected("a file listing")),
         }
     }
 

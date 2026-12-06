@@ -4703,7 +4703,7 @@ impl Runtime {
         result: Result<file_suggestions::ReadResult, file_suggestions::ReadError>,
     ) -> Option<f32> {
         let checkout = &self.session.launch.recipe.working_directory;
-        let token = if matches!(&result, Ok(file_suggestions::ReadResult::Listed(_))) {
+        let token = if matches!(&result, Ok(file_suggestions::ReadResult::Listed(..))) {
             self.completion_token().filter(|token| token.sigil == '@')
         } else {
             None

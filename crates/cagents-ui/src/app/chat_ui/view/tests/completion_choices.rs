@@ -30,7 +30,7 @@ fn fixture(text: &str, column: usize, enter_sends: bool) -> (Cagents, Target) {
     runtime.file_suggestions.finish(
         checkout,
         request,
-        Ok(ReadResult::Listed(Arc::new([FILE.to_owned()]))),
+        Ok(ReadResult::Listed(Arc::new([FILE.to_owned()]), None)),
         now,
     );
     Arc::make_mut(&mut runtime.snapshot).skills = vec![chat::Skill {
