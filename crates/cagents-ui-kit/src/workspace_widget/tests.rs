@@ -3611,11 +3611,11 @@ fn chat_selection_shortcuts_only_capture_keys_in_native_chat() {
     let shortcuts = linux_shortcuts();
     let ctrl = keyboard::Modifiers::CTRL;
     let ctrl_shift = keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT;
-    // Ctrl+A is beginning-of-line, Ctrl+M carriage return and Ctrl+O
+    // Ctrl+E is end-of-line, Ctrl+M carriage return and Ctrl+O
     // operate-and-get-next to a shell: a focused terminal must still receive
     // each.
     for (key, code, modifiers, action) in [
-        ("a", Code::KeyA, ctrl, GlobalShortcut::ChatAccount),
+        ("e", Code::KeyE, ctrl, GlobalShortcut::ChatAccount),
         ("m", Code::KeyM, ctrl, GlobalShortcut::ChatModel),
         ("o", Code::KeyO, ctrl, GlobalShortcut::ChatPermissions),
         (" ", Code::Space, ctrl_shift, GlobalShortcut::Dictate),
@@ -3646,8 +3646,14 @@ fn chat_selection_shortcuts_only_capture_keys_in_native_chat() {
             );
         }
     }
-    // The composer keeps the editing chords beside the pickers'.
-    for (key, code) in [("c", Code::KeyC), ("x", Code::KeyX), ("v", Code::KeyV)] {
+    // The composer and the transcript keep the editing chords beside the
+    // pickers', Select All among them.
+    for (key, code) in [
+        ("a", Code::KeyA),
+        ("c", Code::KeyC),
+        ("x", Code::KeyX),
+        ("v", Code::KeyV),
+    ] {
         assert_eq!(
             global_shortcut(
                 &key_press(key, code, ctrl, false),
@@ -3658,17 +3664,12 @@ fn chat_selection_shortcuts_only_capture_keys_in_native_chat() {
             "Ctrl+{key} was taken from the composer"
         );
     }
-    // The account picker's Ctrl+A is also Select All: the pane's content
-    // sees it first, and the picker opens only when nothing there took it.
-    let select_all = key_press("a", Code::KeyA, ctrl, false);
-    assert!(deferred_shortcut_taken(
-        &select_all,
-        true,
-        FocusedPane::Chat
-    ));
+    // The account picker's Ctrl+E is the workspace's own in a chat: the
+    // workspace takes it before the pane's content, so the picker opens even
+    // from a message being written.
     assert!(!deferred_shortcut_taken(
-        &select_all,
-        false,
+        &key_press("e", Code::KeyE, ctrl, false),
+        true,
         FocusedPane::Chat
     ));
     let customized = KeyboardShortcuts {
@@ -4099,6 +4100,9 @@ fn a_panes_editor_takes_undo_and_redo_before_the_workspace_reopens_a_pane() {
             false,
         ),
         (chord("x", Code::KeyX, control), false),
+        // Select All stays the editor's even if the user binds it.
+        (chord("a", Code::KeyA, control), true),
+        (chord("e", Code::KeyE, control), false),
     ] {
         assert_eq!(
             deferred_shortcut_taken(&event, true, FocusedPane::Chat),
