@@ -1388,9 +1388,15 @@ while [ "$#" -gt 0 ]; do
                 printf '%s\n' 'fixture harness refused to stop the session' >&2
                 exit 1
             fi
-            rm -f "$sessions/$session"
             if [ "${{FAKE_HARNESS_STOP:-}}" = runtime-left ]; then
+                read -r state runtime <"$sessions/$session"
+                printf 'dead %s\n' "$runtime" >"$sessions/$session"
                 printf '%s\n' 'fixture harness left the runtime behind' >&2
+                exit 1
+            fi
+            rm -f "$sessions/$session"
+            if [ "${{FAKE_HARNESS_STOP:-}}" = record-unreadable ]; then
+                printf '%s\n' 'fixture harness cannot read the session record' >&2
                 exit 1
             fi
             exit 0 ;;
@@ -1630,6 +1636,16 @@ exit 1
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("stopped instance cleanup", result.stdout)
         self.assert_stopped(runtime, process)
+
+    def test_a_missing_session_listing_does_not_prove_a_failed_stop(self):
+        runtime, process = self.session("unverified", state="live")
+        result = self.run_runner("--browserless", "--instance", "unverified", "--fresh-daemon", "--keep",
+                                 FAKE_HARNESS_STOP="record-unreadable")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("fixture harness cannot read the session record", result.stderr)
+        self.assertTrue(runtime.is_dir())
+        self.assertIsNone(process.poll())
+        self.assertNotIn("start --backend", self.harness_calls.read_text())
 
     def test_only_a_private_session_runtime_is_stopped_or_swept(self):
         shared = self.root / "shared-runtime"

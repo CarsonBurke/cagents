@@ -1369,17 +1369,15 @@ stop_instance_session() {
             done
         fi
     fi
-    # The harness can stop the session and fail while removing its runtime.
-    # Only sweep after a confirmed stop, so a refusal cannot tear down a
-    # live session or let --fresh-daemon start a replacement.
+    # A failed runtime cleanup leaves a dead record that we can sweep.
+    # The harness skips unreadable records, so a missing row proves nothing.
     if ! harness_output=$(niri-harness --session "$harness_session" stop 2>&1 >/dev/null); then
-        case $(session_state "$harness_session") in
-            '' | dead) ;;
-            *)
-                [ -z "$harness_output" ] || printf '%s\n' "$harness_output" >&2
-                printf '%s\n' "could not confirm that instance $instance stopped" >&2
-                return 1 ;;
-        esac
+        if [ "$(session_state "$harness_session")" != dead ] ||
+            [ "$(session_runtime "$harness_session")" != "$runtime" ]; then
+            [ -z "$harness_output" ] || printf '%s\n' "$harness_output" >&2
+            printf '%s\n' "could not confirm that instance $instance stopped" >&2
+            return 1
+        fi
     fi
     sweep_instance_runtime "$instance" "$runtime"
     if [ -n "$harness_output" ] && [ -e "$runtime" ]; then
