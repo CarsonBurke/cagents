@@ -197,15 +197,12 @@ fn fixture_scratch_is_retired_only_after_a_settled_pass() {
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(
-            output.status.success(),
-            outcome == "pass",
-            "{stdout}\n{stderr}"
-        );
-        let processes = stderr
-            .lines()
-            .find_map(|line| line.strip_prefix("fixture scratch owners: "))
-            .expect("the exact worker reported its two fixture descendants")
+        let transcript = format!("{stdout}\n{stderr}");
+        assert_eq!(output.status.success(), outcome == "pass", "{transcript}");
+        let processes = transcript
+            .split_once("fixture scratch owners: ")
+            .and_then(|(_, report)| report.lines().next())
+            .unwrap_or_else(|| panic!("missing fixture descendant report\n{transcript}"))
             .split_whitespace()
             .map(|pid| pid.parse().unwrap())
             .collect::<Vec<_>>();
@@ -223,7 +220,7 @@ fn fixture_scratch_is_retired_only_after_a_settled_pass() {
                 };
                 assert!(entry.path().join("provider").is_file());
                 assert!(entry.path().join("grandchild").is_file());
-                assert!(stderr.contains("intentional fixture scratch failure"));
+                assert!(transcript.contains("intentional fixture scratch failure"));
             }
         }
     }
