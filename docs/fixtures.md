@@ -479,6 +479,14 @@ a cut link does once SSH notices, and refuses new ones while it exists.
 `freeze` instead stops open connections carrying anything either way until it
 is removed, as a link that silently drops packets would.
 
+To drop a file-save reply after the write reaches disk, create
+`devices/fixture-device/drop-after-published-file` before opening the
+device. Write the file's path relative to that device on the first line
+and the exact new content on the following bytes. Start with different
+file contents and use distinctive new text. The fixture drops the reply
+once it has seen those bytes in a request and on disk, then removes the
+marker so the editor can reconnect and read the file.
+
 Processes the device starts carry `CAGENTS_FIXTURE_DEVICE_OF`, so `stop`
 reaps its daemon with the session's.
 
