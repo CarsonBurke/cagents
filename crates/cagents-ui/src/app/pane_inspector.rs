@@ -2416,6 +2416,8 @@ mod tests {
             .iter()
             .filter(|(id, bounds)| {
                 id.as_ref() != Some(&app.pane_inspector_toggle_id(card))
+                    // The resize handle runs down the card's leading edge.
+                    && bounds.width > crate::splitter::WIDTH
                     && bounds.x >= panel.x
                     && bounds.y < toggle.y + toggle.height
                     && toggle.y < bounds.y + bounds.height
@@ -2449,19 +2451,20 @@ mod tests {
         let choices = app.saved_inspector_choices();
         assert!(mounted_rail(&app, card, wide).is_none(), "docked");
 
-        // Too narrow to dock: the rail runs down the pane's right edge, in
-        // place of the floating toggle.
+        // Too narrow to dock: the rail floats in the pane's top-right
+        // corner, a narrow card where the floating toggle would be.
         resize(&mut app, narrow);
         assert!(app.pane_inspectors.is_railed(card));
         let rail = mounted_rail(&app, card, narrow).expect("the rail is drawn");
         assert!(
-            (narrow.width - (rail.x + rail.width)) <= space::XXS + 0.5,
+            (narrow.width - (rail.x + rail.width))
+                <= app.card_trailing_gap(card) + CARD_PADDING + 0.5,
             "at the pane's right edge: {rail:?}"
         );
         assert!(rail.width <= inspector_rail::RAIL_WIDTH, "{rail:?}");
         assert!(
-            rail.height > narrow.height / 2.0,
-            "the pane's height: {rail:?}"
+            (rail.y - TOGGLE_INSET).abs() <= 0.5 && rail.height < narrow.height / 4.0,
+            "as tall as its marks, level with the toggle: {rail:?}"
         );
         assert!(mounted_toggle(&app, card, narrow).is_none());
         assert_eq!(app.pane_inspector_layout(card), None);
