@@ -1525,9 +1525,7 @@ fn hosted_native_provider(
             record.session.id != terminal
                 && record.session.terminal.is_none()
                 && record.session.proof.as_ref() == Some(state.proof())
-                && record.handle.actor_identity().is_some()
-                && record.handle.owns_work()
-                && record.handle.provider_process().as_ref() == Some(&provider)
+                && record.handle.hosts_live_native_provider(&provider)
         })
 }
 
