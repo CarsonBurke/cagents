@@ -720,7 +720,7 @@ impl Omp {
         let refused = interactive.is_some_and(|prompt| !prompt.acknowledged);
         if refused {
             let message = crate::chat::failure::OMP_PROMPT_REFUSED;
-            let reason = reason.trim();
+            let reason = reason[..reason.floor_char_boundary(MAX_DIAGNOSTIC_BYTES)].trim();
             step.prompt_acknowledgement = Some(PromptAcknowledgement::Settled {
                 request: request.into(),
                 result: Err(if reason.is_empty() {

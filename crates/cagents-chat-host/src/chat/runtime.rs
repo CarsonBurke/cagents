@@ -5607,6 +5607,7 @@ impl Actor {
             detached_turn_content: None,
             execution_without_usage: None,
             execution_capture: None,
+            prompt_acknowledgement: None,
         } = step
         else {
             return Err("Unexpected provider effects in an ACP queued turn".into());
