@@ -7032,6 +7032,10 @@ impl Cagents {
             worktree: view.repository.clone(),
         });
         runtime.set_standalone(true);
+        // A device window reviews with the device's gh and Git, in the
+        // device's checkout; this computer's would see neither.
+        let executor = cagents_source_control::window_executor(&view.repository);
+        runtime.set_git(RepositoryService::shared("git", executor.clone()));
         runtime.set_editor_font(
             cagents_ui_terminal::monospace_font(self.settings.editor_font_family()),
             self.settings.editor_font_size(),
@@ -7045,8 +7049,8 @@ impl Cagents {
         drop(runtime.set_diff_hide_unchanged(self.settings.diff_hide_unchanged));
         let mut review =
             pull_request_review::State::new(
-                Arc::new(GitHubService::system("gh")),
-                RepositoryService::system("git"),
+                Arc::new(GitHubService::shared("gh", executor.clone())),
+                RepositoryService::shared("git", executor),
             )
             .with_cache(self.session.as_ref().map(|session| {
                 session.operation_store() as Arc<dyn pull_request_review::cache::Store>
@@ -7335,7 +7339,10 @@ impl Cagents {
             }
         }));
         pull_request_review::prune_fetched_refs(
-            RepositoryService::system("git"),
+            RepositoryService::shared(
+                "git",
+                cagents_source_control::window_executor(&project.repository),
+            ),
             project.repository.clone(),
             retain,
             CancellationToken::new(),
@@ -7827,15 +7834,6 @@ impl Cagents {
         card: CardId,
         view: crate::model::PullRequestView,
     ) -> Task<Message> {
-        if crate::device::is_remote() {
-            self.cards.insert(
-                card,
-                CardRuntime::Failed(
-                    "Pull request viewing is unavailable on remote devices.".into(),
-                ),
-            );
-            return Task::none();
-        }
         let pane = self.pull_request_pane(&view);
         self.cards
             .insert(card, CardRuntime::PullRequests(Box::new(pane)));
@@ -18584,6 +18582,12 @@ impl Cagents {
                 Message::PreviewLocalFile(_) => {
                     return ControlFlow::Break(self.update_device(device_ui::Action::Open));
                 }
+                // A pull request's files are read with the device's Git.
+                Message::Repository(action)
+                    if matches!(
+                        self.cards.get(&action.card()),
+                        Some(CardRuntime::PullRequests(_))
+                    ) => {}
                 Message::Repository(_) | Message::ProjectUi(_) | Message::SubmitWorktree => {
                     self.status = Some(TransientNotice::warning(
                         "Use Device files for remote files and Git operations",

@@ -59,6 +59,19 @@ impl Cagents {
         project: ProjectId,
         target: pull_request_review::CheckoutTarget,
     ) -> Task<Message> {
+        if let Some(device) = crate::device::selected() {
+            // Checking out records the worktree in a journal on this
+            // computer and works the checkout's files here, so it can't yet
+            // be done on a device: say where it can be instead.
+            if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) {
+                pane.review
+                    .report_checkout_error(device_checkout_unavailable(
+                        &device.name,
+                        target.number,
+                    ));
+            }
+            return Task::none();
+        }
         let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card) else {
             return Task::none();
         };
@@ -193,6 +206,15 @@ impl Cagents {
             }
         }
     }
+}
+
+/// Why a device window's review can't check its pull request out, and how to
+/// on the device itself.
+pub(super) fn device_checkout_unavailable(device: &str, number: u64) -> String {
+    format!(
+        "A device window can't check a pull request out into a worktree yet. \
+         To work on #{number}, run \"gh pr checkout {number}\" in a terminal on {device}."
+    )
 }
 
 #[cfg(test)]

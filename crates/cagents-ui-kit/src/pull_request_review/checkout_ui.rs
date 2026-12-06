@@ -572,7 +572,7 @@ pub(crate) mod tests {
         assert_eq!(plan.disposition(), PrCheckoutDisposition::RepairTracking);
         let mut state = State::new(
             Arc::new(crate::github::GitHubService::system("gh")),
-            RepositoryService::system("git"),
+            RepositoryService::shared("git", Arc::new(crate::repository::SystemProcessExecutor)),
         );
         state.target = Some(ReviewTarget {
             repository: fixture.key.clone(),
@@ -785,7 +785,7 @@ pub(crate) mod tests {
         })).unwrap();
         let mut state = State::new(
             Arc::new(crate::github::GitHubService::system("gh")),
-            RepositoryService::system("git"),
+            RepositoryService::shared("git", Arc::new(crate::repository::SystemProcessExecutor)),
         );
         state.target = Some(ReviewTarget {
             repository: key,
@@ -922,7 +922,7 @@ pub(crate) mod tests {
     fn stale_checkout_receipts_and_cancel_requests_do_not_retire_an_accepted_new_operation() {
         let mut state = State::new(
             Arc::new(crate::github::GitHubService::system("gh")),
-            RepositoryService::system("git"),
+            RepositoryService::shared("git", Arc::new(crate::repository::SystemProcessExecutor)),
         );
         let ticket = state.fixture_existing_checkout_pending();
         let generation = state.generation;

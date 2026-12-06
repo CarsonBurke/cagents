@@ -1757,6 +1757,13 @@ impl GitHubService<SystemProcessExecutor> {
     }
 }
 
+impl GitHubService<crate::process::SharedProcessExecutor> {
+    /// gh run by an executor chosen at run time, such as a device's.
+    pub fn shared(gh: impl Into<PathBuf>, executor: crate::process::SharedProcessExecutor) -> Self {
+        Self::new(gh, Arc::new(executor))
+    }
+}
+
 impl<E: ProcessExecutor> GitHubService<E> {
     pub fn new(gh: impl Into<PathBuf>, executor: Arc<E>) -> Self {
         Self {
@@ -2582,7 +2589,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
         }
     }
 
-    fn gh_command<I, S>(&self, arguments: I) -> CommandSpec
+    pub(crate) fn gh_command<I, S>(&self, arguments: I) -> CommandSpec
     where
         I: IntoIterator<Item = S>,
         S: Into<OsString>,

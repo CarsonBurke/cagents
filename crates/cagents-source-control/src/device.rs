@@ -117,7 +117,14 @@ struct DeadlineExecutor {
     deadline: std::time::Instant,
     /// The longest any one command may run.
     per_command: std::time::Duration,
+    /// The most a command may print, so its output fits in the answer.
+    stdout_limit: Option<usize>,
 }
+
+/// The most a window's command may print on the device. As base64, with its
+/// error output, it stays inside one IPC frame; more fails as too much
+/// output, which a diff shows as a side too large to compare.
+const MAX_COMMAND_STDOUT_BYTES: usize = 4 * 1024 * 1024;
 
 impl DeadlineExecutor {
     /// The limits for `request`, when it waits on the network. Each fits
@@ -131,11 +138,16 @@ impl DeadlineExecutor {
             RepositoryRequest::GitHub { .. } | RepositoryRequest::CreatePullRequest { .. } => {
                 (Duration::from_secs(90), Duration::from_secs(60))
             }
+            RepositoryRequest::Command { .. } => {
+                (Duration::from_secs(100), Duration::from_secs(100))
+            }
             _ => return None,
         };
         Some(Self {
             deadline: std::time::Instant::now() + budget,
             per_command,
+            stdout_limit: matches!(request, RepositoryRequest::Command { .. })
+                .then_some(MAX_COMMAND_STDOUT_BYTES),
         })
     }
 }
@@ -159,9 +171,13 @@ impl cagents::process::ProcessExecutor for DeadlineExecutor {
             ));
         }
         let limit = remaining.min(self.per_command);
-        let command = command
+        let mut command = command
             .clone()
             .timeout(command.timeout.map_or(limit, |timeout| timeout.min(limit)));
+        if let Some(stdout_limit) = self.stdout_limit {
+            command.stdout_limit = command.stdout_limit.min(stdout_limit);
+            command.stderr_limit = command.stderr_limit.min(stdout_limit / 4);
+        }
         SystemProcessExecutor.execute(&command, cancellation)
     }
 }

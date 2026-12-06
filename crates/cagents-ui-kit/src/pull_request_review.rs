@@ -43,6 +43,10 @@ use crate::{
 
 type ActionTask = iced::Task<Action>;
 
+/// The Git a review reads and fetches with: this computer's, or a device
+/// window's device's, as [`cagents_source_control::window_executor`] picks.
+pub type ReviewGit = RepositoryService<crate::repository::SharedProcessExecutor>;
+
 /// The dismissal and the committing action of a question a pane asks. One
 /// pane asks one question at a time in each place, and every pane has its
 /// own, so focusing one never reaches another pane's.
@@ -574,7 +578,7 @@ pub struct State {
     cache_loading: bool,
     cached_viewer: Option<String>,
     restore_selection: Option<RepoPath>,
-    git: RepositoryService,
+    git: ReviewGit,
     /// Set by shells that list through this state rather than their own.
     source: Option<ReviewSource>,
     list: ListState,
@@ -797,7 +801,7 @@ impl State {
         )
     }
 
-    pub fn new(api: Arc<dyn GitHubReviewApi>, git: RepositoryService) -> Self {
+    pub fn new(api: Arc<dyn GitHubReviewApi>, git: ReviewGit) -> Self {
         Self {
             unavailable_reason: None,
             discussion: discussion_ui::DiscussionState::default(),
@@ -3520,7 +3524,7 @@ fn viewed_outcome(
 /// requests itself calls this when its listing lands; a state with a source
 /// does so on its own.
 pub fn prune_fetched_refs(
-    git: RepositoryService,
+    git: ReviewGit,
     worktree: PathBuf,
     retain: Vec<u64>,
     cancellation: CancellationToken,
@@ -4058,7 +4062,10 @@ pub mod test_support {
 
     pub fn state() -> (State, Arc<ScriptedApi>) {
         let api = Arc::new(ScriptedApi::new());
-        let state = State::new(api.clone(), RepositoryService::system("git"));
+        let state = State::new(
+            api.clone(),
+            RepositoryService::shared("git", Arc::new(crate::repository::SystemProcessExecutor)),
+        );
         (state, api)
     }
 
@@ -4329,7 +4336,10 @@ pub(crate) mod tests {
             "gh",
             Arc::new(NeverExecute),
         ));
-        let mut state = State::new(api, RepositoryService::system("git"));
+        let mut state = State::new(
+            api,
+            RepositoryService::shared("git", Arc::new(crate::repository::SystemProcessExecutor)),
+        );
         let mut target = target(1);
         target.repository = GitHubRepoKey::new(host, None, "o", "r").unwrap();
         assert!(crate::github::polling::ready(host, false));

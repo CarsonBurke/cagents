@@ -1245,6 +1245,30 @@ pub fn load_repository_diff(
     font: cosmic::iced::Font,
     cancellation: &CancellationToken,
 ) -> RenderedDiff {
+    load_repository_diff_with(
+        &RepositoryService::system("git"),
+        worktree,
+        relative_path,
+        basis,
+        previous_path,
+        theme,
+        font,
+        cancellation,
+    )
+}
+
+/// [`load_repository_diff`] with `git`'s executor, such as a device's.
+#[allow(clippy::too_many_arguments)]
+pub fn load_repository_diff_with<E: crate::repository::ProcessExecutor>(
+    git: &RepositoryService<E>,
+    worktree: &Path,
+    relative_path: &Path,
+    basis: &DiffBasis,
+    previous_path: Option<&Path>,
+    theme: crate::settings::EditorSyntaxTheme,
+    font: cosmic::iced::Font,
+    cancellation: &CancellationToken,
+) -> RenderedDiff {
     // `RepoPath` *is* the path validation: it rejects an absolute path, `.`,
     // `..`, an empty component and an interior NUL, which is what makes the
     // pathspec safe to hand to Git.
@@ -1262,7 +1286,7 @@ pub fn load_repository_diff(
         path,
         old_path,
     };
-    match RepositoryService::system("git").diff(&request, cancellation) {
+    match git.diff(&request, cancellation) {
         Ok(content) => {
             RenderedDiff::from_content(content, relative_path, theme, font, cancellation)
         }

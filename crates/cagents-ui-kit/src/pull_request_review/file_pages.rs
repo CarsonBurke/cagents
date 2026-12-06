@@ -566,7 +566,10 @@ mod tests {
             later_reads: AtomicUsize::new(0),
         });
         let api = Arc::new(crate::github::GitHubService::new("gh", remote.clone()));
-        let mut state = State::new(api, RepositoryService::system("git"));
+        let mut state = State::new(
+            api,
+            RepositoryService::shared("git", Arc::new(crate::repository::SystemProcessExecutor)),
+        );
         let mut target = target(1);
         target.repository =
             GitHubRepoKey::new("viewed-refresh-test.invalid", None, "o", "r").unwrap();

@@ -145,6 +145,19 @@ fn run<E: ProcessExecutor>(
                     .map_err(|error| error.to_string()),
             )
         }
+        // A refusal is the command's failure to start, so the window's
+        // service reports it as it would a gh or Git that isn't there.
+        RepositoryRequest::Command { worktree, command } => {
+            RepositoryReply::Command(match command.authorize(&worktree) {
+                Ok(spec) => service.executor().execute(&spec, cancellation),
+                Err(refusal) => Err(cagents::process::process_failure(
+                    &cagents::process::CommandSpec::new(command.program.executable()),
+                    cagents::process::ProcessFailureKind::Spawn,
+                    &refusal,
+                    false,
+                )),
+            })
+        }
     })
 }
 
@@ -206,6 +219,138 @@ pub fn answer_repository(
             .map_err(|error| format!("The device's answer could not be read: {error}")),
         _ => Err("Unexpected device response".into()),
     }
+}
+
+/// gh and Git for a window's review of a pull request in `worktree`: this
+/// computer's, or in a device window the device's, through
+/// [`DeviceProcessExecutor`].
+#[cfg(feature = "ui")]
+pub fn window_executor(worktree: &std::path::Path) -> cagents::process::SharedProcessExecutor {
+    if cagents::device::is_remote() {
+        std::sync::Arc::new(DeviceProcessExecutor::new(worktree.to_path_buf()))
+    } else {
+        std::sync::Arc::new(cagents::process::SystemProcessExecutor)
+    }
+}
+
+/// Runs a window's gh and Git commands on its device, in one checkout, as
+/// [`RepositoryRequest::Command`]s the device's daemon allows or refuses.
+/// A command it is waiting on runs to its end on the device; cancelling
+/// stops only one not yet sent.
+#[cfg(feature = "ui")]
+#[derive(Debug, Clone)]
+pub struct DeviceProcessExecutor {
+    worktree: std::path::PathBuf,
+}
+
+#[cfg(feature = "ui")]
+impl DeviceProcessExecutor {
+    pub fn new(worktree: std::path::PathBuf) -> Self {
+        Self { worktree }
+    }
+
+    /// The request that asks the device to run `spec`.
+    pub fn request(
+        &self,
+        spec: &cagents::process::CommandSpec,
+    ) -> Result<RepositoryRequest, String> {
+        Ok(RepositoryRequest::Command {
+            worktree: self.worktree.clone(),
+            command: cagents::repository::DeviceCommand::from_spec(spec)?,
+        })
+    }
+}
+
+/// What a window says when its device's daemon predates running a review's
+/// commands, for a device named `device`.
+#[cfg(feature = "ui")]
+pub fn review_outdated(device: Option<&str>) -> String {
+    match device {
+        Some(device) => {
+            format!("{device} has an older cagents. Update {device} to review pull requests here.")
+        }
+        None => "This device has an older cagents. Update it to review pull requests here.".into(),
+    }
+}
+
+/// The device's answer to a command, or the failure that stands for it. A
+/// device that couldn't read the request is too old to run it, so it never
+/// started; any other unanswered request may have run, as a mutation's
+/// outcome is then unknown.
+#[cfg(feature = "ui")]
+fn device_command_outcome(
+    spec: &cagents::process::CommandSpec,
+    answer: Result<RepositoryReply, String>,
+    device: Option<&str>,
+) -> Result<cagents::process::ProcessOutput, cagents::process::ProcessFailure> {
+    use cagents::process::{ProcessFailureKind, process_failure};
+    match answer.and_then(RepositoryReply::into_command) {
+        Ok(result) => result,
+        Err(error) if predates_request(&error) => Err(process_failure(
+            spec,
+            ProcessFailureKind::Spawn,
+            &review_outdated(device),
+            false,
+        )),
+        Err(error) => Err(process_failure(spec, ProcessFailureKind::Io, &error, true)),
+    }
+}
+
+#[cfg(feature = "ui")]
+impl ProcessExecutor for DeviceProcessExecutor {
+    fn execute(
+        &self,
+        spec: &cagents::process::CommandSpec,
+        cancellation: &CancellationToken,
+    ) -> Result<cagents::process::ProcessOutput, cagents::process::ProcessFailure> {
+        use cagents::process::{ProcessFailureKind, process_failure};
+        if cancellation.is_cancelled() {
+            return Err(process_failure(
+                spec,
+                ProcessFailureKind::Cancelled,
+                "operation was cancelled before launch",
+                false,
+            ));
+        }
+        let request = self
+            .request(spec)
+            .map_err(|refusal| process_failure(spec, ProcessFailureKind::Spawn, &refusal, false))?;
+        device_command_outcome(
+            spec,
+            answer_repository(request, cancellation),
+            cagents::device::selected().map(|device| device.name.as_str()),
+        )
+    }
+}
+
+/// A device too old to run a review's commands says to update it, and
+/// neither is mistaken for one whose command failed.
+#[cfg(all(test, feature = "ui"))]
+#[test]
+fn an_older_device_says_to_update_it_to_review() {
+    use cagents::process::{CommandSpec, ProcessFailureKind};
+
+    let spec = CommandSpec::new("gh").args(["api", "graphql"]);
+    let outdated = device_command_outcome(
+        &spec,
+        Err(format!("{UNREADABLE_REQUEST}: unknown variant `Command`")),
+        Some("studio"),
+    )
+    .unwrap_err();
+    assert_eq!(outdated.kind, ProcessFailureKind::Spawn);
+    assert!(!outdated.started);
+    assert_eq!(
+        outdated.message,
+        "studio has an older cagents. Update studio to review pull requests here."
+    );
+    let lost = device_command_outcome(&spec, Err("The device stopped answering".into()), None)
+        .unwrap_err();
+    assert_eq!(lost.kind, ProcessFailureKind::Io);
+    assert!(lost.started, "a lost answer may have run");
+    let refused = DeviceProcessExecutor::new("/srv/demo".into())
+        .request(&CommandSpec::new("sh").arg("-c"))
+        .unwrap_err();
+    assert!(refused.contains("only gh and Git"), "{refused}");
 }
 
 cagents::test_binary_setup!();
