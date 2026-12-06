@@ -35,12 +35,6 @@ pub(super) enum SidebarRoute {
         project_id: ProjectId,
         from: Option<crate::model::WorktreeId>,
     },
-    /// The device's Changes or Files panel stands in for the source control
-    /// and file lists, which read this computer's checkout.
-    DeviceTool(Panel),
-    /// The device's files, open at this folder, stand in for revealing a
-    /// file in this computer's file manager.
-    DeviceFolder(PathBuf),
     /// A checkout's pull request opens on its forge, or one is created by
     /// the device's gh.
     PullRequest {
@@ -224,25 +218,17 @@ pub(super) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRoute> {
         | SidebarAction::RetryWorktreeOperation(_) => SidebarRoute::Unavailable(
             "A device's worktrees are managed in Device worktrees, in the device menu.",
         ),
-        // Revealing shows the folder holding the item, as a file manager does.
-        SidebarAction::FileCommand {
-            key,
-            path,
-            command: crate::sidebar::FileCommand::RevealInFileManager,
-        } => {
-            let mut folder = key.canonical_path.join(path.as_path());
-            folder.pop();
-            SidebarRoute::DeviceFolder(folder)
-        }
-        // Copying a path writes the device's path to the clipboard, and
-        // renaming and duplicating are never offered.
-        SidebarAction::FileCommand { .. } => return None,
-        SidebarAction::OpenFileInEditor { .. }
+        // Files lists the device's checkout as Changes does, and its rows
+        // open in the device's file viewer and browser.
+        SidebarAction::FileCommand { .. }
         | SidebarAction::ToggleFilesFilter { .. }
         | SidebarAction::FilesPage { .. }
         | SidebarAction::FilesQueryChanged { .. }
         | SidebarAction::ToggleDirectory { .. }
-        | SidebarAction::OpenFile { .. } => SidebarRoute::DeviceTool(Panel::Files),
+        | SidebarAction::OpenFile { .. } => return None,
+        SidebarAction::OpenFileInEditor { .. } => SidebarRoute::Unavailable(
+            "External editors open files on this computer. Open the file from Files to edit it on the device.",
+        ),
     })
 }
 
@@ -1639,11 +1625,6 @@ impl Cagents {
                     recreates: None,
                 })
             }
-            SidebarRoute::DeviceFolder(path) => self.browse_device_folder(path),
-            SidebarRoute::DeviceTool(panel) => self.update_device(Action::OpenIn {
-                path: self.active_workspace.clone(),
-                panel,
-            }),
             SidebarRoute::PullRequest {
                 project_id,
                 worktree_id,
@@ -2714,6 +2695,8 @@ impl Cagents {
                 operation: GitOperation::CreateWorktreeFromBranch { .. },
                 ..
             } => crate::device_service::request_for_reader,
+            // Read as the Files panel reads a folder, a page at a time.
+            Operation::List { .. } => source_control_ui::device_folder_reply,
             _ => crate::device_service::request,
         };
         let load = Task::perform(
@@ -3221,7 +3204,13 @@ impl Cagents {
                         .class(crate::ui_controls::control_style(selected, None))
                         .padding([6.0, space::S])
                         .width(Length::Fill)
-                        .on_press_maybe((!state.busy && !entry.symlink).then_some(action(value)))
+                        // A link to a folder opens the folder it names. A
+                        // linked file stays unread: the device reads files
+                        // only beneath the folder shown.
+                        .on_press_maybe(
+                            (!state.busy && (entry.directory || !entry.symlink))
+                                .then_some(action(value)),
+                        )
                         .into()
                     })
                     .collect();
@@ -4266,6 +4255,293 @@ mod tests {
         );
     }
 
+    /// A device window's Files lists the device's checkout with its Git
+    /// status, keeps it current on the device timer, and opens its rows on
+    /// the device rather than on this computer.
+    #[test]
+    fn a_device_windows_files_lists_the_checkout_and_opens_rows_on_the_device() {
+        use super::super::context_sections::{Action as ContextAction, WorkspaceView};
+        use crate::repository::{ChangeArea, ChangeKind, ChangedPath, RepoPath, WorkingFiles};
+
+        const CHILD: &str = "CAGENTS_TEST_DEVICE_FILES";
+        const TEST: &str = "app::device_ui::tests::a_device_windows_files_lists_the_checkout_and_opens_rows_on_the_device";
+        if std::env::var_os(CHILD).is_none() {
+            let root = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD, "1")
+                .env("XDG_CONFIG_HOME", root.path().join("config"))
+                .env("XDG_DATA_HOME", root.path().join("data"))
+                .env("XDG_STATE_HOME", root.path().join("state"))
+                .env("XDG_CACHE_HOME", root.path().join("cache"))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        crate::device::save(crate::device::Device {
+            name: "files-test".into(),
+            host: "fixture-device".into(),
+            executable: "cagents".into(),
+        })
+        .unwrap();
+        crate::device::select(Some("files-test")).unwrap();
+
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().unwrap();
+        app.sidebar_model = sidebar::test_support::panel_model();
+        app.sidebar_model.device = Some("files-test".into());
+        app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
+        app.open_pane_inspector_now(card);
+        let generation = app.refresh_ui.source_generation;
+        drop(app.handle_context_section(ContextAction::Show(WorkspaceView::Files)));
+        assert_eq!(app.workspace_view_shown(), Some(WorkspaceView::Files));
+        assert_eq!(
+            app.refresh_ui.source_generation,
+            generation.wrapping_add(1),
+            "showing Files asks the device for its checkout"
+        );
+        let key = app
+            .sidebar_model
+            .source_control
+            .as_ref()
+            .unwrap()
+            .key
+            .clone();
+        let path = |path: &str| RepoPath::parse(path).unwrap();
+        let snapshot = RepositorySnapshot {
+            status: StatusSnapshot {
+                entries: vec![ChangedPath {
+                    path: path("src/main.rs"),
+                    old_path: None,
+                    area: ChangeArea::Unstaged,
+                    kind: ChangeKind::Modified,
+                    conflict: None,
+                    submodule: false,
+                    added_lines: None,
+                    removed_lines: None,
+                    index_oid: None,
+                }],
+                ..StatusSnapshot::default()
+            },
+            files: WorkingFiles {
+                paths: vec![path("README.md"), path("src/main.rs")],
+                tracked_count: 2,
+                ..WorkingFiles::default()
+            },
+            remotes: Vec::new(),
+            local_refs: Vec::new(),
+            remote_refs: Vec::new(),
+            remote_heads: Vec::new(),
+            operation: None,
+        };
+        let read = source_control_ui::source_control_read(
+            key.clone(),
+            None,
+            snapshot,
+            Some(crate::repository::SnapshotDigest::fixture(1)),
+            FileTree::Built,
+        );
+        let request = app.refresh_ui.source_generation;
+        drop(app.source_control_loaded(key.clone(), request, Ok(read)));
+        let source = app.sidebar_model.source_control.as_ref().unwrap();
+        assert!(source.files_built());
+        assert!(
+            source
+                .files
+                .iter()
+                .any(|row| row.path == path("src/main.rs")),
+            "the device's files are listed"
+        );
+        assert!(
+            app.refresh_ui.source_reload.due().is_some(),
+            "with no watcher on the device, shown Files are read again on a timer"
+        );
+
+        // A file opens in the device's file viewer, at the device's path.
+        drop(app.update(Message::Sidebar(SidebarAction::OpenFile {
+            key: key.clone(),
+            path: path("src/main.rs"),
+        })));
+        assert!(app.device_ui.open);
+        assert_eq!(app.device_ui.panel, Panel::Files);
+        assert_eq!(
+            app.device_ui.linked_file.as_deref(),
+            Some(Path::new("main.rs"))
+        );
+        assert_eq!(
+            PathBuf::from(&app.device_ui.path),
+            key.canonical_path.join("src")
+        );
+        // The listing it asked for lands before the next row is pressed;
+        // the dialog is modal until it closes.
+        let settle = |app: &mut Cagents| {
+            app.device_ui.busy = false;
+            app.device_ui.pending = None;
+            app.device_ui.open = false;
+        };
+        settle(&mut app);
+        app.device_ui.linked_file = None;
+
+        // This computer's file manager can't reach it; the device's browser
+        // shows the file's folder, or the folder itself.
+        for (row, folder) in [("src/main.rs", "src"), ("src", "src"), ("README.md", "")] {
+            settle(&mut app);
+            app.device_ui.path.clear();
+            drop(app.update(Message::Sidebar(SidebarAction::FileCommand {
+                key: key.clone(),
+                path: path(row),
+                command: sidebar::FileCommand::RevealInFileManager,
+            })));
+            assert!(app.device_ui.open, "{row}");
+            assert_eq!(app.device_ui.panel, Panel::Files);
+            assert_eq!(
+                PathBuf::from(&app.device_ui.path),
+                key.canonical_path.join(folder),
+                "{row}"
+            );
+        }
+        settle(&mut app);
+
+        // An external editor would open this computer's path.
+        app.status = None;
+        drop(
+            app.update(Message::Sidebar(SidebarAction::OpenFileInEditor {
+                key: key.clone(),
+                path: path("src/main.rs"),
+                editor_id: "code".into(),
+            })),
+        );
+        assert!(!app.device_ui.open);
+        assert!(app.status.is_some());
+
+        // A folder project on the device is listed through the device too,
+        // and a poll that finds it as it was leaves the rows alone.
+        let folder = ProjectId::new();
+        *app.sidebar_model.projects = vec![
+            SidebarProject::new(
+                folder,
+                RepositoryId::new(),
+                "Notes".into(),
+                "/srv/notes".into(),
+                Vec::new(),
+                Vec::new(),
+            )
+            .with_kind(ProjectKind::Folder),
+        ];
+        app.active_workspace = Some("/srv/notes".into());
+        drop(app.rebind_source_control());
+        let source = app.sidebar_model.source_control.as_ref().unwrap();
+        assert_eq!(source.key.canonical_path, Path::new("/srv/notes"));
+        assert!(
+            app.refresh_ui.source_cancel.is_some(),
+            "the device is asked"
+        );
+        let key = source.key.clone();
+        let listing = || {
+            Ok((
+                vec![
+                    repository_widget::RepositoryFile {
+                        path: "docs".into(),
+                        directory: true,
+                        ..Default::default()
+                    },
+                    repository_widget::RepositoryFile {
+                        path: "todo.md".into(),
+                        ..Default::default()
+                    },
+                ],
+                0,
+            ))
+        };
+        // What the worker answers for the panel the window shows.
+        let land = |app: &mut Cagents| {
+            let previous = app
+                .sidebar_model
+                .source_control
+                .as_ref()
+                .and_then(|source| source.folder_listing().cloned());
+            let result = source_control_ui::folder_read(
+                key.clone(),
+                previous.as_deref(),
+                String::new(),
+                listing(),
+            );
+            drop(app.update(Message::DirectoryFilesLoaded {
+                key: key.clone(),
+                request: app.refresh_ui.source_generation,
+                result,
+            }));
+        };
+        land(&mut app);
+        let listed = app.sidebar_model.source_control.clone().unwrap();
+        assert!(listed.files.iter().any(|row| row.path == path("todo.md")));
+        app.refresh_ui.focused = false;
+        for _ in 0..2 {
+            let due = app.refresh_ui.source_reload.due().unwrap();
+            drop(app.update_refresh(super::super::refresh_ui::Action::SourceReload(due)));
+            assert!(
+                app.refresh_ui.source_cancel.is_some(),
+                "the poll reads it again"
+            );
+            land(&mut app);
+            assert_eq!(app.sidebar_model.source_control.as_ref(), Some(&listed));
+        }
+        assert!(
+            app.refresh_ui.source_reload.due().unwrap() > Instant::now() + Duration::from_secs(20),
+            "an unchanged folder is polled less often"
+        );
+    }
+
+    /// A device folder's links to folders open in the tree, and a search
+    /// lists them rather than walking through them.
+    #[test]
+    fn device_folder_listings_leave_out_git_and_follow_links_only_in_the_tree() {
+        let entry = |name: &str, directory, symlink| crate::device_service::Entry {
+            name: name.into(),
+            directory,
+            symlink,
+        };
+        let entries = || {
+            vec![
+                entry(".git", true, false),
+                entry("docs", true, false),
+                entry("linked", true, true),
+                entry("notes.md", false, false),
+            ]
+        };
+        let listed = |follow_links| {
+            source_control_ui::device_listing_files(Path::new("sub"), entries(), follow_links)
+                .into_iter()
+                .map(|file| (file.path, file.directory))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            listed(true),
+            vec![
+                (PathBuf::from("sub/docs"), true),
+                (PathBuf::from("sub/linked"), true),
+                (PathBuf::from("sub/notes.md"), false),
+            ],
+            "a link to a folder opens in the tree"
+        );
+        assert_eq!(
+            listed(false),
+            vec![
+                (PathBuf::from("sub/docs"), true),
+                (PathBuf::from("sub/linked"), false),
+                (PathBuf::from("sub/notes.md"), false),
+            ],
+            "a search lists a link rather than walking through it"
+        );
+    }
+
     #[test]
     fn remote_row_navigation_and_metadata_keep_daemon_paths() {
         const CHILD: &str = "CAGENTS_TEST_REMOTE_NAVIGATION";
@@ -5068,36 +5344,25 @@ mod tests {
         ] {
             assert_eq!(sidebar_route(&action), None, "{action:?}");
         }
-        // A file is revealed in the device's files, at its folder; copying
-        // its path is clipboard work, done as locally.
-        let file = |path, command| SidebarAction::FileCommand {
-            key: key.clone(),
-            path: crate::repository::RepoPath::parse(path).unwrap(),
-            command,
-        };
-        let reveal = sidebar::FileCommand::RevealInFileManager;
-        assert_eq!(
-            sidebar_route(&file("src/main.rs", reveal)),
-            Some(SidebarRoute::DeviceFolder("/srv/demo/src".into()))
-        );
-        assert_eq!(
-            sidebar_route(&file("README.md", reveal)),
-            Some(SidebarRoute::DeviceFolder("/srv/demo".into()))
-        );
-        for command in [
-            sidebar::FileCommand::CopyPath,
-            sidebar::FileCommand::CopyRelativePath,
+        // So does Files, whose rows open through the device.
+        for action in [
+            SidebarAction::ToggleFilesFilter { key: key.clone() },
+            SidebarAction::ToggleDirectory {
+                key: key.clone(),
+                path: crate::repository::RepoPath::parse("src").unwrap(),
+            },
+            SidebarAction::OpenFile {
+                key: key.clone(),
+                path: crate::repository::RepoPath::parse("src/main.rs").unwrap(),
+            },
+            SidebarAction::FileCommand {
+                key: key.clone(),
+                path: crate::repository::RepoPath::parse("src/main.rs").unwrap(),
+                command: sidebar::FileCommand::RevealInFileManager,
+            },
         ] {
-            assert_eq!(
-                sidebar_route(&file("src/main.rs", command)),
-                None,
-                "{command:?}"
-            );
+            assert_eq!(sidebar_route(&action), None, "{action:?}");
         }
-        assert_eq!(
-            sidebar_route(&SidebarAction::ToggleFilesFilter { key }),
-            Some(SidebarRoute::DeviceTool(Panel::Files))
-        );
         for action in [
             SidebarAction::DismissWorktreeOperation(crate::model::OperationId::new()),
             SidebarAction::CancelDiscard,
@@ -5132,6 +5397,11 @@ mod tests {
         for action in [
             SidebarAction::RetryWorktreeOperation(crate::model::OperationId::new()),
             command(sidebar::ProjectCommand::OpenEditor("code".into())),
+            SidebarAction::OpenFileInEditor {
+                key,
+                path: crate::repository::RepoPath::parse("src/main.rs").unwrap(),
+                editor_id: "code".into(),
+            },
         ] {
             assert!(
                 matches!(sidebar_route(&action), Some(SidebarRoute::Unavailable(reason)) if !reason.is_empty()),

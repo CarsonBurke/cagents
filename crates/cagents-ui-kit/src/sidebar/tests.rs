@@ -5364,8 +5364,11 @@ fn file_menu_opens_for_every_row_unless_blocked() {
                         content,
                         &key,
                         row,
-                        editors,
-                        file_management,
+                        FileMenus {
+                            editors,
+                            file_management,
+                            device: None,
+                        },
                         blocked,
                     );
                     let mut tree = Tree::new(&element);
@@ -5417,9 +5420,16 @@ fn file_menu_opens_for_every_row_unless_blocked() {
 #[test]
 fn copying_a_path_needs_neither_file_management_nor_a_file() {
     let commands = |directory, file_management| {
-        file_commands(directory, file_management)
-            .map(|(_, _, command)| command)
-            .collect::<Vec<_>>()
+        file_commands(
+            directory,
+            FileMenus {
+                editors: &[],
+                file_management,
+                device: None,
+            },
+        )
+        .map(|(_, _, command)| command)
+        .collect::<Vec<_>>()
     };
     for directory in [false, true] {
         assert_eq!(
@@ -5450,6 +5460,45 @@ fn copying_a_path_needs_neither_file_management_nor_a_file() {
             FileCommand::CopyRelativePath,
             FileCommand::RevealInFileManager,
         ],
+    );
+}
+
+#[test]
+fn a_device_file_menu_offers_neither_this_computers_editors_nor_its_file_manager() {
+    let mut model = SidebarModel {
+        device: Some("amd".into()),
+        file_management: true,
+        ..SidebarModel::ready(SidebarMode::Expanded, Vec::new())
+    };
+    model.external_editors.push(SidebarEditor {
+        id: "code".into(),
+        name: "Open in Code".into(),
+        icon: "code".into(),
+    });
+    let menus = FileMenus::of(&model);
+    assert!(
+        menus.editors.is_empty(),
+        "editors open this computer's files"
+    );
+    let commands = file_commands(false, menus).collect::<Vec<_>>();
+    assert_eq!(
+        commands
+            .iter()
+            .map(|(label, _, command)| (label.as_str(), *command))
+            .collect::<Vec<_>>(),
+        vec![
+            ("Copy path", FileCommand::CopyPath),
+            ("Copy relative path", FileCommand::CopyRelativePath),
+            ("Browse folder on amd", FileCommand::RevealInFileManager),
+        ],
+        "a device's files are neither renamed here nor revealed in this computer's file manager"
+    );
+    model.device = None;
+    let local = FileMenus::of(&model);
+    assert_eq!(local.editors.len(), 1);
+    assert!(
+        file_commands(false, local).any(|(label, _, command)| label == "Reveal in file manager"
+            && command == FileCommand::RevealInFileManager)
     );
 }
 
@@ -5502,15 +5551,17 @@ fn device_window_menus_offer_only_what_runs_on_the_device() {
                 .any(|(_, command)| *command == ProjectCommand::NewWorktreeFromBranch),
             row.is_some()
         );
-        // The app's `device_ui` tests check the listed commands are routed.
+        // The device's gh opens and creates pull requests (#6846); the
+        // app's `device_ui` tests check the listed commands are routed.
+        assert_eq!(
+            device
+                .iter()
+                .any(|(_, command)| *command == ProjectCommand::PullRequest),
+            row.is_some()
+        );
         for (_, command) in &device {
             assert!(
-                !matches!(
-                    command,
-                    ProjectCommand::PullRequest
-                        | ProjectCommand::RepositoryUrl
-                        | ProjectCommand::OpenEditor(_)
-                ),
+                !matches!(command, ProjectCommand::OpenEditor(_)),
                 "{command:?} is offered in a device window"
             );
         }
@@ -14302,6 +14353,24 @@ fn an_unpushable_branch_says_why() {
     local.remotes.clear();
     assert!(upload_control(&local, false).is_none());
     assert_eq!(local.unpushable_reason(), None);
+}
+
+/// A folder project's listing has no checkout behind it, so it has no
+/// branch whose `HEAD` could have failed to read.
+#[test]
+fn a_folder_listing_has_no_branch_to_explain() {
+    let folder = SourceControlModel::directory_listing(
+        source_control().key,
+        Arc::new(FolderListing {
+            files: vec![crate::repository_widget::RepositoryFile {
+                path: "notes.md".into(),
+                ..Default::default()
+            }],
+            ..FolderListing::default()
+        }),
+    );
+    assert_eq!(folder.unpushable_reason(), None);
+    assert!(upload_control(&folder, false).is_none());
 }
 
 /// Committing belongs to the working tree, and the working tree is one of

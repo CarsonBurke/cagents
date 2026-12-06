@@ -4,7 +4,7 @@ use super::*;
 use crate::repository::SnapshotDigest;
 use std::ops::ControlFlow;
 
-/// The initial interval while Changes is visible on a device.
+/// The initial interval while Changes or Files is visible on a device.
 const DEVICE_SOURCE_READ_FOCUSED: Duration = Duration::from_secs(3);
 const DEVICE_SOURCE_READ_UNFOCUSED: Duration = Duration::from_secs(15);
 const DEVICE_SOURCE_READ_IDLE: Duration = Duration::from_secs(30);
@@ -150,35 +150,45 @@ impl Cagents {
     /// never left standing with nothing loading. A Files read always builds
     /// the tree, so this asks once.
     pub(super) fn load_deferred_files(&mut self) -> Task<Message> {
-        // A device window's Files is the device's own browser, so there is
-        // no tree to build here. With no watcher on the device's files, the
-        // shown Changes are read again on a timer instead.
+        if self.refresh_ui.source_cancel.is_none()
+            && self.workspace_view_shown() == Some(context_sections::WorkspaceView::Files)
+            && let Some(key) = self
+                .sidebar_model
+                .source_control
+                .as_ref()
+                .filter(|source| !source.files_built())
+                .map(|source| source.key.clone())
+        {
+            return self.reload_source_control(&key);
+        }
+        // With no watcher on a device's files, its shown Changes or Files
+        // are read again on a timer instead.
         if crate::device::is_remote() {
             self.schedule_device_source_read();
-            return Task::none();
         }
-        if self.refresh_ui.source_cancel.is_some()
-            || self.workspace_view_shown() != Some(context_sections::WorkspaceView::Files)
-        {
-            return Task::none();
-        }
-        let Some(source) = self
-            .sidebar_model
-            .source_control
-            .as_ref()
-            .filter(|source| !source.files_built())
-        else {
-            return Task::none();
-        };
-        let key = source.key.clone();
-        self.reload_source_control(&key)
+        Task::none()
     }
 
-    /// Owes the shown Changes of a device's checkout another read, unless a
-    /// read or a change is under way that reads it anyway. Quiet checkouts
-    /// gradually give the device more time between reads.
+    /// Settles a read of a folder project. A device's folder has no watcher,
+    /// so it is listed again on the timer that keeps a device's Changes
+    /// current, slowing down while it stays as it was.
+    pub(super) fn device_folder_read(&mut self, changed: bool) -> Task<Message> {
+        if !crate::device::is_remote() {
+            return Task::none();
+        }
+        self.refresh_ui
+            .source_reload
+            .read_finished(Instant::now(), changed);
+        self.refresh_ui.device_source_poll.finished(changed);
+        self.schedule_device_source_read();
+        Task::none()
+    }
+
+    /// Owes the shown Changes or Files of a device's checkout another read,
+    /// unless a read or a change is under way that reads it anyway. Quiet
+    /// checkouts gradually give the device more time between reads.
     fn schedule_device_source_read(&mut self) {
-        if self.workspace_view_shown() != Some(context_sections::WorkspaceView::SourceControl) {
+        if self.workspace_view_shown().is_none() {
             self.reset_device_source_poll();
             self.refresh_ui.source_reload.forget();
             return;
@@ -195,6 +205,16 @@ impl Cagents {
         else {
             return;
         };
+        // A folder project's filter walks up to DEVICE_FOLDER_SEARCH_FOLDERS
+        // folders on the device. Its results stand until the filter changes
+        // or the window regains focus rather than being walked again each
+        // poll.
+        if source
+            .folder_listing()
+            .is_some_and(|listing| !listing.query.is_empty())
+        {
+            return;
+        }
         let wait = if matches!(source.data_state, sidebar::SidebarDataState::Error(_)) {
             DEVICE_SOURCE_READ_FAILED
         } else {
@@ -213,9 +233,7 @@ impl Cagents {
     /// Changes restore the normal interval, without delaying a sooner read
     /// or interrupting one in flight.
     pub(super) fn device_source_activity(&mut self, regained_focus: bool) {
-        if !crate::device::is_remote()
-            || self.workspace_view_shown() != Some(context_sections::WorkspaceView::SourceControl)
-        {
+        if !crate::device::is_remote() || self.workspace_view_shown().is_none() {
             return;
         }
         self.reset_device_source_poll();
@@ -383,6 +401,319 @@ impl Cagents {
     }
 }
 
+/// The most folders a device folder search lists. Each is a request to the
+/// device, so a filter over a large tree reports more matches than it shows
+/// rather than walking all of it.
+const DEVICE_FOLDER_SEARCH_FOLDERS: usize = 500;
+
+/// Reads a folder project's panel on a worker, from this computer or the
+/// window's device: the top folder and each expanded one or, with a filter,
+/// a search beneath it. The panel is built there too, unless the read found
+/// exactly what `previous` shows, so an unchanged poll costs the window
+/// nothing.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn folder_task(
+    key: ActiveWorktreeKey,
+    request: u64,
+    query: String,
+    expanded: Vec<PathBuf>,
+    remote: bool,
+    previous: Option<Arc<FolderListing>>,
+    cancellation: CancellationToken,
+) -> Task<Message> {
+    let worker_key = key.clone();
+    cosmic::task::future(async move {
+        let result = tokio::task::spawn_blocking(move || {
+            let root = &worker_key.canonical_path;
+            let read = if remote {
+                read_device_folder(root, &query, &expanded, &cancellation)
+            } else {
+                read_local_folder(root, &query, &expanded, &cancellation)
+            };
+            folder_read(worker_key.clone(), previous.as_deref(), query, read)
+        })
+        .await
+        .map_err(|error| format!("folder reader failed: {error}"))
+        .and_then(|result| result);
+        Message::DirectoryFilesLoaded {
+            key,
+            request,
+            result,
+        }
+    })
+}
+
+/// The panel a folder read builds, or `None` when it lists what `previous`
+/// already shows.
+pub(super) fn folder_read(
+    key: ActiveWorktreeKey,
+    previous: Option<&FolderListing>,
+    query: String,
+    read: Result<(Vec<repository_widget::RepositoryFile>, usize), String>,
+) -> Result<Option<Box<SourceControlModel>>, String> {
+    let (files, hidden) = read?;
+    let listing = FolderListing {
+        query,
+        files,
+        hidden,
+    };
+    if previous == Some(&listing) {
+        return Ok(None);
+    }
+    Ok(Some(Box::new(SourceControlModel::directory_listing(
+        key,
+        Arc::new(listing),
+    ))))
+}
+
+fn read_local_folder(
+    root: &Path,
+    query: &str,
+    expanded: &[PathBuf],
+    cancellation: &CancellationToken,
+) -> Result<(Vec<repository_widget::RepositoryFile>, usize), String> {
+    if !query.is_empty() {
+        return repository_widget::search_directory_files_for_quick_open_cancellable(
+            root,
+            query,
+            cancellation,
+        )
+        .map(|files| (files, 0));
+    }
+    let files = repository_widget::load_directory_files(root)?;
+    with_expanded_folders(files, expanded, cancellation, |path| {
+        repository_widget::load_directory_listing(root, path)
+    })
+}
+
+fn read_device_folder(
+    root: &Path,
+    query: &str,
+    expanded: &[PathBuf],
+    cancellation: &CancellationToken,
+) -> Result<(Vec<repository_widget::RepositoryFile>, usize), String> {
+    let mut folders = DeviceFolders::open()?;
+    if !query.is_empty() {
+        // Links are listed rather than followed, as on this computer, so a
+        // link back up the tree is not walked again.
+        return Ok(repository_widget::search_listed_files(
+            query,
+            cancellation,
+            DEVICE_FOLDER_SEARCH_FOLDERS,
+            |relative| folders.listing(root, relative, false),
+        ));
+    }
+    let files = folders.listing(root, Path::new(""), true)?;
+    with_expanded_folders(files, expanded, cancellation, |path| {
+        folders.listing(root, path, true)
+    })
+}
+
+/// Adds each expanded folder's entries to a folder project's top listing.
+/// A folder is read only while the listing still shows it, parents first,
+/// so one removed while it was open, by an agent say, closes instead of
+/// failing every later read.
+fn with_expanded_folders(
+    mut files: Vec<repository_widget::RepositoryFile>,
+    expanded: &[PathBuf],
+    cancellation: &CancellationToken,
+    mut list: impl FnMut(&Path) -> Result<Vec<repository_widget::RepositoryFile>, String>,
+) -> Result<(Vec<repository_widget::RepositoryFile>, usize), String> {
+    let mut expanded = expanded.iter().collect::<Vec<_>>();
+    expanded.sort_by_key(|path| path.components().count());
+    let mut shown = files
+        .iter()
+        .filter(|file| file.directory)
+        .map(|file| file.path.clone())
+        .collect::<std::collections::HashSet<_>>();
+    for path in expanded {
+        if cancellation.is_cancelled() {
+            return Err("folder read cancelled".into());
+        }
+        if !shown.contains(path.as_path()) {
+            continue;
+        }
+        let entries = list(path)?;
+        shown.extend(
+            entries
+                .iter()
+                .filter(|file| file.directory)
+                .map(|file| file.path.clone()),
+        );
+        files.extend(entries);
+    }
+    Ok((files, 0))
+}
+
+/// [`repository_widget::expand_ignored_directories`] for a device's
+/// checkout. Links inside an ignored folder are listed, not followed, as on
+/// this computer.
+pub(super) fn expand_device_ignored_directories(
+    root: &Path,
+    files: &mut crate::repository::WorkingFiles,
+    expanded: &[RepoPath],
+    previous_errors: &std::collections::BTreeMap<RepoPath, String>,
+    cancellation: &CancellationToken,
+) -> Result<(), String> {
+    // Most reads have no open ignored folder, and so ask the device nothing.
+    let mut folders = None;
+    repository_widget::expand_listed_ignored_directories(
+        files,
+        expanded,
+        previous_errors,
+        cancellation,
+        |relative| {
+            let folders = match &mut folders {
+                Some(folders) => folders,
+                None => folders.insert(DeviceFolders::open()?),
+            };
+            folders.listing(root, relative, false)
+        },
+    )
+}
+
+/// The device files dialog's folder listing, read as the Files panel reads
+/// one, so it is not limited to one reply's entries. Folders come first, as
+/// the device lists them.
+pub(super) fn device_folder_reply(
+    operation: crate::device_service::Operation,
+) -> Result<crate::device_service::Reply, String> {
+    use crate::device_service::{Operation, Reply};
+    let Operation::List { path } = operation else {
+        return crate::device_service::request(operation);
+    };
+    let (path, mut entries) = DeviceFolders::open()?.entries(&path)?;
+    entries.sort_by(|a, b| {
+        b.directory
+            .cmp(&a.directory)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    Ok(Reply::Directory { path, entries })
+}
+
+/// One connection to the window's device for the folders one read lists,
+/// and whether its daemon lists them a page at a time.
+struct DeviceFolders {
+    connection: crate::device_service::ReadConnection,
+    paged: bool,
+}
+
+impl DeviceFolders {
+    fn open() -> Result<Self, String> {
+        // Every daemon lists folders; an older one only in one reply.
+        let connection = crate::device_service::ReadConnection::open(0, |_| String::new())
+            .map_err(read_failure)?;
+        let paged = connection.protocol() >= crate::terminal_ipc::DIRECTORY_PAGE_PROTOCOL;
+        Ok(Self { connection, paged })
+    }
+
+    /// The folder at `path`, as the device names it, and its entries.
+    fn entries(
+        &mut self,
+        path: &Path,
+    ) -> Result<(PathBuf, Vec<crate::device_service::Entry>), String> {
+        let connection = &mut self.connection;
+        device_folder_entries(path, self.paged, |operation| {
+            connection.request(operation).map_err(read_failure)
+        })
+    }
+
+    /// One folder beneath `root`, as
+    /// [`repository_widget::load_directory_listing`] lists one on this
+    /// computer. A link to a folder is a folder the tree can open, unless
+    /// `follow_links` is false.
+    fn listing(
+        &mut self,
+        root: &Path,
+        relative: &Path,
+        follow_links: bool,
+    ) -> Result<Vec<repository_widget::RepositoryFile>, String> {
+        let (_, entries) = self.entries(&root.join(relative))?;
+        Ok(device_listing_files(relative, entries, follow_links))
+    }
+}
+
+fn read_failure(failure: crate::device_service::ReadFailure) -> String {
+    match failure {
+        crate::device_service::ReadFailure::Disconnected { device, detail } => {
+            tracing::warn!(%detail, "lost the device while listing a folder");
+            format!("Lost the connection to {device} while listing this folder.")
+        }
+        crate::device_service::ReadFailure::Failed(message) => message,
+    }
+}
+
+/// As many entries as [`repository_widget::load_directory_listing`] lists
+/// from a folder on this computer.
+const DEVICE_FOLDER_ENTRIES: usize = 20_000;
+
+/// Every entry of the device folder at `path`, read a page at a time from a
+/// daemon that pages, or in its one listing from an older one, and the path
+/// as the device names it.
+fn device_folder_entries(
+    path: &Path,
+    paged: bool,
+    mut request: impl FnMut(
+        crate::device_service::Operation,
+    ) -> Result<crate::device_service::Reply, String>,
+) -> Result<(PathBuf, Vec<crate::device_service::Entry>), String> {
+    use crate::device_service::{Operation, Reply};
+    let unexpected = || "The device answered a folder listing with something else.".to_owned();
+    if !paged {
+        return match request(Operation::List {
+            path: path.to_owned(),
+        })? {
+            Reply::Directory { path, entries } => Ok((path, entries)),
+            _ => Err(unexpected()),
+        };
+    }
+    let mut entries = Vec::new();
+    let mut after = None;
+    loop {
+        let Reply::DirectoryPage {
+            path: named,
+            entries: page,
+            more,
+        } = request(Operation::ListPage {
+            path: path.to_owned(),
+            after: after.take(),
+        })?
+        else {
+            return Err(unexpected());
+        };
+        after = page.last().map(|entry| entry.name.clone());
+        entries.extend(page);
+        if entries.len() > DEVICE_FOLDER_ENTRIES {
+            return Err("This folder has more than 20,000 entries; open a narrower folder.".into());
+        }
+        if !more || after.is_none() {
+            return Ok((named, entries));
+        }
+    }
+}
+
+pub(super) fn device_listing_files(
+    relative: &Path,
+    entries: Vec<crate::device_service::Entry>,
+    follow_links: bool,
+) -> Vec<repository_widget::RepositoryFile> {
+    let mut files = entries
+        .into_iter()
+        .filter(|entry| entry.name != ".git")
+        .filter_map(|entry| {
+            let path = relative.join(&entry.name);
+            crate::repository::RepoPath::parse(&path).ok()?;
+            Some(repository_widget::RepositoryFile {
+                path,
+                directory: entry.directory && (follow_links || !entry.symlink),
+                ..Default::default()
+            })
+        })
+        .collect::<Vec<_>>();
+    files.sort_by(|left, right| left.path.cmp(&right.path));
+    files
+}
+
 /// What a read that builds `tree` may compare with: the snapshot `source` was
 /// built from and its digest, unless its rows cannot stand for that read.
 pub(super) fn kept_source(
@@ -461,6 +792,146 @@ mod tests {
 
     fn repo_path(path: &str) -> RepoPath {
         RepoPath::parse(path).unwrap()
+    }
+
+    fn entry(name: &str) -> crate::device_service::Entry {
+        crate::device_service::Entry {
+            name: name.into(),
+            directory: false,
+            symlink: false,
+        }
+    }
+
+    /// A device folder is read page after page from the last name, and a
+    /// daemon that predates pages is asked for its single listing instead.
+    #[test]
+    fn device_folders_are_read_a_page_at_a_time() {
+        use crate::device_service::{Operation, Reply};
+        let folder = Path::new("/device/project");
+        let mut asked = Vec::new();
+        let (named, entries) = device_folder_entries(folder, true, |operation| {
+            let Operation::ListPage { after, .. } = &operation else {
+                panic!("a paging device is asked for pages: {operation:?}");
+            };
+            asked.push(after.clone());
+            Ok(match after.as_deref() {
+                None => Reply::DirectoryPage {
+                    path: "/device/real".into(),
+                    entries: vec![entry("a"), entry("b")],
+                    more: true,
+                },
+                Some("b") => Reply::DirectoryPage {
+                    path: "/device/real".into(),
+                    entries: vec![entry("c")],
+                    more: false,
+                },
+                Some(other) => panic!("asked after {other}"),
+            })
+        })
+        .unwrap();
+        assert_eq!(asked, [None, Some("b".to_owned())]);
+        assert_eq!(named, Path::new("/device/real"));
+        assert_eq!(entries, [entry("a"), entry("b"), entry("c")]);
+
+        let (_, entries) = device_folder_entries(folder, false, |operation| match operation {
+            Operation::List { .. } => Ok(Reply::Directory {
+                path: folder.into(),
+                entries: vec![entry("only")],
+            }),
+            other => panic!("an older device is asked for its one listing: {other:?}"),
+        })
+        .unwrap();
+        assert_eq!(entries, [entry("only")]);
+
+        let error = device_folder_entries(folder, true, |operation| match operation {
+            Operation::ListPage { after: None, .. } => Ok(Reply::DirectoryPage {
+                path: folder.into(),
+                entries: vec![entry("a")],
+                more: true,
+            }),
+            Operation::ListPage { .. } => Err("Permission denied".into()),
+            other => panic!("unexpected {other:?}"),
+        })
+        .unwrap_err();
+        assert_eq!(error, "Permission denied");
+    }
+
+    /// An unchanged folder poll builds nothing on the window's thread.
+    #[test]
+    fn a_folder_read_that_lists_what_the_panel_shows_builds_nothing() {
+        let key = ActiveWorktreeKey {
+            project_id: crate::model::ProjectId::new(),
+            worktree_id: crate::model::WorktreeId::new(),
+            canonical_path: "/notes".into(),
+        };
+        let files = || {
+            vec![repository_widget::RepositoryFile {
+                path: "todo.md".into(),
+                ..Default::default()
+            }]
+        };
+        let built = folder_read(key.clone(), None, String::new(), Ok((files(), 0)))
+            .unwrap()
+            .expect("a first read builds the panel");
+        let listing = built.folder_listing().unwrap();
+        assert!(
+            folder_read(key.clone(), Some(listing), String::new(), Ok((files(), 0)))
+                .unwrap()
+                .is_none()
+        );
+        // A filter's answer is a different listing, even of the same files.
+        let searched = folder_read(key, Some(listing), "todo".into(), Ok((files(), 0)))
+            .unwrap()
+            .expect("a filter builds its own panel");
+        assert!(matches!(
+            searched.file_search,
+            crate::sidebar::FileSearch::Ready { ref query, .. } if query == "todo"
+        ));
+    }
+
+    /// An open folder removed while it was open closes rather than failing
+    /// every later read, and a nested open folder is read after its parent.
+    #[test]
+    fn a_removed_open_folder_closes_instead_of_failing_the_read() {
+        let entry = |path: &str, directory| repository_widget::RepositoryFile {
+            path: path.into(),
+            directory,
+            ..Default::default()
+        };
+        let top = vec![entry("docs", true), entry("todo.md", false)];
+        let expanded = [
+            PathBuf::from("docs/guides"),
+            PathBuf::from("gone"),
+            PathBuf::from("docs"),
+        ];
+        let mut listed = Vec::new();
+        let (files, hidden) =
+            with_expanded_folders(top, &expanded, &CancellationToken::new(), |path| {
+                listed.push(path.to_path_buf());
+                match path.to_str().unwrap() {
+                    "docs" => Ok(vec![entry("docs/guides", true)]),
+                    "docs/guides" => Ok(vec![entry("docs/guides/start.md", false)]),
+                    other => Err(format!("{other} is gone")),
+                }
+            })
+            .unwrap();
+        assert_eq!(
+            listed,
+            [PathBuf::from("docs"), PathBuf::from("docs/guides")]
+        );
+        assert_eq!(hidden, 0);
+        assert_eq!(
+            files
+                .iter()
+                .map(|file| file.path.as_path())
+                .collect::<Vec<_>>(),
+            [
+                Path::new("docs"),
+                Path::new("todo.md"),
+                Path::new("docs/guides"),
+                Path::new("docs/guides/start.md"),
+            ]
+        );
     }
 
     fn unstaged(path: &str) -> ChangedPath {

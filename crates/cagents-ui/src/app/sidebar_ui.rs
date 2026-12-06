@@ -696,6 +696,17 @@ impl Cagents {
                     }
                 self.reload_source_control(&key)
             },
+            // A device's file opens in the device's file viewer, which
+            // reads and saves it through the device.
+            SidebarAction::OpenFile { key, path } if crate::device::is_remote() => {
+                if !self.source_control_is_bound(&key) {
+                    return ControlFlow::Break(Task::none());
+                }
+                self.update_device(device_ui::Action::OpenFile {
+                    path: key.canonical_path.join(path.as_path()),
+                    fragment: None,
+                })
+            }
             SidebarAction::OpenFile { key, path } => {
                 let opener = self.panel_opener();
                 self.route_panel_open(&key, &path, opener)
@@ -900,11 +911,26 @@ impl Cagents {
             // needs regardless of file management.
             SidebarAction::FileCommand { key, path, command } => match command {
                 sidebar::FileCommand::RevealInFileManager => {
-                    // A device window reveals in the device's files instead,
-                    // routed before this (`device_ui::sidebar_route`).
-                    debug_assert!(!crate::device::is_remote());
                     if !self.source_control_is_bound(&key) {
                         return ControlFlow::Break(Task::none());
+                    }
+                    // This computer's file manager can't reach a device's
+                    // files, so the device's file browser shows the folder.
+                    if crate::device::is_remote() {
+                        let directory = self
+                            .sidebar_model
+                            .source_control
+                            .as_ref()
+                            .is_some_and(|source| {
+                                source.files.iter().any(|row| row.path == path && row.directory)
+                            });
+                        let path = key.canonical_path.join(path.as_path());
+                        let folder = if directory {
+                            path
+                        } else {
+                            path.parent().map_or_else(|| key.canonical_path.clone(), Path::to_path_buf)
+                        };
+                        return ControlFlow::Continue(self.browse_device_folder(folder));
                     }
                     let path = key.canonical_path.join(path.as_path());
                     cosmic::task::future(async move {

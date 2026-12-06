@@ -870,11 +870,8 @@ impl Cagents {
     }
 
     fn workspace_body(&self, view: WorkspaceView, width: f32) -> Element<'_, Message> {
-        // A device's changes are read through its own Git and drawn as a
-        // local worktree's are; its files are browsed in the device tools.
-        if crate::device::is_remote() && view == WorkspaceView::Files {
-            return self.device_files_body();
-        }
+        // A device's changes and files are read through its own daemon and
+        // Git, and drawn as a local worktree's are.
         match view {
             WorkspaceView::Files => sidebar::file_panel(
                 &self.sidebar_model,
@@ -890,44 +887,6 @@ impl Cagents {
             ),
         }
         .map(Message::Sidebar)
-    }
-
-    /// A remote device's files are browsed in the device tools rather than
-    /// read through this computer's file list.
-    fn device_files_body(&self) -> Element<'_, Message> {
-        let path = self.active_workspace.as_ref();
-        widget::container(
-            widget::column::with_children(vec![
-                crate::interaction::tooltip(
-                    design::caption(
-                        path.and_then(|path| path.file_name())
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "Device".into()),
-                    )
-                    .width(Length::Fill),
-                    path.map(|path| path.display().to_string())
-                        .unwrap_or_else(|| {
-                            crate::device::selected()
-                                .map(|device| device.name.clone())
-                                .unwrap_or_default()
-                        }),
-                ),
-                crate::ui_controls::button::secondary("Open files")
-                    .icon(Icon::OpenFolder)
-                    .name("Open device files")
-                    .on_press_maybe((!self.modal_is_open()).then_some(Message::Device(
-                        device_ui::Action::OpenIn {
-                            path: path.cloned(),
-                            panel: device_ui::Panel::Files,
-                        },
-                    )))
-                    .into(),
-            ])
-            .spacing(space::M),
-        )
-        .padding(space::L)
-        .width(Length::Fill)
-        .into()
     }
 
     /// An editor pane's Problems and its definition or references results,

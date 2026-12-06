@@ -581,13 +581,7 @@ impl Cagents {
             // A mutation reads the worktree again when it finishes.
             .filter(|source| !source.busy())
             .map(|source| source.key.clone())
-            .filter(|_| {
-                if remote {
-                    shown == Some(context_sections::WorkspaceView::SourceControl)
-                } else {
-                    shown.is_some()
-                }
-            });
+            .filter(|_| shown.is_some());
         match key {
             // A background read: the rows stay as they are, without the
             // "Refreshing…" state or its stand-down of row actions, which a
