@@ -1737,8 +1737,17 @@ impl Cagents {
 
     /// A failed move can leave a channel whose empty view is still being
     /// seeded. Capture its incarnation now and retire it once the view settles.
-    pub(super) fn retire_failed_move_channel(&mut self, channel: ChannelId) {
-        if self.durable.active_channel != Some(channel)
+    pub(super) fn retire_failed_move_channel(
+        &mut self,
+        home: crate::workspace_model::ChannelIncarnation,
+    ) {
+        let channel = home.channel;
+        if self.workspace_model.identity == home.registry
+            && self
+                .workspace_model
+                .channel(channel)
+                .is_some_and(|row| row.ordinal == home.creation_ordinal)
+            && self.durable.active_channel != Some(channel)
             && !self.channel_is_named(channel)
             && !self.channel_ui.is_deleting(channel)
             && !self.channel_retiring(channel)

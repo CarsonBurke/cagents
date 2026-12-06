@@ -447,12 +447,13 @@ pub(super) struct AwaitedMove {
     /// Where the pane was shown when the person chose to move it back. Moved
     /// anywhere else since, it stays where they put it.
     pub(super) from: Scope,
+    published: Option<crate::workspace_model::ChannelIncarnation>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RequestedTransfer {
     card: CardId,
-    created_channel: Option<crate::model::ChannelId>,
+    created_channel: Option<crate::workspace_model::ChannelIncarnation>,
 }
 
 #[derive(Default)]
@@ -2801,6 +2802,7 @@ impl Cagents {
             card,
             channel,
             from,
+            published: None,
         });
         self.settle_moves_awaiting_channel()
             .unwrap_or_else(Task::none)
@@ -2829,33 +2831,43 @@ impl Cagents {
             return None;
         }
         let mut moves = Vec::new();
-        for awaited in std::mem::take(&mut self.shared_views.moves_awaiting_channel) {
-            let AwaitedMove {
-                card,
-                channel,
-                ref from,
-            } = awaited;
-            // Wait out what holds every move for a moment.
-            if self.workspace_model.channel(channel).is_none()
-                || self.workspace_write_held()
-                || self.pane_move_lifecycle_pending(card)
-            {
-                self.shared_views.moves_awaiting_channel.push(awaited);
+        for mut awaited in std::mem::take(&mut self.shared_views.moves_awaiting_channel) {
+            let card = awaited.card;
+            let channel = awaited.channel;
+            let current = self.workspace_model.channel(channel).map(|row| {
+                crate::workspace_model::ChannelIncarnation {
+                    registry: self.workspace_model.identity,
+                    channel,
+                    creation_ordinal: row.ordinal,
+                }
+            });
+            if awaited.published.is_some_and(|held| Some(held) != current) {
+                self.report_move_refusal(
+                    "The destination channel was removed before the move could start".into(),
+                );
                 continue;
             }
+            awaited.published = current;
+            // Wait out what holds every move for a moment.
+            let Some(home) = current.filter(|_| {
+                !self.workspace_write_held() && !self.pane_move_lifecycle_pending(card)
+            }) else {
+                self.shared_views.moves_awaiting_channel.push(awaited);
+                continue;
+            };
             let still_there = self
                 .pane_transfer_source(card)
-                .is_some_and(|(source, _)| &source.scope == from);
+                .is_some_and(|(source, _)| source.scope == awaited.from);
             if still_there {
-                moves.push(self.start_pane_transfer(card, channel, Some(channel)));
+                moves.push(self.start_pane_transfer(card, channel, Some(home)));
             }
             if !self
                 .shared_views
                 .requested_transfers
                 .values()
-                .any(|transfer| transfer.created_channel == Some(channel))
+                .any(|transfer| transfer.created_channel == Some(home))
             {
-                self.retire_failed_move_channel(channel);
+                self.retire_failed_move_channel(home);
             }
         }
         Some(Task::batch(moves))
@@ -2904,7 +2916,7 @@ impl Cagents {
         &mut self,
         card: CardId,
         channel: crate::model::ChannelId,
-        created_channel: Option<crate::model::ChannelId>,
+        created_channel: Option<crate::workspace_model::ChannelIncarnation>,
     ) -> Task<Message> {
         if self.refuse_workspace_write() {
             return Task::none();
@@ -2967,8 +2979,8 @@ impl Cagents {
             return;
         };
         self.shared_views.refused(operation);
-        if let Some(channel) = transfer.created_channel {
-            self.retire_failed_move_channel(channel);
+        if let Some(home) = transfer.created_channel {
+            self.retire_failed_move_channel(home);
         }
         self.report_move_refusal(error);
     }

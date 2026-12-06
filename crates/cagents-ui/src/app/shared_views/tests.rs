@@ -11542,3 +11542,31 @@ fn a_refused_move_back_creation_can_be_retried_without_a_local_channel() {
     drop(app.reconcile_shared_views());
     assert_eq!(transfers_to(&rx, pane.id, retry), 1);
 }
+
+#[test]
+fn a_removed_move_back_destination_releases_the_wait_after_creation() {
+    let (mut app, pane, home, rx) = move_back_fixture("/home-project");
+    drop(app.move_pane_back(pane.id, home));
+    let (made, _) = requested_channel(&rx).unwrap();
+    app.set_workspace_reopening(Some(WorkspaceReopening::Unverified));
+    publish_home_channel(&mut app, made, &pane.title);
+    drop(app.reconcile_shared_views());
+    assert!(
+        app.shared_views.moves_awaiting_channel[0]
+            .published
+            .is_some()
+    );
+    assert_eq!(transfers_to(&rx, pane.id, made), 0);
+
+    let mut model = (*app.workspace_model).clone();
+    model.sequence += 1;
+    model.channels.retain(|channel| channel.id != made);
+    model
+        .views
+        .retain(|view| view.scope != Scope::Channel(made));
+    drop(app.apply_workspace_model_update(ModelUpdate::Read(model)));
+    app.set_workspace_reopening(None);
+    drop(app.reconcile_shared_views());
+    assert!(app.shared_views.moves_awaiting_channel.is_empty());
+    assert_eq!(app.pane_move_back_project(pane.id), Some(home));
+}

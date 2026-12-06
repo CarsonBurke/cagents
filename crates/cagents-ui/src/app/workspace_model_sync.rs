@@ -3396,6 +3396,10 @@ impl Cagents {
     }
 
     fn settle_removed_channel(&mut self, edit: &ModelEdit, id: ChannelId) -> Task<Message> {
+        self.reject_move_back_channel(
+            id,
+            "The destination channel was removed before the move could start".into(),
+        );
         if !matches!(edit, ModelEdit::RetireEmptyChannel { .. }) {
             self.forget_channel_revival(id);
         }
