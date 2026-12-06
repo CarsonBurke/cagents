@@ -35,6 +35,17 @@ pub(super) enum Kind {
     ShowFolder,
 }
 
+impl Kind {
+    /// The button's widget ID within its pane, so focus and tests find it.
+    const fn control(self) -> &'static str {
+        match self {
+            Self::NewTerminal => "inspector.new-terminal",
+            Self::OpenInEditor => "inspector.open-in-editor",
+            Self::ShowFolder => "inspector.show-folder",
+        }
+    }
+}
+
 pub(super) const ORDER: [Kind; 3] = [Kind::NewTerminal, Kind::OpenInEditor, Kind::ShowFolder];
 
 const NO_FOLDER: &str = "This pane has no folder.";
@@ -73,6 +84,7 @@ impl Cagents {
                 }
                 let button = crate::ui_controls::icon_button(entry.icon, tip)
                     .compact()
+                    .id(card_control_id(card, entry.kind.control()))
                     .focus_stop()
                     .on_press_maybe(
                         entry
