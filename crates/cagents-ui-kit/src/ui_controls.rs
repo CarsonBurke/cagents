@@ -56,9 +56,9 @@ pub use icon::{
     passive_icon, provider_artwork, provider_icon,
 };
 pub use icon_button::{
-    FOCUS_RING_REACH, IconButton, control_style, floating_control_style, focus_ring, hover_fill,
-    icon_button, outlined_control_style, pressed_fill, ring_clip, segmented_controls,
-    selected_fill, toolbar_actions,
+    FOCUS_RING_REACH, IconButton, activity_button, control_style, floating_control_style,
+    focus_ring, hover_fill, icon_button, outlined_control_style, pressed_fill, ring_clip,
+    segmented_controls, selected_fill, toolbar_actions,
 };
 pub use labeled_controls::labeled_controls;
 pub use labelled::labelled;

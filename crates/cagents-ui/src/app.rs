@@ -332,26 +332,54 @@ const STATUS_SURFACE_MAX_WIDTH: f32 = 360.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum NoticeSeverity {
     Success,
+    /// Work the person started that is still under way, such as copying a
+    /// device file here to open it. It ranks above a confirmation, since it
+    /// is still going on and the person is waiting for it, and below anything
+    /// that needs them.
+    Progress,
     Warning,
     Error,
 }
 
 impl NoticeSeverity {
-    fn icon(self) -> Icon {
+    /// The mark a notice surface of this severity leads with, `size` pixels
+    /// across. A static icon takes the surface's foreground from its
+    /// container. Work under way turns instead, in that same foreground, on
+    /// the spinner's own clock, so it asks no redraws of the application.
+    fn mark<'a>(self, size: u16) -> Element<'a, Message> {
+        match self.icon() {
+            Some(icon) => icon.handle().icon().size(size).into(),
+            None => crate::ui_controls::activity_spinner(f32::from(size), |theme| {
+                NoticeSeverity::Progress.on(theme)
+            }),
+        }
+    }
+
+    /// The severity's static glyph. Work under way has none: it turns.
+    fn icon(self) -> Option<Icon> {
         match self {
-            Self::Success => Icon::Check,
-            Self::Warning => Icon::Warning,
-            Self::Error => Icon::Error,
+            Self::Success => Some(Icon::Check),
+            Self::Progress => None,
+            Self::Warning => Some(Icon::Warning),
+            Self::Error => Some(Icon::Error),
         }
     }
 
     /// The component whose filled `base` a notice surface paints itself with.
+    /// Work under way takes the accent, as the rest of the shell draws work
+    /// the person started (`design::activity_color`).
     fn component(self, theme: &cosmic::theme::CosmicTheme) -> &cosmic::cosmic_theme::Component {
         match self {
             Self::Success => &theme.success,
+            Self::Progress => &theme.accent,
             Self::Warning => &theme.warning,
             Self::Error => &theme.destructive,
         }
+    }
+
+    /// The foreground of this severity's filled surface.
+    fn on(self, theme: &cosmic::Theme) -> iced::Color {
+        self.component(theme.cosmic()).on.into()
     }
 
     /// Subordinate text on that filled surface: the surface's own foreground,
@@ -411,6 +439,8 @@ enum NoticeKey {
     DeviceFileOpen(uuid::Uuid),
     /// Reviewing a merged checkout before removing it.
     MergedWorktree(crate::model::WorktreeId),
+    /// Preparing to check out the pull request reviewed in this card.
+    PrCheckout(CardId),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -473,10 +503,9 @@ impl NoticeLog {
         // Recorded while paused, a confirmation's countdown starts with the
         // resume: `resume` moves every deadline on by the pause's length.
         let counted_from = self.paused_at.unwrap_or(now);
-        // A device file's copy in progress stays until it resolves: the
-        // person waits on it, however long the link takes.
-        let in_progress = matches!(notice.key, Some(NoticeKey::DeviceFileOpen(_)));
-        let expires_at = ((notice.severity == NoticeSeverity::Success && !in_progress)
+        // Work under way stays until its operation resolves it, however long
+        // it takes: the person is waiting on it.
+        let expires_at = (notice.severity == NoticeSeverity::Success
             || notice.key == Some(NoticeKey::ClipboardRead))
         .then(|| counted_from + NOTICE_SUCCESS_LIFETIME);
         // A keyed notice takes over its key's entry, whatever either says, so
@@ -496,7 +525,11 @@ impl NoticeLog {
         if let Some(index) = previous {
             let mut entry = self.entries.remove(index).expect("index came from the log");
             if entry.notice == notice {
-                entry.repeats = entry.repeats.saturating_add(1);
+                // Work under way raised again is the same work, not a repeat:
+                // "Repeated 2 times" would read as a second copy running.
+                if notice.severity != NoticeSeverity::Progress {
+                    entry.repeats = entry.repeats.saturating_add(1);
+                }
                 entry.expires_at = expires_at;
                 self.entries.push_back(entry);
                 return;
@@ -515,14 +548,19 @@ impl NoticeLog {
             // The notice just recorded always stays: it is what the reader is
             // being told now. Among the rest the oldest entry of the lowest
             // severity goes first, so a run of confirmations or warnings
-            // cannot push out a failure that nothing has resolved.
+            // cannot push out a failure that nothing has resolved. Work under
+            // way goes last of all: its operation is still running and will
+            // resolve it, and running operations are few.
             let earlier = self.entries.len() - 1;
             let index = self
                 .entries
                 .iter()
                 .take(earlier)
                 .enumerate()
-                .min_by_key(|(_, entry)| entry.notice.severity)
+                .min_by_key(|(_, entry)| {
+                    let severity = entry.notice.severity;
+                    (severity == NoticeSeverity::Progress, severity)
+                })
                 .map(|(index, _)| index)
                 .expect("an overflowing log holds more than the new entry");
             self.entries.remove(index);
@@ -809,6 +847,12 @@ impl TransientNotice {
         Self::new(NoticeSeverity::Success, message)
     }
 
+    /// Work under way, reported under `key`. It never expires, so the key is
+    /// what withdraws it, or replaces it with the outcome, once the work ends.
+    fn progress(key: NoticeKey, message: impl Into<String>) -> Self {
+        Self::new(NoticeSeverity::Progress, message).with_key(key)
+    }
+
     fn warning(message: impl Into<String>) -> Self {
         Self::new(NoticeSeverity::Warning, message)
     }
@@ -869,7 +913,7 @@ fn notice_surface_with_footer<'a>(
     compact: bool,
 ) -> Element<'a, Message> {
     const ICON_SIZE: u16 = 16;
-    let mut children = vec![severity.icon().handle().icon().size(ICON_SIZE).into(), body];
+    let mut children = vec![severity.mark(ICON_SIZE), body];
     if let Some(action) = action {
         children.push(action);
     }
@@ -15666,7 +15710,7 @@ impl Cagents {
                 NoticeSeverity::Warning => {
                     tracing::warn!(message = %notice.message, details, "application notice")
                 }
-                NoticeSeverity::Success => {}
+                NoticeSeverity::Success | NoticeSeverity::Progress => {}
             }
             self.notices.record(notice);
         }

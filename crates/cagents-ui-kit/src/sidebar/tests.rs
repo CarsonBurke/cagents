@@ -5454,19 +5454,19 @@ fn copying_a_path_needs_neither_file_management_nor_a_file() {
 }
 
 #[test]
-fn device_window_menus_offer_only_what_runs_on_the_device() {
+fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
     let editors = [SidebarEditor {
         id: "code".into(),
         name: "Open in Code".into(),
         icon: "code".into(),
     }];
     let worktree = Some(WorktreeId::from_uuid(Uuid::from_u128(2)));
-    let labels = |worktree_id, device| {
+    let labels = |worktree_id, github_ready, device| {
         project_menu_commands(
             project_id(1),
             worktree_id,
             true,
-            true,
+            github_ready,
             ProjectMenus {
                 editors: &editors,
                 device,
@@ -5477,7 +5477,7 @@ fn device_window_menus_offer_only_what_runs_on_the_device() {
         .map(|(label, _, command)| (label, command))
         .collect::<Vec<_>>()
     };
-    let local = labels(worktree, None);
+    let local = labels(worktree, true, None);
     for command in [
         ProjectCommand::NewWorktreeFromBranch,
         ProjectCommand::PullRequest,
@@ -5490,28 +5490,30 @@ fn device_window_menus_offer_only_what_runs_on_the_device() {
         );
     }
     assert!(local.contains(&("Show in file manager".into(), ProjectCommand::Reveal)));
-    for row in [worktree, None] {
-        let device = labels(row, Some("amd"));
-        assert!(
-            device.contains(&("Browse files on amd".into(), ProjectCommand::Reveal)),
-            "{device:?}"
-        );
-        assert_eq!(
-            device
-                .iter()
-                .any(|(_, command)| *command == ProjectCommand::NewWorktreeFromBranch),
-            row.is_some()
-        );
-        // The app's `device_ui` tests check the listed commands are routed.
-        for (_, command) in &device {
+    for github_ready in [false, true] {
+        for row in [worktree, None] {
+            let device = labels(row, github_ready, Some("amd"));
+            let offers = |command| device.iter().any(|(_, listed)| *listed == command);
             assert!(
-                !matches!(
-                    command,
-                    ProjectCommand::PullRequest
-                        | ProjectCommand::RepositoryUrl
-                        | ProjectCommand::OpenEditor(_)
-                ),
-                "{command:?} is offered in a device window"
+                device.contains(&("Browse files on amd".into(), ProjectCommand::Reveal)),
+                "{device:?}"
+            );
+            assert_eq!(offers(ProjectCommand::NewWorktreeFromBranch), row.is_some());
+            assert_eq!(
+                offers(ProjectCommand::PullRequest),
+                github_ready && row.is_some(),
+                "{device:?}"
+            );
+            assert_eq!(
+                offers(ProjectCommand::RepositoryUrl),
+                github_ready,
+                "{device:?}"
+            );
+            assert!(
+                device
+                    .iter()
+                    .all(|(_, command)| !matches!(command, ProjectCommand::OpenEditor(_))),
+                "{device:?}"
             );
         }
     }
