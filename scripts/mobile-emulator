@@ -6,6 +6,7 @@
 #   scripts/mobile-emulator install APK                       # install or replace the app
 #   scripts/mobile-emulator pair CODE                         # open a pairing code in the app
 #   scripts/mobile-emulator shot NAME [DIR]                   # DIR/NAME.webp (default ./shots)
+#   scripts/mobile-emulator demo                              # steady status bar again
 #   scripts/mobile-emulator adb ARGUMENTS...                  # adb, aimed at this emulator
 #   scripts/mobile-emulator stop                              # shut it down
 #
@@ -44,6 +45,18 @@ serial=emulator-$port
 state=${XDG_RUNTIME_DIR:-/tmp}/cagents-mobile-emulator-$port
 device() { "$adb" -s "$serial" "$@"; }
 
+# A fixed clock, full battery, wifi and no notification icons in the status
+# bar. A System UI that restarts, as it can when the guest is busy, forgets it.
+demo_mode() {
+    device shell settings put global sysui_demo_allowed 1
+    local command
+    for command in "enter" "clock -e hhmm 0930" "battery -e level 100 -e plugged false" \
+        "notifications -e visible false" "network -e wifi show -e level 4"; do
+        # shellcheck disable=SC2086 # each entry is the demo command's own words
+        device shell am broadcast -a com.android.systemui.demo -e command $command >/dev/null
+    done
+}
+
 case $command in
 start)
     [ -x "$sdk/emulator/emulator" ] || die "no emulator under $sdk; install it with sdkmanager emulator"
@@ -61,18 +74,13 @@ start)
         [ $SECONDS -lt $deadline ] || die "not booted after 300 s; see $state.log"
         sleep 2
     done
-    # Steady screenshots: no animations, a fixed clock and full battery,
-    # no notification icons, and the screen kept on.
+    # Steady screenshots: no animations, a steady status bar, and the
+    # screen kept on.
     device shell settings put global window_animation_scale 0
     device shell settings put global transition_animation_scale 0
     device shell settings put global animator_duration_scale 0
     device shell svc power stayon true
-    device shell settings put global sysui_demo_allowed 1
-    device shell am broadcast -a com.android.systemui.demo -e command enter >/dev/null
-    device shell am broadcast -a com.android.systemui.demo -e command clock -e hhmm 0930 >/dev/null
-    device shell am broadcast -a com.android.systemui.demo -e command battery -e level 100 -e plugged false >/dev/null
-    device shell am broadcast -a com.android.systemui.demo -e command notifications -e visible false >/dev/null
-    device shell am broadcast -a com.android.systemui.demo -e command network -e wifi show -e level 4 >/dev/null
+    demo_mode
     device shell input keyevent KEYCODE_WAKEUP
     device shell wm dismiss-keyguard 2>/dev/null || true
     echo "$serial ready ($avd)"
@@ -99,6 +107,7 @@ shot)
     rm "$png"
     echo "$dir/$1.webp"
     ;;
+demo) demo_mode ;;
 adb) device "$@" ;;
 stop)
     if [ -s "$state.pid" ]; then

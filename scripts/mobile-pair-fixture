@@ -58,7 +58,7 @@ die() { echo "mobile-pair-fixture: $*" >&2; exit 1; }
 # directory of the fixture's own, or inside a native-evidence task's fixture.
 bridge_command() {
     if [ -n "${evidence_task:-}" ]; then
-        printf '%s --task %s cli daemon bridge --mobile' "$evidence_tool" "$evidence_task"
+        printf '%s --task %s cli daemon bridge --mobile' "${evidence_tool:?}" "$evidence_task"
     else
         printf 'env HOME=%s/home XDG_RUNTIME_DIR=%s/run %s/cagents daemon bridge --mobile' "$base" "$base" "$bin"
     fi
@@ -133,9 +133,8 @@ EOF
                 # The copy `--remote` made for this task runs its sessions;
                 # otherwise the checkout this script came from.
                 tool=$(dirname "$0")/native-evidence
-                for copy in "$(git -C "$(dirname "$0")" rev-parse --show-toplevel 2>/dev/null)"/.worktrees/cev-"${evidence_task##*/}"-tool/scripts/native-evidence; do
-                    [ -x "$copy" ] && tool=$copy
-                done
+                copy=$(git -C "$(dirname "$0")" rev-parse --show-toplevel 2>/dev/null)/.worktrees/cev-${evidence_task##*/}-tool/scripts/native-evidence
+                [ -x "$copy" ] && tool=$copy
             fi
             printf 'evidence_tool=%q\n' "$(cd "$(dirname "$tool")" && pwd)/${tool##*/}"
         fi

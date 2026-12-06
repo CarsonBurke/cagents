@@ -215,6 +215,9 @@ The scene has chats waiting on an approval and on a question, one at work
 that streams its answer on `stream`, finished and failed ones, and terminal
 agents. `mobile-emulator shot` uses the emulator's own capture: with software
 rendering, `adb shell screencap` can keep returning the launch splash.
-`adb shell cmd uimode night yes` gives the dark theme, and `wm size` with
-`wm density` a tablet-sized layout. The pairing screen names the build host's
+A debug build's first screen after an install can take half a minute to draw
+while the guest compiles it; wait for it rather than reading the splash as a
+hang. If System UI restarts, `mobile-emulator demo` steadies the status bar
+again. `adb shell cmd uimode night yes` gives the dark theme, and `wm size`
+with `wm density` a tablet-sized layout. The pairing screen names the build host's
 user and hostname; mask them before publishing a capture.
