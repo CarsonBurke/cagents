@@ -805,7 +805,8 @@ mod tests {
             )
             .unwrap();
         assert!(
-            plan.contains("USING COVERING INDEX pane_chat_allocations_by_pane"),
+            plan.starts_with("SEARCH ")
+                && plan.contains("USING COVERING INDEX pane_chat_allocations_by_pane (pane=?)"),
             "{plan}"
         );
     }
