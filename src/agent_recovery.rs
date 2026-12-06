@@ -10,6 +10,10 @@ use serde::{Deserialize, Serialize};
 use super::LaunchRecipe;
 use crate::agent::Provider;
 
+#[cfg(feature = "host")]
+#[path = "agent_recovery/reports.rs"]
+pub mod reports;
+
 const MAX_HINT_BYTES: usize = 16 * 1024;
 const MAX_ARGV_BYTES: usize = 8 * 1024;
 #[cfg(feature = "host")]
@@ -1789,6 +1793,18 @@ struct ForegroundRequest<'a> {
     hint: Option<&'a LaunchRecipe>,
     /// Exact, process-bound activity evidence.
     agent: bool,
+    reports: &'a [reports::Report],
+}
+
+#[cfg(feature = "host")]
+impl ForegroundRequest<'_> {
+    fn process_only() -> Self {
+        Self {
+            hint: None,
+            agent: true,
+            reports: &[],
+        }
+    }
 }
 
 /// Outcome of one half of a descent. `Failed` is what the single-purpose
@@ -1843,7 +1859,7 @@ fn observed_half<T>(result: Result<Option<T>, ()>) -> Half<T> {
 
 #[cfg(feature = "host")]
 struct ForegroundEvidence {
-    hint: Half<String>,
+    hint: Half<(String, Option<reports::ReportedSession>)>,
     agent: Half<AgentProcess>,
 }
 
@@ -1892,6 +1908,7 @@ pub struct ForegroundObservation {
     pub hint: Option<String>,
     /// Raw executable/script/account identity of the foreground agent.
     pub agent: Option<AgentProcess>,
+    pub reported_session: Option<reports::ReportedSession>,
 }
 
 /// Follow the actual PTY foreground group's launcher children once, answering
@@ -1902,7 +1919,11 @@ pub struct ForegroundObservation {
 /// `environ` and lists its children, so the second descent doubled the cost of
 /// an observation without being able to see anything the first could not.
 #[cfg(feature = "host")]
-pub fn foreground_observation(pid: libc::pid_t, base: &LaunchRecipe) -> ForegroundObservation {
+pub fn foreground_observation(
+    pid: libc::pid_t,
+    base: &LaunchRecipe,
+    reports: &[reports::Report],
+) -> ForegroundObservation {
     let Some(group) = foreground_group(pid) else {
         return ForegroundObservation::default();
     };
@@ -1914,11 +1935,20 @@ pub fn foreground_observation(pid: libc::pid_t, base: &LaunchRecipe) -> Foregrou
         ForegroundRequest {
             hint: Some(base),
             agent: true,
+            reports,
         },
     );
+    let (hint, reported_session) = evidence
+        .hint
+        .resolve()
+        .ok()
+        .flatten()
+        .map(|(hint, reported)| (Some(hint), reported))
+        .unwrap_or_default();
     ForegroundObservation {
-        hint: evidence.hint.resolve().ok().flatten(),
+        hint,
         agent: evidence.agent.resolve().ok().flatten(),
+        reported_session,
     }
 }
 
@@ -1934,10 +1964,7 @@ pub fn foreground_agent(pid: libc::pid_t) -> Option<AgentProcess> {
         pid,
         group,
         &mut 64,
-        ForegroundRequest {
-            hint: None,
-            agent: true,
-        },
+        ForegroundRequest::process_only(),
     )
     .agent
     .resolve()
@@ -1963,10 +1990,7 @@ fn inspect_agent_process(
         pid,
         group,
         remaining,
-        ForegroundRequest {
-            hint: None,
-            agent: true,
-        },
+        ForegroundRequest::process_only(),
     )
     .agent
     .resolve()
@@ -1990,10 +2014,12 @@ fn inspect_process(
         ForegroundRequest {
             hint: Some(base),
             agent: true,
+            reports: &[],
         },
     )
     .hint
     .resolve()
+    .map(|result| result.map(|(hint, _)| hint))
 }
 
 #[cfg(feature = "host")]
@@ -2094,13 +2120,49 @@ fn walk_foreground(
     } = launch;
     if observe_hint {
         evidence.hint = match inherited {
-            Some(launch) => observed_half(recovery_observation(
-                &view,
-                pid,
-                launch,
-                start,
-                runtime_environment,
-            )),
+            Some(launch) => {
+                let reported = exact.as_ref().and_then(|exact| {
+                    let provider = Provider::recognize_launch(exact)?;
+                    let report = request
+                        .reports
+                        .iter()
+                        .find(|report| report.process() == AgentProcessIdentity { pid, start })?;
+                    let homes = crate::account::home::Homes::installation()?;
+                    let session = report.session(
+                        &homes,
+                        AgentProcessIdentity { pid, start },
+                        provider,
+                        exact,
+                    )?;
+                    if report.use_provider_receipt() {
+                        // A background fork can send SessionStart from this
+                        // process without moving the conversation in the TUI.
+                        return None;
+                    }
+                    if report.ended()
+                        && let Some(root) = provider.session_root(exact)
+                        && let Some(SessionIdentity::Exact(id)) =
+                            claude_process_identity(&root, pid, exact, start)
+                        && id != session.id
+                    {
+                        // Older Claude versions can miss the start hook on a
+                        // switch. Only another saved ID can supersede the end.
+                        return Some(reports::ReportedSession { id, saved: true });
+                    }
+                    Some(session)
+                });
+                observed_half(
+                    recovery_observation(
+                        &view,
+                        pid,
+                        launch,
+                        start,
+                        runtime_environment,
+                        reported.as_ref(),
+                    )
+                    .map(|hint| hint.map(|hint| (hint, reported))),
+                )
+            }
             None => Half::Failed,
         };
     }
@@ -2131,9 +2193,16 @@ fn recovery_observation(
     raw: LaunchRecipe,
     start: u64,
     runtime_environment: bool,
+    reported: Option<&reports::ReportedSession>,
 ) -> Result<Option<String>, ()> {
     let launch = Provider::normalize_launch(raw).ok_or(())?;
-    let identity = if runtime_environment {
+    let identity = if let Some(reported) = reported {
+        Some(if reported.saved {
+            SessionIdentity::Exact(reported.id.clone())
+        } else {
+            SessionIdentity::Ambiguous
+        })
+    } else if runtime_environment {
         process_runtime_identity(view, pid, &launch, start)
     } else {
         Some(SessionIdentity::Ambiguous)
@@ -2323,6 +2392,9 @@ mod tests {
                 "CODEX_THREAD_ID",
                 "CODEX_ESCALATE_SOCKET",
                 "OMP_SESSION_ID",
+                reports::REPORTER_ENV,
+                reports::SOCKET_ENV,
+                reports::TOKEN_ENV,
             ] {
                 for persistable in [false, true] {
                     assert!(
@@ -2854,6 +2926,7 @@ mod tests {
                 ForegroundRequest {
                     hint: Some(&base),
                     agent: true,
+                    reports: &[],
                 },
             )
             .unwrap();
@@ -2866,6 +2939,7 @@ mod tests {
             ForegroundRequest {
                 hint: Some(&base),
                 agent: true,
+                reports: &[],
             },
         )
         .unwrap();
@@ -2927,6 +3001,7 @@ mod tests {
                     ForegroundRequest {
                         hint: Some(&base),
                         agent: true,
+                        reports: &[],
                     },
                 )
                 .unwrap();
@@ -2955,6 +3030,7 @@ mod tests {
         let request = ForegroundRequest {
             hint: Some(&base),
             agent: true,
+            reports: &[],
         };
         assert!(read_process_launch(&ProcessView::Proc(root.clone()), request).is_none());
         let mut environment = b"UNOBSERVED=".to_vec();
@@ -2971,6 +3047,7 @@ mod tests {
         let request = ForegroundRequest {
             hint: Some(&base),
             agent: true,
+            reports: &[],
         };
         let observed = read_process_launch(&ProcessView::Proc(root), request).unwrap();
         assert_eq!(observed.inherited.unwrap().arguments, base.arguments);
@@ -4364,7 +4441,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(2);
         let recipe = loop {
             let pid = child.0.id() as libc::pid_t;
-            let observation = foreground_observation(pid, &base);
+            let observation = foreground_observation(pid, &base, &[]);
             if let Some(recipe) = observation.hint.as_deref().and_then(recipe_from_hint) {
                 let agent = foreground_agent(pid).expect("the foreground agent is inspectable");
                 assert_eq!(agent.provider, Provider::Codex);
@@ -4384,6 +4461,6 @@ mod tests {
             directory.path().canonicalize().unwrap()
         );
         drop(child);
-        assert!(foreground_observation(0, &base).hint.is_none());
+        assert!(foreground_observation(0, &base, &[]).hint.is_none());
     }
 }

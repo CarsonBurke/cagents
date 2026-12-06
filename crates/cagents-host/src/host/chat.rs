@@ -1121,7 +1121,10 @@ fn resolve_source(
     if !provider.has_native_chat() {
         return Err(unavailable(provider.native_chat_refusal()));
     }
-    let process = handle.observe_agent_process().ok_or_else(|| {
+    let observation = handle
+        .observe_conversation()
+        .map_err(retryable_unavailable)?;
+    let process = observation.agent.ok_or_else(|| {
         retryable_unavailable(
             "No supported foreground agent is running in this terminal. Focus its CLI and retry.",
         )
@@ -1131,7 +1134,8 @@ fn resolve_source(
             "The foreground provider changed; retry from the current terminal",
         ));
     }
-    let hint = handle.observe_agent().map_err(retryable_unavailable)?;
+    let hint = observation.hint;
+    let reported = observation.reported_session;
     let fresh = crate::model::agent_recovery::fresh_omp_session(&process);
     if fresh.is_some()
         && !handle.agent_activity().is_some_and(|activity| {
@@ -1142,8 +1146,15 @@ fn resolve_source(
             "Wait for the fresh agent to be idle before switching; an unsaved in-flight exchange will not be discarded.",
         ));
     }
-    let public_id =
-        crate::agent::observe::exact_session(&process).map_err(retryable_unavailable)?;
+    let public_id = match &reported {
+        Some(report) if report.saved => Some(report.id.clone()),
+        Some(_) => {
+            return Err(retryable_unavailable(
+                "The active conversation has not been saved yet. Retry once the provider has saved it.",
+            ));
+        }
+        None => crate::agent::observe::exact_session(&process).map_err(retryable_unavailable)?,
+    };
     let observed_id = public_id.or_else(|| {
         // A shared-server TUI can switch threads without changing argv or PID.
         // Even an original `resume ID` is only a preview suggestion, not current
@@ -1220,9 +1231,12 @@ fn resolve_source(
     } else {
         crate::model::agent_recovery::hint_from_launch(&recipe)
     }.ok_or_else(|| unavailable("The native launch cannot be saved as a bounded recovery hint; the source has not been stopped"))?;
-    if handle.observe_agent_process().as_ref() != Some(&process) {
+    let current = handle
+        .observe_conversation()
+        .map_err(retryable_unavailable)?;
+    if current.agent.as_ref() != Some(&process) || current.reported_session != reported {
         return Err(error(
-            "The foreground process changed while resolving its conversation; retry",
+            "The foreground conversation changed while it was being resolved; retry",
         ));
     }
     Ok((process, recipe, id, Some(hint), fresh, execution))

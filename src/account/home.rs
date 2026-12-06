@@ -399,6 +399,12 @@ impl Homes {
             link_shared(provider, system_home, &path, codex_config);
         }
         created.revalidate()?;
+        #[cfg(feature = "host")]
+        if let Err(error) =
+            crate::model::agent_recovery::reports::install_in_new_home(provider, &path)
+        {
+            tracing::debug!(%error, "Could not install the managed conversation hook");
+        }
         Ok((key, path))
     }
 
