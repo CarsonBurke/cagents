@@ -86,6 +86,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -269,7 +270,9 @@ fun DecisionSheet(
                 maxWidth >= BESIDE_WIDTH -> Fit.Beside
                 else -> Fit.Tight
             }
-            val all = (height - statusBar - TITLE_BAR).coerceAtLeast(MIN_ROOM)
+            // Never more than there is: with the keyboard up on a phone on its
+            // side, the title gives way before the answers do.
+            val all = (height - statusBar - TITLE_BAR).coerceAtLeast(MIN_ROOM).coerceAtMost(height)
             Column(Modifier.widthIn(max = if (fit == Fit.Beside) maxWidth else SHEET_MEASURE)) {
                 DecisionPanel(
                     requests, request, decision, state, features, enabled, onAnswer,
@@ -294,6 +297,9 @@ private val TITLE_BAR = 64.dp
 
 /** The least width at which a short sheet sets its answers beside the request. */
 private val BESIDE_WIDTH = 600.dp
+
+/** The most of a short sheet the answers take beneath the request, leaving the rest to the request. */
+private const val ANSWERS_SHARE = 0.6f
 
 /** How wide the answers are beside the request. */
 private val ANSWERS_WIDTH = 300.dp
@@ -496,7 +502,10 @@ private fun DecisionPanel(
                 inline(Modifier)
             }
             HorizontalDivider(Modifier.padding(top = 8.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-            actions(Modifier)
+            // The request keeps a share, so it's never decided unseen; a note
+            // being written takes what it needs.
+            val noting = state.notingFor(request.id) != null
+            actions(if (noting) Modifier else Modifier.heightIn(max = room.limit * ANSWERS_SHARE))
         }
         return
     }
@@ -1063,6 +1072,9 @@ private fun NoteComposer(
         maxLines = 5,
         enabled = live,
         shape = RoundedCornerShape(12.dp),
+        // Sent from the keyboard too, which may cover the button on a short screen.
+        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences, imeAction = ImeAction.Send),
+        keyboardActions = KeyboardActions(onSend = { if (live) onSend() }),
         modifier = Modifier.fillMaxWidth(),
     )
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
