@@ -28,11 +28,9 @@
 //! another runtime lock, a claimant watches that lock for [`HANDOFF`] and is
 //! refused if anybody takes it meanwhile.
 //!
-//! Whether a runtime lock is held is read from `/proc/locks` on Linux, so a
-//! check from another session never takes a lock that session's daemon,
-//! updater or windows may be taking at that moment. That list leaves out
-//! locks held from another PID namespace; only the second rule, which
-//! matters during an update, depends on it.
+//! Runtime leases are exclusive. Test the recorded file with a shared probe
+//! so that other observers do not keep a stale claim alive. The lock listing
+//! is incomplete across PID namespaces and can skip locks during one read.
 
 use super::*;
 use serde::{Deserialize, Serialize};
@@ -709,105 +707,7 @@ fn taken_within(guard: &Path, within: Duration) -> bool {
 /// Whether a recorded runtime lock remains held or cannot safely be inspected.
 /// A missing name can be released, including when its runtime directory ended.
 fn guard_held(path: &Path) -> bool {
-    let lock = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-        .open(path)
-    {
-        Ok(lock) => lock,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return false,
-        Err(_) => return true,
-    };
-    let Ok(metadata) = lock.metadata() else {
-        return true;
-    };
-    if !metadata.is_file() || metadata.uid() != current_uid() {
-        return true;
-    }
-    #[cfg(target_os = "linux")]
-    match listed_flock(&lock, &metadata) {
-        Listed::Held => return true,
-        Listed::Free => return false,
-        Listed::Unknown => {}
-    }
-    // Owners take an exclusive lease. Probe it with a shared read lock:
-    // a read-only descriptor cannot request an exclusive lock on NFS.
     private_lock_is_held(path).unwrap_or(true)
-}
-
-#[cfg(target_os = "linux")]
-#[derive(Debug, PartialEq, Eq)]
-enum Listed {
-    Held,
-    Free,
-    /// The list can't be read, names only a file on another device with this
-    /// inode number, which may be this one under another device number, or
-    /// leaves out a file it may list under another device and inode.
-    Unknown,
-}
-
-/// Whether `/proc/locks` lists an exclusive flock held on `lock`, which `metadata`
-/// describes.
-#[cfg(target_os = "linux")]
-fn listed_flock(lock: &File, metadata: &fs::Metadata) -> Listed {
-    let Ok(locks) = fs::read_to_string("/proc/locks") else {
-        return Listed::Unknown;
-    };
-    match parse_locks(&locks, metadata.dev(), metadata.ino()) {
-        // The list names a file by the device and inode of the filesystem
-        // underneath, which overlayfs, for one, reports differently. A
-        // runtime directory is normally tmpfs, which reports the same ones.
-        Listed::Free if !on_tmpfs(lock) => Listed::Unknown,
-        listed => listed,
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn on_tmpfs(file: &File) -> bool {
-    const TMPFS_MAGIC: i64 = 0x0102_1994;
-    let mut status = std::mem::MaybeUninit::<libc::statfs>::uninit();
-    // SAFETY: fstatfs fills the buffer for a descriptor this function borrows.
-    if unsafe { libc::fstatfs(file.as_raw_fd(), status.as_mut_ptr()) } != 0 {
-        return false;
-    }
-    // SAFETY: fstatfs succeeded, so it filled the buffer.
-    #[allow(clippy::unnecessary_cast)]
-    let kind = unsafe { status.assume_init() }.f_type as i64;
-    kind == TMPFS_MAGIC
-}
-
-/// What `locks`, in the format of `/proc/locks`, says about an exclusive flock on the
-/// file with `device` and `inode`.
-#[cfg(target_os = "linux")]
-fn parse_locks(locks: &str, device: u64, inode: u64) -> Listed {
-    // The kernel prints a device's major and minor numbers in hex.
-    let major = ((device >> 8) & 0xfff) | ((device >> 32) & !0xfff);
-    let minor = (device & 0xff) | ((device >> 12) & !0xff);
-    let device = format!("{major:02x}:{minor:02x}");
-    let inode = inode.to_string();
-    let mut listed = Listed::Free;
-    for line in locks.lines() {
-        // "1: FLOCK  ADVISORY  WRITE 1234 00:1a:5678 0 EOF"; a process waiting
-        // for the lock is listed as "1: -> FLOCK ...", and holds nothing.
-        let mut fields = line.split_whitespace().skip(1);
-        // A shared probe of a window slot does not protect its saved state.
-        if fields.next() != Some("FLOCK")
-            || fields.next() != Some("ADVISORY")
-            || fields.next() != Some("WRITE")
-        {
-            continue;
-        }
-        let Some((on, number)) = fields.nth(1).and_then(|file| file.rsplit_once(':')) else {
-            continue;
-        };
-        if number == inode {
-            if on == device {
-                return Listed::Held;
-            }
-            listed = Listed::Unknown;
-        }
-    }
-    listed
 }
 
 fn read(file: &File) -> io::Result<Record> {
@@ -1031,49 +931,25 @@ mod tests {
         assert!(!guard_held(&runtime.lock));
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn the_lock_list_shows_a_held_runtime_lock_and_not_a_released_one() {
-        let runtime = Runtime::new();
-        let lease = runtime.hold();
-        let listed = || {
-            let file = File::open(&runtime.lock).unwrap();
-            let metadata = file.metadata().unwrap();
-            listed_flock(&file, &metadata)
-        };
-        assert_ne!(listed(), Listed::Free);
-        drop(lease);
-        assert_ne!(listed(), Listed::Held);
-    }
+    fn a_saved_guard_reports_the_exclusive_lease_after_its_recorded_owner_leaves() {
+        let claims = tempfile::tempdir().unwrap();
+        let (serving, other) = (Runtime::new(), Runtime::new());
+        let path = claims.path().join(DAEMON_CLAIM);
+        let mut owner = record(&serving.lock, None).unwrap();
+        owner.pid = u32::MAX;
+        drop(create_claim(&path, &owner).unwrap());
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn the_lock_list_counts_only_a_flock_held_on_the_same_file() {
-        // Device 0x1a is major 0, minor 0x1a.
-        let held = "1: FLOCK  ADVISORY  WRITE 1234 00:1a:5678 0 EOF\n";
-        assert_eq!(parse_locks(held, 0x1a, 5678), Listed::Held);
-        assert_eq!(parse_locks(held, 0x1a, 5679), Listed::Free);
-        assert_eq!(parse_locks("", 0x1a, 5678), Listed::Free);
+        let updater = serving.hold();
+        let refusal = served_elsewhere(&path, &other.lock).unwrap().unwrap();
+        assert_eq!(refusal.pid(), None);
+        assert_eq!(refusal.runtime(), Some(owner.runtime.as_path()));
+        drop(updater);
 
-        let probe = "1: FLOCK  ADVISORY  READ 1234 00:1a:5678 0 EOF\n";
-        assert_eq!(parse_locks(probe, 0x1a, 5678), Listed::Free);
-
-        let waiting = "1: FLOCK  ADVISORY  WRITE 1234 00:1a:9 0 EOF\n\
-                       1: -> FLOCK  ADVISORY  WRITE 4321 00:1a:5678 0 EOF\n";
-        assert_eq!(parse_locks(waiting, 0x1a, 5678), Listed::Free);
-
-        let posix = "1: POSIX  ADVISORY  WRITE 1234 00:1a:5678 0 EOF\n";
-        assert_eq!(parse_locks(posix, 0x1a, 5678), Listed::Free);
-
-        let elsewhere = "1: FLOCK  ADVISORY  WRITE 1234 00:2b:5678 0 EOF\n";
-        assert_eq!(parse_locks(elsewhere, 0x1a, 5678), Listed::Unknown);
-        let also_here = format!("{elsewhere}2: FLOCK  ADVISORY  WRITE 99 00:1a:5678 0 EOF\n");
-        assert_eq!(parse_locks(&also_here, 0x1a, 5678), Listed::Held);
-
-        // A major number past 0xff, as for device-mapper volumes, in hex.
-        let mapped = libc::makedev(0x103, 2);
-        let line = "1: FLOCK  ADVISORY  WRITE 1234 103:02:77 0 EOF\n";
-        assert_eq!(parse_locks(line, mapped, 77), Listed::Held);
+        let observer = owned_lock(&serving.lock, libc::LOCK_SH | libc::LOCK_NB).unwrap();
+        assert_eq!(served_elsewhere(&path, &other.lock).unwrap(), None);
+        drop(observer);
+        assert_eq!(served_elsewhere(&path, &other.lock).unwrap(), None);
     }
 
     #[test]

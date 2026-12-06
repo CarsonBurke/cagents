@@ -403,6 +403,7 @@ impl HostLease {
                 && (taken || lease_taker_exited(lock))
                 && recorded_owner_exited(lock)
         };
+        let mut shared_probe_since = None;
         let (lock, _maintenance) = loop {
             // Sharing the inventory description must not let startup publish
             // its PID while the updater is reading or converting the stopped
@@ -435,7 +436,12 @@ impl HostLease {
             match try_inventory_lease(&lock, || !shared_handoff && copies_closing(&lock, false))? {
                 InventoryLeaseAttempt::Acquired => break (lock, maintenance),
                 InventoryLeaseAttempt::WaitForCopies => {}
-                InventoryLeaseAttempt::Held => {
+                InventoryLeaseAttempt::SharedProbe
+                    if shared_probe_since
+                        .get_or_insert_with(std::time::Instant::now)
+                        .elapsed()
+                        < instance::PEER_PROBE_ALLOWANCE => {}
+                InventoryLeaseAttempt::Held | InventoryLeaseAttempt::SharedProbe => {
                     return Err(PlatformError::AlreadyRunning {
                         path: paths.socket.clone(),
                     });
@@ -485,21 +491,7 @@ impl HostLease {
             Err(error) => return Err(error.into()),
         };
         validate_lock_file(path, &lock.metadata()?, current_uid())?;
-        // SAFETY: flock receives a live, validated descriptor and scalar flags.
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            let error = io::Error::last_os_error();
-            return if error.kind() == io::ErrorKind::WouldBlock {
-                Ok(true)
-            } else {
-                Err(error.into())
-            };
-        }
-        // Explicit release also covers copies inherited by a concurrent fork.
-        // SAFETY: this descriptor owns the exclusive lock acquired above.
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) } != 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-        Ok(false)
+        Ok(instance::exclusive_lock_is_held(&lock)?)
     }
 
     /// Holds the daemon's exclusive lease while a development fixture seeds
@@ -667,6 +659,7 @@ const PREDECESSOR_COPY_POLL: std::time::Duration = std::time::Duration::from_mil
 enum InventoryLeaseAttempt {
     Acquired,
     WaitForCopies,
+    SharedProbe,
     Held,
 }
 
@@ -684,7 +677,15 @@ fn try_inventory_lease(
         // owner check. Try the lease again before refusing it.
         Err(fs::TryLockError::WouldBlock) => match lock.try_lock() {
             Ok(()) => Ok(InventoryLeaseAttempt::Acquired),
-            Err(fs::TryLockError::WouldBlock) => Ok(InventoryLeaseAttempt::Held),
+            // A shared observer owns no daemon state and releases its probe
+            // immediately. Give it a bounded chance to leave the lease free.
+            Err(fs::TryLockError::WouldBlock) => {
+                if instance::exclusive_lock_is_held(lock)? {
+                    Ok(InventoryLeaseAttempt::Held)
+                } else {
+                    Ok(InventoryLeaseAttempt::SharedProbe)
+                }
+            }
             Err(fs::TryLockError::Error(error)) => Err(error),
         },
         Err(fs::TryLockError::Error(error)) => Err(error),
@@ -1702,6 +1703,33 @@ mod tests {
             }),
             Ok(InventoryLeaseAttempt::Acquired)
         ));
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_shared_observer_delays_admission_without_claiming_the_daemon_lease() {
+        let root = tempdir().unwrap();
+        let paths = paths(root.path().join("runtime"));
+        fs::create_dir(&paths.directory).unwrap();
+        let observer = instance::owned_lock(&paths.lock, libc::LOCK_SH | libc::LOCK_NB).unwrap();
+        let contender = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&paths.lock)
+            .unwrap();
+
+        assert!(!HostLease::is_held(&paths).unwrap());
+        assert!(matches!(
+            try_inventory_lease(&contender, || false),
+            Ok(InventoryLeaseAttempt::SharedProbe)
+        ));
+        drop(observer);
+
+        assert!(matches!(
+            try_inventory_lease(&contender, || false),
+            Ok(InventoryLeaseAttempt::Acquired)
+        ));
+        assert!(HostLease::is_held(&paths).unwrap());
     }
 
     #[cfg(all(feature = "host", target_os = "linux"))]

@@ -387,7 +387,7 @@ pub fn owned_file_lock(lock: File, operation: i32) -> io::Result<OwnedLock> {
 
 /// Probe with a separate open file description so a shared observer never
 /// looks like an exclusive owner.
-fn exclusive_lock_is_held(probe: &File) -> io::Result<bool> {
+pub(crate) fn exclusive_lock_is_held(probe: &File) -> io::Result<bool> {
     match probe.try_lock_shared() {
         Ok(()) => probe.unlock().map(|()| false),
         Err(fs::TryLockError::WouldBlock) => Ok(true),
@@ -1534,7 +1534,7 @@ pub(crate) fn verified_windows_for_daemon(
 const UNLEASED_OWNER_PATIENCE: Duration = Duration::from_secs(2);
 const UNLEASED_OWNER_POLL: Duration = Duration::from_millis(25);
 /// How long a launcher waits for a peer's lock probe to finish.
-const PEER_PROBE_ALLOWANCE: Duration = Duration::from_millis(250);
+pub(crate) const PEER_PROBE_ALLOWANCE: Duration = Duration::from_millis(250);
 const PEER_PROBE_POLL: Duration = Duration::from_millis(5);
 const OLDER_WINDOW_RUNNING: &str = "an older cagents window is running; close it and try again";
 
