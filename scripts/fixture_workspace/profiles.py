@@ -76,6 +76,11 @@ class Profile:
     # Projects in HOME/projects rather than beside it, so the app shows their
     # paths from ~ instead of the fixture's absolute location.
     projects_in_home: bool = False
+    # A long-lived project's busy main checkout: worktrees added to the first
+    # project, and open chats in its main checkout, each in a channel of its
+    # own or sharing one, some titled only by a placeholder.
+    busy_worktrees: int = 0
+    busy_chats: int = 0
     oversized_mib: int = 260
     large_record_mib: int = 31
     large_transcript_mib: int = 220
@@ -218,6 +223,12 @@ PROFILES = {
 PROFILES["website"] = dataclasses.replace(
     PROFILES["sidebar"], name="website", projects_in_home=True,
     description="The sidebar profile with its projects in HOME, as the website's screenshots show them.")
+
+# One project of hundreds of worktrees whose main checkout every channel works
+# in, as the Worktrees view shows a long-lived project.
+PROFILES["busy-checkout"] = dataclasses.replace(
+    PROFILES["small"], name="busy-checkout", busy_worktrees=252, busy_chats=84,
+    description="A project of 256 checkouts whose main checkout holds over 80 open chats, most in channels of their own.")
 
 SCALED = ("historical_worktree_scopes", "view_edits", "second_window_cards", "claude_transcripts", "codex_rollouts")
 
