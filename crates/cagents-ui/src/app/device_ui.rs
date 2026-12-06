@@ -4905,10 +4905,10 @@ mod tests {
             1,
             vec![row(&main, "main"), row(&linked, "feat/reporting")],
         );
-        let channel = ChannelId::new();
+        let channel = crate::model::ChannelId::new();
         Arc::make_mut(&mut app.durable)
             .channels
-            .push(ProjectChannel {
+            .push(crate::model::ProjectChannel {
                 title_source: crate::model::ChannelTitleSource::Manual,
                 id: channel,
                 project_id,

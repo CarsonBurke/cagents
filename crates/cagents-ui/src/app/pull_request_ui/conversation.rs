@@ -2947,7 +2947,7 @@ mod tests {
     /// opens its worktree; it offers only what the row has.
     #[test]
     fn a_rows_menu_offers_what_the_row_has() {
-        let labels = |entries: &[MenuEntry]| -> Vec<&str> {
+        fn labels(entries: &[MenuEntry]) -> Vec<&str> {
             entries
                 .iter()
                 .flat_map(|entry| {
@@ -2958,7 +2958,7 @@ mod tests {
                         .chain([entry.label.as_ref()])
                 })
                 .collect()
-        };
+        }
         let card = CardId::new();
         let pull_request = row(9, Relation::Created);
         let mut checked_out = worktree("/repo/fix-cache", Some(9));
