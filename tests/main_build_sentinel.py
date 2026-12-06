@@ -284,7 +284,7 @@ with open({str(self.prunes)!r}, 'a') as out:
         return self.command("git", "-C", str(self.origin), "rev-parse", "HEAD")
 
     def tick(self):
-        with patch.object(sentinel.time, "time", return_value=self.now):
+        with patch.object(sentinel.time, "time", side_effect=lambda: self.now):
             sentinel.tick(self.repo, self.state, "fixture/repository")
 
     def recorded(self):
@@ -553,10 +553,10 @@ if Path('warning-' + lane).exists():
         self.tick()
         state = json.loads(path.read_text())
         self.assertEqual(state["checked"], tip)
-        self.assertIsNone(sentinel.read_verdict(self.state, self.first))
-        self.assertTrue(sentinel.read_verdict(self.state, tip)["passed"])
+        self.assertTrue(sentinel.read_verdict(self.state, self.first)["passed"])
+        self.assertIsNone(sentinel.read_verdict(self.state, tip))
         self.assertEqual([entry[1] for entry in self.recorded_tests()],
-                         ["cli", "host", *sentinel.TEST_LANES])
+                         ["cli", "host", *list(sentinel.TEST_LANES)[1:]])
 
         release = self.commit("release only")
         with patch.dict(os.environ, CAGENTS_BUILD_YIELD="1", SENTINEL_YIELD_TEST="host"):
@@ -575,6 +575,17 @@ if Path('warning-' + lane).exists():
         self.assertFalse(verdict["passed"])
         self.assertEqual(verdict["lanes"]["cli"]["status"], 101)
         self.assertEqual([entry[1] for entry in self.recorded_tests()].count("cli"), 1)
+
+    def test_an_exact_request_can_complete_the_pass_already_in_progress(self):
+        with patch.dict(os.environ, SENTINEL_YIELD_TEST="host"):
+            self.tick()
+        self.assertIsNone(sentinel.read_verdict(self.state, self.first))
+        with patch.dict(os.environ, CAGENTS_BUILD_YIELD="1", SENTINEL_YIELD_TEST="host"):
+            verdict = sentinel.require_tests(self.repo, self.state, self.first)
+        self.assertTrue(verdict["passed"])
+        self.assertEqual(verdict["sha"], self.first)
+        self.assertEqual([lane for _, lane in self.recorded_tests()],
+                         ["cli", "host", *list(sentinel.TEST_LANES)[1:]])
 
     def test_bisection_defers_then_queues_under_sustained_contention(self):
         self.tick()
@@ -843,6 +854,36 @@ if Path('warning-' + lane).exists():
         self.assertEqual(list(verdict["lanes"]), list(sentinel.TEST_LANES))
         self.assertEqual(json.loads(state_file.read_text())["tested"], tip)
         self.assertFalse(any(entry[:2] == ["issue", "create"] for entry in self.recorded()))
+
+    def test_new_main_checks_can_run_between_slow_lanes_of_one_exact_test_pass(self):
+        tested = self.with_evidence_tool()
+        run = subprocess.run
+
+        def slow_test_lane(args, *parameters, **options):
+            result = run(args, *parameters, **options)
+            if Path(args[0]).name == "cargo-gate" and args[1] == "test":
+                self.now += sentinel.MAIN_FETCH_INTERVAL
+            return result
+
+        with patch.object(sentinel.subprocess, "run", side_effect=slow_test_lane):
+            expected = []
+            tip = tested
+            for lane in sentinel.TEST_LANES:
+                if expected:
+                    self.assertIsNone(sentinel.read_verdict(self.state, tested))
+                    self.assertFalse(any(call[1] == "evidence" for call in self.recorded()))
+                    tip = self.commit(f"merge while waiting for {lane}")
+                self.tick()
+                expected.append([tested, lane])
+                self.assertEqual(self.recorded_tests(), expected)
+                state = json.loads((self.state / "state.json").read_text())
+                self.assertEqual(state["checked"], tip)
+        verdict = sentinel.read_verdict(self.state, tested)
+        self.assertTrue(verdict["passed"])
+        self.assertEqual(list(verdict["lanes"]), list(sentinel.TEST_LANES))
+        self.assertIsNone(sentinel.read_verdict(self.state, tip))
+        self.assertNotIn("background_tests", state)
+        self.assertTrue((self.state / "builds" / tip).is_dir())
 
     def test_the_prebuild_starts_before_the_tests_without_waiting_and_on_every_tick(self):
         self.tick()
