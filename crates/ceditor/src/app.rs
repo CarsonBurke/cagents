@@ -1712,7 +1712,7 @@ impl Editor {
         let task = repository_task(runtime.initial_load(id));
         let mut review = pull_request_review::State::new(
             Arc::new(GitHubService::system("gh")),
-            RepositoryService::system("git"),
+            RepositoryService::shared("git", Arc::new(cagents::process::SystemProcessExecutor)),
         )
         .with_cache(Some(Arc::new(pull_request_review::cache::JsonStore::new(
             self.settings_path.with_file_name("review.json"),
@@ -6535,7 +6535,7 @@ mod tests {
                 let card = add(&mut app, root.to_str().unwrap(), None);
                 app.tab_mut(card).unwrap().review = pull_request_review::State::new(
                     Arc::new(GitHubService::system("gh")),
-                    RepositoryService::system("git"),
+                    RepositoryService::shared("git", Arc::new(cagents::process::SystemProcessExecutor)),
                 );
                 let owner = pull_request_review::ReviewTarget {
                     repository: repository.clone(),

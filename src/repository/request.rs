@@ -76,6 +76,12 @@ pub enum RepositoryRequest {
         worktree: PathBuf,
         request: crate::github::CreatePullRequestRequest,
     },
+    /// One gh or Git command of a pull request's review, run by the device
+    /// in `worktree` if [`DeviceCommand::authorize`] allows it there.
+    Command {
+        worktree: PathBuf,
+        command: DeviceCommand,
+    },
 }
 
 /// The answer to a [`RepositoryRequest`], one variant for each kind of
@@ -94,6 +100,11 @@ pub enum RepositoryReply {
     GitHub(GitHubRead),
     /// What gh made of the request, or why it was not asked.
     PullRequestCreated(Result<crate::github::PullRequestCreationOutcome, String>),
+    /// What the command printed, or why it failed.
+    Command(
+        #[serde(with = "super::device_command::command_result")]
+        Result<ProcessOutput, ProcessFailure>,
+    ),
 }
 
 /// The answer to [`RepositoryRequest::GitHub`].
@@ -116,7 +127,8 @@ impl RepositoryRequest {
             | Self::Continue { worktree, .. }
             | Self::Skip { worktree, .. }
             | Self::GitHub { worktree, .. }
-            | Self::CreatePullRequest { worktree, .. } => worktree,
+            | Self::CreatePullRequest { worktree, .. }
+            | Self::Command { worktree, .. } => worktree,
             Self::History(request) => &request.worktree,
             Self::Diff(request) => &request.worktree,
             Self::Stage(request) | Self::StageWithConflictMarkers(request) => &request.worktree,
@@ -130,6 +142,9 @@ impl RepositoryRequest {
 
     /// Whether answering it may change the index, the worktree or a ref.
     pub fn mutates(&self) -> bool {
+        if let Self::Command { command, .. } = self {
+            return command.mutates();
+        }
         !matches!(
             self,
             Self::Snapshot { .. }
@@ -158,7 +173,10 @@ impl RepositoryRequest {
             Self::Push(request) => &mut request.worktree,
             Self::Abort { worktree, .. }
             | Self::Continue { worktree, .. }
-            | Self::Skip { worktree, .. } => worktree,
+            | Self::Skip { worktree, .. }
+            // Its directories must resolve inside the checkout the lock is
+            // taken for.
+            | Self::Command { worktree, .. } => worktree,
             Self::Discard(_)
             | Self::Snapshot { .. }
             | Self::MentionFiles { .. }
@@ -206,6 +224,13 @@ impl RepositoryReply {
         match self {
             Self::PullRequestCreated(outcome) => outcome,
             _ => Err(unexpected("a pull request's outcome")),
+        }
+    }
+
+    pub fn into_command(self) -> Result<Result<ProcessOutput, ProcessFailure>, String> {
+        match self {
+            Self::Command(result) => Ok(result),
+            _ => Err(unexpected("a command's outcome")),
         }
     }
 

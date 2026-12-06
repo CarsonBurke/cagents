@@ -48,6 +48,8 @@ pub use mention_files::{
     MAX_MENTION_FILES_BYTES, MENTION_FILES_ARGUMENTS, MentionFilesDigest, MentionFilesRead,
     MentionFilesUnavailable, mention_files_failure, mention_paths,
 };
+mod device_command;
+pub use device_command::{DeviceCommand, DeviceProgram};
 mod request;
 #[cfg(target_os = "macos")]
 pub(crate) use complete_inventory::resolved_git_executable;
@@ -93,7 +95,7 @@ pub use crate::process::{
 };
 pub use crate::process::{
     CancellationToken, CommandSpec, FAILURE_DETAIL_LIMIT, ProcessExecutor, ProcessFailure,
-    ProcessFailureKind, ProcessOutput, SystemProcessExecutor,
+    ProcessFailureKind, ProcessOutput, SharedProcessExecutor, SystemProcessExecutor,
 };
 
 const ZERO_SHA1: &str = "0000000000000000000000000000000000000000";
@@ -4059,6 +4061,13 @@ pub struct RepositoryService<E = SystemProcessExecutor> {
 impl RepositoryService<SystemProcessExecutor> {
     pub fn system(git: impl Into<PathBuf>) -> Self {
         Self::new(git, Arc::new(SystemProcessExecutor))
+    }
+}
+
+impl RepositoryService<SharedProcessExecutor> {
+    /// Git run by an executor chosen at run time, such as a device's.
+    pub fn shared(git: impl Into<PathBuf>, executor: SharedProcessExecutor) -> Self {
+        Self::new(git, Arc::new(executor))
     }
 }
 

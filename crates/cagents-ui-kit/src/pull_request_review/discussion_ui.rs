@@ -2053,7 +2053,7 @@ pub mod test_support {
     pub fn ready() -> State {
         let mut state = State::new(
             Arc::new(ScriptedApi::new()),
-            RepositoryService::system("git"),
+            RepositoryService::shared("git", Arc::new(crate::repository::SystemProcessExecutor)),
         );
         state.target = Some(target(1));
         state.adopt(&loaded(
@@ -2502,7 +2502,10 @@ pub(crate) mod tests {
             let cache = state.cache.clone().unwrap();
             let mut reopened = State::new(
                 Arc::new(ScriptedApi::new()),
-                RepositoryService::system("git"),
+                RepositoryService::shared(
+                    "git",
+                    Arc::new(crate::repository::SystemProcessExecutor),
+                ),
             )
             .with_cache(Some(cache));
             let open = reopened.update(ReviewAction::Open(target));
@@ -2813,7 +2816,7 @@ pub(crate) mod tests {
         let snapshot = cache::Store::load(&reopened, &key).unwrap().unwrap();
         let mut restored = State::new(
             Arc::new(ScriptedApi::new()),
-            RepositoryService::system("git"),
+            RepositoryService::shared("git", Arc::new(crate::repository::SystemProcessExecutor)),
         );
         restored.target = Some(target);
         restored.adopt_cache(snapshot);

@@ -225,6 +225,7 @@ fn an_expired_device_push_does_not_start_another_git_command() {
     let executor = DeadlineExecutor {
         deadline: std::time::Instant::now(),
         per_command: std::time::Duration::from_secs(30),
+        stdout_limit: None,
     };
     let failure = executor
         .execute(&CommandSpec::new("git"), &CancellationToken::new())
@@ -329,6 +330,7 @@ fn a_device_github_request_runs_under_a_deadline() {
     let executor = DeadlineExecutor {
         deadline: std::time::Instant::now() + Duration::from_secs(60),
         per_command: Duration::from_millis(200),
+        stdout_limit: None,
     };
     let started = std::time::Instant::now();
     let failure = executor
@@ -396,4 +398,148 @@ fn a_device_github_read_runs_gh_through_the_requests_executor() {
         panic!("a GitHub read has a GitHub reply");
     };
     assert!(!executor.0.lock().unwrap().is_empty(), "{read:?}");
+}
+
+/// A device window's review runs its Git on the device through the daemon's
+/// own answer: the pull request's range is fetched into the checkout's
+/// private refs, compared and pruned there, and a command it doesn't make
+/// is refused before anything runs.
+#[test]
+fn a_device_runs_a_pull_request_reviews_git_and_nothing_else() {
+    use cagents::process::{
+        CancellationToken, CommandSpec, ProcessExecutor, ProcessFailure, ProcessFailureKind,
+        ProcessOutput, process_failure,
+    };
+    use cagents::repository::{
+        DeviceCommand, Oid, RepositoryReply, RepositoryRequest, RepositoryService,
+        ValidatedBranchName,
+    };
+    use std::{fs, os::unix::fs::symlink};
+
+    /// Asks the daemon, as a window's device executor does, through a link
+    /// to the checkout the daemon resolves.
+    struct Daemon(std::path::PathBuf);
+    impl ProcessExecutor for Daemon {
+        fn execute(
+            &self,
+            spec: &CommandSpec,
+            _: &CancellationToken,
+        ) -> Result<ProcessOutput, ProcessFailure> {
+            let request = RepositoryRequest::Command {
+                worktree: self.0.clone(),
+                command: DeviceCommand::from_spec(spec).unwrap(),
+            };
+            let answer = execute(serde_json::to_string(&request).unwrap())
+                .map_err(|error| process_failure(spec, ProcessFailureKind::Io, &error, true))?;
+            let Reply::Repository(encoded) = answer else {
+                panic!("a repository request has a repository reply");
+            };
+            serde_json::from_str::<RepositoryReply>(&encoded)
+                .unwrap()
+                .into_command()
+                .unwrap()
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(directory.path()).unwrap();
+    let upstream = root.join("upstream");
+    fs::create_dir(&upstream).unwrap();
+    let commit = |message: &str| {
+        git_output(
+            &upstream,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-qam",
+                message,
+            ],
+        )
+    };
+    git_output(&upstream, &["init", "-q", "--template=", "-b", "main"]);
+    fs::write(upstream.join("lib.rs"), "fn main() {}\n").unwrap();
+    git_output(&upstream, &["add", "lib.rs"]);
+    commit("Start");
+    git_output(&upstream, &["checkout", "-qb", "feature"]);
+    fs::write(upstream.join("lib.rs"), "fn main() { run(); }\n").unwrap();
+    commit("Run");
+    git_output(&upstream, &["update-ref", "refs/pull/7/head", "feature"]);
+    git_output(&upstream, &["checkout", "-q", "main"]);
+    let head = Oid::parse(
+        String::from_utf8(git_output(&upstream, &["rev-parse", "feature"]))
+            .unwrap()
+            .trim(),
+    )
+    .unwrap();
+    let checkout = root.join("checkout");
+    git_output(
+        &root,
+        &[
+            "clone",
+            "-q",
+            "--template=",
+            upstream.to_str().unwrap(),
+            "checkout",
+        ],
+    );
+    let alias = root.join("alias");
+    symlink(&checkout, &alias).unwrap();
+
+    let git = RepositoryService::new("git", std::sync::Arc::new(Daemon(alias.clone())));
+    let cancellation = CancellationToken::new();
+    let remotes = git.remotes(&alias, &cancellation).unwrap();
+    assert_eq!(remotes[0].name, "origin");
+    let range = git
+        .fetch_pull_request_range(
+            &alias,
+            "origin",
+            7,
+            &ValidatedBranchName::parse("main").unwrap(),
+            &head,
+            &cancellation,
+        )
+        .unwrap();
+    assert_eq!(range.head, head);
+    let entries = git
+        .range_diff_entries(&alias, &range.merge_base, &range.head, &cancellation)
+        .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].added_lines, Some(1));
+    assert_eq!(
+        git_output(
+            &checkout,
+            &["for-each-ref", "--format=%(refname)", "refs/cagents/pull/"]
+        ),
+        b"refs/cagents/pull/7/base\nrefs/cagents/pull/7/head\n"
+    );
+    assert_eq!(
+        git.prune_pull_request_refs(&alias, |_| false, &cancellation)
+            .unwrap(),
+        vec![7]
+    );
+    assert!(git_output(&checkout, &["for-each-ref", "refs/cagents/"]).is_empty());
+
+    // Another repository on the device, or a command the review doesn't
+    // make, is refused without running.
+    let refused = |spec: CommandSpec| {
+        let failure = Daemon(alias.clone())
+            .execute(&spec, &cancellation)
+            .unwrap_err();
+        assert_eq!(failure.kind, ProcessFailureKind::Spawn, "{failure:?}");
+        assert!(!failure.started);
+        failure.message
+    };
+    let message = refused(git.remotes_command(&upstream));
+    assert!(message.contains("outside"), "{message}");
+    let message = refused(git.git_mutation(&alias, ["config", "core.pager", "touch owned"]));
+    assert!(message.contains("refused"), "{message}");
+    let pager = std::process::Command::new("git")
+        .current_dir(&checkout)
+        .args(["config", "--get", "core.pager"])
+        .output()
+        .unwrap();
+    assert!(!pager.status.success() && pager.stdout.is_empty());
 }

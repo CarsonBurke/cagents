@@ -44,13 +44,6 @@ fn outdated(device: Option<&str>) -> String {
     }
 }
 
-/// Where in a repository [`Cagents::open_device_github`] opens.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Page {
-    Repository,
-    PullRequests,
-}
-
 /// Why a device window's Create pull request can't go ahead once its
 /// project has left the window.
 pub(super) const PROJECT_CLOSED: &str = "This project is no longer open in this window, so its pull request can't be created. Open the project again, then create it.";
@@ -260,13 +253,8 @@ impl Cagents {
         row.show_newest_pull_requests(&self.pull_request_observations);
     }
 
-    /// Opens a device project's repository, or its pull requests, on GitHub,
-    /// or says why it can't.
-    pub(super) fn open_device_github(
-        &mut self,
-        project_id: ProjectId,
-        page: Page,
-    ) -> Task<Message> {
+    /// Opens a device project's repository on GitHub, or says why it can't.
+    pub(super) fn open_device_github(&mut self, project_id: ProjectId) -> Task<Message> {
         let Some(key) = self
             .github_availability
             .get(&project_id)
@@ -277,12 +265,8 @@ impl Cagents {
             ));
             return Task::none();
         };
-        let suffix = match page {
-            Page::Repository => "",
-            Page::PullRequests => "/pulls",
-        };
         match Url::parse(&format!(
-            "https://{}/{}/{}{suffix}",
+            "https://{}/{}/{}",
             key.authority(),
             key.owner,
             key.name

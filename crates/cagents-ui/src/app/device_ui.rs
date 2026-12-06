@@ -47,13 +47,8 @@ pub(super) enum SidebarRoute {
         project_id: ProjectId,
         worktree_id: Option<crate::model::WorktreeId>,
     },
-    /// The project's repository, or its pull requests, open on GitHub.
-    GitHub {
-        project_id: ProjectId,
-        page: super::device_github::Page,
-    },
-    /// A pull request opens on its forge rather than in the local review.
-    OpenLink(Url),
+    /// The project's repository opens on GitHub.
+    GitHub { project_id: ProjectId },
     /// Not available on a device yet. The reason is shown as it is.
     Unavailable(&'static str),
 }
@@ -197,7 +192,6 @@ pub(super) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRoute> {
             },
             ProjectCommand::RepositoryUrl => SidebarRoute::GitHub {
                 project_id: *project_id,
-                page: super::device_github::Page::Repository,
             },
             ProjectCommand::OpenEditor(_) => SidebarRoute::Unavailable(EXTERNAL_EDITORS_ARE_LOCAL),
         },
@@ -205,15 +199,11 @@ pub(super) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRoute> {
             project_id: *project_id,
             from: None,
         },
-        SidebarAction::OpenPullRequest { url, .. } => SidebarRoute::OpenLink(url.clone()),
-        // Pull requests are reviewed on GitHub, since the local review
-        // fetches into this computer's checkout.
-        SidebarAction::BrowsePullRequests { project_id } => SidebarRoute::GitHub {
-            project_id: *project_id,
-            page: super::device_github::Page::PullRequests,
-        },
-        // The dialog is this window's; the device's gh creates it.
-        SidebarAction::CreatePullRequest { .. } => return None,
+        // Pull requests are reviewed here with the device's gh and Git, and
+        // the dialog is this window's while the device's gh creates one.
+        SidebarAction::OpenPullRequest { .. }
+        | SidebarAction::BrowsePullRequests { .. }
+        | SidebarAction::CreatePullRequest { .. } => return None,
         // A device's worktrees are created in Device worktrees, so there is
         // no local creation to resume.
         SidebarAction::CancelWorktreeOperation(_)
@@ -1669,8 +1659,7 @@ impl Cagents {
                     }
                 }
             }
-            SidebarRoute::GitHub { project_id, page } => self.open_device_github(project_id, page),
-            SidebarRoute::OpenLink(url) => self.open_clicked_link(url),
+            SidebarRoute::GitHub { project_id } => self.open_device_github(project_id),
             SidebarRoute::Unavailable(reason) => {
                 self.status = Some(TransientNotice::warning(reason));
                 Task::none()
@@ -5034,14 +5023,18 @@ mod tests {
         ] {
             assert_eq!(sidebar_route(&action), None, "{action:?}");
         }
-        assert_eq!(
-            sidebar_route(&SidebarAction::OpenPullRequest {
+        // A pull request opens in this window's review, which reads it with
+        // the device's gh and Git, as a local window's does with its own.
+        for action in [
+            SidebarAction::OpenPullRequest {
                 project_id,
                 number: 7,
                 url: url.clone(),
-            }),
-            Some(SidebarRoute::OpenLink(url))
-        );
+            },
+            SidebarAction::BrowsePullRequests { project_id },
+        ] {
+            assert_eq!(sidebar_route(&action), None, "{action:?}");
+        }
         assert_eq!(
             sidebar_route(&command(sidebar::ProjectCommand::PullRequest)),
             Some(SidebarRoute::PullRequest {
@@ -5111,17 +5104,7 @@ mod tests {
         // device's gh creates a pull request from this window's dialog.
         assert_eq!(
             sidebar_route(&command(sidebar::ProjectCommand::RepositoryUrl)),
-            Some(SidebarRoute::GitHub {
-                project_id,
-                page: super::super::device_github::Page::Repository,
-            })
-        );
-        assert_eq!(
-            sidebar_route(&SidebarAction::BrowsePullRequests { project_id }),
-            Some(SidebarRoute::GitHub {
-                project_id,
-                page: super::super::device_github::Page::PullRequests,
-            })
+            Some(SidebarRoute::GitHub { project_id })
         );
         assert_eq!(
             sidebar_route(&SidebarAction::CreatePullRequest {
@@ -5157,6 +5140,91 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A device window's pull request pane, opened or restored, reviews in
+    /// place with the device's gh and Git: its file reads reach it, and
+    /// Check out says how to check the pull request out on the device
+    /// rather than preparing one on this computer.
+    #[test]
+    fn a_device_window_reviews_pull_requests_in_its_pane() {
+        const CHILD: &str = "CAGENTS_TEST_DEVICE_REVIEW";
+        const TEST: &str =
+            "app::device_ui::tests::a_device_window_reviews_pull_requests_in_its_pane";
+        if std::env::var_os(CHILD).is_none() {
+            let root = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD, "1")
+                .env("XDG_CONFIG_HOME", root.path().join("config"))
+                .env("XDG_DATA_HOME", root.path().join("data"))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        crate::device::save(crate::device::Device {
+            name: "review-test".into(),
+            host: "build-host".into(),
+            executable: "cagents".into(),
+        })
+        .unwrap();
+        crate::device::select(Some("review-test")).unwrap();
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        // A path that exists only on the device.
+        let repository = PathBuf::from("/srv/device-only/demo");
+        let project_id = ProjectId::new();
+        *app.sidebar_model.projects = vec![SidebarProject::new(
+            project_id,
+            RepositoryId(project_id.as_uuid()),
+            "demo".into(),
+            repository.clone(),
+            Vec::new(),
+            Vec::new(),
+        )];
+        let card = CardId::new();
+        drop(app.attach_pull_request_pane(
+            card,
+            crate::model::PullRequestView {
+                repository: repository.clone(),
+                selected_number: Some(41),
+                file_panel_width: None,
+                file_panel_collapsed: None,
+            },
+        ));
+        assert!(
+            matches!(app.cards.get(&card), Some(CardRuntime::PullRequests(_))),
+            "restored as a review, not refused"
+        );
+        // The pane's file reads aren't taken for Device files' own.
+        let read = Message::Repository(RepositoryAction::BackToFiles { card });
+        assert!(matches!(app.hold(read), ControlFlow::Continue(_)));
+        let other = Message::Repository(RepositoryAction::BackToFiles {
+            card: CardId::new(),
+        });
+        assert!(matches!(app.hold(other), ControlFlow::Break(_)));
+
+        app.status = None;
+        let target = pull_request_review::CheckoutTarget::read_only(
+            repository,
+            41,
+            crate::repository::Oid::parse("a".repeat(40)).unwrap(),
+        );
+        drop(app.prepare_pr_checkout(card, project_id, target));
+        assert!(app.status.is_none(), "nothing prepared here");
+        assert!(!app.notices.has(super::super::NoticeKey::PrCheckout(card)));
+        assert!(app.worktree_operations.is_empty());
+        let message = super::super::pr_checkout_ui::device_checkout_unavailable("review-test", 41);
+        assert!(
+            message.contains("\"gh pr checkout 41\"") && message.contains("review-test"),
+            "{message}"
+        );
     }
 
     /// A device channel's removed worktree, and the folder of a Work row,

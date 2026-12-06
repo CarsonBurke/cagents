@@ -193,11 +193,7 @@ fn an_older_device_says_to_update_it() {
     device.load(2);
     assert!(!device.reading(), "not asked again");
 
-    drop(
-        device
-            .app
-            .open_device_github(device.project_id, Page::Repository),
-    );
+    drop(device.app.open_device_github(device.project_id));
     let shown = device
         .app
         .status
@@ -230,11 +226,7 @@ fn a_device_read_failure_is_shown_as_github_unavailable() {
         }
         .label()
     );
-    drop(
-        device
-            .app
-            .open_device_github(device.project_id, Page::PullRequests),
-    );
+    drop(device.app.open_device_github(device.project_id));
     let shown = device
         .app
         .status

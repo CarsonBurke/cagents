@@ -416,6 +416,17 @@ impl CommandSpec {
         self.stdin(bytes)
     }
 
+    /// Whether running it needs something only this process holds: an
+    /// inherited descriptor or lease, a retained working directory, or
+    /// checkout input. Such a command can't be described to another
+    /// computer's daemon, which has none of them.
+    pub fn holds_local_resources(&self) -> bool {
+        let held = self.inherited_lease.is_some() || !self.inherited_files.is_empty();
+        #[cfg(any(feature = "host", feature = "ui"))]
+        let held = held || self.held_directory.is_some() || self.checkout_input.is_some();
+        held
+    }
+
     fn pipes_stdin(&self) -> bool {
         #[cfg(any(feature = "host", feature = "ui"))]
         if self.checkout_input.is_some() {
@@ -912,6 +923,20 @@ pub trait ProcessExecutor: Send + Sync {
         command: &CommandSpec,
         cancellation: &CancellationToken,
     ) -> Result<ProcessOutput, ProcessFailure>;
+}
+
+/// An executor chosen at run time, such as one that runs on this computer or
+/// one that asks a device's daemon.
+pub type SharedProcessExecutor = Arc<dyn ProcessExecutor>;
+
+impl<E: ProcessExecutor + ?Sized> ProcessExecutor for Arc<E> {
+    fn execute(
+        &self,
+        command: &CommandSpec,
+        cancellation: &CancellationToken,
+    ) -> Result<ProcessOutput, ProcessFailure> {
+        (**self).execute(command, cancellation)
+    }
 }
 
 /// Runs commands as real child processes.

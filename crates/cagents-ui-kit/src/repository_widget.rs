@@ -43,7 +43,7 @@ use crate::{
         DIFF_FONT_SIZE, DIFF_LINE_HEIGHT, DiffMode, DiffModel, DiffPalette, DiffRowKind,
         DiffSyntax, HunkRef, InlineDiffRow, PatchTarget, RenderedDiff, SplitDiffRow, SyntaxSpan,
         build_document_diff, diff_fold_background, diff_gutter_text, diff_row_background,
-        load_repository_diff, styled_line_spans,
+        load_repository_diff_with, styled_line_spans,
     },
     editor::{
         FileContent, FileIoError, LinkRefusal, LoadedFile, OversizeKind, ReadOnlyReason,
@@ -2842,6 +2842,9 @@ pub struct RepositoryRuntime {
     worktree_protection: Option<crate::worktree_cleanup::Protection>,
     directory_only: bool,
     standalone: bool,
+    /// The Git its comparisons are read with: this computer's, or in a
+    /// device window's pull request review, the device's.
+    git: crate::repository::RepositoryService<crate::repository::SharedProcessExecutor>,
     external_editors: Vec<crate::sidebar::SidebarEditor>,
     /// Epoch for selected-document, diff, and save work. File-list refreshes
     /// deliberately use a separate epoch so they cannot obsolete an active
@@ -3115,6 +3118,10 @@ impl RepositoryRuntime {
             editor_recovery: None,
             worktree_protection: None,
             standalone: false,
+            git: crate::repository::RepositoryService::shared(
+                "git",
+                Arc::new(crate::repository::SystemProcessExecutor),
+            ),
             external_editors: Vec::new(),
             generation: 0,
             file_list_generation: 0,
@@ -3304,6 +3311,14 @@ impl RepositoryRuntime {
     /// Hides workbench launch controls in an independent editor window.
     pub fn set_standalone(&mut self, standalone: bool) {
         self.standalone = standalone;
+    }
+
+    /// Reads comparisons with `git` rather than this computer's.
+    pub fn set_git(
+        &mut self,
+        git: crate::repository::RepositoryService<crate::repository::SharedProcessExecutor>,
+    ) {
+        self.git = git;
     }
 
     pub fn set_external_editors(&mut self, editors: Vec<crate::sidebar::SidebarEditor>) {
@@ -9169,6 +9184,7 @@ impl RepositoryRuntime {
             },
         );
         diff_task(
+            self.git.clone(),
             identity,
             basis,
             request,
@@ -10141,7 +10157,9 @@ fn pdf_page_task(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn diff_task(
+    git: crate::repository::RepositoryService<crate::repository::SharedProcessExecutor>,
     identity: AsyncIdentity,
     basis: DiffBasis,
     request: u64,
@@ -10155,7 +10173,8 @@ fn diff_task(
     let requested = basis.clone();
     cosmic::task::future(async move {
         let content = tokio::task::spawn_blocking(move || {
-            load_repository_diff(
+            load_repository_diff_with(
+                &git,
                 &worktree,
                 &pathspec,
                 &requested,
