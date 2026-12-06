@@ -1286,7 +1286,13 @@ fn work_row<'a>(
     } else {
         row
     };
-    let menu = menu_entries(card, work, review, candidate.map(|candidate| candidate.id));
+    let menu = menu_entries(
+        card,
+        work,
+        review,
+        candidate.map(|candidate| candidate.id),
+        crate::device::selected().map(|device| device.name.as_str()),
+    );
     crate::interaction::context_menu_lazy(row, move || {
         let mut entries = Vec::with_capacity(menu.len() + 1);
         for entry in &menu {
@@ -1294,7 +1300,7 @@ fn work_row<'a>(
                 entries.push(widget::menu::Item::Divider);
             }
             entries.push(widget::menu::Item::Button(
-                entry.label.to_owned(),
+                entry.label.clone().into_owned(),
                 Some(entry.icon.handle()),
                 MenuAction(&entry.action),
             ));
@@ -1351,7 +1357,7 @@ impl CandidateLink {
 
 /// One entry of a Work row's context menu.
 struct MenuEntry {
-    label: &'static str,
+    label: Cow<'static, str>,
     icon: Icon,
     action: Action,
     /// Whether a rule sets it apart from the entries above it.
@@ -1383,15 +1389,18 @@ impl widget::menu::Action for MenuAction<'_> {
 /// its worktree, opening and linking its pull request, then showing, copying
 /// and opening its worktree. Only what the row has is offered: no worktree
 /// entries for a pull request checked out nowhere here, and no branch to copy
-/// from a detached head.
+/// from a detached head. In a window on `device`, the worktree is on that
+/// device, so its folder opens in the device's files rather than in this
+/// computer's file manager.
 fn menu_entries(
     card: CardId,
     work: Work<'_>,
     review: bool,
     candidate: Option<crate::candidates::CandidateId>,
+    device: Option<&str>,
 ) -> Vec<MenuEntry> {
-    let item = |label, icon, action| MenuEntry {
-        label,
+    let item = |label: &'static str, icon, action| MenuEntry {
+        label: Cow::Borrowed(label),
         icon,
         action,
         divided: false,
@@ -1455,11 +1464,14 @@ fn menu_entries(
                 notice: "Copied the worktree's path".into(),
             },
         ));
-        entries.push(item(
-            "Open folder",
-            Icon::OpenFolder,
-            Action::OpenFolder(path.to_path_buf()),
-        ));
+        entries.push(MenuEntry {
+            label: device.map_or(Cow::Borrowed("Open folder"), |device| {
+                Cow::Owned(format!("Browse files on {device}"))
+            }),
+            icon: Icon::OpenFolder,
+            action: Action::OpenFolder(path.to_path_buf()),
+            divided: false,
+        });
     }
     entries
 }
@@ -2943,7 +2955,7 @@ mod tests {
                         .divided
                         .then_some("—")
                         .into_iter()
-                        .chain([entry.label])
+                        .chain([entry.label.as_ref()])
                 })
                 .collect()
         };
@@ -2955,7 +2967,7 @@ mod tests {
             row: &pull_request,
             worktree: Some(&checked_out),
         };
-        let entries = menu_entries(card, work, true, None);
+        let entries = menu_entries(card, work, true, None, None);
         assert_eq!(
             labels(&entries),
             [
@@ -3005,19 +3017,31 @@ mod tests {
             worktree: None,
         };
         assert_eq!(
-            labels(&menu_entries(card, elsewhere, false, None)),
+            labels(&menu_entries(card, elsewhere, false, None, None)),
             ["Open in browser", "Copy link"]
         );
         // A worktree on a detached head has no branch to copy.
         let mut detached = worktree("/repo/notes", None);
         detached.branch = None;
         assert_eq!(
-            labels(&menu_entries(card, Work::Worktree(&detached), false, None)),
+            labels(&menu_entries(
+                card,
+                Work::Worktree(&detached),
+                false,
+                None,
+                None
+            )),
             ["Show changes", "Copy path", "Open folder"]
         );
         // A candidate filed from the worktree is opened first.
         let candidate = uuid::Uuid::new_v4();
-        let entries = menu_entries(card, Work::Worktree(&detached), false, Some(candidate));
+        let entries = menu_entries(
+            card,
+            Work::Worktree(&detached),
+            false,
+            Some(candidate),
+            None,
+        );
         assert_eq!(
             labels(&entries),
             [
@@ -3031,6 +3055,26 @@ mod tests {
         assert!(matches!(
             entries[0].action,
             Action::OpenCandidate(id) if id == candidate
+        ));
+    }
+
+    /// In a device window the worktree is on the device, so its folder is
+    /// offered as the device's files, as the sidebar's Browse files is.
+    #[test]
+    fn a_device_windows_menu_browses_the_worktree_on_the_device() {
+        let detached = worktree("/device/repo/notes", None);
+        let entries = menu_entries(
+            CardId::new(),
+            Work::Worktree(&detached),
+            false,
+            None,
+            Some("fixture-device"),
+        );
+        let last = entries.last().expect("a worktree's entries");
+        assert_eq!(last.label, "Browse files on fixture-device");
+        assert!(matches!(
+            &last.action,
+            Action::OpenFolder(path) if path == Path::new("/device/repo/notes")
         ));
     }
 }
