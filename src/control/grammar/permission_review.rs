@@ -14,8 +14,9 @@ pub enum PermissionReviewerCommand {
     Disable,
     /// Turn it off, or back on, for one session and the sessions that resume it.
     Session {
-        #[arg(help = "The session's full ID, as `cagents sessions` lists it.")]
+        /// The full session ID from `cagents sessions --json --fields id`.
         session: TerminalId,
+        /// Use `on` to allow reviews for this session again or `off` to stop them.
         #[arg(value_parser = ["on", "off"])]
         state: String,
     },
@@ -33,8 +34,9 @@ pub enum PermissionReviewerCommand {
     /// List its decisions, newest first.
     History {
         #[arg(long)]
-        #[arg(help = "Only this session's decisions.")]
+        /// Only show decisions for this full session ID.
         session: Option<TerminalId>,
+        /// Maximum number of decisions to show (1 through 200).
         #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u64).range(1..=200))]
         limit: u64,
     },
