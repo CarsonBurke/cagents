@@ -13,6 +13,12 @@ pub enum Query {
     Projects,
     Agents,
     AgentLabels,
+    /// The model's identity and sequence, which every edit advances, so a
+    /// reader holding a model can tell whether it is still current. Only a
+    /// daemon from [`WORKSPACE_SEQUENCE_PROTOCOL`] on answers it.
+    ///
+    /// [`WORKSPACE_SEQUENCE_PROTOCOL`]: crate::terminal_ipc::WORKSPACE_SEQUENCE_PROTOCOL
+    Sequence,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -29,5 +35,9 @@ pub enum Reply {
     AgentLabels {
         identity: Uuid,
         labels: Vec<(AgentId, String)>,
+    },
+    Sequence {
+        identity: Uuid,
+        sequence: u64,
     },
 }

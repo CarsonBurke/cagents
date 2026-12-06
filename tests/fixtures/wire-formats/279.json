@@ -19482,6 +19482,10 @@
         [
           "AgentLabels",
           "Unit"
+        ],
+        [
+          "Sequence",
+          "Unit"
         ]
       ]
     },
@@ -19549,6 +19553,21 @@
                     ]
                   }
                 }
+              ]
+            ]
+          }
+        ],
+        [
+          "Sequence",
+          {
+            "Struct": [
+              [
+                "identity",
+                "Bytes"
+              ],
+              [
+                "sequence",
+                "U64"
               ]
             ]
           }
