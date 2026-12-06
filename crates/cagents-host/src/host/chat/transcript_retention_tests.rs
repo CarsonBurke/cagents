@@ -179,7 +179,9 @@ fn the_antigravity_roster_keeps_both_session_ids_across_home_overrides() {
             },
         );
 
-        let (roster, mut guard) = hosted_transcript_sessions(&host).unwrap();
+        let (roster, mut guard) = crate::test_timing::wait_for("idle transcript roster", || {
+            hosted_transcript_sessions(&host)
+        });
         assert_eq!(
             roster.antigravity,
             [RESERVED, CONFIRMED]
