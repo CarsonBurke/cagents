@@ -8,6 +8,13 @@ use std::{
 
 use crate::model::ProjectKind;
 
+pub(crate) const GIT_REPOSITORY_ENVIRONMENT: [&str; 4] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+];
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct ProjectLocation {
     pub key: PathBuf,
@@ -74,12 +81,32 @@ pub fn canonicalize_with_missing_tail(path: &Path) -> io::Result<PathBuf> {
 /// canonical directory. Only Git's specific no-repository answer permits the
 /// latter, and existing metadata must not be hidden by that fallback.
 pub fn discover(path: &Path) -> Result<ProjectLocation, String> {
+    discover_with_context(path, true)
+}
+
+/// Resolve a path selected in the application independently of the Git
+/// environment of the shell that launched it, like the full repository read.
+pub fn discover_checkout(path: &Path) -> Result<ProjectLocation, String> {
+    discover_with_context(path, false)
+}
+
+fn discover_with_context(
+    path: &Path,
+    inherit_git_context: bool,
+) -> Result<ProjectLocation, String> {
     let directory = fs::canonicalize(path)
         .map_err(|error| format!("could not resolve folder {}: {error}", path.display()))?;
     if !directory.is_dir() {
         return Err(format!("`{}` is not a directory", directory.display()));
     }
-    let output = Command::new("git")
+    let mut command = Command::new("git");
+    if !inherit_git_context {
+        command.args(["-c", "core.fsmonitor=false"]);
+        for variable in GIT_REPOSITORY_ENVIRONMENT {
+            command.env_remove(variable);
+        }
+    }
+    let output = command
         .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
         .env("LC_ALL", "C")
         .current_dir(&directory)
@@ -110,7 +137,7 @@ pub fn discover(path: &Path) -> Result<ProjectLocation, String> {
             && diagnostic.ends_with(
                 ")\nStopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).",
             ));
-    if missing && !has_git_metadata(&directory)? {
+    if missing && !has_git_metadata(&directory, inherit_git_context)? {
         // Verify that the selected folder is readable as well as searchable.
         fs::read_dir(&directory)
             .map_err(|error| format!("could not read folder {}: {error}", directory.display()))?;
@@ -134,10 +161,11 @@ fn exists(path: &Path) -> Result<bool, String> {
     }
 }
 
-fn has_git_metadata(directory: &Path) -> Result<bool, String> {
-    if ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"]
-        .iter()
-        .any(|name| std::env::var_os(name).is_some())
+fn has_git_metadata(directory: &Path, inherit_git_context: bool) -> Result<bool, String> {
+    if inherit_git_context
+        && ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some())
     {
         return Ok(true);
     }
@@ -330,13 +358,21 @@ mod tests {
     // controlled configuration without mutating the parallel test parent.
     #[cfg(any(feature = "ui", feature = "host", target_os = "linux"))]
     fn isolated_git_case(qualified: &str) -> bool {
+        isolated_git_case_with(qualified, |command| command)
+    }
+
+    #[cfg(any(feature = "ui", feature = "host", target_os = "linux"))]
+    fn isolated_git_case_with(
+        qualified: &str,
+        configure: impl FnOnce(CommandSpec) -> CommandSpec,
+    ) -> bool {
         let case = qualified
             .strip_prefix(concat!(env!("CARGO_CRATE_NAME"), "::"))
             .unwrap_or(qualified);
         if std::env::var("CAGENTS_PROJECT_LOCATION_CASE").as_deref() == Ok(case) {
             return false;
         }
-        let output = execute_fixture(
+        let output = execute_fixture(configure(
             fixture_command(std::env::current_exe().unwrap())
                 .args([
                     case,
@@ -348,7 +384,7 @@ mod tests {
                 .env("CAGENTS_PROJECT_LOCATION_CASE", case)
                 .timeout(std::time::Duration::from_secs(90))
                 .output_limits(256 * 1024, 256 * 1024),
-        );
+        ));
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
             stdout.contains(&format!("test {case} ... ok"))
@@ -357,6 +393,53 @@ mod tests {
         );
         print!("{stdout}");
         true
+    }
+
+    #[cfg(any(feature = "ui", feature = "host", target_os = "linux"))]
+    #[test]
+    fn checkout_discovery_ignores_the_launch_shells_repository() {
+        const FIXTURE: &str = "CAGENTS_PROJECT_LOCATION_CHECKOUT_FIXTURE";
+        if let Some(root) = std::env::var_os(FIXTURE).map(PathBuf::from) {
+            let checkout = root.join("selected");
+            assert_eq!(discover(&checkout).unwrap().key, root.join("ambient/.git"));
+            assert_eq!(
+                discover_checkout(&checkout).unwrap().key,
+                checkout.join(".git")
+            );
+            let folder = root.join("folder");
+            assert_eq!(
+                discover_checkout(&folder).unwrap(),
+                ProjectLocation {
+                    key: folder,
+                    kind: ProjectKind::Folder,
+                }
+            );
+            return;
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        for checkout in ["selected", "ambient"] {
+            git(
+                &root,
+                &[
+                    "init".as_ref(),
+                    "--quiet".as_ref(),
+                    "--template=".as_ref(),
+                    checkout.as_ref(),
+                ],
+            );
+        }
+        fs::create_dir(root.join("folder")).unwrap();
+        assert!(isolated_git_case_with(
+            concat!(
+                module_path!(),
+                "::checkout_discovery_ignores_the_launch_shells_repository"
+            ),
+            |command| command
+                .env(FIXTURE, root.as_os_str())
+                .env("GIT_DIR", root.join("ambient/.git"))
+                .env("GIT_WORK_TREE", root.join("ambient")),
+        ));
     }
 
     #[cfg(any(feature = "ui", feature = "host", target_os = "linux"))]

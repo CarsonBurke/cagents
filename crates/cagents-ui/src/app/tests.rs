@@ -13646,7 +13646,16 @@ fn an_agent_finishing_its_turn_marks_its_project_for_a_read() {
 fn explicit_picker_reads_prevent_focus_refresh_until_failure_or_cancellation() {
     for cancelled in [false, true] {
         let directory = tempfile::tempdir().unwrap();
-        let repository = directory.path().canonicalize().unwrap();
+        let checkout = directory.path().canonicalize().unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&checkout)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let repository = checkout.join(".git");
         let project = ProjectId::new();
         let mut app = context_inspector_test_app(false);
         app.sidebar_model
@@ -13658,8 +13667,7 @@ fn explicit_picker_reads_prevent_focus_refresh_until_failure_or_cancellation() {
         });
         app.core.set_main_window_id(Some(window::Id::RESERVED));
         let picked = ProjectId::new();
-        drop(app.repository_load_task(repository.clone(), Some(picked), true));
-        let generation = app.repository_generations[&picked];
+        let picker = app.repository_load_task(checkout, Some(picked), true);
         drop(app.update(Message::RefreshUi(refresh_ui::Action::Focused(
             window::Id::RESERVED,
             true,
@@ -13668,6 +13676,8 @@ fn explicit_picker_reads_prevent_focus_refresh_until_failure_or_cancellation() {
             !app.repository_generations.contains_key(&project),
             "focus must not outrank the unresolved picker"
         );
+        drop(app.update(task_app_message(picker)));
+        let generation = app.repository_generations[&picked];
         drop(app.update(Message::RefreshUi(refresh_ui::Action::Tick)));
         assert!(
             !app.repository_generations.contains_key(&project),
