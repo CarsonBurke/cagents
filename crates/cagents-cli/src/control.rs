@@ -92,9 +92,12 @@ const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(30);
 /// then flushes its session.
 const UI_PREDECESSOR_EXIT_TIMEOUT: Duration = Duration::from_secs(10);
 const UI_PREDECESSOR_EXIT_POLL: Duration = Duration::from_millis(200);
-/// project, which the daemon looks up. A single word that is no directory
-/// here is a name.
+/// A project name or path for the daemon. Only a local daemon shares this
+/// shell's current directory and can use it to resolve an argument.
 fn project_argument(value: PathBuf) -> Result<PathBuf, AppError> {
+    if cagents::device::is_remote() {
+        return Ok(value);
+    }
     let mut components = value.components();
     let word = matches!(
         (components.next(), components.next()),
