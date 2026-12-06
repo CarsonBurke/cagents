@@ -16,6 +16,7 @@ import dev.cagents.mobile.protocol.ErrorCode
 import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.FieldAnswer
 import dev.cagents.mobile.protocol.SendMode
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -220,6 +221,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         } catch (e: ConnectionLost) {
             onFailure()
             _messages.send("Not connected to the computer. Try again once it reconnects.")
+        } catch (e: CancellationException) {
+            onFailure()
+            throw e
+        } catch (e: Exception) {
+            onFailure()
+            _messages.send(e.message ?: "That didn't work.")
         }
     }
 }

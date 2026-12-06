@@ -84,6 +84,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import dev.cagents.mobile.android.data.Draft
+import dev.cagents.mobile.android.data.DraftKeeper
 import dev.cagents.mobile.client.ConnectionState
 import dev.cagents.mobile.client.Conversation
 import dev.cagents.mobile.client.RemoteState
@@ -93,9 +94,7 @@ import dev.cagents.mobile.protocol.PlanStatus
 import dev.cagents.mobile.protocol.SendMode
 import kotlin.time.Duration.Companion.milliseconds
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filter
@@ -106,8 +105,6 @@ import kotlinx.coroutines.launch
 private const val END_SLOP_PX = 48
 private val STOP_ARM_DELAY = 1500.milliseconds
 
-/** How long typing pauses before the draft is written to the phone. */
-private val DRAFT_SAVE_DELAY = 400.milliseconds
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -243,7 +240,6 @@ private data class ConversationView(
  * kept on the phone, so it is there again after leaving the conversation or
  * Android ending the app.
  */
-@OptIn(FlowPreview::class)
 private class ConversationWatch(private val vm: MainViewModel, private val session: String) : ViewModel() {
     var input by mutableStateOf(TextFieldValue())
     val text: String get() = input.text
@@ -255,24 +251,17 @@ private class ConversationWatch(private val vm: MainViewModel, private val sessi
     var restored by mutableStateOf(false)
         private set
 
-    /** The computer the draft is kept for, even if the phone is set up for another meanwhile. */
-    private val computer = vm.settings.value.computer
-
-    /** What is kept on the phone, once the draft kept before has been read back; null until then. */
-    private var saved: Draft? = null
-
-    /** The draft on its way to the computer, which the phone no longer keeps unless it doesn't arrive. */
-    private var inFlight: Draft? = null
+    /** For the computer it was opened on, even if the phone is set up for another meanwhile. */
+    private val keeper = DraftKeeper(vm.drafts, vm.settings.value.computer, session, viewModelScope)
 
     init {
         vm.openConversation(session)
         viewModelScope.launch {
-            val kept = vm.drafts.load(computer, session) ?: Draft()
+            val kept = keeper.restore()
             if (text.isEmpty()) input = TextFieldValue(kept.text, TextRange(kept.text.length))
             if (image == null) image = kept.image
-            saved = kept
             restored = true
-            snapshotFlow { Draft(text, image) }.debounce(DRAFT_SAVE_DELAY).collect(::save)
+            snapshotFlow { Draft(text, image) }.collect(keeper::edited)
         }
     }
 
@@ -280,36 +269,20 @@ private class ConversationWatch(private val vm: MainViewModel, private val sessi
     fun send(text: String, mode: SendMode, done: (Boolean) -> Unit) {
         val draft = Draft(this.text, image)
         sending = true
-        inFlight = draft
-        // Forgotten now, so a message that arrives never comes back as a
-        // draft, even if the person leaves or Android ends the app first.
-        saved = Draft()
-        vm.drafts.save(computer, session, Draft())
         vm.send(session, text, mode, draft.image) { delivered ->
             sending = false
-            inFlight = null
             if (delivered) {
+                // Also once this screen has gone: the draft kept as it went is forgotten.
+                keeper.delivered(draft)
                 if (this.text == draft.text) input = TextFieldValue()
                 if (image === draft.image) image = null
-            } else {
-                // Kept again, as it is still to send; also once the screen is gone.
-                save(Draft(this.text, image))
             }
             done(delivered)
         }
     }
 
     /** Writes the draft now rather than once typing pauses. */
-    fun keep() {
-        val draft = Draft(text, image)
-        if (draft != inFlight) save(draft)
-    }
-
-    private fun save(draft: Draft) {
-        if (saved == null || draft == saved) return
-        saved = draft
-        vm.drafts.save(computer, session, draft)
-    }
+    fun keep() = keeper.keep(Draft(text, image))
 
     override fun onCleared() {
         keep()

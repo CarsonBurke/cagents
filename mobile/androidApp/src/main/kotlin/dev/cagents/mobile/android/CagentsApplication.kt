@@ -56,7 +56,9 @@ class AppGraph(private val app: Application) {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     val settings = SettingsStore(app)
     val hostKeys = HostKeyStore(app)
-    val drafts = Drafts(DraftStore(File(app.filesDir, "drafts")), scope) { Log.w("cagents", "Couldn't keep a draft", it) }
+    val drafts = Drafts(DraftStore(File(app.filesDir, "drafts")), scope, current = { settings.settings.value.computer }) {
+        Log.w("cagents", "Couldn't keep a draft", it)
+    }
     val controller = RemoteController(
         scope = scope,
         transport = SshBridgeTransport(

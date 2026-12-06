@@ -1,6 +1,7 @@
 package dev.cagents.mobile.android.data
 
 import dev.cagents.mobile.protocol.ImageAttachment
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -91,6 +92,12 @@ class DraftStore(
         prune()
     }
 
+    /** Forgets the draft for [session] on [computer] if it is still [sent], as once that is delivered. */
+    @Synchronized
+    fun forget(computer: String, session: String, sent: Draft) {
+        if (load(computer, session) == sent) forget(keyFor(computer, session))
+    }
+
     /** Forgets every draft, such as when the phone is set up for another computer. */
     @Synchronized
     fun clear() {
@@ -104,7 +111,7 @@ class DraftStore(
         photos -= key
     }
 
-    /** Writes [content] to [file] whole and on the disk before it takes the old one's place. */
+    /** Writes [content] to [file] whole, flushed to the disk, before it takes the old one's place. */
     private fun writeWhole(file: File, content: String) {
         val partial = File(dir, file.name + PARTIAL)
         try {
@@ -150,19 +157,31 @@ class DraftStore(
 /**
  * [DraftStore] for the app: reads and writes off the main thread, one at a
  * time in the order they were asked for, on [scope], so leaving a screen
- * doesn't cancel its last write. A write that fails is [failed], not thrown.
+ * doesn't cancel its last write. Only drafts for the [current] computer are
+ * written, so a screen still open for the last one can't bring its drafts
+ * back after [clear]. A write that fails is [failed], not thrown.
  */
-class Drafts(private val store: DraftStore, private val scope: CoroutineScope, private val failed: (Throwable) -> Unit = {}) {
-    private val writer = Dispatchers.IO.limitedParallelism(1)
-
+class Drafts(
+    private val store: DraftStore,
+    private val scope: CoroutineScope,
+    private val current: () -> String,
+    private val writer: CoroutineDispatcher = Dispatchers.IO.limitedParallelism(1),
+    private val failed: (Throwable) -> Unit = {},
+) {
     suspend fun load(computer: String, session: String): Draft? =
         withContext(writer) { runCatching { store.load(computer, session) }.onFailure(failed).getOrNull() }
 
-    fun save(computer: String, session: String, draft: Draft) = write { save(computer, session, draft) }
+    fun save(computer: String, session: String, draft: Draft) = write(computer) { save(computer, session, draft) }
 
-    fun clear() = write { clear() }
+    /** Forgets the draft for [session] if it is still [sent]: one written since is kept. */
+    fun delivered(computer: String, session: String, sent: Draft) = write(computer) { forget(computer, session, sent) }
 
-    private fun write(change: DraftStore.() -> Unit) {
-        scope.launch(writer) { runCatching { store.change() }.onFailure(failed) }
+    fun clear() = write(null) { clear() }
+
+    private fun write(computer: String?, change: DraftStore.() -> Unit) {
+        scope.launch(writer) {
+            if (computer != null && computer != current()) return@launch
+            runCatching { store.change() }.onFailure(failed)
+        }
     }
 }

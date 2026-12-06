@@ -111,4 +111,5 @@ dependencies {
     implementation(libs.slf4j.nop)
 
     testImplementation(libs.kotlin.test.junit)
+    testImplementation(libs.kotlinx.coroutines.test)
 }

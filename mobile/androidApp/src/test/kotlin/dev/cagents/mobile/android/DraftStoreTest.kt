@@ -133,7 +133,7 @@ class DraftStoreTest {
         val failures = mutableListOf<Throwable>()
         // A file where the directory should be: nothing can be written.
         val blocked = File(dir, "blocked").apply { writeText("") }
-        val drafts = Drafts(DraftStore(blocked), scope) { synchronized(failures) { failures += it } }
+        val drafts = Drafts(DraftStore(blocked), scope, current = { HOME }) { synchronized(failures) { failures += it } }
         drafts.save(HOME, "s", Draft("lost"))
         // Reads wait behind the writes asked for before them.
         assertNull(drafts.load(HOME, "s"))
