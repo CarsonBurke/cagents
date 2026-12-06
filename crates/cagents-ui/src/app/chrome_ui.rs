@@ -315,6 +315,22 @@ mod tests {
     }
 
     #[test]
+    fn the_strips_width_is_taken_while_a_dialog_is_open() {
+        // The sensor reports a width once, so one reported under a dialog
+        // must not be dropped for the strip to come back right after it.
+        let mut app = tab_fixture(7, 1_400.0);
+        app.settings_reset_confirm = true;
+        assert!(app.modal_is_open());
+        let (task, projection) = app.update_chrome_ui(Action::TabsMeasured(900.0));
+        drop(task);
+        assert_eq!(projection, Some(Projection::Unchanged));
+        assert_eq!(
+            app.tab_strip_geometry().0,
+            900.0 - design::PRIMARY_CONTROL_SIZE
+        );
+    }
+
+    #[test]
     fn a_full_row_fills_the_mounted_strip_and_keeps_the_new_tab_control_in_view() {
         for width in [1_400.0, 2_500.0] {
             let mut app = tab_fixture(7, width);
@@ -3252,8 +3268,12 @@ impl Cagents {
         &mut self,
         action: Action,
     ) -> (Task<Message>, Option<Projection>) {
-        let projection = matches!(action, Action::HoverTab(_) | Action::UnhoverTab(_))
-            .then_some(Projection::Unchanged);
+        // The strip's width is read only while drawing the tabs.
+        let projection = matches!(
+            action,
+            Action::HoverTab(_) | Action::UnhoverTab(_) | Action::TabsMeasured(_)
+        )
+        .then_some(Projection::Unchanged);
         (self.update_chrome(action), projection)
     }
 
@@ -3266,11 +3286,16 @@ impl Cagents {
 
     pub(super) fn update_chrome(&mut self, action: Action) -> Task<Message> {
         // Ending a hover is never refused: a dialog that opens while a tab is
-        // hovered would otherwise leave it drawn hovered once it closes.
+        // hovered would otherwise leave it drawn hovered once it closes. Nor
+        // is the strip's width, which its sensor reports only once.
         if self.modal_is_open()
             && !matches!(
                 action,
-                Action::Close | Action::Dismiss(_) | Action::UnhoverTab(_) | Action::TabsHover(_)
+                Action::Close
+                    | Action::Dismiss(_)
+                    | Action::UnhoverTab(_)
+                    | Action::TabsHover(_)
+                    | Action::TabsMeasured(_)
             )
         {
             return Task::none();
