@@ -13358,12 +13358,6 @@ impl Cagents {
         }
         let surface: Element<'a, Message> =
             widget::container(widget::column::with_children(rows).height(Length::Fill))
-                .class(cosmic::theme::Container::custom(move |theme| {
-                    iced::widget::container::Style {
-                        background: Some(iced::Background::Color(theme.cosmic().bg_color().into())),
-                        ..Default::default()
-                    }
-                }))
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into();
@@ -13387,6 +13381,20 @@ impl Cagents {
         } else {
             surface
         };
+        // The pane's opaque surface, under its content and its inspector's
+        // slot alike. The window's own background is translucent while the
+        // system theme is frosted, so a slot left bare around a floating
+        // card would show the desktop through it as a lighter column.
+        let surface: Element<'a, Message> = widget::container(surface)
+            .class(cosmic::theme::Container::custom(move |theme| {
+                iced::widget::container::Style {
+                    background: Some(iced::Background::Color(theme.cosmic().bg_color().into())),
+                    ..Default::default()
+                }
+            }))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into();
         // The attention frame goes around the whole pane, its inspector
         // included, and over both, so the inspector's surface cannot hide
         // it. It stops short of the trailing rule layered over it, which
@@ -14726,18 +14734,23 @@ impl Cagents {
             .is_some_and(|source| source.key == *key)
     }
 
-    /// Returns the editor panel's files list to its top. The inspector
-    /// card scrolls its files with its other sections, so a new filter or
-    /// page there keeps the filter field and pager where the reader is.
+    /// A new page or filter of `key`'s files opens at its start: the
+    /// Projects panel's list scrolls back to its top, and an inspector's
+    /// card, which scrolls its sections as one, brings the Files view's
+    /// start into view when the reader was past it, keeping the sections
+    /// above it where they were otherwise.
     fn reset_files_scroll(key: &ActiveWorktreeKey) -> Task<Message> {
-        iced::widget::scrollable::scroll_to(
-            sidebar::files_scroll_id(key),
-            iced::widget::scrollable::AbsoluteOffset {
-                x: None,
-                y: Some(0.0),
-            },
-        )
-        .map(cosmic::Action::App)
+        Task::batch([
+            iced::widget::scrollable::scroll_to(
+                sidebar::files_scroll_id(key),
+                iced::widget::scrollable::AbsoluteOffset {
+                    x: None,
+                    y: Some(0.0),
+                },
+            )
+            .map(cosmic::Action::App),
+            crate::interaction::reveal_start(sidebar::files_block_id(key)),
+        ])
     }
 
     /// Reloads the bound worktree, keeping whatever mutation is in flight

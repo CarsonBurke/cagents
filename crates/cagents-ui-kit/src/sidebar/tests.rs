@@ -15654,6 +15654,28 @@ fn inspector_panels_split_out_their_title_and_controls() {
     assert!(unbound.footer.is_none());
 }
 
+/// More files than a page pins Previous and Next below what the card
+/// scrolls, so turning a page leaves them under the pointer.
+#[test]
+fn the_inspector_pins_the_files_pager_below_the_rows() {
+    let renderer = headless_renderer();
+    let mut model = panel_model();
+    let paths: Vec<_> = (0..450)
+        .map(|index| repo_path(&format!("file-{index:03}.txt")))
+        .collect();
+    model.source_control.as_mut().unwrap().files = file_rows(&paths);
+    let state = panel_state(&model);
+    let files = files_inspector_panel(&model, &state, false);
+    let body = accessible_names(&renderer, files.body);
+    assert!(
+        !body.iter().any(|name| name == "Next" || name == "Previous"),
+        "{body:?}"
+    );
+    let footer = accessible_names(&renderer, files.footer.expect("the pager"));
+    assert!(footer.iter().any(|name| name == "Next"), "{footer:?}");
+    assert!(footer.iter().any(|name| name == "Previous"), "{footer:?}");
+}
+
 /// The commit box comes with the Uncommitted view while there is something
 /// to commit, and with nothing else.
 #[test]
