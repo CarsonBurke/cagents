@@ -324,6 +324,38 @@ fn first_start_waits_for_real_identity_and_prompt_checkpoint_before_publishing_o
 }
 
 #[test]
+fn a_catalog_refresh_keeps_the_model_captured_by_a_pending_first_send() {
+    let provider = Provider::Claude;
+    let (mut app, _directory, card, target) = fixture_for_provider(provider);
+    app.settings
+        .set_chat_model_preference(provider, Some("remembered".into()), Some("low".into()));
+    let inherited = app.chat_draft_snapshot(provider);
+    app.chat_runtime_mut(target).unwrap().snapshot = Arc::new(inherited);
+    let task = app.start_chat_draft(target);
+    assert!(app.chat_ui.draft_checkpoints.contains_key(&card));
+
+    drop(app.observe_listed_models(
+        provider,
+        vec![chat::Model {
+            id: "new-catalog-model".into(),
+            label: "New catalog model".into(),
+            reasoning: vec![],
+        }],
+        None,
+    ));
+    let (target, attempt, result) = checkpoint(task);
+    assert!(result.is_ok(), "{result:?}");
+    drop(app.draft_start_checkpointed(target, attempt, result));
+    let runtime = runtime(&app, card);
+    assert_eq!(runtime.snapshot.models[0].id, "new-catalog-model");
+    assert_eq!(
+        runtime.queued.as_ref().unwrap().model,
+        Some(("remembered".into(), Some("low".into())))
+    );
+    assert!(app.chat_ui.attempt(card).is_some());
+}
+
+#[test]
 fn refused_or_unavailable_first_start_checkpoint_preserves_draft_and_never_starts() {
     for unavailable in [false, true] {
         let (mut app, _directory, card, target) = fixture();

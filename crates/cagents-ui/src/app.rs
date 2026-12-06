@@ -19188,12 +19188,14 @@ impl Cagents {
                         into.confirmations = settings.confirmations.clone();
                         into.providers = settings.providers.clone();
                         into.chat_permission_modes = settings.chat_permission_modes.clone();
+                        into.chat_model_preferences = settings.chat_model_preferences.clone();
                         into.sidebar_worktrees_when_shown = settings.sidebar_worktrees_when_shown;
                     };
                     if let Some(saved) = lane.as_mut() {
                         adopt(&mut saved.settings);
                     }
                     drop(lane);
+                    self.observe_chat_model_preferences(&settings);
                     adopt(&mut self.settings);
                     adopt(&mut self.settings_base);
                     self.settings_draft.adopt_shared_preferences(&settings);

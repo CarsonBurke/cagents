@@ -2246,6 +2246,18 @@ pub struct AppSettings {
     /// [`Provider::executable`]: crate::agent::Provider::executable
     #[serde(default)]
     pub chat_permission_modes: BTreeMap<String, String>,
+    /// The model and effort last chosen for each provider's new chats, by
+    /// executable name. Windows merge this table by provider, with each
+    /// model and its effort saved together.
+    #[serde(default)]
+    pub chat_model_preferences: BTreeMap<String, ChatModelPreference>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatModelPreference {
+    model: String,
+    #[serde(default)]
+    reasoning: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -2255,6 +2267,7 @@ impl Default for AppSettings {
             confirmations: BTreeMap::new(),
             providers: BTreeMap::new(),
             chat_permission_modes: BTreeMap::new(),
+            chat_model_preferences: BTreeMap::new(),
             schema_version: SETTINGS_SCHEMA_VERSION,
             palette_recents: Vec::new(),
             max_hot_cards: 6,
@@ -3191,6 +3204,40 @@ impl AppSettings {
         true
     }
 
+    /// The model and effort new conversations of `provider` prefer.
+    pub fn chat_model_preference(
+        &self,
+        provider: crate::agent::Provider,
+    ) -> Option<(&str, Option<&str>)> {
+        self.chat_model_preferences
+            .get(provider.executable())
+            .map(|choice| (choice.model.as_str(), choice.reasoning.as_deref()))
+    }
+
+    /// Records a model and effort for future conversations, or clears the
+    /// preference when the provider's default is chosen.
+    pub fn set_chat_model_preference(
+        &mut self,
+        provider: crate::agent::Provider,
+        model: Option<String>,
+        reasoning: Option<String>,
+    ) -> bool {
+        if self.chat_model_preference(provider)
+            == model.as_deref().map(|model| (model, reasoning.as_deref()))
+        {
+            return false;
+        }
+        if let Some(model) = model {
+            self.chat_model_preferences.insert(
+                provider.executable().to_owned(),
+                ChatModelPreference { model, reasoning },
+            );
+        } else {
+            self.chat_model_preferences.remove(provider.executable());
+        }
+        true
+    }
+
     /// Sets how every project shows its checkouts. Hiding them remembers the
     /// visible mode they had, which [`Self::toggled_sidebar_worktrees`]
     /// returns to.
@@ -3577,8 +3624,8 @@ fn settings_lock(path: &Path) -> Result<crate::instance::OwnedLock, SettingsErro
 }
 
 /// Applies only fields this window changed since its last successful save.
-/// Nested shortcut tables merge by action; list-valued preferences and
-/// [`ATOMIC_SETTINGS`] are replaced whole.
+/// Nested shortcut tables merge by action. List-valued preferences, terminal
+/// themes and each provider's chat model preference are replaced whole.
 /// A chord this window bound replaces another window's conflicting binding.
 pub fn save_merged(
     path: impl AsRef<Path>,
@@ -3593,7 +3640,7 @@ pub fn save_merged(
         &toml::Value::try_from(base)?,
         &toml::Value::try_from(desired)?,
         &mut current,
-        &ATOMIC_SETTINGS,
+        MergePolicy::Settings,
     );
     let mut merged = current.try_into::<AppSettings>()?;
     merged
@@ -3602,19 +3649,34 @@ pub fn save_merged(
     save_unlocked(path, &merged.validate()?)
 }
 
-/// Settings chosen as a whole. Merging a palette color by color could save
-/// one that neither window chose.
-const ATOMIC_SETTINGS: [&str; 2] = ["terminal_theme", "custom_terminal_theme"];
+#[derive(Clone, Copy)]
+enum MergePolicy {
+    Settings,
+    ChatModelPreferences,
+    Nested,
+}
 
-/// Writes into `current` what changed from `base` to `desired`. Keys named in
-/// `atomic` apply at this level only. A changed entry that `current` lacks is
-/// written whole, even when it is a table the window edited one field of:
-/// its other fields may be required, so a partial table could not load.
+impl MergePolicy {
+    fn child(self, key: &str) -> Option<Self> {
+        match (self, key) {
+            // Each palette and each provider's model/effort pair are chosen
+            // together. Merging their fields could invent a choice.
+            (Self::Settings, "terminal_theme" | "custom_terminal_theme")
+            | (Self::ChatModelPreferences, _) => None,
+            (Self::Settings, "chat_model_preferences") => Some(Self::ChatModelPreferences),
+            _ => Some(Self::Nested),
+        }
+    }
+}
+
+/// Writes into `current` what changed from `base` to `desired`. A changed
+/// entry that `current` lacks is written whole. Even when a window edits
+/// only one field of a table, the other fields may be required to load it.
 fn merge_changed_fields(
     base: &toml::Value,
     desired: &toml::Value,
     current: &mut toml::Value,
-    atomic: &[&str],
+    policy: MergePolicy,
 ) {
     if base == desired {
         return;
@@ -3629,9 +3691,9 @@ fn merge_changed_fields(
             if previous == Some(value) {
                 continue;
             }
-            match (previous, current.get_mut(key)) {
-                (Some(previous), Some(current)) if !atomic.contains(&key.as_str()) => {
-                    merge_changed_fields(previous, value, current, &[]);
+            match (previous, current.get_mut(key), policy.child(key)) {
+                (Some(previous), Some(current), Some(policy)) => {
+                    merge_changed_fields(previous, value, current, policy);
                 }
                 _ => {
                     current.insert(key.clone(), value.clone());
@@ -5635,7 +5697,7 @@ mod tests {
         let mut desired = base.clone();
         desired["entries"]["kept"]["size"] = 2.into();
         let mut current: toml::Value = toml::toml! { [entries] }.into();
-        merge_changed_fields(&base, &desired, &mut current, &[]);
+        merge_changed_fields(&base, &desired, &mut current, MergePolicy::Nested);
         assert_eq!(current, desired);
     }
 
@@ -8467,6 +8529,57 @@ new_thread = "Alt+Shift+G"
         legacy.remove("chat_permission_modes");
         fs::write(&path, toml::to_string(&legacy).unwrap()).unwrap();
         assert!(load(&path).unwrap().chat_permission_modes.is_empty());
+    }
+
+    #[test]
+    fn chat_model_preferences_merge_by_provider_with_each_choice_intact() {
+        use crate::agent::Provider;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = path_in(&directory);
+        let legacy = toml::Value::try_from(AppSettings::default()).unwrap();
+        let mut legacy = legacy.as_table().unwrap().clone();
+        legacy.remove("chat_model_preferences");
+        fs::write(&path, toml::to_string(&legacy).unwrap()).unwrap();
+        let mut base = load(&path).unwrap();
+        assert!(base.chat_model_preferences.is_empty());
+        base.chat_model_preferences.insert(
+            "future_agent".into(),
+            ChatModelPreference {
+                model: "future-model".into(),
+                reasoning: None,
+            },
+        );
+        base.set_chat_model_preference(Provider::Claude, Some("a".into()), Some("low".into()));
+        save(&path, &base).unwrap();
+
+        let mut first = base.clone();
+        first.set_chat_model_preference(Provider::Claude, Some("a".into()), Some("high".into()));
+        first.set_chat_model_preference(Provider::Codex, Some("c".into()), None);
+        save_merged(&path, &base, &first).unwrap();
+        let mut second = base.clone();
+        second.set_chat_model_preference(Provider::Claude, Some("b".into()), Some("low".into()));
+        save_merged(&path, &base, &second).unwrap();
+
+        let saved = load(&path).unwrap();
+        assert_eq!(
+            saved.chat_model_preference(Provider::Claude),
+            Some(("b", Some("low")))
+        );
+        assert_eq!(
+            saved.chat_model_preference(Provider::Codex),
+            Some(("c", None))
+        );
+        assert_eq!(
+            saved.chat_model_preferences.get("future_agent"),
+            base.chat_model_preferences.get("future_agent")
+        );
+
+        let mut cleared = saved.clone();
+        assert!(cleared.set_chat_model_preference(Provider::Claude, None, None));
+        assert!(!cleared.set_chat_model_preference(Provider::Claude, None, None));
+        save_merged(&path, &saved, &cleared).unwrap();
+        assert_eq!(load(&path).unwrap(), cleared);
     }
 
     #[test]

@@ -103,6 +103,7 @@ fn shared_preferences_stream_inner(
                         settings.sidebar_worktrees_when_shown,
                         settings.providers.clone(),
                         settings.chat_permission_modes.clone(),
+                        settings.chat_model_preferences.clone(),
                     );
                     if previous.as_ref() != Some(&current) {
                         previous = Some(current);
