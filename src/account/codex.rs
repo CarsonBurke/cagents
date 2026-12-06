@@ -264,6 +264,9 @@ impl LimitsUpdate {
 /// separately from the account verdict. A full probe starts a new reading.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartialObservations {
+    /// The complete reading on which these updates are based.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) baseline: Option<u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) windows: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -272,7 +275,7 @@ pub struct PartialObservations {
 
 impl PartialObservations {
     pub(super) fn is_empty(&self) -> bool {
-        self.windows.is_empty() && self.credits.is_none()
+        self.baseline.is_none() && self.windows.is_empty() && self.credits.is_none()
     }
 }
 
@@ -339,14 +342,11 @@ pub(super) fn merge_update(
     }
     let latest = now.saturating_add(super::schedule::CLOCK_SLACK);
     let supersedes = |seen| seen > observed_at && seen <= latest;
-    if supersedes(snapshot.observed_at) {
-        update.windows.clear();
-        update.limited = false;
-    }
-    let credits_at = snapshot
-        .codex_partial_observations
-        .credits
-        .unwrap_or(snapshot.observed_at);
+    let eligibility_current = !supersedes(snapshot.observed_at);
+    update.limited &= eligibility_current;
+    let observations = &snapshot.codex_partial_observations;
+    let baseline = observations.baseline.unwrap_or(snapshot.observed_at);
+    let credits_at = observations.credits.unwrap_or(baseline);
     if supersedes(credits_at) {
         update.credits = None;
     }
@@ -382,19 +382,10 @@ pub(super) fn merge_update(
     if !usage_changed {
         return false;
     }
-    if update.limited || (account_limits_changed && snapshot.ordinary_usage_allowed.is_none()) {
-        // A newer verdict does not re-observe windows the event left out.
-        for window in &snapshot.windows {
-            snapshot
-                .codex_partial_observations
-                .windows
-                .entry(window.key.clone())
-                .or_insert(snapshot.observed_at);
-        }
-        snapshot
-            .codex_partial_observations
-            .credits
-            .get_or_insert(snapshot.observed_at);
+    snapshot.codex_partial_observations.baseline = Some(baseline);
+    if eligibility_current
+        && (update.limited || (account_limits_changed && snapshot.ordinary_usage_allowed.is_none()))
+    {
         snapshot.observed_at = observed_at;
     }
     snapshot.source = UsageSource::Live;
@@ -859,6 +850,40 @@ mod tests {
     }
 
     #[test]
+    fn codex_windows_merge_in_their_own_order_and_keep_current_exhaustion() {
+        use super::super::routing;
+
+        let mut usage = parse_rate_limits(
+            &json!({"rateLimits": {
+                "primary": {"usedPercent": 30, "resetsAt": 40},
+                "secondary": {"usedPercent": 99, "resetsAt": 15},
+            }}),
+            10_000,
+        );
+        let primary = parse_update(&json!({"rateLimits": {
+            "primary": {"usedPercent": 100, "resetsAt": 40},
+        }}))
+        .unwrap();
+        assert!(merge_update(&mut usage, primary, 30_000, 30_000));
+        assert!(usage.window_has_reset(&usage.windows[1], 30_000));
+        assert!(routing::exhausted(&usage, 30_000));
+        assert!(routing::needs_alternate(&usage, 30_000));
+        assert!(!routing::available(&usage, 30_000));
+
+        let weekly = parse_update(&json!({"rateLimits": {
+            "secondary": {"usedPercent": 5, "resetsAt": 80},
+        }}))
+        .unwrap();
+        assert!(merge_update(&mut usage, weekly, 20_000, 30_000));
+        assert_eq!(usage.observed_at, 30_000);
+        assert_eq!(usage.window_observed_at(&usage.windows[0]), 30_000);
+        assert_eq!(usage.window_observed_at(&usage.windows[1]), 20_000);
+        assert!(!usage.window_has_reset(&usage.windows[1], 30_000));
+        assert!(routing::exhausted(&usage, 30_000));
+        assert!(!routing::exhausted(&usage, 40_000));
+    }
+
+    #[test]
     fn codex_credit_order_is_independent_of_windows_and_rejections() {
         let mut usage = parse_rate_limits(
             &json!({"rateLimits": {"credits": {"hasCredits": false}}}),
@@ -902,16 +927,21 @@ mod tests {
         assert!(merge_update(&mut reading, rejection, 120, 150));
         assert_eq!(reading.observed_at, 120);
         assert_eq!(reading.plan.as_deref(), Some("team"));
+        assert_eq!(reading.ordinary_usage_allowed, Some(false));
+        assert_eq!(reading.window_observed_at(&reading.windows[0]), 130);
+        assert!((reading.windows[0].used - 0.30).abs() < 1e-6);
         let rejection = report(json!({"rateLimitReachedType": "primary"}));
         assert!(merge_update(&mut reading, rejection, 150, 150));
         assert_eq!(reading.codex_plan_observed_at, Some(130));
 
         let pro = report(json!({"planType": "pro", "primary": {"usedPercent": 10}}));
-        assert!(!merge_update(&mut reading, pro, 140, 150));
+        assert!(merge_update(&mut reading, pro, 140, 150));
         assert_eq!(reading.plan.as_deref(), Some("pro"));
         assert_eq!(reading.codex_plan_observed_at, Some(140));
         assert_eq!(reading.observed_at, 150);
-        assert_eq!(reading.windows[0].used, 1.0);
+        assert_eq!(reading.ordinary_usage_allowed, Some(false));
+        assert_eq!(reading.status, UsageStatus::Limited);
+        assert!((reading.windows[0].used - 0.10).abs() < 1e-6);
 
         let repeated = report(json!({"planType": "pro"}));
         assert!(!merge_update(&mut reading, repeated, 145, 150));

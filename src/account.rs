@@ -1270,7 +1270,8 @@ pub struct UsageSnapshot {
     /// window notifications do not replace this account-wide evidence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ordinary_usage_allowed: Option<bool>,
-    /// Unix milliseconds at which these figures were observed.
+    /// Unix milliseconds of the account-wide reading. Partial Codex updates
+    /// can leave individual windows and credits with different dates.
     pub observed_at: u64,
     pub source: UsageSource,
     /// The plan the usage response named, where it named one.
@@ -1321,6 +1322,7 @@ impl UsageSnapshot {
             .windows
             .get(&window.key)
             .copied()
+            .or(self.codex_partial_observations.baseline)
             .unwrap_or(self.observed_at)
     }
 

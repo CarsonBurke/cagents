@@ -2505,10 +2505,13 @@ fn account_gauge(
         ));
     }
     if old {
+        let observed_at = lead.map_or(snapshot.observed_at, |window| {
+            snapshot.window_observed_at(window)
+        });
         notes.push((
             format!(
                 "As of {}",
-                account::format_local_moment(unix_seconds(snapshot.observed_at), now_seconds)
+                account::format_local_moment(unix_seconds(observed_at), now_seconds)
             ),
             TipTone::Secondary,
         ));
