@@ -70,10 +70,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModel
@@ -159,11 +162,15 @@ fun ConversationScreen(
     // computer: not while the connection is gone, or since it came back but
     // before the conversation was sent afresh.
     val live = view.live && conversation?.stale == false
+    // How much of the screen's top the title, banner and plan strip take,
+    // which a decision sheet stays below.
+    val density = LocalDensity.current
+    var topBar by remember { mutableStateOf(Dp.Unspecified) }
 
     Scaffold(
         snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
-            Column {
+            Column(Modifier.onSizeChanged { topBar = with(density) { it.height.toDp() } }) {
                 TopAppBar(
                     navigationIcon = {
                         onBack?.let { IconButton(onClick = it) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Back") } }
@@ -211,7 +218,7 @@ fun ConversationScreen(
                 if (conversation != null) {
                     // An ended conversation has nothing to update the computer for.
                     val caps = if (conversation.ended == null && !state.exited) view.capabilities else view.capabilities.withoutHints()
-                    BottomPanel(vm, session, conversation, view.directory, live, caps, watch) { follow = true }
+                    BottomPanel(vm, session, conversation, view.directory, live, caps, watch, topBar) { follow = true }
                 }
             }
         },
@@ -523,6 +530,7 @@ private fun BottomPanel(
     connected: Boolean,
     caps: Capabilities,
     watch: ConversationWatch,
+    above: Dp,
     onSent: () -> Unit,
 ) {
     val state = conversation.state
@@ -555,6 +563,7 @@ private fun BottomPanel(
                     onReply = { decisions.replying = true },
                     // Only for a request that can't be answered here: otherwise deciding is how the wait ends.
                     onStop = { vm.interrupt(session); Unit }.takeIf { state.busy && connected },
+                    above = above,
                 )
                 return@Column
             }
