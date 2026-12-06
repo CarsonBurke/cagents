@@ -5470,9 +5470,15 @@ fn resume_exited_claude(case: ExitedClaudeCase) {
         "actor never initialized",
     );
     prompt(&handle, "A turn that names the conversation");
+    // The marker follows the provider's result frame. The actor can still
+    // be processing that result when the file first appears.
     wait_until(
-        || root.join("provider-done").exists() && handle.confirmed_session_id().is_some(),
-        "fixture provider never confirmed its conversation",
+        || {
+            root.join("provider-done").exists()
+                && handle.confirmed_session_id().is_some()
+                && handle.is_idle()
+        },
+        "fixture provider never confirmed its completed conversation",
     );
     let conversation = handle.confirmed_session_id();
     // The card holds the descriptor the daemon publishes for its chat.
@@ -5781,8 +5787,12 @@ fn resume_exited_claude(case: ExitedClaudeCase) {
     }
     prompt(&resumed, "A follow-up after resuming");
     wait_until(
-        || root.join("provider-done").exists() && resumed.confirmed_session_id() == conversation,
-        "the resumed conversation never answered",
+        || {
+            root.join("provider-done").exists()
+                && resumed.confirmed_session_id() == conversation
+                && resumed.is_idle()
+        },
+        "the resumed conversation never finished answering",
     );
     assert_eq!(lines("prompts").len(), original_sends + 1);
     process(
