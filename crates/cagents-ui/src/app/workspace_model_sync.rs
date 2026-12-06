@@ -3098,12 +3098,13 @@ impl Cagents {
         let old_seed_refusals = self.join_workspace_model(model.identity);
         self.install_workspace_model_snapshot(model);
         self.shared_views.closed.extend(closed);
-        self.rebind_published_project_reopens();
+        let opened = self.rebind_published_project_reopens();
         let closed = self.apply_closed_project_tombstones();
         // Let the verified snapshot admit matching scopes before saving and
         // offering seeds. Publishing first would seed even an authoritative
         // empty view and strand its selected default behind that receipt.
-        let reconciled = self.reconcile_workspace_model();
+        self.shared_repository_retries.clear();
+        let reconciled = self.reconcile_workspace_model_in(None, None, opened);
         if let Some(old_seed_refusals) = old_seed_refusals {
             // Reconciliation offered unsettled seeds once against the new
             // registry. Keep the previous notice only where a view still
@@ -3761,14 +3762,14 @@ impl Cagents {
     /// premature and retiring against it would be destruction.
     pub(super) fn reconcile_workspace_model(&mut self) -> Task<Message> {
         self.shared_repository_retries.clear();
-        self.reconcile_workspace_model_in(None, None)
+        self.reconcile_workspace_model_in(None, None, HashSet::new())
     }
 
     pub(super) fn reconcile_workspace_model_for_repository(
         &mut self,
         repository: &Path,
     ) -> Task<Message> {
-        self.reconcile_workspace_model_in(Some(&[repository]), None)
+        self.reconcile_workspace_model_in(Some(&[repository]), None, HashSet::new())
     }
 
     pub(super) fn retry_saved_checkout_sharing(&mut self, id: ChannelId) -> Task<Message> {
@@ -3785,7 +3786,7 @@ impl Cagents {
             return Task::none();
         };
         let repository = project.repository.clone();
-        self.reconcile_workspace_model_in(Some(&[&repository]), Some(id))
+        self.reconcile_workspace_model_in(Some(&[&repository]), Some(id), HashSet::new())
     }
 
     /// Defers a background repository load's reconciliation, so a run of
@@ -3825,13 +3826,14 @@ impl Cagents {
         tracing::debug!(target: "cagents::workspace_pipeline", stage = "repository_reconciliation",
             repositories = pending.len(), "Reconciled repository loads together");
         let repositories = pending.iter().map(PathBuf::as_path).collect::<Vec<_>>();
-        self.reconcile_workspace_model_in(Some(&repositories), None)
+        self.reconcile_workspace_model_in(Some(&repositories), None, HashSet::new())
     }
 
     pub(super) fn reconcile_workspace_model_in(
         &mut self,
         repositories: Option<&[&Path]>,
         checkout_retry: Option<ChannelId>,
+        mut opened: HashSet<PathBuf>,
     ) -> Task<Message> {
         if repositories.is_none() {
             // A complete pass covers every scope a deferred one would select,
@@ -3972,7 +3974,6 @@ impl Cagents {
             });
         }
         if !self.workspace_write_held() {
-            let mut opened = HashSet::new();
             if repositories.is_none()
                 && std::mem::take(&mut self.shared_views.unintroduced_projects)
             {
@@ -5186,11 +5187,12 @@ impl Cagents {
         }
     }
 
-    fn rebind_published_project_reopens(&mut self) {
-        let identity = self.workspace_model.identity;
+    fn rebind_published_project_reopens(&mut self) -> HashSet<PathBuf> {
+        let mut opened = HashSet::new();
         if self.workspace_write_held() {
-            return;
+            return opened;
         }
+        let identity = self.workspace_model.identity;
         let reopens = self
             .project_ui
             .published_reopens
@@ -5207,16 +5209,18 @@ impl Cagents {
                 self.status = Some(TransientNotice::warning(
                     "The replacement registry has this project closed. Open it again.",
                 ));
-            } else if self.workspace_model.project(&repository).is_some()
-                || self.publish_model_edit(ModelEdit::OpenProject {
-                    repository: repository.clone(),
-                    name: reopen.name.clone(),
-                    kind: reopen.kind,
-                })
-            {
+            } else if self.workspace_model.project(&repository).is_some() {
                 self.settle_project_reopen(&repository, &reopen);
+            } else if self.publish_model_edit(ModelEdit::OpenProject {
+                repository: repository.clone(),
+                name: reopen.name.clone(),
+                kind: reopen.kind,
+            }) {
+                self.settle_project_reopen(&repository, &reopen);
+                opened.insert(repository);
             }
         }
+        opened
     }
 
     fn settle_project_reopen(&mut self, repository: &Path, reopen: &Arc<ProjectReopen>) -> bool {
