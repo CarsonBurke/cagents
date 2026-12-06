@@ -335,6 +335,7 @@ def lacks_change(root, base, head, path, history):
             copy.write_bytes(subprocess.run(["git", "-C", str(root), "cat-file", "blob", f"{revision}:{path}"],
                                             capture_output=True, check=True).stdout)
             trees[name] = copy.parents[len(Path(path).parts) - 1]
+        deleted = None
         for commit, subject, changes in history:
             if len(changes) != 1 or changes[0][4] != "M":
                 continue
@@ -343,49 +344,50 @@ def lacks_change(root, base, head, path, history):
             applies = {name: subprocess.run(["git", "apply", "--check", "-"], cwd=tree, input=patch,
                                             capture_output=True, text=True, env=outside).returncode == 0
                        for name, tree in trees.items()}
-            if applies["head"] and not applies["base"] and not carried(patch, trees["head"] / path):
-                return commit, subject
+            if not applies["head"] or applies["base"]:
+                continue
+            # An addition applies again wherever its context recurs, as when the
+            # PR adds code that ends the same way below it, so it is missing only
+            # if HEAD deletes lines it wrote.
+            if adds_only(patch):
+                if deleted is None:
+                    deleted = deleted_by(root, base, head, path)
+                if commit not in deleted:
+                    continue
+            return commit, subject
     return None
 
 
-def carried(patch, file):
-    """Whether FILE plainly holds every line PATCH adds, each hunk's additions
-    in one piece beside the context it was written against.
+def adds_only(patch):
+    """Whether PATCH's hunks only add lines."""
+    hunks = patch[patch.find("\n@@"):] if "\n@@" in patch else ""
+    return not any(line.startswith("-") for line in hunks.splitlines() if not line.startswith("@@"))
 
-    A patch that adds code applies again wherever its context recurs, as when
-    a later change ends the same way just below it, though nothing it added
-    is gone. A hunk that only removes lines is never shown carried this way.
-    The context on one side may have changed since; that is the branch's own
-    edit beside the addition.
+
+def deleted_by(root, base, head, path):
+    """The commits that last wrote the lines of BASE's PATH that HEAD deletes.
+
+    A line HEAD writes again elsewhere in the file is moved, not deleted.
     """
-    try:
-        text = Path(file).read_text()
-    except (OSError, UnicodeDecodeError):
-        return False
-    hunks, hunk = [], None
-    for line in patch.splitlines(keepends=True):
-        if line.startswith("@@"):
-            hunk = []
-            hunks.append(hunk)
-        elif hunk is not None and line[:1] in (" ", "+", "-"):
-            hunk.append((line[0], line[1:] if line.endswith("\n") else line[1:] + "\n"))
-    if not hunks:
-        return False
-    for hunk in hunks:
-        changed = [index for index, (kind, _) in enumerate(hunk) if kind != " "]
-        if not any(kind == "+" for kind, _ in hunk):
-            return False
-        first, last = changed[0], changed[-1]
-        new = lambda part: "".join(body for kind, body in part if kind != "-")
-        lead, middle, trail = new(hunk[:first]), new(hunk[first:last + 1]), new(hunk[last + 1:])
-        # A hunk that also removes lines must be whole, or a removed line put
-        # back beside the addition would pass for it.
-        if any(kind == "-" for kind, _ in hunk):
-            if lead + middle + trail not in text:
-                return False
-        elif lead + middle not in text and middle + trail not in text:
-            return False
-    return True
+    diff = git(root, "--literal-pathspecs", "diff", "--no-renames", "-U0", base, head, "--", path).stdout
+    deleted, added, line = {}, set(), None
+    for text in diff.splitlines():
+        if text.startswith("@@"):
+            line = int(text.split()[1][1:].partition(",")[0])
+        elif line is None:
+            continue
+        elif text.startswith("-"):
+            deleted[line] = text[1:]
+            line += 1
+        elif text.startswith("+"):
+            added.add(text[1:])
+    ranges = [arg for number, text in deleted.items() if text not in added
+              for arg in ("-L", f"{number},{number}")]
+    if not ranges:
+        return set()
+    blame = git(root, "--literal-pathspecs", "blame", "--porcelain", *ranges, base, "--", path).stdout
+    return {text.split()[0] for text in blame.splitlines()
+            if re.fullmatch(r"[0-9a-f]{40,64} \d+ \d+( \d+)?", text)}
 
 
 def check_restorations(root, number, head):
