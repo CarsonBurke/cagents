@@ -317,21 +317,21 @@ class LandTests(unittest.TestCase):
     def test_restoring_an_old_replacement_after_main_edits_it_again_is_refused(self):
         self.squash_stale("long.txt", self.lines(), self.lines({2: "first replacement\n"}),
                           self.lines({11: "feature's line 11\n"}),
-                          later=self.lines({2: "second replacement\n"}))
+                          later=(self.lines({2: "second replacement\n"}),))
         self.assertEqual(self.run_land(), land.REFUSED, self.output)
         self.assertIn("long.txt lacks", self.output)
 
     def test_a_later_edit_does_not_hide_a_dropped_replacement_hunk(self):
         self.squash_stale("long.txt", self.lines(), self.lines({2: "first replacement\n", 11: "retained\n"}),
                           self.lines({10: "feature edit\n", 11: "retained\n"}),
-                          later=self.lines({2: "second replacement\n", 11: "retained\n"}))
+                          later=(self.lines({2: "second replacement\n", 11: "retained\n"}),))
         self.assertEqual(self.run_land(), land.REFUSED, self.output)
         self.assertIn("long.txt lacks", self.output)
 
     def test_restoring_a_hunk_and_a_later_adjacent_edit_is_refused(self):
         self.squash_stale("long.txt", self.lines(), self.lines({2: "first replacement\n", 11: "retained\n"}),
                           self.lines({10: "feature edit\n", 11: "retained\n"}),
-                          later=self.lines({2: "second replacement\n", 3: "new line 3\n", 11: "retained\n"}))
+                          later=(self.lines({2: "second replacement\n", 3: "new line 3\n", 11: "retained\n"}),))
         self.assertEqual(self.run_land(), land.REFUSED, self.output)
         self.assertIn("long.txt lacks", self.output)
 
@@ -339,7 +339,7 @@ class LandTests(unittest.TestCase):
         self.squash_stale("long.txt", self.lines(), self.lines({2: "first replacement\n", 11: "retained\n"}),
                           self.lines({1: "feature heading\n", 3: "new main context\n",
                                       10: "feature edit\n", 11: "retained\n"}),
-                          later=self.lines({2: "second replacement\n", 3: "new main context\n", 11: "retained\n"}))
+                          later=(self.lines({2: "second replacement\n", 3: "new main context\n", 11: "retained\n"}),))
         self.assertEqual(self.run_land(), land.REFUSED, self.output)
         self.assertIn("long.txt lacks", self.output)
 
@@ -347,18 +347,19 @@ class LandTests(unittest.TestCase):
         later = self.lines({2: "second replacement\n", 3: "new main context\n", 11: "retained\n"})
         branch = later.replace("second replacement\n", "feature edit\n") + "new block\nline 2\n"
         self.squash_stale("long.txt", self.lines(), self.lines({2: "first replacement\n", 11: "retained\n"}),
-                          branch, later=later)
+                          branch, later=(later,))
         self.assertEqual(self.run_land(), 0, self.output)
 
     def test_renaming_a_new_block_beside_a_moved_main_replacement_can_land(self):
         before = self.lines({2: "staging a\nstaging b\nretired a\nretired b\n"})
         first = self.lines({2: "prod a\nprod b\nretired a\nretired b\n", 11: "retained\n"})
-        later = self.lines({2: "preview a\npreview b\nprod a\nprod b\n", 11: "retained\n"})
-        self.squash_stale("long.txt", before, first, later.replace("preview", "staging"), later=later)
+        moved = self.lines({2: "preview a\npreview b\nprod a\nprod b\n", 11: "retained\n"})
+        renamed = moved.replace("prod ", "production ")
+        self.squash_stale("long.txt", before, first, renamed.replace("preview", "staging"), later=(moved, renamed))
         self.assertEqual(self.run_land(), 0, self.output)
 
-    def squash_stale(self, path, before, after, branch, *, later=None):
-        """Main writes BEFORE, AFTER and optionally LATER to PATH.
+    def squash_stale(self, path, before, after, branch, *, later=()):
+        """Main writes BEFORE, AFTER and any subsequent versions to PATH.
 
         The branch starts at BEFORE and writes BRANCH, then squashes onto main.
         """
@@ -367,8 +368,8 @@ class LandTests(unittest.TestCase):
         self.git(self.repo, "merge", "-q", "--no-edit", "origin/main")
         self.git(self.repo, "push", "-q", "origin", "feature")
         self.advance_main(path, after)
-        if later is not None:
-            self.advance_main(path, later)
+        for version in later:
+            self.advance_main(path, version)
         (self.repo / path).write_text(branch)
         self.commit("feat: edit the file")
         self.git(self.repo, "fetch", "-q", "origin")
@@ -463,7 +464,7 @@ class LandTests(unittest.TestCase):
         later = current.replace("original block\nshared a\nshared b\nshared c\n",
                                 "main heading\nmain a\nmain b\nmain c\n")
         branch = later.replace("main heading\n", "new block\n" + block + "end of new block\nfeature heading\n")
-        self.squash_stale("long.txt", before, current, branch, later=later)
+        self.squash_stale("long.txt", before, current, branch, later=(later,))
         self.assertEqual(self.run_land(), 0, self.output)
 
     def test_a_repeated_old_block_on_main_does_not_hide_a_partial_restore(self):

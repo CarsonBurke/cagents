@@ -345,8 +345,9 @@ def lacks_change(root, base, head, path, history):
         written = {line for lines in pr_edits.values() for line in lines}
         replacements = {number: line for (start, stop), lines in pr_edits.items()
                         if len(lines) == stop - start for number, line in enumerate(lines, start)}
-        deleted = None
-        for commit, subject, changes in history:
+        deleted = base_blob = None
+        edit_cache = {}
+        for index, (commit, subject, changes) in enumerate(history):
             if len(changes) != 1 or changes[0][4] != "M":
                 continue
             parent = f"{commit}^"
@@ -379,9 +380,11 @@ def lacks_change(root, base, head, path, history):
                     # Follow the lines the historical hunk wrote, even when
                     # later main edits shifted them or rewrote their context.
                     if commit_to_base is None:
-                        commit_to_base = [(old, new) for old, new, _ in
-                                          diff_edits(file_patch(root, path, commit, base, 0))]
-                    if not all(replacements.get(line_at_base(number, commit_to_base)) == text
+                        if base_blob is None:
+                            base_blob = git(root, "rev-parse", f"{base}:{path}").stdout.strip()
+                        commit_to_base = intervening_edits(root, path, history[:index], changes[0][3],
+                                                           base_blob, edit_cache)
+                    if commit_to_base is None or not all(replacements.get(line_at_base(number, commit_to_base)) == text
                                for number, text in zip(sorted(added), removed.values())):
                         continue
                 else:
@@ -443,8 +446,30 @@ def consecutive(lines):
     return max(lines) - min(lines) + 1 == len(lines)
 
 
-def line_at_base(line, changes):
-    """Follow a line through shifts and same-length replacements on main."""
+def intervening_edits(root, path, history, blob, base_blob, cache):
+    """Replay consecutive file revisions, declining histories with gaps."""
+    patches = []
+    for commit, _, changes in reversed(history):
+        if len(changes) != 1 or changes[0][4] != "M" or changes[0][2] != blob:
+            return None
+        if commit not in cache:
+            patch = file_patch(root, path, f"{commit}^", commit, 0)
+            cache[commit] = [(old, new) for old, new, _ in diff_edits(patch)]
+        patches.append(cache[commit])
+        blob = changes[0][3]
+    return patches if blob == base_blob else None
+
+
+def line_at_base(line, patches):
+    """Follow shifts and same-length replacements one main commit at a time."""
+    for changes in patches:
+        line = line_after_edit(line, changes)
+        if line is None:
+            break
+    return line
+
+
+def line_after_edit(line, changes):
     offset = 0
     for old, new in changes:
         if line < old.start:
