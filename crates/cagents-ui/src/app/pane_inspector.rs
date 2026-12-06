@@ -1173,21 +1173,11 @@ impl Cagents {
                 )
             }
         };
-        // A docked card floats on the pane's own surface, as the content
-        // beside it does, rather than on whatever the window draws beneath.
-        let row = widget::container(
-            widget::row::with_children(vec![content, docked])
-                .width(Length::Fill)
-                .height(Length::Fill),
-        )
-        .class(cosmic::theme::Container::custom(|theme| {
-            iced::widget::container::Style {
-                background: Some(iced::Background::Color(theme.cosmic().bg_color().into())),
-                ..Default::default()
-            }
-        }))
-        .width(Length::Fill)
-        .height(Length::Fill);
+        // The card floats on the pane's surface, which `card_view` paints
+        // under this row as a whole.
+        let row = widget::row::with_children(vec![content, docked])
+            .width(Length::Fill)
+            .height(Length::Fill);
         let front = crate::interaction::layer(splitter, front);
         if layout == Some(InspectorLayout::Overlay) {
             crate::interaction::covering_layer(row.into(), front)
@@ -2263,6 +2253,76 @@ mod tests {
         )));
         // The card's own top edge, between its controls, does not.
         assert!(!press(iced::Point::new(narrow.width / 2.0, CARD_GAP + 1.0)));
+    }
+
+    #[test]
+    fn a_docked_card_floats_on_the_panes_surface_not_the_window() {
+        use cosmic::iced::advanced::{
+            Renderer as _,
+            renderer::{self, Headless as _},
+        };
+        use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
+        let size = iced::Size::new(1200.0, 800.0);
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().unwrap();
+        drop(app.update(Message::Viewport {
+            generation: app.workspace_view_generation,
+            event: WorkspaceViewportEvent::Resized(size.width),
+        }));
+        app.open_pane_inspector_now(card);
+        app.settle_pane_inspectors();
+        assert_eq!(
+            app.pane_inspector_layout(card),
+            Some(InspectorLayout::Docked)
+        );
+        let mut renderer = super::super::tests::headless_renderer();
+        let mut ui = UserInterface::build(
+            app.card_view(card, true, false),
+            size,
+            Cache::new(),
+            &mut renderer,
+        );
+        renderer.reset(iced::Rectangle::with_size(size));
+        let theme = cosmic::theme::active();
+        ui.draw(
+            &mut renderer,
+            &theme,
+            &renderer::Style::default(),
+            iced::mouse::Cursor::Unavailable,
+        );
+        // The window beneath the pane is cleared to transparent, as a
+        // frosted window's background lets the desktop through.
+        let pixels = renderer.screenshot(
+            iced::Size::new(size.width as u32, size.height as u32),
+            1.0,
+            iced::Color::TRANSPARENT,
+        );
+        let surface = iced::Color::from(theme.cosmic().bg_color()).into_rgba8();
+        let at = |x: f32, y: f32| {
+            let start = ((y as usize) * size.width as usize + x as usize) * 4;
+            [
+                pixels[start],
+                pixels[start + 1],
+                pixels[start + 2],
+                pixels[start + 3],
+            ]
+        };
+        // Below the card, which is as tall as its content, and in the gap
+        // beside it: the slot is the pane's, so it shows the pane's surface.
+        let width = app.pane_inspector_width(card);
+        for (x, y) in [
+            (size.width - width / 2.0, size.height - 40.0),
+            (size.width - width + CARD_GAP / 2.0, size.height / 2.0),
+        ] {
+            let pixel = at(x, y);
+            assert!(
+                pixel
+                    .iter()
+                    .zip(surface)
+                    .all(|(drawn, wanted)| drawn.abs_diff(wanted) <= 2),
+                "the slot at ({x}, {y}) is {pixel:?}, not the pane's {surface:?}"
+            );
+        }
     }
 
     #[test]
