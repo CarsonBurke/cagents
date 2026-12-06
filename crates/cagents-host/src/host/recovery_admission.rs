@@ -340,6 +340,7 @@ fn device_access(operation: &DeviceOperation) -> Access<'static> {
         | O::ImageAssetSizes(_)
         | O::StageImagePart(_)
         | O::StageFilePart(_)
+        | O::ReadFilePart(_)
         | O::AccountReset { .. }
         // The proof checks StartupState and reports that it cannot establish
         // absence while the daemon's inventory is incomplete.

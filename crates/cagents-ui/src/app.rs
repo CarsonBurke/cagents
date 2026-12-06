@@ -405,6 +405,8 @@ enum NoticeKey {
     UpdateVerification(String),
     /// Deleting this channel, which stopped short.
     ChannelDelete(crate::model::ChannelId),
+    /// Opening this device file in this computer's app.
+    DeviceFileOpen(uuid::Uuid),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -466,7 +468,10 @@ impl NoticeLog {
         // Recorded while paused, a confirmation's countdown starts with the
         // resume: `resume` moves every deadline on by the pause's length.
         let counted_from = self.paused_at.unwrap_or(now);
-        let expires_at = (notice.severity == NoticeSeverity::Success
+        // A device file's copy in progress stays until it resolves: the
+        // person waits on it, however long the link takes.
+        let in_progress = matches!(notice.key, Some(NoticeKey::DeviceFileOpen(_)));
+        let expires_at = ((notice.severity == NoticeSeverity::Success && !in_progress)
             || notice.key == Some(NoticeKey::ClipboardRead))
         .then(|| counted_from + NOTICE_SUCCESS_LIFETIME);
         // A keyed notice takes over its key's entry, whatever either says, so
@@ -4186,6 +4191,12 @@ pub enum Message {
     /// A file link opened in its system application: the file's name, and
     /// what the opener reported.
     SystemFileOpened(String, Result<(), String>),
+    /// Bytes of a device file being opened here that have arrived, of how
+    /// many.
+    DeviceFileProgress(uuid::Uuid, u64, u64),
+    /// A device file being opened here was copied to this computer, or why
+    /// it wasn't.
+    DeviceFileFetched(uuid::Uuid, Result<PathBuf, String>),
     FileRevealed(Result<file_manager::RevealOutcome, String>),
     NewBrowser,
     ExternalUrlOpened(Result<(), String>),
@@ -5146,6 +5157,8 @@ pub struct Cagents {
     browser_parent_lifetime: Option<Arc<ParentWindowLifetime>>,
     /// Hands URLs to the system browser; tests record them instead.
     system_url_opener: file_manager::SystemUrlOpener,
+    /// Device files being copied here to open in this computer's apps.
+    device_file_opens: HashMap<uuid::Uuid, file_ui::DeviceFileOpen>,
     /// Compositor scale, before the user's interface scale multiplier.
     window_scale_factor: f32,
     /// Starts at an estimate, because the pane density and the strip's viewport
@@ -17325,6 +17338,7 @@ impl Application for Cagents {
             #[cfg(feature = "integrated-browser")]
             browser_parent_lifetime: None,
             system_url_opener: file_manager::SystemUrlOpener::default(),
+            device_file_opens: HashMap::new(),
             window_scale_factor,
             window_width: 1_600.0,
             window_height: 900.0,
@@ -20129,6 +20143,11 @@ impl Cagents {
                 }
                 Task::none()
             }
+            Message::DeviceFileProgress(id, received, total) => {
+                self.device_file_progress(id, received, total);
+                Task::none()
+            }
+            Message::DeviceFileFetched(id, result) => self.device_file_fetched(id, result),
             Message::NewBrowser => self.add_browser(
                 Url::parse("https://github.com/").expect("default browser URL is valid"),
             ),

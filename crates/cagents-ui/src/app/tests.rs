@@ -3179,6 +3179,26 @@ fn modal_backdrop_dismisses_without_leaking_clicks_or_dismissing_surface_padding
     }
 }
 
+#[test]
+fn a_device_file_open_in_progress_waits_for_its_outcome() {
+    let now = Instant::now();
+    let key = NoticeKey::DeviceFileOpen(uuid::Uuid::new_v4());
+    let mut log = NoticeLog::default();
+    log.record_at(
+        TransientNotice::success("Opening report.pdf from fw16… 10%").with_key(key.clone()),
+        now,
+    );
+    log.record_at(TransientNotice::success("Copied."), now);
+    log.expire(now + NOTICE_SUCCESS_LIFETIME * 10);
+    let remaining = log
+        .recent()
+        .map(|entry| entry.notice.message.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(remaining, ["Opening report.pdf from fw16… 10%"]);
+    log.resolve(key);
+    assert!(log.is_empty());
+}
+
 /// A key names one operation on one object: raising it again replaces
 /// its report, a success replaces its failure, and resolving it withdraws
 /// the report without touching anything else.
@@ -12329,6 +12349,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         #[cfg(feature = "integrated-browser")]
         browser_parent_lifetime: None,
         system_url_opener: file_manager::SystemUrlOpener::default(),
+        device_file_opens: Default::default(),
         window_scale_factor: 1.0,
         window_width: 1_600.0,
         window_height: 900.0,

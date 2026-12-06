@@ -49,6 +49,26 @@ impl Fit {
     }
 }
 
+/// Where Open externally sends an image.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::app) enum External {
+    /// A web address, or a file on this computer, for the system's opener.
+    Url(Url),
+    /// A file on the device a device window works on, copied here first.
+    Device(PathBuf),
+}
+
+impl Cagents {
+    pub(in crate::app) fn open_image_externally(&mut self, external: External) -> Task<Message> {
+        match external {
+            External::Url(url) => cosmic::task::future(async move {
+                Message::ExternalLinkOpened(open_external(url).await)
+            }),
+            External::Device(path) => self.open_device_file_in_system(path),
+        }
+    }
+}
+
 pub(super) async fn open_external(url: Url) -> Result<(), String> {
     open_external_with(url, crate::file_manager::open_system_url).await
 }
@@ -1312,25 +1332,41 @@ impl Gallery {
         self.geometry.set(Default::default());
     }
 
-    pub(super) fn url(&self) -> Option<Url> {
-        self.entry_url(&self.entries[self.selected])
+    /// Where Open externally sends the shown image, if anywhere.
+    pub(super) fn external(&self) -> Option<External> {
+        self.entry_external(&self.entries[self.selected])
     }
-    fn entry_url(&self, entry: &Entry) -> Option<Url> {
+    #[cfg(test)]
+    pub(in crate::app) fn url(&self) -> Option<Url> {
+        match self.external()? {
+            External::Url(url) => Some(url),
+            External::Device(_) => None,
+        }
+    }
+    fn entry_external(&self, entry: &Entry) -> Option<External> {
         // Managed snapshot paths are non-authority hints. The in-app viewer
         // owns verified pixels; never hand an unverified hint to another app.
         if entry.managed {
             return None;
         }
         let path = &entry.path;
-        if Path::new(path).is_absolute() {
-            (!self.remote)
-                .then(|| Url::from_file_path(path).ok())
-                .flatten()
+        let file = if Path::new(path).is_absolute() {
+            PathBuf::from(path)
         } else {
-            Url::parse(path).ok().filter(|url| {
-                matches!(url.scheme(), "http" | "https") || !self.remote && url.scheme() == "file"
-            })
-        }
+            let url = Url::parse(path).ok()?;
+            match url.scheme() {
+                "http" | "https" => return Some(External::Url(url)),
+                "file" => url.to_file_path().ok()?,
+                _ => return None,
+            }
+        };
+        // A device's file is copied here first: this computer's apps can't
+        // reach the device.
+        Some(if self.remote {
+            External::Device(file)
+        } else {
+            External::Url(Url::from_file_path(&file).ok()?)
+        })
     }
     /// The pixels the viewer `host` shows now, which Ctrl+C copies; none
     /// while the picture is still being read.
@@ -1364,7 +1400,7 @@ impl Gallery {
                 .then(|| entry.source.clone().zip(self.origin.clone()))
                 .flatten(),
             path: entry.file_path(),
-            url: self.entry_url(entry),
+            external: self.entry_external(entry),
         })
     }
     /// The viewer over the transcript of the conversation `target` shows,
@@ -1501,7 +1537,7 @@ impl Gallery {
                 Icon::PopOut,
                 "Open externally",
                 "Open in another app".into(),
-                self.url().map(|_| Action::ImageExternal(host)),
+                self.external().map(|_| Action::ImageExternal(host)),
             ),
             icon(
                 Icon::Close,
@@ -1527,7 +1563,7 @@ impl Gallery {
                     clipboard::menu(
                         image,
                         entry.file_path().is_some(),
-                        self.entry_url(entry).is_some(),
+                        self.entry_external(entry).is_some(),
                     ),
                 )
             }
@@ -1725,10 +1761,8 @@ impl Cagents {
             // here: one too large to show is exactly the one to open
             // externally.
             Action::ImageExternal(host) => {
-                Some(match self.image_viewer(host).and_then(Gallery::url) {
-                    Some(url) => cosmic::task::future(async move {
-                        Message::ExternalLinkOpened(open_external(url).await)
-                    }),
+                Some(match self.image_viewer(host).and_then(Gallery::external) {
+                    Some(external) => self.open_image_externally(external),
                     None => Task::none(),
                 })
             }
@@ -2106,6 +2140,11 @@ mod tests {
             remote.url().is_none(),
             "a remote file cannot launch a local viewer"
         );
+        assert_eq!(
+            remote.external(),
+            Some(External::Device(path.clone())),
+            "a device's file opens here once copied from the device"
+        );
         assert!(remote.entries[0].label.contains("FW16 fixture"));
         let local = Gallery::file(path.clone(), None, handle.clone());
         assert!(!remote.entries[0].managed && !local.entries[0].managed);
@@ -2386,6 +2425,13 @@ mod tests {
             gallery.url().is_none(),
             "a remote path must never open a local file URL"
         );
+        assert_eq!(
+            gallery.external(),
+            Some(External::Device("/fixture/a.png".into())),
+            "a remote path is the device's file, copied here to open"
+        );
+        gallery.entries[0].managed = true;
+        assert_eq!(gallery.external(), None, "a managed hint never opens");
     }
     #[test]
     fn a_suspended_attachment_returns_pixels_and_rejects_an_older_read() {

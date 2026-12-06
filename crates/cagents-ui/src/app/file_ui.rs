@@ -36,6 +36,33 @@ fn file_in_home(relative: &str, home: Option<&Path>, remote: bool) -> Result<Doc
     document_link::resolve(&home.join(".link"), relative)
 }
 
+/// A device file being copied here to open in this computer's app.
+pub(super) struct DeviceFileOpen {
+    path: PathBuf,
+    name: String,
+    device: String,
+    /// How far its notice last said the copy had come, in tenths.
+    tenths: u64,
+}
+
+impl DeviceFileOpen {
+    fn notice(&self, id: uuid::Uuid, percent: Option<u64>) -> TransientNotice {
+        let progress = percent.map_or_else(String::new, |percent| format!(" {percent}%"));
+        TransientNotice::success(format!(
+            "Opening {} from {}…{progress}",
+            self.name, self.device
+        ))
+        .with_key(NoticeKey::DeviceFileOpen(id))
+    }
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
 impl Cagents {
     /// All file links share the editor path, independently of web-link preferences.
     pub(super) fn open_document_link(
@@ -129,24 +156,21 @@ impl Cagents {
         } else {
             document_link::resolve(document.unwrap_or(Path::new("/")), target)
         };
+        let remote = crate::device::is_remote();
         match resolved {
-            Ok(DocumentLink::Local { path, .. })
-                if opener == FileOpener::System && !crate::device::is_remote() =>
-            {
-                self.open_file_in_system(path)
+            Ok(DocumentLink::Local { path, .. }) if opener == FileOpener::System => {
+                match system_open(remote, &path) {
+                    SystemOpen::Here => self.open_file_in_system(path),
+                    SystemOpen::DeviceCopy => self.open_device_file_in_system(path),
+                    SystemOpen::DeviceFolder => {
+                        self.update_device(super::device_ui::Action::OpenAt(path))
+                    }
+                }
             }
             Ok(DocumentLink::Local { path, fragment }) => {
-                if opener == FileOpener::System {
-                    // The file is on the device this window works on, which
-                    // this computer's applications cannot reach.
-                    self.status = Some(TransientNotice::warning(
-                        "Files on another device open here: this computer's apps can't reach them.",
-                    ));
-                }
-                if crate::device::is_remote() && path.as_os_str().as_encoded_bytes().ends_with(b"/")
-                {
+                if remote && path.as_os_str().as_encoded_bytes().ends_with(b"/") {
                     self.update_device(super::device_ui::Action::OpenAt(path))
-                } else if crate::device::is_remote() {
+                } else if remote {
                     self.update_device(super::device_ui::Action::OpenFile {
                         path,
                         fragment: position.or(fragment),
@@ -169,18 +193,119 @@ impl Cagents {
         if self.workspace_inputs_blocked() {
             return Task::none();
         }
-        let Ok(url) = Url::from_file_path(&path) else {
+        self.hand_to_system(&path)
+    }
+
+    fn hand_to_system(&mut self, path: &Path) -> Task<Message> {
+        let Ok(url) = Url::from_file_path(path) else {
             self.status = Some(TransientNotice::error(
                 "The link does not name a local file",
             ));
             return Task::none();
         };
-        let name = path.file_name().map_or_else(
-            || path.display().to_string(),
-            |name| name.to_string_lossy().into_owned(),
-        );
+        let name = file_name(path);
         let opened = self.system_url_opener.open(url);
         cosmic::task::future(async move { Message::SystemFileOpened(name, opened.await) })
+    }
+
+    /// Opens a file on the device this window works on with the application
+    /// this computer opens it with: copies it here, read-only, in parts off
+    /// the UI thread, saying how far it has come, then hands the copy to the
+    /// system's opener as a local file is.
+    pub(super) fn open_device_file_in_system(&mut self, path: PathBuf) -> Task<Message> {
+        if self.workspace_inputs_blocked() {
+            return Task::none();
+        }
+        if let Some((id, open)) = self
+            .device_file_opens
+            .iter()
+            .find(|(_, open)| open.path == path)
+        {
+            // Already on its way: say again how far it has come, in case
+            // its notice was dismissed.
+            self.status = Some(open.notice(*id, (open.tenths > 0).then_some(open.tenths * 10)));
+            return Task::none();
+        }
+        let id = uuid::Uuid::new_v4();
+        let open = DeviceFileOpen {
+            name: file_name(&path),
+            device: crate::device::selected()
+                .map_or_else(|| "the device".to_owned(), |device| device.name.clone()),
+            path: path.clone(),
+            tenths: 0,
+        };
+        self.status = Some(open.notice(id, None));
+        self.device_file_opens.insert(id, open);
+        use cosmic::iced::futures::SinkExt;
+        cosmic::task::stream(cosmic::iced::stream::channel(
+            4,
+            async move |mut output: cosmic::iced::futures::channel::mpsc::Sender<Message>| {
+                let (sender, receiver) = async_channel::bounded(2);
+                let work = async {
+                    let fetched = tokio::task::spawn_blocking(move || {
+                        crate::device_service::file_download::fetch(
+                            Path::new("/"),
+                            &path,
+                            |received, total| {
+                                let _ = sender.try_send((received, total));
+                            },
+                        )
+                    })
+                    .await
+                    .unwrap_or_else(|error| Err(format!("The file copy stopped: {error}")));
+                    receiver.close();
+                    fetched
+                };
+                let mut reports = output.clone();
+                let forward = async {
+                    while let Ok((received, total)) = receiver.recv().await {
+                        let _ = reports
+                            .send(Message::DeviceFileProgress(id, received, total))
+                            .await;
+                    }
+                };
+                let (fetched, ()) = cosmic::iced::futures::future::join(work, forward).await;
+                let _ = output.send(Message::DeviceFileFetched(id, fetched)).await;
+            },
+        ))
+    }
+
+    /// Says how far a device file's copy has come, in tenths, for one large
+    /// enough to take a while.
+    pub(super) fn device_file_progress(&mut self, id: uuid::Uuid, received: u64, total: u64) {
+        let Some(open) = self.device_file_opens.get_mut(&id) else {
+            return;
+        };
+        let tenths = received.saturating_mul(10) / total.max(1);
+        if total > crate::device_service::file_download::PART_BYTES as u64
+            && received < total
+            && tenths > open.tenths
+        {
+            open.tenths = tenths;
+            self.status = Some(open.notice(id, Some(tenths * 10)));
+        }
+    }
+
+    pub(super) fn device_file_fetched(
+        &mut self,
+        id: uuid::Uuid,
+        fetched: Result<PathBuf, String>,
+    ) -> Task<Message> {
+        if self.device_file_opens.remove(&id).is_none() {
+            return Task::none();
+        }
+        match fetched {
+            Ok(copy) => {
+                // The app opening is the answer; a failure to open says so.
+                self.resolve_notice(NoticeKey::DeviceFileOpen(id));
+                self.hand_to_system(&copy)
+            }
+            Err(error) => {
+                self.status =
+                    Some(TransientNotice::error(error).with_key(NoticeKey::DeviceFileOpen(id)));
+                Task::none()
+            }
+        }
     }
 
     /// Open a provider-reported filesystem path without applying URL semantics.
@@ -421,6 +546,28 @@ impl Cagents {
     }
 }
 
+/// Where the open-with-system-app gesture takes a local file link.
+#[derive(Debug, PartialEq, Eq)]
+enum SystemOpen {
+    /// This computer's file, handed to its opener.
+    Here,
+    /// A device file, copied here first, since this computer's apps can't
+    /// reach the device.
+    DeviceCopy,
+    /// A device folder, which opens in Device files.
+    DeviceFolder,
+}
+
+fn system_open(remote: bool, path: &Path) -> SystemOpen {
+    if !remote {
+        SystemOpen::Here
+    } else if path.as_os_str().as_encoded_bytes().ends_with(b"/") {
+        SystemOpen::DeviceFolder
+    } else {
+        SystemOpen::DeviceCopy
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -449,6 +596,18 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn the_system_app_gesture_copies_a_device_file_here_and_opens_a_device_folder_in_device_files()
+    {
+        let file = Path::new("/var/tmp/report.pdf");
+        assert_eq!(system_open(false, file), SystemOpen::Here);
+        assert_eq!(system_open(false, Path::new("/var/tmp/")), SystemOpen::Here);
+        assert_eq!(system_open(true, file), SystemOpen::DeviceCopy);
+        assert_eq!(
+            system_open(true, Path::new("/var/tmp/")),
+            SystemOpen::DeviceFolder
+        );
     }
 
     #[tokio::test]

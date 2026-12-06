@@ -456,7 +456,11 @@ seed other than the fixture's own so the two computers' conversations differ.
 To see a transfer's progress, slow the link: a positive whole number in
 `devices/fixture-device/link-bytes-per-second` paces what this computer sends
 the device from the next connection on, so `400000` takes about eight seconds
-over a 3 MiB image. Remove the file for full speed.
+over a 3 MiB image. `download-bytes-per-second` paces what the device sends
+this computer the same way, so `2000000` takes about five seconds over a
+10 MiB file a device window opens here. A connection idle for a while
+banks at most a second of its rate, so a transfer that starts late is still
+paced. Remove the files for full speed.
 
 The status bar shows the build host's real processor, memory and disk load
 unless `$CAGENTS_EVIDENCE_FIXTURE/device-stats` names fixed figures, such as

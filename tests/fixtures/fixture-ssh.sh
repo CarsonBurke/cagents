@@ -92,14 +92,20 @@ mkdir -p -m 700 "$runtime"
 chmod 700 "$runtime"
 
 # A slow link: `link-bytes-per-second` beside the device's home paces what
-# this computer sends it, so a transfer's progress can be seen.
-rate=0
-if [ -f "$device/link-bytes-per-second" ]; then
-    rate=$(cat "$device/link-bytes-per-second")
-    case $rate in
-        '' | *[!0-9]* | 0*) echo "ssh: link-bytes-per-second must be a positive whole number" >&2; exit 255 ;;
-    esac
-fi
+# this computer sends it, and `download-bytes-per-second` what it sends this
+# computer, so a transfer's progress can be seen either way.
+pace() {
+    value=0
+    if [ -f "$device/$1" ]; then
+        value=$(cat "$device/$1")
+        case $value in
+            '' | *[!0-9]* | 0*) echo "ssh: $1 must be a positive whole number" >&2; exit 255 ;;
+        esac
+    fi
+    printf %s "$value"
+}
+rate=$(pace link-bytes-per-second)
+down_rate=$(pace download-bytes-per-second)
 
 # The link between the two, as this ssh carries it. Beside the device's home,
 # `freeze` stops it carrying anything either way while the file exists, as a
@@ -110,8 +116,8 @@ fi
 exec env CAGENTS_FIXTURE_DEVICE_OF="$fixture" /usr/bin/python3 -I -c '
 import os, select, signal, subprocess, sys, time
 
-device, host, rate = sys.argv[1], sys.argv[2], int(sys.argv[3])
-child = subprocess.Popen(sys.argv[4:], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+device, host, rate, down_rate = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+child = subprocess.Popen(sys.argv[5:], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 to_device, from_device = child.stdin.fileno(), child.stdout.fileno()
 for fd in (0, 1, to_device, from_device):
     os.set_blocking(fd, False)
@@ -119,7 +125,7 @@ for fd in (0, 1, to_device, from_device):
 outbound, inbound = bytearray(), bytearray()
 reading, answering = True, True
 LIMIT = 256 * 1024
-started, paced = time.monotonic(), 0
+started, paced, down_paced = time.monotonic(), 0, 0
 
 def knob(name):
     return os.path.exists(os.path.join(device, name))
@@ -134,9 +140,17 @@ while True:
     if knob("drop"):
         lost()
     frozen = knob("freeze")
+    # A link idle for a while banks at most a second of its rate, as a real
+    # one does, so a transfer that starts late is paced from its start.
+    elapsed = time.monotonic() - started
     allowance = len(outbound)
     if rate:
-        allowance = min(allowance, int((time.monotonic() - started) * rate) - paced)
+        paced = max(paced, int((elapsed - 1) * rate))
+        allowance = min(allowance, int(elapsed * rate) - paced)
+    answer_allowance = len(inbound)
+    if down_rate:
+        down_paced = max(down_paced, int((elapsed - 1) * down_rate))
+        answer_allowance = min(answer_allowance, int(elapsed * down_rate) - down_paced)
     wanted = []
     if not frozen:
         if reading and len(outbound) < LIMIT:
@@ -145,12 +159,15 @@ while True:
             wanted.append((to_device, select.POLLOUT))
         if answering and len(inbound) < LIMIT:
             wanted.append((from_device, select.POLLIN))
-        if inbound:
+        if answer_allowance > 0:
             wanted.append((1, select.POLLOUT))
     poller = select.poll()
     for fd, events in wanted:
         poller.register(fd, events)
-    for fd, events in poller.poll(200 if frozen or not rate or allowance > 0 or not outbound else 20):
+    waiting = (rate and allowance <= 0 and outbound) or (
+        down_rate and answer_allowance <= 0 and inbound
+    )
+    for fd, events in poller.poll(20 if waiting and not frozen else 200):
         try:
             if fd == 0:
                 chunk = os.read(0, 65536)
@@ -165,7 +182,9 @@ while True:
                 inbound += chunk
                 answering = bool(chunk)
             elif fd == 1:
-                del inbound[:os.write(1, inbound)]
+                sent = os.write(1, inbound[:max(answer_allowance, 0)])
+                del inbound[:sent]
+                down_paced += sent
         except BlockingIOError:
             pass
         except (BrokenPipeError, ConnectionResetError):
@@ -181,7 +200,7 @@ while True:
         break
 code = child.wait()
 os._exit(code if code >= 0 else 255)
-' "$device" "$host" "$rate" env -i \
+' "$device" "$host" "$rate" "$down_rate" env -i \
     HOME="$home" \
     USER="${USER:-fixture}" LOGNAME="${LOGNAME:-fixture}" \
     SHELL=/bin/sh \

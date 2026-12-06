@@ -39,6 +39,7 @@ enum Source {
 pub struct FileInfo {
     pub bytes: u64,
     pub regular: bool,
+    pub directory: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -130,6 +131,8 @@ enum Request {
     ReadOnce(u16),
     Read(u64),
     Copy,
+    /// [`Request::Copy`] that stops after this many bytes.
+    CopyUpTo(u64),
 }
 
 /// One open file in a child process. Metadata, probes and bytes describe the
@@ -249,8 +252,19 @@ impl Reader {
 
     /// Copies directly into an already-open destination so kernel-assisted
     /// file-to-file copies remain available.
-    pub fn copy_to(mut self, target: &File) -> io::Result<u64> {
-        send(&mut self.control, &Request::Copy)?;
+    pub fn copy_to(self, target: &File) -> io::Result<u64> {
+        self.copy_with(target, Request::Copy)
+    }
+
+    /// [`Self::copy_to`] that copies at most `bytes` bytes, so a file that
+    /// grows while it is copied can't fill the destination's disk. A copy
+    /// that returns `bytes` may have stopped short of the file's end.
+    pub fn copy_up_to(self, target: &File, bytes: u64) -> io::Result<u64> {
+        self.copy_with(target, Request::CopyUpTo(bytes))
+    }
+
+    fn copy_with(mut self, target: &File, request: Request) -> io::Result<u64> {
+        send(&mut self.control, &request)?;
         send_json_with_fds_until(
             &self.control,
             &(),
@@ -317,6 +331,7 @@ fn serve() -> io::Result<()> {
             FileInfo {
                 bytes: metadata.len(),
                 regular: metadata.is_file(),
+                directory: metadata.is_dir(),
             },
         ))
     });
@@ -342,7 +357,7 @@ fn serve() -> io::Result<()> {
                 let result = io::copy(&mut file.take(bytes), &mut output).map_err(FileError::from);
                 return send(&mut control, &result);
             }
-            Request::Copy => {
+            request @ (Request::Copy | Request::CopyUpTo(_)) => {
                 let ((), targets) = receive_json_with_fds_until(
                     &control,
                     Instant::now() + DESCRIPTOR_TIMEOUT,
@@ -353,7 +368,12 @@ fn serve() -> io::Result<()> {
                 .map_err(io::Error::other)?;
                 let [target] = <[_; 1]>::try_from(targets)
                     .map_err(|_| io::Error::other("the file reader needs one copy destination"))?;
-                let result = io::copy(&mut file, &mut File::from(target)).map_err(FileError::from);
+                let mut target = File::from(target);
+                let result = match request {
+                    Request::CopyUpTo(bytes) => io::copy(&mut file.take(bytes), &mut target),
+                    _ => io::copy(&mut file, &mut target),
+                }
+                .map_err(FileError::from);
                 return send(&mut control, &result);
             }
         }
@@ -439,6 +459,21 @@ mod tests {
                 .unwrap(),
             b"retained",
         );
+    }
+
+    #[test]
+    fn a_bounded_copy_stops_at_its_limit_when_the_file_grows_after_open() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("growing");
+        fs::write(&path, b"a").unwrap();
+        let file = Reader::open(&path).unwrap();
+        fs::write(&path, b"abcdef").unwrap();
+        let target = tempfile::tempfile_in(directory.path()).unwrap();
+        assert_eq!(file.copy_up_to(&target, 4).unwrap(), 4);
+        let mut copied = Vec::new();
+        (&target).rewind().unwrap();
+        (&target).read_to_end(&mut copied).unwrap();
+        assert_eq!(copied, b"abcd");
     }
 
     #[test]
