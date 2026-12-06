@@ -1128,7 +1128,12 @@ for argument do
     case $argument in
         env) printf "XDG_RUNTIME_DIR='%s'\\n" '{runtime}'; exit 0 ;;
         stop) exit 0 ;;
-        exec) exit 1 ;;
+        exec)
+            [ "${{FAKE_HARNESS_EXEC:-}}" = 1 ] || exit 1
+            while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done
+            [ "$#" -gt 0 ] || exit 2
+            shift
+            exec "$@" ;;
     esac
 done
 exit 1
@@ -1163,6 +1168,30 @@ exit 1
                 else:
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertIn("stopped instance hx", result.stdout)
+        self.assertFalse(self.cargo_calls.exists(), "stopping built")
+
+    def test_stopping_a_running_daemon_uses_the_existing_cli_without_zig(self):
+        runtime = self.fake_harness_session()
+        socket = runtime / "cagents-development-hx/cagentsd.sock"
+        socket.parent.mkdir()
+        socket.touch()
+        calls = self.root / "stop-calls"
+        cli = self.target / "dev-runtime/cagents"
+        cli.parent.mkdir(parents=True)
+        cli.write_text(
+            '#!/bin/sh\nprintf "%s\\n" "$CAGENTS_DEVELOPMENT_INSTANCE" "$@" > "$STOP_CALLS"\n'
+            'unlink "$STOP_SOCKET"\n')
+        cli.chmod(0o755)
+        result = self.below_daemon(
+            ["--stop-instance", "hx"], [f"XDG_RUNTIME_DIR={self.root / 'elsewhere'}"],
+            FAKE_HARNESS_EXEC="1", STOP_CALLS=str(calls), STOP_SOCKET=str(socket),
+            CAGENTS_ZIG=str(self.root / "missing-zig"))
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("stopped instance hx", result.stdout)
+        self.assertEqual(calls.read_text().splitlines(),
+                         ["hx", "daemon", "stop-for-rebuild", "--including-subagents"])
+        self.assertFalse(socket.exists())
         self.assertFalse(self.cargo_calls.exists(), "stopping built")
 
     def test_a_hosted_stop_with_no_daemon_above_it_is_refused(self):
