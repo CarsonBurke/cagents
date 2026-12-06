@@ -4670,6 +4670,21 @@ struct CardLabels {
     unavailable: &'static str,
 }
 
+/// What a terminal tab whose number could show is titled, resolved once per
+/// projection: before any tab is dressed, which tabs show their numbers
+/// depends on every tab's title in the scope.
+#[derive(Debug, PartialEq, Eq)]
+struct TerminalTabTitle {
+    /// The checkout whose terminals are numbered together.
+    scope: PathBuf,
+    /// The title as its pane reports it, before a launch fallback.
+    reported: String,
+    /// The title as the narrowest surface naming the tab shows it: a sidebar
+    /// row or the workspace switcher drops the checkout's own directory
+    /// ("fish · casmi" reads "fish"), so tabs alike there are told apart too.
+    key: String,
+}
+
 /// Inputs that can change a terminal's presentation. Ordinary runtime wakes
 /// reuse the numbered title instead of allocating it again for every pane.
 #[derive(Debug)]
@@ -8949,15 +8964,18 @@ impl Cagents {
         }
         // Which terminal tabs show their numbers, before any is dressed.
         let held_closed = self.closed_cards_on_the_strip();
-        let terminal_titles = self
-            .durable
-            .cards
-            .iter()
-            .filter_map(|card| {
-                self.terminal_tab_title(card, &held_closed)
-                    .map(|title| (card.id, title))
-            })
-            .collect();
+        let terminal_titles = {
+            let roots = self.indexed_worktree_roots();
+            let channeled = worktree_ui::channeled_cards(&self.durable);
+            self.durable
+                .cards
+                .iter()
+                .filter_map(|card| {
+                    self.terminal_tab_title(card, &held_closed, &roots, &channeled)
+                        .map(|title| (card.id, title))
+                })
+                .collect()
+        };
         self.chrome_ui.terminal_titles = terminal_titles;
         self.find_ambiguous_terminals();
         // The first titled channel holding each card, as `card_display_title`
@@ -9099,8 +9117,18 @@ impl Cagents {
                 .set(self.shared_views.chrome_cards_visited.get() + 1);
         }
         let type_label = self.card_labels(Some(&card.kind)).type_label;
+        // A terminal's title was resolved for this projection already.
+        let reported = self
+            .chrome_ui
+            .terminal_titles
+            .get(&card.id)
+            .map(|title| title.reported.as_str());
         let title = self.repository_chrome_with(card, || {
-            self.card_display_title_with_chat_title(card, || self.chat_channel_title(card, channel))
+            reported.unwrap_or_else(|| {
+                self.card_display_title_with_chat_title(card, || {
+                    self.chat_channel_title(card, channel)
+                })
+            })
         });
         let presentation = if matches!(card.kind, CardKind::Browser(_))
             && self
@@ -9127,7 +9155,7 @@ impl Cagents {
             {
                 let ordinal = self.shown_terminal_ordinal(card.id);
                 chrome.terminal_ordinal_suffix = ordinal.map(|ordinal| format!(" ({ordinal})"));
-                let reported = self.card_display_title(card);
+                let reported = reported.unwrap_or_else(|| self.card_display_title(card));
                 let directory = self
                     .terminal_working_directories
                     .get(&card.id)
@@ -9191,10 +9219,21 @@ impl Cagents {
         // A terminal retitled, moved or closed can make another's title
         // ambiguous or plain again, which only the full pass renumbers.
         let mut retitled = false;
-        for id in cards {
-            let title = self
-                .card_state(*id)
-                .and_then(|card| self.terminal_tab_title(card, &held_closed));
+        let titles = {
+            let roots = self.indexed_worktree_roots();
+            let channeled = worktree_ui::channeled_cards(&self.durable);
+            cards
+                .iter()
+                .map(|id| {
+                    let title = self.card_state(*id).and_then(|card| {
+                        self.terminal_tab_title(card, &held_closed, &roots, &channeled)
+                    });
+                    (*id, title)
+                })
+                .collect::<Vec<_>>()
+        };
+        for (id, title) in titles {
+            let id = &id;
             if self.chrome_ui.terminal_titles.get(id) != title.as_ref() {
                 retitled = true;
                 match title {
@@ -9319,14 +9358,15 @@ impl Cagents {
             .flatten()
     }
 
-    /// The scope and unnumbered title `card`'s tab would show a number
-    /// beside, or `None` for a tab that shows none: not a terminal, closed
-    /// beyond the strip, or titled by the user.
-    fn terminal_tab_title(
-        &self,
-        card: &CardState,
+    /// What `card`'s tab is titled, or `None` for a tab that shows no
+    /// number: not a terminal, closed beyond the strip, or titled by the user.
+    fn terminal_tab_title<'a>(
+        &'a self,
+        card: &'a CardState,
         held_closed: &[CardId],
-    ) -> Option<(PathBuf, String)> {
+        roots: &impl worktree_ui::ResolveRoot<'a>,
+        channeled: &HashSet<CardId>,
+    ) -> Option<TerminalTabTitle> {
         let CardKind::Terminal(session) = &card.kind else {
             return None;
         };
@@ -9340,13 +9380,17 @@ impl Cagents {
             .terminal_working_directories
             .get(&card.id)
             .unwrap_or(&session.launch.working_directory);
-        let title =
-            Self::terminal_title_or_process(session, self.card_display_title(card), directory);
-        let scope = self
-            .unchanneled_card_worktree(card)
-            .unwrap_or_else(|| Path::new(""))
-            .to_owned();
-        Some((scope, title.into_owned()))
+        let reported = self.card_display_title(card);
+        let title = Self::terminal_title_or_process(session, reported, directory);
+        let scope = self.unchanneled_card_worktree_indexed(card, roots);
+        // As `pane_row_title` shows it, beside the checkout's own row.
+        let place = scope.filter(|_| !channeled.contains(&card.id));
+        let key = self.titled_beside_place(card, &title, place).to_owned();
+        Some(TerminalTabTitle {
+            scope: scope.unwrap_or_else(|| Path::new("")).to_owned(),
+            reported: reported.to_owned(),
+            key,
+        })
     }
 
     /// Finds the terminal tabs titled alike from `terminal_titles`, and
@@ -9354,8 +9398,8 @@ impl Cagents {
     fn find_ambiguous_terminals(&mut self) -> bool {
         let mut seen = HashMap::<(&Path, &str), CardId>::new();
         let mut ambiguous = HashSet::new();
-        for (id, (scope, title)) in &self.chrome_ui.terminal_titles {
-            if let Some(first) = seen.insert((scope.as_path(), title.as_str()), *id) {
+        for (id, title) in &self.chrome_ui.terminal_titles {
+            if let Some(first) = seen.insert((title.scope.as_path(), title.key.as_str()), *id) {
                 ambiguous.insert(first);
                 ambiguous.insert(*id);
             }

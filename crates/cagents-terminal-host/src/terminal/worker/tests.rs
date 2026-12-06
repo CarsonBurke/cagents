@@ -712,16 +712,47 @@ fn a_recognized_agent_replaces_the_shells_title() {
     // Its spinner's next frame renames nothing.
     worker.process_output("\x1b]2;⠐ Offline-mode cleanup\x07".as_bytes().to_vec());
     assert_eq!(titles(&events), Vec::<String>::new());
-    // A placeholder of its own gives way to its provider's name for it.
+    // A placeholder of its own gives way to its provider's name for it,
+    // until the provider reports a conversation with none, as after /clear.
     worker.process_output("\x1b]2;✳ Claude Code\x07".as_bytes().to_vec());
     assert_eq!(worker.display_title, "Claude Code");
-    worker.set_conversation_title("Renew staging TLS".into());
+    let process = worker.agent_process.clone().unwrap();
+    let report = |worker: &mut Worker, title: Option<&str>| {
+        let (reply, result) = crossbeam_channel::bounded(1);
+        worker.handle_command(Command::ApplyAgentActivity {
+            process: Box::new(process.clone()),
+            activity: Some(crate::agent::Activity {
+                provider: crate::agent::Provider::Claude,
+                state: crate::agent::ActivityState::Idle,
+            }),
+            title: title.map(str::to_owned),
+            reply,
+            deadline: Instant::now() + Duration::from_secs(3),
+        });
+        result.recv().unwrap()
+    };
+    assert!(report(&mut worker, Some("Renew staging TLS")).is_some());
     assert_eq!(worker.display_title, "Renew staging TLS");
     worker.observe_foreground();
     assert_eq!(worker.display_title, "Renew staging TLS");
     // The shell's location title again is not the agent's.
     worker.process_output(format!("\x1b]2;{}\x07", working.display()).into_bytes());
     assert_eq!(worker.display_title, "Renew staging TLS");
+    report(&mut worker, None);
+    assert_eq!(worker.display_title, "claude · casmi");
+
+    // An agent that exits under a shell that sets no title leaves its own
+    // behind, which names the foreground command no longer.
+    worker.process_output("\x1b]2;⠂ Offline-mode cleanup\x07".as_bytes().to_vec());
+    assert_eq!(worker.display_title, "Offline-mode cleanup");
+    worker.adopt_agent_process(None);
+    worker.agent_provider = None;
+    worker.publish_fallback_title();
+    assert!(
+        worker.display_title.ends_with(" · casmi"),
+        "{}",
+        worker.display_title
+    );
     worker.run();
 }
 

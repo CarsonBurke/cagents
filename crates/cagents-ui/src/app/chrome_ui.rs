@@ -47,9 +47,9 @@ pub(super) struct State {
     pub(super) terminal_next_ordinals: HashMap<PathBuf, u32>,
     /// Structural revision for which terminal numbers are assigned and pruned.
     pub(super) terminal_ordinals_revision: Option<u64>,
-    /// The scope and unnumbered title of each terminal tab whose number
-    /// could show, from which `ambiguous_terminals` is found.
-    pub(super) terminal_titles: HashMap<CardId, (PathBuf, String)>,
+    /// What each terminal tab whose number could show is titled, from
+    /// which `ambiguous_terminals` is found.
+    pub(super) terminal_titles: HashMap<CardId, super::TerminalTabTitle>,
     /// Terminal tabs titled as another in their scope is, which alone show
     /// their number: on a tab whose title tells it apart, a number reads as
     /// a count ("4 fish") rather than which one it is.
@@ -785,6 +785,35 @@ mod tests {
         drop(app.sync_chrome());
         assert_eq!(app.card_chrome[&ids[1]].title, "Terminal (2)");
         assert_eq!(app.card_chrome[&ids[2]].title, "Terminal (3)");
+    }
+
+    /// Shells in two directories of one checkout read alike where a row
+    /// drops the directory ("fish"), so their tabs keep their numbers.
+    #[test]
+    fn shells_alike_beside_their_checkout_show_their_numbers() {
+        let mut app = tab_fixture(2, 1600.0);
+        let ids: Vec<_> = app.durable.cards.iter().map(|card| card.id).collect();
+        let place = |app: &mut Cagents, id: CardId, directory: &str| {
+            if let CardKind::Terminal(session) = &mut app.card_state_mut(id).unwrap().kind {
+                session.launch.working_directory = PathBuf::from(directory);
+            }
+        };
+        for (id, directory) in ids.iter().zip(["/repo/src", "/repo/docs"]) {
+            Arc::make_mut(&mut app.durable)
+                .card_scopes
+                .insert(*id, PathBuf::from("/repo"));
+            place(&mut app, *id, directory);
+        }
+        app.apply_reported_title(ids[0], "fish · src".into());
+        app.apply_reported_title(ids[1], "fish · docs".into());
+        drop(app.sync_chrome());
+        assert_eq!(app.card_chrome[&ids[0]].title, "fish · src (1)");
+        assert_eq!(app.card_chrome[&ids[1]].title, "fish · docs (2)");
+        // Elsewhere than the checkout, a row keeps the directory.
+        place(&mut app, ids[1], "/elsewhere/docs");
+        drop(app.sync_scoped_chrome(&[ids[1]]));
+        assert_eq!(app.card_chrome[&ids[0]].title, "fish · src");
+        assert_eq!(app.card_chrome[&ids[1]].title, "fish · docs");
     }
 
     #[test]
