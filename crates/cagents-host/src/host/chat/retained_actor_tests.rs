@@ -5425,6 +5425,12 @@ fn resume_exited_claude(case: ExitedClaudeCase) {
             .map(str::to_owned)
             .collect::<Vec<_>>()
     };
+    let idle = |handle: &Handle| {
+        matches!(
+            handle.check_update_readiness(),
+            Ok(chat::runtime::UpdateReadiness::Idle)
+        )
+    };
     let prompt = |handle: &Handle, text: &str| {
         handle
             .command(chat::Command::Prompt {
@@ -5476,7 +5482,7 @@ fn resume_exited_claude(case: ExitedClaudeCase) {
         || {
             root.join("provider-done").exists()
                 && handle.confirmed_session_id().is_some()
-                && handle.is_idle()
+                && idle(&handle)
         },
         "fixture provider never confirmed its completed conversation",
     );
@@ -5513,12 +5519,7 @@ fn resume_exited_claude(case: ExitedClaudeCase) {
             let alternate_home = root.join("home").join(home);
             fs::create_dir(&alternate_home).unwrap();
             wait_until(
-                || {
-                    matches!(
-                        owner.check_update_readiness(),
-                        Ok(chat::runtime::UpdateReadiness::Idle)
-                    )
-                },
+                || idle(&owner),
                 "the source actor must settle before its automatic switch",
             );
             // The exact readiness reply can be ahead of the proxy's snapshot.
@@ -5586,15 +5587,7 @@ fn resume_exited_claude(case: ExitedClaudeCase) {
             "CLAUDE_CONFIG_DIR".into(),
             alternate_home.to_str().unwrap().into(),
         );
-        wait_until(
-            || {
-                matches!(
-                    handle.check_update_readiness(),
-                    Ok(chat::runtime::UpdateReadiness::Idle)
-                )
-            },
-            "the first turn never settled",
-        );
+        wait_until(|| idle(&handle), "the first turn never settled");
         fs::write(root.join("fail-handoff-on-shutdown"), "").unwrap();
         // Read the actor after its readiness reply. The proxy's resident
         // snapshot can still be one publication behind the conditional close.
@@ -5790,7 +5783,7 @@ fn resume_exited_claude(case: ExitedClaudeCase) {
         || {
             root.join("provider-done").exists()
                 && resumed.confirmed_session_id() == conversation
-                && resumed.is_idle()
+                && idle(&resumed)
         },
         "the resumed conversation never finished answering",
     );
