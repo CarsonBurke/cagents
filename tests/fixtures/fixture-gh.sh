@@ -14,7 +14,7 @@
 #       those whose url is under https://github.com/OWNER/NAME/pull/, in file
 #       order. An optional fixtureReviewRequests counts the times the viewer
 #       was asked to review it. A fixtureReviewFiles array enables that PR's
-#       review context, file and discussion reads. fixtureReviewThreads
+#       review context, file, discussion and checkout reads. fixtureReviewThreads
 #       supplies the review threads, when present.
 #   home/.config/fixture-forge-canonical-repository  The canonical OWNER/NAME
 #       to return for case-insensitive matches in repo view.
@@ -410,6 +410,13 @@ review_read() {
     fi
     ! "$include" || headers '200 OK' graphql
     printf '%s\n' "$found" | jq -c --arg login "$login" --arg section "$review_section" --argjson offset "${cursor:-0}" '
+        def checkout_head:
+            {headRefName, headRefOid, maintainerCanModify: false,
+             headRepository: (if .headRepository and .headRepositoryOwner then
+                .headRepository.name as $name | .headRepositoryOwner.login as $owner
+                | {name: $name, owner: {login: $owner}, viewerPermission: "WRITE",
+                   url: "https://github.com/\($owner)/\($name)", sshUrl: "git@github.com:\($owner)/\($name).git"}
+              else null end)};
         def connection($nodes; $next):
             {nodes: $nodes, pageInfo: {hasNextPage: ($next != null), endCursor: $next}};
         def files: .fixtureReviewFiles
@@ -422,10 +429,16 @@ review_read() {
             {files: files}
          elif $section == "reviewThreads" then
             {reviewThreads: connection(.fixtureReviewThreads // []; null)}
+         elif $section == "checkout" then
+            checkout_head
          else
             {($section): connection([]; null)}
          end) as $pr
-        | {data: {viewer: {login: $login}, repository: {pullRequest: $pr}}}'
+        | if $section == "checkout" then
+            {data: {repository: {viewerPermission: "WRITE", pullRequest: $pr}}}
+          else
+            {data: {viewer: {login: $login}, repository: {pullRequest: $pr}}}
+          end'
 }
 
 review_not_found() {
@@ -613,6 +626,7 @@ api() {
                         statusCheckRollup: {contexts: (.statusCheckRollup // [] | contexts($from)
                             | del(.totalCount))}}}]}}}}}'
                 ;;
+            'query('*'pullRequest(number:$number){headRefName headRefOid maintainerCanModify '*) review_read checkout ;;
             'query('*'pullRequest(number:$number){'*'reviews(first:10,'*) review_read context ;;
             'query('*'pullRequest(number:$number){files(first:100,'*) review_read files ;;
             'query('*'pullRequest(number:$number){reviewThreads(first:50,'*) review_read reviewThreads ;;
