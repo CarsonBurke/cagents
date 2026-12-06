@@ -260,18 +260,24 @@ fun DecisionSheet(
             val statusBar = with(LocalDensity.current) { WindowInsets.statusBars.getTop(this).toDp() }
             val height = if (maxHeight == Dp.Infinity) screen else maxHeight
             val room = (height - statusBar - ABOVE_THE_SHEET).coerceAtLeast(MIN_ROOM)
-            // Short and wide, as a phone on its side: the answers sit beside
-            // the request, so both are in view, and the conversation gives
-            // the sheet all the height it has.
-            val beside = room < TIGHT_ROOM && maxWidth >= BESIDE_WIDTH
-            Column(Modifier.widthIn(max = if (beside) maxWidth else SHEET_MEASURE)) {
+            // Short, as a phone on its side or with the keyboard up: the
+            // conversation gives the sheet all the height below its title, and
+            // the answers stay in view, beside the request when there's the
+            // width for both or else beneath it.
+            val fit = when {
+                room >= TIGHT_ROOM -> Fit.Stacked
+                maxWidth >= BESIDE_WIDTH -> Fit.Beside
+                else -> Fit.Tight
+            }
+            val all = (height - statusBar - TITLE_BAR).coerceAtLeast(MIN_ROOM)
+            Column(Modifier.widthIn(max = if (fit == Fit.Beside) maxWidth else SHEET_MEASURE)) {
                 DecisionPanel(
                     requests, request, decision, state, features, enabled, onAnswer,
                     onReply = onReply,
                     onStop = onStop,
-                    room = when {
-                        beside -> Room((height - statusBar - TITLE_BAR).coerceAtLeast(MIN_ROOM), preferred = height, beside = true)
-                        else -> Room(room, preferred = screen * if (screen < 700.dp) 0.5f else 0.42f)
+                    room = when (fit) {
+                        Fit.Stacked -> Room(room, preferred = screen * if (screen < 700.dp) 0.5f else 0.42f, fit)
+                        else -> Room(all, preferred = height, fit)
                     },
                 )
                 trailing()
@@ -292,10 +298,10 @@ private val BESIDE_WIDTH = 600.dp
 /** How wide the answers are beside the request. */
 private val ANSWERS_WIDTH = 300.dp
 
-/** The least the sheet takes however little the screen leaves, scrolling whole within it. */
+/** The least the sheet takes however little the screen leaves. */
 private val MIN_ROOM = 160.dp
 
-/** Below this, the request and its answers share the scroll, or on a wide screen sit side by side. */
+/** Below this, the sheet takes the whole height below the title, as [Fit.Tight] or [Fit.Beside]. */
 private val TIGHT_ROOM = 400.dp
 
 /** How many lines of a command or patch the sheet shows before offering the whole request. */
@@ -308,7 +314,19 @@ private const val LINES_AT_A_TIME = 50
  * The sheet's height: [limit], the most it may take, and [preferred], the
  * most its request should, so the conversation stays in view on a large screen.
  */
-private data class Room(val limit: Dp, val preferred: Dp, val beside: Boolean = false)
+private data class Room(val limit: Dp, val preferred: Dp, val fit: Fit)
+
+/** How the request and its answers share the sheet. */
+private enum class Fit {
+    /** The header stays put, the request scrolls beneath it, and the answers follow. */
+    Stacked,
+
+    /** Short: the header scrolls away with the request, and the answers stay in view beneath. */
+    Tight,
+
+    /** Short and wide: the answers sit beside the request. */
+    Beside,
+}
 
 /** The full-screen request draws over the app's own bars, so its system bars match its theme. */
 @Composable
@@ -427,8 +445,7 @@ private fun DecisionPanel(
     }
     val lines = remember(decision) { decision.material?.text?.lines().orEmpty() }
     val scroll = rememberScrollState()
-    val beside = room?.takeIf { it.beside }
-    val tight = room != null && room.limit < TIGHT_ROOM && beside == null
+    val fit = room?.fit
     // Whether the sheet holds back any of the request, which the whole request shows.
     val clipped = room != null && (scroll.maxValue > 0 || lines.size > INLINE_LINES)
     val onExpand = { state.expandedFor = request.id }
@@ -450,16 +467,36 @@ private fun DecisionPanel(
         }
     }
 
-    if (beside != null) {
-        Row(Modifier.heightIn(max = beside.limit).padding(top = 12.dp)) {
+    val header: @Composable (onClose: (() -> Unit)?) -> Unit = { onClose ->
+        Header(decision, position, requests.size, enabled, onClose = onClose, onExpand = onExpand.takeIf { clipped }, onStep = step)
+    }
+    val actions: @Composable (Modifier) -> Unit = { modifier ->
+        // Scrolling only in what's left when even the answers don't fit.
+        Column(modifier.verticalScroll(rememberScrollState())) {
+            Actions(decision, answers, features, live, sending, state, request, send, onReply, onStop)
+        }
+    }
+
+    if (room != null && fit == Fit.Beside) {
+        Row(Modifier.heightIn(max = room.limit).padding(top = 12.dp)) {
             Column(Modifier.weight(1f).verticalScroll(scroll)) {
-                Header(decision, position, requests.size, enabled, onClose = null, onExpand = onExpand.takeIf { clipped }, onStep = step)
+                header(null)
                 inline(Modifier)
             }
             VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-            Column(Modifier.width(ANSWERS_WIDTH).verticalScroll(rememberScrollState())) {
-                Actions(decision, answers, features, live, sending, state, request, send, onReply, onStop)
+            actions(Modifier.width(ANSWERS_WIDTH))
+        }
+        return
+    }
+
+    if (room != null && fit == Fit.Tight) {
+        Column(Modifier.heightIn(max = room.limit).padding(top = 12.dp)) {
+            Column(Modifier.weight(1f, fill = false).verticalScroll(scroll)) {
+                header(null)
+                inline(Modifier)
             }
+            HorizontalDivider(Modifier.padding(top = 8.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+            actions(Modifier)
         }
         return
     }
@@ -467,25 +504,18 @@ private fun DecisionPanel(
     Column(
         Modifier
             .then(if (room != null) Modifier.heightIn(max = room.limit) else Modifier)
-            .then(if (tight) Modifier.verticalScroll(scroll) else Modifier)
             .padding(top = 12.dp)
             .animateContentSize(),
     ) {
-        Header(
-            decision, position, requests.size, enabled,
-            onClose = { state.expandedFor = null }.takeIf { expanded },
-            onExpand = onExpand.takeIf { clipped },
-            onStep = step,
-        )
-        when {
-            expanded -> WholeRequest(decision, lines, Modifier.weight(1f, fill = false)) {
+        header({ state.expandedFor = null }.takeIf { expanded })
+        when (room) {
+            null -> WholeRequest(decision, lines, Modifier.weight(1f, fill = false)) {
                 Fields(decision, answers, features, live, state, request, send)
             }
-            tight -> inline(Modifier)
             else -> inline(Modifier.heightIn(max = room.preferred).weight(1f, fill = false).verticalScroll(scroll))
         }
         HorizontalDivider(Modifier.padding(top = 8.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-        Actions(decision, answers, features, live, sending, state, request, send, onReply, onStop)
+        actions(Modifier)
     }
 }
 
@@ -964,7 +994,7 @@ private fun Actions(
                             label = action.label.ifBlank { action.id } + if (takesNote) "…" else "",
                             enabled = live && !(revised && (action == primary || action in decision.alternatives)),
                             sending = sending == action.id,
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier.weight(1f).fillMaxRowHeight(),
                         ) {
                             if (takesNote) state.setNoting(request.id, action.id) else send(action, answered, "")
                         }
