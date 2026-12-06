@@ -173,12 +173,12 @@ private fun AttentionCard(
         session?.project?.takeIf { it.isNotBlank() },
         session?.channel?.let(channels::get)?.ifBlank { "New channel" },
     ).joinToString(" / ")
+    val title = session?.let(::sessionTitle) ?: "On the computer"
     val context = listOfNotNull(
-        session?.let(::sessionTitle) ?: "On the computer",
         place.ifBlank { null },
         session?.providerLabel,
         relativeAge(session?.activeAt, now),
-    ).joinToString(" · ")
+    ).joinToString(" · ").ifBlank { null }
     val elsewhere = when {
         target != null -> null
         session?.surface == SessionSurface.Terminal -> "Answer it in its terminal on the computer."
@@ -191,18 +191,29 @@ private fun AttentionCard(
             Icon(askIcon(entry.ask), null, tint = accent, modifier = Modifier.padding(top = 2.dp).size(22.dp))
             Spacer(Modifier.width(14.dp))
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    context,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                // What is asked, then of which agent: the name is what tells
+                // one card from another, so it gets the room.
                 Text(
                     askHeadline(entry.ask),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = accent,
+                )
+                Text(
+                    title,
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Medium,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
                 )
+                context?.let {
+                    Text(
+                        it,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
                 entry.detail?.let {
                     Text(it, style = MaterialTheme.typography.bodyMedium, maxLines = 4, overflow = TextOverflow.Ellipsis)
                 }
@@ -216,7 +227,7 @@ private fun AttentionCard(
                         onClick = { entry.notices.forEach(onClear) },
                         enabled = live,
                         modifier = Modifier.align(Alignment.End).defaultMinSize(minHeight = 48.dp),
-                    ) { Text(if (entry.ask.needsAnswer) "Dismiss" else "Clear") }
+                    ) { Text("Clear") }
                 }
             }
         }

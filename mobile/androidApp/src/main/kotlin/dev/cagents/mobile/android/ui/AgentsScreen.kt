@@ -32,6 +32,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
@@ -72,6 +75,8 @@ fun AgentsScreen(
     val collapsed by vm.collapsed.collectAsStateWithLifecycle()
     val now = rememberNow()
     val settings by vm.settings.collectAsStateWithLifecycle()
+    // Projects whose empty channels are listed; folded by default.
+    var emptyShown by rememberSaveable { mutableStateOf(emptySet<String>()) }
     DestinationScaffold("Agents", vm, snackbar, onSettings) { link, padding ->
         val agents = tree
         when {
@@ -100,11 +105,31 @@ fun AgentsScreen(
                     val open = projectKey !in collapsed
                     projectHeader(project, open, onToggle = { vm.toggleCollapsed(projectKey) })
                     if (open) {
-                        project.channels.forEach { channel ->
+                        // Channels with agents keep the desktop's order; empty
+                        // ones fold into one row after them, so that the agents
+                        // aren't pushed below the fold.
+                        val (busy, empty) = project.channels.partition { it.entries.isNotEmpty() }
+                        busy.forEach { channel ->
                             val channelKey = CollapsedGroups.channelKey(channel.id)
                             val channelOpen = channelKey !in collapsed
                             channelHeader(project, channel, channelOpen, onToggle = { vm.toggleCollapsed(channelKey) })
                             if (channelOpen) sessionRows("${project.id}/${channel.id}", channel.entries, channel.worktree, selected, now, onOpen)
+                        }
+                        if (empty.isNotEmpty()) {
+                            val showEmpty = project.id in emptyShown
+                            item(key = "empty/${project.id}", contentType = "channel") {
+                                GroupHeader(
+                                    icon = Icons.Outlined.Forum,
+                                    title = if (empty.size == 1) "1 channel without agents" else "${empty.size} channels without agents",
+                                    open = showEmpty,
+                                    summary = null,
+                                    tally = null,
+                                    onToggle = { emptyShown = if (showEmpty) emptyShown - project.id else emptyShown + project.id },
+                                    level = 1,
+                                    quiet = true,
+                                )
+                            }
+                            if (showEmpty) empty.forEach { channel -> channelHeader(project, channel, open = false, onToggle = {}) }
                         }
                         if (project.loose.isNotEmpty()) {
                             subheader("loose/${project.id}", if (project.channels.isEmpty()) null else "Not in a channel")
@@ -211,7 +236,10 @@ private fun GroupHeader(
             .then(if (onToggle != null) Modifier.clickable(onClickLabel = if (open == true) "Collapse" else "Expand", role = Role.Button, onClick = onToggle) else Modifier)
             .defaultMinSize(minHeight = 48.dp)
             .padding(start = if (project) 16.dp else 32.dp, end = 8.dp, top = if (project) 12.dp else if (quiet) 0.dp else 4.dp, bottom = if (quiet) 0.dp else 4.dp)
-            .semantics(mergeDescendants = true) {
+            // One description for the row: a merged child's own description
+            // would be read in place of the title.
+            .clearAndSetSemantics {
+                contentDescription = listOfNotNull(title, worktree?.let { "worktree $it" }, summary).joinToString(", ")
                 if (project) heading()
                 if (quiet) stateDescription = "No agents"
                 if (open != null) stateDescription = if (open) "Expanded" else "Collapsed"
@@ -287,7 +315,6 @@ fun WorktreeChip(name: String) {
         color = MaterialTheme.colorScheme.secondaryContainer,
         contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
         shape = RoundedCornerShape(6.dp),
-        modifier = Modifier.semantics(mergeDescendants = true) { contentDescription = "worktree $name" },
     ) {
         Row(Modifier.padding(horizontal = 6.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
             Icon(Icons.AutoMirrored.Outlined.CallSplit, null, Modifier.size(14.dp))
@@ -370,7 +397,12 @@ internal fun SessionRow(
     ListItem(
         modifier = Modifier
             .then(if (openable) Modifier.clickable(onClickLabel = "Open conversation") { onOpen(session.id) } else Modifier)
-            .semantics(mergeDescendants = true) { this.selected = selected }
+            // One description for the row, title first: a merged child's own
+            // description would be read in place of the title.
+            .clearAndSetSemantics {
+                contentDescription = listOfNotNull(sessionTitle(session), worktree?.let { "worktree $it" }, spoken).joinToString(", ")
+                this.selected = selected
+            }
             .padding(start = if (nested) 56.dp else 32.dp),
         colors = ListItemDefaults.colors(
             containerColor = if (selected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surface,
@@ -396,7 +428,7 @@ internal fun SessionRow(
             }
         },
         supportingContent = {
-            androidx.compose.foundation.layout.Column(Modifier.semantics { contentDescription = spoken }) {
+            androidx.compose.foundation.layout.Column {
                 Text(
                     details.joinToString(" · "),
                     maxLines = 1,

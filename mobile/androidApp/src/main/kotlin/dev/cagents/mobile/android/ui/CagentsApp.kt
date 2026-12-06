@@ -202,7 +202,7 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel()) {
                         icon = {
                             if (destination == Destination.Attention && inbox.unseen) {
                                 BadgedBox(badge = {
-                                    if (inbox.count > 0) Badge { Text(inbox.count.coerceAtMost(99).toString()) } else Badge()
+                                    if (inbox.count > 0) Badge { Text(if (inbox.count > 99) "99+" else inbox.count.toString()) } else Badge()
                                 }) {
                                     Icon(destinationIcon(destination, selected), contentDescription = null)
                                 }
