@@ -24,7 +24,13 @@ pub(super) fn read(arguments: TranscriptArgs) -> Result<CommandOutput, AppError>
     ) {
         Ok(reply) => reply,
         Err(error) => {
-            let refused = matches!(error, ControlError::Remote { .. });
+            let refused = matches!(
+                error,
+                ControlError::Remote {
+                    code: ProtocolErrorCode::InvalidRequest,
+                    ..
+                }
+            );
             let mut error = protocol_error(error);
             // A daemon still running an earlier build may lack what this
             // command expects of it, such as finding a conversation it can't.
@@ -339,35 +345,61 @@ fn body(text: &Text) -> String {
 const INDENT: &str = "  ";
 
 /// What to say of a refusal from a daemon whose build is not this command's,
-/// which a restart replaces; nothing when they are the same build.
+/// as it may not do what this command expects; nothing when they match.
 fn daemon_mismatch(daemon: &str, command: &str) -> Option<String> {
-    (daemon != command).then(|| {
-        format!(
-            "The running cagents daemon is version {daemon}, not this command's {command}. \
-            Restart cagents so the daemon updates, then retry."
-        )
-    })
+    // The product version, without build metadata or a pre-release.
+    let release = |version: &str| -> Option<Vec<u64>> {
+        version
+            .split(['+', '-'])
+            .next()?
+            .split('.')
+            .map(|part| part.parse().ok())
+            .collect()
+    };
+    let remedy = match release(daemon)
+        .zip(release(command))
+        .map(|(daemon, command)| daemon.cmp(&command))
+    {
+        _ if daemon == command => return None,
+        Some(std::cmp::Ordering::Greater) => {
+            "Run the cagents that came with the daemon, or update this one"
+        }
+        _ => "Restart cagents so the daemon updates, then retry",
+    };
+    Some(format!(
+        "The running cagents daemon is version {daemon}, but this command is {command}. {remedy}."
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_refusal_from_another_daemon_build_says_to_restart_it() {
-        assert_eq!(daemon_mismatch("0.2.9", "0.2.9"), None);
-        assert_eq!(
-            daemon_mismatch("0.2.8", "0.2.9").as_deref(),
-            Some(
-                "The running cagents daemon is version 0.2.8, not this command's 0.2.9. \
-                Restart cagents so the daemon updates, then retry."
-            )
-        );
-    }
     use cagents::agent_execution::{
         directory::Entry as Session,
         transcript::{Tool, ToolCount},
     };
+
+    #[test]
+    fn a_refusal_from_another_daemon_build_says_which_to_replace() {
+        assert_eq!(daemon_mismatch("0.2.9", "0.2.9"), None);
+        for (daemon, command) in [("0.2.8", "0.2.9"), ("0.2.9+local.1", "0.2.9+local.2")] {
+            assert_eq!(
+                daemon_mismatch(daemon, command),
+                Some(format!(
+                    "The running cagents daemon is version {daemon}, but this command is \
+                    {command}. Restart cagents so the daemon updates, then retry."
+                ))
+            );
+        }
+        assert_eq!(
+            daemon_mismatch("0.2.10", "0.2.9").as_deref(),
+            Some(
+                "The running cagents daemon is version 0.2.10, but this command is 0.2.9. \
+                Run the cagents that came with the daemon, or update this one."
+            )
+        );
+    }
 
     fn session() -> Member {
         let id = "00000000-0000-4000-8000-000000000001".parse().unwrap();

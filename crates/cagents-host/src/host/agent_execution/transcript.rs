@@ -51,7 +51,7 @@ pub(super) fn read(host: &SharedHost, authority: &Authority, query: Query) -> Re
         true,
     )?;
     let durable_consoles = add_saved_consoles(host, authority, &mut listing, &query.session)?;
-    add_exited_terminals(host, &mut listing);
+    add_exited_terminals(host, &mut listing)?;
     // A conversation is also named by its provider's own ID, as the
     // provider's files and resume commands show it.
     let mut conversations: HashMap<TerminalId, String> = listing
@@ -436,7 +436,7 @@ fn add_saved_consoles(
 /// Add the terminals whose agent has exited, which the directory leaves out
 /// though the panes still show them, each named by the conversation its
 /// agent was last seen in, as an exited chat is by its own.
-fn add_exited_terminals(host: &SharedHost, listing: &mut directory::Listing) {
+fn add_exited_terminals(host: &SharedHost, listing: &mut directory::Listing) -> Result<(), String> {
     let exited: Vec<_> = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         state
@@ -465,6 +465,15 @@ fn add_exited_terminals(host: &SharedHost, listing: &mut directory::Listing) {
             })
             .collect()
     };
+    if exited.is_empty() {
+        return Ok(());
+    }
+    // A relaunch shares its lineage, so a handle that names both settles on
+    // the live one.
+    let lineages = super::registry(host)?
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .session_lineages(exited.iter().map(|(id, ..)| *id))?;
     for (id, provider, title, directory) in exited {
         if listing.members().any(|member| member.session.id == id) {
             continue;
@@ -486,7 +495,10 @@ fn add_exited_terminals(host: &SharedHost, listing: &mut directory::Listing) {
                 project_name: None,
                 delegation: None,
                 relation: Relation::Peer,
-                lineage: crate::agent_execution::Lineage(id),
+                lineage: lineages
+                    .get(&id)
+                    .copied()
+                    .unwrap_or(crate::agent_execution::Lineage(id)),
             },
             exited: true,
             failure: None,
@@ -498,6 +510,7 @@ fn add_exited_terminals(host: &SharedHost, listing: &mut directory::Listing) {
             request: None,
         });
     }
+    Ok(())
 }
 
 /// What locates a session's saved provider history.
@@ -507,7 +520,8 @@ pub(super) struct Source {
 
 /// The history of `id`, located from its launch. A terminal's provider
 /// conversation is observed afresh when `observe` is set, which waits on its
-/// PTY owner; otherwise its last recorded resume hint is used. A chat this
+/// PTY owner and, for a live Antigravity CLI, reads the lock it holds;
+/// otherwise its last recorded resume hint is used. A chat this
 /// daemon is not hosting is located from `saved`, its pane's saved launch.
 pub(super) fn source(
     host: &SharedHost,
@@ -556,7 +570,7 @@ pub(super) fn source(
             } else {
                 recorded
             };
-            terminal_launch(&handle, hint.as_deref())?
+            terminal_launch(&handle, hint.as_deref(), observe)?
         }
     };
     if launch.session_id.is_none() {
@@ -574,17 +588,19 @@ pub(super) fn source(
 
 /// The launch that locates the conversation of the agent in `terminal`,
 /// whose last observation was `hint`, or why there is none, said so its
-/// person knows what to do next.
+/// person knows what to do next. Only when `observe` is set is a live
+/// Antigravity CLI's lock read, which scans its open files.
 fn terminal_launch(
     terminal: &crate::terminal::TerminalHandle,
     hint: Option<&str>,
+    observe: bool,
 ) -> Result<Launch, String> {
     use crate::model::agent_recovery::{observed_launch_from_hint, recipe_from_hint};
     let launch = |recipe: crate::model::LaunchRecipe,
                   session_id: Option<String>|
      -> Result<Launch, String> {
         let provider = Provider::recognize_launch(&recipe)
-            .ok_or("cagents does not recognize this terminal's agent")?;
+            .ok_or("cagents doesn't recognize the agent in this terminal, so it can't read its conversation.")?;
         let session_id =
             session_id.or_else(|| provider.resume_id(&recipe.arguments).map(str::to_owned));
         Ok(Launch {
@@ -607,7 +623,8 @@ fn terminal_launch(
                 .into(),
         );
     };
-    if provider == Provider::Antigravity
+    if observe
+        && provider == Provider::Antigravity
         && let Some(process) = terminal
             .cached_agent_process()
             .filter(|process| process.provider == provider)
@@ -624,8 +641,8 @@ fn terminal_launch(
         };
     }
     Err(format!(
-        "{} in this terminal has not yet saved a conversation cagents can identify. \
-        Send it a message, then retry.",
+        "cagents can't tell which {} conversation this terminal is in. If it hasn't had \
+        a message yet, send it one, then retry.",
         provider.label()
     ))
 }
