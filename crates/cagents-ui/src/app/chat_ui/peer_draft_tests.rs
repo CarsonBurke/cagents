@@ -413,7 +413,12 @@ fn a_returned_draft_recovers_its_model_and_effort_after_attaching() {
             }
             peer.draft = candidate;
         }
-        attached_with_update_pending(&mut peer);
+        let (operation, _) = attached_with_update_pending(&mut peer);
+        let attached = peer.app.card_state(peer.card).unwrap().kind.clone();
+        drop(project(&mut peer.app, peer.channel, peer.card, attached));
+        peer.app
+            .acknowledge_view_edit(Scope::Channel(peer.channel), Some(operation));
+        assert!(peer.app.shared_views.pending.is_empty());
 
         let mut returned = peer.draft.clone();
         if let Some((model, effort)) = shared_choice {
@@ -426,6 +431,10 @@ fn a_returned_draft_recovers_its_model_and_effort_after_attaching() {
             CardKind::Chat(returned),
         ));
 
+        assert!(
+            peer.app.chat_is_draft(peer.card),
+            "the draft should return with allocates={allocates}, shows_candidate={shows_candidate}, shared_choice={shared_choice:?}"
+        );
         let runtime = draft_runtime(&peer.app, peer.card);
         let (model, effort) = shared_choice.unwrap_or(("saved-model", "low"));
         assert_eq!(runtime.snapshot.selected_model.as_deref(), Some(model));
