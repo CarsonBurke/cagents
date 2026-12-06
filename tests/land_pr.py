@@ -406,6 +406,17 @@ class LandTests(unittest.TestCase):
         self.squash_stale("long.txt", self.lines() + tail + "last line\n", after, after + new_block)
         self.assertEqual(self.run_land(), 0, self.output)
 
+    def test_a_new_block_at_the_deletion_gap_can_reuse_old_text(self):
+        left = "shared a\nshared b\nshared c\n"
+        right = "shared d\nshared e\nshared f\n"
+        block = left + "old\n" + right
+        after = ("first site\n" + left + right + self.lines({5: "retained\n"})
+                 + "second site\n" + block + "end\n")
+        before = after.replace(left + right, block, 1).replace("retained\n", "line 5\n")
+        branch = after.replace(left + right, left + "new block\nold\nend new block\n" + right, 1)
+        self.squash_stale("long.txt", before, after, branch)
+        self.assertEqual(self.run_land(), 0, self.output)
+
     def test_a_replacement_and_a_new_block_with_the_old_text_can_land_together(self):
         tail = "tail 1\ntail 2\ntail 3\n"
         after = self.lines({5: "main's line 5\n"}) + tail + "main's last line\n"

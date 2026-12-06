@@ -368,9 +368,11 @@ def lacks_change(root, base, head, path, history):
                     if parent_to_base is None:
                         parent_to_base = changed_ranges(file_patch(root, path, parent, base, 0))
                     if pr_edits is None:
-                        pr_edits = [(hunk_ranges(edit)[0], [line[1:] for line in edit.split(b"\n")
-                                                          if line.startswith(b"+")])
-                                    for edit in HUNK_START.split(pr_patch)[1:]]
+                        pr_edits = {}
+                        for edit in HUNK_START.split(pr_patch)[1:]:
+                            site, _ = hunk_ranges(edit)
+                            pr_edits[site.start, site.stop] = [line[1:] for line in edit.split(b"\n")
+                                                               if line.startswith(b"+")]
                     if not restores_lines(removed, parent_to_base, pr_edits):
                         continue
                 else:
@@ -413,32 +415,16 @@ def changed_ranges(patch):
             for old, old_count, new, new_count in HUNK_RANGE.findall(patch)]
 
 
-def covers_site(main, pr):
-    if not main:
-        # A main deletion leaves a gap. The PR may insert there or replace
-        # surrounding lines as part of restoring the deleted text.
-        return main.start in pr if pr else main.start == pr.start
-    # Later edits on main can make its changed range wider than the
-    # historical hunk. An overlap alone might leave all its text intact.
-    return bool(pr) and pr.start <= main.start and main.stop <= pr.stop
-
-
 def restores_lines(removed, main_changes, pr_edits):
-    """Whether the PR reintroduces the old text where main removed it."""
-    pending = removed.copy()
+    """Whether the PR's edit at each affected base range restores the old text."""
+    restored = 0
     for old, base in main_changes:
-        lines = [line for line in pending if line in old]
-        if not lines:
-            continue
-        written = collections.Counter(text for site, added in pr_edits if covers_site(base, site) for text in added)
-        for line in lines:
-            text = pending[line]
-            if written[text]:
-                written[text] -= 1
-                del pending[line]
-        if not pending:
-            return True
-    return False
+        lines = [text for line, text in removed.items() if line in old]
+        # A wider edit can introduce the old text inside a different block,
+        # even at the same gap. Require the edit itself to restore the text.
+        if lines and pr_edits.get((base.start, base.stop)) == lines:
+            restored += len(lines)
+    return restored == len(removed)
 
 
 def touched_lines(hunk, old, new):
