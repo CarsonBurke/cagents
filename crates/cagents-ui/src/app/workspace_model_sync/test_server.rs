@@ -255,15 +255,25 @@ pub(in crate::app) fn published(
     after_views: Vec<View>,
 ) -> ModelUpdate {
     let identity = receipt.identity;
-    let expected_edit = request.edit.clone();
+    let expected = match (request.edit.clone(), request.reopen.as_deref()) {
+        (
+            ModelEdit::ReopenProject {
+                repository,
+                name,
+                kind,
+            },
+            Some(reopen),
+        ) => ClientRequest::ReopenObservedProject {
+            repository,
+            name,
+            kind,
+            observed: reopen.observed_close,
+        },
+        (edit, _) => ClientRequest::ApplyWorkspaceEdit { edit },
+    };
     let (mut client, server) = publisher_connection(move |peer, proof| {
         let request: ClientEnvelope = read_frame(peer).unwrap().unwrap();
-        assert_eq!(
-            request.request,
-            ClientRequest::ApplyWorkspaceEdit {
-                edit: expected_edit
-            }
-        );
+        assert_eq!(request.request, expected);
         let sequence = receipt.sequence;
         publisher_reply(
             peer,
