@@ -133,10 +133,16 @@ pub(super) fn subscriber_snapshot(
             // writer has returned, its next subscription belongs on a fresh connection.
             return Err(unavailable(WORKSPACE_WRITER_UNAVAILABLE));
         }
-        let writer = state
-            .workspace_registry
-            .clone()
-            .ok_or_else(|| unavailable(WORKSPACE_WRITER_UNAVAILABLE))?;
+        let writer = state.workspace_registry.clone().ok_or_else(|| {
+            // Reopening observers were handled above. A registry can also
+            // open without a writer, so a watch only reports permanent
+            // absence if the base registry itself is missing.
+            unavailable(if watcher.is_some() && state.model_path().is_none() {
+                crate::workspace_model::REGISTRY_UNAVAILABLE
+            } else {
+                WORKSPACE_WRITER_UNAVAILABLE
+            })
+        })?;
         if let Some(watcher) = watcher {
             state.subscribe_model(watcher);
         }
