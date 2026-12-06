@@ -6116,6 +6116,7 @@ pub(crate) fn spawn_terminal(
         options,
         TerminalPaneStart::Unbound,
     )
+    .map(|(terminal, _)| terminal)
 }
 
 pub(super) fn spawn_terminal_retry(
@@ -6132,6 +6133,27 @@ pub(super) fn spawn_terminal_retry(
         options,
         TerminalPaneStart::Retry(capture),
     )
+    .map(|(terminal, _)| terminal)
+}
+
+/// Reuse ordinary spawn admission and return the worker paired with the
+/// descriptor during publication, even if the slot is reused afterwards.
+pub(super) fn spawn_recovered_terminal(
+    shared: &SharedHost,
+    client: ClientId,
+    request: crate::terminal_ipc::ClientRequest,
+) -> Result<(TerminalDescriptor, uuid::Uuid), ProtocolError> {
+    use crate::terminal_ipc::ClientRequest;
+    let (terminal, handle) = match request {
+        ClientRequest::Spawn { session, options } => {
+            spawn_client_terminal(shared, client, session, options, TerminalPaneStart::Unbound)?
+        }
+        ClientRequest::SpawnTerminalRetry { capture, session, options } => {
+            spawn_client_terminal(shared, client, session, options, TerminalPaneStart::Retry(&capture))?
+        }
+        _ => unreachable!("recovery prepares an ordinary or shared terminal Spawn"),
+    };
+    Ok((terminal, handle.execution_instance()))
 }
 
 fn spawn_client_terminal(
@@ -6140,7 +6162,7 @@ fn spawn_client_terminal(
     mut session: TerminalSession,
     options: TerminalSpawnOptions,
     pane: TerminalPaneStart<'_>,
-) -> Result<TerminalDescriptor, ProtocolError> {
+) -> Result<(TerminalDescriptor, TerminalHandle), ProtocolError> {
     // Only a native actor's paired view or a trusted checkpoint can issue
     // allocation evidence. A generic client spawn is an ordinary terminal.
     session.owned_codex_listener = None;
@@ -6159,7 +6181,6 @@ fn spawn_client_terminal(
         None,
         super::agent_execution::terminals::acting_for(shared, client_id),
     )
-    .map(|(descriptor, _)| descriptor)
 }
 
 fn pending_save_conflict() -> ProtocolError {

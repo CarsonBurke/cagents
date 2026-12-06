@@ -132,6 +132,34 @@ pub enum Operation {
     /// snapshot the first part takes. Appended wire tag, since
     /// [`crate::terminal_ipc::FILE_DOWNLOAD_PROTOCOL`].
     ReadFilePart(file_download::PartRequest),
+    /// Inspect or recover an exact saved terminal on the daemon that owns its
+    /// processes and recovery lease.
+    RecoverTerminal(Box<TerminalRecoveryRequest>),
+}
+
+/// A background inspection can attach a retained worker but cannot replay it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TerminalRecoveryRequest {
+    pub source: crate::model::TerminalSession,
+    pub open: Option<Box<TerminalRecoveryOpen>>,
+}
+
+/// The same ordinary or captured shared-pane admission used by a local Retry.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TerminalRecoveryOpen {
+    pub explicit_retry: bool,
+    pub options: crate::terminal_ipc::TerminalSpawnOptions,
+    pub capture: Option<Box<crate::workspace_model::views::CapturedTerminalSource>>,
+}
+
+/// A worker selected or started under the device's recovery lease. The final
+/// attachment must still prove it reached this individual worker.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TerminalRecoveryAttachment {
+    pub session: crate::model::TerminalSession,
+    pub worker: uuid::Uuid,
+    pub completed: bool,
+    pub started_here: bool,
 }
 /// Removing a project preserves independently owned sessions. Deleting a
 /// checkout closes all sessions inside the directory that is going away.
@@ -335,6 +363,8 @@ pub enum Reply {
     },
     /// The answer to [`Operation::ReadFilePart`]. Appended wire tag.
     FilePart(file_download::Part),
+    /// An inspection that can only result in replay returns `None`.
+    TerminalRecovery(Option<Box<TerminalRecoveryAttachment>>),
 }
 
 /// Daemon-resolved directories used for workspace navigation. No displaying
@@ -396,6 +426,7 @@ pub fn execute(operation: Operation) -> Result<Reply, String> {
         Operation::CloseTerminalProof(_) | Operation::CloseTerminalRetained(_) => {
             Err("A terminal's absence is proven under daemon admission".into())
         }
+        Operation::RecoverTerminal(_) => Err("Terminal recovery requires daemon admission".into()),
         Operation::AccountReset { .. } => Err("Account resets require daemon admission".into()),
         Operation::RemoveMergedWorktree { .. } => {
             Err("Automatic cleanup requires the daemon lifecycle fence".into())

@@ -1024,6 +1024,24 @@ impl HostedTerminalHandle {
         )
     }
 
+    /// Reconnect to the worker authorized by device recovery, whose terminal
+    /// ID can be reused even within the same daemon incarnation.
+    pub fn connect_recovered_at(
+        socket: impl Into<PathBuf>,
+        terminal_id: TerminalId,
+        expected_host: HostSessionProof,
+        worker: uuid::Uuid,
+        wake: impl Fn(TerminalWake) + Send + Sync + 'static,
+    ) -> Result<Self, HostedTerminalStartError> {
+        Self::start(
+            socket.into(),
+            terminal_id,
+            ConnectionIntent::AttachRecovered { worker },
+            Some(expected_host),
+            Arc::new(wake),
+        )
+    }
+
     /// Follow the current terminal descriptor and live events from its cursor.
     pub fn observe_at(
         socket: impl Into<PathBuf>,
@@ -1129,7 +1147,7 @@ impl HostedTerminalHandle {
         let (command_tx, command_rx) = crossbeam_channel::bounded(COMMAND_CAPACITY);
         let (event_tx, event_rx) = crossbeam_channel::bounded(EVENT_CAPACITY);
         let initially_visible = match &intent {
-            ConnectionIntent::Attach | ConnectionIntent::Observe => true,
+            ConnectionIntent::Attach | ConnectionIntent::AttachRecovered { .. } | ConnectionIntent::Observe => true,
             ConnectionIntent::Spawn(spawn) | ConnectionIntent::AuthorizedSpawn { spawn, .. } => {
                 spawn.options.initially_visible
             }
@@ -1519,12 +1537,19 @@ impl HostedTerminalHandle {
 #[derive(Clone, Debug)]
 enum ConnectionIntent {
     Attach,
+    AttachRecovered { worker: uuid::Uuid },
     Observe,
     Spawn(Box<SpawnIntent>),
     AuthorizedSpawn {
         spawn: Box<SpawnIntent>,
         authority: cagents::agent_execution::Authority,
     },
+}
+
+impl ConnectionIntent {
+    fn requires_checked_attachment(&self) -> bool {
+        matches!(self, Self::AttachRecovered { .. } | Self::AuthorizedSpawn { .. })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1869,7 +1894,7 @@ fn serve_connection(
     // Retire currentness on every EOF, retry, stop, or unwind before the next
     // connection can authenticate. The remembered proof remains unchanged.
     let _attachment = CurrentAttachment(published);
-    if matches!(intent, ConnectionIntent::AuthorizedSpawn { .. }) {
+    if intent.requires_checked_attachment() {
         published
             .attachment
             .lock()
@@ -1898,9 +1923,8 @@ fn serve_connection(
         proof: None,
         request: ClientRequest::Connect {
             expected_host: published.proof(),
-            // Explicit callers must not confirm attachment before authentication.
-            // Trusted GUI connections keep their original atomic resume path.
-            resume: if matches!(intent, ConnectionIntent::AuthorizedSpawn { .. }) {
+            // These connections confirm only after their separate source check.
+            resume: if intent.requires_checked_attachment() {
                 Vec::new()
             } else {
                 vec![ResumeCursor {
@@ -2007,7 +2031,7 @@ fn serve_connection(
             ServerMessage::Response {
                 response: ServerResponse::Connected { proof, resumed },
             } => {
-                if matches!(intent, ConnectionIntent::AuthorizedSpawn { .. }) && !resumed.is_empty()
+                if intent.requires_checked_attachment() && !resumed.is_empty()
                 {
                     return reject_handshake(
                         events,
@@ -2015,7 +2039,7 @@ fn serve_connection(
                         stop,
                         ProtocolError::new(
                             ProtocolErrorCode::InvalidRequest,
-                            "Daemon resumed an explicit caller before authentication",
+                            "Daemon resumed a terminal before its source was checked",
                             false,
                         ),
                     );
@@ -2243,6 +2267,15 @@ fn serve_connection(
                     after_event_sequence: published.event_sequence.load(Ordering::Acquire),
                 },
             ),
+            ConnectionIntent::AttachRecovered { worker } => (
+                PendingRequest::Attach,
+                ClientRequest::AttachRecovered {
+                    terminal_id,
+                    worker: *worker,
+                    after_generation: published.snapshot_cursor(),
+                    after_event_sequence: published.event_sequence.load(Ordering::Acquire),
+                },
+            ),
             ConnectionIntent::Spawn(spawn) | ConnectionIntent::AuthorizedSpawn { spawn, .. } => {
                 let mut options = spawn.options.clone();
                 options.initially_visible = published.is_visible();
@@ -2288,7 +2321,7 @@ fn serve_connection(
         // Exact attachment wakes its waiter, which may immediately stop this
         // explicit caller. Do not restore presentation after that stop.
         if presentation_restore_pending
-            && matches!(intent, ConnectionIntent::AuthorizedSpawn { .. })
+            && intent.requires_checked_attachment()
             && stop.is_requested()
         {
             published.clear_current_attachment();
@@ -2296,7 +2329,7 @@ fn serve_connection(
             return ConnectionEnd::Stop;
         }
         if presentation_restore_pending
-            && (!matches!(intent, ConnectionIntent::AuthorizedSpawn { .. }) || attached)
+            && (!intent.requires_checked_attachment() || attached)
         {
             if send_request(
                 connection.writer(),
@@ -2338,7 +2371,7 @@ fn serve_connection(
         while pending.len() < MAX_IN_FLIGHT_REQUESTS && provisional_frames.is_empty() {
             // An explicit caller also waits for the exact source reply before
             // consuming queued input: inventory may change before Attach.
-            if matches!(intent, ConnectionIntent::AuthorizedSpawn { .. }) && !attached {
+            if intent.requires_checked_attachment() && !attached {
                 break;
             }
             if stop.is_requested() {
@@ -2423,7 +2456,7 @@ fn serve_connection(
         let work = if attached && !provisional_frames.is_empty() {
             ClientWork::Server(provisional_frames.pop_front().unwrap())
         } else if pending.len() < MAX_IN_FLIGHT_REQUESTS
-            && !(matches!(intent, ConnectionIntent::AuthorizedSpawn { .. }) && !attached)
+            && !(intent.requires_checked_attachment() && !attached)
         {
             wait_for_client_work(stop, commands, connection.incoming(), published)
         } else {
@@ -2460,10 +2493,8 @@ fn serve_connection(
         if envelope.proof != proof {
             return ConnectionEnd::Retry;
         }
-        if matches!(
-            intent,
-            ConnectionIntent::AuthorizedSpawn { .. } | ConnectionIntent::Observe
-        ) && !attached
+        if (intent.requires_checked_attachment() || matches!(intent, ConnectionIntent::Observe))
+            && !attached
             && envelope.request_id.is_none()
             && matches!(
                 &envelope.message,
@@ -2542,6 +2573,20 @@ fn serve_connection(
                                 ProtocolError::new(
                                     ProtocolErrorCode::InvalidRequest,
                                     "Attached terminal has a different original source",
+                                    false,
+                                ),
+                            );
+                        }
+                        if let ConnectionIntent::AttachRecovered { worker } = intent
+                            && !published.observe_worker(*worker)
+                        {
+                            return reject_handshake(
+                                events,
+                                published,
+                                stop,
+                                ProtocolError::new(
+                                    ProtocolErrorCode::ProofMismatch,
+                                    "The recovered terminal worker changed",
                                     false,
                                 ),
                             );

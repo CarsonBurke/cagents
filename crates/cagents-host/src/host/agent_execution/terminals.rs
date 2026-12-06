@@ -125,6 +125,7 @@ fn access(request: &ClientRequest) -> Access<'_> {
         R::ReserveTerminalIds
         | R::CompletePendingTerminal { .. }
         | R::SpawnTerminalRetry { .. }
+        | R::AttachRecovered { .. }
         | R::RetryPendingTerminalSave { .. }
         | R::DeviceOperation { .. }
         | R::DeviceTrust { .. }

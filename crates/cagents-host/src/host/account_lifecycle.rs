@@ -1603,7 +1603,7 @@ pub(super) fn admit(
 ) -> Result<(), ProtocolError> {
     use crate::terminal_ipc::ClientRequest;
     match request {
-        ClientRequest::Attach { terminal_id, .. } => ensure_terminal(host, *terminal_id)?,
+        ClientRequest::Attach { terminal_id, .. } | ClientRequest::AttachRecovered { terminal_id, .. } => ensure_terminal(host, *terminal_id)?,
         ClientRequest::ChatAttach { .. }
         | ClientRequest::ChatReleaseInspect { .. }
         | ClientRequest::ChatRelease { .. }

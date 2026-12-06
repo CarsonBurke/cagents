@@ -1,0 +1,477 @@
+//! Discover a saved terminal’s owner or its approved replay on the host
+//! whose recovery lease, holder registry and process table it belongs to.
+use std::path::{Path, PathBuf};
+
+use crate::{
+    close_proof::{
+        NOTHING_STARTED, survivor_refusal, unfinished_check_refusal, unreadable_retry_refusal,
+    },
+    control::ControlClient,
+    model::{
+        HostSessionProof, LaunchRecipe, TerminalContinuity, TerminalId, TerminalSession,
+        agent_recovery::reopens_unconfirmed_conversation,
+    },
+    terminal::ipc::{StartupState, TerminalDescriptor},
+    upgrade::{ScanError, exact_conversation},
+};
+
+/// What discovery proved under the daemon’s recovery lease. The caller must
+/// hold that lease until it has attached or the admitted replay has settled.
+#[derive(Debug)]
+pub enum RecoveryPlan {
+    Attach {
+        session: Box<TerminalSession>,
+        host: HostSessionProof,
+        completed: bool,
+    },
+    Relaunch {
+        id: TerminalId,
+        recipe: LaunchRecipe,
+        host: HostSessionProof,
+    },
+}
+
+/// The daemon cannot prove absence until its retained terminals are known.
+pub const TERMINALS_RESTORING: &str = "the daemon is still restoring terminals after its restart";
+pub const RETRY_UNAVAILABLE: &str = "cagents can't restart this agent. Its saved command may reopen a conversation the agent has since left, and cagents can't open the agent's conversation picker instead. Open a new terminal to keep working.";
+
+/// Match the work represented by two terminal records within one proven
+/// recovery lineage. An agent needs an exact conversation; a plain terminal
+/// needs the same launch recipe. Recognition-only evidence can invalidate the
+/// launch's conversation, and conflicting exact IDs prevent attachment.
+pub fn same_recovery_content(saved: &TerminalSession, hosted: &TerminalSession) -> bool {
+    let identity = |session: &TerminalSession| {
+        if session
+            .resume_hint
+            .as_deref()
+            .is_some_and(|hint| reopens_unconfirmed_conversation(hint, &session.launch))
+        {
+            return Ok(None);
+        }
+        let direct = exact_conversation(&session.launch);
+        let resume = session
+            .agent_resume_recipe()
+            .as_ref()
+            .and_then(exact_conversation);
+        if direct.is_some() && resume.is_some() && direct != resume {
+            return Err(());
+        }
+        Ok(direct.or(resume))
+    };
+    match (identity(saved), identity(hosted)) {
+        (Ok(Some(saved)), Ok(Some(hosted))) => saved == hosted,
+        (Ok(None), Ok(None)) => {
+            saved.resume_hint.is_none()
+                && hosted.resume_hint.is_none()
+                && crate::agent::Provider::from_program(&saved.launch.program).is_none()
+                && crate::agent::Provider::from_program(&hosted.launch.program).is_none()
+                && saved.launch == hosted.launch
+        }
+        _ => false,
+    }
+}
+
+const CONVERSATION_HELD: &str = "the saved agent conversation is already hosted by another terminal; preserving the live session";
+
+pub fn refuse_conversation_held_elsewhere(
+    session: &TerminalSession,
+    client: &mut ControlClient,
+) -> Result<(), String> {
+    let proof = client.proof().clone();
+    let terminals = client.list().map_err(|error| error.to_string())?;
+    if conversation_hosted_elsewhere(session, &proof, &terminals) {
+        return Err(CONVERSATION_HELD.into());
+    }
+    Ok(())
+}
+
+/// Whether the daemon admits ordinary requests, so that an inventory it gives
+/// now can show a terminal is gone. It answers this even while it restores,
+/// so a pane can say why it is waiting rather than relay the refusal.
+pub fn admitted(state: StartupState) -> Result<(), String> {
+    match state {
+        StartupState::Ready => Ok(()),
+        StartupState::Restoring { .. } => Err(TERMINALS_RESTORING.into()),
+        StartupState::Retained { detail } => Err(format!(
+            "Startup recovery retained original ownership: {detail}"
+        )),
+    }
+}
+
+/// [`admitted`], asked of a connected daemon.
+pub fn ensure_admitted(client: &mut ControlClient) -> Result<(), String> {
+    admitted(client.startup_state().map_err(|error| error.to_string())?)
+}
+
+pub fn list_terminals_for_source(
+    client: &mut ControlClient,
+    source: &TerminalSession,
+) -> Result<Vec<TerminalDescriptor>, String> {
+    client
+        .list_for_terminal_sources([source])
+        .map_err(|error| error.to_string())
+}
+
+/// The live terminal that carries on a saved terminal's work, if a proven
+/// lineage names one. An error means a live terminal has a conflicting claim
+/// that recovery must preserve.
+pub fn adoptable_lineage<'a>(
+    session: &TerminalSession,
+    expected: &HostSessionProof,
+    proof: &HostSessionProof,
+    terminals: &'a [TerminalDescriptor],
+) -> Result<Option<&'a TerminalDescriptor>, &'static str> {
+    // A committed checkpoint or authenticated holder receipt authorizes this
+    // exact lineage. Ordinary ID coincidence remains forbidden.
+    if proof != expected {
+        if let Some(restored) = terminals.iter().find(|terminal| {
+            terminal.upgrade_sources.iter().any(|source| {
+                source.id == session.id
+                    && source.launch == session.launch
+                    && source.continuity.live_proof().as_ref() == Some(expected)
+            }) && (terminal.session.continuity.can_resume_live(proof)
+                || matches!(
+                    &terminal.session.continuity,
+                    crate::model::TerminalContinuity::RelaunchAvailable { .. }
+                ))
+        }) {
+            return Ok(Some(restored));
+        }
+        if terminals
+            .iter()
+            .any(|terminal| terminal.session.id == session.id)
+        {
+            return Err(
+                "a different daemon owns this terminal ID; preserving that session instead of retargeting it",
+            );
+        }
+    }
+    // Recovery can span more than one daemon replacement. Upgrade receipts
+    // describe only the latest handoff, while the stable recovery origin still
+    // identifies the saved card's process lineage. Adopt a live descendant
+    // only when its exact conversation or plain terminal recipe agrees too.
+    let origin = session.recovery_origin.unwrap_or(session.id);
+    let mut related = terminals.iter().filter(|terminal| {
+        terminal.session.recovery_origin == Some(origin)
+            && terminal.session.continuity.can_resume_live(proof)
+    });
+    let mut descendants = related
+        .clone()
+        .filter(|terminal| same_recovery_content(session, &terminal.session));
+    if let Some(restored) = descendants.next() {
+        if descendants.next().is_some() {
+            return Err("multiple live terminals claim this saved conversation");
+        }
+        return Ok(Some(restored));
+    }
+    if related.next().is_some() {
+        return Err(
+            "a live terminal shares this recovery lineage but its command or conversation differs; preserving it",
+        );
+    }
+    Ok(None)
+}
+
+/// Whether another live terminal already resumed this saved conversation.
+pub fn conversation_hosted_elsewhere(
+    session: &TerminalSession,
+    proof: &HostSessionProof,
+    terminals: &[TerminalDescriptor],
+) -> bool {
+    session
+        .agent_resume_recipe()
+        .as_ref()
+        .and_then(exact_conversation)
+        .is_some_and(|identity| {
+            terminals.iter().any(|terminal| {
+                terminal.session.continuity.can_resume_live(proof)
+                    && terminal
+                        .session
+                        .agent_resume_recipe()
+                        .as_ref()
+                        .and_then(exact_conversation)
+                        == Some(identity)
+            })
+        })
+}
+
+/// A terminal Retry reaches without replacing anything.
+enum Reached<'a> {
+    /// The saved terminal, still live under the daemon that started it.
+    Live(&'a TerminalDescriptor),
+    /// What its committed lineage restored under another daemon.
+    Lineage(&'a TerminalDescriptor),
+}
+
+/// What Retry reaches in this inventory. A lineage conflict is an answer too:
+/// a terminal the daemon lists already holds this work.
+fn reached<'a>(
+    session: &TerminalSession,
+    expected: &HostSessionProof,
+    proof: &HostSessionProof,
+    terminals: &'a [TerminalDescriptor],
+) -> Result<Option<Reached<'a>>, String> {
+    if proof == expected
+        && let Some(terminal) = terminals.iter().find(|terminal| {
+            terminal.session.id == session.id && terminal.session.launch == session.launch
+        })
+        && terminal.session.continuity.can_resume_live(expected)
+    {
+        return Ok(Some(Reached::Live(terminal)));
+    }
+    Ok(adoptable_lineage(session, expected, proof, terminals)?.map(Reached::Lineage))
+}
+
+#[doc(hidden)]
+pub fn recovery_terminal_id(
+    source: crate::model::TerminalId,
+    proof: &HostSessionProof,
+) -> crate::model::TerminalId {
+    let mut hash = blake3::Hasher::new_derive_key("cagents terminal recovery identity v1");
+    hash.update(source.as_uuid().as_bytes());
+    hash.update(&serde_json::to_vec(proof).expect("host proof contains only strings"));
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&hash.finalize().as_bytes()[..16]);
+    crate::model::TerminalId::from_uuid(uuid::Uuid::from_bytes(bytes))
+}
+
+/// Validate saved ownership before taking a recovery lease.
+pub fn require_live_proof(session: &TerminalSession) -> Result<HostSessionProof, &'static str> {
+    let expected = session
+        .continuity
+        .live_proof()
+        .ok_or("terminal has no live proof")?;
+    if !expected.is_complete() {
+        return Err("terminal ownership proof is incomplete; automatic recovery is unsafe");
+    }
+    Ok(expected)
+}
+
+/// The daemon inventory used to prove a terminal's current ownership.
+pub trait Inventory {
+    fn host_proof(&self) -> &HostSessionProof;
+    fn for_source(&mut self, source: &TerminalSession) -> Result<Vec<TerminalDescriptor>, String>;
+    fn require_ready(&mut self) -> Result<(), String>;
+}
+
+impl Inventory for ControlClient {
+    fn host_proof(&self) -> &HostSessionProof {
+        self.proof()
+    }
+
+    fn for_source(&mut self, source: &TerminalSession) -> Result<Vec<TerminalDescriptor>, String> {
+        list_terminals_for_source(self, source)
+    }
+
+    fn require_ready(&mut self) -> Result<(), String> {
+        ensure_admitted(self)
+    }
+}
+
+/// Read and verify the terminal on this host. The caller already holds its
+/// recovery lease, and decides when it can use the resulting plan.
+pub fn inspect(
+    session: &TerminalSession,
+    explicit_retry: bool,
+    socket: &Path,
+    inventory: &mut impl Inventory,
+    proc_root: &Path,
+    holder: impl Fn(TerminalId, crate::daemon::holder_registry::Kind) -> Result<Option<i32>, String>,
+) -> Result<RecoveryPlan, String> {
+    let expected = require_live_proof(session)?;
+    let proof = inventory.host_proof().clone();
+    let mut terminals = inventory.for_source(session)?;
+    // A daemon still restoring lists and attaches, so a terminal it lists is
+    // reached as before. One it doesn't list may be among those still being
+    // restored, and the replacement a press would go on to ask for is refused
+    // until then, so the press says that, and reads the inventory again once
+    // the daemon is ready.
+    if explicit_retry && reached(session, &expected, &proof, &terminals)?.is_none() {
+        inventory.require_ready()?;
+        terminals = inventory.for_source(session)?;
+    }
+    match reached(session, &expected, &proof, &terminals)? {
+        Some(Reached::Live(terminal)) => {
+            return Ok(RecoveryPlan::Attach {
+                completed: false,
+                session: Box::new(terminal.session.clone()),
+                host: expected,
+            });
+        }
+        Some(Reached::Lineage(restored)) => {
+            crate::daemon::replacement_owner(socket, &proof)
+                .map_err(|error| format!("cannot establish upgraded daemon ownership: {error}"))?;
+            return Ok(RecoveryPlan::Attach {
+                completed: !restored.session.continuity.can_resume_live(&proof),
+                session: Box::new(restored.session.clone()),
+                host: proof,
+            });
+        }
+        None => {}
+    }
+    let original = terminals.iter().find(|terminal| {
+        terminal.session.id == session.id && terminal.session.launch == session.launch
+    });
+    // An earlier recovery may already have replaced this terminal in the
+    // same daemon. Discover that authenticated live descendant before offering
+    // replay of the completed original; replay would duplicate its process.
+    if proof == expected {
+        let terminal = original.ok_or(
+            "the original daemon is live but no matching terminal exists; relaunch is unsafe",
+        )?;
+        if !matches!(
+            terminal.session.continuity,
+            crate::model::TerminalContinuity::RelaunchAvailable { .. }
+        ) {
+            return Err(
+                "the original terminal's exit is not established; preserving its identity".into(),
+            );
+        }
+        if !explicit_retry {
+            return Err(
+                "the terminal exited while disconnected; use Retry to launch it again".into(),
+            );
+        }
+    }
+    let owner = crate::daemon::replacement_owner(socket, &proof)
+        .map_err(|error| format!("cannot establish replacement daemon ownership: {error}"))?;
+    // Explicit replay changes only the recipe policy, never the ownership evidence.
+    let plan = crate::upgrade::recovery_plan(session);
+    let planned_recipe = plan
+        .as_ref()
+        .map_or_else(|_| session.launch.clone(), |(recipe, _)| recipe.clone());
+    // A lost Spawn reply is not evidence that Spawn failed. Use one stable
+    // candidate per source/daemon and discover it before authorizing a replay.
+    let mut replacement_id = recovery_terminal_id(session.id, &proof);
+    while let Some(candidate) = terminals
+        .iter()
+        .find(|terminal| terminal.session.id == replacement_id)
+    {
+        if candidate.session.launch != planned_recipe {
+            return Err(
+                "the pending recovery identity belongs to a different command; preserving it"
+                    .into(),
+            );
+        }
+        if candidate.session.continuity.can_resume_live(&proof) {
+            return Ok(RecoveryPlan::Attach {
+                completed: false,
+                session: Box::new(candidate.session.clone()),
+                host: proof,
+            });
+        }
+        if !explicit_retry
+            || !matches!(
+                candidate.session.continuity,
+                crate::model::TerminalContinuity::RelaunchAvailable { .. }
+            )
+        {
+            return Err("the recovered command already ran or its state is uncertain; use Retry only after checking its result".into());
+        }
+        replacement_id = recovery_terminal_id(replacement_id, &proof);
+    }
+    if conversation_hosted_elsewhere(session, &proof, &terminals) {
+        return Err(CONVERSATION_HELD.into());
+    }
+    // A holder doesn't carry the terminal's markers, so the scan below can't see
+    // one. Only a terminal the daemon saw exit keeps a holder with nothing running
+    // in it, there to keep the output. A terminal handed over lists without an
+    // exit and may still be running. A native provider can outlive its terminal.
+    use crate::daemon::holder_registry::Kind;
+    for terminal in [session.id, replacement_id] {
+        let exited = terminals.iter().any(|listed| {
+            listed.session.id == terminal
+                && matches!(
+                    listed.session.continuity,
+                    crate::model::TerminalContinuity::RelaunchAvailable {
+                        last_exit: Some(_),
+                        ..
+                    }
+                )
+        });
+        for kind in [Kind::Terminal, Kind::Native] {
+            if exited && kind == Kind::Terminal {
+                continue;
+            }
+            if let Some(pid) = holder(terminal, kind).map_err(|error| {
+                tracing::warn!(%error, %terminal, "could not read the holder record for Retry");
+                unfinished_check_refusal()
+            })? {
+                return Err(format!(
+                    "This terminal may still be running in process {pid}, which the daemon isn't showing, {NOTHING_STARTED}: a second copy would run beside it. If you no longer need what it was running, stop that process, then use Retry or Close again. Otherwise leave the pane in place."
+                ));
+            }
+        }
+    }
+    if let Some(survivor) = crate::upgrade::surviving_process(session, owner, proc_root, &[])
+        .map_err(|error| {
+            tracing::warn!(%error, terminal = %session.id, "could not finish the process check for Retry");
+            match error {
+                ScanError::Unreadable(processes) => unreadable_retry_refusal(&processes),
+                ScanError::Incomplete(_) => unfinished_check_refusal(),
+            }
+        })?
+    {
+        return Err(survivor_refusal(
+            &survivor,
+            NOTHING_STARTED,
+            "use Retry or Close again",
+        ));
+    }
+    // Recheck the lease after process inspection. If discovery raced replacement,
+    // do not authorize a launch against either incarnation.
+    if crate::daemon::replacement_owner(socket, &proof)
+        .map_err(|error| format!("daemon ownership changed during recovery: {error}"))?
+        != owner
+    {
+        return Err("daemon ownership changed during recovery".into());
+    }
+    let (recipe, kind) = match plan {
+        Ok((recipe, kind)) => (recipe, kind.label()),
+        Err(_) if explicit_retry => {
+            if session.resume_hint.as_deref().is_some_and(|hint| {
+                reopens_unconfirmed_conversation(hint, &session.launch)
+            }) {
+                return Err(RETRY_UNAVAILABLE.into());
+            }
+            (session.launch.clone(), "explicit replay")
+        }
+        Err(error) => return Err(error),
+    };
+    tracing::info!(
+        terminal = %session.id,
+        replacement = %replacement_id,
+        program = %recipe.program,
+        cwd = %recipe.working_directory.display(),
+        recovery = kind,
+        "relaunching a terminal whose daemon is gone"
+    );
+    Ok(RecoveryPlan::Relaunch {
+        id: replacement_id,
+        recipe,
+        host: proof,
+    })
+}
+
+/// Build a new session from the authorized replay, keeping the original's
+/// lineage but carrying none of its retired worker's custody.
+pub fn replacement_session(
+    source: &TerminalSession,
+    id: TerminalId,
+    recipe: LaunchRecipe,
+    transcript_path: Option<PathBuf>,
+) -> TerminalSession {
+    TerminalSession {
+        id,
+        owned_codex_listener: None,
+        recovery_origin: Some(source.recovery_origin.unwrap_or(source.id)),
+        predecessor: Some(source.id),
+        launch: recipe.clone(),
+        transcript_path,
+        resume_hint: source.agent_resume_recipe().and_then(|_| source.resume_hint.clone()),
+        continuity: TerminalContinuity::RelaunchAvailable {
+            recipe,
+            last_exit: None,
+        },
+    }
+}

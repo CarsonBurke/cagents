@@ -33,6 +33,7 @@ use super::{
 pub(super) mod older_clients;
 use older_clients::{is_cli_peer, older_client};
 
+mod terminal_recovery;
 mod project_sessions;
 #[cfg(any(test, feature = "development"))]
 mod reply_fixture;
@@ -539,7 +540,7 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
                 ..
             }
         );
-        let hold = matches!(request, ClientRequest::Attach { .. }).then(|| delivery.replay_hold());
+        let hold = matches!(request, ClientRequest::Attach { .. } | ClientRequest::AttachRecovered { .. }).then(|| delivery.replay_hold());
         // Register even before ordinary exit starts: its writer can enter
         // after process_request releases control, before this reply is queued.
         // Retrying shutdown can also let the worker finish before the stop reply.
@@ -748,6 +749,7 @@ fn ensure_request_open(host: &SharedHost, request: &ClientRequest) -> Result<(),
     if matches!(
         request,
         ClientRequest::Attach { .. }
+            | ClientRequest::AttachRecovered { .. }
             | ClientRequest::Detach { .. }
             | ClientRequest::Snapshot { .. }
             | ClientRequest::TerminalAcknowledge { .. }
@@ -1624,7 +1626,10 @@ fn process_wire_request(
     // connection's thread with nothing held, and each read it makes is
     // admitted on its own.
     if let ClientRequest::DeviceOperation {
-        operation: crate::device_service::Operation::CloseTerminalProof(proof),
+        operation: operation @ (
+            crate::device_service::Operation::CloseTerminalProof(_)
+            | crate::device_service::Operation::RecoverTerminal(_)
+        ),
     } = &request
     {
         {
@@ -1636,7 +1641,15 @@ fn process_wire_request(
         if stream.is_some_and(|stream| request_abandoned(stream, true)) {
             return Err(WireFailure::Abandoned);
         }
-        let reply = close_terminal_proof(host, (**proof).clone())?;
+        let reply = match operation {
+            crate::device_service::Operation::CloseTerminalProof(proof) => {
+                close_terminal_proof(host, (**proof).clone())?
+            }
+            crate::device_service::Operation::RecoverTerminal(recovery) => {
+                terminal_recovery::answer(host, client_id, recovery, stream)?
+            }
+            _ => unreachable!("only admitted terminal proof requests run outside the control gate"),
+        };
         if stream.is_some_and(|stream| request_abandoned(stream, true)) {
             return Err(WireFailure::Abandoned);
         }
@@ -3138,33 +3151,11 @@ fn process_admitted_request(
             });
             Ok((ServerResponse::Spawned { terminal }, extras, false))
         }
-        ClientRequest::Attach {
-            terminal_id,
-            after_generation,
-            after_event_sequence,
-        } => {
-            let (terminal, events, worker) = {
-                let mut state = host.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                let terminal = attach_for_replay(&mut state, client_id, terminal_id)?;
-                let terminal =
-                    DescriptorProjection::new(terminal, &state.terminals[&terminal_id].handle);
-                state.resume_presentation(client_id, terminal_id, after_generation);
-                let events = state.replay_events(terminal_id, after_event_sequence)?;
-                let worker = state.worker_marker(terminal_id)?;
-                (terminal, events, worker)
-            };
-            let snapshot =
-                super::state::client_snapshot(host, client_id, terminal_id, after_generation)?;
-            let terminal = terminal.resolve_transcript();
-            let mut extras = replay_messages(
-                terminal_id,
-                events,
-                snapshot,
-                terminal.generation,
-                terminal.event_sequence,
-            );
-            extras.insert(0, worker);
-            Ok((ServerResponse::Attached { terminal }, extras, false))
+        ClientRequest::Attach { terminal_id, after_generation, after_event_sequence } => {
+            attach_terminal_for_replay(host, client_id, terminal_id, after_generation, after_event_sequence, None)
+        }
+        ClientRequest::AttachRecovered { terminal_id, worker, after_generation, after_event_sequence } => {
+            attach_terminal_for_replay(host, client_id, terminal_id, after_generation, after_event_sequence, Some(worker))
         }
         ClientRequest::Detach { terminal_id } => {
             host.lock()
@@ -3896,6 +3887,53 @@ fn replay_messages(
         event_sequence,
     });
     messages
+}
+
+fn attach_terminal_for_replay(
+    host: &SharedHost,
+    client_id: ClientId,
+    terminal_id: crate::model::TerminalId,
+    after_generation: u64,
+    after_event_sequence: u64,
+    expected_worker: Option<uuid::Uuid>,
+) -> Result<RequestOutcome, ProtocolError> {
+    let (terminal, events, worker) = {
+        let mut state = host.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(instance) = expected_worker
+            && !state.current_metadata_worker(
+                terminal_id,
+                &crate::workspace_model::views::TerminalRemovalBasis::Worker {
+                    owner: state.proof().clone(),
+                    instance,
+                },
+            )
+        {
+            return Err(ProtocolError::new(
+                ProtocolErrorCode::ProofMismatch,
+                "The device no longer hosts the recovered terminal worker",
+                false,
+            ));
+        }
+        let terminal = attach_for_replay(&mut state, client_id, terminal_id)?;
+        let terminal =
+            DescriptorProjection::new(terminal, &state.terminals[&terminal_id].handle);
+        state.resume_presentation(client_id, terminal_id, after_generation);
+        let events = state.replay_events(terminal_id, after_event_sequence)?;
+        let worker = state.worker_marker(terminal_id)?;
+        (terminal, events, worker)
+    };
+    let snapshot =
+        super::state::client_snapshot(host, client_id, terminal_id, after_generation)?;
+    let terminal = terminal.resolve_transcript();
+    let mut extras = replay_messages(
+        terminal_id,
+        events,
+        snapshot,
+        terminal.generation,
+        terminal.event_sequence,
+    );
+    extras.insert(0, worker);
+    Ok((ServerResponse::Attached { terminal }, extras, false))
 }
 
 fn current_proof(host: &SharedHost) -> HostSessionProof {

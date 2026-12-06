@@ -1202,6 +1202,13 @@ pub enum ClientRequest {
         source: crate::chat::Session,
         with_queue: bool,
     },
+    /// Attach to the exact worker selected by the device's recovery.
+    AttachRecovered {
+        terminal_id: TerminalId,
+        worker: uuid::Uuid,
+        after_generation: u64,
+        after_event_sequence: u64,
+    },
 }
 
 /// Read-only invalidations for the SSH bridge and the desktop's phone control. They do not confer window
