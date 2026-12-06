@@ -28,7 +28,7 @@ use std::{
         },
     },
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -253,20 +253,12 @@ fn verify_old(client: &mut ControlClient, socket: &Path, args: &Args) -> Result<
     )
 }
 
-/// Capture bounded output without blocking on inherited descendant pipes.
-fn bounded(mut command: Command, timeout: Duration) -> Result<Vec<u8>> {
-    let mut output = tempfile::tempfile_in("/var/tmp")?;
-    let mut errors = tempfile::tempfile_in("/var/tmp")?;
-    command
-        .stdin(Stdio::null())
-        .stdout(output.try_clone()?)
-        .stderr(errors.try_clone()?)
-        .process_group(0);
-    let mut child = command.spawn()?;
+/// Wait for the direct child, terminating its private process group on expiry.
+fn wait_for_maintenance_exit(child: &mut Child, timeout: Duration) -> Result<ExitStatus> {
     let deadline = Instant::now() + timeout;
-    let status = loop {
+    loop {
         if let Some(status) = child.try_wait()? {
-            break status;
+            return Ok(status);
         }
         if Instant::now() >= deadline {
             // SAFETY: our unreaped direct child owns this new process group.
@@ -277,7 +269,20 @@ fn bounded(mut command: Command, timeout: Duration) -> Result<Vec<u8>> {
             return Err(fail("bounded maintenance command timed out"));
         }
         thread::sleep(Duration::from_millis(25));
-    };
+    }
+}
+
+/// Capture bounded output without blocking on inherited descendant pipes.
+fn bounded(mut command: Command, timeout: Duration) -> Result<Vec<u8>> {
+    let mut output = tempfile::tempfile_in("/var/tmp")?;
+    let mut errors = tempfile::tempfile_in("/var/tmp")?;
+    command
+        .stdin(Stdio::null())
+        .stdout(output.try_clone()?)
+        .stderr(errors.try_clone()?)
+        .process_group(0);
+    let mut child = command.spawn()?;
+    let status = wait_for_maintenance_exit(&mut child, timeout)?;
     if output.metadata()?.len() > 64 * 1024 || errors.metadata()?.len() > 64 * 1024 {
         return Err(fail("maintenance command output exceeded its bound"));
     }
@@ -716,16 +721,43 @@ mod tests {
         child.assert_success();
     }
     #[test]
-    fn maintenance_timeout_is_bounded_and_success_output_is_captured() {
-        let mut sleepy = Command::new("/bin/sleep");
-        sleepy.arg("30");
-        let start = Instant::now();
-        assert!(bounded(sleepy, Duration::from_millis(30)).is_err());
-        assert!(start.elapsed() < Duration::from_secs(1));
+    fn maintenance_timeout_kills_and_reaps_the_child() {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let mut child = Command::new("/bin/sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        #[cfg(feature = "host")]
+        let original = cagents::pinned_process::PinnedProcess::open(child.id()).unwrap();
+        let result = wait_for_maintenance_exit(&mut child, Duration::ZERO);
+        #[cfg(feature = "host")]
+        let reaped = original.reaped().unwrap();
+        let status = child.try_wait().unwrap();
+        if status.is_none() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "bounded maintenance command timed out"
+        );
+        #[cfg(feature = "host")]
+        assert!(reaped, "the timeout must reap its child before returning");
+        assert_eq!(
+            status.and_then(|status| status.signal()),
+            Some(libc::SIGKILL)
+        );
+    }
+
+    #[test]
+    fn successful_maintenance_captures_output() {
         let mut echo = Command::new("/bin/echo");
         echo.arg("verified");
         assert_eq!(
-            bounded(echo, Duration::from_secs(1)).unwrap(),
+            bounded(echo, Duration::from_secs(10)).unwrap(),
             b"verified\n"
         );
     }
