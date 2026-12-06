@@ -494,7 +494,12 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// reply, which carry a file on the device to a device window that opens it in
 /// its own computer's app. A window asks an older device nothing, and says to
 /// update it.
-pub const PROTOCOL_VERSION: u16 = 281;
+///
+/// Version 282 appends `Member::request`, a line saying what a waiting native
+/// chat's first pending request asks, which a phone's Attention list shows.
+/// Every reply carrying a `Member` is already refused to the candidate line's
+/// CLI, so no older client decodes it.
+pub const PROTOCOL_VERSION: u16 = 282;
 pub const FILE_DOWNLOAD_PROTOCOL: u16 = 281;
 pub const CANDIDATES_PROTOCOL: u16 = 272;
 /// The first protocol whose daemon moves a pane to another project's channel,
