@@ -12,7 +12,7 @@ pub(super) struct State {
     /// The last pull request the device was asked to create, for tests to
     /// see what was asked.
     #[cfg(test)]
-    created: Option<RepositoryRequest>,
+    pub(super) created: Option<RepositoryRequest>,
 }
 
 #[derive(Default)]
@@ -321,7 +321,7 @@ impl Cagents {
     /// What a device window's Create pull request asks the device: to
     /// create `request` in the dialog's checkout, or its project's main one.
     pub(super) fn device_pull_request(
-        &mut self,
+        &self,
         project_id: ProjectId,
         worktree: Option<&Path>,
         request: &crate::github::CreatePullRequestRequest,
@@ -330,10 +330,6 @@ impl Cagents {
             worktree: self.device_pull_request_worktree(project_id, worktree)?,
             request: request.clone(),
         };
-        #[cfg(test)]
-        {
-            self.device_github.created = Some(request.clone());
-        }
         Ok(request)
     }
 

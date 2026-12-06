@@ -7881,7 +7881,13 @@ impl Cagents {
         let device_request = if remote {
             match self.device_pull_request(dialog.project_id, dialog.worktree.as_deref(), &request)
             {
-                Ok(device_request) => Some(device_request),
+                Ok(device_request) => {
+                    #[cfg(test)]
+                    {
+                        self.device_github.created = Some(device_request.clone());
+                    }
+                    Some(device_request)
+                }
                 Err(reason) => {
                     self.status = Some(TransientNotice::error(reason.to_owned()));
                     self.pull_request_dialog = Some(dialog);
