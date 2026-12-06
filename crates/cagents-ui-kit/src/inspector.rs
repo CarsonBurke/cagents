@@ -720,67 +720,11 @@ fn says_no_problems(lsp: &LspInspectorContext) -> bool {
         && !matches!(lsp.notice, Some(LspNotice::Progress(_)))
 }
 
-/// The height the Problems body takes when it holds only status lines, in an
-/// inspector `width` wide; `None` when it lists diagnostics and takes a
-/// share of the panel to scroll in.
-///
-/// Unfolded details are estimated rather than measured, so unfolding a line
-/// grows the section by about what it reveals instead of flipping it to a
-/// share of the panel; the shell caps the result and the body scrolls past
-/// it.
-pub fn problems_status_height(card: CardId, lsp: &LspInspectorContext, width: f32) -> Option<f32> {
-    if !lsp.attachment.results.diagnostics.is_empty() {
-        return None;
-    }
-    let lines = status_lines(card, lsp);
-    let rows = lines.len() + usize::from(says_no_problems(lsp));
-    let details: f32 = if lsp.details_open {
-        lines
-            .iter()
-            .filter(|line| line.unfolds())
-            .map(|line| details_height(line, width))
-            .sum()
-    } else {
-        0.0
-    };
-    Some(rows as f32 * design::DENSE_ROW_HEIGHT + details + 2.0 * space::XS)
-}
-
-/// About how tall `line`'s unfolded details stand in an inspector `width`
-/// wide: each paragraph's caption lines at an average glyph width, the gaps
-/// between them, and the space beneath.
-fn details_height(line: &StatusLine, width: f32) -> f32 {
-    /// A caption glyph's average advance, proportional or monospace.
-    const GLYPH_WIDTH: f32 = 0.55 * design::TEXT_CAPTION;
-    let columns = ((width - 2.0 * space::M - SUMMARY_INSET) / GLYPH_WIDTH)
-        .floor()
-        .max(1.0) as usize;
-    let wrapped = |text: &str| text.chars().count().div_ceil(columns).max(1);
-    let mut paragraphs = Vec::with_capacity(2);
-    if !line.detail.is_empty() {
-        paragraphs.push(wrapped(&plain(&line.detail)));
-    }
-    if let Some(output) = &line.output {
-        paragraphs.push(
-            output
-                .iter()
-                .map(|text| wrapped(text))
-                .sum::<usize>()
-                .max(1),
-        );
-    }
-    let lines: usize = paragraphs.iter().sum();
-    lines as f32 * design::LINE_CAPTION
-        + paragraphs.len().saturating_sub(1) as f32 * space::XS
-        + space::XS
-}
-
 /// The focused editor's diagnostics in file order, after a line for each
 /// thing standing between the user and them: a server that is missing,
 /// stopped or starting, and a failed request.
 pub fn problems_view(card: CardId, lsp: &LspInspectorContext) -> Element<'static, InspectorAction> {
-    // The status lines sit flush, one row each, so a section holding only
-    // them is exactly as tall as `problems_status_height` says.
+    // The status lines sit flush, one row each.
     let mut status: Vec<Element<'static, InspectorAction>> = status_lines(card, lsp)
         .into_iter()
         .map(|line| status_line_view(card, line, lsp.details_open))
@@ -815,7 +759,7 @@ pub fn problems_view(card: CardId, lsp: &LspInspectorContext) -> Element<'static
     if let Some(section) = diagnostics_section(card, &lsp.attachment.results.diagnostics) {
         rows.extend(section.facts.into_iter().map(fact_element));
     }
-    section_scroll(rows)
+    section_rows(rows)
 }
 
 impl Run {
@@ -1062,7 +1006,7 @@ pub fn locations_view(
     kind: LocationKind,
     locations: &[LspLocation],
 ) -> Element<'static, InspectorAction> {
-    section_scroll(
+    section_rows(
         locations_section(card, kind, locations)
             .facts
             .into_iter()
@@ -1071,29 +1015,17 @@ pub fn locations_view(
     )
 }
 
-/// A section's rows, scrolling between its header and the rule below it.
-/// What passes either edge fades into the inspector.
-fn section_scroll(
-    rows: Vec<Element<'static, InspectorAction>>,
-) -> Element<'static, InspectorAction> {
-    let scroll = widget::scrollable(
-        widget::container(
-            widget::column::with_children(rows)
-                .spacing(space::S)
-                .width(Length::Fill),
-        )
-        .padding(crate::design::with_vertical_rail(
-            cosmic::iced::Padding::from([space::XS, space::M]),
-        ))
-        .width(Length::Fill),
+/// A section's rows at their own height: the inspector card scrolls them
+/// with every other section.
+fn section_rows(rows: Vec<Element<'static, InspectorAction>>) -> Element<'static, InspectorAction> {
+    widget::container(
+        widget::column::with_children(rows)
+            .spacing(space::S)
+            .width(Length::Fill),
     )
-    .direction(cosmic::iced::widget::scrollable::Direction::Vertical(
-        crate::design::scrollbar(),
-    ))
-    .class(cosmic::style::iced::Scrollable::Minimal)
+    .padding(cosmic::iced::Padding::from([space::XS, space::M]))
     .width(Length::Fill)
-    .height(Length::Fill);
-    crate::interaction::overflow_fade_y(scroll, crate::design::base)
+    .into()
 }
 
 fn diagnostics_section(card: CardId, diagnostics: &[LspDiagnostic]) -> Option<Section> {
@@ -1766,35 +1698,6 @@ mod tests {
             program: "zls".into(),
         });
         assert_eq!(status_lines(card, &custom)[0].summary, "zls not found");
-    }
-
-    #[test]
-    fn a_status_only_section_is_as_tall_as_its_lines_and_what_they_unfold() {
-        const WIDTH: f32 = 360.0;
-        let card = CardId::new();
-        let mut lsp = typescript_missing();
-        let one_line = design::DENSE_ROW_HEIGHT + 2.0 * space::XS;
-        assert_eq!(problems_status_height(card, &lsp, WIDTH), Some(one_line));
-        // A failed request under it is a second line, not a second section.
-        lsp.notice = Some(LspNotice::Failure("hover request failed".into()));
-        let two_lines = one_line + design::DENSE_ROW_HEIGHT;
-        assert_eq!(problems_status_height(card, &lsp, WIDTH), Some(two_lines));
-        // Unfolding grows the section by about what it reveals, rather than
-        // flipping it to a share of the panel that moves everything above.
-        lsp.details_open = true;
-        let open = problems_status_height(card, &lsp, WIDTH).expect("still fitted");
-        assert!(
-            open > two_lines + 2.0 * design::LINE_CAPTION
-                && open < two_lines + 8.0 * design::LINE_CAPTION,
-            "{open}"
-        );
-        // A narrower inspector wraps the same words onto more lines.
-        assert!(problems_status_height(card, &lsp, 240.0).unwrap() > open);
-        // Diagnostics scroll in a share of the panel.
-        lsp.details_open = false;
-        lsp.attachment.results.diagnostics = vec![diagnostic(0, LspSeverity::Error, "e")];
-        assert_eq!(problems_status_height(card, &lsp, WIDTH), None);
-        let _view = problems_view(card, &lsp);
     }
 
     #[test]

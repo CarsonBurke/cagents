@@ -43,7 +43,7 @@ impl Scale {
 /// The label is its tooltip, and its title is its accessible name. The native button
 /// underneath keeps keyboard focus, accessibility and the enabled cursor.
 pub struct IconButton<'a, Message> {
-    icon: widget::icon::Handle,
+    glyph: Glyph,
     label: TipBody<'a>,
     scale: Scale,
     selected: bool,
@@ -53,13 +53,36 @@ pub struct IconButton<'a, Message> {
     id: Option<widget::Id>,
 }
 
+/// What an icon target draws.
+enum Glyph {
+    Icon(widget::icon::Handle),
+    /// An [`activity_spinner`](super::activity_spinner) in this tone, for
+    /// work under way.
+    Activity(fn(&cosmic::Theme) -> iced::Color),
+}
+
 pub fn icon_button<'a, Message>(
     icon: impl Into<widget::icon::Handle>,
     label: impl Into<TipBody<'a>>,
 ) -> IconButton<'a, Message> {
+    control(Glyph::Icon(icon.into()), label.into())
+}
+
+/// An icon target whose glyph is an activity spinner in `tone`, for a control
+/// that stands for work still under way. The spinner keeps its own clock, so
+/// the control asks nothing of the application while it turns. Without a
+/// press message it dims as a disabled icon does.
+pub fn activity_button<'a, Message>(
+    tone: fn(&cosmic::Theme) -> iced::Color,
+    label: impl Into<TipBody<'a>>,
+) -> IconButton<'a, Message> {
+    control(Glyph::Activity(tone), label.into())
+}
+
+fn control<'a, Message>(glyph: Glyph, label: TipBody<'a>) -> IconButton<'a, Message> {
     IconButton {
-        icon: icon.into(),
-        label: label.into(),
+        glyph,
+        label,
         scale: Scale::default(),
         selected: false,
         focus_stop: false,
@@ -139,7 +162,7 @@ impl<'a, Message> IconButton<'a, Message> {
 impl<'a, Message: Clone + 'a> From<IconButton<'a, Message>> for Element<'a, Message> {
     fn from(control: IconButton<'a, Message>) -> Self {
         let IconButton {
-            icon,
+            glyph,
             label,
             scale,
             selected,
@@ -150,7 +173,16 @@ impl<'a, Message: Clone + 'a> From<IconButton<'a, Message>> for Element<'a, Mess
         } = control;
         let enabled = on_press.is_some();
         let selected = selected && enabled;
-        let content = widget::container(widget::icon(icon).size(scale.glyph()))
+        let glyph: Element<'a, Message> = match glyph {
+            Glyph::Icon(icon) => widget::icon(icon).size(scale.glyph()).into(),
+            // The spinner draws its own colour, so it takes the disabled
+            // glyph's dimming here rather than from the button's style.
+            Glyph::Activity(tone) => super::activity_spinner(
+                f32::from(scale.glyph()),
+                if enabled { tone } else { disabled_icon_color },
+            ),
+        };
+        let content = widget::container(glyph)
             .class(design::transparent())
             .center(Length::Fill);
         let mut button = widget::button::custom(content)

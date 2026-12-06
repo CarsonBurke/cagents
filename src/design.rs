@@ -272,7 +272,7 @@ pub const ELEVATION: iced::Shadow = iced::Shadow {
 ///
 /// `Container::Primary` rounds all four corners for a card floating in a
 /// layout. A navigation pane runs the full height of the window and meets its
-/// neighbour at a rule, so a rounded corner there only notches the frame:
+/// neighbour at an edge, so a rounded corner there only notches the frame:
 /// against the content beside it and the status bar beneath it. Only the
 /// top-left corner is the window's own, so it alone follows the window: round
 /// as libcosmic rounds a floating window, square when the window is
@@ -291,21 +291,48 @@ pub fn docked_primary(window_rounded: bool) -> cosmic::theme::Container<'static>
     })
 }
 
-/// A pane docked against the window's trailing side, such as an inspector,
-/// on the same Primary layer as the navigation pane: the window reads as
-/// navigation, content and inspector by fill alone, without a rule.
+/// A docked pane's content on its Primary fill, as [`docked_primary`] draws
+/// it: the navigation pane at the window's leading edge and an inspector at
+/// its trailing side. The window reads as navigation, content and inspector
+/// by fill alone.
 ///
-/// Unlike [`docked_primary`], it also draws its content on that layer, so
-/// every color mixed from [`base`], such as a hover, a selection, a
-/// hairline or an overflow fade, is mixed from the Primary fill it sits on
-/// rather than from the window's. Its corners are square: none of them is
-/// the window's own.
+/// It also draws its content on that layer, so every color mixed from
+/// [`base`], such as a hover, a selection, a hairline or an overflow fade, is
+/// mixed from the Primary fill it sits on rather than from the window's, and
+/// a selected row looks the same on either side of the window.
+/// `window_rounded` rounds the top-left corner, which only the navigation
+/// pane's is the window's own.
 pub fn docked_primary_layer<'a, Message: 'static>(
+    content: impl Into<cosmic::Element<'a, Message>>,
+    window_rounded: bool,
+) -> cosmic::widget::LayerContainer<'a, Message, cosmic::Renderer> {
+    cosmic::widget::layer_container(content)
+        .layer(cosmic::cosmic_theme::Layer::Primary)
+        .class(docked_primary(window_rounded))
+}
+
+/// A card that floats on the window beside the content it belongs to, such
+/// as a pane's inspector: COSMIC's Primary layer with the radius and shadow
+/// of an [`elevated`] surface, and no edge, since the fill and the shadow
+/// already set it apart from the window it floats on.
+///
+/// Its content is drawn on the Primary layer, as [`docked_primary_layer`]'s
+/// is, so a hover or a selection inside it is mixed from the card's fill.
+pub fn floating_primary_layer<'a, Message: 'static>(
     content: impl Into<cosmic::Element<'a, Message>>,
 ) -> cosmic::widget::LayerContainer<'a, Message, cosmic::Renderer> {
     cosmic::widget::layer_container(content)
         .layer(cosmic::cosmic_theme::Layer::Primary)
-        .class(docked_primary(false))
+        .class(cosmic::theme::Container::custom(|theme| {
+            widget::container::Style {
+                border: iced::Border {
+                    radius: RADIUS_M.into(),
+                    ..iced::Border::default()
+                },
+                shadow: ELEVATION,
+                ..cosmic::theme::Container::primary(theme.cosmic(), theme.transparent)
+            }
+        }))
 }
 
 /// The radius libcosmic gives a floating window's corners
@@ -347,6 +374,12 @@ pub fn button_style() -> widget::button::Style {
 
 pub fn horizontal_rule<'a, Message: 'a>() -> cosmic::Element<'a, Message> {
     crate::separator::horizontal()
+}
+
+/// A [`horizontal_rule`] in the window's tone, continuing the window's rule
+/// across a pane on another layer.
+pub fn window_horizontal_rule<'a, Message: 'a>() -> cosmic::Element<'a, Message> {
+    crate::separator::window_horizontal()
 }
 
 pub fn vertical_rule<'a, Message: 'a>() -> cosmic::Element<'a, Message> {

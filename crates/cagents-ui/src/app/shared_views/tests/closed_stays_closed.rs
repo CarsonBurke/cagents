@@ -95,7 +95,11 @@ fn a_legacy_seed_closes_the_explicit_tombstone_and_keeps_the_snapshot_omission()
 /// it: what storage holds for it is no longer the identity the window
 /// offers. A window barrier now fails; only that chat's own save is refused.
 fn refuse_another_chat(app: &mut Cagents) -> CardId {
-    drop(app.add_default_pane(PathBuf::from("/repo"), settings::DefaultPane::NativeChat));
+    drop(app.add_default_pane(
+        PathBuf::from("/repo"),
+        settings::DefaultPane::NativeChat,
+        TerminalStartIntent::Background,
+    ));
     let other = app.workspace.focused().expect("another chat opens");
     let Some(CardRuntime::Chat(runtime)) = app.cards.get(&other) else {
         panic!("native draft")
@@ -310,7 +314,11 @@ fn a_draft_closed_during_daemon_trouble_stays_closed_and_new_chats_start() {
         // A new chat's first message is saved, so it starts, even while
         // storage refuses some other pane.
         let other = refuse_another_chat(&mut app);
-        drop(app.add_default_pane(PathBuf::from("/repo"), settings::DefaultPane::NativeChat));
+        drop(app.add_default_pane(
+            PathBuf::from("/repo"),
+            settings::DefaultPane::NativeChat,
+            TerminalStartIntent::Background,
+        ));
         let fresh = app.workspace.focused().expect("a new chat opens");
         assert_ne!(fresh, card);
         assert_ne!(fresh, other);
@@ -390,7 +398,11 @@ fn a_closed_card_back_in_memory_blocks_neither_an_update_nor_a_new_chat() {
     );
 
     let other = refuse_another_chat(&mut app);
-    drop(app.add_default_pane(PathBuf::from("/repo"), settings::DefaultPane::NativeChat));
+    drop(app.add_default_pane(
+        PathBuf::from("/repo"),
+        settings::DefaultPane::NativeChat,
+        TerminalStartIntent::Background,
+    ));
     let fresh = app
         .workspace
         .order()

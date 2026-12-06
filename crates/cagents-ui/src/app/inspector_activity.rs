@@ -1,81 +1,19 @@
-//! The top of a chat's or terminal's inspector: what its agent is doing and
-//! where it works. A chat's subagents are not listed here: the strip of
-//! agent tabs above its composer lists each one and opens its chooser. While
-//! they alone are at work, the block says so rather than Ready, as the chat's
-//! tab, sidebar row and Work card still spin.
-//!
-//! The block has the same rows whatever its pane reports, so a status that
-//! arrives, changes or has nothing to say yet never moves the sections
-//! beneath it.
+//! What a chat's or terminal's agent is doing, which its collapsed inspector
+//! rail shows, and where the pane works, which the inspector's quick actions
+//! name. A chat's subagents are not counted here: the strip of agent tabs
+//! above its composer lists each one and opens its chooser. While they alone
+//! are at work, the status says so rather than Ready, as the chat's tab,
+//! sidebar row and Work card still spin.
 
 use super::*;
 
-/// The block: its pane's status and place. It is as tall as a pane header,
-/// so it sits level with the header of the pane beside it.
-const HEIGHT: f32 = design::HEADER_CONTENT_HEIGHT;
-
-/// What the block, and the rail an inspector collapses to, say the pane's
-/// agent is doing.
+/// What the rail an inspector collapses to says the pane's agent is doing.
 pub(super) struct Status {
     pub(super) glyph: Icon,
     pub(super) label: String,
 }
 
 impl Cagents {
-    /// `card`'s activity block, which ends its row with the inspector's
-    /// toggle it is given, and its height; none for a pane with no agent to
-    /// describe, or while the settings leave it out.
-    pub(super) fn inspector_activity<'a>(
-        &'a self,
-        card: CardId,
-    ) -> Option<impl FnOnce(Element<'a, Message>) -> (Element<'a, Message>, f32) + 'a> {
-        if !self.settings.inspector_show_activity {
-            return None;
-        }
-        let state = self.card_state(card)?;
-        let status = self.activity_status(card, state)?;
-        let place = self.pane_place(state);
-        let mark = status_mark(status.glyph);
-        let caption = crate::ui_controls::FadeText::caption(place.label)
-            .class(cosmic::theme::Text::Custom(design::muted_text));
-        let caption: Element<'a, Message> = if place.path.is_empty() {
-            caption.into()
-        } else {
-            crate::interaction::tooltip(caption, place.path)
-        };
-        let text = widget::column::with_children(vec![
-            crate::ui_controls::fade_text(status.label).into(),
-            caption,
-        ])
-        .width(Length::Fill);
-        Some(move |toggle: Element<'a, Message>| {
-            // The mark sits in the list's icon column and the text on its label
-            // column. The toggle ends the row at the gutter, where a section
-            // header puts it, so it stays put whichever section leads.
-            let row = widget::row::with_children(vec![
-                widget::container(mark)
-                    .center_x(Length::Fixed(design::list::ICON))
-                    .center_y(Length::Fill)
-                    .into(),
-                widget::container(text)
-                    .width(Length::Fill)
-                    .center_y(Length::Fill)
-                    .into(),
-                widget::container(toggle).center_y(Length::Fill).into(),
-            ])
-            .spacing(design::list::GAP)
-            .height(Length::Fill);
-            let block = widget::container(row)
-                .padding(
-                    Padding::from([0.0, design::list::GUTTER])
-                        .left(design::list::GUTTER + design::list::INSET),
-                )
-                .width(Length::Fill)
-                .height(Length::Fixed(HEIGHT));
-            (block.into(), HEIGHT)
-        })
-    }
-
     /// What `card`'s agent is doing, as its chat or terminal reports it;
     /// none for a pane with no agent to describe. It reads only what the
     /// pane already holds, so drawing it on every frame costs nothing more.
@@ -146,15 +84,16 @@ impl Cagents {
     }
 
     /// Where `card` works: its branch and project, as Projects lists them,
-    /// else its folder, with the full path for the tooltip.
-    fn pane_place(&self, card: &CardState) -> Place {
-        let Some(directory) = super::worktree_ui::card_directory(card) else {
+    /// else its folder, with the full path, home as `~`, which its quick
+    /// actions name in their tooltips.
+    pub(super) fn pane_place(&self, card: CardId) -> Place {
+        let Some(directory) = self.quick_action_directory(card) else {
             return Place {
                 label: "No folder".to_owned(),
                 path: String::new(),
             };
         };
-        let path = directory.display().to_string();
+        let path = display_path(directory).into_owned();
         let folder = || {
             directory
                 .file_name()
@@ -178,9 +117,9 @@ impl Cagents {
     }
 }
 
-struct Place {
-    label: String,
-    path: String,
+pub(super) struct Place {
+    pub(super) label: String,
+    pub(super) path: String,
 }
 
 /// The project, and the branch when it is one of its worktrees, of each
@@ -274,7 +213,7 @@ mod tests {
             unreachable!("the test app's pane is a terminal")
         };
         session.launch.working_directory = directory.into();
-        app.pane_place(app.card_state(terminal).unwrap()).label
+        app.pane_place(terminal).label
     }
 
     #[test]

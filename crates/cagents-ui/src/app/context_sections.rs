@@ -12,11 +12,11 @@
 //! Which sections are expanded is the window's, so every pane's inspector
 //! folds the same way.
 //!
-//! Expanded sections share the panel's height the way a stack of panes does:
-//! the worktree's tree takes what is left, and the short lists take only the
-//! rows they have. Collapsed sections stack directly beneath the one above
-//! them. Sections are set apart by space rather than rules, as Projects'
-//! are. Nothing loads or polls for a section that is collapsed.
+//! The sections stack in a floating card, each at its content's height, so a
+//! pane with little to show has a short card. Past the height the pane gives
+//! it, the card scrolls as one, beneath its toolbar and above its commit
+//! box. Sections are set apart by space rather than rules, as Projects' are.
+//! Nothing loads or polls for a section that is collapsed.
 
 use super::*;
 use crate::ui_controls::CountTone;
@@ -121,77 +121,11 @@ pub enum Action {
     Show(WorkspaceView),
 }
 
-/// How an expanded section's body takes the panel's height.
-#[derive(Clone, Copy, PartialEq)]
-enum Height {
-    /// A share of the height the other sections leave; the body scrolls.
-    Share,
-    /// Its content's height when the panel has room for it. Where it has
-    /// not, the lists keep at least their `floor`, past which they scroll,
-    /// and the first of them grows into what the others leave.
-    Content { content: f32, floor: f32 },
-    /// Exactly this height, up to [`FIT_SHARE`] of the panel, past which it
-    /// scrolls: a few status lines, which never grow into the room a list
-    /// would.
-    Fit { height: f32 },
-}
-
-/// The most of the panel a [`Height::Fit`] section takes, so unfolded
-/// details leave the lists above them room.
-const FIT_SHARE: f32 = 0.4;
-
-/// The height a [`Height::Fit`] section asking for `height` takes in a
-/// `panel` that tall.
-fn fit_height(height: f32, panel: f32) -> f32 {
-    height.min((FIT_SHARE * panel).max(design::DENSE_ROW_HEIGHT))
-}
-
-/// The rows the Work list keeps however short the panel is. Past them it
-/// scrolls; the half row shows there is more.
-const WORK_ROWS: f32 = 3.5;
-/// The rows the Mentioned list keeps, as [`WORK_ROWS`].
-const MENTIONED_ROWS: f32 = 2.5;
-
-/// The least of the panel the lists leave a section that shares its height,
-/// such as source control, however much they hold.
-const SHARE_ROOM: f32 = 0.4;
-
-/// A section header's height: a dense row and its padding. Every section,
-/// expanded or not, has one.
-const SECTION_HEADER_HEIGHT: f32 = design::DENSE_ROW_HEIGHT + 2.0 * space::XXS;
-
 /// The space between an expanded section and the header after it, in place
 /// of a rule. With the list's own padding above it and the header's below,
 /// it reads as the gap between Projects' groups. Collapsed headers follow
 /// one another without it, as rows of one list.
 const SECTION_GAP: f32 = space::S;
-
-/// The height a short list of two-line rows takes before it scrolls.
-fn list_height(rows: f32) -> f32 {
-    rows * (design::list::TWO_LINE_HEIGHT + space::XXS)
-}
-
-/// The heights of the open lists, in order, given the `room` the headers,
-/// the fitted sections and any shared section leave them. Each list takes
-/// its content's height when they all fit. Otherwise each keeps its floor,
-/// or its content where that is shorter, and the first lists grow into what
-/// is left, so the leading list scrolls least.
-fn list_heights(room: f32, lists: &[(f32, f32)]) -> Vec<f32> {
-    let floors: Vec<f32> = lists
-        .iter()
-        .map(|&(content, floor)| content.min(floor))
-        .collect();
-    let mut spare = (room - floors.iter().sum::<f32>()).max(0.0);
-    lists
-        .iter()
-        .zip(floors)
-        .map(|(&(content, _), floor)| {
-            let grown = (content - floor).min(spare);
-            spare -= grown;
-            floor + grown
-        })
-        .collect()
-}
 
 /// A header's count and the tone of its badge, which says what kind of
 /// count it is.
@@ -200,6 +134,11 @@ type Count = (String, crate::ui_controls::CountTone);
 struct Pane<'a> {
     section: Section,
     title: Cow<'a, str>,
+    /// More about the title, on hover: the branch's upstream and path.
+    tip: Option<String>,
+    /// What the section is spoken as where its title names something else:
+    /// the view a branch-titled workspace section shows, with its branch.
+    spoken: Option<String>,
     count: Option<Count>,
     /// What the section is about, after its title: the work whose changes
     /// or files it shows, and its glyph.
@@ -207,8 +146,10 @@ struct Pane<'a> {
     /// Spoken after the title, for what the count and its tone mean.
     description: Option<String>,
     controls: Vec<Element<'a, Message>>,
-    height: Height,
     body: Option<Element<'a, Message>>,
+    /// What the card pins beneath every section: the commit box, while
+    /// there is something to commit.
+    footer: Option<Element<'a, Message>>,
 }
 
 impl Cagents {
@@ -225,9 +166,8 @@ impl Cagents {
     }
 
     /// The height of the window beneath the header, above the status bar,
-    /// which each pane and the inspector have: an estimate of the
-    /// inspector's sections' height until they have been laid out, and
-    /// what a chat pane gives a plan a share of.
+    /// which each pane and the inspector have: what a chat pane gives a
+    /// plan a share of.
     pub(super) fn body_height(&self) -> f32 {
         let status = if self.settings.show_status_bar {
             super::account_ui::STATUS_BAR_HEIGHT
@@ -301,7 +241,7 @@ impl Cagents {
     /// `card`'s inspector's sections, in their fixed order. Work and
     /// Mentioned are present only while they have something to list, so
     /// their coming and going moves nothing else in the order.
-    fn context_panes(&self, card: CardId, width: f32) -> Vec<Pane<'_>> {
+    fn context_panes(&self, card: CardId) -> Vec<Pane<'_>> {
         let mut panes = Vec::with_capacity(6);
         let work = self.work_summary(card);
         if self.work_shown(card, &work) {
@@ -310,82 +250,34 @@ impl Cagents {
         if self.mentions_shown(card, &work) {
             panes.push(self.mentioned_pane(card, &work));
         }
-        panes.push(self.workspace_pane(card, width, work.scope.clone()));
-        panes.extend(self.language_server_panes(card, width));
+        panes.push(self.workspace_pane(card, work.scope.clone()));
+        panes.extend(self.language_server_panes(card));
         panes
     }
 
     /// Which sections `card`'s inspector shows, in order, for tests.
     #[cfg(test)]
     pub(super) fn context_section_order(&self, card: CardId) -> Vec<Section> {
-        self.context_panes(card, 400.0)
+        self.context_panes(card)
             .into_iter()
             .map(|pane| pane.section)
             .collect()
     }
 
-    /// `card`'s inspector's sections, the first of whose headers ends with
-    /// the inspector's toggle, which `toggle` draws at full size or, with
-    /// `true`, at the compact size of a section header's controls.
-    pub(super) fn context_sections_view<'a>(
+    /// `card`'s inspector card: its toolbar, which ends with `toggle`, then
+    /// its sections at their content's height, which scroll as one past the
+    /// height the card is given, then the commit box while there is
+    /// something to commit.
+    pub(super) fn context_card_view<'a>(
         &'a self,
         card: CardId,
-        width: f32,
-        toggle: impl FnOnce(bool) -> Element<'a, Message>,
+        toggle: Element<'a, Message>,
     ) -> Element<'a, Message> {
-        let mut panes = self.context_panes(card, width);
-        // What the pane's agent is doing leads, and carries the toggle; a
-        // pane without it has the toggle on its first section's header, at
-        // the size of the controls beside it.
-        let activity = match self.inspector_activity(card) {
-            Some(activity) => Some(activity(toggle(false))),
-            None => {
-                if let Some(first) = panes.first_mut() {
-                    first.controls.push(
-                        widget::container(toggle(true))
-                            // The row supplies XXS between its existing
-                            // controls. Leave a full standard gap before the
-                            // inspector toggle.
-                            .padding(Padding::ZERO.left(space::S - space::XXS))
-                            .into(),
-                    );
-                }
-                None
-            }
-        };
-        let activity_height = activity.as_ref().map_or(0.0, |(_, height)| *height);
-        let shared = panes
-            .iter()
-            .any(|pane| pane.body.is_some() && pane.height == Height::Share);
-        let lists: Vec<(f32, f32)> = panes
-            .iter()
-            .filter_map(|pane| match (&pane.body, pane.height) {
-                (Some(_), Height::Content { content, floor }) => Some((content, floor)),
-                _ => None,
-            })
-            .collect();
-        let panel = self
-            .context_sections_height
-            .unwrap_or_else(|| self.body_height())
-            - activity_height;
-        let fitted: f32 = panes
-            .iter()
-            .filter_map(|pane| match (&pane.body, pane.height) {
-                (Some(_), Height::Fit { height }) => Some(fit_height(height, panel)),
-                _ => None,
-            })
-            .sum();
-        let gaps = panes
-            .windows(2)
-            .filter(|pair| pair[0].body.is_some())
-            .count();
-        let headers = panes.len() as f32 * SECTION_HEADER_HEIGHT + gaps as f32 * SECTION_GAP;
-        let reserved = if shared { SHARE_ROOM * panel } else { 0.0 };
-        let mut heights = list_heights(panel - headers - fitted - reserved, &lists).into_iter();
-        let mut children: Vec<Element<'_, Message>> = Vec::with_capacity(panes.len() * 3 + 2);
-        if let Some((activity, _)) = activity {
-            children.push(activity);
-        }
+        let mut panes = self.context_panes(card);
+        // The commit box belongs to the card rather than to the section
+        // that offers it, so it stays in reach however far the card scrolls.
+        let footer = panes.iter_mut().find_map(|pane| pane.footer.take());
+        let mut children: Vec<Element<'_, Message>> = Vec::with_capacity(panes.len() * 3);
         let mut after_body = false;
         for pane in panes {
             if after_body {
@@ -394,12 +286,14 @@ impl Cagents {
             let Pane {
                 section,
                 title,
+                tip,
+                spoken,
                 count,
                 scope,
                 description,
                 controls,
-                height,
                 body,
+                footer: _,
             } = pane;
             let open = body.is_some();
             after_body = open;
@@ -407,6 +301,8 @@ impl Cagents {
                 card,
                 section,
                 title,
+                tip,
+                spoken,
                 count,
                 scope,
                 description,
@@ -414,37 +310,55 @@ impl Cagents {
                 open,
             ));
             if let Some(body) = body {
-                children.push(match height {
-                    Height::Share => widget::container(body)
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .into(),
-                    // Its content's height, worked out rather than laid
-                    // out, so the panel's room is shared before drawing.
-                    Height::Content { content, .. } => widget::container(body)
-                        .width(Length::Fill)
-                        .height(heights.next().unwrap_or(content))
-                        .into(),
-                    Height::Fit { height } => widget::container(body)
-                        .width(Length::Fill)
-                        .height(fit_height(height, panel))
-                        .into(),
-                });
+                children.push(widget::container(body).width(Length::Fill).into());
             }
         }
-        // Sections stay stacked at the top rather than spreading over the
-        // height none of them claims.
-        if !shared {
-            children.push(iced::widget::Space::new().height(Length::Fill).into());
-        }
-        // The banners beneath the workspace come and go, so the height the
-        // sections have is measured rather than derived from the window.
-        iced::widget::sensor(
-            widget::column::with_children(children)
-                .width(Length::Fill)
-                .height(Length::Fill),
+        // Arrow keys move between the card's rows, across its sections, and
+        // the list that moves them reveals a row only through a scrollable
+        // inside it.
+        let sections = crate::interaction::overflow_fade_y(
+            widget::scrollable(
+                widget::column::with_children(children)
+                    .padding(Padding::ZERO.bottom(space::XS))
+                    .width(Length::Fill),
+            )
+            .id(super::pane_inspector::card_sections_id(card))
+            .direction(iced::widget::scrollable::Direction::Vertical(
+                design::scrollbar(),
+            ))
+            .width(Length::Fill)
+            .height(Length::Shrink),
+            design::base,
+        );
+        let sections = crate::interaction::keyboard_list(sections, true);
+        let body = crate::interaction::footed(
+            sections,
+            footer.unwrap_or_else(|| iced::widget::Space::new().into()),
+        );
+        widget::column::with_children(vec![self.inspector_toolbar(card, toggle), body])
+            .width(Length::Fill)
+            .into()
+    }
+
+    /// The row heading `card`'s inspector card in place of a title: the
+    /// pane's quick actions, then the inspector's toggle in the corner where
+    /// it floats while the inspector is closed.
+    fn inspector_toolbar<'a>(
+        &'a self,
+        card: CardId,
+        toggle: Element<'a, Message>,
+    ) -> Element<'a, Message> {
+        let mut row = self.inspector_toolbar_actions(card);
+        row.push(iced::widget::Space::new().width(Length::Fill).into());
+        row.push(toggle);
+        widget::container(
+            widget::row::with_children(row)
+                .spacing(space::XXS)
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
         )
-        .on_resize(|size| Message::ContextSectionsMeasured(size.height))
+        .padding(super::pane_inspector::CARD_PADDING)
+        .width(Length::Fill)
         .into()
     }
 
@@ -453,6 +367,8 @@ impl Cagents {
         card: CardId,
         section: Section,
         title: Cow<'a, str>,
+        tip: Option<String>,
+        spoken: Option<String>,
         count: Option<Count>,
         scope: Option<(widget::icon::Handle, String)>,
         description: Option<String>,
@@ -462,20 +378,21 @@ impl Cagents {
         // The workspace section shown because it is alone has nothing to
         // collapse into, so it draws no disclosure.
         let collapsible = !(section == Section::Workspace && self.workspace_alone(card));
+        let spoken = spoken.unwrap_or_else(|| title.to_string());
         let mut name = if collapsible {
             format!(
-                "{title} section, {}",
+                "{spoken} section, {}",
                 if open { "expanded" } else { "collapsed" }
             )
         } else {
-            format!("{title} section")
+            format!("{spoken} section")
         };
         let mut label: Vec<Element<'a, Message>> = Vec::with_capacity(4);
-        label.push(
-            design::section_heading(title)
-                .wrapping(iced::widget::text::Wrapping::None)
-                .into(),
-        );
+        let heading = design::section_heading(title).wrapping(iced::widget::text::Wrapping::None);
+        label.push(match tip {
+            Some(tip) => crate::interaction::tooltip(heading, tip),
+            None => heading.into(),
+        });
         if let Some((count, tone)) = count {
             name.push_str(", ");
             name.push_str(description.as_deref().unwrap_or(&count));
@@ -495,10 +412,35 @@ impl Cagents {
                 .into(),
             );
         }
+        // Mentioned is secondary to the work above it, so it folds to one
+        // line that offers to show its pull requests, at its end.
+        let trailing_fold = section == Section::Mentioned;
+        if trailing_fold {
+            label.push(iced::widget::Space::new().width(Length::Fill).into());
+            label.push(
+                widget::row::with_children(vec![
+                    design::caption(if open { "Hide" } else { "Show" })
+                        .class(cosmic::theme::Text::Custom(design::muted_text))
+                        .into(),
+                    crate::ui_controls::passive_icon(
+                        if open {
+                            Icon::ChevronDown
+                        } else {
+                            Icon::ChevronRight
+                        }
+                        .handle(),
+                        design::COMPACT_ICON_SIZE,
+                    ),
+                ])
+                .spacing(space::XXS)
+                .align_y(Alignment::Center)
+                .into(),
+            );
+        }
         // The disclosure sits in the list grid's icon column and the title
         // on its label column, so a section's name lines up with the names
         // of the rows beneath it.
-        let disclosure: Element<'a, Message> = if collapsible {
+        let disclosure: Element<'a, Message> = if collapsible && !trailing_fold {
             crate::ui_controls::passive_icon(
                 if open {
                     Icon::ChevronDown
@@ -559,19 +501,14 @@ impl Cagents {
         Pane {
             section: Section::Work,
             title: "Work".into(),
+            tip: None,
+            spoken: None,
             count: (count > 0).then(|| (count.to_string(), CountTone::Neutral)),
             scope: None,
             description: None,
             controls: Vec::new(),
-            // Unfolding the shown work's details is asked for, so it makes
-            // room for itself even where the rows after it then scroll.
-            height: Height::Content {
-                content: work.height.content + 2.0 * pull_request_ui::WORK_LIST_PADDING,
-                floor: list_height(WORK_ROWS)
-                    + work.height.expanded
-                    + 2.0 * pull_request_ui::WORK_LIST_PADDING,
-            },
             body: open.then(|| self.work_section(card, work)),
+            footer: None,
         }
     }
 
@@ -583,6 +520,8 @@ impl Cagents {
         Pane {
             section: Section::Mentioned,
             title: "Mentioned".into(),
+            tip: None,
+            spoken: None,
             count: Some((count.to_string(), CountTone::Neutral)),
             scope: None,
             description: Some(format!(
@@ -590,22 +529,12 @@ impl Cagents {
                 if count == 1 { "" } else { "s" }
             )),
             controls: Vec::new(),
-            height: Height::Content {
-                content: work.mentioned_height.content + 2.0 * pull_request_ui::WORK_LIST_PADDING,
-                floor: list_height(MENTIONED_ROWS)
-                    + work.mentioned_height.expanded
-                    + 2.0 * pull_request_ui::WORK_LIST_PADDING,
-            },
             body: open.then(|| self.mentioned_section(card, work)),
+            footer: None,
         }
     }
 
-    fn workspace_pane(
-        &self,
-        card: CardId,
-        width: f32,
-        scope: pull_request_ui::WorkScope,
-    ) -> Pane<'_> {
+    fn workspace_pane(&self, card: CardId, scope: pull_request_ui::WorkScope) -> Pane<'_> {
         let open = self.workspace_open(card);
         let view = self.workspace_view();
         let git = !self.active_folder_scope();
@@ -661,26 +590,76 @@ impl Cagents {
         } else {
             Vec::new()
         };
-        // Open source control names its branch in its own first row, so the
-        // header names the work only where nothing beneath does. A remote
-        // device's panels show the device, not this work.
-        let named_beneath = open && owner && readable && view == WorkspaceView::SourceControl;
-        let header = (!named_beneath && !crate::device::is_remote())
+        // The worktree this inspector shows heads its section by its branch,
+        // with its controls on the header's row and its commit box pinned
+        // to the card. A device's files are browsed in the device tools.
+        let panel = (open
+            && owner
+            && readable
+            && !(crate::device::is_remote() && view == WorkspaceView::Files))
+            .then(|| self.workspace_panel(view));
+        let mut title: Cow<'_, str> = view.label().into();
+        let mut tip = None;
+        let mut spoken = None;
+        let mut controls = controls;
+        let mut body = None;
+        let mut footer = None;
+        let (mut count, mut description) = (count, description);
+        if let Some(panel) = panel {
+            if let Some((branch, about)) = panel.title {
+                spoken = Some(format!("{title}, {branch}"));
+                title = branch.into();
+                tip = Some(about);
+                // The Uncommitted pill beneath counts the changes.
+                (count, description) = (None, None);
+            }
+            let mut leading: Vec<Element<'_, Message>> =
+                Vec::with_capacity(panel.controls.len() + 1);
+            if let Some(busy) = panel.busy {
+                leading.push(crate::interaction::tooltip(
+                    widget::container(crate::ui_controls::activity_spinner(
+                        design::COMPACT_ICON_SIZE as f32,
+                        design::accent_color,
+                    ))
+                    .center(design::COMPACT_CONTROL_SIZE),
+                    busy,
+                ));
+            }
+            leading.extend(
+                panel
+                    .controls
+                    .into_iter()
+                    .map(|control| control.map(Message::Sidebar)),
+            );
+            leading.append(&mut controls);
+            controls = leading;
+            // Inset by the gutter the card's own rows keep, as the commit box
+            // below is, so its rows' icons and highlights line up with them.
+            body = Some(
+                widget::container(panel.body.map(Message::Sidebar))
+                    .padding([0.0, design::list::GUTTER])
+                    .width(Length::Fill)
+                    .into(),
+            );
+            footer = panel.footer.map(|footer| {
+                widget::container(footer.map(Message::Sidebar))
+                    .padding([space::XS, design::list::GUTTER])
+                    .width(Length::Fill)
+                    .into()
+            });
+        }
+        // The header names the work only where the branch beneath does not.
+        // A remote device's panels show the device, not this work.
+        let header = (tip.is_none() && !crate::device::is_remote())
             .then(|| {
                 scope
                     .header()
                     .map(|(icon, label)| (icon, label.into_owned()))
             })
             .flatten();
-        Pane {
-            section: Section::Workspace,
-            title: view.label().into(),
-            count,
-            scope: header,
-            description,
-            controls,
-            height: Height::Share,
-            body: open.then(|| match scope {
+        let body = match body {
+            Some(body) => Some(body),
+            None => open.then(|| match scope {
                 pull_request_ui::WorkScope::Elsewhere {
                     repository,
                     number,
@@ -690,8 +669,21 @@ impl Cagents {
                 pull_request_ui::WorkScope::Unlisted { label } => self.unlisted_body(label),
                 pull_request_ui::WorkScope::Removed(missing) => self.removed_body(&missing),
                 _ if !owner => self.elsewhere_pane_body(card, view),
-                _ => self.workspace_body(view, width),
+                // Only a device's files reach here.
+                _ => self.device_files_body(),
             }),
+        };
+        Pane {
+            section: Section::Workspace,
+            title,
+            tip,
+            spoken,
+            count,
+            scope: header,
+            description,
+            controls,
+            body,
+            footer,
         }
     }
 
@@ -869,27 +861,19 @@ impl Cagents {
         .into()
     }
 
-    fn workspace_body(&self, view: WorkspaceView, width: f32) -> Element<'_, Message> {
-        // A device's changes are read through its own Git and drawn as a
-        // local worktree's are; its files are browsed in the device tools.
-        if crate::device::is_remote() && view == WorkspaceView::Files {
-            return self.device_files_body();
-        }
-        match view {
-            WorkspaceView::Files => sidebar::file_panel(
-                &self.sidebar_model,
-                &self.sidebar_state,
-                width,
-                self.modal_is_open(),
-            ),
-            WorkspaceView::SourceControl => sidebar::git_panel(
-                &self.sidebar_model,
-                &self.sidebar_state,
-                width,
-                self.modal_is_open(),
-            ),
-        }
-        .map(Message::Sidebar)
+    /// The source control or files of the worktree the window shows, as
+    /// the inspector's card lays them out. A device's changes are read
+    /// through its own Git and drawn as a local worktree's are.
+    fn workspace_panel(&self, view: WorkspaceView) -> sidebar::InspectorPanel<'_> {
+        let panel = match view {
+            WorkspaceView::Files => sidebar::files_inspector_panel,
+            WorkspaceView::SourceControl => sidebar::git_inspector_panel,
+        };
+        panel(
+            &self.sidebar_model,
+            &self.sidebar_state,
+            self.modal_is_open(),
+        )
     }
 
     /// A remote device's files are browsed in the device tools rather than
@@ -932,7 +916,7 @@ impl Cagents {
 
     /// An editor pane's Problems and its definition or references results,
     /// when it has them.
-    fn language_server_panes(&self, card: CardId, width: f32) -> Vec<Pane<'_>> {
+    fn language_server_panes(&self, card: CardId) -> Vec<Pane<'_>> {
         let Some(lsp) = matches!(self.cards.get(&card), Some(CardRuntime::Repository(_)))
             .then(|| self.lsp_context(card))
             .flatten()
@@ -959,6 +943,8 @@ impl Cagents {
             panes.push(Pane {
                 section: Section::Problems,
                 title: "Problems".into(),
+                tip: None,
+                spoken: None,
                 count: (count > 0).then(|| (count.to_string(), tone)),
                 scope: None,
                 description: None,
@@ -970,13 +956,9 @@ impl Cagents {
                     .then(dismiss)
                     .into_iter()
                     .collect(),
-                // A section that only says how the server is doing is a
-                // line or two, and its details about as tall as they read,
-                // not a share of the panel; diagnostics scroll in a share.
-                height: inspector::problems_status_height(card, lsp, width)
-                    .map_or(Height::Share, |height| Height::Fit { height }),
                 body: open
                     .then(|| inspector::problems_view(card, lsp).map(Message::ContextInspector)),
+                footer: None,
             });
         }
         if let Some((kind, locations)) = &lsp.attachment.results.locations {
@@ -984,15 +966,17 @@ impl Cagents {
             panes.push(Pane {
                 section: Section::Locations,
                 title: inspector::locations_title(*kind).into(),
+                tip: None,
+                spoken: None,
                 // Folded, "0" is how the header says the request found none.
                 count: Some((locations.len().to_string(), CountTone::Neutral)),
                 scope: None,
                 description: None,
                 controls: vec![dismiss()],
-                height: Height::Share,
                 body: open.then(|| {
                     inspector::locations_view(card, *kind, locations).map(Message::ContextInspector)
                 }),
+                footer: None,
             });
         }
         panes
@@ -1015,32 +999,6 @@ mod tests {
             "mentions wait to be asked for"
         );
         assert_eq!(sections.workspace_view, WorkspaceView::SourceControl);
-    }
-
-    #[test]
-    fn lists_take_their_content_and_only_a_short_panel_makes_them_scroll() {
-        let work = (5.0 * 46.0, list_height(WORK_ROWS));
-        let mentioned = (2.0 * 46.0, list_height(MENTIONED_ROWS));
-        // Room for everything: every row shows, and nothing is stretched
-        // past its rows, so the headers after them follow directly.
-        assert_eq!(
-            list_heights(800.0, &[work, mentioned]),
-            [work.0, mentioned.0]
-        );
-        // A short list never takes more than it holds, even below its floor.
-        assert_eq!(
-            list_heights(800.0, &[(46.0, list_height(WORK_ROWS))]),
-            [46.0]
-        );
-        // Too little room: each keeps its floor, or its content where that is
-        // shorter, and the leading list grows into what is left.
-        let room = work.1 + mentioned.0 + 20.0;
-        assert_eq!(
-            list_heights(room, &[work, mentioned]),
-            [work.1 + 20.0, mentioned.0]
-        );
-        // No room at all: the floors hold and the lists scroll.
-        assert_eq!(list_heights(0.0, &[work, mentioned]), [work.1, mentioned.0]);
     }
 
     #[test]
