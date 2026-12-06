@@ -4,7 +4,7 @@
 #
 #   scripts/mobile-pair-fixture start CAGENTS_BIN_DIR [--host ADDRESS]... [--port PORT]
 #                                     [--host-key ed25519|ecdsa|rsa] [--certificate]
-#                                     [--evidence-task TASK] [--without-features]
+#                                     [--evidence-task TASK] [--without-features] [--limit SECONDS]
 #   scripts/mobile-pair-fixture code              # prints a new pairing code, writes code.png
 #   scripts/mobile-pair-fixture requests          # the phone's request, once it has asked
 #   scripts/mobile-pair-fixture allow | decline   # answer it, as the desktop's popover does
@@ -50,6 +50,12 @@
 # `--mobile` line for a phone set up by hand: the public key from the app's
 # Settings, with or without the rest of its authorized_keys line (Ed25519 or P-256).
 #
+# It doesn't outlive what it serves. A watchdog started with it stops it,
+# as `stop` does, after --limit seconds (default 7200, at most 86400), once
+# its sshd has exited, or, with --evidence-task, once that task's directory
+# is gone, as when the task is cleaned. A fixture is shared by nobody: the
+# state file names the task or agent that started it.
+#
 # Run it from a shell of your own: the bridge refuses to pair under an agent's
 # authority, and this does nothing to get past that.
 set -euo pipefail
@@ -71,6 +77,19 @@ bridge_command() {
         printf ' | /usr/bin/python3 -I -u %s/without-features.py' "$base"
     fi
 }
+# Whether PID is still the process this fixture started: a pid file can
+# outlive its process, as across a reboot, and the number be reused.
+runs() { [ -n "$1" ] && grep -qF -- "$2" < <(tr '\0' ' ' <"/proc/$1/cmdline" 2>/dev/null); }
+
+# Ends the fixture's processes: its sshd, the bridges it runs and the
+# daemon a bridge started under the fixture's HOME.
+end_processes() {
+    if runs "$1" "$base/sshd_config"; then kill "$1" 2>/dev/null || true; fi
+    pkill -f "$base/run" 2>/dev/null || true
+    for pid in $(pgrep -u "$USER" cagentsd 2>/dev/null); do
+        if grep -qx "HOME=$base/home" < <(tr '\0' '\n' <"/proc/$pid/environ" 2>/dev/null); then kill "$pid" || true; fi
+    done
+}
 [ $# -ge 1 ] || die "usage: see the comment at the top of $0"
 command=$1
 shift
@@ -87,6 +106,7 @@ start)
     certificate=false
     evidence_task=
     without_features=false
+    limit=7200
     while [ $# -gt 0 ]; do
         case $1 in
             --host) hosts+=("$2"); shift 2 ;;
@@ -105,6 +125,12 @@ start)
                 ;;
             --certificate) certificate=true; shift ;;
             --without-features) without_features=true; shift ;;
+            --limit)
+                [[ ${2:-} =~ ^[1-9][0-9]*$ ]] && [ "$2" -ge 60 ] && [ "$2" -le 86400 ] ||
+                    die "--limit is 60 to 86400 seconds"
+                limit=$2
+                shift 2
+                ;;
             *) die "unknown option $1" ;;
         esac
     done
@@ -157,6 +183,8 @@ EOF
         printf 'hosts=(%s)\n' "$(printf '%q ' "${hosts[@]}")"
         printf 'evidence_task=%q\n' "$evidence_task"
         printf 'without_features=%q\n' "$without_features"
+        printf 'owner=%q\n' "${evidence_task:-${CAGENTS_EVIDENCE_TASK:-${CAGENTS_EMULATOR_OWNER:-}}}"
+        printf 'started=%q\n' "$(date -Is)"
         if [ -n "$evidence_task" ]; then
             tool=${NATIVE_EVIDENCE:-}
             if [ -z "$tool" ]; then
@@ -190,6 +218,12 @@ PY
     "$sshd" -f "$base/sshd_config" -E "$base/sshd.log"
     for _ in $(seq 50); do [ -s "$base/sshd.pid" ] && break; sleep 0.1; done
     [ -s "$base/sshd.pid" ] || die "sshd didn't start; see $base/sshd.log"
+    # Detached, so it outlives the shell that started it, but not the
+    # fixture. It runs a copy of this script, which a checkout or tool copy
+    # removed meanwhile can't change under it.
+    cp "$0" "$base/fixture"
+    CAGENTS_PAIR_FIXTURE=$base setsid "$base/fixture" watch "$limit" </dev/null >>"$base/watchdog.log" 2>&1 &
+    echo $! >"$base/watchdog.pid"
     echo "sshd on 127.0.0.1:$port, $key_type host key $(ssh-keygen -lf "$base/host_key.pub" | cut -d' ' -f2)$($certificate && echo ', with a certificate')"
     ;;
 code)
@@ -324,13 +358,39 @@ authorize)
     printf 'command="%s",restrict %s phone-by-hand\n' "$(bridge_command)" "$key" >>"$base/authorized_keys"
     echo "authorized $key"
     ;;
-stop)
-    if [ -s "$base/sshd.pid" ]; then kill "$(cat "$base/sshd.pid")" 2>/dev/null || true; fi
-    pkill -f "$base/run" 2>/dev/null || true
-    # The fixture's daemon, started by a bridge, runs under the fixture's HOME.
-    for pid in $(pgrep -u "$USER" cagentsd 2>/dev/null); do
-        if tr '\0' '\n' <"/proc/$pid/environ" 2>/dev/null | grep -qx "HOME=$base/home"; then kill "$pid" || true; fi
+watch)
+    # The watchdog `start` leaves behind; see the comment at the top.
+    deadline=$((SECONDS + 10#$1))
+    sshd_pid=$(cat "$base/sshd.pid")
+    # shellcheck source=/dev/null
+    . "$state"
+    while :; do
+        sleep 15 || true
+        # A fixture started again at this path has a watchdog of its own.
+        [ "$(cat "$base/watchdog.pid" 2>/dev/null)" = $$ ] || [ ! -e "$state" ] || exit 0
+        reason=
+        if [ ! -e "$state" ]; then
+            # Removed by hand rather than stopped: end what it left running.
+            echo "mobile-pair-fixture: $base was removed; ending its processes" >&2
+            end_processes "$sshd_pid"
+            exit 0
+        elif [ $SECONDS -ge $deadline ]; then
+            reason="reached its $1 second limit"
+        elif ! runs "$sshd_pid" "$base/sshd_config"; then
+            reason="its sshd exited"
+        elif [ -n "${evidence_task:-}" ] && [ ! -d "$evidence_task" ]; then
+            reason="its evidence task $evidence_task is gone"
+        fi
+        if [ -n "$reason" ]; then
+            echo "mobile-pair-fixture: stopping $base: $reason" >&2
+            exec "$0" stop
+        fi
     done
+    ;;
+stop)
+    watchdog=$(cat "$base/watchdog.pid" 2>/dev/null) || watchdog=
+    if [ "$watchdog" != $$ ] && runs "$watchdog" "$base/fixture watch"; then kill "$watchdog" 2>/dev/null || true; fi
+    end_processes "$(cat "$base/sshd.pid" 2>/dev/null || true)"
     rm -rf "$base"
     echo "stopped and removed $base"
     ;;
