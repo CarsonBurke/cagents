@@ -5703,12 +5703,11 @@ impl Cagents {
                             // descriptor, which may already name a started
                             // conversation. Text written to a started
                             // conversation is not handed to a different one.
-                            if matches!(pane.kind, CardKind::Chat(_))
+                            if let CardKind::Chat(canonical) = &pane.kind
                                 && matches!(self.cards.get(&pane.id),
                                     Some(CardRuntime::Chat(runtime)) if runtime.session.is_unstarted())
                             {
-                                let started = matches!(&pane.kind, CardKind::Chat(canonical) if !canonical.is_unstarted());
-                                self.carry_unsent_chat(pane.id, started);
+                                self.carry_unsent_chat_to_shared(pane.id, canonical);
                             } else if let CardKind::Chat(canonical) = &pane.kind
                                 && matches!(self.cards.get(&pane.id), Some(CardRuntime::Chat(runtime))
                                 if self.workspace_model.chat_pane_keeps_draft(

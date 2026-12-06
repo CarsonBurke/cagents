@@ -367,6 +367,74 @@ fn a_start_given_up_after_attaching_returns_the_window_to_the_draft() {
     assert_back_on_the_draft(&peer);
 }
 
+#[test]
+fn a_returned_draft_recovers_its_model_and_effort_after_attaching() {
+    for (allocates, shows_candidate, shared_choice) in [
+        (false, false, None),
+        (true, false, None),
+        (true, true, None),
+        (true, true, Some(("peer-model", "medium"))),
+    ] {
+        let mut peer = peer();
+        // Older drafts saved their choice with the window, separately from
+        // the shared session descriptor.
+        peer.app.chat_ui.draft_models.insert(
+            peer.card,
+            ChatDraftModel {
+                session: peer.draft.id,
+                provider: Provider::Claude,
+                model: Some("saved-model".into()),
+                reasoning: Some("low".into()),
+            },
+        );
+        drop(peer.app.open_chat_draft(peer.card, peer.draft.clone()));
+        peer.app.remember_chat_model(
+            Provider::Claude,
+            Some("other-model".into()),
+            Some("high".into()),
+        );
+        if allocates {
+            let mut candidate = peer.draft.clone();
+            candidate.id = TerminalId::new();
+            peer.app.workspace_model.views[0]
+                .chat_pane_successions
+                .push(crate::workspace_model::views::ChatPaneSuccession {
+                    pane: peer.card,
+                    previous: peer.draft.id,
+                    current: candidate.id,
+                });
+            if shows_candidate {
+                drop(project(
+                    &mut peer.app,
+                    peer.channel,
+                    peer.card,
+                    CardKind::Chat(candidate.clone()),
+                ));
+            }
+            peer.draft = candidate;
+        }
+        attached_with_update_pending(&mut peer);
+
+        let mut returned = peer.draft.clone();
+        if let Some((model, effort)) = shared_choice {
+            draft_choice::set(&mut returned, &(Some(model.into()), Some(effort.into())));
+        }
+        drop(project(
+            &mut peer.app,
+            peer.channel,
+            peer.card,
+            CardKind::Chat(returned),
+        ));
+
+        let runtime = draft_runtime(&peer.app, peer.card);
+        let (model, effort) = shared_choice.unwrap_or(("saved-model", "low"));
+        assert_eq!(runtime.snapshot.selected_model.as_deref(), Some(model));
+        assert_eq!(runtime.snapshot.reasoning.as_deref(), Some(effort));
+        assert!(runtime.draft_model_chosen);
+        assert_eq!(runtime.unsent_text(), "not sent yet");
+    }
+}
+
 /// The other window gave the start up first, so the host refuses this window's
 /// update. The refusal must not leave it attached to the abandoned start.
 #[test]

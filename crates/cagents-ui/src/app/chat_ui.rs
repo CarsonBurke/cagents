@@ -11684,7 +11684,7 @@ impl Cagents {
                 "Another window already started this conversation. Your message is kept in its composer and was not sent.",
             ));
         }
-        self.carry_unsent_chat(card, true);
+        self.carry_unsent_chat_to_shared(card, session);
         self.clear_chat_account_recovery(card);
         self.cards.remove(&card);
         self.lifecycle.remove(card);
@@ -11708,9 +11708,9 @@ impl Cagents {
         {
             return false;
         }
-        self.chat_ui.peer_started.remove(&card);
         self.chat_ui.phases.remove(&card);
         self.carry_unsent_chat(card, false);
+        self.chat_ui.peer_started.remove(&card);
         self.cards.remove(&card);
         self.lifecycle.remove(card);
         self.resolve_notice(NoticeKey::ChatAttach(card));
@@ -13446,6 +13446,34 @@ impl Cagents {
         }
     }
 
+    /// Carries a window-local model choice to a daemon-confirmed successor of
+    /// the draft, including a first start whose intermediate draft wasn't seen.
+    pub(super) fn carry_unsent_chat_to_shared(&mut self, card: CardId, session: &chat::Session) {
+        let predecessor = match self.cards.get(&card) {
+            Some(CardRuntime::Chat(runtime))
+                if self
+                    .workspace_model
+                    .chat_pane_keeps_draft(card, &runtime.session, session) =>
+            {
+                Some(runtime.session.id)
+            }
+            _ => None,
+        };
+        let started = !session.is_unstarted();
+        self.carry_unsent_chat(card, started);
+        if let Some(predecessor) = predecessor {
+            if let Some(model) = self.chat_ui.draft_models.get_mut(&card)
+                && model.session == predecessor
+                && model.provider == session.launch.provider
+            {
+                model.session = session.id;
+            }
+            if started {
+                self.chat_ui.peer_started.insert(card, session.id);
+            }
+        }
+    }
+
     /// Captures the unsent text and attachments of `card`'s chat runtime, which is
     /// about to be dropped while the card lives on, so whatever runtime the
     /// card builds next opens with them rather than losing them.
@@ -13461,9 +13489,13 @@ impl Cagents {
             } else {
                 self.chat_ui.restored_draft_queues.remove(&card);
             }
+            // A peer's start can still return to its draft. Keep the saved
+            // choice until that draft can check its identity again.
             if let Some(model) = runtime.draft_model() {
                 self.chat_ui.draft_models.insert(card, model);
-            } else if !runtime.session.is_unstarted() {
+            } else if !runtime.session.is_unstarted()
+                && self.chat_ui.peer_started.get(&card) != Some(&runtime.session.id)
+            {
                 self.chat_ui.draft_models.remove(&card);
             }
             let (draft, attachments) = runtime.persistent_draft();
@@ -13532,6 +13564,7 @@ impl Cagents {
     /// process with nothing able to read it back.
     pub(super) fn chat_discard(&mut self, card: CardId) {
         self.chat_ui.default_chats.remove(&card);
+        self.chat_ui.peer_started.remove(&card);
         // A late preparation answer for it then finds nothing to start.
         self.forget_reopening(card);
         // A start still in flight is not dropped with the card: whatever it
