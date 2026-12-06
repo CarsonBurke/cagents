@@ -953,6 +953,13 @@ fn run_effective_holder(failed_native: bool) {
     )
     .unwrap();
     let original = handle.holder_identity().unwrap().clone();
+    let original_process = |process: &crate::daemon::holder_registry::Process| {
+        let pin = crate::daemon::PinnedProcess::open(process.pid.try_into().unwrap()).unwrap();
+        assert!(process.is_current() && !pin.exited().unwrap());
+        pin
+    };
+    let original_root = original_process(&original.root);
+    let original_holder = original_process(&original.holder);
     let socket =
         crate::terminal::holder::socket(&crate::terminal::holder::directory().unwrap(), issued.id);
     for generation in 0..=2 {
@@ -980,6 +987,22 @@ fn run_effective_holder(failed_native: bool) {
         assert!(original.root.is_current());
         if generation == 2 {
             handle.shutdown().unwrap();
+            // Worker teardown can signal an adopted holder without reaping
+            // it. Discovery still sees that exact process until it exits.
+            let deadline = Instant::now() + handle.shutdown_join_budget();
+            assert!(
+                original_root.wait_for_exit_until(deadline).unwrap(),
+                "the original paired terminal root did not exit"
+            );
+            assert!(
+                original_holder.wait_for_exit_until(deadline).unwrap(),
+                "the adopted terminal holder did not exit"
+            );
+            // A zombie retains its recorded process identity until the
+            // original child reaper collects it.
+            crate::test_timing::eventually("the adopted terminal holder to be reaped", || {
+                !original.holder.is_current()
+            });
             assert!(
                 crate::terminal::holder::discover(
                     &crate::terminal::holder::directory().unwrap(),
