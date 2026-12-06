@@ -51,7 +51,10 @@ sealed interface ListMarker {
     data object None : ListMarker
 }
 
-/** The blocks of [text]; one [finished] has no more to come after its last line. */
+/**
+ * The blocks of [text]; one [finished] has no more to come after its last
+ * line. Unfinished, a last line that may yet turn out otherwise is held back.
+ */
 fun markdownBlocks(text: String, finished: Boolean = false): List<MarkdownBlock> {
     val lines = text.lines()
     val reader = BlockReader()
@@ -114,7 +117,7 @@ private class BlockReader private constructor(
         rest.unfinished = unfinished
         val open = ArrayList<MarkdownBlock>(2)
         rest.read(last, open)
-        rest.close(open)
+        rest.close(open, tailUnfinished = unfinished)
         return if (open.isEmpty()) closed.toList() else closed + open
     }
 
@@ -122,6 +125,15 @@ private class BlockReader private constructor(
     private var unfinished = false
 
     private fun read(line: String, out: MutableList<MarkdownBlock>) {
+        if (line.startsWith(LAZY)) {
+            // A quote's line without its >, carrying on its prose: text, whatever it looks like.
+            val text = line.substring(1)
+            if (inProse()) {
+                lines += if (leaf is Leaf.Quote) line else text
+                return
+            }
+            return read(text, out)
+        }
         (leaf as? Leaf.Code)?.let { code ->
             // Code within a list item ends, with the item, at a line less indented than the item's text.
             val leavesItem = code.depth > 0 && line.isNotBlank() && indentOf(line) < levels[code.depth - 1].contentIndent
@@ -194,15 +206,26 @@ private class BlockReader private constructor(
             }
             return
         }
-        // A line straight after prose carries it on, however indented.
+        // A line straight after prose carries it on, however indented; after
+        // a quote, only if what the quote ends with is prose.
         if (!blankBefore && inProse()) {
-            lines += line
-            return
+            when {
+                leaf !is Leaf.Quote -> lines += line
+                quoteEndsInProse(lines) -> lines += LAZY + line
+                else -> null
+            }?.let { return }
         }
         close(out)
         val depth = keepLevelsFor(indent)
         leaf = if (depth == 0) Leaf.Paragraph else Leaf.Item(depth - 1, ListMarker.None)
         lines += line
+    }
+
+    /** Whether what this reader has open is prose, within any quotes it has open. */
+    fun endsInProse(): Boolean = when (leaf) {
+        Leaf.Paragraph, is Leaf.Item -> true
+        is Leaf.Quote -> quoteEndsInProse(lines)
+        else -> false
     }
 
     /** Whether the open block is prose that a following line may carry on. */
@@ -217,14 +240,14 @@ private class BlockReader private constructor(
         return item.indent < list.contentIndent && list.kind == item.kind
     }
 
-    /** Ends the open block, adding it to [out]. */
-    private fun close(out: MutableList<MarkdownBlock>) {
+    /** Ends the open block, adding it to [out]; a [tailUnfinished] one's last line is still arriving. */
+    private fun close(out: MutableList<MarkdownBlock>, tailUnfinished: Boolean = false) {
         when (val open = leaf) {
             Leaf.None -> Unit
             Leaf.Paragraph -> prose()?.let { out += MarkdownBlock.Paragraph(it) }
             is Leaf.Item -> out += MarkdownBlock.ListItem(open.depth, open.marker, prose().orEmpty())
             is Leaf.Code -> out += MarkdownBlock.Code(lines.joinToString("\n").trimEnd('\n'), open.depth)
-            is Leaf.Quote -> markdownBlocks(lines.joinToString("\n"), finished = !unfinished).takeIf { it.isNotEmpty() }?.let { out += MarkdownBlock.Quote(it, open.depth) }
+            is Leaf.Quote -> quoted(lines, finished = !tailUnfinished).takeIf { it.isNotEmpty() }?.let { out += MarkdownBlock.Quote(it, open.depth) }
             is Leaf.Table -> out += table(lines, open.depth)
                 // Not a table after all: the lines as written.
                 ?: lines.joinToString("\n").let {
@@ -306,6 +329,23 @@ private fun heading(trimmed: String): MarkdownBlock {
 private val closingHashes = Regex("""\s#+$""")
 private val setextUnderline = Regex("""(=+|-+)[ \t]*""")
 private val thematicBreak = Regex("""([-*_])[ \t]*(\1[ \t]*){2,}""")
+
+/**
+ * Marks a line a quote carries on without its `>`, a lazy continuation line,
+ * so the quote's own reading takes it as its prose's text, never a block's
+ * start or a heading's underline. No answer's text holds one.
+ */
+private const val LAZY = '\u0000'
+
+/** The blocks of a quote's [lines]. */
+private fun quoted(lines: List<String>, finished: Boolean): List<MarkdownBlock> {
+    val reader = BlockReader()
+    for (i in 0 until lines.lastIndex) reader.line(lines[i])
+    return reader.ending(lines.last(), unfinished = !finished)
+}
+
+/** Whether a quote of [lines] ends in prose, which a line without its `>` may carry on. */
+private fun quoteEndsInProse(lines: List<String>): Boolean = BlockReader().apply { lines.forEach(::line) }.endsInProse()
 
 /** A quoted line's text, without its > and the space after it. */
 private fun unquoted(trimmed: String): String = trimmed.drop(1).let { if (it.startsWith(' ')) it.drop(1) else it }
@@ -408,7 +448,8 @@ class IncrementalMarkdown {
     /** Whether the last line read ended in a \r at the end of [text], which a \n may yet join. */
     private var lastEndedInReturn = false
 
-    fun blocks(new: String): List<MarkdownBlock> {
+    /** The blocks of [new], the text so far; [finished] when no more is coming. */
+    fun blocks(new: String, finished: Boolean = false): List<MarkdownBlock> {
         if (new.length < read || !new.regionMatches(0, text, 0, read)) {
             reader = BlockReader()
             read = 0
@@ -433,6 +474,6 @@ class IncrementalMarkdown {
             }
         }
         read = start
-        return reader.ending(new.substring(read))
+        return reader.ending(new.substring(read), unfinished = !finished)
     }
 }

@@ -225,6 +225,8 @@ class MarkdownTest {
             assertTrue(blocks.none { it is Heading }, "at $end: $blocks")
         }
         assertEquals(listOf(Paragraph("Steps:")), markdownBlocks("Steps:\n- "))
+        // Finished, nothing more is coming to make it an item.
+        assertEquals(listOf(Heading(2, "Steps:")), markdownBlocks("Steps:\n-", finished = true))
         // Three dashes are no item's start: an underline, even still arriving.
         assertEquals(listOf(Heading(2, "Steps:")), markdownBlocks("Steps:\n---"))
         assertEquals(listOf(Heading(1, "Steps:")), markdownBlocks("Steps:\n="))
@@ -262,17 +264,33 @@ class MarkdownTest {
         // Closed, its last line is finished: an underline, not an item still arriving.
         assertEquals(listOf(Quote(listOf(Heading(2, "Title"))), Paragraph("after")), markdownBlocks("> Title\n> -\n\nafter"))
         assertEquals(listOf(Quote(listOf(Paragraph("Title")))), markdownBlocks("> Title\n> -"))
+        // Its line ended, it is no longer arriving.
+        assertEquals(listOf(Quote(listOf(Heading(2, "Title")))), markdownBlocks("> Title\n> -\n"))
     }
 
     @Test
-    fun tableColumnsGiveUpRoomBeforeScrolling() {
+    fun onlyAQuotesProseCarriesOnWithoutItsMarker() {
+        assertEquals(listOf(Quote(listOf(Paragraph("foo bar")))), markdownBlocks("> foo\nbar"))
+        assertEquals(listOf(Quote(listOf(Code("x"))), Paragraph("After")), markdownBlocks("> ```\n> x\n> ```\nAfter"))
+        assertEquals(listOf(Quote(listOf(Heading(1, "Note"))), Paragraph("text")), markdownBlocks("> # Note\ntext"))
+        // Carried on, a line is the prose's text: never its underline.
+        assertEquals(listOf(Quote(listOf(Paragraph("foo =")))), markdownBlocks("> foo\n=", finished = true))
+        assertEquals(listOf(Quote(listOf(Paragraph("foo -")))), markdownBlocks("> foo\n-", finished = true))
+        assertEquals(listOf(Quote(listOf(Quote(listOf(Paragraph("deep on")))))), markdownBlocks("> > deep\non"))
+        assertEquals(listOf(Quote(listOf(ListItem(0, bullet, "item carried on")))), markdownBlocks("> - item\ncarried on"))
+    }
+
+    @Test
+    fun tableColumnsGiveUpRoomWidestFirstBeforeScrolling() {
         // Fits: each as wide as it wants.
         assertContentEquals(intArrayOf(100, 50), fitColumns(intArrayOf(100, 50), intArrayOf(40, 50), 300))
         // Too wide: only a column with room over its longest word gives it up.
         assertContentEquals(intArrayOf(150, 50), fitColumns(intArrayOf(200, 50), intArrayOf(40, 50), 200))
-        // In proportion to that room, to the pixel.
-        val shared = fitColumns(intArrayOf(200, 100, 30), intArrayOf(50, 50, 30), 231)
-        assertContentEquals(intArrayOf(125, 76, 30), shared)
+        // The widest first, held to one width, to the pixel; a short column keeps its line.
+        assertContentEquals(intArrayOf(101, 100, 30), fitColumns(intArrayOf(200, 100, 30), intArrayOf(50, 50, 30), 231))
+        assertContentEquals(intArrayOf(460, 536), fitColumns(intArrayOf(460, 630), intArrayOf(300, 120), 996))
+        // No room at all: the longest words.
+        assertContentEquals(intArrayOf(40, 50), fitColumns(intArrayOf(200, 80), intArrayOf(40, 50), 0))
         // Narrower than the longest words: those, scrolling sideways.
         assertContentEquals(intArrayOf(40, 50), fitColumns(intArrayOf(200, 80), intArrayOf(40, 50), 60))
     }
@@ -308,6 +326,7 @@ class MarkdownTest {
     }
 
     private val samples = listOf(
+        "> ```\n> code\n> ```\nafter\n> # Note\nlazy\n> quoted\non\n\n| a | b |\n|---|:-:|\n| 1 | 2 |\n",
         "> quoted\n>\n> on\n\nSteps:\n- one\n- two\nTitle\n---\n",
         "## Result\nThe build passes.\nAll green.\n\n```rust\nfn main() {}\n```\nDone.",
         "Intro line\n# Heading right after\nMore text\n\n\n  ```\nindented fence\n\nwith a blank line\n  ```\nAfter.\n",

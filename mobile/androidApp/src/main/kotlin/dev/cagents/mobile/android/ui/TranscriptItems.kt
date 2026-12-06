@@ -78,6 +78,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import dev.cagents.mobile.client.isBlankThinking
 import dev.cagents.mobile.protocol.CommandAction
@@ -89,14 +90,14 @@ import dev.cagents.mobile.protocol.ToolStatus
 
 /** One transcript item. Prose reads in full; tool activity is one line until opened. */
 @Composable
-internal fun TranscriptItem(item: Item, onDetail: ((TranscriptDetail) -> Unit)? = null) {
+internal fun TranscriptItem(item: Item, onDetail: ((TranscriptDetail) -> Unit)? = null, streaming: Boolean = false) {
     if (item.isBlankThinking) return
     when (val body = item.body) {
         is ItemBody.Text -> when {
             item.role == Role.User -> UserMessage(body.text)
             body.thinking -> Thinking(item.id, body.text)
             item.role == Role.System -> SystemLine(body.text)
-            else -> AssistantText(body.text, quiet = body.commentary)
+            else -> AssistantText(body.text, quiet = body.commentary, finished = !streaming)
         }
         is ItemBody.Command -> ActivityRow(
             id = item.id,
@@ -221,9 +222,9 @@ private fun UserMessage(text: String) {
 }
 
 @Composable
-private fun AssistantText(text: String, quiet: Boolean) {
+private fun AssistantText(text: String, quiet: Boolean, finished: Boolean) {
     val markdown = remember { IncrementalMarkdown() }
-    val blocks = remember(text) { markdown.blocks(text) }
+    val blocks = remember(text, finished) { markdown.blocks(text, finished) }
     val color = if (quiet) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface
     val style = if (quiet) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodyLarge
     // A list item's marker takes a column of its own, wide enough for the
@@ -292,7 +293,12 @@ private fun MarkdownBlockView(block: MarkdownBlock, style: TextStyle, color: Col
                 step,
                 Modifier
                     .padding(start = step * block.depth)
-                    .drawBehind { drawRoundRect(bar, size = Size(QUOTE_BAR.toPx(), size.height), cornerRadius = CornerRadius(2.dp.toPx())) }
+                    .drawBehind {
+                        val width = QUOTE_BAR.toPx()
+                        // At the start edge, which is the right one in a right-to-left layout.
+                        val x = if (layoutDirection == LayoutDirection.Rtl) size.width - width else 0f
+                        drawRoundRect(bar, Offset(x, 0f), Size(width, size.height), CornerRadius(2.dp.toPx()))
+                    }
                     .padding(start = QUOTE_BAR + 12.dp),
             )
         }
@@ -374,25 +380,33 @@ private val TABLE_COLUMN_LIMIT = 240.dp
 private val QUOTE_BAR = 3.dp
 
 /**
- * Column widths for [available] room: each as [wanted] when they all fit,
- * else each giving up its share of the room it has over its [least] (its
- * longest word), and no less than that, scrolling sideways when even that is
- * too wide.
+ * Column widths for [available] room: each as [wanted] when they all fit.
+ * Else the widest give up room first, all held to one width but none below
+ * its [least] (its longest word), so short columns such as file names stay
+ * on one line; when even the longest words don't fit, those, scrolling
+ * sideways.
  */
 internal fun fitColumns(wanted: IntArray, least: IntArray, available: Int): IntArray {
     val floor = IntArray(wanted.size) { minOf(least[it], wanted[it]) }
-    val over = wanted.sum() - available
-    if (over <= 0) return wanted
-    val slack = wanted.sum() - floor.sum()
-    if (slack <= over) return floor
-    // Each gives up in proportion to its slack; rounding's last pixels go from the first columns.
-    val widths = IntArray(wanted.size) { wanted[it] - ((wanted[it] - floor[it]).toLong() * over / slack).toInt() }
-    var left = widths.sum() - available
+    if (wanted.sum() <= available) return wanted
+    if (floor.sum() >= available) return floor
+    fun heldTo(cap: Int) = IntArray(wanted.size) { maxOf(floor[it], minOf(wanted[it], cap)) }
+    // The widest cap that fits: heldTo(0) is the floors, which do.
+    var low = 0
+    var high = wanted.max()
+    while (low < high) {
+        val cap = (low + high + 1) / 2
+        if (heldTo(cap).sum() <= available) low = cap else high = cap - 1
+    }
+    val widths = heldTo(low)
+    // A pixel each, first columns first, to the held ones: fewer are left than are held.
+    var left = available - widths.sum()
     for (i in widths.indices) {
-        if (left <= 0) break
-        val give = minOf(left, widths[i] - floor[i])
-        widths[i] -= give
-        left -= give
+        if (left == 0) break
+        if (widths[i] < wanted[i] && widths[i] == low) {
+            widths[i]++
+            left--
+        }
     }
     return widths
 }
