@@ -73,5 +73,16 @@ class DecisionSheetRoomTest {
         assertEquals(0, answersRoom(most = 0, header = 0, keep = 250))
     }
 
+    @Test
+    fun aLongHeaderLeavesTheRequestAndItsAnswersTheirShare() {
+        for (most in listOf(300, 640, 1000, 2000)) {
+            val header = headerRoom(most)
+            val keep = minOf(250, (most * REQUEST_SHARE).toInt())
+            val answers = answersRoom(most, header, keep)
+            assertTrue(header + answers + minOf(keep, most - header - answers) <= most, "most=$most")
+            assertTrue(most - header - answers > 0, "the request's body keeps some of $most")
+        }
+    }
+
     private operator fun Dp.div(by: Int): Dp = this / by.toFloat()
 }

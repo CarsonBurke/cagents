@@ -541,7 +541,7 @@ private fun DecisionPanel(
     val actions: @Composable (Modifier) -> Unit = { modifier ->
         // Scrolling only in what's left when even the answers don't fit.
         Column(modifier.verticalScroll(rememberScrollState())) {
-            Actions(decision, answers, features, live, sending, state, request, send, onReply, onStop, compact = fit == Fit.Beside)
+            Actions(decision, answers, features, live, sending, state, request, send, onReply, onStop, compact = fit == Fit.Beside, short = fit != null && fit != Fit.Stacked)
         }
     }
 
@@ -579,7 +579,7 @@ private fun DecisionPanel(
             .then(if (fit == Fit.Stacked) Modifier.animateContentSize() else Modifier),
         // On a tall sheet the header stays put while the request scrolls
         // beneath it; on a short one it scrolls away with the request.
-        header = { if (fit == Fit.Stacked) Column { header(null) } },
+        header = { if (fit == Fit.Stacked) Column(Modifier.verticalScroll(rememberScrollState())) { header(null) } },
         body = {
             if (fit == Fit.Stacked) {
                 inline(Modifier.heightIn(max = room.preferred).verticalScroll(scroll))
@@ -601,8 +601,8 @@ private fun DecisionPanel(
 
 /**
  * The request above its answers. The answers take what they need, but the
- * request's [header], pinned above it, and at least [keep] of its [body]
- * stay in view: the answers are measured within what's left after those,
+ * request's [header], pinned above it up to a share of the height, and
+ * at least [keep] of its [body] stay in view: the answers are measured within what's left after those,
  * and scroll if even that isn't enough; the body has the rest.
  */
 @Composable
@@ -617,13 +617,16 @@ private fun RequestOverAnswers(
         val loose = constraints.copy(minHeight = 0)
         if (!constraints.hasBoundedHeight) {
             val placed = (headerPart + bodyPart + answersPart).map { it.measure(loose) }
-            return@Layout layout(placed.maxOfOrNull { it.width } ?: constraints.minWidth, placed.sumOf { it.height }) {
+            return@Layout layout(
+                (placed.maxOfOrNull { it.width } ?: 0).coerceIn(constraints.minWidth, constraints.maxWidth),
+                placed.sumOf { it.height }.coerceAtLeast(constraints.minHeight),
+            ) {
                 var y = 0
                 placed.forEach { it.placeRelative(0, y); y += it.height }
             }
         }
         val most = constraints.maxHeight
-        val top = headerPart.map { it.measure(loose.copy(maxHeight = most)) }
+        val top = headerPart.map { it.measure(loose.copy(maxHeight = headerRoom(most))) }
         val topHeight = top.sumOf { it.height }
         val bottom = answersPart.map { it.measure(loose.copy(maxHeight = answersRoom(most, topHeight, keep.roundToPx()))) }
         val bottomHeight = bottom.sumOf { it.height }
@@ -637,6 +640,15 @@ private fun RequestOverAnswers(
         }
     }
 }
+
+/**
+ * The most height a pinned header takes of [most]: a long question at a
+ * large font scrolls within it rather than crowd out its choices.
+ */
+internal fun headerRoom(most: Int): Int = (most * HEADER_SHARE).toInt()
+
+/** The most of the sheet a pinned header takes. */
+private const val HEADER_SHARE = 0.4f
 
 /**
  * The most height the answers take of [most], below a pinned [header],
@@ -1049,6 +1061,7 @@ private fun Actions(
     onReply: (() -> Unit)?,
     onStop: (() -> Unit)?,
     compact: Boolean,
+    short: Boolean,
 ) {
     val noting = state.notingFor(request.id)?.let { id -> decision.refusals.firstOrNull { it.id == id } }
     Column(
@@ -1058,6 +1071,7 @@ private fun Actions(
         if (noting != null) {
             NoteComposer(
                 compact = compact,
+                short = short,
                 refusal = noting,
                 note = state.noteFor(request.id),
                 live = live,
@@ -1209,11 +1223,13 @@ private fun SecondaryButton(label: String, enabled: Boolean, sending: Boolean, m
  * refusal. The note may run to several lines, so the keyboard's enter key
  * starts a new one and the button sends it. [compact], on a short, wide
  * sheet such as a phone on its side, sets the note between its back and
- * send buttons, so both stay in view with the keyboard up.
+ * send buttons, so both stay in view with the keyboard up. On any [short]
+ * sheet the note starts a line tall and grows as it's written.
  */
 @Composable
 private fun NoteComposer(
     compact: Boolean,
+    short: Boolean,
     refusal: Choice,
     note: String,
     live: Boolean,
@@ -1229,7 +1245,7 @@ private fun NoteComposer(
             onValueChange = onNote,
             label = { Text("Note to the agent (optional)", maxLines = 1, overflow = TextOverflow.Ellipsis) },
             placeholder = { Text("What to do instead") },
-            minLines = if (compact) 1 else 2,
+            minLines = if (short) 1 else 2,
             maxLines = if (compact) 3 else 5,
             enabled = live,
             shape = RoundedCornerShape(12.dp),
