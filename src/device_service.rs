@@ -140,6 +140,16 @@ pub enum Operation {
         path: PathBuf,
         after: Option<String>,
     },
+    /// What identifies the contents of each image file a device window's
+    /// transcript shows, so its preview is read again only once the file
+    /// changes. Each path resolves as [`Operation::ReadImage`]'s does;
+    /// answered with [`Reply::ImageStamps`], at most [`MAX_IMAGE_STAMPS`] at
+    /// a time. Appended wire tag, since
+    /// [`crate::terminal_ipc::IMAGE_STAMPS_PROTOCOL`].
+    ImageStamps {
+        root: PathBuf,
+        paths: Vec<PathBuf>,
+    },
 }
 
 /// The most entries one [`Operation::ListPage`] answers with. Names are at
@@ -355,6 +365,48 @@ pub enum Reply {
         entries: Vec<Entry>,
         more: bool,
     },
+    /// One stamp per path of an [`Operation::ImageStamps`], in request order,
+    /// or none for a path that names no regular file the daemon can see.
+    /// Appended wire tag.
+    ImageStamps(Vec<Option<FileStamp>>),
+}
+
+/// The most paths one [`Operation::ImageStamps`] asks about.
+pub const MAX_IMAGE_STAMPS: usize = 256;
+
+/// What identifies the contents of a file without reading it: its length and
+/// modification time. A file rewritten in place or replaced changes one or
+/// the other, so a reader that kept what it decoded under a stamp reads the
+/// file again only once its stamp differs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FileStamp {
+    pub len: u64,
+    /// Since the Unix epoch; none where the filesystem keeps no time.
+    pub modified: Option<std::time::Duration>,
+}
+
+impl FileStamp {
+    pub fn of(metadata: &std::fs::Metadata) -> Self {
+        Self {
+            len: metadata.len(),
+            modified: metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok()),
+        }
+    }
+}
+
+/// The stamp of the image file `path` names, resolved as [`read_image_file`]
+/// resolves it, if it is a regular file. Never opens the file, so a FIFO or
+/// device node under the name cannot hold the daemon.
+#[cfg(feature = "host")]
+fn image_stamp(root: &std::path::Path, path: &std::path::Path) -> Option<FileStamp> {
+    if !path.is_absolute() && !root.is_absolute() {
+        return None;
+    }
+    let metadata = std::fs::metadata(root.join(path)).ok()?;
+    metadata.is_file().then(|| FileStamp::of(&metadata))
 }
 
 /// Daemon-resolved directories used for workspace navigation. No displaying
@@ -589,6 +641,16 @@ pub fn execute(operation: Operation) -> Result<Reply, String> {
         }
         Operation::ImageAssetSizes(references) => {
             crate::chat::attachment_assets::sizes(&references).map(Reply::ImageAssetSizes)
+        }
+        Operation::ImageStamps { root, paths } => {
+            if paths.len() > MAX_IMAGE_STAMPS {
+                return Err(format!(
+                    "ask about at most {MAX_IMAGE_STAMPS} images at a time"
+                ));
+            }
+            Ok(Reply::ImageStamps(
+                paths.iter().map(|path| image_stamp(&root, path)).collect(),
+            ))
         }
         Operation::Write {
             root,
@@ -1956,6 +2018,53 @@ mod tests {
         assert_eq!(
             read_image_file(&cwd, Path::new("../actual/image.png"), 32).unwrap(),
             b"correct image"
+        );
+    }
+
+    /// A transcript's images are checked together, each resolved as reading
+    /// it would be, without opening any of them.
+    #[test]
+    fn image_stamps_identify_each_regular_file_without_reading_it() {
+        let device = tempfile::tempdir().unwrap();
+        std::fs::write(device.path().join("mockup.png"), b"first").unwrap();
+        std::fs::create_dir(device.path().join("folder")).unwrap();
+        let fifo = device.path().join("pipe.png");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let stamps = |root: &Path, paths: Vec<PathBuf>| match execute(Operation::ImageStamps {
+            root: root.into(),
+            paths,
+        }) {
+            Ok(Reply::ImageStamps(stamps)) => stamps,
+            reply => panic!("unexpected reply {reply:?}"),
+        };
+        let asked = vec![
+            "mockup.png".into(),
+            device.path().join("mockup.png"),
+            "missing.png".into(),
+            "folder".into(),
+            "pipe.png".into(),
+        ];
+        let first = stamps(device.path(), asked.clone());
+        let stamp = first[0].expect("a regular file has a stamp");
+        assert_eq!(stamp.len, 5);
+        assert!(stamp.modified.is_some());
+        assert_eq!(first, vec![Some(stamp), Some(stamp), None, None, None]);
+        // A relative name has nothing to resolve against without a root.
+        assert_eq!(
+            stamps(Path::new("relative"), vec!["mockup.png".into()]),
+            vec![None]
+        );
+
+        std::fs::write(device.path().join("mockup.png"), b"rewritten").unwrap();
+        assert_ne!(stamps(device.path(), asked)[0], Some(stamp));
+
+        assert!(
+            execute(Operation::ImageStamps {
+                root: device.path().into(),
+                paths: vec!["mockup.png".into(); MAX_IMAGE_STAMPS + 1],
+            })
+            .is_err()
         );
     }
 

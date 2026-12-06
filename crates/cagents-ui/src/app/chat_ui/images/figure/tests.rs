@@ -83,7 +83,7 @@ fn a_local_image_is_read_once_then_only_checked_until_its_file_changes() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("mockup.png");
     let budget = Budget::new(1024, 1024);
-    let read = |url: &str, known| super::read(url, origin(directory.path()), known, &budget);
+    let read = |url: &str, known| super::read(url, origin(directory.path()), known, None, &budget);
     std::fs::write(&path, png(3, 2)).unwrap();
     let Outcome::Ready {
         handle,
@@ -117,7 +117,7 @@ fn a_local_image_is_read_once_then_only_checked_until_its_file_changes() {
 fn images_that_cannot_be_shown_say_why() {
     let directory = tempfile::tempdir().unwrap();
     let budget = Budget::new(1024, 1024);
-    let read = |url: &str, origin, known| super::read(url, origin, known, &budget);
+    let read = |url: &str, origin, known| super::read(url, origin, known, None, &budget);
     std::fs::write(directory.path().join("notes.png"), b"not an image").unwrap();
     let reason = |path: &str, origin: Origin| match read(path, origin, None) {
         Outcome::Failed { reason, .. } => reason,
@@ -169,7 +169,7 @@ fn an_unreadable_image_is_retried_after_permissions_change_without_a_content_cha
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("mockup.png");
     let budget = Budget::new(1024, 1024);
-    let read = |known| super::read("mockup.png", origin(directory.path()), known, &budget);
+    let read = |known| super::read("mockup.png", origin(directory.path()), known, None, &budget);
     std::fs::write(&path, png(3, 2)).unwrap();
     let before = std::fs::metadata(&path).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
@@ -196,7 +196,7 @@ fn a_file_read_defers_until_the_decoder_has_room() {
     let directory = tempfile::tempdir().unwrap();
     std::fs::write(directory.path().join("mockup.png"), png(3, 2)).unwrap();
     let budget = Budget::new(1024, 1024);
-    let read = || super::read("mockup.png", origin(directory.path()), None, &budget);
+    let read = || super::read("mockup.png", origin(directory.path()), None, None, &budget);
 
     let decoder = budget.block_decoder();
     assert!(matches!(read(), Outcome::Deferred(_)));
@@ -266,9 +266,263 @@ fn another_devices_preview_is_not_rechecked_without_a_stamp() {
         },
     );
     if let State::Ready { checked, .. } = &mut figures.store().entries.get_mut(&id).unwrap().state {
-        *checked -= REVALIDATE;
+        *checked -= REVALIDATE_DEVICE;
     }
     assert!(figures.begin(id, false, true).is_none());
+    figures.turn_finished();
+    assert!(
+        figures.begin(id, false, true).is_none(),
+        "a device that reports no stamps is never asked again"
+    );
+}
+
+fn stamp(len: u64) -> Stamp {
+    Stamp {
+        len,
+        modified: Some(Duration::from_secs(1_700_000_000)),
+    }
+}
+
+/// Shows a device image read under `stamp`, as a first load would.
+fn shown_on_device(figures: &Figures, url: &str, stamp: Stamp) -> u64 {
+    let id = figures.store().id(Key {
+        url: uri(url),
+        child: false,
+    });
+    let request = figures.begin(id, false, true).unwrap();
+    figures.complete(
+        id,
+        request.attempt,
+        Outcome::Ready {
+            handle: handle(1, 1),
+            path: url.into(),
+            stamp: Some(stamp),
+        },
+    );
+    id
+}
+
+#[test]
+fn a_device_preview_is_checked_after_a_while_or_once_a_turn_finishes() {
+    let figures = Figures::default();
+    let id = shown_on_device(&figures, "/x.png", stamp(1));
+    assert!(
+        figures.begin(id, false, true).is_none(),
+        "seeing a device image again soon asks its daemon nothing"
+    );
+    if let State::Ready { checked, .. } = &mut figures.store().entries.get_mut(&id).unwrap().state {
+        *checked -= REVALIDATE;
+    }
+    assert!(
+        figures.begin(id, false, true).is_none(),
+        "a device image is checked less often than a local one"
+    );
+    let sight = figures.store().entries[&id].sight;
+    let version = figures.version();
+    figures.turn_finished();
+    assert_ne!(
+        figures.store().entries[&id].sight,
+        sight,
+        "an image in view asks again when a turn finishes"
+    );
+    assert_ne!(figures.version(), version);
+    let request = figures
+        .begin(id, false, true)
+        .expect("a finished turn has the image checked however recently it was");
+    assert_eq!(request.known, Some(stamp(1)));
+    assert!(
+        figures.begin(id, false, true).is_none(),
+        "one check at a time"
+    );
+    assert!(matches!(
+        figures.complete(id, request.attempt, Outcome::Unchanged),
+        Next::Nothing
+    ));
+    assert!(
+        figures.begin(id, false, true).is_none(),
+        "an unchanged file is trusted again"
+    );
+    if let State::Ready { checked, .. } = &mut figures.store().entries.get_mut(&id).unwrap().state {
+        *checked -= REVALIDATE_DEVICE;
+    }
+    assert!(figures.begin(id, false, true).is_some());
+}
+
+fn device(root: &Path) -> Origin {
+    Origin {
+        device: Some("fixture-device".into()),
+        ..origin(root)
+    }
+}
+
+fn probe(id: u64, url: &str, known: Option<Stamp>) -> Probe {
+    Probe {
+        id,
+        request: Request {
+            url: uri(url),
+            attempt: 1,
+            known,
+        },
+    }
+}
+
+#[test]
+fn a_device_is_asked_about_every_image_in_one_request_and_only_changed_files_are_read() {
+    use crate::device_service::{Operation, Reply, Unanswered};
+    let probes = vec![
+        probe(1, "same.png", Some(stamp(1))),
+        probe(2, "/abs/rewritten.png", Some(stamp(1))),
+        probe(3, "new.png", None),
+        probe(4, "missing.png", Some(stamp(1))),
+    ];
+    let mut asked = Vec::new();
+    let found = super::found(probes.clone(), &device(Path::new("/work")), |operation| {
+        asked.push(operation.clone());
+        let Operation::ImageStamps { paths, .. } = operation else {
+            panic!("only stamps are asked for");
+        };
+        Ok(Reply::ImageStamps(
+            paths
+                .iter()
+                .map(|path| match path.to_str().unwrap() {
+                    "/work/same.png" => Some(stamp(1)),
+                    "/abs/rewritten.png" => Some(stamp(2)),
+                    "/work/new.png" => Some(stamp(3)),
+                    _ => None,
+                })
+                .collect(),
+        ))
+    });
+    assert_eq!(
+        asked,
+        vec![Operation::ImageStamps {
+            root: "/work".into(),
+            paths: vec![
+                "/work/same.png".into(),
+                "/abs/rewritten.png".into(),
+                "/work/new.png".into(),
+                "/work/missing.png".into(),
+            ],
+        }],
+        "one request names every image, resolved as reading them would be"
+    );
+    let found: Vec<_> = found
+        .into_iter()
+        .map(|probed| (probed.id, probed.found))
+        .collect();
+    assert_eq!(
+        found,
+        vec![
+            (1, Found::Unchanged),
+            (2, Found::Read(Some(stamp(2)))),
+            (3, Found::Read(Some(stamp(3)))),
+            // Reading says why the file can't be shown.
+            (4, Found::Read(None)),
+        ]
+    );
+
+    // An older device is not asked, and its images are read as before.
+    let found = super::found(probes.clone(), &device(Path::new("/work")), |_| {
+        Err(Unanswered::Outdated(String::new()))
+    });
+    assert!(found.iter().all(|probed| probed.found == Found::Read(None)));
+
+    // A device that can't be reached keeps what is shown.
+    let found = super::found(probes, &device(Path::new("/work")), |_| {
+        Err(Unanswered::Unreached("gone".into()))
+    });
+    let found: Vec<_> = found
+        .into_iter()
+        .map(|probed| (probed.id, probed.found))
+        .collect();
+    assert_eq!(
+        found,
+        vec![
+            (1, Found::Unchanged),
+            (2, Found::Unchanged),
+            (3, Found::Read(None)),
+            (4, Found::Unchanged),
+        ]
+    );
+}
+
+#[test]
+fn a_long_transcript_asks_a_device_in_bounded_requests() {
+    use crate::device_service::{MAX_IMAGE_STAMPS, Operation, Reply};
+    let probes: Vec<_> = (0..MAX_IMAGE_STAMPS as u64 + 3)
+        .map(|id| probe(id, &format!("/abs/{id}.png"), None))
+        .collect();
+    let mut sizes = Vec::new();
+    let found = super::found(probes, &device(Path::new("/work")), |operation| {
+        let Operation::ImageStamps { paths, .. } = operation else {
+            panic!("only stamps are asked for");
+        };
+        sizes.push(paths.len());
+        Ok(Reply::ImageStamps(
+            paths
+                .iter()
+                .map(|path| {
+                    let id: u64 = path.file_stem().unwrap().to_str().unwrap().parse().unwrap();
+                    Some(stamp(id))
+                })
+                .collect(),
+        ))
+    });
+    assert_eq!(sizes, vec![MAX_IMAGE_STAMPS, 3]);
+    assert!(
+        found
+            .iter()
+            .all(|probed| probed.found == Found::Read(Some(stamp(probed.id))))
+    );
+}
+
+#[test]
+fn a_child_conversations_relative_image_is_not_asked_about() {
+    let child = Origin {
+        child: true,
+        ..device(Path::new("/work"))
+    };
+    let mut asked = Vec::new();
+    let found = super::found(
+        vec![probe(1, "docs/x.png", None), probe(2, "/abs/x.png", None)],
+        &child,
+        |operation| {
+            asked.push(operation);
+            Ok(crate::device_service::Reply::ImageStamps(vec![Some(
+                stamp(1),
+            )]))
+        },
+    );
+    assert_eq!(
+        asked,
+        vec![crate::device_service::Operation::ImageStamps {
+            root: "/work".into(),
+            paths: vec!["/abs/x.png".into()],
+        }]
+    );
+    assert_eq!(found[0].found, Found::Read(None));
+    assert_eq!(found[1].found, Found::Read(Some(stamp(1))));
+}
+
+#[test]
+fn gathered_images_leave_out_requests_overtaken_since() {
+    let figures = Figures::default();
+    let id = shown_on_device(&figures, "/x.png", stamp(1));
+    figures.turn_finished();
+    let request = figures.begin(id, false, true).unwrap();
+    assert!(
+        figures.gather(Probe { id, request }),
+        "the first schedules the request"
+    );
+    let other = shown_on_device(&figures, "/y.png", stamp(1));
+    figures.turn_finished();
+    let request = figures.begin(other, false, true).unwrap();
+    assert!(!figures.gather(Probe { id: other, request }));
+    // Another device forgets what was read before.
+    figures.sync(Path::new("/work"), Some("other"), true);
+    figures.sync(Path::new("/work"), Some("fixture-device"), true);
+    assert!(figures.gathered().is_empty());
+    assert!(figures.gathered().is_empty(), "taken once");
 }
 
 #[test]
