@@ -4,8 +4,6 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.cagents.mobile.android.data.ConnectionSettings
-import dev.cagents.mobile.android.data.Draft
-import dev.cagents.mobile.android.data.DraftStore
 import dev.cagents.mobile.android.graph
 import dev.cagents.mobile.android.ssh.PhoneKey
 import dev.cagents.mobile.android.ssh.Replacement
@@ -33,9 +31,6 @@ import kotlinx.coroutines.withContext
 import kotlin.random.Random
 
 data class PhoneKeyInfo(val openSsh: String, val fingerprint: String, val hardwareBacked: Boolean)
-
-/** One writer for drafts, so a draft's saves land in the order they were made. */
-private val draftWriter = Dispatchers.IO.limitedParallelism(1)
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val graph = app.graph
@@ -144,7 +139,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         graph.settings.save(new)
         val changed = !old.sameComputer(graph.settings.settings.value)
         // Drafts were written to the old computer's conversations.
-        if (changed) writeDrafts { clear() }
+        if (changed) graph.drafts.clear()
         // Closing the old connection may wait on the network.
         viewModelScope.launch(Dispatchers.Default) { controller.restart(computerChanged = changed) }
     }
@@ -190,16 +185,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun send(session: String, text: String, mode: SendMode, image: ImageAttachment?, done: (Boolean) -> Unit) =
         act(onSuccess = { done(true) }, onFailure = { done(false) }) { controller.send(session, text, mode, image) }
 
-    /** The draft kept for [session], if any. */
-    suspend fun loadDraft(session: String): Draft? = withContext(draftWriter) { graph.drafts.load(session) }
-
-    /** Keeps [draft] for [session], or forgets it when empty. Outlives this screen and the view model. */
-    fun saveDraft(session: String, draft: Draft) = writeDrafts { save(session, draft) }
-
-    /** Off the main thread and in order, on the app's scope, so leaving a screen doesn't cancel the last write. */
-    private fun writeDrafts(write: DraftStore.() -> Unit) {
-        graph.scope.launch(draftWriter) { graph.drafts.write() }
-    }
+    /** Where drafts are kept: for each conversation of each computer, in order, outliving screens. */
+    val drafts get() = graph.drafts
 
     suspend fun readDetail(request: Call.ReadDetail) = controller.readDetail(request)
 

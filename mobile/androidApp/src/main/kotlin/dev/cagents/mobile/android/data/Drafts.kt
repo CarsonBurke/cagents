@@ -1,9 +1,14 @@
 package dev.cagents.mobile.android.data
 
 import dev.cagents.mobile.protocol.ImageAttachment
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.io.FileOutputStream
 import java.security.MessageDigest
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.days
@@ -14,11 +19,12 @@ data class Draft(val text: String = "", val image: ImageAttachment? = null) {
 }
 
 /**
- * Drafts kept on disk, one file per conversation, so leaving a
+ * Drafts kept on disk, one per conversation of one computer, so leaving a
  * conversation, or Android ending the app meanwhile, loses nothing. Only
- * the [limit] most recently written are kept, and none older than [maxAge];
- * a photo makes a draft up to about 700 KB. Blocking: call it off the main
- * thread. Safe to call from any thread.
+ * the [limit] most recently written are kept, and none older than [maxAge].
+ * A draft's photo, up to about 700 KB, is a file of its own, written only
+ * when the photo changes, so saving as the person types stays small.
+ * Blocking: call it off the main thread. Safe to call from any thread.
  */
 class DraftStore(
     private val dir: File,
@@ -27,38 +33,61 @@ class DraftStore(
     private val now: () -> Long = System::currentTimeMillis,
 ) {
     @Serializable
-    private class Stored(val session: String, val text: String, val imageName: String? = null, val imagePng: String? = null)
+    private class Stored(
+        val computer: String,
+        val session: String,
+        val text: String,
+        val imageName: String? = null,
+        /** A digest of the photo's file, so a photo from another write is never taken for this one's. */
+        val imageDigest: String? = null,
+    )
 
     private val json = Json { ignoreUnknownKeys = true }
 
-    /** The draft for [session], or null when there is none or it can't be read. */
+    /** The digest of the photo each draft's file holds, as far as this store has seen. */
+    private val photos = mutableMapOf<String, String>()
+
+    /** The draft for [session] on [computer], or null when there is none or it can't be read. */
     @Synchronized
-    fun load(session: String): Draft? {
-        val file = fileFor(session)
+    fun load(computer: String, session: String): Draft? {
+        val key = keyFor(computer, session)
+        val file = textFile(key)
         val stored = runCatching { json.decodeFromString<Stored>(file.readText()) }.getOrNull() ?: return null
-        if (stored.session != session || now() - file.lastModified() > maxAge.inWholeMilliseconds) return null
-        val image = if (stored.imageName != null && stored.imagePng != null) ImageAttachment(stored.imageName, stored.imagePng) else null
+        if (stored.computer != computer || stored.session != session) return null
+        if (now() - file.lastModified() > maxAge.inWholeMilliseconds) return null
+        val image = stored.imageName?.let { name ->
+            val content = runCatching { imageFile(key).readText() }.getOrNull() ?: return@let null
+            val digest = digest(content)
+            if (digest != stored.imageDigest) return@let null
+            photos[key] = digest
+            ImageAttachment(name, content)
+        }
         return Draft(stored.text, image).takeUnless { it.isEmpty }
     }
 
-    /** Keeps [draft] for [session], or forgets the one kept when it is empty, as once it is sent. */
+    /** Keeps [draft] for [session] on [computer], or forgets the one kept when it is empty, as once it is sent. */
     @Synchronized
-    fun save(session: String, draft: Draft) {
-        val file = fileFor(session)
+    fun save(computer: String, session: String, draft: Draft) {
+        val key = keyFor(computer, session)
         if (draft.isEmpty) {
-            file.delete()
+            forget(key)
             return
         }
         dir.mkdirs()
-        val stored = Stored(session, draft.text, draft.image?.name, draft.image?.pngBase64)
-        // Written whole, then moved into place, so a draft is never half written.
-        val partial = File(dir, file.name + ".partial")
-        partial.writeText(json.encodeToString(stored))
-        partial.setLastModified(now())
-        if (!partial.renameTo(file)) {
-            partial.delete()
-            return
+        val image = draft.image
+        val imageDigest = image?.let { digest(it.pngBase64) }
+        val photo = imageFile(key)
+        when {
+            imageDigest == null -> {
+                photo.delete()
+                photos -= key
+            }
+            photos[key] != imageDigest || !photo.exists() -> {
+                writeWhole(photo, image.pngBase64)
+                photos[key] = imageDigest
+            }
         }
+        writeWhole(textFile(key), json.encodeToString(Stored(computer, session, draft.text, image?.name, imageDigest)))
         prune()
     }
 
@@ -66,21 +95,74 @@ class DraftStore(
     @Synchronized
     fun clear() {
         dir.listFiles()?.forEach { it.delete() }
+        photos.clear()
+    }
+
+    private fun forget(key: String) {
+        textFile(key).delete()
+        imageFile(key).delete()
+        photos -= key
+    }
+
+    /** Writes [content] to [file] whole and on the disk before it takes the old one's place. */
+    private fun writeWhole(file: File, content: String) {
+        val partial = File(dir, file.name + PARTIAL)
+        try {
+            FileOutputStream(partial).use { out ->
+                out.write(content.toByteArray())
+                out.fd.sync()
+            }
+            partial.setLastModified(now())
+            if (!partial.renameTo(file)) error("Couldn't move the draft into place")
+        } finally {
+            partial.delete()
+        }
     }
 
     private fun prune() {
         val oldest = now() - maxAge.inWholeMilliseconds
-        val files = dir.listFiles { file -> file.name.endsWith(SUFFIX) }.orEmpty().sortedByDescending { it.lastModified() }
-        files.forEachIndexed { i, file -> if (i >= limit || file.lastModified() < oldest) file.delete() }
+        val files = dir.listFiles().orEmpty()
+        // Left by a write that never finished, or a photo whose draft is gone.
+        val names = files.mapTo(HashSet()) { it.name }
+        files.filter { it.name.endsWith(PARTIAL) || (it.name.endsWith(IMAGE) && it.name.removeSuffix(IMAGE) + TEXT !in names) }
+            .forEach { it.delete() }
+        files.filter { it.name.endsWith(TEXT) }.sortedByDescending { it.lastModified() }.forEachIndexed { i, file ->
+            if (i >= limit || file.lastModified() < oldest) forget(file.name.removeSuffix(TEXT))
+        }
     }
 
-    /** A file name for [session], whatever characters its ID holds. */
-    private fun fileFor(session: String): File {
-        val digest = MessageDigest.getInstance("SHA-256").digest(session.toByteArray())
-        return File(dir, digest.joinToString("") { "%02x".format(it) }.take(32) + SUFFIX)
-    }
+    private fun textFile(key: String) = File(dir, key + TEXT)
+    private fun imageFile(key: String) = File(dir, key + IMAGE)
+
+    /** A file name for [session] on [computer], whatever characters they hold. */
+    private fun keyFor(computer: String, session: String) = digest("$computer\u0000$session").take(32)
+
+    private fun digest(text: String) =
+        MessageDigest.getInstance("SHA-256").digest(text.toByteArray()).joinToString("") { "%02x".format(it) }
 
     private companion object {
-        const val SUFFIX = ".json"
+        const val TEXT = ".json"
+        const val IMAGE = ".image"
+        const val PARTIAL = ".partial"
+    }
+}
+
+/**
+ * [DraftStore] for the app: reads and writes off the main thread, one at a
+ * time in the order they were asked for, on [scope], so leaving a screen
+ * doesn't cancel its last write. A write that fails is [failed], not thrown.
+ */
+class Drafts(private val store: DraftStore, private val scope: CoroutineScope, private val failed: (Throwable) -> Unit = {}) {
+    private val writer = Dispatchers.IO.limitedParallelism(1)
+
+    suspend fun load(computer: String, session: String): Draft? =
+        withContext(writer) { runCatching { store.load(computer, session) }.onFailure(failed).getOrNull() }
+
+    fun save(computer: String, session: String, draft: Draft) = write { save(computer, session, draft) }
+
+    fun clear() = write { clear() }
+
+    private fun write(change: DraftStore.() -> Unit) {
+        scope.launch(writer) { runCatching { store.change() }.onFailure(failed) }
     }
 }

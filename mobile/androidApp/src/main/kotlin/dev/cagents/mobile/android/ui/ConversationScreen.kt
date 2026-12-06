@@ -59,45 +59,48 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
-import androidx.compose.runtime.key
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import dev.cagents.mobile.android.data.Draft
-import dev.cagents.mobile.client.Conversation
 import dev.cagents.mobile.client.ConnectionState
+import dev.cagents.mobile.client.Conversation
 import dev.cagents.mobile.client.RemoteState
 import dev.cagents.mobile.protocol.ConversationState
 import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.PlanStatus
 import dev.cagents.mobile.protocol.SendMode
+import kotlin.time.Duration.Companion.milliseconds
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
-import kotlin.time.Duration.Companion.milliseconds
 
 /** How far from the newest item still counts as at the end. */
 private const val END_SLOP_PX = 48
@@ -118,6 +121,8 @@ fun ConversationScreen(
     // Watched for as long as this screen is on the back stack: across
     // configuration changes, not just while composed.
     val watch = viewModel(key = "watch/$session") { ConversationWatch(vm, session) }
+    // Kept before Android may end the app in the background.
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { watch.keep() }
     // Only what this screen shows, so the session list and other
     // conversations changing don't recompose it.
     val view by remember(session) {
@@ -240,35 +245,74 @@ private data class ConversationView(
  */
 @OptIn(FlowPreview::class)
 private class ConversationWatch(private val vm: MainViewModel, private val session: String) : ViewModel() {
-    var text by mutableStateOf("")
+    var input by mutableStateOf(TextFieldValue())
+    val text: String get() = input.text
     var image by mutableStateOf<ImageAttachment?>(null)
     var sending by mutableStateOf(false)
+        private set
+
+    /** Whether the draft kept before has been read back. Until then the field waits, so nothing typed is lost to it. */
+    var restored by mutableStateOf(false)
+        private set
+
+    /** The computer the draft is kept for, even if the phone is set up for another meanwhile. */
+    private val computer = vm.settings.value.computer
 
     /** What is kept on the phone, once the draft kept before has been read back; null until then. */
     private var saved: Draft? = null
 
+    /** The draft on its way to the computer, which the phone no longer keeps unless it doesn't arrive. */
+    private var inFlight: Draft? = null
+
     init {
         vm.openConversation(session)
         viewModelScope.launch {
-            val kept = vm.loadDraft(session) ?: Draft()
-            // Unless the person started writing meanwhile.
-            if (text.isEmpty() && image == null) {
-                text = kept.text
-                image = kept.image
-            }
+            val kept = vm.drafts.load(computer, session) ?: Draft()
+            if (text.isEmpty()) input = TextFieldValue(kept.text, TextRange(kept.text.length))
+            if (image == null) image = kept.image
             saved = kept
+            restored = true
             snapshotFlow { Draft(text, image) }.debounce(DRAFT_SAVE_DELAY).collect(::save)
         }
+    }
+
+    /** Sends the draft as [text]; [done] says whether the computer took it. */
+    fun send(text: String, mode: SendMode, done: (Boolean) -> Unit) {
+        val draft = Draft(this.text, image)
+        sending = true
+        inFlight = draft
+        // Forgotten now, so a message that arrives never comes back as a
+        // draft, even if the person leaves or Android ends the app first.
+        saved = Draft()
+        vm.drafts.save(computer, session, Draft())
+        vm.send(session, text, mode, draft.image) { delivered ->
+            sending = false
+            inFlight = null
+            if (delivered) {
+                if (this.text == draft.text) input = TextFieldValue()
+                if (image === draft.image) image = null
+            } else {
+                // Kept again, as it is still to send; also once the screen is gone.
+                save(Draft(this.text, image))
+            }
+            done(delivered)
+        }
+    }
+
+    /** Writes the draft now rather than once typing pauses. */
+    fun keep() {
+        val draft = Draft(text, image)
+        if (draft != inFlight) save(draft)
     }
 
     private fun save(draft: Draft) {
         if (saved == null || draft == saved) return
         saved = draft
-        vm.saveDraft(session, draft)
+        vm.drafts.save(computer, session, draft)
     }
 
     override fun onCleared() {
-        save(Draft(text, image))
+        keep()
         vm.closeConversation(session)
     }
 }
@@ -551,7 +595,7 @@ private fun Composer(
     val busy = state.busy
     val hasDraft = text.isNotBlank() || image != null
     val canAttach = details && state.canAttachImage
-    val canSend = connected && hasDraft && !sending && !preparing && (state.ready || busy)
+    val canSend = connected && hasDraft && !sending && !preparing && watch.restored && (state.ready || busy)
         && (image == null || canAttach)
 
     Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
@@ -567,6 +611,13 @@ private fun Composer(
             }
         }
         imageError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+        if (image != null && !canAttach && connected) {
+            Text(
+                "This conversation can’t take a photo now. Remove it to send.",
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
         AnimatedVisibility(visible = busy && hasDraft) {
             SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
                 listOf(SendMode.Steer to "Steer now", SendMode.Queue to "After this turn").forEachIndexed { index, (value, label) ->
@@ -590,8 +641,9 @@ private fun Composer(
                 }
             }
             OutlinedTextField(
-                value = text,
-                onValueChange = { watch.text = it },
+                value = watch.input,
+                onValueChange = { watch.input = it },
+                readOnly = !watch.restored,
                 placeholder = {
                     Text(
                         when {
@@ -620,16 +672,11 @@ private fun Composer(
             } else {
                 FilledIconButton(
                     onClick = {
-                        watch.sending = true
                         stopArmed = false
                         lastSend++
-                        val sent = text
-                        vm.send(session, sent.trim(), if (busy) mode else SendMode.Send, image) { delivered ->
-                            watch.sending = false
+                        watch.send(text.trim(), if (busy) mode else SendMode.Send) { delivered ->
                             if (delivered) {
                                 onSent()
-                                if (watch.text == sent) watch.text = ""
-                                if (watch.image === image) watch.image = null
                                 // Count the delay from when the text cleared and Stop appeared.
                                 lastSend++
                             }
