@@ -410,8 +410,8 @@ class RemoteController(
 
     suspend fun interrupt(session: String) = call(Call.Interrupt(session))
     suspend fun loadEarlier(session: String) = call(Call.LoadEarlier(session))
-    suspend fun answer(session: String, request: String, action: String, answers: List<FieldAnswer>) =
-        call(Call.Answer(session, request, action, answers))
+    suspend fun answer(session: String, request: String, action: String, answers: List<FieldAnswer>, note: String = "") =
+        call(Call.Answer(session, request, action, answers, note))
 
     /** Refresh the read checkpoint without replacing the existing watch. */
     suspend fun refreshConversationForRead(session: String) {

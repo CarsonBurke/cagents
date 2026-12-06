@@ -264,10 +264,26 @@ private fun UserMessage(text: String) {
 
 @Composable
 private fun AssistantText(text: String, quiet: Boolean, finished: Boolean) {
+    MarkdownText(
+        text,
+        finished = finished,
+        style = if (quiet) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodyLarge,
+        color = if (quiet) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+    )
+}
+
+/** [text] set as Markdown, as an answer is; [finished] once no more of it is coming. */
+@Composable
+internal fun MarkdownText(
+    text: String,
+    modifier: Modifier = Modifier,
+    finished: Boolean = true,
+    style: TextStyle = MaterialTheme.typography.bodyLarge,
+    color: Color = MaterialTheme.colorScheme.onSurface,
+) {
     val markdown = remember { IncrementalMarkdown() }
     val blocks = remember(text, finished) { markdown.blocks(text, finished) }
-    val color = if (quiet) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface
-    val style = if (quiet) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodyLarge
     // A list item's marker takes a column of its own, wide enough for the
     // answer's longest number, and a nested list's marker sits where its
     // parent's text starts.
@@ -277,7 +293,7 @@ private fun AssistantText(text: String, quiet: Boolean, finished: Boolean) {
     val markerWidth = with(LocalDensity.current) { (style.fontSize * maxOf(1.5f, 0.62f * longestMarker)).toDp() }
     val step = markerWidth + MARKER_GAP
     SelectionContainer {
-        MarkdownColumn(blocks, style, color, markerWidth, step, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp))
+        MarkdownColumn(blocks, style, color, markerWidth, step, modifier)
     }
 }
 

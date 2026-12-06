@@ -214,6 +214,7 @@ build host, in the task's tool copy (`.worktrees/cev-NAME-tool`, made by
 export CAGENTS_EVIDENCE_TASK=~/.local/state/cev/NAME
 tests/fixtures/sidebar-rail-scene.sh seed      # once: projects and channels
 tests/fixtures/mobile-scene.sh live            # the agents a phone would see
+tests/fixtures/mobile-scene.sh decisions       # optional: a long command, a patch, several requests
 scripts/mobile-emulator start                  # waits for the emulator slot; 2 cores, 2 GiB
 scripts/mobile-emulator install androidApp-debug.apk
 scripts/mobile-pair-fixture start "$CAGENTS_EVIDENCE_TASK/target-before/dev-runtime" \
@@ -242,7 +243,8 @@ server, and its systemd scope is capped at 4 GiB and emptied when it ends.
 
 The scene has chats waiting on an approval and on a question, one at work
 that streams its answer on `stream`, finished and failed ones, and terminal
-agents. `mobile-emulator shot` uses the emulator's own capture: with software
+agents. `decisions` adds chats waiting on a long command with a session
+grant, on a patch, and on several requests at once. `mobile-emulator shot` uses the emulator's own capture: with software
 rendering, `adb shell screencap` can keep returning the launch splash.
 A debug build's first screen after an install can take half a minute to draw
 while the guest compiles it; wait for it rather than reading the splash as a

@@ -1,0 +1,1097 @@
+package dev.cagents.mobile.android.ui
+
+import androidx.compose.animation.animateContentSize
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.shape.CornerSize
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.HelpOutline
+import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
+import androidx.compose.material.icons.outlined.CheckBox
+import androidx.compose.material.icons.outlined.CheckBoxOutlineBlank
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material.icons.outlined.OpenInFull
+import androidx.compose.material.icons.outlined.PanTool
+import androidx.compose.material.icons.outlined.RadioButtonChecked
+import androidx.compose.material.icons.outlined.RadioButtonUnchecked
+import androidx.compose.material.icons.outlined.VerifiedUser
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.VerticalDivider
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
+import androidx.core.view.WindowCompat
+import dev.cagents.mobile.client.Answers
+import dev.cagents.mobile.client.Decision
+import dev.cagents.mobile.client.DecisionKind
+import dev.cagents.mobile.client.FieldValue
+import dev.cagents.mobile.client.Material
+import dev.cagents.mobile.client.choose
+import dev.cagents.mobile.client.initialAnswers
+import dev.cagents.mobile.client.type
+import dev.cagents.mobile.protocol.Choice
+import dev.cagents.mobile.protocol.Feature
+import dev.cagents.mobile.protocol.FieldAnswer
+import dev.cagents.mobile.protocol.PendingRequest
+import dev.cagents.mobile.protocol.RequestField
+import kotlinx.coroutines.delay
+import kotlin.time.Duration.Companion.milliseconds
+
+/** How long a decision waits before taking a tap, so one meant for what was there before can't answer it. */
+private val ARM_DELAY = 500.milliseconds
+
+/** The widest a decision reads at, on a tablet or a phone on its side. */
+private val SHEET_MEASURE = 720.dp
+
+/** How a decision answers: the chosen action, the answers, a note, and whether the computer took it. */
+typealias DecisionAnswer = (request: String, action: String, answers: List<FieldAnswer>, note: String, done: (Boolean) -> Unit) -> Unit
+
+/**
+ * What the person has done towards the decisions of one conversation: which
+ * request they are looking at, what they have chosen and typed for each, a
+ * note they are writing, and whether they put the sheet aside to reply
+ * instead. Any screen that shows a conversation's requests holds one, so the
+ * Attention list can open the same sheet for a request it lists.
+ */
+@Stable
+class DecisionSheetState internal constructor(selected: String?) {
+    /** The request in front of the person, by ID; the first when it is gone. */
+    var selected by mutableStateOf(selected)
+
+    /** Whether the person chose to reply without deciding, which folds the sheet away until they open it again. */
+    var replying by mutableStateOf(false)
+
+    /**
+     * The request the sheet fills the screen for, to read a long command or
+     * patch. Only that one: another that takes its place, answered or
+     * withdrawn elsewhere, opens in the sheet as usual.
+     */
+    var expandedFor by mutableStateOf<String?>(null)
+
+    private val answers = mutableStateMapOf<String, Answers>()
+    private val notes = mutableStateMapOf<String, String>()
+    private val noting = mutableStateMapOf<String, String>()
+
+    /** The action being sent for a request, while it is on its way. */
+    private val sending = mutableStateMapOf<String, String>()
+
+    internal fun answersFor(request: PendingRequest): Answers = answers[request.id] ?: initialAnswers(request)
+    internal fun setAnswers(request: String, value: Answers) { answers[request] = value }
+
+    internal fun noteFor(request: String): String = notes[request].orEmpty()
+    internal fun setNote(request: String, value: String) { notes[request] = value }
+
+    /** The refusal whose note is being written, if any. */
+    internal fun notingFor(request: String): String? = noting[request]
+    internal fun setNoting(request: String, action: String?) {
+        if (action == null) noting -= request else noting[request] = action
+    }
+
+    internal fun sendingFor(request: String): String? = sending[request]
+    internal fun setSending(request: String, action: String?) {
+        if (action == null) sending -= request else sending[request] = action
+    }
+
+    /** The request to show of [requests]: the one selected, else the first. */
+    fun current(requests: List<PendingRequest>): PendingRequest? =
+        requests.firstOrNull { it.id == selected } ?: requests.firstOrNull()
+
+    /** Shows [request] next, as the Attention list does when the person picks one. */
+    fun open(request: String) {
+        selected = request
+        replying = false
+    }
+
+    /** Forgets what was answered of requests no longer pending. */
+    internal fun keepOnly(requests: List<PendingRequest>) {
+        val ids = requests.mapTo(HashSet()) { it.id }
+        listOf(answers, notes, noting, sending).forEach { map -> map.keys.retainAll(ids) }
+    }
+}
+
+/** A [DecisionSheetState] kept for as long as its caller, starting at [request] when given. */
+@Composable
+fun rememberDecisionSheetState(key: Any, request: String? = null): DecisionSheetState =
+    remember(key) { DecisionSheetState(request) }
+
+/** What the computer serves that a decision uses. */
+data class DecisionFeatures(val typedAnswers: Boolean, val notes: Boolean) {
+    internal companion object {
+        fun of(caps: Capabilities) = DecisionFeatures(caps.can(Feature.TypedAnswers), caps.can(Feature.ActionNotes))
+    }
+}
+
+/**
+ * The decisions a conversation waits on, docked at the bottom of its screen
+ * in place of the composer: what the agent wants to do and why, the command
+ * or patch in full, and the answers, the safe one first. With several
+ * waiting, it says how many and steps between them; answering one shows the
+ * next.
+ *
+ * [onReply] folds the sheet away to write to the agent instead; [onStop]
+ * stops the turn, offered only for a request that can't be answered here.
+ */
+@Composable
+fun DecisionSheet(
+    requests: List<PendingRequest>,
+    state: DecisionSheetState,
+    directory: String?,
+    features: DecisionFeatures,
+    enabled: Boolean,
+    onAnswer: DecisionAnswer,
+    onReply: (() -> Unit)?,
+    onStop: (() -> Unit)?,
+    modifier: Modifier = Modifier,
+    trailing: @Composable () -> Unit = {},
+) {
+    LaunchedEffect(requests) { state.keepOnly(requests) }
+    val request = state.current(requests) ?: return
+    val decision = remember(request, directory) { Decision(request, directory) }
+
+    if (state.expandedFor == request.id) {
+        Dialog(
+            onDismissRequest = { state.expandedFor = null },
+            properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
+        ) {
+            LightSystemBars()
+            Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surfaceContainerLow) {
+                Box(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding(), Alignment.TopCenter) {
+                    Column(Modifier.widthIn(max = SHEET_MEASURE)) {
+                        DecisionPanel(
+                            requests, request, decision, state, features, enabled, onAnswer,
+                            onReply = onReply?.let { reply -> { state.expandedFor = null; reply() } },
+                            onStop = onStop,
+                            room = null,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        shadowElevation = 6.dp,
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        // The room the sheet has: what the screen leaves below the status
+        // bar, the conversation's title and a glimpse of the conversation,
+        // above the keyboard when it is up. The caller sets the sheet above
+        // the keyboard and the navigation bar.
+        BoxWithConstraints(Modifier.fillMaxWidth(), Alignment.TopCenter) {
+            val screen = LocalConfiguration.current.screenHeightDp.dp
+            val statusBar = with(LocalDensity.current) { WindowInsets.statusBars.getTop(this).toDp() }
+            val height = if (maxHeight == Dp.Infinity) screen else maxHeight
+            val room = (height - statusBar - ABOVE_THE_SHEET).coerceAtLeast(MIN_ROOM)
+            // Short, as a phone on its side or with the keyboard up: the
+            // conversation gives the sheet all the height below its title, and
+            // the answers stay in view, beside the request when there's the
+            // width for both or else beneath it.
+            val fit = when {
+                room >= TIGHT_ROOM -> Fit.Stacked
+                maxWidth >= BESIDE_WIDTH -> Fit.Beside
+                else -> Fit.Tight
+            }
+            // Never more than there is: with the keyboard up on a phone on its
+            // side, the title gives way before the answers do.
+            val all = (height - statusBar - TITLE_BAR).coerceAtLeast(MIN_ROOM).coerceAtMost(height)
+            val answersWidth = minOf(ANSWERS_WIDTH, maxWidth * ANSWERS_WIDTH_SHARE)
+            Column(Modifier.widthIn(max = if (fit == Fit.Beside) maxWidth else SHEET_MEASURE)) {
+                DecisionPanel(
+                    requests, request, decision, state, features, enabled, onAnswer,
+                    onReply = onReply,
+                    onStop = onStop,
+                    room = when (fit) {
+                        Fit.Stacked -> Room(room, preferred = screen * if (screen < 700.dp) 0.5f else 0.42f, fit)
+                        else -> Room(all, preferred = height, fit, answersWidth = answersWidth)
+                    },
+                )
+                trailing()
+            }
+        }
+    }
+}
+
+/** What the conversation keeps above the sheet: its title bar and a glimpse of the conversation. */
+private val ABOVE_THE_SHEET = 120.dp
+
+/** The conversation's title bar, which stays above the sheet however short the screen. */
+private val TITLE_BAR = 64.dp
+
+/**
+ * The least width at which a short sheet sets its answers beside the
+ * request: a phone on its side, even with the list beside the conversation.
+ */
+private val BESIDE_WIDTH = 440.dp
+
+/** The most of a short sheet the answers take beneath the request, leaving the rest to the request. */
+private const val ANSWERS_SHARE = 0.5f
+
+/** How wide the answers are beside the request, at most, and as a share of the sheet's width. */
+private val ANSWERS_WIDTH = 300.dp
+private const val ANSWERS_WIDTH_SHARE = 0.42f
+
+/** The least the sheet takes however little the screen leaves. */
+private val MIN_ROOM = 160.dp
+
+/** Below this, the sheet takes the whole height below the title, as [Fit.Tight] or [Fit.Beside]. */
+private val TIGHT_ROOM = 400.dp
+
+/** How many lines of a command or patch the sheet shows before offering the whole request. */
+private const val INLINE_LINES = 120
+
+/** How many lines of a command or patch the whole request lays out at a time as it scrolls. */
+private const val LINES_AT_A_TIME = 50
+
+/**
+ * The sheet's height: [limit], the most it may take, and [preferred], the
+ * most its request should, so the conversation stays in view on a large screen.
+ */
+private data class Room(val limit: Dp, val preferred: Dp, val fit: Fit, val answersWidth: Dp = ANSWERS_WIDTH)
+
+/** How the request and its answers share the sheet. */
+private enum class Fit {
+    /** The header stays put, the request scrolls beneath it, and the answers follow. */
+    Stacked,
+
+    /** Short: the header scrolls away with the request, and the answers stay in view beneath. */
+    Tight,
+
+    /** Short and wide: the answers sit beside the request. */
+    Beside,
+}
+
+/** The full-screen request draws over the app's own bars, so its system bars match its theme. */
+@Composable
+private fun LightSystemBars() {
+    val view = LocalView.current
+    val light = MaterialTheme.colorScheme.surface.luminance() >= 0.5f
+    SideEffect {
+        val window = (view.parent as? DialogWindowProvider)?.window ?: return@SideEffect
+        WindowCompat.getInsetsController(window, view).apply {
+            isAppearanceLightStatusBars = light
+            isAppearanceLightNavigationBars = light
+        }
+    }
+}
+
+/**
+ * The sheet folded away while the person replies instead of deciding: one
+ * line saying what still waits, which opens the sheet again.
+ */
+@Composable
+fun DecisionReminder(requests: List<PendingRequest>, state: DecisionSheetState, modifier: Modifier = Modifier) {
+    val request = state.current(requests) ?: return
+    val decision = remember(request) { Decision(request) }
+    val status = LocalStatusColors.current
+    val waiting = if (requests.size > 1) "${requests.size} decisions waiting" else "Waiting for your decision"
+    Surface(
+        onClick = { state.replying = false },
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        shape = RoundedCornerShape(16.dp),
+        modifier = modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)
+            .semantics { contentDescription = "$waiting: ${decision.headline} Open to decide." },
+    ) {
+        Row(Modifier.heightIn(min = 48.dp).padding(horizontal = 14.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(kindIcon(decision.kind), null, tint = status.attention, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Text(waiting, style = MaterialTheme.typography.labelMedium, color = status.attention)
+                Text(
+                    questionLine(decision),
+                    style = MaterialTheme.typography.bodyMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Text("Decide", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+        }
+    }
+}
+
+/** What the sheet is headed with: a small line above, if any, and the question. */
+private fun headingOf(decision: Decision): Pair<String?, String> {
+    val child = if (decision.fromChildAgent) "From a child agent" else null
+    return when {
+        decision.kind == DecisionKind.Question && decision.fields.size == 1 -> questionOf(decision.fields[0]).let { (header, question) ->
+            listOfNotNull(child, header).joinToString(" · ").ifEmpty { null } to question
+        }
+        decision.kind == DecisionKind.Question && decision.fields.size > 1 -> child to "${decision.fields.size} questions"
+        else -> child to decision.headline
+    }
+}
+
+private fun questionLine(decision: Decision): String = when (decision.kind) {
+    DecisionKind.Question -> decision.fields.firstOrNull()?.let { questionOf(it).second } ?: decision.headline
+    else -> decision.material?.text?.lineSequence()?.firstOrNull()?.takeIf { decision.material?.isCommand == true }
+        ?: decision.headline
+}
+
+private fun kindIcon(kind: DecisionKind) = when (kind) {
+    DecisionKind.Question -> Icons.AutoMirrored.Outlined.HelpOutline
+    DecisionKind.Consent -> Icons.Outlined.VerifiedUser
+    else -> Icons.Outlined.PanTool
+}
+
+@Composable
+private fun DecisionPanel(
+    requests: List<PendingRequest>,
+    request: PendingRequest,
+    decision: Decision,
+    state: DecisionSheetState,
+    features: DecisionFeatures,
+    enabled: Boolean,
+    onAnswer: DecisionAnswer,
+    onReply: (() -> Unit)?,
+    onStop: (() -> Unit)?,
+    room: Room?,
+) {
+    val expanded = room == null
+    val position = requests.indexOf(request)
+    val sending = state.sendingFor(request.id)
+    // A sheet that appears, or turns to another request, under a finger
+    // already on its way down mustn't take that tap as an answer.
+    var armed by remember(request.id, enabled) { mutableStateOf(false) }
+    LaunchedEffect(request.id, enabled) {
+        if (!enabled) return@LaunchedEffect
+        delay(ARM_DELAY)
+        armed = true
+    }
+    val live = enabled && armed && sending == null
+    val answers = state.answersFor(request)
+    val send: (Choice, List<FieldAnswer>, String) -> Unit = { action, sent, note ->
+        state.setSending(request.id, action.id)
+        onAnswer(request.id, action.id, sent, note) { taken ->
+            state.setSending(request.id, null)
+            if (taken) {
+                // The next waiting request, in the order they came.
+                state.selected = requests.getOrNull(position + 1)?.id ?: requests.getOrNull(position - 1)?.id
+                state.expandedFor = null
+            }
+        }
+    }
+    val step: (Int) -> Unit = { by ->
+        requests.getOrNull(position + by)?.let { next ->
+            state.selected = next.id
+            if (expanded) state.expandedFor = next.id
+        }
+    }
+    val lines = remember(decision) { decision.material?.text?.lines().orEmpty() }
+    val scroll = rememberScrollState()
+    val fit = room?.fit
+    // Whether the sheet holds back any of the request, which the whole request shows.
+    val clipped = room != null && (scroll.maxValue > 0 || lines.size > INLINE_LINES)
+    val onExpand = { state.expandedFor = request.id }
+    val inline: @Composable (Modifier) -> Unit = { modifier ->
+        Column(modifier.padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Spacer(Modifier.size(0.dp))
+            Lead(decision)
+            decision.material?.let { material ->
+                MaterialBlock(material, lines.take(INLINE_LINES))
+                if (lines.size > INLINE_LINES) {
+                    TextButton(onClick = onExpand, modifier = Modifier.heightIn(min = 48.dp)) {
+                        Text("Show all ${lines.size} lines")
+                    }
+                }
+            }
+            decision.workingDirectory?.let { WorkingDirectory(it, decision.directoryIsSessions) }
+            Fields(decision, answers, features, live, state, request, send)
+            Spacer(Modifier.size(0.dp))
+        }
+    }
+
+    val header: @Composable (onClose: (() -> Unit)?) -> Unit = { onClose ->
+        Header(decision, position, requests.size, enabled, onClose = onClose, onExpand = onExpand.takeIf { clipped }, onStep = step)
+    }
+    val actions: @Composable (Modifier) -> Unit = { modifier ->
+        // Scrolling only in what's left when even the answers don't fit.
+        Column(modifier.verticalScroll(rememberScrollState())) {
+            Actions(decision, answers, features, live, sending, state, request, send, onReply, onStop)
+        }
+    }
+
+    if (room != null && fit == Fit.Beside) {
+        Row(Modifier.heightIn(max = room.limit).padding(top = 12.dp)) {
+            Column(Modifier.weight(1f).verticalScroll(scroll)) {
+                header(null)
+                inline(Modifier)
+            }
+            VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+            actions(Modifier.width(room.answersWidth))
+        }
+        return
+    }
+
+    if (room != null && fit == Fit.Tight) {
+        Column(Modifier.heightIn(max = room.limit).padding(top = 12.dp)) {
+            Column(Modifier.weight(1f, fill = false).verticalScroll(scroll)) {
+                header(null)
+                inline(Modifier)
+            }
+            HorizontalDivider(Modifier.padding(top = 8.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+            // The request keeps a share, so it's never decided unseen; a note
+            // being written takes what it needs.
+            val noting = state.notingFor(request.id) != null
+            actions(if (noting) Modifier else Modifier.heightIn(max = room.limit * ANSWERS_SHARE))
+        }
+        return
+    }
+
+    Column(
+        Modifier
+            .then(if (room != null) Modifier.heightIn(max = room.limit) else Modifier)
+            .padding(top = 12.dp)
+            .animateContentSize(),
+    ) {
+        header({ state.expandedFor = null }.takeIf { expanded })
+        when (room) {
+            null -> WholeRequest(decision, lines, Modifier.weight(1f, fill = false)) {
+                Fields(decision, answers, features, live, state, request, send)
+            }
+            else -> inline(Modifier.heightIn(max = room.preferred).weight(1f, fill = false).verticalScroll(scroll))
+        }
+        HorizontalDivider(Modifier.padding(top = 8.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+        actions(Modifier)
+    }
+}
+
+/**
+ * The whole request, filling the screen: a command or patch of any length
+ * scrolls, laid out a stretch at a time as it comes into view.
+ */
+@Composable
+private fun WholeRequest(decision: Decision, lines: List<String>, modifier: Modifier, fields: @Composable () -> Unit) {
+    val material = decision.material
+    val chunks = remember(lines) { lines.chunked(LINES_AT_A_TIME) }
+    SelectionContainer(modifier) {
+        LazyColumn {
+            item {
+                Column(Modifier.padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Lead(decision)
+                }
+            }
+            if (material != null) {
+                itemsIndexed(chunks) { index, chunk ->
+                    MaterialChunk(material, chunk, first = index == 0, last = index == chunks.lastIndex, Modifier.padding(horizontal = 20.dp))
+                }
+            }
+            item {
+                Column(Modifier.padding(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    decision.workingDirectory?.let { WorkingDirectory(it, decision.directoryIsSessions) }
+                    fields()
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Header(
+    decision: Decision,
+    position: Int,
+    count: Int,
+    enabled: Boolean,
+    onClose: (() -> Unit)?,
+    onExpand: (() -> Unit)?,
+    onStep: (Int) -> Unit,
+) {
+    val status = LocalStatusColors.current
+    if (count > 1) {
+        // Each waiting request in turn, so several can be handled in a row,
+        // on a line of its own so the question keeps the width.
+        Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                "Decision ${position + 1} of $count",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite },
+            )
+            IconButton(onClick = { onStep(-1) }, enabled = position > 0) {
+                Icon(Icons.AutoMirrored.Outlined.KeyboardArrowLeft, "Previous decision")
+            }
+            IconButton(onClick = { onStep(1) }, enabled = position < count - 1) {
+                Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, "Next decision")
+            }
+        }
+    }
+    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(start = 20.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        Icon(kindIcon(decision.kind), null, tint = status.attention, modifier = Modifier.size(22.dp))
+        Spacer(Modifier.width(10.dp))
+        Column(Modifier.weight(1f).padding(end = 16.dp)) {
+            val (eyebrow, headline) = headingOf(decision)
+            eyebrow?.let { Text(it, style = MaterialTheme.typography.labelLarge, color = status.attention) }
+            Text(headline, style = MaterialTheme.typography.titleLarge, modifier = Modifier.semantics { heading() })
+        }
+        onExpand?.let {
+            IconButton(onClick = it) { Icon(Icons.Outlined.OpenInFull, "Show the whole request") }
+        }
+        onClose?.let {
+            IconButton(onClick = it) { Icon(Icons.Outlined.Close, "Back to the conversation") }
+        }
+    }
+    if (!enabled) {
+        Text(
+            "Not connected. You can answer once the computer is back.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp),
+        )
+    }
+}
+
+/** What the request says: the agent's reason, a plan, or what a question adds. */
+@Composable
+private fun Lead(decision: Decision) {
+    when (decision.kind) {
+        DecisionKind.Question -> when {
+            decision.fields.isEmpty() && decision.prose.isNotBlank() -> Prose(decision.prose)
+            else -> decision.questionNote?.let {
+                Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        DecisionKind.Plan -> Surface(
+            color = MaterialTheme.colorScheme.surfaceContainerHighest,
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Box(Modifier.padding(horizontal = 4.dp, vertical = 8.dp)) { Prose(decision.prose) }
+        }
+        else -> if (decision.prose.isNotBlank()) Prose(decision.prose)
+    }
+    if (!decision.answerable) {
+        Text(
+            "This can't be answered from the phone. Answer it on the computer, or stop the turn.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+/** The questions to answer, a form's fields, or a plan's feedback. */
+@Composable
+private fun Fields(
+    decision: Decision,
+    answers: Answers,
+    features: DecisionFeatures,
+    live: Boolean,
+    state: DecisionSheetState,
+    request: PendingRequest,
+    send: (Choice, List<FieldAnswer>, String) -> Unit,
+) {
+    decision.fields.forEachIndexed { index, field ->
+        FieldView(
+            field = field,
+            answers = answers,
+            typed = decision.takesTyped(field, features.typedAnswers),
+            enabled = live,
+            // One question is the sheet's own heading.
+            showQuestion = decision.kind != DecisionKind.Plan && !(decision.kind == DecisionKind.Question && decision.fields.size == 1),
+            plan = decision.kind == DecisionKind.Plan,
+            sendsOnTap = decision.answersOnTap,
+            last = index == decision.fields.lastIndex,
+            onChange = { state.setAnswers(request.id, it) },
+            onChose = { chosen ->
+                val primary = decision.primary
+                if (decision.answersOnTap && primary != null) send(primary, decision.answers(chosen), "")
+            },
+            onDone = {
+                val primary = decision.primary
+                if (decision.kind == DecisionKind.Question && primary != null && decision.complete(answers)) {
+                    send(primary, decision.answers(answers), "")
+                }
+            },
+        )
+        if (index < decision.fields.lastIndex) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+    }
+}
+
+@Composable
+private fun Prose(text: String) {
+    MarkdownText(text, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.fillMaxWidth())
+}
+
+/**
+ * A command or patch in full, monospaced and wrapped so none of it is out
+ * of sight. A patch marks each line it adds or removes with its sign as well
+ * as its colour.
+ */
+@Composable
+private fun MaterialBlock(material: Material, lines: List<String>) {
+    SelectionContainer { MaterialChunk(material, lines, first = true, last = true) }
+}
+
+/** [lines] of a command or patch, the [first] and [last] of them rounding off its block. */
+@Composable
+private fun MaterialChunk(material: Material, lines: List<String>, first: Boolean, last: Boolean, modifier: Modifier = Modifier) {
+    val round = CornerSize(12.dp)
+    val none = CornerSize(0.dp)
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainerHighest,
+        shape = RoundedCornerShape(if (first) round else none, if (first) round else none, if (last) round else none, if (last) round else none),
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        val edges = Modifier.padding(top = if (first) 10.dp else 0.dp, bottom = if (last) 10.dp else 0.dp)
+        if (material.isDiff) {
+            Column(edges) { lines.forEach { line -> DiffLine(line) } }
+        } else {
+            Text(
+                lines.joinToString("\n"),
+                style = MaterialTheme.typography.bodyMedium,
+                fontFamily = FontFamily.Monospace,
+                modifier = edges.padding(horizontal = 14.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun DiffLine(line: String) {
+    val dark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
+    val (background, foreground) = when {
+        line.startsWith("+++") || line.startsWith("---") -> Color.Transparent to MaterialTheme.colorScheme.onSurfaceVariant
+        line.startsWith("+") -> (if (dark) Color(0x332E7D32) else Color(0x1F2E7D32)) to (if (dark) Color(0xFFA5D6A7) else Color(0xFF1B5E20))
+        line.startsWith("-") -> (if (dark) Color(0x33C62828) else Color(0x1FC62828)) to (if (dark) Color(0xFFEF9A9A) else Color(0xFFB71C1C))
+        line.startsWith("@@") -> Color.Transparent to MaterialTheme.colorScheme.primary
+        else -> Color.Transparent to MaterialTheme.colorScheme.onSurface
+    }
+    Text(
+        line.ifEmpty { " " },
+        style = MaterialTheme.typography.bodySmall,
+        fontFamily = FontFamily.Monospace,
+        color = foreground,
+        modifier = Modifier.fillMaxWidth().background(background).padding(horizontal = 14.dp, vertical = 1.dp),
+    )
+}
+
+@Composable
+private fun WorkingDirectory(directory: String, sessions: Boolean) {
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.semantics(mergeDescendants = true) {}) {
+        Icon(Icons.Outlined.Folder, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(Modifier.width(6.dp))
+        Text(
+            // Where the request doesn't say, the session's folder is all that is known.
+            if (sessions) "Session folder: $directory" else "In $directory",
+            style = MaterialTheme.typography.bodySmall,
+            fontFamily = FontFamily.Monospace,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+/**
+ * The short and the long of a question: providers put the header and the
+ * question itself in either of label and description, so the shorter one is
+ * the header.
+ */
+private fun questionOf(field: RequestField): Pair<String?, String> {
+    val parts = listOf(field.label.trim(), field.description.trim()).filter { it.isNotEmpty() }
+    return when (parts.size) {
+        0 -> null to "Your answer"
+        1 -> null to parts[0]
+        else -> if (parts[0].length <= parts[1].length) parts[0] to parts[1] else parts[1] to parts[0]
+    }
+}
+
+@Composable
+private fun FieldView(
+    field: RequestField,
+    answers: Answers,
+    typed: Boolean,
+    enabled: Boolean,
+    showQuestion: Boolean,
+    plan: Boolean,
+    sendsOnTap: Boolean,
+    last: Boolean,
+    onChange: (Answers) -> Unit,
+    onChose: (Answers) -> Unit,
+    onDone: () -> Unit,
+) {
+    val status = LocalStatusColors.current
+    val (header, question) = questionOf(field)
+    val value = answers[field.id]
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (showQuestion) {
+            header?.let { Text(it, style = MaterialTheme.typography.labelLarge, color = status.attention) }
+            Text(question, style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
+        }
+        when {
+            field.multiple && field.choices.isNotEmpty() -> "Choose any that apply."
+            sendsOnTap -> "Tap an answer to send it."
+            else -> null
+        }?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+        if (field.choices.isNotEmpty()) {
+            Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                field.choices.forEach { choice ->
+                    ChoiceRow(
+                        choice = choice,
+                        selected = value?.chosen?.contains(choice.id) == true,
+                        multiple = field.multiple,
+                        sends = sendsOnTap,
+                        enabled = enabled,
+                    ) {
+                        // An answer sent on tap is sent again by a second
+                        // tap, as after a send that didn't go through.
+                        val next = if (sendsOnTap) answers + (field.id to FieldValue(chosen = listOf(choice.id))) else choose(answers, field, choice.id)
+                        onChange(next)
+                        if (next[field.id]?.chosen?.contains(choice.id) == true) onChose(next)
+                    }
+                }
+            }
+        }
+        if (typed) {
+            val text = value?.typed.orEmpty()
+            OutlinedTextField(
+                value = text,
+                onValueChange = { onChange(type(answers, field, it)) },
+                placeholder = {
+                    Text(
+                        when {
+                            plan -> "What should change"
+                            field.choices.isNotEmpty() -> "Or type your own answer"
+                            else -> "Your answer"
+                        },
+                    )
+                },
+                visualTransformation = if (field.secret) PasswordVisualTransformation() else VisualTransformation.None,
+                // A secret is kept out of the keyboard's suggestions and what it learns.
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = if (field.secret) KeyboardType.Password else KeyboardType.Text,
+                    imeAction = when {
+                        plan -> ImeAction.Default
+                        last -> ImeAction.Send
+                        else -> ImeAction.Next
+                    },
+                ),
+                keyboardActions = KeyboardActions(onSend = { onDone() }),
+                singleLine = !plan,
+                minLines = if (plan) 2 else 1,
+                maxLines = if (plan) 6 else 1,
+                enabled = enabled,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+    }
+}
+
+/**
+ * One answer to choose: its label, and beneath it the description the agent
+ * gave, in full however long. Chosen reads by its mark and its border as
+ * well as its colour.
+ */
+@Composable
+private fun ChoiceRow(choice: Choice, selected: Boolean, multiple: Boolean, sends: Boolean, enabled: Boolean, onClick: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = if (selected) colors.secondaryContainer else colors.surfaceContainerHigh,
+        contentColor = if (selected) colors.onSecondaryContainer else colors.onSurface,
+        border = BorderStroke(if (selected) 2.dp else 1.dp, if (selected) colors.secondary else colors.outlineVariant),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            Modifier
+                .then(
+                    if (sends) {
+                        // Choosing sends it, so it is a button that says so.
+                        Modifier
+                            .clickable(enabled = enabled, role = Role.Button, onClickLabel = "Answer ${choice.label.ifBlank { choice.id }}", onClick = onClick)
+                            .semantics { this.selected = selected }
+                    } else {
+                        Modifier.selectable(
+                            selected = selected,
+                            enabled = enabled,
+                            role = if (multiple) Role.Checkbox else Role.RadioButton,
+                            onClick = onClick,
+                        )
+                    },
+                )
+                .heightIn(min = 56.dp)
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                when {
+                    multiple && selected -> Icons.Outlined.CheckBox
+                    multiple -> Icons.Outlined.CheckBoxOutlineBlank
+                    selected -> Icons.Outlined.RadioButtonChecked
+                    else -> Icons.Outlined.RadioButtonUnchecked
+                },
+                contentDescription = null,
+                tint = if (selected) colors.secondary else colors.onSurfaceVariant,
+                modifier = Modifier.size(22.dp),
+            )
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(choice.label.ifBlank { choice.id }, style = MaterialTheme.typography.titleMedium)
+                if (choice.description.isNotBlank()) {
+                    Text(
+                        choice.description,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = LocalContentColor.current.copy(alpha = 0.78f),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * The answers, at the foot of the sheet where the thumb is: the one safe
+ * affirmative action filled and full width; broader grants and refusals
+ * outlined beneath it; replying instead as text.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun Actions(
+    decision: Decision,
+    answers: Answers,
+    features: DecisionFeatures,
+    live: Boolean,
+    sending: String?,
+    state: DecisionSheetState,
+    request: PendingRequest,
+    send: (Choice, List<FieldAnswer>, String) -> Unit,
+    onReply: (() -> Unit)?,
+    onStop: (() -> Unit)?,
+) {
+    val noting = state.notingFor(request.id)?.let { id -> decision.refusals.firstOrNull { it.id == id } }
+    Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (noting != null) {
+            NoteComposer(
+                refusal = noting,
+                note = state.noteFor(request.id),
+                live = live,
+                sending = sending == noting.id,
+                onNote = { state.setNote(request.id, it) },
+                onCancel = { state.setNoting(request.id, null) },
+                onSend = { send(noting, emptyList(), state.noteFor(request.id).trim()) },
+            )
+            return@Column
+        }
+        if (!decision.answerable) {
+            onStop?.let { stop -> OutlinedButton(onClick = stop, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Stop the turn") } }
+            onReply?.let { reply -> ReplyButton(reply) }
+            return@Column
+        }
+        val primary = decision.primary
+        val answered = decision.answers(answers)
+        when (decision.kind) {
+            DecisionKind.Question -> {
+                // One question answered on tap needs no button, but what was
+                // typed does, and several questions are sent together.
+                val typedSomething = decision.fields.any { field -> answers[field.id]?.typed?.isNotBlank() == true }
+                if (primary != null && (!decision.answersOnTap || typedSomething)) {
+                    PrimaryButton(
+                        label = decision.submitLabel(answers),
+                        enabled = live && decision.complete(answers),
+                        sending = sending == primary.id,
+                    ) { send(primary, answered, "") }
+                }
+                // At either end, or each on its own line in a narrow column.
+                FlowRow(
+                    horizontalArrangement = if (decision.refusals.isEmpty()) Arrangement.End else Arrangement.SpaceBetween,
+                    itemVerticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    decision.refusals.forEach { refusal ->
+                        TextButton(onClick = { send(refusal, emptyList(), "") }, enabled = live, modifier = Modifier.heightIn(min = 48.dp)) {
+                            Progress(sending == refusal.id)
+                            Text(refusal.label.ifBlank { refusal.id })
+                        }
+                    }
+                    onReply?.let { ReplyButton(it) }
+                }
+            }
+            else -> {
+                // Once the person says what a plan should change, keeping it
+                // planning is what sends that; approving would drop it.
+                val revised = decision.kind == DecisionKind.Plan && answered.isNotEmpty()
+                if (revised) {
+                    Text(
+                        "Approving would drop what you wrote. Keep planning sends it.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                // What sends the person's words is the one to tap.
+                val keep = decision.refusals.firstOrNull().takeIf { revised }
+                (keep ?: primary)?.let { action ->
+                    PrimaryButton(action.label.ifBlank { action.id }, enabled = live, sending = sending == action.id) {
+                        send(action, answered, "")
+                    }
+                }
+                val secondary = (if (keep != null) listOfNotNull(primary) else emptyList()) + decision.alternatives + (decision.refusals - setOfNotNull(keep))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    maxItemsInEachRow = 2,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    secondary.forEach { action ->
+                        val takesNote = features.notes && action.note
+                        SecondaryButton(
+                            label = action.label.ifBlank { action.id } + if (takesNote) "…" else "",
+                            enabled = live && !(revised && (action == primary || action in decision.alternatives)),
+                            sending = sending == action.id,
+                            modifier = Modifier.weight(1f).fillMaxRowHeight(),
+                        ) {
+                            if (takesNote) state.setNoting(request.id, action.id) else send(action, answered, "")
+                        }
+                    }
+                }
+                // What a scoped grant would allow, so "Always allow" is never a blind choice.
+                decision.alternatives.filter { it.description.isNotBlank() }.forEach { action ->
+                    Text(
+                        "${action.label.ifBlank { action.id }}: ${action.description}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                onReply?.let { Box(Modifier.fillMaxWidth(), Alignment.Center) { ReplyButton(it) } }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReplyButton(onReply: () -> Unit) {
+    TextButton(onClick = onReply, modifier = Modifier.heightIn(min = 48.dp)) { Text("Reply without deciding") }
+}
+
+@Composable
+private fun Progress(visible: Boolean) {
+    if (visible) {
+        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = LocalContentColor.current)
+        Spacer(Modifier.width(8.dp))
+    }
+}
+
+@Composable
+private fun PrimaryButton(label: String, enabled: Boolean, sending: Boolean, onClick: () -> Unit) {
+    Button(onClick = onClick, enabled = enabled, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) {
+        Progress(sending)
+        Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+@Composable
+private fun SecondaryButton(label: String, enabled: Boolean, sending: Boolean, modifier: Modifier, onClick: () -> Unit) {
+    OutlinedButton(onClick = onClick, enabled = enabled, modifier = modifier.heightIn(min = 48.dp)) {
+        Progress(sending)
+        Text(label, maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
+    }
+}
+
+/** Refusing with a note to the agent: what to do instead, sent with the refusal. */
+@Composable
+private fun NoteComposer(
+    refusal: Choice,
+    note: String,
+    live: Boolean,
+    sending: Boolean,
+    onNote: (String) -> Unit,
+    onCancel: () -> Unit,
+    onSend: () -> Unit,
+) {
+    OutlinedTextField(
+        value = note,
+        onValueChange = onNote,
+        label = { Text("Note to the agent (optional)") },
+        placeholder = { Text("What to do instead") },
+        minLines = 2,
+        maxLines = 5,
+        enabled = live,
+        shape = RoundedCornerShape(12.dp),
+        // Sent from the keyboard too, which may cover the button on a short screen.
+        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences, imeAction = ImeAction.Send),
+        keyboardActions = KeyboardActions(onSend = { if (live) onSend() }),
+        modifier = Modifier.fillMaxWidth(),
+    )
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        TextButton(onClick = onCancel, enabled = !sending, modifier = Modifier.heightIn(min = 48.dp)) { Text("Back") }
+        Spacer(Modifier.weight(1f))
+        Button(onClick = onSend, enabled = live, modifier = Modifier.heightIn(min = 48.dp)) {
+            Progress(sending)
+            Text(if (note.isBlank()) refusal.label.ifBlank { refusal.id } else "${refusal.label.ifBlank { refusal.id }} with note")
+        }
+    }
+}
