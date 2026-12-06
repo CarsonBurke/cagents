@@ -1,5 +1,6 @@
 package dev.cagents.mobile.android.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -7,9 +8,13 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.automirrored.outlined.HelpOutline
@@ -18,11 +23,11 @@ import androidx.compose.material.icons.outlined.VerifiedUser
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -33,9 +38,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import dev.cagents.mobile.protocol.Choice
 import dev.cagents.mobile.protocol.FieldAnswer
 import dev.cagents.mobile.protocol.PendingRequest
 import dev.cagents.mobile.protocol.RequestKind
@@ -121,27 +129,25 @@ fun RequestCard(
                             enabled = sending == null,
                         )
                     } else {
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Column(
+                            Modifier.selectableGroup().padding(top = 4.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
                             field.choices.forEach { choice ->
                                 val chosen = values[field.id].orEmpty()
                                 val selected = choice.id in chosen
-                                FilterChip(
+                                ChoiceRow(
+                                    choice = choice,
                                     selected = selected,
+                                    multiple = field.multiple,
                                     enabled = sending == null,
-                                    onClick = {
-                                        values[field.id] = when {
-                                            !field.multiple -> if (selected) emptyList() else listOf(choice.id)
-                                            selected -> chosen - choice.id
-                                            else -> chosen + choice.id
-                                        }
-                                    },
-                                    leadingIcon = if (selected) {
-                                        { Icon(Icons.Outlined.Check, null, Modifier.size(16.dp)) }
-                                    } else {
-                                        null
-                                    },
-                                    label = { Text(choice.label.ifBlank { choice.id }) },
-                                )
+                                ) {
+                                    values[field.id] = when {
+                                        !field.multiple -> if (selected) emptyList() else listOf(choice.id)
+                                        selected -> chosen - choice.id
+                                        else -> chosen + choice.id
+                                    }
+                                }
                             }
                         }
                     }
@@ -175,6 +181,51 @@ fun RequestCard(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+            }
+        }
+    }
+}
+
+/**
+ * One answer to choose: its label, and beneath it the description the agent
+ * gave, in full however long, so the person knows what they pick.
+ */
+@Composable
+private fun ChoiceRow(choice: Choice, selected: Boolean, multiple: Boolean, enabled: Boolean, onClick: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = if (selected) colors.secondaryContainer else colors.surfaceContainerHigh,
+        contentColor = if (selected) colors.onSecondaryContainer else colors.onSurface,
+        border = BorderStroke(if (selected) 2.dp else 1.dp, if (selected) colors.primary else colors.outline),
+        // Dimmed while an answer is on its way, like the buttons.
+        modifier = Modifier.fillMaxWidth().alpha(if (enabled) 1f else 0.6f),
+    ) {
+        Row(
+            Modifier
+                .selectable(
+                    selected = selected,
+                    enabled = enabled,
+                    role = if (multiple) Role.Checkbox else Role.RadioButton,
+                    onClick = onClick,
+                )
+                .heightIn(min = 56.dp)
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(choice.label.ifBlank { choice.id }, style = MaterialTheme.typography.titleSmall)
+                if (choice.description.isNotBlank()) {
+                    Text(
+                        choice.description,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = if (selected) colors.onSecondaryContainer else colors.onSurfaceVariant,
+                    )
+                }
+            }
+            if (selected) {
+                Spacer(Modifier.width(12.dp))
+                Icon(Icons.Outlined.Check, contentDescription = null, tint = colors.primary, modifier = Modifier.size(22.dp))
             }
         }
     }
