@@ -62,6 +62,20 @@ impl Runtime {
             && !self.choosing_attachments()
     }
 }
+
+/// Whether `recipe`, which binds no provider home, runs under `system_home`,
+/// the HOME of the system account its window knows: it keeps HOME, or names
+/// that one.
+fn runs_under_system_home(
+    recipe: &crate::model::LaunchRecipe,
+    system_home: Option<&std::ffi::OsStr>,
+) -> bool {
+    !recipe.unset_environment.contains("HOME")
+        && recipe.environment.get("HOME").is_none_or(|home| {
+            system_home.is_some_and(|system| Path::new(home) == Path::new(system))
+        })
+}
+
 impl Cagents {
     fn auth_account(&self, runtime: &Runtime) -> Option<Account> {
         let launch = &runtime.session.launch;
@@ -71,9 +85,10 @@ impl Cagents {
         // an unset home is no home: the CLI resolves its default from HOME,
         // as the system Claude login launches it. A recipe with no bound
         // provider home must name the same HOME as this window's known
-        // system account, which `chat_account` then requires to resolve
-        // that default too. A provider with no home variable of its own
-        // always resolves that default.
+        // system account, the device's in a device window, which
+        // `chat_account` then requires to resolve that default too. A
+        // provider with no home variable of its own always resolves that
+        // default.
         let bound = match launch.provider {
             // Antigravity names its home on the command line.
             Provider::Antigravity => {
@@ -91,12 +106,14 @@ impl Cagents {
             Some(home) if home.is_empty() => return None,
             Some(_) => {}
             None => {
-                if recipe.unset_environment.contains("HOME")
-                    || recipe.environment.get("HOME").is_some_and(|home| {
-                        std::env::var_os("HOME")
-                            .is_none_or(|inherited| Path::new(home) != Path::new(&inherited))
-                    })
-                {
+                // A device window's system account is the device's, under
+                // the HOME its daemon reported, not this computer's.
+                let system_home = if crate::device::is_remote() {
+                    crate::device::home().map(|home| home.as_os_str().to_owned())
+                } else {
+                    std::env::var_os("HOME")
+                };
+                if !runs_under_system_home(recipe, system_home.as_deref()) {
                     return None;
                 }
             }
@@ -286,4 +303,44 @@ pub(super) fn view<'a>(
     widget::column::with_children(rows)
         .spacing(step::GAP_XS)
         .into()
+}
+
+#[cfg(test)]
+mod home_tests {
+    use super::runs_under_system_home;
+    use std::ffi::OsStr;
+
+    fn recipe(home: Option<&str>, unset: bool) -> crate::model::LaunchRecipe {
+        crate::model::LaunchRecipe {
+            program: "claude".into(),
+            arguments: Vec::new(),
+            working_directory: "/home/device-user/project".into(),
+            environment: home
+                .map(|home| ("HOME".to_owned(), home.to_owned()))
+                .into_iter()
+                .collect(),
+            unset_environment: unset.then(|| "HOME".to_owned()).into_iter().collect(),
+        }
+    }
+
+    /// A device's conversation names the device's HOME, which is the home of
+    /// the system account its window knows, whatever this computer's is.
+    #[test]
+    fn a_recipe_runs_on_the_system_account_only_under_its_home() {
+        let device = Some(OsStr::new("/home/device-user"));
+        assert!(runs_under_system_home(
+            &recipe(Some("/home/device-user"), false),
+            device
+        ));
+        assert!(runs_under_system_home(&recipe(None, false), device));
+        assert!(!runs_under_system_home(
+            &recipe(Some("/home/someone-else"), false),
+            device
+        ));
+        assert!(!runs_under_system_home(&recipe(None, true), device));
+        assert!(
+            !runs_under_system_home(&recipe(Some("/home/device-user"), false), None),
+            "a HOME no system account is known under is no system account's"
+        );
+    }
 }

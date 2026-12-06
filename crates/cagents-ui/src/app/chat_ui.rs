@@ -490,7 +490,9 @@ pub enum Action {
         Result<account::remote::RestoredHome, String>,
     ),
     /// Installed skills read without starting the draft's provider.
-    DraftSkills(Target, chat::Launch, Vec<chat::Skill>),
+    /// The skills a draft's provider offers, or none when they couldn't be
+    /// found, which keeps those already listed.
+    DraftSkills(Target, chat::Launch, Option<Vec<chat::Skill>>),
     DraftPermissionResolved(Target, u64, Option<String>),
     RefreshDraftPermissions,
     /// Opens or closes the account choice.
@@ -11621,15 +11623,29 @@ impl Cagents {
                     match crate::device_service::request(crate::device_service::Operation::Skills {
                         launch: source,
                     }) {
-                        Ok(crate::device_service::Reply::Skills(skills)) => skills,
-                        _ => Vec::new(),
+                        Ok(crate::device_service::Reply::Skills(skills)) => Some(skills),
+                        // An unanswered request says nothing of the device's
+                        // skills: the list keeps those it has, and a later
+                        // refresh asks again.
+                        Ok(reply) => {
+                            tracing::warn!(
+                                ?reply,
+                                "a device answered a skills request with something else"
+                            );
+                            None
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "the device's skills could not be read");
+                            None
+                        }
                     }
                 } else {
-                    chat::skills::discover(&source)
+                    Some(chat::skills::discover(&source))
                 }
             })
             .await
-            .unwrap_or_default();
+            .ok()
+            .flatten();
             Message::ChatUi(Action::DraftSkills(target, launch, skills))
         })
     }
@@ -18090,6 +18106,7 @@ impl Cagents {
                 if let Some(runtime) = self.chat_card_runtime_mut(target)
                     && runtime.is_draft()
                     && draft_choice::same_launch(&runtime.session.launch, &launch)
+                    && let Some(skills) = skills
                 {
                     Arc::make_mut(&mut runtime.snapshot).skills = skills;
                     runtime.completion.restart(true);
