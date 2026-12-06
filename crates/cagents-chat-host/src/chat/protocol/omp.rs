@@ -6922,21 +6922,26 @@ mod tests {
         prompt: Step,
         decoded: impl IntoIterator<Item = Step>,
     ) -> ManagedReplay {
-        replay_prompt_steps(Command::Refresh, prompt, decoded)
+        let (replay, outcome) = replay_prompt_steps(Command::Refresh, prompt, decoded);
+        outcome.unwrap();
+        replay
     }
 
     fn replay_prompt_steps(
         send_prompt: Command,
         prompt: Step,
         decoded: impl IntoIterator<Item = Step>,
-    ) -> ManagedReplay {
+    ) -> (ManagedReplay, Result<(), crate::chat::runtime::Rejection>) {
         use crate::{
             agent_execution::Update as RunUpdate,
             chat::runtime::{Handle, Update, preflight},
             model::LaunchRecipe,
         };
 
-        struct Replay(VecDeque<Step>);
+        struct Replay {
+            steps: VecDeque<Step>,
+            started: Option<crossbeam_channel::Sender<()>>,
+        }
         impl Adapter for Replay {
             fn initialize(&mut self) -> Result<Step, String> {
                 Ok(Step {
@@ -6948,9 +6953,14 @@ mod tests {
             fn command(&mut self, command: Command) -> Result<Step, String> {
                 match command {
                     Command::Refresh | Command::Prompt { .. } => {
-                        self.0.pop_front().ok_or("fixture steps exhausted".into())
+                        if let Some(started) = self.started.take() {
+                            started.send(()).unwrap();
+                        }
+                        self.steps
+                            .pop_front()
+                            .ok_or("fixture steps exhausted".into())
                     }
-                    Command::Interrupt if self.0.is_empty() => Ok(Step {
+                    Command::Interrupt if self.steps.is_empty() => Ok(Step {
                         events: vec![Event::Status {
                             busy: false,
                             detail: "Fixture stopped".into(),
@@ -6979,7 +6989,11 @@ mod tests {
             environment: Default::default(),
             unset_environment: Default::default(),
         });
-        let mut replay = Replay(steps);
+        let (started, first_command) = crossbeam_channel::bounded(1);
+        let mut replay = Replay {
+            steps,
+            started: Some(started),
+        };
         let mut initial = replay.initialize().unwrap();
         let store = preflight(&spec, &mut initial).unwrap();
         let (send, receive) = crossbeam_channel::unbounded();
@@ -7008,18 +7022,29 @@ mod tests {
         )
         .unwrap();
         handle.check_update_readiness().unwrap();
-        handle.command(send_prompt).unwrap();
-        for _ in 1..count {
-            handle.command(Command::Refresh).unwrap();
-        }
+        let outcome = std::thread::scope(|scope| {
+            let prompt = scope.spawn(|| handle.try_command(send_prompt));
+            first_command
+                .recv_timeout(crate::test_timing::EVENTUALLY)
+                .unwrap();
+            // An interactive send waits for its receipt while the actor
+            // processes the provider frames represented by Refresh here.
+            for _ in 1..count {
+                handle.command(Command::Refresh).unwrap();
+            }
+            prompt.join().unwrap()
+        });
         let snapshot = handle.snapshot(None).unwrap();
         handle.close().unwrap();
 
-        ManagedReplay {
-            snapshot,
-            runs: receive.try_iter().collect(),
-            notices: receive_notices.try_iter().collect(),
-        }
+        (
+            ManagedReplay {
+                snapshot,
+                runs: receive.try_iter().collect(),
+                notices: receive_notices.try_iter().collect(),
+            },
+            outcome,
+        )
     }
 
     fn start_extension_run() -> (Omp, RunId, Step) {
@@ -8049,10 +8074,14 @@ mod tests {
                     "error":{"message":reason}}),
                 refusal,
             ];
-            let replay = replay_prompt_steps(
+            let (replay, outcome) = replay_prompt_steps(
                 send,
                 prompt,
                 frames.map(|frame| adapter.receive(frame).unwrap()),
+            );
+            assert!(
+                matches!(outcome, Err(crate::chat::runtime::Rejection::Refused(error))
+                if error.starts_with(crate::chat::failure::OMP_PROMPT_REFUSED))
             );
             assert!(replay.runs.is_empty());
             assert!(replay.notices.is_empty());
