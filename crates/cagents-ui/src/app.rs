@@ -3925,7 +3925,7 @@ pub enum Message {
     RepositorySelected(Result<PathBuf, String>),
     RepositoryLocationResolved {
         project_id: ProjectId,
-        result: Result<(PathBuf, crate::project_location::ProjectLocation), String>,
+        result: Result<repository_loaded::PickedRepository, String>,
     },
     DeviceProjectLoaded {
         project_id: ProjectId,

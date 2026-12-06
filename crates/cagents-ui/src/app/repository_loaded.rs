@@ -3,6 +3,14 @@
 use super::*;
 use std::ops::ControlFlow;
 
+/// The selected checkout and the exact identity it was resolved against.
+#[derive(Debug, Clone)]
+pub struct PickedRepository {
+    pub(super) checkout: PathBuf,
+    pub(super) repository: PathBuf,
+    pub(super) kind: ProjectKind,
+}
+
 /// An explicit Open may create a channel. Keep its loaded result until the
 /// same registry is writable, then run the normal load-generation checks.
 #[derive(Debug)]
@@ -118,7 +126,11 @@ impl Cagents {
                     }
                     location
                 };
-                Ok((checkout, location))
+                Ok(PickedRepository {
+                    checkout,
+                    repository: location.key,
+                    kind: location.kind,
+                })
             })
             .await
             .map_err(|error| format!("project picker discovery join failed: {error}"))
@@ -130,12 +142,16 @@ impl Cagents {
     pub(super) fn picked_repository_resolved(
         &mut self,
         project_id: ProjectId,
-        result: Result<(PathBuf, crate::project_location::ProjectLocation), String>,
+        result: Result<PickedRepository, String>,
     ) -> Task<Message> {
         if !self.project_ui.resolving_picks.remove(&project_id) {
             return Task::none();
         }
-        let (checkout, location) = match result {
+        let PickedRepository {
+            checkout,
+            repository,
+            kind,
+        } = match result {
             Ok(resolved) => resolved,
             Err(error) => {
                 self.status = Some(TransientNotice::error(error.clone()));
@@ -143,7 +159,7 @@ impl Cagents {
                 return Task::none();
             }
         };
-        if self.project_ui.is_reopening(&location.key) {
+        if self.project_ui.is_reopening(&repository) {
             self.status = Some(TransientNotice::warning(
                 "This project is still opening. Try again when it finishes.",
             ));
@@ -153,7 +169,7 @@ impl Cagents {
             .project_ui
             .closing
             .values()
-            .any(|key| *key == location.key)
+            .any(|key| *key == repository)
         {
             self.status = Some(TransientNotice::warning(
                 "Wait for this project to finish closing before reopening it.",
@@ -164,9 +180,9 @@ impl Cagents {
         if self.sidebar_model.projects.is_empty() {
             self.sidebar_model.data_state = SidebarDataState::Loading;
         }
-        self.cancel_published_project_reopen(&location.key);
-        self.project_ui.reopening.insert(project_id, location.key);
-        self.begin_repository_load(checkout, project_id, true, Some(location.kind))
+        self.cancel_published_project_reopen(&repository);
+        self.project_ui.reopening.insert(project_id, repository);
+        self.begin_repository_load(checkout, project_id, true, Some(kind))
     }
 
     pub(super) fn repository_loaded(

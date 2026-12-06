@@ -6662,7 +6662,7 @@ pub(in crate::app) mod tests {
             let Message::RepositoryLocationResolved { project_id, result } = location else {
                 panic!("the picker must resolve its project before loading");
             };
-            assert_eq!(result.as_ref().unwrap().1.key, repository);
+            assert_eq!(result.as_ref().unwrap().repository, repository);
             let load = app.picked_repository_resolved(project_id, result);
             assert_eq!(app.project_ui.reopening.get(&project_id), Some(&repository));
             assert!(app.project_ui.closed.contains(&repository));

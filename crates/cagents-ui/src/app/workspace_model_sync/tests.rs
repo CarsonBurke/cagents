@@ -5930,13 +5930,11 @@ fn a_delayed_reopen_reply_cannot_settle_a_new_picker_load_before_it_publishes() 
     drop(app.project_load_task(repository.clone(), Some(picker), true, None));
     drop(app.update(Message::RepositoryLocationResolved {
         project_id: picker,
-        result: Ok((
-            repository.clone(),
-            crate::project_location::ProjectLocation {
-                key: repository.clone(),
-                kind: ProjectKind::Git,
-            },
-        )),
+        result: Ok(crate::app::repository_loaded::PickedRepository {
+            checkout: repository.clone(),
+            repository: repository.clone(),
+            kind: ProjectKind::Git,
+        }),
     }));
     assert_eq!(app.project_ui.reopening.get(&picker), Some(&repository));
     assert!(drain(&requests).is_empty());
