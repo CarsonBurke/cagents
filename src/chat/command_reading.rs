@@ -404,7 +404,7 @@ fn searched(program: &str, arguments: &[String]) -> Part {
         } else if flags && argument == "--files" && program == "rg" {
             // `rg --files [PATH]` lists files rather than searching them.
             let rest: Vec<String> = arguments.cloned().collect();
-            return match operands(&rest, VALUED) {
+            return match self::operands(&rest, VALUED) {
                 Some(paths) if paths.len() <= 1 => Part::List(paths.into_iter().next()),
                 _ => Part::Run,
             };
