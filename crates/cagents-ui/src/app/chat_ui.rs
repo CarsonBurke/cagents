@@ -489,9 +489,8 @@ pub enum Action {
         uuid::Uuid,
         Result<account::remote::RestoredHome, String>,
     ),
-    /// Installed skills read without starting the draft's provider.
-    /// The skills a draft's provider offers, or none when they couldn't be
-    /// found, which keeps those already listed.
+    /// The skills a draft's provider offers, read without starting it, or
+    /// none when they couldn't be found, which keeps those already listed.
     DraftSkills(Target, chat::Launch, Option<Vec<chat::Skill>>),
     DraftPermissionResolved(Target, u64, Option<String>),
     RefreshDraftPermissions,
@@ -11625,11 +11624,10 @@ impl Cagents {
                     }) {
                         Ok(crate::device_service::Reply::Skills(skills)) => Some(skills),
                         // An unanswered request says nothing of the device's
-                        // skills: the list keeps those it has, and a later
-                        // refresh asks again.
-                        Ok(reply) => {
+                        // skills: the list keeps those it has, and the next
+                        // change to the draft asks again.
+                        Ok(_) => {
                             tracing::warn!(
-                                ?reply,
                                 "a device answered a skills request with something else"
                             );
                             None
