@@ -5,6 +5,7 @@ use crate::account::{Account, AccountId};
 use crate::agent::{Activity, Provider};
 use crate::app::account_ui::ChatAccounts;
 use crate::chat::client::{Cancelled, ClientHandle, SwitchCancel, Wake};
+use crate::chat::draft_permission::{PermissionPreview, recipe_permission_mode};
 use crate::chat::{self, Attachment, Command, ItemContent, PromptMode, Snapshot};
 use crate::file_drop;
 use crate::model::{
@@ -9415,78 +9416,13 @@ fn conversation_place() -> String {
         .map_or_else(|| "this computer".to_owned(), |device| device.name.clone())
 }
 
-enum PermissionPreview {
-    Known(Option<String>),
-    ReadConfig,
-}
-
 fn unresolved_draft_permission(provider: Provider) -> Option<String> {
     (provider == Provider::Antigravity).then(|| ANTIGRAVITY_ASK.into())
-}
-
-fn recipe_permission_mode(recipe: &LaunchRecipe, provider: Provider) -> PermissionPreview {
-    let arguments = &recipe.arguments;
-    match provider {
-        Provider::Claude => {
-            if arguments
-                .iter()
-                .any(|argument| argument == "--dangerously-skip-permissions")
-            {
-                return PermissionPreview::Known(Some("bypassPermissions".into()));
-            }
-            let explicit = arguments
-                .iter()
-                .enumerate()
-                .find_map(|(index, argument)| {
-                    argument
-                        .strip_prefix("--permission-mode=")
-                        .or_else(|| {
-                            (argument == "--permission-mode")
-                                .then(|| arguments.get(index + 1).map(String::as_str))
-                                .flatten()
-                        })
-                        .map(|mode| if mode == "default" { "manual" } else { mode }.to_owned())
-                })
-                .or_else(|| {
-                    (!recipe
-                        .unset_environment
-                        .contains("CLAUDE_CODE_PERMISSION_MODE"))
-                    .then(|| {
-                        recipe
-                            .environment
-                            .get("CLAUDE_CODE_PERMISSION_MODE")
-                            .map(|mode| if mode == "default" { "manual" } else { mode }.to_owned())
-                    })
-                    .flatten()
-                });
-            explicit.map_or(PermissionPreview::ReadConfig, |mode| {
-                PermissionPreview::Known(Some(mode))
-            })
-        }
-        Provider::Codex => match codex_recipe_policy(recipe) {
-            CodexRecipePolicy::Known(mode) => PermissionPreview::Known(mode.map(str::to_owned)),
-            CodexRecipePolicy::Config { .. } => PermissionPreview::ReadConfig,
-        },
-        Provider::Antigravity => {
-            if chat::antigravity_bypasses(recipe) {
-                PermissionPreview::Known(Some(chat::ANTIGRAVITY_BYPASS.into()))
-            } else if chat::antigravity_names_permissions(recipe) {
-                PermissionPreview::Known(chat::acp_permission_mode(recipe, provider))
-            } else {
-                PermissionPreview::ReadConfig
-            }
-        }
-        Provider::Muse => PermissionPreview::Known(chat::acp_permission_mode(recipe, provider)),
-        Provider::Omp => PermissionPreview::Known(None),
-    }
 }
 
 fn draft_permission_mode(recipe: &LaunchRecipe, provider: Provider) -> Option<String> {
     match recipe_permission_mode(recipe, provider) {
         PermissionPreview::Known(mode) => mode,
-        PermissionPreview::ReadConfig if provider == Provider::Claude => {
-            chat::claude_configured_default_mode(recipe).or_else(|| Some("manual".into()))
-        }
         // What Antigravity's own settings start a conversation in; anything
         // they leave unsaid or unreadable asks.
         PermissionPreview::ReadConfig if provider == Provider::Antigravity => Some(
@@ -9496,7 +9432,7 @@ fn draft_permission_mode(recipe: &LaunchRecipe, provider: Provider) -> Option<St
                 ANTIGRAVITY_ASK.into()
             },
         ),
-        PermissionPreview::ReadConfig => codex_draft_permission_mode(recipe),
+        PermissionPreview::ReadConfig => chat::draft_permission::configured(recipe, provider),
     }
 }
 
@@ -9512,160 +9448,6 @@ fn device_antigravity_draft_mode(
         return chat::ANTIGRAVITY_BYPASS;
     }
     ANTIGRAVITY_ASK
-}
-
-enum CodexRecipePolicy<'a> {
-    Known(Option<&'static str>),
-    Config {
-        approval: Option<&'a str>,
-        sandbox: Option<&'a str>,
-    },
-}
-
-fn codex_recipe_policy(recipe: &LaunchRecipe) -> CodexRecipePolicy<'_> {
-    if crate::device::is_remote() {
-        return CodexRecipePolicy::Known(None);
-    }
-    let arguments = &recipe.arguments;
-    if arguments.iter().any(|argument| {
-        matches!(
-            argument.as_str(),
-            "--yolo" | "--dangerously-bypass-approvals-and-sandbox"
-        )
-    }) {
-        return CodexRecipePolicy::Known(Some("yolo"));
-    }
-    // These recipes are not supported for new native threads. Do not guess
-    // which profile or config override a resumed provider thread uses.
-    if arguments.iter().any(|argument| {
-        matches!(argument.as_str(), "-p" | "--profile") || argument.starts_with("--profile=")
-    }) {
-        return CodexRecipePolicy::Known(None);
-    }
-    if arguments.iter().enumerate().any(|(index, argument)| {
-        let override_value = argument.strip_prefix("--config=").or_else(|| {
-            matches!(argument.as_str(), "-c" | "--config")
-                .then(|| arguments.get(index + 1).map(String::as_str))
-                .flatten()
-        });
-        override_value.is_some_and(|value| {
-            value.split_once('=').is_some_and(|(key, _)| {
-                matches!(
-                    key.trim(),
-                    "approval_policy" | "sandbox_mode" | "default_permissions" | "permissions"
-                )
-            })
-        })
-    }) {
-        return CodexRecipePolicy::Known(None);
-    }
-    let flag = |short: &str, long: &str| {
-        arguments
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(index, argument)| {
-                argument.strip_prefix(&format!("{long}=")).or_else(|| {
-                    (argument == short || argument == long)
-                        .then(|| arguments.get(index + 1).map(String::as_str))
-                        .flatten()
-                })
-            })
-    };
-    let explicit_approval = flag("-a", "--ask-for-approval");
-    let explicit_sandbox = flag("-s", "--sandbox");
-    match (explicit_approval, explicit_sandbox) {
-        (Some(approval), Some(sandbox)) => {
-            CodexRecipePolicy::Known(codex_mode(Some(approval), Some(sandbox)))
-        }
-        (approval, sandbox) => CodexRecipePolicy::Config { approval, sandbox },
-    }
-}
-
-fn codex_mode(approval: Option<&str>, sandbox: Option<&str>) -> Option<&'static str> {
-    match (approval, sandbox) {
-        (Some("never"), Some("danger-full-access")) => Some("yolo"),
-        (Some("on-request"), Some("workspace-write")) => Some("workspaceWrite"),
-        (Some("on-request"), Some("read-only")) => Some("readOnly"),
-        _ => None,
-    }
-}
-
-/// Preview the launch policy without changing the CLI's configuration. Once
-/// connected, the thread's own reported policy replaces this preview.
-fn codex_draft_permission_mode(recipe: &LaunchRecipe) -> Option<String> {
-    let (explicit_approval, explicit_sandbox) = match codex_recipe_policy(recipe) {
-        CodexRecipePolicy::Known(mode) => return mode.map(str::to_owned),
-        CodexRecipePolicy::Config { approval, sandbox } => (approval, sandbox),
-    };
-    let environment = |name: &str| {
-        (!recipe.unset_environment.iter().any(|unset| unset == name))
-            .then(|| {
-                recipe
-                    .environment
-                    .get(name)
-                    .cloned()
-                    .or_else(|| std::env::var(name).ok())
-            })
-            .flatten()
-    };
-    let root = environment("CODEX_HOME")
-        .filter(|home| !home.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| environment("HOME").map(|home| PathBuf::from(home).join(".codex")));
-    let root = root.map(|root| {
-        if root.is_absolute() {
-            root
-        } else {
-            recipe.working_directory.join(root)
-        }
-    });
-    let config = root
-        .as_ref()
-        .and_then(|root| std::fs::read_to_string(root.join("config.toml")).ok())
-        .and_then(|contents| contents.parse::<toml::Table>().ok())
-        .unwrap_or_default();
-
-    if config.contains_key("profile")
-        || config.contains_key("default_permissions")
-        || config.contains_key("permissions")
-    {
-        return None;
-    }
-    let user_home = environment("HOME").map(PathBuf::from);
-    let user_config = root.and_then(|root| std::fs::canonicalize(root.join("config.toml")).ok());
-    for directory in recipe.working_directory.ancestors() {
-        if user_home.as_deref() == Some(directory) {
-            break;
-        }
-        let path = directory.join(".codex/config.toml");
-        // The account's own config can also be an ancestor of cwd. It
-        // remains a user layer rather than a second project layer.
-        if user_config.is_some() && std::fs::canonicalize(&path).ok() == user_config {
-            continue;
-        }
-        if let Ok(contents) = std::fs::read_to_string(path) {
-            let project = contents.parse::<toml::Table>().ok()?;
-            if [
-                "approval_policy",
-                "sandbox_mode",
-                "default_permissions",
-                "permissions",
-            ]
-            .iter()
-            .any(|key| project.contains_key(*key))
-            {
-                // Trust decides whether Codex loads this layer. Wait
-                // for its authoritative thread policy rather than guess.
-                return None;
-            }
-        }
-    }
-    let approval =
-        explicit_approval.or_else(|| config.get("approval_policy").and_then(toml::Value::as_str));
-    let sandbox =
-        explicit_sandbox.or_else(|| config.get("sandbox_mode").and_then(toml::Value::as_str));
-    codex_mode(approval, sandbox).map(str::to_owned)
 }
 
 fn set_draft_permission_mode(recipe: &mut LaunchRecipe, provider: Provider, mode: &str) {
@@ -11481,8 +11263,10 @@ impl Cagents {
         static NEXT_READ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let read = NEXT_READ.fetch_add(1, Ordering::Relaxed);
         preview.pending = Some(read);
-        let recipe = recipe.clone();
-        let remote = provider == Provider::Antigravity && crate::device::is_remote();
+        let launch = runtime.session.launch.clone();
+        let recipe = launch.recipe.clone();
+        let device = crate::device::is_remote();
+        let remote = provider == Provider::Antigravity && device;
         let account = if remote {
             self.chat_account(provider, &recipe)
         } else {
@@ -11490,6 +11274,16 @@ impl Cagents {
         };
         cosmic::task::future(async move {
             let mode = tokio::task::spawn_blocking(move || {
+                if device && matches!(provider, Provider::Claude | Provider::Codex) {
+                    // The provider's configuration is the device's, which its
+                    // daemon reads. A device that can't say shows no mode
+                    // rather than one it may not start in.
+                    return cagents_conversation_history::remote::draft_permission(launch)
+                        .unwrap_or_else(|error| {
+                            tracing::warn!(%error, "the device's draft permission mode could not be read");
+                            None
+                        });
+                }
                 if remote {
                     use crate::device_service::{Operation, request};
                     let mode = account

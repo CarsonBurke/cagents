@@ -382,3 +382,52 @@ fn a_device_reads_a_conversations_opening_and_checks_from_its_own_history() {
         reply => panic!("unexpected reply {reply:?}"),
     }
 }
+
+/// A device window's draft shows the permission mode the device's own
+/// provider configuration starts it in.
+#[test]
+fn a_device_reads_a_drafts_permission_mode_from_its_own_configuration() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let launch = claude(root.path(), &project, 0, "");
+    let ask_mode = |launch: &crate::chat::Launch| match ask(&Request::DraftPermission {
+        launch: launch.clone(),
+    }) {
+        Ok(Reply::DraftPermission(mode)) => mode,
+        reply => panic!("unexpected reply {reply:?}"),
+    };
+    assert_eq!(ask_mode(&launch).as_deref(), Some("manual"));
+    std::fs::write(
+        root.path().join("claude/settings.json"),
+        r#"{"permissions":{"defaultMode":"acceptEdits"}}"#,
+    )
+    .unwrap();
+    assert_eq!(ask_mode(&launch).as_deref(), Some("acceptEdits"));
+
+    let codex = root.path().join("codex");
+    std::fs::create_dir_all(&codex).unwrap();
+    let launch = crate::chat::Launch {
+        provider: Provider::Codex,
+        recipe: crate::model::LaunchRecipe {
+            program: "codex".into(),
+            arguments: Vec::new(),
+            working_directory: project,
+            environment: [
+                ("HOME".to_owned(), root.path().to_str().unwrap().to_owned()),
+                ("CODEX_HOME".to_owned(), codex.to_str().unwrap().to_owned()),
+            ]
+            .into(),
+            unset_environment: Default::default(),
+        },
+        session_id: None,
+        draft_model: None,
+    };
+    assert_eq!(ask_mode(&launch), None, "nothing configured names no mode");
+    std::fs::write(
+        codex.join("config.toml"),
+        "approval_policy = \"never\"\nsandbox_mode = \"danger-full-access\"\n",
+    )
+    .unwrap();
+    assert_eq!(ask_mode(&launch).as_deref(), Some("yolo"));
+}
