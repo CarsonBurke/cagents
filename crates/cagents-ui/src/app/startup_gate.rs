@@ -389,6 +389,9 @@ impl Cagents {
                             }
                         }
                     }
+                    Some(CardRuntime::Loading) | None
+                        if !self.terminal_start_in_flight(card.id)
+                            && self.startup_terminal_is_absent(card.id, session) => {}
                     Some(CardRuntime::Loading) if !self.terminal_start_in_flight(card.id) => {
                         if let Some(reason) = self.startup_attach_exhausted(card.id) {
                             failures.push(card.id);
@@ -735,7 +738,9 @@ impl Cagents {
                         ));
                     }
                 }
-                Some(CardRuntime::Loading) => {
+                Some(CardRuntime::Loading)
+                    if !self.startup_terminal_is_absent(card.id, session) =>
+                {
                     if let Some(hold) = views_hold
                         .or_else(|| self.restored_attach_hold(card.id, session, &mut views_ready))
                     {
@@ -751,7 +756,7 @@ impl Cagents {
         }
         // A refusal before this attach says nothing about the pane now.
         for card in attached_now {
-            self.startup_terminal_attached(card);
+            self.startup_terminal_attempt_settled(card);
         }
         for (card, terminal, reason, detail) in unsettled {
             self.startup_terminal_unsettled(card, terminal, reason, &detail);
@@ -774,8 +779,12 @@ impl Cagents {
         }
         let mut inspections = Vec::new();
         for card in &self.durable.cards {
+            let CardKind::Terminal(session) = &card.kind else {
+                continue;
+            };
             if !card.existence.is_open()
-                || !matches!(&card.kind, CardKind::Terminal(session) if !terminal_ended(session))
+                || terminal_ended(session)
+                || self.startup_terminal_is_absent(card.id, session)
                 || self.terminal_start_in_flight(card.id)
                 || !self.startup_attach_may_retry(card.id)
             {

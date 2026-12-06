@@ -7016,7 +7016,7 @@ fn an_attached_agent_stays_hibernated_until_its_card_is_opened() {
     let _ = app.update(Message::RestoredAgentAttached {
         card,
         terminal: session.id,
-        result: Ok(Some(StartedTerminal {
+        result: Ok(RestoredAgentAttachment::attached(StartedTerminal {
             handle: unconnected_surface(directory.path(), session.id),
             session: session.clone(),
             spawned: false,
@@ -7067,7 +7067,7 @@ fn an_agent_opened_during_its_row_attach_keeps_one_connection() {
     let _ = app.update(Message::RestoredAgentAttached {
         card,
         terminal: session.id,
-        result: Ok(Some(started())),
+        result: Ok(RestoredAgentAttachment::attached(started())),
     });
     assert_eq!(app.terminal_starts_in_flight(), 1);
     // The card is being opened, so the row's attach is not kept hibernated.

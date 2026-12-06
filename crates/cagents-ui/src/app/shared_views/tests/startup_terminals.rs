@@ -306,7 +306,9 @@ fn complete_attaches(window: &mut Window, directory: &Path, refuse_cached: bool)
             let result = if refuse_cached && card.id == window.cached.id {
                 Err(REFUSAL.to_owned())
             } else {
-                Ok(Some(attached(directory, &saved)))
+                Ok(RestoredAgentAttachment::attached(attached(
+                    directory, &saved,
+                )))
             };
             drop(window.app.update(Message::RestoredAgentAttached {
                 card: card.id,
@@ -769,7 +771,10 @@ fn shared_agent_rows_attach_from_their_descriptor_when_the_daemon_has_no_registr
     drop(window.app.update(Message::RestoredAgentAttached {
         card,
         terminal: source.id,
-        result: Ok(Some(attached(directory.path(), &source))),
+        result: Ok(RestoredAgentAttachment::attached(attached(
+            directory.path(),
+            &source,
+        ))),
     }));
     for _ in 0..50 {
         if window.app.startup_pane_check().is_err() {
@@ -1143,7 +1148,10 @@ fn restored_observed_row_waits_for_its_own_seed_ack_after_connected() {
     drop(window.app.update(Message::RestoredAgentAttached {
         card: window.cached.id,
         terminal: saved.id,
-        result: Ok(Some(attached(directory.path(), &saved))),
+        result: Ok(RestoredAgentAttachment::attached(attached(
+            directory.path(),
+            &saved,
+        ))),
     }));
     assert_hibernated_attachment(&window.app, window.cached.id);
     assert_eq!(
@@ -1257,7 +1265,10 @@ fn a_queued_transfer_waits_for_target_ack_without_blocking_an_admitted_row() {
         drop(window.app.update(Message::RestoredAgentAttached {
             card: window.cached.id,
             terminal: cached.id,
-            result: Ok(Some(attached(directory.path(), &cached))),
+            result: Ok(RestoredAgentAttachment::attached(attached(
+                directory.path(),
+                &cached,
+            ))),
         }));
         if !ack_before_release {
             assert!(!window.app.terminal_start_in_flight(target));
@@ -1270,7 +1281,10 @@ fn a_queued_transfer_waits_for_target_ack_without_blocking_an_admitted_row() {
             drop(window.app.update(Message::RestoredAgentAttached {
                 card: other.id,
                 terminal: source.id,
-                result: Ok(Some(attached(directory.path(), &source))),
+                result: Ok(RestoredAgentAttachment::attached(attached(
+                    directory.path(),
+                    &source,
+                ))),
             }));
             assert_eq!(window.app.terminal_starts_in_flight(), 0);
             assert_eq!(window.app.restored_agent_attaches, [target]);
@@ -1285,7 +1299,10 @@ fn a_queued_transfer_waits_for_target_ack_without_blocking_an_admitted_row() {
         drop(window.app.update(Message::RestoredAgentAttached {
             card: target,
             terminal: source.id,
-            result: Ok(Some(attached(directory.path(), &source))),
+            result: Ok(RestoredAgentAttachment::attached(attached(
+                directory.path(),
+                &source,
+            ))),
         }));
         if ack_before_release {
             assert!(window.app.terminal_start_in_flight(other.id));
@@ -1293,7 +1310,10 @@ fn a_queued_transfer_waits_for_target_ack_without_blocking_an_admitted_row() {
             drop(window.app.update(Message::RestoredAgentAttached {
                 card: other.id,
                 terminal: source.id,
-                result: Ok(Some(attached(directory.path(), &source))),
+                result: Ok(RestoredAgentAttachment::attached(attached(
+                    directory.path(),
+                    &source,
+                ))),
             }));
         }
         assert_eq!(window.app.terminal_starts_in_flight(), 0);
@@ -1314,7 +1334,7 @@ fn attach_cached(window: &mut Window, directory: &Path) -> std::os::unix::net::U
     drop(window.app.update(Message::RestoredAgentAttached {
         card: window.cached.id,
         terminal: saved.id,
-        result: Ok(Some(started)),
+        result: Ok(RestoredAgentAttachment::attached(started)),
     }));
     connection
 }
@@ -1643,10 +1663,69 @@ fn a_failure_after_the_report_is_shown_until_a_later_attach_succeeds() {
     drop(window.app.update(Message::RestoredAgentAttached {
         card,
         terminal: source.id,
-        result: Ok(Some(attached(directory.path(), &source))),
+        result: Ok(RestoredAgentAttachment::attached(attached(
+            directory.path(),
+            &source,
+        ))),
     }));
     assert!(!window.app.startup_terminal_gave_up(card));
     assert_eq!(window.app.startup_terminal_latest(card), None);
+}
+
+#[test]
+fn a_restored_agent_without_a_hosted_terminal_is_an_ordinary_saved_pane() {
+    let mut window = reopened_window(false);
+    let card = window.cached.id;
+    let source = session(&window.cached);
+    admit(&mut window);
+    window.app.startup_gate = crate::app::startup_gate::State::fixture_reported();
+    window
+        .app
+        .startup_attach_failed(card, source.id, "readiness unconfirmed".into());
+    assert!(window.app.startup_terminal_gave_up(card));
+
+    let mut replaced_source = source.clone();
+    replaced_source.launch.working_directory.push("previous");
+    window.app.begin_terminal_start(card);
+    drop(window.app.update(Message::RestoredAgentAttached {
+        card,
+        terminal: replaced_source.id,
+        result: Ok(RestoredAgentAttachment::Absent(Box::new(replaced_source))),
+    }));
+    assert!(window.app.startup_terminal_gave_up(card));
+
+    window.app.begin_terminal_start(card);
+    drop(window.app.update(Message::RestoredAgentAttached {
+        card,
+        terminal: source.id,
+        result: Ok(RestoredAgentAttachment::Absent(Box::new(source.clone()))),
+    }));
+    assert_eq!(window.app.startup_terminal_latest(card), None);
+    assert_eq!(window.app.startup_terminal_tab_status(card), Some(None));
+    assert_eq!(session(window.app.card_state(card).unwrap()), source);
+    assert!(!window.app.terminal_start_in_flight(card));
+}
+
+#[test]
+fn confirmed_absence_settles_an_active_startup_gate_without_retrying_the_terminal() {
+    let mut window = reopened_window(false);
+    let card = window.cached.id;
+    let source = session(&window.cached);
+    admit(&mut window);
+    drop(window.app.update(Message::VerifyStartupPanes));
+    assert!(window.app.terminal_start_in_flight(card));
+    assert_eq!(window.app.startup_pane_check(), Ok(false));
+
+    drop(window.app.update(Message::RestoredAgentAttached {
+        card,
+        terminal: source.id,
+        result: Ok(RestoredAgentAttachment::Absent(Box::new(source))),
+    }));
+    assert_eq!(window.app.startup_pane_check(), Ok(true));
+
+    drop(window.app.update(Message::VerifyStartupPanes));
+    assert!(!window.app.terminal_start_in_flight(card));
+    assert!(window.app.restored_agent_attaches.is_empty());
 }
 
 /// What a window saved when it closed for the update, while the registry still
@@ -2036,7 +2115,10 @@ fn an_opened_held_terminal_reconnects_when_the_registry_answers() {
     drop(window.app.update(Message::RestoredAgentAttached {
         card,
         terminal: source.id,
-        result: Ok(Some(attached(directory.path(), &source))),
+        result: Ok(RestoredAgentAttachment::attached(attached(
+            directory.path(),
+            &source,
+        ))),
     }));
     assert!(!window.app.startup_terminal_gave_up(card));
     assert_eq!(window.app.startup_terminal_latest(card), None);

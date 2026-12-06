@@ -26,6 +26,8 @@ pub(in crate::app) struct Retries {
     /// Panes whose latest record was made while they could do nothing until
     /// the registry answered, so it says nothing once it has.
     awaiting_registry: HashSet<CardId>,
+    /// Exact saved descriptors an attach-only attempt confirmed can relaunch.
+    absent: HashMap<CardId, TerminalSession>,
 }
 
 struct Record {
@@ -161,6 +163,7 @@ impl Cagents {
             tracing::warn!(?card, %terminal, %reason, "startup terminal stays detached");
             self.startup_note_registry_wait(card);
             let retries = &mut self.startup_gate.retries;
+            retries.absent.remove(&card);
             note(&mut retries.attempts, card, terminal, reason);
         } else {
             tracing::debug!(?card, %terminal, %reason, "restored terminal stays detached");
@@ -224,9 +227,36 @@ impl Cagents {
         self.startup_gate.retries.observed.remove(&card);
     }
 
-    /// `card` has a surface, so no attempt to attach it is outstanding.
-    pub(in crate::app) fn startup_terminal_attached(&mut self, card: CardId) {
+    /// A current attachment or confirmed absence supersedes earlier failures.
+    pub(in crate::app) fn startup_terminal_attempt_settled(&mut self, card: CardId) {
         self.startup_gate.retries.attempts.remove(&card);
+        self.startup_gate.retries.absent.remove(&card);
+    }
+
+    pub(in crate::app) fn startup_terminal_confirmed_absent(
+        &mut self,
+        card: CardId,
+        source: TerminalSession,
+    ) {
+        if !self.card_state(card).is_some_and(|state| {
+            state.existence.is_open()
+                && matches!(&state.kind, CardKind::Terminal(session) if session == &source)
+        }) {
+            return;
+        }
+        self.startup_gate.initial_panes.settled(card, source.id);
+        self.startup_terminal_settled(card);
+        self.startup_terminal_attempt_settled(card);
+        self.startup_gate.retries.awaiting_registry.remove(&card);
+        self.startup_gate.retries.absent.insert(card, source);
+    }
+
+    pub(super) fn startup_terminal_is_absent(
+        &self,
+        card: CardId,
+        session: &TerminalSession,
+    ) -> bool {
+        self.startup_gate.retries.absent.get(&card) == Some(session)
     }
 
     /// The gate reported `card` as not reconnected and nothing is trying it

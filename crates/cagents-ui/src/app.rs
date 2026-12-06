@@ -297,6 +297,18 @@ pub struct StartedTerminal {
     save_failure: Option<terminal_save::Failure>,
 }
 
+#[derive(Debug, Clone)]
+pub enum RestoredAgentAttachment {
+    Attached(Box<StartedTerminal>),
+    Absent(Box<TerminalSession>),
+}
+
+impl RestoredAgentAttachment {
+    fn attached(started: StartedTerminal) -> Self {
+        Self::Attached(Box::new(started))
+    }
+}
+
 const TOOLBAR_FOCUS_ID: &str = "cagents-workspace-toolbar";
 const NOTICE_ROW_HEIGHT: f32 = design::ROW_HEIGHT;
 const BROWSER_TOOLBAR_HEIGHT: f32 = design::ROW_HEIGHT;
@@ -3878,12 +3890,12 @@ pub enum Message {
         terminal: TerminalId,
         result: Result<Option<TerminalSurface>, String>,
     },
-    /// `None` when the terminal is no longer hosted and would have to be
-    /// launched again, which waits until its card is opened.
+    /// A background restore either attached a terminal or checked that its
+    /// saved recipe is available to relaunch when someone opens the card.
     RestoredAgentAttached {
         card: CardId,
         terminal: TerminalId,
-        result: Result<Option<StartedTerminal>, String>,
+        result: Result<RestoredAgentAttachment, String>,
     },
     TerminalHandoffsCommitted {
         result: Result<Vec<(TerminalSession, Result<(), String>)>, String>,
@@ -6057,14 +6069,18 @@ impl Cagents {
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
                 if existing_only {
-                    return attach_initial_terminal(card, session, sender).map(Some);
+                    return attach_initial_terminal(card, session, sender)
+                        .map(RestoredAgentAttachment::attached);
                 }
                 let connect =
                     || crate::terminal::connect_ready_daemon().map_err(|error| error.to_string());
-                let Some((recovered, mode)) = restored_attachment(shared, session, connect)? else {
-                    return Ok(None);
+                let Some((recovered, mode)) =
+                    restored_attachment(shared, session.clone(), connect)?
+                else {
+                    return Ok(RestoredAgentAttachment::Absent(Box::new(session)));
                 };
-                open_terminal(None, card, recovered, mode, config, sender, false, None).map(Some)
+                open_terminal(None, card, recovered, mode, config, sender, false, None)
+                    .map(RestoredAgentAttachment::attached)
             })
             .await
             .map_err(|error| format!("terminal worker join failed: {error}"))
@@ -6228,7 +6244,7 @@ impl Cagents {
                 if let Some(failure) = started.save_failure {
                     self.record_terminal_save_failure(card, failure);
                 }
-                self.startup_terminal_attached(card);
+                self.startup_terminal_attempt_settled(card);
                 if let Some(proof) = started.session.continuity.live_proof().filter(|_| !unsaved) {
                     // A replacement daemon cannot own the previous
                     // daemon's in-memory receipts.
@@ -18605,18 +18621,15 @@ impl Cagents {
                 result,
             } => {
                 match result {
-                    Ok(Some(started)) => self.terminal_started(card, TerminalStartIntent::Background, terminal, Ok(started)),
-                    // Nobody is looking at this card, so its failure is not
-                    // shown here. Opening it starts the terminal again and
-                    // reports whatever still stands in the way; a startup gate
-                    // reports it rather than waiting for that.
-                    result => {
+                    Ok(RestoredAgentAttachment::Attached(started)) => self.terminal_started(card, TerminalStartIntent::Background, terminal, Ok(*started)),
+                    Ok(RestoredAgentAttachment::Absent(source)) => {
+                        self.startup_terminal_confirmed_absent(card, *source);
+                        self.finish_terminal_start(card)
+                    }
+                    Err(reason) => {
                         if self.card_state(card).is_some_and(|state| matches!(&state.kind, CardKind::Terminal(session) if session.id == terminal)) {
                             self.startup_gate.initial_panes.settled(card, terminal);
                         }
-                        let reason = result.err().unwrap_or_else(|| {
-                            "the terminal service no longer hosts it; open it to relaunch".into()
-                        });
                         self.startup_attach_failed(card, terminal, reason);
                         self.finish_terminal_start(card)
                     }
