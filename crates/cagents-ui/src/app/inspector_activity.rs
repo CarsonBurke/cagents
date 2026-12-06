@@ -84,7 +84,7 @@ impl Cagents {
     }
 
     /// Where `card` works: its branch and project, as Projects lists them,
-    /// else its folder, with the full path, which its inspector's quick
+    /// else its folder, with the full path, home as `~`, which its quick
     /// actions name in their tooltips.
     pub(super) fn pane_place(&self, card: &CardState) -> Place {
         let Some(directory) = super::worktree_ui::card_directory(card) else {
@@ -93,7 +93,7 @@ impl Cagents {
                 path: String::new(),
             };
         };
-        let path = directory.display().to_string();
+        let path = display_path(directory).into_owned();
         let folder = || {
             directory
                 .file_name()
