@@ -6980,6 +6980,107 @@ pub(in crate::app) mod tests {
     }
 
     #[test]
+    fn a_picker_cannot_reopen_a_later_close_after_observing_a_peer_reopen() {
+        use super::super::workspace_model_sync::test_server::{connected, observed};
+        use crate::workspace_model::delta::EditEffects;
+        use crate::workspace_model::{ModelEdit, ModelProject, WorkspaceModel};
+
+        let directory = tempfile::tempdir().unwrap();
+        let checkout = directory.path().canonicalize().unwrap();
+        git(&checkout, &["init", "-b", "main"]);
+        git(&checkout, &["commit", "--allow-empty", "-m", "initial"]);
+        let repository = checkout.join(".git");
+        let poll = super::super::tests::task_app_message;
+
+        for (during_discovery, snapshot, closes_again) in [
+            (true, false, true),
+            (true, true, true),
+            (false, false, true),
+            (false, true, true),
+            (false, false, false),
+        ] {
+            let mut app = super::super::tests::context_inspector_test_app(false);
+            let (publish, queued) = super::super::workspace_model_sync::test_model_channel();
+            app.workspace_model_tx = publish;
+            let closed = WorkspaceModel {
+                identity: uuid::Uuid::new_v4(),
+                sequence: 1,
+                closed_projects: vec![repository.clone()],
+                ..WorkspaceModel::default()
+            };
+            drop(app.apply_workspace_model_update(connected(closed.clone())));
+            assert!(app.project_ui.closed.contains(&repository));
+            let resolved = poll(app.update(Message::RepositorySelected(Ok(checkout.clone()))));
+            let pending = if during_discovery {
+                resolved
+            } else {
+                let loaded = poll(app.update(resolved));
+                assert!(app.project_ui.is_reopening(&repository));
+                loaded
+            };
+
+            let project = ModelProject {
+                repository: repository.clone(),
+                name: "checkout".into(),
+                kind: ProjectKind::Git,
+                ordinal: 1,
+            };
+            let reopened = if snapshot {
+                connected(WorkspaceModel {
+                    identity: closed.identity,
+                    sequence: 2,
+                    projects: vec![project],
+                    ..WorkspaceModel::default()
+                })
+            } else {
+                observed(
+                    &closed,
+                    2,
+                    ModelEdit::ReopenProject {
+                        repository: repository.clone(),
+                        name: project.name.clone(),
+                        kind: project.kind,
+                    },
+                    EditEffects {
+                        projects: vec![project],
+                        ..EditEffects::default()
+                    },
+                )
+            };
+            drop(app.apply_workspace_model_update(reopened));
+            if closes_again {
+                drop(app.apply_workspace_model_update(observed(
+                    &closed,
+                    3,
+                    ModelEdit::CloseProject {
+                        repository: repository.clone(),
+                    },
+                    EditEffects {
+                        removed_projects: vec![repository.clone()],
+                        ..EditEffects::default()
+                    },
+                )));
+            }
+            drop(app.update(pending));
+            assert_eq!(app.project_ui.closed.contains(&repository), closes_again);
+            assert_eq!(
+                app.workspace_model.project(&repository).is_none(),
+                closes_again
+            );
+            assert!(!app.project_ui.is_reopening(&repository));
+            assert!(app.project_ui.resolved_picks.is_empty());
+            assert!(app.project_ui.resolving_picks.is_empty());
+            assert_eq!(
+                app.active_workspace.as_deref() == Some(&checkout),
+                !closes_again
+            );
+            assert!(!std::iter::from_fn(|| queued.try_recv().ok()).any(|edit| {
+                matches!(edit, ModelEdit::ReopenProject { repository: key, .. } if key == repository)
+            }));
+        }
+    }
+
+    #[test]
     fn focus_regain_does_not_hide_a_new_worktree_opened_through_the_picker() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap();
