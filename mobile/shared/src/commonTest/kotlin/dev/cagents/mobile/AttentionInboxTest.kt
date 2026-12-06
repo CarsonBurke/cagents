@@ -71,10 +71,62 @@ class AttentionInboxTest {
         assertEquals(listOf("problem/limited", "notice/f"), inbox.failed.map { it.key })
         assertEquals("Usage limit reached", inbox.failed[0].detail)
         assertEquals("Tests failed", inbox.failed[1].detail)
-        assertFalse(inbox.failed[0].clearable)
+        // A problem has no notice to acknowledge, but can be dismissed.
+        assertTrue(inbox.failed[0].clearable)
+        assertTrue(inbox.failed[0].notices.isEmpty())
         assertTrue(inbox.failed[1].clearable)
         assertEquals(listOf("notice/s"), inbox.finished.map { it.key })
         assertEquals(listOf("s"), inbox.finished.single().notices)
         assertEquals(0, inbox.count)
+    }
+
+    @Test
+    fun newsIsUnseenUntilLookedAt() {
+        val sessions = listOf(session("ok", Activity.Idle, 1), session("broke", Activity.Idle, 2))
+        val notices = listOf(
+            Notice(id = "done", kind = NoticeKind.Succeeded, asks = false, title = "Finished", session = "ok"),
+            Notice(id = "fail", kind = NoticeKind.Failed, asks = false, title = "Failed", session = "broke"),
+        )
+        val inbox = AttentionInbox.of(sessions, notices)
+        assertEquals(setOf("done", "fail"), inbox.news)
+        assertTrue(inbox.unseen(seen = emptySet()))
+        assertTrue(inbox.unseen(seen = setOf("done")))
+        assertFalse(inbox.unseen(seen = setOf("done", "fail")))
+    }
+
+    @Test
+    fun whatWaitsStaysUnseenAfterLooking() {
+        val inbox = AttentionInbox.of(listOf(session("q", Activity.Waiting, 1, WaitingFor.Question)), emptyList())
+        assertTrue(inbox.unseen(seen = inbox.news))
+    }
+
+    @Test
+    fun aDismissedProblemLeavesUntilItsSessionReportsAnother() {
+        val limited = session("limited", Activity.Idle, 1, failure = "Usage limit reached")
+        val problem = AttentionInbox.of(listOf(limited), emptyList()).failed.single()
+        assertEquals(Ask.Problem, problem.ask)
+        val dismissed = setOf(problem.problem!!)
+
+        assertTrue(AttentionInbox.of(listOf(limited), emptyList(), dismissed).isEmpty)
+        // Another problem from the same session shows.
+        val other = limited.copy(failure = "Authentication expired")
+        assertEquals("Authentication expired", AttentionInbox.of(listOf(other), emptyList(), dismissed).failed.single().detail)
+        // What prunes the dismissed set sees each problem reported, dismissed or not.
+        assertEquals(dismissed, AttentionInbox.problems(listOf(limited, session("ok", Activity.Idle, 2))))
+    }
+
+    @Test
+    fun clearingAFailureAlsoDismissesTheProblemItsSessionStillReports() {
+        // A failed turn leaves its session reporting the failure after its
+        // notice is acknowledged; the card must leave all the same.
+        val broke = session("broke", Activity.Idle, 1, failure = "Tests failed")
+        val failure = Notice(id = "f", kind = NoticeKind.Failed, title = "Agent failed", session = "broke")
+        val outcome = AttentionInbox.of(listOf(broke), listOf(failure)).failed.single()
+        assertEquals(listOf("f"), outcome.notices)
+        val problem = outcome.problem!!
+
+        // Acknowledged without it, the problem would take the card's place.
+        assertEquals(Ask.Problem, AttentionInbox.of(listOf(broke), emptyList()).failed.single().ask)
+        assertTrue(AttentionInbox.of(listOf(broke), emptyList(), setOf(problem)).isEmpty)
     }
 }

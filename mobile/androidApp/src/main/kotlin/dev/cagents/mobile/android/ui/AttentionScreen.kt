@@ -34,6 +34,8 @@ import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -68,6 +70,11 @@ fun AttentionScreen(
     val inbox by vm.inbox.collectAsStateWithLifecycle()
     val now = rememberNow()
     DestinationScaffold("Attention", vm, snackbar, onSettings) { remote, padding ->
+        // Showing, the news in it is seen, and so is news that arrives while
+        // it shows; but not while a conversation opened from it holds the
+        // person's eye beside it, as on a tablet.
+        LaunchedEffect(inbox, selected, remote.loaded) { if (selected == null) vm.attentionSeen() }
+        val clearOne = remember(vm) { { entry: AttentionEntry -> vm.clear(listOf(entry)) } }
         val channels = remember(remote.projects) {
             remote.projects.orEmpty().flatMap { project -> project.channels.map { it.id to it.title } }.toMap()
         }
@@ -83,9 +90,9 @@ fun AttentionScreen(
                 contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = padding.calculateBottomPadding() + 16.dp),
                 modifier = Modifier.fillMaxSize(),
             ) {
-                section("Needs you", inbox.needsYou, channels, selected, now, live = remote.live, onOpen, vm::acknowledge)
-                section("Failed", inbox.failed, channels, selected, now, live = remote.live, onOpen, vm::acknowledge)
-                section("Finished", inbox.finished, channels, selected, now, live = remote.live, onOpen, vm::acknowledge)
+                section("Needs you", inbox.needsYou, channels, selected, now, live = remote.live, onOpen, onClear = clearOne, onClearAll = null)
+                section("Failed", inbox.failed, channels, selected, now, live = remote.live, onOpen, onClear = clearOne, onClearAll = vm::clear)
+                section("Finished", inbox.finished, channels, selected, now, live = remote.live, onOpen, onClear = clearOne, onClearAll = vm::clear)
             }
         }
     }
@@ -99,20 +106,38 @@ private fun LazyListScope.section(
     now: Long,
     live: Boolean,
     onOpen: (String) -> Unit,
-    onClear: (String) -> Unit,
+    onClear: (AttentionEntry) -> Unit,
+    /** Clears the section's news at once; null where nothing can be cleared in bulk. */
+    onClearAll: ((List<AttentionEntry>) -> Unit)?,
 ) {
     if (entries.isEmpty()) return
     item(key = "section/$title", contentType = "section") {
+        val clearable = entries.count { it.clearable }
         Row(
             Modifier
                 .fillMaxWidth()
-                .padding(start = 16.dp, end = 16.dp, top = 20.dp, bottom = 6.dp)
-                .semantics(mergeDescendants = true) { heading() },
+                .padding(start = 16.dp, end = 8.dp, top = 12.dp)
+                .defaultMinSize(minHeight = 48.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(title, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
-            Spacer(Modifier.width(8.dp))
-            Text("${entries.size}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Row(
+                Modifier.weight(1f).semantics(mergeDescendants = true) { heading() },
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(title, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+                Spacer(Modifier.width(8.dp))
+                Text("${entries.size}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            // Only with more than one: a single card has its own Clear.
+            if (onClearAll != null && clearable > 1) {
+                TextButton(
+                    onClick = { onClearAll(entries) },
+                    enabled = live || entries.none { it.clearable && it.notices.isNotEmpty() },
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 48.dp)
+                        .semantics { contentDescription = "Clear all $clearable ${title.lowercase()}" },
+                ) { Text("Clear all") }
+            }
         }
     }
     items(entries, key = { it.key }, contentType = { "entry" }) { entry ->
@@ -158,7 +183,7 @@ private fun AttentionCard(
     now: Long,
     live: Boolean,
     onOpen: (String) -> Unit,
-    onClear: (String) -> Unit,
+    onClear: (AttentionEntry) -> Unit,
 ) {
     val status = LocalStatusColors.current
     val session = entry.session
@@ -221,11 +246,12 @@ private fun AttentionCard(
                     Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 if (entry.clearable) {
-                    // Reaches the computer, so it waits for the connection. It
-                    // clears the notice here and on the desktop alike.
+                    // A notice is cleared on the computer, so here and on the
+                    // desktop alike, and waits for the connection; a problem
+                    // with none is only dismissed here.
                     TextButton(
-                        onClick = { entry.notices.forEach(onClear) },
-                        enabled = live,
+                        onClick = { onClear(entry) },
+                        enabled = live || entry.notices.isEmpty(),
                         modifier = Modifier.align(Alignment.End).defaultMinSize(minHeight = 48.dp),
                     ) { Text("Clear") }
                 }

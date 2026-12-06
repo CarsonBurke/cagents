@@ -46,6 +46,7 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel()) {
     val navigator = rememberNavigator(if (settings.isComplete) Destination.Agents else Destination.Settings)
     val snackbar = remember { SnackbarHostState() }
     val inbox by vm.inbox.collectAsStateWithLifecycle()
+    val attentionUnseen by vm.attentionUnseen.collectAsStateWithLifecycle()
 
     LaunchedEffect(vm) {
         // A new message replaces the one showing rather than queueing behind it.
@@ -208,7 +209,7 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel()) {
                         selected = selected,
                         onClick = { navigator.select(destination) },
                         icon = {
-                            if (destination == Destination.Attention && inbox.unseen) {
+                            if (destination == Destination.Attention && attentionUnseen) {
                                 BadgedBox(badge = {
                                     if (inbox.count > 0) Badge { Text(if (inbox.count > 99) "99+" else inbox.count.toString()) } else Badge()
                                 }) {
@@ -220,7 +221,7 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel()) {
                         },
                         label = { Text(destination.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                         modifier = if (destination == Destination.Attention) {
-                            Modifier.semantics { contentDescription = attentionDescription(inbox.count, inbox.unseen) }
+                            Modifier.semantics { contentDescription = attentionDescription(inbox.count, attentionUnseen) }
                         } else {
                             Modifier
                         },
