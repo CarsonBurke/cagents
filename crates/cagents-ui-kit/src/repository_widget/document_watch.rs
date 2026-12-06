@@ -258,6 +258,21 @@ fn run(commands: mpsc::Receiver<Command>, wake: mpsc::Sender<Command>) {
                     return;
                 }
                 let mut pending = pending.lock().unwrap_or_else(|p| p.into_inner());
+                let event = match event {
+                    Err(error)
+                        if matches!(error.kind, notify::ErrorKind::WatchNotFound)
+                            && !error.paths.is_empty() =>
+                    {
+                        // A moved ancestor can retire a descendant's watch.
+                        // Reconcile that subtree like a removal so sibling
+                        // documents keep their existing watches and status.
+                        let mut event =
+                            Event::new(EventKind::Remove(notify::event::RemoveKind::Any));
+                        event.paths = error.paths;
+                        Ok(event)
+                    }
+                    event => event,
+                };
                 match event {
                     Ok(event) if pending.events.len() < 256 => pending.events.push(event),
                     Ok(_) => pending.overflow = true,
