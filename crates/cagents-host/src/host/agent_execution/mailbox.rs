@@ -750,10 +750,11 @@ fn leave(
         let lineages = routing_lineages(&registry, &live, session)?;
         let lineage_of = |id: TerminalId| lineages.get(&id).copied().unwrap_or(Lineage(id));
         // As in a directory listing, a delegated agent without a title of its
-        // own is named by the channel its prompt titled.
+        // own is named by the channel its prompt titled, and a terminal agent
+        // that neither names by its terminal's title.
         let title_of = |id: TerminalId| {
-            live.iter()
-                .find(|entry| entry.id == id)
+            let entry = live.iter().find(|entry| entry.id == id);
+            entry
                 .and_then(|entry| entry.title.clone())
                 .or_else(|| {
                     let agent = model.agents.iter().find(|agent| {
@@ -767,6 +768,7 @@ fn leave(
                         .and_then(|channel| model.channel(channel))
                         .map(|channel| channel.title.clone())
                 })
+                .or_else(|| entry.and_then(|entry| entry.terminal_title.clone()))
                 .filter(|title| !title.is_empty())
         };
         let from = Party {

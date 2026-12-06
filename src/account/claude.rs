@@ -330,6 +330,7 @@ pub fn parse_usage(response: &Value, observed_at: u64) -> UsageSnapshot {
         observed_at,
         source: UsageSource::Probe,
         plan,
+        codex_partial_observations: Default::default(),
         codex_plan_observed_at: None,
         plan_display_name: metadata.display_name,
         rate_limit_tier: metadata.rate_limit_tier,
@@ -353,22 +354,25 @@ pub fn parse_resets(body: &Value, now_secs: u64) -> Vec<super::UsageReset> {
         };
         let scopes = grant["clears"]
             .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|scope| {
-                Some(match scope.as_str()? {
-                    "five_hour" => ResetScope::AccountSession,
-                    "seven_day" => ResetScope::AccountWeekly,
-                    "seven_day_overage_included" => ResetScope::Model("Fable".into()),
-                    "seven_day_opus" => ResetScope::Model("Opus".into()),
-                    "seven_day_sonnet" => ResetScope::Model("Sonnet".into()),
-                    "seven_day_cowork" => ResetScope::Model("Cowork".into()),
-                    "seven_day_omelette" => ResetScope::Model("Omelette".into()),
-                    "seven_day_oauth_apps" => ResetScope::Model("OAuth apps".into()),
-                    _ => return None,
-                })
+            .and_then(|scopes| {
+                scopes
+                    .iter()
+                    .map(|scope| {
+                        Some(match scope.as_str()? {
+                            "five_hour" => ResetScope::AccountSession,
+                            "seven_day" => ResetScope::AccountWeekly,
+                            "seven_day_overage_included" => ResetScope::Model("Fable".into()),
+                            "seven_day_opus" => ResetScope::Model("Opus".into()),
+                            "seven_day_sonnet" => ResetScope::Model("Sonnet".into()),
+                            "seven_day_cowork" => ResetScope::Model("Cowork".into()),
+                            "seven_day_omelette" => ResetScope::Model("Omelette".into()),
+                            "seven_day_oauth_apps" => ResetScope::Model("OAuth apps".into()),
+                            _ => return None,
+                        })
+                    })
+                    .collect::<Option<Vec<_>>>()
             })
-            .collect();
+            .unwrap_or_default();
         let starts = grant["starts_at"].as_str().and_then(parse_rfc3339);
         let expires_at = grant["ends_at"].as_str().and_then(parse_rfc3339);
         let valid_times = ["starts_at", "ends_at"].iter().all(|key| {
@@ -408,7 +412,8 @@ pub fn parse_resets(body: &Value, now_secs: u64) -> Vec<super::UsageReset> {
         let future_start = starts.filter(|&start| start > now_secs as i64);
         let requires_limit = grant["use_requires_limit"].as_bool();
         let at_limit = program["at_limit"].as_bool();
-        let offered = eligible
+        let offered = !scopes.is_empty()
+            && eligible
             && grant["usable_now"].as_bool() == Some(true)
             && !paused
             && future_start.is_none()
@@ -2055,6 +2060,41 @@ mod reset_tests {
             resets[2].available_count, 1,
             "weekly capacity is not current credit count"
         );
+    }
+
+    #[test]
+    fn incomplete_reset_scopes_keep_the_grant_visible_and_unusable() {
+        use super::super::resets::inventory_lines;
+
+        for clears in [
+            json!(["seven_day", "new_allowance"]),
+            json!(["five_hour", null]),
+            json!(["new_allowance"]),
+            json!([]),
+        ] {
+            let resets = parse_resets(
+                &json!({"cedar_ember": {
+                    "eligible": true, "at_limit": true,
+                    "grants": [{
+                        "id": "grant", "resets_left": 2, "clears": clears,
+                        "usable_now": true, "percent_used": {"seven_day": 80},
+                    }]
+                }}),
+                1_000,
+            );
+            let [reset] = resets.as_slice() else {
+                panic!("inventory dropped an incomplete grant: {resets:?}");
+            };
+            assert_eq!(reset.available_count, 2);
+            assert!(reset.scopes.is_empty());
+            assert!(!reset.usable);
+            assert!(!reset.is_available(1_000));
+            assert!(!reset.tracks_unused_limits());
+            assert_eq!(
+                inventory_lines(&resets, 1_000),
+                ["2 Unknown scope resets · can't be used from cagents"]
+            );
+        }
     }
 
     /// A redacted reading of a Max account at 97% of its weekly limit with no

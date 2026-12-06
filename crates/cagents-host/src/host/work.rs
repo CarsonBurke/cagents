@@ -1083,7 +1083,7 @@ fn live_sessions(host: &SharedHost) -> Vec<board::LiveSession> {
         .map(|live| board::LiveSession {
             id: live.id,
             provider: live.provider,
-            title: live.title,
+            title: live.title.or(live.terminal_title),
             state: live.state,
             directory: std::fs::canonicalize(&live.directory).unwrap_or(live.directory),
         })

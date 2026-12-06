@@ -4,7 +4,6 @@ pub const MAX_CARD_NAME_CHARS: usize = 256;
 
 /// Between a shell's foreground command and its directory's name in the
 /// title its host gives a shell that sets none worth showing.
-#[cfg(any(feature = "ui", feature = "host"))]
 const PROCESS_TITLE_SEPARATOR: &str = " · ";
 
 /// "command · directory name": the title of a shell with no title of its
@@ -20,7 +19,6 @@ pub fn process_title(process: &str, directory: &std::path::Path) -> String {
 
 /// The command of a [`process_title`] for `directory`, for a row whose
 /// place already says where the shell is; `None` for any other title.
-#[cfg(feature = "ui")]
 pub fn process_title_command<'a>(title: &'a str, directory: &std::path::Path) -> Option<&'a str> {
     let name = directory.file_name()?.to_str()?;
     title

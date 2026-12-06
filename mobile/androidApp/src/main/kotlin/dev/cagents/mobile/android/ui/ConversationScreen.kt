@@ -71,6 +71,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
@@ -464,7 +465,10 @@ private fun BottomPanel(
             state.error?.let { Notice(it, error = true) }
 
             if (state.requests.isNotEmpty()) {
-                Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()).padding(top = 8.dp)) {
+                // Up to most of a tall screen, so a question whose choices are
+                // described still shows its answers' buttons without scrolling.
+                val limit = maxOf(420.dp, LocalConfiguration.current.screenHeightDp.dp * 0.62f)
+                Column(Modifier.heightIn(max = limit).verticalScroll(rememberScrollState()).padding(top = 8.dp)) {
                     state.requests.forEachIndexed { index, request ->
                         key(request.id) {
                             RequestCard(request, index) { action, answers, done ->

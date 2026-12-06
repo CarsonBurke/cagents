@@ -887,6 +887,14 @@ impl Launch {
     /// Claude's exact saved transcript remains readable after its working
     /// directory is removed, without starting a provider in another directory.
     pub fn needs_read_only_history(&self) -> bool {
+        self.reads_history_once_gone()
+            && matches!(std::fs::metadata(&self.recipe.working_directory), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    }
+
+    /// Whether its saved transcript stays readable once its working directory
+    /// is gone, wherever that directory was: on this computer, or on a
+    /// device that reported it gone.
+    pub fn reads_history_once_gone(&self) -> bool {
         self.provider == Provider::Claude
             && self
                 .session_id
@@ -899,7 +907,6 @@ impl Launch {
                     std::path::Component::ParentDir | std::path::Component::CurDir
                 )
             })
-            && matches!(std::fs::metadata(&self.recipe.working_directory), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
     }
 
     /// Resume with the last provider-confirmed policy, when the terminal

@@ -471,7 +471,11 @@ use crate::{
 /// Version 272 appends the candidates request and response.
 /// Version 274 appends `ClientRequest::PermissionReviewer` and its reply for
 /// the built-in Permission reviewer. An older daemon refuses the request.
-pub const PROTOCOL_VERSION: u16 = 274;
+/// Version 275 appends the `ConversationHistory` device operation and reply,
+/// which list a device's provider histories for a device window's Resume
+/// conversation. A window asks an older device nothing, and says to update it.
+pub const PROTOCOL_VERSION: u16 = 275;
+pub const CONVERSATION_HISTORY_PROTOCOL: u16 = 275;
 pub const CANDIDATES_PROTOCOL: u16 = 272;
 /// The first protocol whose daemon moves a pane to another project's channel,
 /// and places an agent in one, keeping it at work in its own checkout. A CLI

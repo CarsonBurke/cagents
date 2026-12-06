@@ -10165,6 +10165,12 @@
               }
             }
           }
+        ],
+        [
+          "ConversationHistory",
+          {
+            "Newtype": "Str"
+          }
         ]
       ]
     },
@@ -10402,6 +10408,12 @@
                 "Option": "U64"
               }
             }
+          }
+        ],
+        [
+          "ConversationHistory",
+          {
+            "Newtype": "Str"
           }
         ]
       ]

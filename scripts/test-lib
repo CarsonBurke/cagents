@@ -28,7 +28,8 @@ ROOT = Path(__file__).resolve().parents[1]
 # that select the lane's graph. `cli` is the command-line crate; `shared-cli`
 # tests the shared library without UI or host features. `host` is the daemon's crate;
 # `chat-host` its native conversations; `terminal-host` its terminal worker;
-# `source-control` the local and device Git operations;
+# `source-control` the local and device Git operations; `conversation-history`
+# the providers' histories the Resume conversation picker lists, here and on a device;
 # `shared-host` is the shared library compiled for the daemon. `storage-host`
 # and `storage-ui` test the window store under each feature separately.
 # `ui` is the application crate; `ui-accounts` the usage probe owner;
@@ -46,6 +47,8 @@ LANES = {
     "terminal-host": ("cagents-terminal-host", ROOT / "crates/cagents-terminal-host/Cargo.toml", ()),
     "source-control": ("cagents-source-control", ROOT / "crates/cagents-source-control/Cargo.toml",
                        ("--features", "host")),
+    "conversation-history": ("cagents-conversation-history",
+                             ROOT / "crates/cagents-conversation-history/Cargo.toml", ("--features", "host")),
     "shared-host": ("cagents", ROOT / "Cargo.toml", ("--features", "host")),
     "shared-ui": ("cagents", ROOT / "Cargo.toml", ("--features", "ui")),
     "storage-host": ("cagents-window-store", ROOT / "crates/cagents-window-store/Cargo.toml",
@@ -71,7 +74,7 @@ LANES = {
 # check the same before review, so an iteration need not. mise.toml's [vars] define
 # the lanes. The transcript's leaves are checked alone, as main's `transcript`
 # lane is, so an edit to them is not followed by a check of the application.
-CHECKED_AS = {"cli": "cli", "shared-cli": "cli", "host": "host", "chat-host": "host", "terminal-host": "host", "source-control": "host", "shared-host": "host", "shared-ui": "ui", "ui": "ui", "ui-kit": "ui",
+CHECKED_AS = {"cli": "cli", "shared-cli": "cli", "host": "host", "chat-host": "host", "terminal-host": "host", "source-control": "host", "conversation-history": "host", "shared-host": "host", "shared-ui": "ui", "ui": "ui", "ui-kit": "ui",
               "terminal-client": "cli", "terminal-client-ui": "ui", "ui-terminal": "ui",
               "storage-host": "host", "storage-ui": "ui",
               "ui-accounts": "accounts",

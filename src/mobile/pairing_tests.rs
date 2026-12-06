@@ -373,13 +373,6 @@ fn assert_restricted_pairing(key: PublicKey) {
         )
     );
     assert!(!scene.pairing.directory.exists(), "the bridge cleaned up");
-    let relay = url::Url::parse("https://ntfy.sh").unwrap();
-    assert!(
-        scene
-            .keys
-            .notification_topic(&key.fingerprint(), &relay)
-            .is_ok_and(|topic| topic.len() == 32)
-    );
     // The backup never holds a one-time key.
     let backup = scene.keys.path().with_file_name(BACKUP_NAME);
     assert!(!backup.exists() || !fs::read_to_string(backup).unwrap().contains("pairing"));
@@ -686,23 +679,18 @@ fn pairing_topics_stay_private_and_rotate_after_revocation() {
     let fingerprint = key.fingerprint();
     let server = url::Url::parse("https://ntfy.sh").unwrap();
     let other = url::Url::parse("https://relay.example.org").unwrap();
-    assert!(
-        scene
-            .keys
-            .notification_topic(&fingerprint, &server)
-            .is_err()
-    );
     record_request(&scene.pairing.directory, &key, &request.name).unwrap();
     assert_eq!(scene.pairing.allow(&request, command), Ok(Added::Added));
+    let generation = scene.keys.prepare_notification_phone(&key).unwrap();
     let topic = scene
         .keys
-        .notification_topic(&fingerprint, &server)
+        .notification_topic(&fingerprint, generation, &server)
         .unwrap();
     assert_eq!(topic.len(), 32);
     assert!(
         scene
             .keys
-            .notification_topic(&fingerprint, &other)
+            .notification_topic(&fingerprint, generation, &other)
             .is_ok_and(|actual| actual != topic)
     );
     let path = scene.keys.topic_path(&key).unwrap();
@@ -724,14 +712,14 @@ fn pairing_topics_stay_private_and_rotate_after_revocation() {
     assert!(
         scene
             .keys
-            .notification_topic(&fingerprint, &server)
+            .notification_topic(&fingerprint, generation, &server)
             .is_ok_and(|actual| actual == topic)
     );
     scene.keys.remove_phone(&key).unwrap();
     assert!(
         scene
             .keys
-            .notification_topic(&fingerprint, &server)
+            .notification_topic(&fingerprint, generation, &server)
             .is_err()
     );
     assert!(!path.exists());
@@ -747,7 +735,15 @@ fn pairing_topics_stay_private_and_rotate_after_revocation() {
     assert!(
         scene
             .keys
-            .notification_topic(&fingerprint, &server)
+            .notification_topic(&fingerprint, generation, &server)
+            .is_err()
+    );
+    let new_generation = scene.keys.prepare_notification_phone(&key).unwrap();
+    assert_ne!(new_generation, generation);
+    assert!(
+        scene
+            .keys
+            .notification_topic(&fingerprint, new_generation, &server)
             .is_ok_and(|actual| actual != topic)
     );
 }
@@ -780,33 +776,57 @@ fn ssh_pairing_succeeds_when_optional_topic_storage_is_unavailable() {
 }
 
 #[test]
-fn ssh_repairing_requires_rotation_when_old_topic_absence_is_unproven() {
+fn legacy_ssh_repairing_invalidates_relay_consent_even_with_the_same_key() {
     let scene = scene();
-    let request = Request {
-        key: phone_key(),
-        name: "Fixture phone".into(),
-    };
+    let key = phone_key();
+    let fingerprint = key.fingerprint();
     let command = "/x/cagents daemon bridge --mobile";
-    assert_eq!(scene.pairing.allow(&request, command), Ok(Added::Added));
+    scene
+        .keys
+        .add_phone(&key, "Fixture phone", command)
+        .unwrap();
+    let legacy_authorization = scene.keys.read().unwrap();
+    let original_phones = scene.keys.phones().unwrap();
+    let path = scene.keys.topic_path(&key).unwrap();
+    let server = url::Url::parse("https://ntfy.sh").unwrap();
+    let generation = scene.keys.prepare_notification_phone(&key).unwrap();
+    assert_eq!(scene.keys.phones().unwrap(), original_phones);
+    assert_eq!(
+        scene.keys.prepare_notification_phone(&key).unwrap(),
+        generation
+    );
+    let topic = scene
+        .keys
+        .notification_topic(&fingerprint, generation, &server)
+        .unwrap();
+    let private_record = fs::read(&path).unwrap();
 
-    // An external removal leaves the former phone's topic behind.
-    fs::write(scene.keys.path(), "").unwrap();
-    let topic = scene.keys.topic_path(&request.key).unwrap();
-    let directory = topic.parent().unwrap();
-    let old_directory = directory.with_extension("old");
-    fs::rename(directory, &old_directory).unwrap();
-    symlink(&old_directory, directory).unwrap();
-    let pairing = Pairing::start(
-        scene.keys.clone(),
-        Path::new("/x/cagents"),
-        scene.runtime.path(),
-        scene.now,
-    )
-    .unwrap();
+    // Older versions replace the authorization and leave relay files alone.
+    fs::write(scene.keys.path(), legacy_authorization).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), private_record);
+    assert!(
+        scene
+            .keys
+            .notification_topic(&fingerprint, generation, &server)
+            .is_err()
+    );
 
-    assert!(pairing.allow(&request, command).is_err());
-    assert!(scene.keys.phones().unwrap().is_empty());
-    assert!(old_directory.join(topic.file_name().unwrap()).is_file());
+    let replacement = scene.keys.prepare_notification_phone(&key).unwrap();
+    assert_ne!(replacement, generation);
+    assert!(
+        scene
+            .keys
+            .notification_topic(&fingerprint, generation, &server)
+            .is_err()
+    );
+    assert_ne!(
+        scene
+            .keys
+            .notification_topic(&fingerprint, replacement, &server)
+            .unwrap(),
+        topic
+    );
+    assert_eq!(scene.keys.phones().unwrap(), original_phones);
 }
 
 #[test]
@@ -821,13 +841,14 @@ fn private_topic_refuses_a_symlink_or_world_readable_file() {
         .pairing
         .allow(&request, "/x/cagents daemon bridge --mobile")
         .unwrap();
+    let generation = scene.keys.prepare_notification_phone(&key).unwrap();
     let path = scene.keys.topic_path(&key).unwrap();
     let server = url::Url::parse("https://ntfy.sh").unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
     assert!(
         scene
             .keys
-            .notification_topic(&key.fingerprint(), &server)
+            .notification_topic(&key.fingerprint(), generation, &server)
             .is_err()
     );
     let moved = path.with_extension("moved");
@@ -837,7 +858,7 @@ fn private_topic_refuses_a_symlink_or_world_readable_file() {
     assert!(
         scene
             .keys
-            .notification_topic(&key.fingerprint(), &server)
+            .notification_topic(&key.fingerprint(), generation, &server)
             .is_err()
     );
 }
