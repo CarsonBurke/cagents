@@ -134,6 +134,7 @@ DEFERRED = 124
 # A busy build host gets two chances to run the pass opportunistically.
 # Subsequent attempts join the ordinary queue and keep idle scheduling.
 MAX_BUILD_DEFERRALS = 2
+MAIN_FETCH_INTERVAL = 120
 # Match the diagnostic from src/test_fixture.rs and the enclosing libtest
 # failure output. Cargo summarizes the failing targets after --no-fail-fast.
 FIXTURE_REFUSAL = re.compile(
@@ -659,6 +660,10 @@ def test_environment(lane, background, yielding):
     return environment
 
 
+def main_fetch_due(state):
+    return time.time() - state.get("last_fetch", 0) >= MAIN_FETCH_INTERVAL
+
+
 def enclosing_git_markers(environment, repository):
     """Mirror the fixture startup warning in src/test_binary.rs, with lstat
     so a Git file or dangling symlink counts too."""
@@ -736,16 +741,30 @@ def test_commit(repository, directory, state, sha, background=False):
     Persists the marker deferral count under the caller's state lock."""
     checkout = checkout_commit(repository, sha)
     (directory / "logs").mkdir(exist_ok=True)
-    progress = state.get("background_tests", {}) if background else {}
+    state_path = directory / "state.json"
+    progress = state.get("background_tests", {})
     lanes = dict(progress.get("lanes", progress.get("passed", {}))) if progress.get("sha") == sha else {}
+    if not background:
+        reusable = {lane: entry for lane, entry in lanes.items()
+                    if entry["status"] in (0, CODE_FAILURE) and not entry.get("stray_git_markers")}
+        if reusable != lanes:
+            # The exact request replaces these logs even if it is interrupted.
+            state["background_tests"] = {**progress, "lanes": dict(reusable)}
+            save(state_path, state)
+            lanes = reusable
     deferrals = progress.get("deferrals", 0)
     yielding = background and deferrals < MAX_BUILD_DEFERRALS
+    yielded_for_fetch = False
     packages = workspace_packages(checkout)
-    # Take a baseline before any lane can create a marker another lane sees.
-    markers_before = enclosing_git_markers(os.environ, repository)
-    for lane in TEST_LANES:
-        if lane in lanes or (lane in TEST_LANE_MANIFESTS and not (checkout / TEST_LANE_MANIFESTS[lane]).exists()):
-            continue
+    # Keep the baseline from before any lane could create a marker another
+    # lane sees, even when the pass yields between them.
+    saved_markers = (progress.get("markers_before")
+                     if background and progress.get("sha") == sha else None)
+    markers_before = (enclosing_git_markers(os.environ, repository) if saved_markers is None
+                      else {marker: tuple(identity) for marker, identity in saved_markers.items()})
+    remaining = [lane for lane in TEST_LANES if lane not in lanes
+                 and (lane not in TEST_LANE_MANIFESTS or (checkout / TEST_LANE_MANIFESTS[lane]).exists())]
+    for index, lane in enumerate(remaining):
         print(f"main-build-sentinel: {sha} test {lane}", flush=True)
         started = time.monotonic()
         command = test_command(lane, packages, checkout)
@@ -766,6 +785,10 @@ def test_commit(repository, directory, state, sha, background=False):
                 lanes[lane]["stray_git_markers"] = markers
                 print(f"main-build-sentinel: {sha} {lane}: test fixtures refused preexisting Git "
                       f"markers: {', '.join(markers)}", flush=True)
+        # Give the next tick a chance to check main once another fetch is due.
+        if background and index + 1 < len(remaining) and main_fetch_due(state):
+            yielded_for_fetch = True
+            break
     # A test that leaves files in the checkout must not stop later checks.
     changed = checkout_changes(checkout)
     if changed:
@@ -777,18 +800,18 @@ def test_commit(repository, directory, state, sha, background=False):
     outside = [lane for lane, entry in lanes.items() if entry["status"] not in (0, CODE_FAILURE)]
     marker_lanes = {lane for lane, entry in lanes.items() if entry.get("stray_git_markers")}
     failed_lanes = {lane for lane, entry in lanes.items() if entry["status"] == CODE_FAILURE}
-    state_path = directory / "state.json"
     if background:
-        if any(entry["status"] == DEFERRED for entry in lanes.values()):
+        admission_deferred = any(entry["status"] == DEFERRED for entry in lanes.values())
+        if admission_deferred or yielded_for_fetch:
             state["background_tests"] = {
-                "sha": sha, "deferrals": min(MAX_BUILD_DEFERRALS, deferrals + 1),
-                "lanes": {lane: entry for lane, entry in lanes.items()
-                          if entry["status"] in (0, CODE_FAILURE) and not entry.get("stray_git_markers")},
+                "sha": sha, "deferrals": min(MAX_BUILD_DEFERRALS, deferrals + int(admission_deferred)),
+                "markers_before": markers_before,
+                "lanes": {lane: entry for lane, entry in lanes.items() if entry["status"] != DEFERRED},
             }
             save(state_path, state)
             verdict["deferred"] = True
-        elif state.pop("background_tests", None) is not None:
-            save(state_path, state)
+            verdict["passed"] = False
+            return verdict
     if not outside and marker_lanes and marker_lanes == failed_lanes:
         markers = {marker: list(markers_before[marker]) for entry in lanes.values()
                    for marker in entry.get("stray_git_markers", [])}
@@ -896,23 +919,30 @@ def report_tests(directory, state, verdict):
 
 
 def test_main(repository, directory, state):
-    """Resume a yielded pass, or test the newest commit once it has compiled."""
+    """Run the automatic test pass. Return whether a fetch is now due."""
     path = directory / "state.json"
     sha = state.get("checked")
     if state.get("tests_pending") or not sha:
-        return
-    # Only resume results for the newest compiled tip. Retain the contention
-    # count so advancing main cannot indefinitely postpone queued tests.
+        return False
     if state.get("compiled") != sha:
-        return
+        return False
+    # Once a lane completed, finish that exact pass even as new tips arrive.
+    # A pass deferred before running can still pick up the newest compiled tip.
+    progress = state.get("background_tests", {})
+    if progress.get("lanes", progress.get("passed")):
+        sha = progress["sha"]
     tested = state.get("tested")
     verdict = read_verdict(directory, sha)
+    postpone_evidence = False
     if tested == sha and verdict is not None:
-        return
+        if progress.get("sha") == sha:
+            del state["background_tests"]
+            save(path, state)
+        return False
     if verdict is None:
         now = time.time()
         if now < state.get("tests_retry_after", 0):
-            return
+            return False
         # Only a different, previously reported verdict can delay this pass.
         # Deleting the last reported verdict requests a rerun of that tip.
         if tested and tested != sha:
@@ -921,21 +951,21 @@ def test_main(repository, directory, state):
                 if isinstance(previous, dict) and previous.get("sha") == tested:
                     finished = previous.get("finished")
                     if type(finished) in (int, float) and now - TEST_PASS_COOLDOWN < finished <= now:
-                        return
+                        return False
         verdict = test_commit(repository, directory, state, sha, background=True)
+        postpone_evidence = main_fetch_due(state)
     if verdict.get("deferred"):
-        return
-    if state.get("background_tests", {}).get("sha") == sha:
-        # An explicit release request may have published the verdict already.
-        del state["background_tests"]
+        return postpone_evidence
+    state.pop("background_tests", None)
     if verdict.get("outside_code"):
         # Not the code's verdict; tested again after a pause.
         state["tests_retry_after"] = time.time() + 1800
         save(path, state)
-        return
+        return postpone_evidence
     state.pop("tests_retry_after", None)
     state["tests_pending"] = sha
     save(path, state)
+    return postpone_evidence
 
 
 def report_pending_tests(directory, state):
@@ -1130,7 +1160,7 @@ def tick_locked(repository, directory, github_repository):
         # The timestamp also bounds restart/manual invocations and failed Git fetches.
         busy = (state.get("pending") or state.get("bisect") or state.get("tests_pending")
                 or state.get("background_checks"))
-        if time.time() - state.get("last_fetch", 0) < 120 and not busy:
+        if not main_fetch_due(state) and not busy:
             return
         if not busy:
             state["last_fetch"] = time.time()
@@ -1144,6 +1174,8 @@ def tick_locked(repository, directory, github_repository):
                                            "--is-ancestor", previous, tip]).returncode
                 commits = (git(repository, "rev-list", "--first-parent", "--reverse",
                                f"{previous}..{tip}").splitlines() if ancestor == 0 else [tip])
+                if ancestor != 0:
+                    state.pop("background_tests", None)
             else:
                 commits = [tip]
             # Only the tip is checked: a commit after it would have to fix
@@ -1207,7 +1239,7 @@ def tick_locked(repository, directory, github_repository):
             save(path, state)
         # Before the tests, which take long enough to bundle the commit beside.
         start_prebuild()
-        test_main(repository, directory, state)
+        postpone_evidence = test_main(repository, directory, state)
         if state.get("bisect"):
             bisect(repository, directory, state)
         # A build-slot wait for optional evidence must not hide a verdict.
@@ -1216,7 +1248,8 @@ def tick_locked(repository, directory, github_repository):
         try:
             report_pending_tests(directory, state)
         finally:
-            keep_main_build(repository, directory, state)
+            if not postpone_evidence:
+                keep_main_build(repository, directory, state)
         return True
 
 
