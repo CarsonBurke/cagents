@@ -119,7 +119,8 @@ fun ConversationScreen(
     vm: MainViewModel,
     session: String,
     snackbar: SnackbarHostState,
-    onBack: () -> Unit,
+    /** Null while the list shows beside the conversation, which needs no way back to it. */
+    onBack: (() -> Unit)?,
     onSettings: () -> Unit,
 ) {
     // Watched for as long as this screen is on the back stack: across
@@ -169,7 +170,7 @@ fun ConversationScreen(
             Column {
                 TopAppBar(
                     navigationIcon = {
-                        IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Back") }
+                        onBack?.let { IconButton(onClick = it) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Back") } }
                     },
                     title = {
                         Column {

@@ -7,7 +7,10 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.adaptive.ExperimentalMaterial3AdaptiveApi
 import androidx.compose.material3.adaptive.currentWindowAdaptiveInfoV2
+import androidx.compose.material3.adaptive.layout.ListDetailPaneScaffoldRole
+import androidx.compose.material3.adaptive.layout.PaneAdaptedValue
 import androidx.compose.material3.adaptive.navigation3.ListDetailSceneStrategy
+import androidx.compose.material3.adaptive.navigation3.LocalListDetailSceneScope
 import androidx.compose.material3.adaptive.navigation3.rememberListDetailSceneStrategy
 import androidx.compose.material3.adaptive.navigationsuite.NavigationSuiteScaffold
 import androidx.compose.material3.adaptive.navigationsuite.NavigationSuiteScaffoldDefaults
@@ -131,11 +134,16 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel()) {
             clazzContentKey = { "conversation/${it.from}/${it.session}" },
             metadata = { ListDetailSceneStrategy.detailPane(it.from) },
         ) { route ->
+            // Beside its list, as on a tablet, the conversation needs no way
+            // back to it: the list is right there, and system back still closes it.
+            val besideList = LocalListDetailSceneScope.current
+                ?.scaffoldTransitionScope?.scaffoldStateTransition?.targetState
+                ?.get(ListDetailPaneScaffoldRole.List) == PaneAdaptedValue.Expanded
             ConversationScreen(
                 vm = vm,
                 session = route.session,
                 snackbar = snackbar,
-                onBack = navigator::back,
+                onBack = if (besideList) null else navigator::back,
                 onSettings = { navigator.select(Destination.Settings) },
             )
         }
