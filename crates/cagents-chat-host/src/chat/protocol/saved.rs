@@ -220,29 +220,51 @@ pub(super) fn save<T: Fact>(
 
 /// Replace a mutable fact atomically. Permission modes are outside transcript retention.
 pub(super) fn replace<T: Fact>(root: &Path, session: &str, fact: &T) -> io::Result<()> {
+    replace_with_sync(root, session, fact, fs_safety::sync_directory)
+}
+
+fn replace_with_sync<T: Fact>(
+    root: &Path,
+    session: &str,
+    fact: &T,
+    mut sync: impl FnMut(&Root) -> io::Result<()>,
+) -> io::Result<()> {
     T::validate_scope(session).map_err(io::Error::other)?;
     let bytes = fact_bytes(fact)?;
     let scope = Scope::open(root, T::KIND, session, true, libc::LOCK_EX)?;
-    publish(
+    publish_with_time(
         &scope.directory,
         OsStr::new(&file_name(&fact.identity())),
         &bytes,
         true,
-    )
-    .map(drop)
+        None,
+        &mut sync,
+    )?;
+    sync_fact_parents(&scope.directory, sync)
 }
 
 pub(super) fn remove<T: Fact>(root: &Path, session: &str, identity: &str) -> io::Result<()> {
+    remove_with_sync::<T>(root, session, identity, fs_safety::sync_directory)
+}
+
+fn remove_with_sync<T: Fact>(
+    root: &Path,
+    session: &str,
+    identity: &str,
+    sync: impl FnOnce(&Root) -> io::Result<()>,
+) -> io::Result<()> {
     T::validate_scope(session).map_err(io::Error::other)?;
     let scope = match Scope::open(root, T::KIND, session, false, libc::LOCK_EX) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         result => result?,
     };
-    match fs_safety::unlink_within(&scope.directory, OsStr::new(&file_name(identity))) {
-        Ok(()) => fs_safety::sync_directory(&scope.directory),
-        Err(error) if error.is_not_found() => Ok(()),
-        Err(error) => Err(io_error(error)),
+    if let Err(error) = fs_safety::unlink_within(&scope.directory, OsStr::new(&file_name(identity)))
+        && !error.is_not_found()
+    {
+        return Err(io_error(error));
     }
+    // An earlier attempt may have unlinked the receipt but failed to flush it.
+    sync(&scope.directory)
 }
 
 fn fact_bytes<T: Fact>(fact: &T) -> io::Result<Vec<u8>> {
@@ -612,6 +634,63 @@ mod tests {
             assert_eq!(synced.last().unwrap(), system.path());
         }
         assert_eq!(load::<Record>(&root, "session").unwrap(), [Record(1)]);
+    }
+
+    #[test]
+    fn replacement_syncs_new_ancestors_and_retries_after_a_sync_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let anchor = temp.path().canonicalize().unwrap();
+        let root = anchor.join("data").join("instance");
+        let kind = root.join(Record::KIND);
+        let session = kind.join("session");
+
+        let error = replace_with_sync(&root, "session", &Record(1), |directory| {
+            if directory.path() == anchor {
+                return Err(io::Error::other("ancestor sync failed"));
+            }
+            fs_safety::sync_directory(directory)
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "ancestor sync failed");
+        assert_eq!(
+            find::<Record>(&root, "session", "record").unwrap(),
+            Some(Record(1))
+        );
+
+        let mut synced = Vec::new();
+        replace_with_sync(&root, "session", &Record(2), |directory| {
+            fs_safety::sync_directory(directory)?;
+            synced.push(directory.path().to_owned());
+            Ok(())
+        })
+        .unwrap();
+        assert!(synced.starts_with(&[session, kind, root.clone(), anchor.join("data"), anchor]));
+        assert_eq!(
+            find::<Record>(&root, "session", "record").unwrap(),
+            Some(Record(2))
+        );
+    }
+
+    #[test]
+    fn invalidation_retries_the_directory_sync_after_unlink() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let session = root.join(Record::KIND).join("session");
+        let record = session.join(file_name("record"));
+        replace(&root, "session", &Record(1)).unwrap();
+
+        for _ in 0..2 {
+            let error = remove_with_sync::<Record>(&root, "session", "record", |directory| {
+                assert_eq!(directory.path(), session);
+                assert!(!record.exists());
+                Err(io::Error::other("invalidation sync failed"))
+            })
+            .unwrap_err();
+            assert_eq!(error.to_string(), "invalidation sync failed");
+        }
+
+        remove::<Record>(&root, "session", "record").unwrap();
+        assert_eq!(find::<Record>(&root, "session", "record").unwrap(), None);
     }
 
     #[test]
