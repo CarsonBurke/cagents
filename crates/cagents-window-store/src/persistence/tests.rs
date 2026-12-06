@@ -1108,7 +1108,8 @@ fn a_paired_codex_return_and_peer_close_transfer_one_recipe_in_one_checkpoint() 
 
         let restored = store.load_workspace(state.id, None).unwrap().unwrap();
         let before = store.load_card(alias, None).unwrap().unwrap();
-        let after = store.load_card(canonical.id, None).unwrap();
+        let proof = terminal.continuity.live_proof().unwrap();
+        let after = store.load_card(canonical.id, Some(&proof)).unwrap();
         if exact_proof {
             let commit = result.unwrap();
             assert!(commit.refused.is_empty());
