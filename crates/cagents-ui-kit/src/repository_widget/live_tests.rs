@@ -854,13 +854,17 @@ async fn native_alias_parent_deduplicates_and_survives_other_owner_close() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn native_watch_count_observes_queued_removal() {
+fn native_watch_count_observes_acknowledged_removal() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("live.txt");
     let watch = DocumentWatch::new();
     watch.arm(vec![path]);
     assert_eq!(native_watch_count(root.path()), 1);
     drop(watch);
+    // The coordinator can briefly own the last reference during another
+    // registration. Its next acknowledgment prunes that expired entry.
+    let barrier = DocumentWatch::new();
+    barrier.arm(Vec::new());
     assert_eq!(native_watch_count(root.path()), 0);
 }
 #[tokio::test]
