@@ -147,7 +147,7 @@ impl Cagents {
 
     /// Where `card` works: its branch and project, as Projects lists them,
     /// else its folder, with the full path for the tooltip.
-    fn pane_place(&self, card: &CardState) -> Place {
+    pub(super) fn pane_place(&self, card: &CardState) -> Place {
         let Some(directory) = super::worktree_ui::card_directory(card) else {
             return Place {
                 label: "No folder".to_owned(),
@@ -178,9 +178,9 @@ impl Cagents {
     }
 }
 
-struct Place {
-    label: String,
-    path: String,
+pub(super) struct Place {
+    pub(super) label: String,
+    pub(super) path: String,
 }
 
 /// The project, and the branch when it is one of its worktrees, of each

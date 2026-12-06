@@ -104,7 +104,6 @@ pub enum SettingsField {
     ShowWorktreeChangesIcons,
     ShowMentionedPullRequests,
     InspectorOpenByDefault,
-    InspectorShowActivity,
     InspectorShowWork,
     InspectorWidth,
     RelaunchAgentsOnUpgrade,
@@ -292,7 +291,6 @@ impl SettingsField {
             Self::ShowWorktreeChangesIcons => "Worktree changes icons",
             Self::ShowMentionedPullRequests => "Mentioned pull requests",
             Self::InspectorOpenByDefault => "Open with each pane",
-            Self::InspectorShowActivity => "Activity",
             Self::InspectorShowWork => "Work",
             Self::InspectorWidth => "Inspector width",
             Self::AutoDeleteMergedWorktrees => "Notify about merged worktrees",
@@ -368,7 +366,6 @@ impl SettingsField {
             | Self::DictationSends => SettingsCategory::NativeChat,
             Self::DefaultNativePaneFraction => SettingsCategory::Appearance,
             Self::InspectorOpenByDefault
-            | Self::InspectorShowActivity
             | Self::InspectorShowWork
             | Self::InspectorWidth
             | Self::ShowMentionedPullRequests => SettingsCategory::Inspector,
@@ -596,7 +593,6 @@ pub struct SettingsDraft {
     pub(crate) show_worktree_changes_icons: bool,
     pub(crate) show_mentioned_pull_requests: bool,
     pub(crate) inspector_open_by_default: bool,
-    pub(crate) inspector_show_activity: bool,
     pub(crate) inspector_show_work: bool,
     pub(crate) inspector_width: String,
     pub(crate) relaunch_agents_on_upgrade: bool,
@@ -717,7 +713,6 @@ impl SettingsDraft {
             show_worktree_changes_icons: settings.show_worktree_changes_icons,
             show_mentioned_pull_requests: settings.show_mentioned_pull_requests,
             inspector_open_by_default: settings.inspector_open_by_default,
-            inspector_show_activity: settings.inspector_show_activity,
             inspector_show_work: settings.inspector_show_work,
             inspector_width: settings.inspector_width.to_string(),
             relaunch_agents_on_upgrade: settings.relaunch_agents_on_upgrade,
@@ -810,7 +805,6 @@ impl SettingsDraft {
             SettingsField::InspectorOpenByDefault => {
                 self.inspector_open_by_default = value == "true"
             }
-            SettingsField::InspectorShowActivity => self.inspector_show_activity = value == "true",
             SettingsField::InspectorShowWork => self.inspector_show_work = value == "true",
             SettingsField::InspectorWidth => self.inspector_width = value,
             SettingsField::RelaunchAgentsOnUpgrade => {
@@ -1131,10 +1125,6 @@ pub fn settings_update(
             .parse::<bool>()
             .map(|enabled| next.inspector_open_by_default = enabled)
             .map_err(|_| "Choose whether inspectors open with each pane.".to_owned()),
-        SettingsField::InspectorShowActivity => value
-            .parse::<bool>()
-            .map(|enabled| next.inspector_show_activity = enabled)
-            .map_err(|_| "Choose whether the inspector shows activity.".to_owned()),
         SettingsField::InspectorShowWork => value
             .parse::<bool>()
             .map(|enabled| next.inspector_show_work = enabled)

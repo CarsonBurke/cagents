@@ -804,16 +804,6 @@ fn settings_category_controls<'a>(
                 "Choose what an inspector shows. Changes and files are always available.",
                 vec![
                     settings_widgets::toggle(
-                        "Activity",
-                        "Lead with what the pane's agent is doing and where it works.",
-                        draft.inspector_show_activity,
-                        |enabled| Action::SettingsChanged {
-                            field: SettingsField::InspectorShowActivity,
-                            value: enabled.to_string(),
-                        },
-                    )
-                    .keywords("inspector status doing where inspector_show_activity"),
-                    settings_widgets::toggle(
                         "Work",
                         "List the pull requests and worktrees a chat worked on.",
                         draft.inspector_show_work,

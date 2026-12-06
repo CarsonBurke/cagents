@@ -187,10 +187,7 @@ pub(super) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRoute> {
                 worktree_id: *worktree_id,
             },
             ProjectCommand::RepositoryUrl => SidebarRoute::Unavailable(PULL_REQUESTS_UNAVAILABLE),
-            ProjectCommand::OpenEditor(_) => SidebarRoute::Unavailable(
-                "External editors open files on this computer. To edit a file on the device, \
-                 use Browse device files in the device menu.",
-            ),
+            ProjectCommand::OpenEditor(_) => SidebarRoute::Unavailable(EXTERNAL_EDITORS_ARE_LOCAL),
         },
         SidebarAction::NewWorktree { project_id, .. } => SidebarRoute::DeviceWorktrees {
             project_id: *project_id,
@@ -221,6 +218,10 @@ const CHECKOUT_NOT_LOADED: &str =
     "That checkout hasn't loaded from the device yet. Try again in a moment.";
 const PULL_REQUESTS_UNAVAILABLE: &str =
     "Pull requests aren't available in a device window yet. Run gh in a terminal on the device.";
+
+/// Why a device window opens no external editor.
+pub(super) const EXTERNAL_EDITORS_ARE_LOCAL: &str = "External editors open files on this computer. \
+     To edit a file on the device, use Browse device files in the device menu.";
 
 /// The status bar's device chooser control.
 pub(super) const MENU_CONTROL_ID: &str = "device.menu";

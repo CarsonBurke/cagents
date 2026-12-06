@@ -3455,6 +3455,7 @@ fn user_workspace_message_blocked_while_modal(message: &Message) -> bool {
         | Message::ReviewFilePanelResizeFinished
         | Message::ContextSection(_)
         | Message::ContextInspector(_)
+        | Message::InspectorToolbar(_)
         // The settings pane sits under a dialog like any other card, so a
         // keystroke aimed at the dialog must not edit a setting behind it.
         | Message::SelectSettingsCategory(_)
@@ -3665,6 +3666,7 @@ fn workspace_navigation_blocked_during_save(message: &Message) -> bool {
     matches!(
         message,
         Message::NewTerminal
+            | Message::InspectorToolbar(inspector_toolbar::Action::NewTerminal(_))
             | Message::NewBrowser
             | Message::OpenBrowserFromPage(_)
             | Message::OpenLink(..)
@@ -4312,6 +4314,8 @@ pub enum Message {
     ClosePaneInspector(CardId),
     ContextSection(context_sections::Action),
     ContextInspector(InspectorAction),
+    /// A quick action from the top of a pane's inspector.
+    InspectorToolbar(inspector_toolbar::Action),
     SelectSettingsCategory(SettingsCategory),
     SettingsSearchChanged(String),
     SelectConflictLayout(cagents_ui_settings::ConflictLayout),
@@ -20499,6 +20503,7 @@ impl Cagents {
             Message::ClosePaneInspector(card) => self.close_pane_inspector_overlay(card),
             Message::ContextSection(_) if self.modal_is_open() => Task::none(),
             Message::ContextSection(action) => self.handle_context_section(action),
+            Message::InspectorToolbar(action) => self.handle_inspector_toolbar(action),
             Message::ContextInspector(_) if self.modal_is_open() => Task::none(),
             Message::ContextInspector(action) => {
                 // A splitter drag reports every pointer move, most of which

@@ -64,13 +64,8 @@ impl Cagents {
     /// What `card`'s rail shows.
     pub(super) fn inspector_rail_summary(&self, card: CardId) -> Summary {
         let status = self
-            .settings
-            .inspector_show_activity
-            .then(|| {
-                self.card_state(card)
-                    .and_then(|state| self.activity_status(card, state))
-            })
-            .flatten();
+            .card_state(card)
+            .and_then(|state| self.activity_status(card, state));
         // As the Work section's header counts it: only once listed, and
         // only when there is something to count.
         let work = (self.tracks_work(card)
