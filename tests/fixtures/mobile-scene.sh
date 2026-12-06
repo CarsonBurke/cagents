@@ -43,36 +43,53 @@ channel_id() {
         jq -r --arg title "$2" '[.. | objects | select(.title? == $title) | (.id // .channel_id)] | first // empty'
 }
 
-# titled JSON TITLE: whether a session listing names a session TITLE. The
-# fixture provider titles a chat by its prompt, and a terminal agent as
-# fixture-terminal-turns.json says.
+# The chat agents an earlier `live` spawned, a line of PROMPT, a tab and the
+# agent's ID each, so running it again keeps them rather than showing
+# every chat twice. (A chat's title isn't its prompt, so the listing can't
+# tell.)
+spawned=$fixture/mobile-scene.agents
+
+# titled JSON TITLE: whether a session listing names a session TITLE, as a
+# terminal agent is titled from fixture-terminal-turns.json.
 titled() {
-    jq -e --arg title "$2" 'any(.data.sessions[]?; .title == $title)' <<<"$1" >/dev/null
+    jq -e --arg title "$2" 'any(.data.sessions[]; .title == $title)' <<<"$1" >/dev/null
 }
 
-# chat PROJECT CHANNEL PROMPT: a chat agent that reads the frames written
-# just before it, which its first turn opens as it starts. A chat an earlier
-# `live` left in the channel stays, rather than showing twice.
+# chat PROJECT CHANNEL PROMPT [STATE]: a chat agent that reads the frames
+# written just before it, which its first turn opens as it starts. The one
+# an earlier run left in the channel stays, and says so when it is no
+# longer in STATE.
 chat() {
-    local project=$projects/$1 channel
+    local project=$projects/$1 channel agent listing state
     channel=$(channel_id "$project" "$2")
     [ -n "$channel" ] || { printf 'mobile-scene: no channel %s in %s; run sidebar-rail-scene.sh seed\n' "$2" "$1" >&2; return 1; }
-    if titled "$(evidence cli --json ls --channel "$channel")" "$3"; then
-        printf 'mobile-scene: kept "%s" from an earlier run\n' "$3" >&2
-        return 0
+    agent=$(awk -F '\t' -v prompt="$3" '$1 == prompt { id = $2 } END { print id }' "$spawned" 2>/dev/null || true)
+    if [ -n "$agent" ]; then
+        listing=$(evidence cli --json ls --channel "$channel")
+        state=$(jq -r --arg agent "$agent" 'first(.data.sessions[] | select(.agent == $agent) | .state) // empty' <<<"$listing")
+        if [ -n "$state" ]; then
+            printf 'mobile-scene: kept "%s" from an earlier run\n' "$3" >&2
+            if [ -n "${4:-}" ] && [ "$state" != "$4" ]; then
+                printf 'mobile-scene: it is %s now, not %s; a fresh native-evidence task starts it again\n' "$state" "$4" >&2
+            fi
+            return 0
+        fi
     fi
-    evidence cli agent spawn --provider claude --model haiku --surface chat \
-        --repository "$project" --channel "$channel" --prompt "$3" >/dev/null
+    agent=$(evidence cli --json agent spawn --provider claude --model haiku --surface chat \
+        --repository "$project" --channel "$channel" --prompt "$3" | jq -er '.data.agent.id')
+    { grep -Fv "$3"$'\t' "$spawned" 2>/dev/null || true; printf '%s\t%s\n' "$3" "$agent"; } >"$spawned.new"
+    mv -- "$spawned.new" "$spawned"
     sleep 4
 }
 
-# terminal PROJECT PROMPT TITLE: Claude Code's interactive CLI in a terminal of
+# terminal PROJECT PROMPT TITLE LISTING: Claude Code's interactive CLI in a terminal of
 # its own, which the daemon adopts as a terminal agent. (`agent spawn
 # --surface terminal` would start a chat with a console view instead.) An
 # adopted terminal belongs to no channel; the fixture's interactive claude
-# plays the prompt's turns from fixture-terminal-turns.json.
+# plays the prompt's turns from fixture-terminal-turns.json. One LISTING
+# (\`ls --all\`) shows as TITLE is kept rather than started again.
 terminal() {
-    if titled "$sessions" "$3"; then
+    if titled "$4" "$3"; then
         printf 'mobile-scene: kept "%s" from an earlier run\n' "$3" >&2
         return 0
     fi
@@ -135,8 +152,8 @@ JSON
 JSON
     local sessions
     sessions=$(evidence cli --json ls --all)
-    terminal edge-proxy "Renew the staging TLS certificates" "Renew staging TLS"
-    terminal journal "Clean up the offline-mode branch" "Offline-mode cleanup"
+    terminal edge-proxy "Renew the staging TLS certificates" "Renew staging TLS" "$sessions"
+    terminal journal "Clean up the offline-mode branch" "Offline-mode cleanup" "$sessions"
 
     # The working chat: a plan, a command and an edit, then it waits for
     # `stream` and streams a long answer.
@@ -187,7 +204,7 @@ report any invoice whose total moved.
 MD
     printf '0.25\n6\n' >"$config/fixture-stream-reply"
     rm -f -- "$config/fixture-release.mobile-stream"
-    chat billing-service "Invoice rounding" "Fix the invoice rounding drift on large invoices"
+    chat billing-service "Invoice rounding" "Fix the invoice rounding drift on large invoices" working
     rm -f -- "$frames"
 }
 
