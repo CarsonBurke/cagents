@@ -1,4 +1,6 @@
 //! Contract tests use the real native backend and actual asynchronous reader.
+#[cfg(target_os = "linux")]
+use super::document_watch::native_watch_count;
 use super::*;
 use iced::futures::StreamExt;
 
@@ -810,13 +812,6 @@ async fn clean_reload_retains_caret_scroll_and_preview_mode() {
 
 #[tokio::test]
 async fn native_alias_parent_deduplicates_and_survives_other_owner_close() {
-    // Give the kernel watch snapshots their own coordinator so registrations
-    // from other document tests cannot trigger a rebuild during the count.
-    if test_support::isolated_test(
-        "repository_widget::live_tests::native_alias_parent_deduplicates_and_survives_other_owner_close",
-    ) {
-        return;
-    }
     let root = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(root.path().join("real/checkout")).unwrap();
     std::os::unix::fs::symlink("real", root.path().join("alias")).unwrap();
@@ -855,6 +850,18 @@ async fn native_alias_parent_deduplicates_and_survives_other_owner_close() {
         0,
         "last document close must release its native watch"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn native_watch_count_observes_queued_removal() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("live.txt");
+    let watch = DocumentWatch::new();
+    watch.arm(vec![path]);
+    assert_eq!(native_watch_count(root.path()), 1);
+    drop(watch);
+    assert_eq!(native_watch_count(root.path()), 0);
 }
 #[tokio::test]
 async fn native_rapid_parent_recreation_and_atomic_write_bursts_converge() {
@@ -1012,26 +1019,6 @@ fn native_registration_failure_is_visible_and_explicit_retry_restores_delivery()
             .expect("recovered real native watch did not deliver")
             .unwrap();
     });
-}
-
-#[cfg(target_os = "linux")]
-fn native_watch_count(path: &Path) -> usize {
-    use std::os::unix::fs::MetadataExt;
-    let inode = path.metadata().unwrap().ino();
-    std::fs::read_dir("/proc/self/fdinfo")
-        .unwrap()
-        .filter_map(Result::ok)
-        .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
-        .flat_map(|text| text.lines().map(str::to_owned).collect::<Vec<_>>())
-        .filter(|line| {
-            line.starts_with("inotify wd:")
-                && line.split_whitespace().any(|part| {
-                    part.strip_prefix("ino:")
-                        .and_then(|value| u64::from_str_radix(value, 16).ok())
-                        == Some(inode)
-                })
-        })
-        .count()
 }
 
 async fn type_text(card: CardId, runtime: &mut RepositoryRuntime, text: &str) {
