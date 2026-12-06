@@ -64,12 +64,23 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.cagents.mobile.android.BuildConfig
 import dev.cagents.mobile.android.data.ConnectionSettings
 import dev.cagents.mobile.android.ssh.PhoneKeyUnusable
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.material3.Switch
+import androidx.compose.ui.semantics.Role
+import androidx.lifecycle.compose.LifecycleResumeEffect
+import dev.cagents.mobile.android.lock.AppLock
+import dev.cagents.mobile.android.lock.PromptOutcome
+import dev.cagents.mobile.android.lock.hasScreenLock
+import dev.cagents.mobile.android.lock.openScreenLockSettings
+import dev.cagents.mobile.android.lock.rememberUnlockPrompt
+import dev.cagents.mobile.android.lock.unlockRequest
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
     vm: MainViewModel,
+    lock: AppLock,
     snackbar: SnackbarHostState,
     canGoBack: Boolean,
     onBack: () -> Unit,
@@ -278,6 +289,11 @@ fun SettingsScreen(
                 }
             }
 
+            if (!firstRun) {
+                HorizontalDivider(Modifier.padding(vertical = 8.dp))
+                AppLockSection(lock, snackbar)
+            }
+
             Spacer(Modifier.height(8.dp))
             Text(
                 "cagents for Android ${BuildConfig.VERSION_NAME}",
@@ -439,6 +455,73 @@ private fun PhoneKeyProblem(problem: Throwable, busy: Boolean, onTryAgain: () ->
             },
             dismissButton = { TextButton(onClick = { confirming = false }) { Text("Cancel") } },
         )
+    }
+}
+
+/**
+ * Whether the app asks for the person when it opens. Turning it off asks
+ * first, so someone handed the unlocked app can't switch it off for later.
+ */
+@Composable
+private fun AppLockSection(lock: AppLock, snackbar: SnackbarHostState) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val enabled by lock.enabled.collectAsStateWithLifecycle()
+    var secure by remember { mutableStateOf(context.hasScreenLock()) }
+    // Back from the system's settings, perhaps with a screen lock now.
+    LifecycleResumeEffect(Unit) {
+        secure = context.hasScreenLock()
+        onPauseOrDispose {}
+    }
+    val prompt = rememberUnlockPrompt { outcome ->
+        lock.promptEnded(confirmed = outcome == PromptOutcome.Confirmed)
+        when (outcome) {
+            PromptOutcome.Confirmed -> lock.setEnabled(false)
+            PromptOutcome.Dismissed -> Unit
+            PromptOutcome.NoCredential -> {
+                secure = false
+                lock.setEnabled(false)
+            }
+            is PromptOutcome.Failed -> scope.launch { snackbar.showSnackbar(outcome.message) }
+        }
+    }
+    val change = { on: Boolean ->
+        when {
+            on -> lock.setEnabled(true)
+            secure -> {
+                lock.promptStarted()
+                prompt(unlockRequest("Turn off app lock", "Confirm it's you"))
+            }
+            else -> lock.setEnabled(false)
+        }
+    }
+
+    SectionTitle("Security")
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .toggleable(value = enabled, role = Role.Switch, onValueChange = change)
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text("App lock", style = MaterialTheme.typography.titleMedium)
+            Text(
+                when {
+                    !enabled -> "Off. Anyone using this phone while it's unlocked can open cagents and steer your agents."
+                    secure -> "Asks for your fingerprint, face or screen lock when cagents opens, and after a minute away."
+                    else -> "This phone has no screen lock, so cagents can't ask for one. Anyone using the phone can open cagents."
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Spacer(Modifier.width(16.dp))
+        // The row toggles; the switch only shows it.
+        Switch(checked = enabled, onCheckedChange = null)
+    }
+    if (enabled && !secure) {
+        OutlinedButton(onClick = { context.openScreenLockSettings() }) { Text("Set a screen lock") }
     }
 }
 

@@ -1,11 +1,16 @@
 package dev.cagents.mobile.android
 
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.launch
 import dev.cagents.mobile.android.ui.CagentsApp
 import dev.cagents.mobile.android.ui.CagentsTheme
 import dev.cagents.mobile.android.ui.MainViewModel
@@ -19,9 +24,18 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         // A recreated activity has already shown its link.
         if (savedInstanceState == null) offerPairingLink(intent)
+        val lock = graph.lock
+        // Recents shows no picture of a locked app's last screen.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            lifecycleScope.launch {
+                repeatOnLifecycle(Lifecycle.State.CREATED) {
+                    lock.enabled.collect { setRecentsScreenshotEnabled(!it) }
+                }
+            }
+        }
         setContent {
             CagentsTheme {
-                CagentsApp(vm)
+                CagentsApp(lock, vm)
             }
         }
     }

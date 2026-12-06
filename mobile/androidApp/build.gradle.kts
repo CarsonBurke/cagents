@@ -105,6 +105,9 @@ dependencies {
     implementation(libs.camera.view)
     implementation(libs.zxing.core)
 
+    implementation(libs.biometric)
+    implementation(libs.biometric.compose)
+
     implementation(libs.sshj)
     implementation(libs.bouncycastle.prov)
     implementation(libs.bouncycastle.pkix)

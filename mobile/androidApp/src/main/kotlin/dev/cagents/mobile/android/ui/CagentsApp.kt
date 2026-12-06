@@ -9,10 +9,13 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation3.runtime.NavKey
 import androidx.navigation3.runtime.entryProvider
+import androidx.navigation3.runtime.rememberDecoratedNavEntries
 import androidx.navigation3.runtime.rememberNavBackStack
 import androidx.navigation3.ui.NavDisplay
 import androidx.navigation3.runtime.rememberSaveableStateHolderNavEntryDecorator
 import androidx.lifecycle.viewmodel.navigation3.rememberViewModelStoreNavEntryDecorator
+import dev.cagents.mobile.android.lock.AppLock
+import dev.cagents.mobile.android.lock.LockGate
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -33,7 +36,7 @@ data object SettingsRoute : NavKey
 data class PairingRoute(val offer: Long = 0) : NavKey
 
 @Composable
-fun CagentsApp(vm: MainViewModel = viewModel()) {
+fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel()) {
     val settings by vm.settings.collectAsStateWithLifecycle()
     val start: NavKey = if (settings.isComplete) SessionsRoute else SettingsRoute
     val backStack = rememberNavBackStack(start)
@@ -53,12 +56,10 @@ fun CagentsApp(vm: MainViewModel = viewModel()) {
         backStack.add(PairingRoute(offer))
     }
 
-    HostKeyDialogs(vm, onPairAgain = { backStack.add(PairingRoute()) })
-
-    NavDisplay(
+    // Decorated outside the lock, so each screen keeps its own saved state and
+    // ViewModels until it leaves the back stack, rather than when the lock hides it.
+    val entries = rememberDecoratedNavEntries(
         backStack = backStack,
-        onBack = { if (backStack.size > 1) backStack.removeAt(backStack.lastIndex) },
-        // Each screen keeps its own saved state and ViewModels until it leaves the back stack.
         entryDecorators = listOf(
             rememberSaveableStateHolderNavEntryDecorator(),
             rememberViewModelStoreNavEntryDecorator(),
@@ -84,6 +85,7 @@ fun CagentsApp(vm: MainViewModel = viewModel()) {
             entry<SettingsRoute> {
                 SettingsScreen(
                     vm = vm,
+                    lock = lock,
                     snackbar = snackbar,
                     canGoBack = backStack.size > 1,
                     onBack = { backStack.removeAt(backStack.lastIndex) },
@@ -118,4 +120,13 @@ fun CagentsApp(vm: MainViewModel = viewModel()) {
             }
         },
     )
+
+    // A link that opened the app, such as a pairing code, waits on the back stack behind the lock.
+    LockGate(lock) {
+        HostKeyDialogs(vm, onPairAgain = { backStack.add(PairingRoute()) })
+        NavDisplay(
+            entries = entries,
+            onBack = { if (backStack.size > 1) backStack.removeAt(backStack.lastIndex) },
+        )
+    }
 }

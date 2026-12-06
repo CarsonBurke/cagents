@@ -18,6 +18,12 @@ What it does:
 - **Messages.** Send a message. While a turn runs, steer it now or queue the
   message for after it, or stop the turn. Use the attachment button to send
   a photo to a conversation that accepts images.
+- **App lock.** Opening the app, or coming back to it after a minute away,
+  asks for your fingerprint, face or screen lock. A link that opened the
+  app, such as a pairing code, waits behind the lock. Turn it off under
+  Settings, Security, which asks first. On a phone without a screen lock,
+  the app explains that it can't ask and lets you in. From Android 13,
+  Recents shows no picture of the app while the lock is on.
 - **Reconnection.** The app stops watching in the background and keeps an
   existing connection for up to 30 seconds if Android allows it. When you
   return, the app checks the connection or reconnects, then resumes watching
