@@ -1888,7 +1888,7 @@ fn observed_half<T>(result: Result<Option<T>, ()>) -> Half<T> {
 
 #[cfg(feature = "host")]
 struct ForegroundEvidence {
-    hint: Half<(String, Option<reports::ReportedSession>)>,
+    hint: Half<(Option<String>, Option<reports::ReportedSession>)>,
     agent: Half<AgentProcess>,
 }
 
@@ -1967,13 +1967,7 @@ pub fn foreground_observation(
             reports,
         },
     );
-    let (hint, reported_session) = evidence
-        .hint
-        .resolve()
-        .ok()
-        .flatten()
-        .map(|(hint, reported)| (Some(hint), reported))
-        .unwrap_or_default();
+    let (hint, reported_session) = evidence.hint.resolve().ok().flatten().unwrap_or_default();
     ForegroundObservation {
         hint,
         agent: evidence.agent.resolve().ok().flatten(),
@@ -2048,7 +2042,7 @@ fn inspect_process(
     )
     .hint
     .resolve()
-    .map(|result| result.map(|(hint, _)| hint))
+    .map(|result| result.and_then(|(hint, _)| hint))
 }
 
 #[cfg(feature = "host")]
@@ -2159,17 +2153,15 @@ fn walk_foreground(
                     let homes = crate::account::home::Homes::installation()?;
                     report.session(&homes, AgentProcessIdentity { pid, start }, provider, exact)
                 });
-                observed_half(
-                    recovery_observation(
-                        &view,
-                        pid,
-                        launch,
-                        start,
-                        runtime_environment,
-                        reported.as_ref(),
-                    )
-                    .map(|hint| hint.map(|hint| (hint, reported))),
-                )
+                let hint = recovery_observation(
+                    &view,
+                    pid,
+                    launch,
+                    start,
+                    runtime_environment,
+                    reported.as_ref(),
+                );
+                recovery_evidence(hint, reported)
             }
             None => Half::Failed,
         };
@@ -2192,6 +2184,20 @@ fn walk_foreground(
         }
     }
     evidence
+}
+
+#[cfg(feature = "host")]
+fn recovery_evidence(
+    hint: Result<Option<String>, ()>,
+    reported: Option<reports::ReportedSession>,
+) -> Half<(Option<String>, Option<reports::ReportedSession>)> {
+    // Even when the launch is too large to persist a hint, a live report can
+    // revoke old resume authority before a native handoff uses other evidence.
+    if reported.is_some() {
+        Half::Found((hint.ok().flatten(), reported))
+    } else {
+        observed_half(hint.map(|hint| hint.map(|hint| (Some(hint), None))))
+    }
 }
 
 #[cfg(feature = "host")]

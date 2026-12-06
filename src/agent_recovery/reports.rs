@@ -377,7 +377,7 @@ fn send_hook(provider: Provider) -> Option<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::agent_recovery::{recipe_from_hint, recovery_observation};
+    use crate::model::agent_recovery::{recipe_from_hint, recovery_evidence, recovery_observation};
 
     const OLD: &str = "a1b2c3d4-1111-4111-8111-123456789abc";
     const NEW: &str = "a1b2c3d4-2222-4111-8111-123456789abc";
@@ -551,6 +551,31 @@ mod tests {
         assert_eq!(
             Provider::Claude.resume_id(&observe(Some(matched)).unwrap().arguments),
             Some(NEW)
+        );
+    }
+
+    #[test]
+    fn a_report_can_revoke_recovery_when_the_launch_exceeds_the_hint_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_, _, mut launch) = managed_launch(temp.path());
+        launch.arguments.push("x".repeat(6000));
+        launch.environment.insert("PATH".into(), "p".repeat(12_000));
+        let report = ReportedSession {
+            id: NEW.into(),
+            saved: false,
+        };
+        let hint = recovery_observation(
+            &ProcessView::Proc(temp.path().join("proc")),
+            101,
+            launch,
+            81,
+            true,
+            Some(&report),
+        );
+        assert_eq!(hint, Ok(None));
+        assert_eq!(
+            recovery_evidence(hint, Some(report.clone())).resolve(),
+            Ok(Some((None, Some(report))))
         );
     }
 
