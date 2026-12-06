@@ -153,6 +153,28 @@ class UsageResetFixture(unittest.TestCase):
         self.assertEqual(self.claim("account-fixture", "another-key")[1]["result"], "already_used")
         self.assertEqual(self.read(self.claude)["consume_count"], 1)
 
+    def test_weekly_fable_mode_offers_both_grants_and_preserves_session_on_reset(self):
+        FIXTURE.configure(self.root, "claude", "fable-unused")
+        FIXTURE.configure(self.root, "claude", "weekly-fable")
+        state = self.read(self.claude)
+        limits = state["usage"]["rate_limits"]
+        program = FIXTURE.served_usage(limits, CLI_AGENT)["cedar_ember"]
+        self.assertEqual(program["exhausted"], ["seven_day_overage_included"])
+        self.assertEqual(program["next_grant_id"], "fable-fixture")
+        self.assertEqual({item["id"]: item["percent_used"] for item in program["grants"]}, {
+            "fable-fixture": {"seven_day_overage_included": 100},
+            "account-fixture": {"seven_day": 96, "seven_day_overage_included": 100},
+        })
+        self.assertEqual(state["consume_count"], 0)
+        _, response, _ = self.claim("account-fixture")
+        self.assertEqual(response["cleared"], ["seven_day", "seven_day_overage_included"])
+        after = self.read(self.claude)["usage"]["rate_limits"]
+        self.assertEqual(after["five_hour"], limits["five_hour"])
+        self.assertEqual(after["seven_day"]["utilization"], 0)
+        self.assertEqual(after["model_scoped"][0]["utilization"], 0)
+        with self.assertRaisesRegex(ValueError, "Claude-only"):
+            FIXTURE.configure(self.root, "codex", "weekly-fable")
+
     def test_a_spend_from_another_surface_is_refused_without_spending(self):
         before = self.read(self.claude)
         server = FIXTURE.server(self.root)
