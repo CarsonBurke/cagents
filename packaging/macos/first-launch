@@ -137,7 +137,11 @@ verified_installer() {
     archive=$resources/cagents-$bundled-aarch64-apple-darwin.tar.gz
     checksums=$resources/SHA256SUMS-macos
     [ -f "$archive" ] && [ -f "$checksums" ] || return 1
-    installer_checksum=$(cd "$resources" && shasum -a 256 install-macos.sh) || return 1
+    if command -v shasum >/dev/null 2>&1; then
+        installer_checksum=$(cd "$resources" && shasum -a 256 install-macos.sh) || return 1
+    else
+        installer_checksum=$(cd "$resources" && sha256sum -- install-macos.sh) || return 1
+    fi
     grep -Fqx -- "$installer_checksum" "$checksums"
 }
 

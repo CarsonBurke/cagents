@@ -62,6 +62,10 @@ static int _NSGetExecutablePath(char *path, uint32_t *size)
         executable(tools / "date", 'exec /usr/bin/date -u -d "@$3" "$4"')
         executable(tools / "otool", 'echo "sectname __info_plist"')
         executable(tools / "plutil", "exit 0")
+        executable(tools / "shasum", '''set -eu
+[ "$1" = -a ] && [ "$2" = 256 ] || exit 2
+shift 2
+exec /usr/bin/sha256sum -- "$@"''')
         executable(tools / "codesign", '''set -eu
 for path do :; done
 [ -e "$path" ]
