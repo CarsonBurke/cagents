@@ -1108,7 +1108,7 @@ fn review_panel<'a>(
         return review.browser(modal_open);
     }
     let rows = vec![
-        review.header(modal_open),
+        review.header(modal_open, false),
         design::horizontal_rule(),
         review.summary(modal_open),
         review.notice(modal_open),

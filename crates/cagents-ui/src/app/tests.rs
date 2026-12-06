@@ -1449,8 +1449,11 @@ fn prepared_pr_checkout_rechecks_original_branch_source_and_update_admission() {
             .unwrap(),
         );
         app.update_prepared = changed == "update";
+        let preparation = crate::model::OperationId::new();
+        app.preparing_pr_checkouts.insert(card, preparation);
         drop(app.update(Message::PullRequestCheckoutReady {
             card,
+            preparation,
             project,
             generation,
             target,
@@ -12476,6 +12479,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         closed_terminal_cards: HashSet::new(),
         proven_gone_cards: HashSet::new(),
         worktree_operations: HashMap::new(),
+        preparing_pr_checkouts: HashMap::new(),
         pending_panel_open: None,
         deferred_navigation: VecDeque::new(),
         owed_projection: None,
