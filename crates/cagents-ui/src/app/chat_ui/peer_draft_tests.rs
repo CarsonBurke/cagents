@@ -389,11 +389,11 @@ fn a_returned_draft_recovers_its_model_and_effort_after_attaching() {
             },
         );
         drop(peer.app.open_chat_draft(peer.card, peer.draft.clone()));
-        peer.app.remember_chat_model(
+        drop(peer.app.remember_chat_model(
             Provider::Claude,
             Some("other-model".into()),
             Some("high".into()),
-        );
+        ));
         if allocates {
             let mut candidate = peer.draft.clone();
             candidate.id = TerminalId::new();
