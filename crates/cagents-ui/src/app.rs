@@ -39,6 +39,7 @@ mod dispatch_tests;
 mod ingress;
 mod inspector_activity;
 mod inspector_rail;
+mod inspector_toolbar;
 mod phone_ui;
 use crate::editor_assistance::{self, DocumentUpdate, OpenDocument, RoutedEvent};
 use crate::file_manager;
