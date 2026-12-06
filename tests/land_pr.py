@@ -422,6 +422,31 @@ class LandTests(unittest.TestCase):
         self.squash_stale("long.txt", before, after, branch)
         self.assertEqual(self.run_land(), 0, self.output)
 
+    def test_an_adjacent_block_can_reuse_old_text_after_main_changes_its_context(self):
+        block = "shared a\nshared b\nshared c\nold\nshared d\nshared e\nshared f\n"
+        before = "heading\noriginal block\n" + block + "end of block\n" + self.lines()
+        current = before.replace("old\n", "current\n").replace("line 5\n", "retained\n")
+        later = current.replace("original block\nshared a\nshared b\nshared c\n",
+                                "main heading\nmain a\nmain b\nmain c\n")
+        self.advance_main("long.txt", before)
+        self.advance_main("long.txt", current)
+        self.advance_main("long.txt", later)
+        self.git(self.repo, "fetch", "-q", "origin")
+        self.git(self.repo, "merge", "-q", "--no-edit", "origin/main")
+        branch = later.replace("main heading\n", "new block\n" + block + "end of new block\nfeature heading\n")
+        (self.repo / "long.txt").write_text(branch)
+        self.commit("feat: add a block and rename the original")
+        self.git(self.repo, "push", "-q", "origin", "feature")
+        self.assertEqual(self.run_land(), 0, self.output)
+
+    def test_a_repeated_old_block_on_main_does_not_hide_a_partial_restore(self):
+        block = "shared a\nshared b\nshared c\nold\nshared d\nshared e\nshared f\n"
+        before = "first block\n" + block + "second block\n" + block + self.lines()
+        after = before.replace("old\n", "current\n", 1).replace("line 5\n", "retained\n")
+        self.squash_stale("long.txt", before, after, after.replace("current\n", "old\n", 1))
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertIn("long.txt lacks", self.output)
+
     def test_moving_the_stale_copy_of_a_replacement_is_refused(self):
         other = "".join(f"other line {n}\n" for n in range(30))
         self.squash_stale("long.txt", self.lines() + other,

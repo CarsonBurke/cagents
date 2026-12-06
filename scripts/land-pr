@@ -356,7 +356,7 @@ def lacks_change(root, base, head, path, history):
             parent_to_base = None
             for hunk in hunks:
                 single = header + hunk
-                if not applies("head", single) or applies("base", single):
+                if not applies("head", single):
                     continue
                 if pr_patch is None:
                     pr_patch = file_patch(root, path, base, head, 0)
@@ -376,6 +376,8 @@ def lacks_change(root, base, head, path, history):
                 else:
                     # Repeated context can make a retained addition apply
                     # again. Require a deletion blamed on this hunk's lines.
+                    if applies("base", single):
+                        continue
                     if deleted is None:
                         deleted = deleted_by(root, base, path, pr_patch)
                     if added.isdisjoint(deleted.get(commit, ())):
@@ -411,12 +413,14 @@ def changed_ranges(patch):
             for old, old_count, new, new_count in HUNK_RANGE.findall(patch)]
 
 
-def same_site(main, pr):
+def covers_site(main, pr):
     if not main:
         # A main deletion leaves a gap. The PR may insert there or replace
         # surrounding lines as part of restoring the deleted text.
         return main.start in pr if pr else main.start == pr.start
-    return bool(pr) and main.start < pr.stop and pr.start < main.stop
+    # Later edits on main can make its changed range wider than the
+    # historical hunk. An overlap alone might leave all its text intact.
+    return bool(pr) and pr.start <= main.start and main.stop <= pr.stop
 
 
 def restores_lines(removed, main_changes, pr_edits):
@@ -426,7 +430,7 @@ def restores_lines(removed, main_changes, pr_edits):
         lines = [line for line in pending if line in old]
         if not lines:
             continue
-        written = collections.Counter(text for site, added in pr_edits if same_site(base, site) for text in added)
+        written = collections.Counter(text for site, added in pr_edits if covers_site(base, site) for text in added)
         for line in lines:
             text = pending[line]
             if written[text]:
