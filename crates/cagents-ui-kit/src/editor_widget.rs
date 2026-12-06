@@ -4209,7 +4209,7 @@ mod tests {
     }
 
     #[test]
-    fn construction_notifies_the_first_highlighter_from_line_zero() {
+    fn construction_and_recorded_rebuild_invalidate_highlighting_from_line_zero() {
         let mut content: Content = Content::with_text(&"token\n".repeat(300));
         let mut highlighter = ChangedLine::new(&());
         // Match the constructor's font and metrics, so those transitions do
@@ -4231,14 +4231,7 @@ mod tests {
             wrapping: Wrapping::None,
         };
         content.0.get_mut().layout = Some(config);
-        content.set_cursor(Cursor {
-            position: Position {
-                line: 300,
-                column: 0,
-            },
-            selection: Some(Position { line: 0, column: 0 }),
-        });
-        content.perform(Action::Edit(Edit::Paste(Arc::new("next\n".repeat(200)))));
+        replay_separate_line_endings(&mut content, 0, 300);
         content.move_to(Cursor {
             position: Position {
                 line: 150,
@@ -4260,8 +4253,8 @@ mod tests {
         );
         assert_eq!(
             highlighter.0,
-            Some(150),
-            "the queued native edit overwrites its marker"
+            Some(0),
+            "the queued keystroke must preserve the rebuild's invalidation"
         );
         content.0.get_mut().finish_layout(&mut highlighter);
         assert_eq!(highlighter.0, Some(0));
