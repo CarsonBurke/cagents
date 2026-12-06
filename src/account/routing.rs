@@ -957,14 +957,21 @@ impl AntigravityPool {
 }
 
 fn fresh(snapshot: &UsageSnapshot, now: u64) -> bool {
-    report_is_current(snapshot, now)
-        && snapshot
+    if !report_is_current(snapshot, now) {
+        return false;
+    }
+    match snapshot.ordinary_usage_allowed {
+        Some(false) => !snapshot.account_limit_has_reset(now),
+        Some(true) => !snapshot
             .windows
             .iter()
-            .all(|window| match snapshot.ordinary_usage_allowed {
-                Some(_) => !window.reset_since(snapshot.observed_at, now),
-                None => window_is_current(snapshot, window, now),
-            })
+            .filter(|window| window.kind != WindowKind::Scoped)
+            .any(|window| window.reset_since(snapshot.observed_at, now)),
+        None => snapshot
+            .windows
+            .iter()
+            .all(|window| window_is_current(snapshot, window, now)),
+    }
 }
 
 fn window_is_current(snapshot: &UsageSnapshot, window: &super::UsageWindow, now: u64) -> bool {

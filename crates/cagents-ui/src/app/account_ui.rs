@@ -1865,11 +1865,7 @@ fn summary_status(snapshot: &UsageSnapshot, now: Millis) -> UsageStatus {
         return snapshot.status;
     }
     if snapshot.ordinary_usage_allowed == Some(false) {
-        return if leading_windows(snapshot).any(|window| {
-            window.kind != account::WindowKind::Scoped
-                && window.used >= 1.0
-                && window.reset_since(snapshot.observed_at, now)
-        }) {
+        return if snapshot.account_limit_has_reset(now) {
             UsageStatus::Ok
         } else {
             UsageStatus::Limited

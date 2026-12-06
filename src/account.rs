@@ -1330,6 +1330,15 @@ impl UsageSnapshot {
         window.reset_since(self.window_observed_at(window), now)
     }
 
+    /// Whether an exhausted account-wide window reset after the account verdict.
+    pub fn account_limit_has_reset(&self, now: u64) -> bool {
+        self.windows.iter().any(|window| {
+            window.kind != WindowKind::Scoped
+                && window.used >= 1.0
+                && window.reset_since(self.observed_at, now)
+        })
+    }
+
     /// The window that decides when this account next runs out.
     ///
     /// The provider's own choice where it made one - Claude marks the limit

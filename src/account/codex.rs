@@ -91,8 +91,10 @@ pub fn parse_rate_limits(result: &Value, observed_at: u64) -> UsageSnapshot {
     // Explicit permission outranks arithmetic: the server says whether
     // ordinary usage is allowed, and clients are told not to infer it back
     // from percentages.
-    let ordinary_usage_allowed = result["ordinaryUsageAllowed"].as_bool();
-    let status = permission_status(&windows, ordinary_usage_allowed, limited);
+    let ordinary_usage_allowed = result["ordinaryUsageAllowed"]
+        .as_bool()
+        .or(limited.then_some(false));
+    let status = permission_status(&windows, ordinary_usage_allowed);
     let detail = (status == UsageStatus::Unavailable)
         .then(|| "Codex did not report usable usage limits".into());
     UsageSnapshot {
@@ -202,11 +204,7 @@ pub(super) fn probe_rate_limits(
     }
 }
 
-fn permission_status(
-    windows: &[UsageWindow],
-    ordinary_usage_allowed: Option<bool>,
-    limited: bool,
-) -> UsageStatus {
+fn permission_status(windows: &[UsageWindow], ordinary_usage_allowed: Option<bool>) -> UsageStatus {
     match ordinary_usage_allowed {
         Some(false) => UsageStatus::Limited,
         Some(true) => match status_for(windows, false, false) {
@@ -215,8 +213,8 @@ fn permission_status(
         },
         // Without explicit permission or rejection, no parsed window means
         // no account-wide eligibility observation, not an empty allowance.
-        None if windows.is_empty() && !limited => UsageStatus::Unavailable,
-        None => status_for(windows, limited, false),
+        None if windows.is_empty() => UsageStatus::Unavailable,
+        None => status_for(windows, false, false),
     }
 }
 
@@ -354,6 +352,13 @@ pub(super) fn merge_update(
         return false;
     }
 
+    // Older full probes recorded an explicit rejection as Limited even
+    // when there was no exhausted account window to explain it.
+    let previous_permission = snapshot.ordinary_usage_allowed.or_else(|| {
+        (snapshot.status == UsageStatus::Limited
+            && status_for(&snapshot.windows, false, false) != UsageStatus::Limited)
+            .then_some(false)
+    });
     let mut account_limits_changed = update.limited;
     let mut usage_changed = update.limited || update.credits.is_some();
     for window in update.windows {
@@ -384,21 +389,19 @@ pub(super) fn merge_update(
     }
     snapshot.codex_partial_observations.baseline = Some(baseline);
     if eligibility_current
-        && (update.limited || (account_limits_changed && snapshot.ordinary_usage_allowed.is_none()))
+        && (update.limited || (account_limits_changed && previous_permission.is_none()))
     {
         snapshot.observed_at = observed_at;
     }
+    snapshot.ordinary_usage_allowed = if update.limited {
+        Some(false)
+    } else {
+        previous_permission
+    };
     snapshot.source = UsageSource::Live;
     snapshot.detail = None;
     if account_limits_changed {
-        if update.limited {
-            snapshot.ordinary_usage_allowed = Some(false);
-        }
-        snapshot.status = permission_status(
-            &snapshot.windows,
-            snapshot.ordinary_usage_allowed,
-            update.limited,
-        );
+        snapshot.status = permission_status(&snapshot.windows, snapshot.ordinary_usage_allowed);
     } else if snapshot.status == UsageStatus::Ok
         && status_for(&snapshot.windows, false, false) == UsageStatus::Warning
     {
@@ -881,6 +884,44 @@ mod tests {
         assert!(!usage.window_has_reset(&usage.windows[1], 30_000));
         assert!(routing::exhausted(&usage, 30_000));
         assert!(!routing::exhausted(&usage, 40_000));
+    }
+
+    #[test]
+    fn a_scoped_codex_reset_cannot_clear_an_account_rejection() {
+        use super::super::routing;
+
+        let mut live = parse_rate_limits(
+            &json!({"rateLimits": {"primary": {"usedPercent": 100, "resetsAt": 120}}}),
+            10_000,
+        );
+        let denial =
+            parse_update(&json!({"rateLimits": {"rateLimitReachedType": "primary"}})).unwrap();
+        assert!(merge_update(&mut live, denial, 30_000, 30_000));
+
+        let full = parse_rate_limits(
+            &json!({"rateLimits": {"rateLimitReachedType": "primary"}}),
+            30_000,
+        );
+        assert_eq!(full.ordinary_usage_allowed, Some(false));
+        let mut legacy = full.clone();
+        legacy.ordinary_usage_allowed = None;
+        let spark = parse_update(&json!({"rateLimits": {
+            "limitId": "codex_spark",
+            "primary": {"usedPercent": 10, "resetsAt": 40},
+        }}))
+        .unwrap();
+        for (mut usage, spark_at) in [(live, 20_000), (full, 35_000), (legacy, 35_000)] {
+            assert!(merge_update(&mut usage, spark.clone(), spark_at, 35_000));
+            assert_eq!(usage.ordinary_usage_allowed, Some(false));
+            assert_eq!(usage.observed_at, 30_000);
+            assert!(routing::exhausted(&usage, 35_000));
+            assert!(routing::exhausted(&usage, 40_000));
+            assert!(routing::needs_alternate(&usage, 40_000));
+            assert!(!routing::available(&usage, 40_000));
+            if usage.windows.len() == 2 {
+                assert!(!routing::exhausted(&usage, 120_000));
+            }
+        }
     }
 
     #[test]
