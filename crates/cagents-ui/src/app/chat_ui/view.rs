@@ -3267,11 +3267,13 @@ impl Runtime {
         }
         let snapshot = &self.snapshot;
         let carries = if snapshot.busy && !snapshot.has_later {
+            // A thought listed last among the steps spins on its own row
+            // where the strip is open, and on the strip where it is not.
             self.work_shown(None)
-                && turn
-                    .steps
-                    .last()
-                    .is_some_and(|step| step.index + 1 == snapshot.items.len())
+                && turn.steps.last().is_some_and(|step| {
+                    step.index + 1 == snapshot.items.len()
+                        && (step.slot != turn::Slot::Thinking || !self.steps_shown(turn))
+                })
         } else {
             turn.newest_running && !self.closing_spins()
         };

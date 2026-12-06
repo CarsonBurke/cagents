@@ -132,6 +132,10 @@ def main():
         # A moment between steps, so each one has a time of its own.
         lines.append(frame(_sleep=0.2))
     assistant("answer", [{"type": "text", "text": ANSWER}])
+    # The answer ends the turn: the fixture adds no reply of its own.
+    lines.append(frame(type="result", uuid="activity-result-@TURN@", subtype="success",
+                       is_error=False, result="Charts render in every report."))
+    lines.append(frame(_end=True))
     with open(arguments.frames, "w") as output:
         output.write("\n".join(lines) + "\n")
 

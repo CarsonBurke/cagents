@@ -140,7 +140,10 @@ shot finished-top
 at=$(find_text failed)
 if [ -n "$at" ]; then
     evidence drive click "$at" >/dev/null
-    sleep 2
+    sleep 1
+    # Bring the opened group's steps into view below its line.
+    evidence drive scroll --at 400,400 v -- 4 >/dev/null
+    sleep 1
     shot failed-open
 else
     printf '%s\n' 'activity-timeline-scene: no group says it failed' >&2
@@ -149,7 +152,10 @@ rm -f "$config/fixture-frames.jsonl" "$config/fixture-release.activity-hold"
 
 label=light
 relaunch light
-open_channel
+# The app reopens the conversation it showed; open it only where it did not.
+if ! evidence drive wait 'Make charts available' --timeout 10 >/dev/null 2>&1; then
+    open_channel
+fi
 sleep 3
 shot finished
 evidence drive scroll --at 400,400 v -- -60 >/dev/null
