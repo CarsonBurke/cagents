@@ -140,14 +140,17 @@ while True:
     if knob("drop"):
         lost()
     frozen = knob("freeze")
+    # A link idle for a while banks at most a second of its rate, as a real
+    # one does, so a transfer that starts late is paced from its start.
+    elapsed = time.monotonic() - started
     allowance = len(outbound)
     if rate:
-        allowance = min(allowance, int((time.monotonic() - started) * rate) - paced)
+        paced = max(paced, int((elapsed - 1) * rate))
+        allowance = min(allowance, int(elapsed * rate) - paced)
     answer_allowance = len(inbound)
     if down_rate:
-        answer_allowance = min(
-            answer_allowance, int((time.monotonic() - started) * down_rate) - down_paced
-        )
+        down_paced = max(down_paced, int((elapsed - 1) * down_rate))
+        answer_allowance = min(answer_allowance, int(elapsed * down_rate) - down_paced)
     wanted = []
     if not frozen:
         if reading and len(outbound) < LIMIT:
