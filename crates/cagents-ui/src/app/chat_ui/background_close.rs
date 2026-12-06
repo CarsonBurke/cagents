@@ -870,6 +870,7 @@ impl Cagents {
     pub(in crate::app) fn reopen_while_closing(
         &mut self,
         entry: &SavedConversation,
+        read_history: bool,
     ) -> Option<Task<Message>> {
         let target = self
             .chat_ui
@@ -877,7 +878,7 @@ impl Cagents {
             .iter()
             .find(|(_, closing)| shares_conversation(&closing.session, &entry.session))
             .map(|(target, _)| *target)?;
-        let (card, placed) = self.reopen_after_stop(entry.clone());
+        let (card, placed) = self.reopen_after_stop(entry.clone(), read_history);
         if let Some(card) = card
             && let Some(closing) = self.chat_ui.background_closes.get_mut(&target)
         {

@@ -182,7 +182,7 @@ pub(super) struct Reopening {
 enum ReopenStage {
     /// The conversation is still stopping after its pane closed. Nothing is
     /// asked of it until that settles (see [`Cagents::reopen_once_stopped`]).
-    AwaitingStop,
+    AwaitingStop { read_history: bool },
     /// The service is preparing the conversation.
     Preparing,
     /// Preparation failed: the pane says why, and Retry prepares it again.
@@ -968,6 +968,13 @@ fn unprepared_resume(mut source: chat::Session) -> chat::Session {
     source
 }
 
+fn history_reader(source: chat::Session) -> chat::Session {
+    chat::Session {
+        native_continuity: chat::NativeContinuity::ReconnectOnly,
+        ..unprepared_resume(source)
+    }
+}
+
 /// How long ago `at` was, as a reader scanning a list wants it: minutes and
 /// hours today, days this month, then the date.
 fn age(now_ms: i64, at_ms: i64) -> String {
@@ -1591,7 +1598,8 @@ impl Cagents {
                 .reopening
                 .get(&card)
                 .is_some_and(|reopening| {
-                    reopening.attempt == attempt && reopening.stage == ReopenStage::AwaitingStop
+                    reopening.attempt == attempt
+                        && matches!(reopening.stage, ReopenStage::AwaitingStop { .. })
                 }),
             ResumeOperation::QueueRecipient(card, attempt) => {
                 self.resume_ui.queue_queries.get(&card) == Some(&attempt)
@@ -2355,6 +2363,7 @@ impl Cagents {
         entry: SavedConversation,
         read_history: bool,
     ) -> Task<Message> {
+        let read_history = read_history || self.reads_history_only(&entry.session.launch);
         if let Some(task) = self.resume_while_workspace_held(&entry) {
             return task;
         }
@@ -2409,13 +2418,12 @@ impl Cagents {
         // A conversation still stopping after its pane closed reopens on a
         // pane put in place now, which attaches once it has stopped rather
         // than beside the provider being ended.
-        if let Some(task) = self.reopen_while_closing(&entry) {
+        if let Some(task) = self.reopen_while_closing(&entry, read_history) {
             return task;
         }
         let session = &entry.session;
         if read_history {
-            let mut reader = unprepared_resume(entry.session.clone());
-            reader.native_continuity = chat::NativeContinuity::ReconnectOnly;
+            let reader = history_reader(entry.session.clone());
             let (selected, scope) = self.enter_resumed_conversation_home(entry.card, &reader);
             if !selected {
                 self.report_conversation_scope_refusal();
@@ -2812,14 +2820,17 @@ impl Cagents {
     pub(super) fn reopen_preparing(&self, card: CardId) -> bool {
         matches!(
             self.reopen_stage(card),
-            Some(ReopenStage::AwaitingStop | ReopenStage::Preparing)
+            Some(ReopenStage::AwaitingStop { .. } | ReopenStage::Preparing)
         )
     }
 
     /// Whether the pane `card` is reopening a conversation still stopping
     /// after its pane closed.
     pub(super) fn reopen_awaits_stop(&self, card: CardId) -> bool {
-        self.reopen_stage(card) == Some(ReopenStage::AwaitingStop)
+        matches!(
+            self.reopen_stage(card),
+            Some(ReopenStage::AwaitingStop { .. })
+        )
     }
 
     /// Puts the pane of a conversation still stopping after its pane closed
@@ -2828,6 +2839,7 @@ impl Cagents {
     pub(super) fn reopen_after_stop(
         &mut self,
         entry: SavedConversation,
+        read_history: bool,
     ) -> (Option<CardId>, Task<Message>) {
         self.resume_ui.attempts = self.resume_ui.attempts.wrapping_add(1);
         let attempt = self.resume_ui.attempts;
@@ -2836,7 +2848,7 @@ impl Cagents {
         if let Some(card) = card
             && let Some(reopening) = self.resume_ui.reopening.get_mut(&card)
         {
-            reopening.stage = ReopenStage::AwaitingStop;
+            reopening.stage = ReopenStage::AwaitingStop { read_history };
         }
         (card, placed)
     }
@@ -2887,16 +2899,22 @@ impl Cagents {
             .get_mut(&card)
             .expect("matching reopen");
         if let Some(session) = still_running {
-            return self.start_reopened(card, session);
+            return self.start_reopened(card, session, false);
         }
         let source = reopening.entry.session.clone();
+        if matches!(
+            reopening.stage,
+            ReopenStage::AwaitingStop { read_history: true }
+        ) {
+            return self.start_reopened(card, history_reader(source), true);
+        }
         if source.native_continuity.retains_provider()
             || chat::is_unstarted_resume_successor(&source)
         {
             reopening.stage = ReopenStage::Preparing;
             return self.prepare_reopening(card);
         }
-        self.start_reopened(card, unprepared_resume(source))
+        self.start_reopened(card, unprepared_resume(source), false)
     }
 
     fn reopen_stage(&self, card: CardId) -> Option<ReopenStage> {
@@ -3010,7 +3028,7 @@ impl Cagents {
             let error = missing_directory(&session);
             return self.fail_reopening(card, &error);
         }
-        self.start_reopened(card, session)
+        self.start_reopened(card, session, false)
     }
 
     /// Gives up the pane `card` put in place to reopen a conversation that
@@ -3037,7 +3055,12 @@ impl Cagents {
 
     /// Starts the prepared `session` in the pane put in place for it, which
     /// from now on is saved and shared like any other.
-    fn start_reopened(&mut self, card: CardId, session: chat::Session) -> Task<Message> {
+    fn start_reopened(
+        &mut self,
+        card: CardId,
+        session: chat::Session,
+        read_history: bool,
+    ) -> Task<Message> {
         let Some(reopening) = self.resume_ui.reopening.remove(&card) else {
             return Task::none();
         };
@@ -3057,11 +3080,16 @@ impl Cagents {
         if session.is_unstarted() {
             self.restore_reopened_queue_to_unstarted_draft(card, reopening.entry.session.id);
         }
+        if read_history {
+            self.retain_local_pane(card);
+        }
         self.persist();
-        Task::batch([
-            self.open_placed_chat(card, session),
-            self.release_saved_direct_queue(card, release),
-        ])
+        let open = if read_history {
+            self.open_chat(card, session, chat::Intent::OpenHistory)
+        } else {
+            self.open_placed_chat(card, session)
+        };
+        Task::batch([open, self.release_saved_direct_queue(card, release)])
     }
 
     /// Shows in the pane why its conversation could not be prepared. It
@@ -3745,7 +3773,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let entry = retained(directory.path());
-        let (card, placed) = app.reopen_after_stop(entry.clone());
+        let (card, placed) = app.reopen_after_stop(entry.clone(), false);
         let card = card.unwrap();
         drop(placed);
         hold_workspace(&mut app);
@@ -4266,6 +4294,47 @@ mod tests {
         let before = app.durable.cards.len();
         let _ = app.resume_saved_conversation(entry);
         assert_eq!(app.durable.cards.len(), before);
+    }
+
+    #[test]
+    fn a_read_only_reopen_stays_read_only_until_the_conversation_stops() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let checkout = root.join("returned");
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.worktree_protections
+            .use_fixture_runtime(root.join("runtime"));
+        std::fs::create_dir(root.join("runtime")).unwrap();
+        let entry = retained(&checkout);
+        app.resume_ui.missing.insert(checkout.clone());
+
+        // The picker still offers History while the directory comes back
+        // and the provider's Stop receipt is pending.
+        std::fs::create_dir(&checkout).unwrap();
+        let (card, placed) = app.reopen_after_stop(entry.clone(), true);
+        let card = card.unwrap();
+        drop(placed);
+        assert!(app.reopen_awaits_stop(card));
+        assert!(!app.chat_start_began(card));
+
+        drop(app.reopen_once_stopped(card, None));
+        let CardKind::Chat(reader) = &app.card_state(card).unwrap().kind else {
+            panic!("expected a detached transcript reader");
+        };
+        let reader = reader.clone();
+        assert_ne!(reader.id, entry.session.id);
+        assert_eq!(reader.launch, entry.session.launch);
+        assert_eq!(
+            reader.native_continuity,
+            chat::NativeContinuity::ReconnectOnly
+        );
+        assert!(app.chat_start_began(card));
+        app.cards
+            .insert(card, CardRuntime::Failed("missing reply".into()));
+        assert_eq!(
+            app.chat_retry_intent(card, &reader),
+            chat::Intent::OpenHistory
+        );
     }
 
     #[test]
