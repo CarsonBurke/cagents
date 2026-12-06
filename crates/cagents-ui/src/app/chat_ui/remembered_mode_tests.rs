@@ -243,3 +243,73 @@ fn a_remembered_mode_is_saved_and_shared() {
     let codex = draft_chat_for_provider(&mut restarted, Provider::Codex);
     assert_eq!(draft_mode(&restarted, codex), both("readOnly"));
 }
+
+#[test]
+fn explicit_chat_reselection_overrides_an_unobserved_peer_save() {
+    for desired in [Some("original-model"), None] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.toml");
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let provider = Provider::Claude;
+        let effort = desired.map(|_| "low");
+        app.settings.set_chat_model_preference(
+            provider,
+            desired.map(str::to_owned),
+            effort.map(str::to_owned),
+        );
+        app.settings.set_chat_permission_mode(provider, "default");
+        crate::settings::save(&path, &app.settings).unwrap();
+        app.settings_path = Some(path.clone());
+        app.settings_base = app.settings.clone();
+
+        let mut peer = app.settings.clone();
+        peer.set_chat_model_preference(provider, Some("peer-model".into()), Some("high".into()));
+        peer.set_chat_permission_mode(provider, "acceptEdits");
+        peer.set_chat_model_preference(Provider::Codex, Some("codex-model".into()), None);
+        crate::settings::save_merged(&path, &app.settings, &peer).unwrap();
+
+        // The window still holds its original values when the user reselects
+        // both. A newer capture retains those choices even if their original
+        // save tasks have not entered the blocking pool.
+        drop(app.remember_chat_model(
+            provider,
+            desired.map(str::to_owned),
+            effort.map(str::to_owned),
+        ));
+        drop(app.remember_chat_permission_mode(provider, "default"));
+        let selection = app.capture_settings_save().unwrap();
+        app.settings.terminal_font_size = 20.0;
+        let later = app.capture_settings_save().unwrap();
+        let selected = selection.run().unwrap();
+        let committed = crate::settings::load(&path).unwrap();
+        assert_eq!(
+            committed.chat_model_preference(provider),
+            desired.map(|model| (model, effort))
+        );
+        assert_eq!(committed.chat_permission_mode(provider), Some("default"));
+        assert_eq!(
+            committed.chat_model_preference(Provider::Codex),
+            Some(("codex-model", None))
+        );
+        // The separate save still holds both intent markers until the event
+        // loop receives the first acknowledgment. Neither can replay then.
+        let mut subsequent = committed.clone();
+        subsequent.set_chat_model_preference(provider, Some("later-model".into()), None);
+        subsequent.set_chat_permission_mode(provider, "bypassPermissions");
+        crate::settings::save_merged(&path, &committed, &subsequent).unwrap();
+        let later = later.run().unwrap();
+        app.acknowledge_settings_save(later);
+        app.acknowledge_settings_save(selected);
+        let merged = crate::settings::load(&path).unwrap();
+        assert_eq!(
+            merged.chat_model_preference(provider),
+            Some(("later-model", None))
+        );
+        assert_eq!(
+            merged.chat_permission_mode(provider),
+            Some("bypassPermissions")
+        );
+        assert_eq!(merged.terminal_font_size, 20.0);
+        assert!(app.pending_chat_preferences.is_empty());
+    }
+}

@@ -3070,6 +3070,7 @@ struct SettingsSave {
     view: WindowView,
     store: Option<Arc<crate::persistence::StateStore>>,
     lane: Arc<std::sync::Mutex<Option<SettingsSaved>>>,
+    chat_preferences: HashMap<settings::ChatPreference, u64>,
     reset: bool,
 }
 
@@ -3101,7 +3102,14 @@ impl SettingsSave {
             settings::save(&self.path, &self.desired)
         } else {
             let base = lane.as_ref().map_or(&self.base, |saved| &saved.settings);
-            settings::save_merged(&self.path, base, &self.desired)
+            let already_saved = lane.as_ref().map_or(0, |saved| saved.generation);
+            let explicit =
+                self.chat_preferences
+                    .into_iter()
+                    .filter_map(|(preference, generation)| {
+                        (generation > already_saved).then_some(preference)
+                    });
+            settings::save_merged_with_chat_preferences(&self.path, base, &self.desired, explicit)
         }
         .map_err(|error| error.to_string())?;
         let saved = SettingsSaved {
@@ -5059,6 +5067,7 @@ pub struct Cagents {
     settings: AppSettings,
     settings_base: AppSettings,
     settings_save_generation: u64,
+    pending_chat_preferences: HashMap<settings::ChatPreference, u64>,
     settings_ack_generation: u64,
     settings_reset_generation: Option<u64>,
     settings_save_lane: Arc<std::sync::Mutex<Option<SettingsSaved>>>,
@@ -15859,6 +15868,7 @@ impl Cagents {
             view,
             store: self.session.as_ref().map(SessionRuntime::operation_store),
             lane: Arc::clone(&self.settings_save_lane),
+            chat_preferences: self.pending_chat_preferences.clone(),
             reset: self.settings_reset_generation.is_some(),
         })
     }
@@ -15866,6 +15876,8 @@ impl Cagents {
     fn acknowledge_settings_save(&mut self, saved: SettingsSaved) {
         if saved.generation >= self.settings_ack_generation {
             self.settings_ack_generation = saved.generation;
+            self.pending_chat_preferences
+                .retain(|_, generation| *generation > saved.generation);
             self.settings_base = saved.settings;
             self.settings_path = Some(saved.path);
             if self
@@ -15875,6 +15887,16 @@ impl Cagents {
                 self.settings_reset_generation = None;
             }
         }
+    }
+
+    fn save_chat_preference(&mut self, preference: settings::ChatPreference) -> Task<Message> {
+        // An unreadable settings file still permits a local choice.
+        if self.settings_path.is_none() || self.settings_write_blocked {
+            return Task::none();
+        }
+        self.pending_chat_preferences
+            .insert(preference, self.settings_save_generation + 1);
+        self.save_settings_task(false)
     }
 
     fn save_settings_now(&mut self) -> Result<(), String> {
@@ -17109,6 +17131,7 @@ impl Application for Cagents {
             session_recovery: session_recovery::State::default(),
             settings_base: settings.clone(),
             settings_save_generation: 0,
+            pending_chat_preferences: HashMap::new(),
             settings_ack_generation: 0,
             settings_reset_generation: None,
             settings_save_lane: Arc::new(std::sync::Mutex::new(None)),

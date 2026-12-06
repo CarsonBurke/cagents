@@ -10403,15 +10403,9 @@ impl Cagents {
         reasoning: Option<String>,
     ) -> Task<Message> {
         self.chat_ui.rejected_draft_models.remove(&provider);
-        if !self
-            .settings
-            .set_chat_model_preference(provider, model, reasoning)
-            || self.settings_path.is_none()
-            || self.settings_write_blocked
-        {
-            return Task::none();
-        }
-        self.save_settings_task(false)
+        self.settings
+            .set_chat_model_preference(provider, model, reasoning);
+        self.save_chat_preference(crate::settings::ChatPreference::Model(provider))
     }
 
     pub(super) fn observe_chat_model_preferences(&mut self, settings: &AppSettings) {
@@ -10426,15 +10420,11 @@ impl Cagents {
     /// one task, and leaving it returns to the mode it replaced, so a new
     /// conversation never starts in it.
     fn remember_chat_permission_mode(&mut self, provider: Provider, mode: &str) -> Task<Message> {
-        if mode == PLAN_MODE || !self.settings.set_chat_permission_mode(provider, mode) {
+        if mode == PLAN_MODE {
             return Task::none();
         }
-        // Settings this window could not read keep the choice for its own
-        // session, without warning about a save on every choice.
-        if self.settings_path.is_none() || self.settings_write_blocked {
-            return Task::none();
-        }
-        self.save_settings_task(false)
+        self.settings.set_chat_permission_mode(provider, mode);
+        self.save_chat_preference(crate::settings::ChatPreference::PermissionMode(provider))
     }
 
     /// Puts the new, unconfigured draft `session` in the permission mode last

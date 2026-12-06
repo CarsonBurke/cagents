@@ -3623,6 +3623,14 @@ fn settings_lock(path: &Path) -> Result<crate::instance::OwnedLock, SettingsErro
     Ok(crate::instance::owned_file_lock(lock, libc::LOCK_EX)?)
 }
 
+/// A provider preference the reader chose explicitly, even if it equals the
+/// window's last observation of the settings file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ChatPreference {
+    Model(crate::agent::Provider),
+    PermissionMode(crate::agent::Provider),
+}
+
 /// Applies only fields this window changed since its last successful save.
 /// Nested shortcut tables merge by action. List-valued preferences, terminal
 /// themes and each provider's chat model preference are replaced whole.
@@ -3631,6 +3639,17 @@ pub fn save_merged(
     path: impl AsRef<Path>,
     base: &AppSettings,
     desired: &AppSettings,
+) -> Result<(), SettingsError> {
+    save_merged_with_chat_preferences(path, base, desired, std::iter::empty())
+}
+
+/// Merges explicit chat choices with the regular settings edits under the
+/// same file lock. The selected provider's value follows the explicit choice.
+pub fn save_merged_with_chat_preferences(
+    path: impl AsRef<Path>,
+    base: &AppSettings,
+    desired: &AppSettings,
+    preferences: impl IntoIterator<Item = ChatPreference>,
 ) -> Result<(), SettingsError> {
     let path = path.as_ref();
     let _lock = settings_lock(path)?;
@@ -3643,10 +3662,37 @@ pub fn save_merged(
         MergePolicy::Settings,
     );
     let mut merged = current.try_into::<AppSettings>()?;
+    for preference in preferences {
+        match preference {
+            ChatPreference::Model(provider) => copy_chat_preference(
+                &mut merged.chat_model_preferences,
+                &desired.chat_model_preferences,
+                provider,
+            ),
+            ChatPreference::PermissionMode(provider) => copy_chat_preference(
+                &mut merged.chat_permission_modes,
+                &desired.chat_permission_modes,
+                provider,
+            ),
+        }
+    }
     merged
         .keyboard_shortcuts
         .yield_conflicts_to(&desired.keyboard_shortcuts);
     save_unlocked(path, &merged.validate()?)
+}
+
+fn copy_chat_preference<T: Clone>(
+    merged: &mut BTreeMap<String, T>,
+    desired: &BTreeMap<String, T>,
+    provider: crate::agent::Provider,
+) {
+    let key = provider.executable();
+    if let Some(choice) = desired.get(key) {
+        merged.insert(key.to_owned(), choice.clone());
+    } else {
+        merged.remove(key);
+    }
 }
 
 #[derive(Clone, Copy)]
