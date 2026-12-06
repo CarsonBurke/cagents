@@ -21,6 +21,11 @@ replays a conversation that
 
 The conversation's inspector lists these as its Work. Every Claude turn in
 the fixture replays the same frames until fixture-frames.jsonl is removed.
+
+With --device NAME it prepares the fixture device NAME instead: the project
+is devices/NAME/home/project, made if missing, and the frames go in that
+device's home, so a Claude chat in a window on the device has this work
+there. The forge is the fixture's one, which answers the device too.
 Running it again rewrites the forge seeds and frames and keeps the worktrees.
 Nothing here reaches the network or a real provider home.
 """
@@ -226,20 +231,38 @@ def write(path, content):
 
 def main():
     require_fixture_home("HOME")
-    if len(sys.argv) > 1:
-        fail(f"takes no arguments; run it as: scripts/native-evidence env python3 {sys.argv[0]}")
+    arguments = sys.argv[1:]
+    device = None
+    if len(arguments) == 2 and arguments[0] == "--device" and arguments[1] and "/" not in arguments[1]:
+        device = arguments[1]
+    elif arguments:
+        fail(f"takes only --device NAME; run it as: scripts/native-evidence env python3 {sys.argv[0]}")
     fixture = os.environ.get("CAGENTS_EVIDENCE_FIXTURE")
     if not fixture:
         fail("run it in a native-evidence fixture: scripts/native-evidence env python3 " + sys.argv[0])
     fixture = Path(fixture).resolve()
-    project = fixture / "project"
-    home = fixture / "home"
     # Never write provider or forge files except inside an evidence fixture's HOME.
-    if not ((fixture / "bin").is_dir() and (project / ".git").exists() and (home / ".claude").is_dir()
-            and Path.home().resolve() == home):
+    if not ((fixture / "bin").is_dir() and (fixture / "project" / ".git").exists()
+            and (fixture / "home" / ".claude").is_dir() and Path.home().resolve() == fixture / "home"):
         fail(f"{fixture} is not a native-evidence fixture whose HOME is this one; start a session first")
-    config = require_fixture_home("XDG_CONFIG_HOME", home / ".config")
+    if device is None:
+        home = fixture / "home"
+        project = fixture / "project"
+    else:
+        # The device's own home, as fixture-ssh.sh gives its daemon.
+        home = fixture / "devices" / device / "home"
+        project = home / "project"
+        if not home.is_dir():
+            fail(f"{home} is not a fixture device's home")
+        (home / ".claude").mkdir(exist_ok=True)
+    # One forge answers this computer and its fixture devices alike.
+    config = require_fixture_home("XDG_CONFIG_HOME", fixture / "home" / ".config")
     claude = require_fixture_home("CLAUDE_CONFIG_DIR", home / ".claude")
+    if not (project / ".git").exists():
+        project.mkdir(exist_ok=True)
+        git(project, "init", "--quiet", "--initial-branch=main")
+        git(project, "commit", "--quiet", "--allow-empty", "--message", "Fixture project",
+            date="2026-11-17T13:00:00Z")
     oids = prepare_worktrees(project)
     config.mkdir(exist_ok=True)
     # The switch goes on before the remote appears: a failed read while the

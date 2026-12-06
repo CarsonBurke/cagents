@@ -47,9 +47,10 @@ class ConversationWork(unittest.TestCase):
                 "CAGENTS_EVIDENCE_FIXTURE": str(self.fixture),
                 "CLAUDE_CONFIG_DIR": str(self.fixture / "home/.claude"), **extra}
 
-    def helper(self, environment=None, check=True):
-        return subprocess.run(["/usr/bin/python3", "-I", str(HELPER)], text=True, capture_output=True,
-                              check=check, env=self.environment() if environment is None else environment)
+    def helper(self, environment=None, check=True, arguments=()):
+        return subprocess.run(["/usr/bin/python3", "-I", str(HELPER), *arguments], text=True,
+                              capture_output=True, check=check,
+                              env=self.environment() if environment is None else environment)
 
     def gh(self, *arguments):
         return json.loads(subprocess.run(["gh", *arguments], cwd=self.fixture / "project", check=True,
@@ -184,6 +185,28 @@ class ConversationWork(unittest.TestCase):
         retry = (self.git(project, "rev-parse", "--short=7", "feat/retry-budget~1"),
                  self.git(project, "rev-parse", "--short=7", "feat/retry-budget"))
         self.assertIn(f"{retry[0]}..{retry[1]}  feat/retry-budget -> feat/retry-budget", text)
+
+    def test_a_fixture_device_gets_the_work_in_its_own_home(self):
+        home = self.fixture / "devices" / "fixture-device" / "home"
+        absent = self.helper(check=False, arguments=("--device", "fixture-device"))
+        self.assertEqual(absent.returncode, 2)
+        self.assertIn("is not a fixture device's home", absent.stderr)
+        home.mkdir(parents=True)
+        self.helper(arguments=("--device", "fixture-device"))
+        project = home / "project"
+        listed = self.git(project, "worktree", "list", "--porcelain")
+        self.assertIn(f"worktree {project / '.worktrees' / 'locale-notes'}\n", listed)
+        # This computer's project and provider are left as they were.
+        self.assertEqual(self.git(self.fixture / "project", "worktree", "list", "--porcelain").count("worktree "), 1)
+        self.assertFalse((self.fixture / "home" / ".claude" / "fixture-frames.jsonl").exists())
+        text = (home / ".claude" / "fixture-frames.jsonl").read_text()
+        self.assertIn(json.dumps(str(project / ".worktrees"))[1:-1], text)
+        # The one forge answers for the device's project too.
+        self.assertTrue((self.fixture / "home" / ".config" / "fixture-forge").exists())
+        self.assertEqual(self.git(project, "remote", "get-url", "origin"), "https://github.com/octo-org/fixture-app")
+        refused = self.helper(check=False, arguments=("--device", "../elsewhere"))
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn("takes only --device NAME", refused.stderr)
 
     def test_running_it_again_keeps_the_worktrees(self):
         self.helper()
