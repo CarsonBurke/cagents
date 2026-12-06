@@ -68,7 +68,11 @@ pub struct ReportedSession {
 impl Report {
     pub fn decode(bytes: &[u8], token: Uuid) -> Option<Self> {
         let report: Self = serde_json::from_slice(bytes).ok()?;
-        (report.token == token && report.pid > 1 && report.hook.valid()).then_some(report)
+        (report.token == token
+            && report.pid > 1
+            && configuration(report.provider).is_some()
+            && report.hook.valid())
+        .then_some(report)
     }
 
     pub fn process(&self) -> AgentProcessIdentity {
@@ -418,6 +422,9 @@ mod tests {
         };
         let payload = event("SessionStart", "clear", NEW, token);
         assert!(Report::decode(&payload, Uuid::new_v4()).is_none());
+        let mut unsupported: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+        unsupported["provider"] = serde_json::json!(Provider::Codex);
+        assert!(Report::decode(&serde_json::to_vec(&unsupported).unwrap(), token).is_none());
         let report = Report::decode(&payload, token).unwrap();
         let old_end = Report::decode(&event("SessionEnd", "clear", OLD, token), token).unwrap();
         assert!(!old_end.supersedes(&report));
