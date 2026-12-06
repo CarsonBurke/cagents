@@ -399,6 +399,12 @@ impl Homes {
             link_shared(provider, system_home, &path, codex_config);
         }
         created.revalidate()?;
+        #[cfg(feature = "host")]
+        if let Err(error) =
+            crate::model::agent_recovery::reports::install_in_new_home(provider, &path)
+        {
+            tracing::debug!(%error, "Could not install the managed conversation hook");
+        }
         Ok((key, path))
     }
 
@@ -909,7 +915,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let homes = Homes::at(directory.path().join("accounts"));
         let (key, home) = homes.create(Provider::Claude, None).unwrap();
-        fs::remove_dir(&home).unwrap();
+        fs::rename(&home, directory.path().join("original-home")).unwrap();
         let target = directory.path().join("target");
         fs::create_dir_all(&target).unwrap();
         fs::write(target.join("file"), "x").unwrap();
