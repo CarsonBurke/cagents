@@ -3068,6 +3068,21 @@ impl ClientHandle {
         {
             return Err("Recovery restoration may only attach existing conversations".into());
         }
+        if intent == Intent::OpenHistory
+            && (source.is_some()
+                || terminate_source
+                || selection.is_some()
+                || account_recovery.is_some()
+                || upgrade_expected.is_some()
+                || pane.is_some()
+                || resume_origin.is_some()
+                || session.terminal.is_some()
+                || session.owned_codex_listener.is_some()
+                || session.native_continuity.retains_provider()
+                || !session.launch.reads_history_once_gone())
+        {
+            return Err("Read-only history must name a saved Claude conversation".into());
+        }
         if intent == Intent::RetryStart
             && (source.is_some()
                 || terminate_source
@@ -3146,7 +3161,14 @@ impl ClientHandle {
         let mut upgrade_recovery = None;
         let mut resumed_from = None;
         let direct_resume = (intent == Intent::Resume && !retained_resume).then(|| session.clone());
-        let request = if let Some(expected) = upgrade_expected {
+        let expected_history = (intent == Intent::OpenHistory).then(|| {
+            let mut expected = session.clone();
+            expected.proof = Some(proof.clone());
+            expected
+        });
+        let request = if intent == Intent::OpenHistory {
+            ClientRequest::ChatOpenHistory { session }
+        } else if let Some(expected) = upgrade_expected {
             if expected.proof.as_ref() != Some(&proof) {
                 return Err("The canonical chat belongs to a different daemon".into());
             }
@@ -3506,14 +3528,18 @@ impl ClientHandle {
                         // conversation. The same action cannot recover it.
                         failure.recovery = super::Recovery::Blocked;
                     }
-                    if intent == Intent::RestoreExisting && !failure.recovery.is_blocked() {
+                    if matches!(intent, Intent::RestoreExisting | Intent::OpenHistory)
+                        && !failure.recovery.is_blocked()
+                    {
                         // An ordinary recovery attachment cannot enter the
                         // account-recovery path, whose callback starts a
                         // provider. Account changes remain explicit actions.
                         // A typed permanent refusal stays blocked: repeating
                         // the same attachment cannot succeed.
                         failure.recovery = super::Recovery::Retry;
-                        failure.message.push_str(" This recovery pane only attaches existing conversations. Restore its account in Settings if needed, then choose Start or Resume explicitly; Retry only attempts attachment.");
+                        if intent == Intent::RestoreExisting {
+                            failure.message.push_str(" This recovery pane only attaches existing conversations. Restore its account in Settings if needed, then choose Start or Resume explicitly; Retry only attempts attachment.");
+                        }
                     }
                     return Err(failure);
                 }
@@ -3521,6 +3547,9 @@ impl ClientHandle {
             }
         };
         drop(switch_asked);
+        if expected_history.is_some_and(|expected| expected != session) {
+            return Err("The daemon did not open the exact saved-history reader".into());
+        }
         if let Some(source) = direct_resume
             && (!matches_direct_resume(&source, &session, &initial)
                 || initial.exited

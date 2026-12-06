@@ -514,6 +514,7 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
                 &request,
                 ClientRequest::ChatStart { .. }
                     | ClientRequest::ChatStartInPane { .. }
+                    | ClientRequest::ChatOpenHistory { .. }
                     | ClientRequest::ChatStartSelected { .. }
                     | ClientRequest::ChatResumeDirect { .. }
                     | ClientRequest::CloseTerminalChecked { .. }
@@ -682,6 +683,7 @@ fn chat_startup_request(request: &ClientRequest) -> bool {
     matches!(
         request,
         ClientRequest::ChatStart { .. }
+            | ClientRequest::ChatOpenHistory { .. }
             | ClientRequest::ChatResumeDirect { .. }
             | ClientRequest::ChatStartSelected { .. }
             | ClientRequest::ChatAttach { .. }
@@ -2783,6 +2785,7 @@ fn process_admitted_request(
         }
         request @ (ClientRequest::ChatStart { .. }
         | ClientRequest::ChatStartInPane { .. }
+        | ClientRequest::ChatOpenHistory { .. }
         | ClientRequest::ChatResumeDirect { .. }
         | ClientRequest::ChatPrepareResume { .. }
         | ClientRequest::ChatPrepareResumeWithQueue { .. }

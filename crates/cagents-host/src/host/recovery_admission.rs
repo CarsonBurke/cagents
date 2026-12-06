@@ -154,7 +154,8 @@ fn access(request: &ClientRequest) -> Access<'_> {
             terminate_source: false,
             ..
         }
-        | R::ChatStartInPane { session, .. } => Access::StartChat(session),
+        | R::ChatStartInPane { session, .. }
+        | R::ChatOpenHistory { session } => Access::StartChat(session),
         R::ChatPrepareResume { source }
         | R::ChatPrepareResumeWithQueue { source }
         | R::ChatPreparePaneResume { source, .. }

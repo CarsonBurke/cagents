@@ -1647,7 +1647,7 @@ impl Cagents {
         };
         Task::batch([
             scope,
-            self.place_resumed_conversation_in_scope(entry, session, None)
+            self.place_resumed_conversation_in_scope(entry, session, None, false)
                 .1,
         ])
     }

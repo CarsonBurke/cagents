@@ -14208,6 +14208,19 @@
               ]
             ]
           }
+        ],
+        [
+          "ChatOpenHistory",
+          {
+            "Struct": [
+              [
+                "session",
+                {
+                  "Container": "cagents::chat::Session"
+                }
+              ]
+            ]
+          }
         ]
       ]
     },

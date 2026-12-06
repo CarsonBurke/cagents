@@ -6712,6 +6712,9 @@ fn process_inner(
             }
             Ok(response)
         }
+        ClientRequest::ChatOpenHistory { session } => {
+            capacity::open_saved_history(host, client, session)
+        }
         ClientRequest::ChatAttach { session } => {
             if let Some(response) = upgrade_resolution::attach(host, client, &session)? {
                 return Ok(response);

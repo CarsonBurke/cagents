@@ -590,6 +590,7 @@ pub(super) enum Reopen {
         entry: Box<crate::persistence::SavedConversation>,
         generation: u64,
         replace: Option<CardId>,
+        read_history: bool,
     },
     Pane(CardId),
 }
@@ -1376,10 +1377,15 @@ impl Cagents {
                     entry,
                     generation,
                     replace,
+                    read_history,
                 } => {
-                    tasks.push(
-                        self.finish_deferred_conversation(*entry, generation, replace, same_home),
-                    );
+                    tasks.push(self.finish_deferred_conversation(
+                        *entry,
+                        generation,
+                        replace,
+                        same_home,
+                        read_history,
+                    ));
                 }
                 Reopen::Pane(card) if same_home => tasks.push(self.reopen_closed_pane(card)),
                 Reopen::Pane(_) => {}

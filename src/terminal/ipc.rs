@@ -500,7 +500,9 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// Every reply carrying a `Member` is already refused to the candidate line's
 /// CLI, so no older client decodes it.
 /// Version 283 adds exact pane ownership to an explicit shared chat resume.
-pub const PROTOCOL_VERSION: u16 = 283;
+/// Version 284 lets a history selection require a read-only Claude reader,
+/// even when its original working directory is available on the daemon.
+pub const PROTOCOL_VERSION: u16 = 284;
 pub const FILE_DOWNLOAD_PROTOCOL: u16 = 281;
 pub const CANDIDATES_PROTOCOL: u16 = 272;
 /// The first protocol whose daemon moves a pane to another project's channel,
@@ -1200,6 +1202,10 @@ pub enum ClientRequest {
         origin: Box<PaneResumeOrigin>,
         source: crate::chat::Session,
         with_queue: bool,
+    },
+    /// Mounts an exact saved Claude transcript without starting its provider.
+    ChatOpenHistory {
+        session: crate::chat::Session,
     },
 }
 
