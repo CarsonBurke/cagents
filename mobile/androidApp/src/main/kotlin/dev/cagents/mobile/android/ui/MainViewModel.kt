@@ -359,6 +359,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun interrupt(session: String) = act { controller.interrupt(session) }
 
+    fun removeQueued(session: String, id: String) = act { controller.removeQueued(session, id) }
+    fun sendQueuedNow(session: String) = act { controller.sendQueuedNow(session) }
+    fun setModel(session: String, model: String, reasoning: String?) = act { controller.setModel(session, model, reasoning) }
+    fun setPermissionMode(session: String, mode: String) = act { controller.setPermissionMode(session, mode) }
+    fun setFastMode(session: String, enabled: Boolean) = act { controller.setFastMode(session, enabled) }
+    fun compact(session: String) = act { controller.compact(session) }
+
     fun loadEarlier(session: String) = act { controller.loadEarlier(session) }
 
     /** Answers a request; [done] says whether the computer took it. */
