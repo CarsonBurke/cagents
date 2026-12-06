@@ -5400,6 +5400,7 @@ fn presentation_projection_preserves_an_unrelated_draft_and_pending_history() {
         .push(crate::persistence::TerminalPaneRestoration {
             canonical: historical,
             terminal: TerminalId::new(),
+            retired_terminal_panes: Default::default(),
         });
     let update = presentation_edge(&app, Scope::Channel(source), 25, "Independent update", 0.74);
     app.shared_views.selected_projection_count.set(0);

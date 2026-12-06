@@ -3249,6 +3249,9 @@ impl Cagents {
                 | ModelEdit::RetiredChannelWorkChanged
         );
         let closed = self.shared_views.closed.len();
+        if sequence >= self.shared_views.snapshot_sequence {
+            self.observe_terminal_retirement(edit, &changes);
+        }
         self.shared_views
             .closed
             .extend(changes.effects.closed.iter().copied());
@@ -3490,6 +3493,48 @@ impl Cagents {
         })
     }
 
+    fn observe_terminal_retirement(&mut self, edit: &ModelEdit, changes: &EdgeChanges) {
+        use crate::workspace_model::views::{Change, same_removal_source};
+        for card in &changes.effects.closed {
+            self.shared_views.terminal_retirements.remove(card);
+        }
+        let ModelEdit::ChangeView {
+            scope,
+            change:
+                Change::RemoveSource {
+                    registry,
+                    before,
+                    capture: Some(capture),
+                    ..
+                },
+            ..
+        } = edit
+        else {
+            return;
+        };
+        let CardKind::Terminal(terminal) = &before.kind else {
+            return;
+        };
+        if changes.identity != Some(*registry)
+            || *registry == crate::workspace_model::NO_REGISTRY
+            || capture.registry != *registry
+            || &capture.scope != scope
+            || !same_removal_source(&capture.before, before)
+            || !changes.effects.closed.contains(&before.id)
+        {
+            return;
+        }
+        if self.card_state(before.id).is_some_and(|card| {
+            matches!(&card.kind, CardKind::Terminal(source) if source.continuity.live_proof().is_some())
+                && same_removal_source(before, &crate::workspace_model::views::Pane {
+                    kind: card.kind.clone(),
+                    ..before.clone()
+                })
+        }) {
+            self.shared_views.terminal_retirements.insert(before.id, terminal.id);
+        }
+    }
+
     fn settle_removed_channel(&mut self, edit: &ModelEdit, id: ChannelId) -> Task<Message> {
         self.reject_move_back_channel(
             id,
@@ -3555,11 +3600,17 @@ impl Cagents {
             }
             match views.iter_mut().find(|held| held.scope == view.scope) {
                 Some(held) if held.revision < view.revision => {
+                    for pane in &view.panes {
+                        self.shared_views.terminal_retirements.remove(&pane.id);
+                    }
                     *held = view;
                     changed = true;
                 }
                 Some(_) => {}
                 None if read.map_or(current, |sequence| sequence > floor) => {
+                    for pane in &view.panes {
+                        self.shared_views.terminal_retirements.remove(&pane.id);
+                    }
                     views.push(view);
                     changed = true;
                 }

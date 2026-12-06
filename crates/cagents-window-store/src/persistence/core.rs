@@ -518,10 +518,13 @@ pub struct TerminalPaneAdoption {
 
 /// A daemon-authorized canonical terminal whose retired owner is resolved by
 /// the persistence writer. Its old pane can close in the same checkpoint.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalPaneRestoration {
     pub canonical: CardId,
     pub terminal: TerminalId,
+    /// Old panes whose shared removals still showed this terminal. More than
+    /// one pane may have retired before the writer resolves the stored owner.
+    pub retired_terminal_panes: BTreeSet<CardId>,
 }
 
 fn select_terminal_adoption(
@@ -566,6 +569,84 @@ fn select_terminal_adoption(
         canonical,
         terminal,
     }))
+}
+
+fn select_paired_terminal_return(
+    transaction: &Transaction<'_>,
+    state: &WorkspaceState,
+    restoration: &TerminalPaneRestoration,
+) -> Result<Option<TerminalPaneAdoption>> {
+    if restoration.retired_terminal_panes.is_empty() {
+        return Ok(None);
+    }
+    let row = transaction
+        .query_row(
+            "SELECT c.card_id,c.existence_json,c.content_json FROM cards c JOIN terminal_recipes r USING(card_id)
+             WHERE c.workspace_id=?1 AND c.kind_tag='chat' AND r.terminal_id=?2",
+            params![state.id.to_string(), restoration.terminal.to_string()],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, nullable_chat_content(row, 2)?)),
+        )
+        .optional()?;
+    let Some((alias, existence, content)) = row else {
+        return Ok(None);
+    };
+    let alias = parse_id("paired chat owner", &alias)?;
+    if !restoration.retired_terminal_panes.contains(&alias) {
+        return Ok(None);
+    }
+    let Some(returned) = state.cards.iter().find_map(|card| match &card.kind {
+        CardKind::Terminal(terminal)
+            if card.id == alias
+                && is_explicit_close(&card.existence)
+                && terminal.id == restoration.terminal =>
+        {
+            Some(terminal)
+        }
+        _ => None,
+    }) else {
+        return Ok(None);
+    };
+    let original = from_json_bytes::<crate::chat::Session>("paired chat", &content)?;
+    let archived = load_terminal_record(transaction, alias)?;
+    let canonical = state.cards.iter().find_map(|card| match &card.kind {
+        CardKind::Terminal(terminal) if card.id == restoration.canonical => Some(terminal),
+        _ => None,
+    });
+    if !from_json::<Existence>("paired chat existence", &existence)?.is_open()
+        || original.launch.provider != crate::agent::Provider::Codex
+        || original.id != returned.id
+        || !original.has_valid_native_continuity()
+        || !original
+            .proof
+            .as_ref()
+            .is_some_and(crate::model::HostSessionProof::is_complete)
+        || returned.continuity.live_proof() != original.proof
+        || !original
+            .terminal
+            .as_deref()
+            .is_some_and(|paired| same_returned_terminal(paired, returned))
+        || !same_returned_terminal(&archived, returned)
+        || !canonical.is_some_and(|terminal| same_returned_terminal(terminal, returned))
+    {
+        return Err(invalid_state!(
+            "paired terminal restoration does not match its saved chat"
+        ));
+    }
+    Ok(Some(TerminalPaneAdoption {
+        alias,
+        canonical: restoration.canonical,
+        terminal: returned.id,
+    }))
+}
+
+fn same_returned_terminal(left: &TerminalSession, right: &TerminalSession) -> bool {
+    left.id == right.id
+        && left.launch == right.launch
+        && left.transcript_path == right.transcript_path
+        && left.owned_codex_listener == right.owned_codex_listener
+        && left.recovery_origin == right.recovery_origin
+        && left.predecessor == right.predecessor
+        && left.continuity.live_proof() == right.continuity.live_proof()
 }
 
 fn validate_terminal_ownership_recovery(
@@ -1318,6 +1399,7 @@ impl StateStore {
         let mut prepared = state.clone();
         let mut generations = base.cards.clone();
         let mut adoptions = adoptions.to_vec();
+        let mut paired_returns = Vec::new();
         if let Some(recovery) = recovery {
             validate_terminal_ownership_recovery(&transaction, state, base, recovery)?;
             adoptions.push(recovery);
@@ -1337,13 +1419,22 @@ impl StateStore {
                 );
                 continue;
             }
-            if let Some(adoption) = select_terminal_adoption(
+            let ordinary = select_terminal_adoption(
                 &transaction,
                 state,
                 restoration.canonical,
                 restoration.terminal,
                 true,
-            )? && !adoptions.contains(&adoption)
+            )?;
+            let adoption = if ordinary.is_some() {
+                ordinary
+            } else {
+                let paired = select_paired_terminal_return(&transaction, state, restoration)?;
+                paired_returns.extend(paired);
+                paired
+            };
+            if let Some(adoption) = adoption
+                && !adoptions.contains(&adoption)
             {
                 adoptions.push(adoption);
             }
@@ -1404,7 +1495,9 @@ impl StateStore {
                     "pane adoption cannot take another pane's resource"
                 ));
             }
-            if kind != PersistedCardKind::Terminal.as_str() {
+            if kind != PersistedCardKind::Terminal.as_str()
+                && !(kind == PersistedCardKind::Chat.as_str() && paired_returns.contains(adoption))
+            {
                 return Err(invalid_state!(
                     "pane adoption requires the saved alias to hold a terminal"
                 ));
@@ -1419,7 +1512,17 @@ impl StateStore {
             }
             let archived = load_terminal_record(&transaction, adoption.alias)?;
             let next = next_generation(generation, "card", adoption.alias)?;
-            transaction.execute("UPDATE cards SET content_json=?1, content_hash=NULL, existence_json=?2,generation=?3,updated_at_unix_ms=?4 WHERE card_id=?5", params![to_json(&archived)?,to_json(&source.existence)?,u64_to_i64(next,"card generation")?,now_unix_ms(),adoption.alias.to_string()])?;
+            transaction.execute(
+                "UPDATE cards SET kind_tag='terminal',content_json=?1,content_hash=NULL,
+                   existence_json=?2,generation=?3,updated_at_unix_ms=?4 WHERE card_id=?5",
+                params![
+                    to_json(&archived)?,
+                    to_json(&source.existence)?,
+                    u64_to_i64(next, "card generation")?,
+                    now_unix_ms(),
+                    adoption.alias.to_string(),
+                ],
+            )?;
             let moved = transaction.execute(
                 "UPDATE terminal_recipes SET card_id=?1 WHERE terminal_id=?2 AND card_id=?3",
                 params![

@@ -905,6 +905,7 @@ fn closed_terminal_admission_selects_actual_owner_among_archives() {
             &[TerminalPaneRestoration {
                 canonical,
                 terminal,
+                retired_terminal_panes: Default::default(),
             }],
         )
         .unwrap();
@@ -966,6 +967,7 @@ fn canonical_terminal_restoration_cannot_take_an_unconfirmed_owner() {
             &[TerminalPaneRestoration {
                 canonical: canonical.id,
                 terminal,
+                retired_terminal_panes: Default::default(),
             }],
         )
         .unwrap_err();
@@ -1029,6 +1031,7 @@ fn canonical_terminal_restoration_preserves_a_stored_paired_chat() {
             &[TerminalPaneRestoration {
                 canonical: canonical.id,
                 terminal: chat.id,
+                retired_terminal_panes: Default::default(),
             }],
         )
         .unwrap_err();
@@ -1050,6 +1053,91 @@ fn canonical_terminal_restoration_preserves_a_stored_paired_chat() {
     assert_eq!(original.generation, lane.cards[&alias]);
     assert_eq!(original.kind, CardKind::Chat(chat));
     assert!(store.load_card(canonical.id, None).unwrap().is_none());
+}
+
+#[test]
+fn a_paired_codex_return_and_peer_close_transfer_one_recipe_in_one_checkpoint() {
+    for exact_proof in [false, true] {
+        let directory = tempdir().unwrap();
+        let store =
+            StateStore::open(directory.path().join("state.sqlite3"), boot("chat-boot")).unwrap();
+        let (mut state, mut chat) = agent_workspace(crate::agent::Provider::Codex);
+        let terminal = *chat.terminal.clone().unwrap();
+        chat.proof = terminal.continuity.live_proof();
+        let alias = state.cards[0].id;
+        let mut lane = SaveLane::default();
+        lane.save(&store, &state).unwrap();
+        state.cards[0].kind = CardKind::Chat(chat.clone());
+        lane.save(&store, &state).unwrap();
+
+        let mut returned = terminal.clone();
+        if !exact_proof {
+            let mut other_daemon = returned.continuity.live_proof().unwrap();
+            other_daemon.host_incarnation = HostIncarnation::new("another-daemon");
+            returned.continuity = TerminalContinuity::DetachedSameBoot {
+                host_session_id: other_daemon.host_session_id,
+                boot_id: other_daemon.boot_id,
+                host_incarnation: other_daemon.host_incarnation,
+            };
+        }
+        state.cards[0].kind = CardKind::Terminal(returned);
+        let mut canonical = state.cards[0].clone();
+        canonical.id = CardId::new();
+        state.cards[0].existence = Existence::Closed {
+            tombstone: Tombstone {
+                operation_id: Some(uuid::Uuid::new_v4()),
+                closed_at_unix_ms: 1,
+                reason: Some("pane closed in another client".into()),
+            },
+        };
+        state.cards.push(canonical.clone());
+        state.focused = Some(canonical.id);
+        let result = store.save_workspace_with_terminal_panes(
+            &state,
+            SnapshotBase {
+                workspace: lane.workspace,
+                cards: &lane.cards,
+            },
+            &[],
+            &[TerminalPaneRestoration {
+                canonical: canonical.id,
+                terminal: terminal.id,
+                retired_terminal_panes: BTreeSet::from([alias, CardId::new()]),
+            }],
+        );
+
+        let restored = store.load_workspace(state.id, None).unwrap().unwrap();
+        let before = store.load_card(alias, None).unwrap().unwrap();
+        let after = store.load_card(canonical.id, None).unwrap();
+        if exact_proof {
+            let commit = result.unwrap();
+            assert!(commit.refused.is_empty());
+            assert_eq!(before.existence, state.cards[0].existence);
+            assert_eq!(before.kind, CardKind::Terminal(terminal.clone()));
+            assert_eq!(after.unwrap().kind, canonical.kind);
+            assert_eq!(restored.focused, Some(canonical.id));
+        } else {
+            assert!(matches!(result, Err(StoreError::InvalidState(_))));
+            assert_eq!(before.kind, CardKind::Chat(chat));
+            assert!(before.existence.is_open());
+            assert_eq!(before.generation, lane.cards[&alias]);
+            assert!(after.is_none());
+            assert_eq!(restored.focused, Some(alias));
+        }
+        let inner = store.lock_inner().unwrap();
+        let owner: String = inner
+            .connection
+            .query_row(
+                "SELECT card_id FROM terminal_recipes WHERE terminal_id=?1",
+                [terminal.id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            owner,
+            if exact_proof { canonical.id } else { alias }.to_string()
+        );
+    }
 }
 
 /// A terminal ownership transfer commits with its own two panes or not at
@@ -1266,6 +1354,7 @@ fn a_restoration_its_pane_no_longer_holds_does_not_refuse_the_window() {
             &[TerminalPaneRestoration {
                 canonical: card,
                 terminal: TerminalId::new(),
+                retired_terminal_panes: Default::default(),
             }],
         )
         .unwrap();

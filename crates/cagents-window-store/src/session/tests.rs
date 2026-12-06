@@ -3595,6 +3595,7 @@ fn a_pane_barrier_is_not_failed_by_another_panes_refusal_beside_a_restoration() 
         vec![crate::persistence::TerminalPaneRestoration {
             canonical: stuck,
             terminal: source.id,
+            retired_terminal_panes: Default::default(),
         }],
     );
     runtime
@@ -4153,6 +4154,7 @@ fn writer_resolves_terminal_restoration_after_pending_closure_and_before_later_s
     let restoration = crate::persistence::TerminalPaneRestoration {
         canonical: canonical_id,
         terminal,
+        retired_terminal_panes: Default::default(),
     };
     runtime.snapshot_terminal_panes(Arc::new(state.clone()), Vec::new(), vec![restoration]);
     state.cards[1].title = "canonical shell".into();
