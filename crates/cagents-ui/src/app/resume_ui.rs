@@ -3747,8 +3747,12 @@ mod tests {
         assert_eq!(session.launch.recipe.working_directory, remote_only);
         assert!(!remote_only.exists());
         assert!(!app.chat_start_pending(recovered));
-        assert_eq!(app.held_chat_draft(recovered), Some(draft.text.as_str()));
+        assert_eq!(
+            app.chat_composer_text(recovered).as_deref(),
+            Some(draft.text.as_str())
+        );
         let saved = app.persistent_workspace();
+        assert_eq!(saved.chat_drafts[&recovered], draft.text);
         assert_eq!(saved.chat_draft_attachments[&recovered], draft.attachments);
         assert!(!saved.kept_chat_drafts.contains_key(&source.card));
         assert_eq!(
