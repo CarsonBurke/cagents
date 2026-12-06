@@ -32,6 +32,7 @@ use super::{
     translate::{self, Mirror},
 };
 use cagents::{
+    agent::Provider,
     chat,
     control::ControlClient,
     model::{HostSessionProof, TerminalId},
@@ -337,6 +338,7 @@ struct Connection {
 /// What a watch holds of its conversation between daemon messages.
 struct Followed {
     session: String,
+    provider: Provider,
     snapshot: chat::Snapshot,
     mirror: Mirror,
     detail: details::Scope,
@@ -363,6 +365,7 @@ impl Connection {
         notice: Option<uuid::Uuid>,
         feed: Sender<Input>,
     ) -> End {
+        let provider = session.launch.provider;
         let snapshot = match self.attach(session) {
             Ok(snapshot) => snapshot,
             Err(error) => {
@@ -377,8 +380,9 @@ impl Connection {
         };
         let mut followed = Followed {
             session: self.chat_id.to_string(),
+            provider,
             snapshot,
-            mirror: Mirror::default(),
+            mirror: Mirror::new(provider),
             detail: details::Scope::new(self.detail.clone()),
             // Attaching dropped the change notices that arrived during it,
             // so read once to begin with.
@@ -619,7 +623,7 @@ impl Connection {
         command: chat::Command,
         upload_slot: Option<Arc<()>>,
     ) -> Result<(), End> {
-        let command = match answerable(&followed.snapshot, command) {
+        let command = match admissible(&followed.snapshot, followed.provider, command) {
             Ok(command) => command,
             Err(error) => {
                 self.outbox.error(Some(id), error);
@@ -1051,21 +1055,190 @@ fn stopped_during_attach() -> api::Error {
     )
 }
 
-/// `command`, with an answer completed as the desktop completes it: the
-/// action must be one the request still offers, and every field is
-/// answered, a field the phone left out with no values.
-pub(super) fn answerable(
+/// `command` as the daemon should get it, or why the conversation can't
+/// take it now: the phone may act on a state the computer has moved past, or
+/// a newer phone on a provider without the control. A message is resolved as
+/// the desktop composer resolves a draft, so the same words do the same
+/// thing from either.
+pub(super) fn admissible(
     snapshot: &chat::Snapshot,
+    provider: Provider,
     command: chat::Command,
 ) -> Result<chat::Command, api::Error> {
-    let chat::Command::Answer {
-        request_id,
-        action,
-        answers,
-    } = command
-    else {
-        return Ok(command);
-    };
+    use chat::Command;
+    let capabilities = &snapshot.capabilities;
+    let refuse = |message: &str| Err(api_error(api::ErrorCode::NotAllowed, message));
+    let settles = matches!(
+        command,
+        Command::RemoveQueued { .. }
+            | Command::SendQueuedNow
+            | Command::SetModel { .. }
+            | Command::SetPermissionMode { .. }
+            | Command::SetFastMode { .. }
+            | Command::Compact
+    );
+    if settles && (snapshot.exited || snapshot.read_only_reason.is_some()) {
+        return refuse("This conversation is read-only.");
+    }
+    match command {
+        Command::Prompt {
+            text,
+            attachments,
+            mode,
+        } => submission(snapshot, &text, &attachments, mode),
+        Command::Answer {
+            request_id,
+            action,
+            answers,
+        } => answerable(snapshot, request_id, action, answers),
+        Command::RemoveQueued { id } => {
+            if !capabilities.queue_remove {
+                return refuse("This conversation can't take back a queued message.");
+            }
+            if !snapshot
+                .queued_messages
+                .iter()
+                .any(|message| message.id == id)
+            {
+                return Err(api_error(
+                    api::ErrorCode::NotFound,
+                    "That message already left the queue.",
+                ));
+            }
+            Ok(Command::RemoveQueued { id })
+        }
+        Command::SendQueuedNow => {
+            if !(capabilities.send_queued_now || capabilities.queue_holds) {
+                return refuse("This conversation can't send its queue early.");
+            }
+            if snapshot.queued_messages.is_empty() {
+                return Err(api_error(api::ErrorCode::NotFound, "Nothing is queued."));
+            }
+            if !snapshot.send_now_askable() {
+                return refuse(match snapshot.send_now {
+                    Some(chat::SendNow::Declined) => {
+                        "Nothing queued could go early; it goes when this turn ends."
+                    }
+                    Some(_) => "The queue is already on its way.",
+                    None if snapshot.stopping() => {
+                        "The turn is stopping; the queue goes once it has."
+                    }
+                    None => "The queue goes when this turn ends.",
+                });
+            }
+            Ok(Command::SendQueuedNow)
+        }
+        Command::SetModel { model, reasoning } => {
+            if !capabilities.model_selection {
+                return refuse("This conversation's model can't be changed.");
+            }
+            let Some(offered) = snapshot.models.iter().find(|offered| offered.id == model) else {
+                return Err(api_error(
+                    api::ErrorCode::BadRequest,
+                    "This conversation doesn't offer that model.",
+                ));
+            };
+            // Each model offers its own levels, whatever the current one does.
+            if let Some(level) = &reasoning
+                && !offered.reasoning.contains(level)
+            {
+                return Err(api_error(
+                    api::ErrorCode::BadRequest,
+                    "That model doesn't offer this reasoning level.",
+                ));
+            }
+            Ok(Command::SetModel { model, reasoning })
+        }
+        Command::SetPermissionMode { mode } => {
+            if !capabilities.permission_modes.contains(&mode) {
+                return Err(api_error(
+                    api::ErrorCode::BadRequest,
+                    "This conversation doesn't offer that permission mode.",
+                ));
+            }
+            if chat::permission_mode::changes_between_turns(provider) && snapshot.busy {
+                return refuse(&chat::permission_mode::between_turns_refusal(provider));
+            }
+            Ok(Command::SetPermissionMode { mode })
+        }
+        Command::SetFastMode { enabled } => {
+            if !capabilities.fast_mode {
+                return refuse("This conversation has no fast mode.");
+            }
+            if enabled
+                && let Some(reason) = snapshot
+                    .fast_mode
+                    .as_ref()
+                    .filter(|mode| !mode.changeable())
+                    .and_then(chat::FastMode::unavailable_reason)
+            {
+                return refuse(&reason);
+            }
+            Ok(Command::SetFastMode { enabled })
+        }
+        Command::Compact => {
+            if !capabilities.compact {
+                return refuse("This conversation can't be compacted.");
+            }
+            if snapshot.busy {
+                return refuse(BETWEEN_TURNS);
+            }
+            Ok(Command::Compact)
+        }
+        command => Ok(command),
+    }
+}
+
+/// Why a command waits for the running turn to end.
+const BETWEEN_TURNS: &str =
+    "Commands run between turns. Send it once this turn ends, or steer it in as words.";
+
+/// What the phone's message asks of the conversation, as
+/// [`chat::compose::submission`] decides it for the desktop, or why it
+/// can't be sent.
+pub(super) fn submission(
+    snapshot: &chat::Snapshot,
+    text: &str,
+    attachments: &[chat::Attachment],
+    mode: chat::PromptMode,
+) -> Result<chat::Command, api::Error> {
+    use chat::compose::Unsendable;
+    let command =
+        chat::compose::submission(text, snapshot, attachments, mode).map_err(|refusal| {
+            api_error(
+                api::ErrorCode::BadRequest,
+                match refusal {
+                    Unsendable::Permissions | Unsendable::PermissionsArguments => {
+                        "Manage permissions from the conversation's settings or on the computer."
+                    }
+                    Unsendable::CommandWithAttachments | Unsendable::CompactWithAttachments => {
+                        "Send a photo with a message, not a command."
+                    }
+                },
+            )
+        })?;
+    // Sent outright during a turn, as a provider that neither steers nor
+    // queues takes messages, a command would be refused once it arrived.
+    if snapshot.busy
+        && matches!(
+            command,
+            chat::Command::Slash { .. } | chat::Command::Compact
+        )
+    {
+        return Err(api_error(api::ErrorCode::NotAllowed, BETWEEN_TURNS));
+    }
+    Ok(command)
+}
+
+/// An answer completed as the desktop completes it: the action must be one
+/// the request still offers, and every field is answered, a field the phone
+/// left out with no values.
+fn answerable(
+    snapshot: &chat::Snapshot,
+    request_id: String,
+    action: String,
+    answers: Vec<chat::Answer>,
+) -> Result<chat::Command, api::Error> {
     let request = snapshot
         .requests
         .iter()

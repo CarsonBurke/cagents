@@ -121,6 +121,11 @@ fn state() -> ConversationState {
             status: ToolStatus::Running,
             waiting: false,
         }],
+        controls: None,
+        send_now: None,
+        reasoning: None,
+        permission_mode: None,
+        fast_mode: None,
     }
 }
 
@@ -224,6 +229,55 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     mode: SendMode::Steer,
                 },
             ),
+        ),
+        (
+            "conversation.remove_queued",
+            request(
+                30,
+                Call::RemoveQueued {
+                    session: session(),
+                    id: "q1".into(),
+                },
+            ),
+        ),
+        (
+            "conversation.send_queued_now",
+            request(31, Call::SendQueuedNow { session: session() }),
+        ),
+        (
+            "conversation.set_model",
+            request(
+                32,
+                Call::SetModel {
+                    session: session(),
+                    model: "opus".into(),
+                    reasoning: Some("high".into()),
+                },
+            ),
+        ),
+        (
+            "conversation.set_permission_mode",
+            request(
+                33,
+                Call::SetPermissionMode {
+                    session: session(),
+                    mode: "plan".into(),
+                },
+            ),
+        ),
+        (
+            "conversation.set_fast_mode",
+            request(
+                34,
+                Call::SetFastMode {
+                    session: session(),
+                    enabled: true,
+                },
+            ),
+        ),
+        (
+            "conversation.compact",
+            request(35, Call::Compact { session: session() }),
         ),
         (
             "conversation.output",
@@ -567,8 +621,73 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
             })),
         ),
         (
+            "welcome composer features",
+            server(ServerLine::Welcome(Welcome {
+                api: 1,
+                server_version: "0.3.0".into(),
+                host: Some("desktop".into()),
+                conversation_details: true,
+                features: vec![
+                    Feature::ConversationDetails,
+                    Feature::QueueControl,
+                    Feature::ChatSettings,
+                    Feature::SlashCommands,
+                ],
+            })),
+        ),
+        (
+            "event conversation composer",
+            event(Event::Conversation(Box::new(ConversationUpdate {
+                session: session(),
+                reset: false,
+                read_checkpoint: None,
+                state: ConversationState {
+                    controls: Some(Controls {
+                        steer: true,
+                        queue: true,
+                        remove_queued: true,
+                        send_queued_now: true,
+                        compact: true,
+                    }),
+                    send_now: Some(SendNow::Delivering),
+                    reasoning: Some("high".into()),
+                    permission_mode: Some("default".into()),
+                    fast_mode: Some(FastMode {
+                        state: FastModeState::Off,
+                        disabled_reason: Some("Fast mode is disabled by the organization.".into()),
+                    }),
+                    ..state()
+                },
+                order: None,
+                items: Vec::new(),
+                appends: Vec::new(),
+                catalog: Some(Catalog {
+                    models: vec![ModelChoice {
+                        id: "opus".into(),
+                        label: "Opus".into(),
+                        reasoning: vec!["low".into(), "high".into()],
+                    }],
+                    permission_modes: vec![PermissionMode {
+                        id: "default".into(),
+                        label: "Ask before edits".into(),
+                        description: "Review tool requests before allowing them".into(),
+                    }],
+                    commands: vec![SlashCommand {
+                        name: "review".into(),
+                        description: "Review the diff".into(),
+                    }],
+                    skills: vec![Skill {
+                        name: "release".into(),
+                        description: "Cut a release".into(),
+                        invocation: "/release".into(),
+                    }],
+                }),
+            }))),
+        ),
+        (
             "event conversation",
             event(Event::Conversation(Box::new(ConversationUpdate {
+                catalog: None,
                 session: session(),
                 reset: true,
                 read_checkpoint: Some(READ_CHECKPOINT.into()),
@@ -610,6 +729,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         (
             "item changes",
             event(Event::Conversation(Box::new(ConversationUpdate {
+                catalog: None,
                 session: session(),
                 reset: false,
                 read_checkpoint: None,
@@ -680,6 +800,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         (
             "event conversation session message",
             event(Event::Conversation(Box::new(ConversationUpdate {
+                catalog: None,
                 session: session(),
                 reset: false,
                 read_checkpoint: None,
@@ -703,6 +824,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         (
             "event conversation question",
             event(Event::Conversation(Box::new(ConversationUpdate {
+                catalog: None,
                 session: session(),
                 reset: false,
                 read_checkpoint: None,
@@ -754,6 +876,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         (
             "event conversation approval",
             event(Event::Conversation(Box::new(ConversationUpdate {
+                catalog: None,
                 session: session(),
                 reset: false,
                 read_checkpoint: None,

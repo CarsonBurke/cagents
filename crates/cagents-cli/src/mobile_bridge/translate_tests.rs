@@ -86,7 +86,7 @@ fn an_unloaded_codex_child_does_not_count_as_live_mobile_work() {
 
 #[test]
 fn a_watch_starts_with_everything_and_then_streams_text_as_appends() {
-    let mut mirror = Mirror::default();
+    let mut mirror = Mirror::new(cagents::agent::Provider::Claude);
     let first = mirror
         .update("s", &snapshot(vec![text("a", "Hello")]), true)
         .unwrap();
@@ -129,7 +129,7 @@ fn a_watch_starts_with_everything_and_then_streams_text_as_appends() {
 
 #[test]
 fn nothing_is_sent_when_nothing_the_phone_shows_changed() {
-    let mut mirror = Mirror::default();
+    let mut mirror = Mirror::new(cagents::agent::Provider::Claude);
     let held = snapshot(vec![text("a", "Hello")]);
     mirror.update("s", &held, true).unwrap();
     let mut republished = held.clone();
@@ -139,7 +139,7 @@ fn nothing_is_sent_when_nothing_the_phone_shows_changed() {
 
 #[test]
 fn a_turn_that_ends_after_its_last_text_is_sent_as_idle() {
-    let mut mirror = Mirror::default();
+    let mut mirror = Mirror::new(cagents::agent::Provider::Claude);
     let mut streaming = snapshot(vec![text("a", "The answer")]);
     streaming.busy = true;
     mirror.update("s", &streaming, true).unwrap();
@@ -156,7 +156,7 @@ fn a_turn_that_ends_after_its_last_text_is_sent_as_idle() {
 
 #[test]
 fn new_items_and_rewritten_ones_are_sent_whole_with_the_new_order() {
-    let mut mirror = Mirror::default();
+    let mut mirror = Mirror::new(cagents::agent::Provider::Claude);
     mirror
         .update("s", &snapshot(vec![text("a", "Hello")]), true)
         .unwrap();
@@ -674,4 +674,109 @@ fn tool_preview_flags_distinguish_clipped_input_and_output() {
             ..
         }
     ));
+}
+
+#[test]
+fn the_catalog_names_permission_modes_as_the_desktop_does_and_omits_what_cant_be_chosen() {
+    let mut snapshot = snapshot(Vec::new());
+    snapshot.capabilities.permission_modes = vec!["default".into(), "bypassPermissions".into()];
+    snapshot.models = vec![chat::Model {
+        id: "opus".into(),
+        label: "Opus".into(),
+        reasoning: vec!["low".into()],
+    }];
+    snapshot.commands = vec![chat::SlashCommand {
+        name: "/review".into(),
+        description: "Review".into(),
+    }];
+    let catalog = catalog(&snapshot, cagents::agent::Provider::Antigravity);
+    assert!(
+        catalog.models.is_empty(),
+        "the provider doesn't let the model change"
+    );
+    assert_eq!(catalog.permission_modes[1].label, "Always proceed");
+    assert_eq!(catalog.permission_modes[0].label, "Ask before edits");
+    assert_eq!(catalog.commands[0].name, "review");
+
+    snapshot.capabilities.model_selection = true;
+    let catalog = super::catalog(&snapshot, cagents::agent::Provider::Claude);
+    assert_eq!(catalog.models[0].id, "opus");
+    assert_eq!(
+        catalog.models[0].reasoning,
+        ["low"],
+        "a model's levels, whether or not the current model has any"
+    );
+}
+
+#[test]
+fn the_catalog_is_sent_with_a_reset_and_again_only_when_it_changes() {
+    let mut mirror = Mirror::new(cagents::agent::Provider::Claude);
+    let mut held = snapshot(vec![text("a", "Hello")]);
+    held.capabilities.permission_modes = vec!["default".into()];
+    let first = mirror.update("s", &held, true).unwrap();
+    assert_eq!(first.catalog.unwrap().permission_modes.len(), 1);
+
+    let mut streaming = held.clone();
+    streaming.items = vec![std::sync::Arc::new(text("a", "Hello there"))];
+    let streamed = mirror.update("s", &streaming, false).unwrap();
+    assert_eq!(streamed.catalog, None, "streaming text doesn't resend it");
+
+    let mut changed = streaming.clone();
+    changed.capabilities.permission_modes.push("plan".into());
+    let update = mirror.update("s", &changed, false).unwrap();
+    assert_eq!(update.catalog.unwrap().permission_modes.len(), 2);
+    assert_eq!(update.items.len() + update.appends.len(), 0);
+
+    let mut learned = changed.clone();
+    learned.skills.push(chat::Skill {
+        name: "release".into(),
+        description: String::new(),
+        invocation: "/release".into(),
+    });
+    let update = mirror.update("s", &learned, false).unwrap();
+    assert_eq!(update.catalog.unwrap().skills[0].name, "release");
+    assert_eq!(mirror.update("s", &learned, false), None);
+}
+
+#[test]
+fn the_state_says_what_the_composer_can_do() {
+    let mut snapshot = snapshot(Vec::new());
+    let state = conversation_state(&snapshot);
+    assert_eq!(state.fast_mode, None, "no fast mode to show");
+    snapshot.capabilities.fast_mode = true;
+    snapshot.capabilities.steer = true;
+    snapshot.capabilities.send_queued_now = true;
+    snapshot.busy = true;
+    snapshot.permission_mode = Some("plan".into());
+    let offered = |snapshot: &chat::Snapshot| {
+        conversation_state(snapshot)
+            .controls
+            .unwrap()
+            .send_queued_now
+    };
+    assert!(!offered(&snapshot), "nothing to send");
+    snapshot.queued_messages.push(chat::QueuedMessage {
+        id: "q1".into(),
+        text: "Also run clippy".into(),
+        editable: true,
+        delivery: Default::default(),
+        attachments: Vec::new(),
+    });
+    assert!(offered(&snapshot));
+    snapshot.send_now = Some(chat::SendNow::Delivering);
+    let state = conversation_state(&snapshot);
+    assert_eq!(
+        state.fast_mode,
+        Some(api::FastMode {
+            state: api::FastModeState::Off,
+            disabled_reason: None,
+        }),
+        "a provider with a fast mode it hasn't reported has it off"
+    );
+    let controls = state.controls.unwrap();
+    assert!(controls.steer);
+    assert!(!controls.send_queued_now, "not asked for twice");
+    assert!(!controls.queue && !controls.remove_queued);
+    assert_eq!(state.send_now, Some(api::SendNow::Delivering));
+    assert_eq!(state.permission_mode.as_deref(), Some("plan"));
 }

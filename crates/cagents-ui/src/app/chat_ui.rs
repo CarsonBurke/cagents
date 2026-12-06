@@ -4599,21 +4599,12 @@ pub(super) const MODEL_PICKER_CONTROL: &str = "chat-model-picker";
 pub(super) const PERMISSION_PICKER_CONTROL: &str = "chat-permission-picker";
 /// The footer's control for permissions a conversation was refused.
 pub(super) const PERMISSION_RESOLVE_CONTROL: &str = "chat-permission-resolve";
-pub(super) const COMPACT_COMMAND: &str = "compact";
 /// The `+` menu's search field.
 pub(super) const COMPOSER_SEARCH: &str = "chat-actions-search";
 /// The permission mode in which a provider plans before it changes anything.
 pub(super) const PLAN_MODE: &str = "plan";
-pub(super) const PERMISSIONS_COMMAND: &str = "permissions";
-
-fn permissions_available(snapshot: &Snapshot) -> bool {
-    !snapshot.capabilities.permission_modes.is_empty()
-        || !snapshot.permission_denials.is_empty()
-        || snapshot
-            .requests
-            .iter()
-            .any(|request| request.kind == chat::RequestKind::Approval)
-}
+pub(super) use chat::compose::{COMPACT_COMMAND, PERMISSIONS_COMMAND, permissions_available};
+use chat::compose::{SlashInvocation, slash_invocation};
 
 /// The name the composer answers itself, by opening the conversation picker,
 /// whatever command of that name the provider lists.
@@ -4629,51 +4620,6 @@ fn resume_invocation(draft: &str) -> Option<String> {
         .then(|| rest[end..].trim().to_owned())
 }
 
-/// What a draft beginning with `/` asks for, when it is not a message.
-enum SlashInvocation {
-    Permissions,
-    PermissionsArguments,
-    /// One of the provider's own commands, sent through its dispatcher.
-    Command(String),
-    /// Compaction, offered as a command wherever the provider can do it.
-    Compact,
-}
-
-/// Resolves a draft's leading `/name` against the provider's commands.
-///
-/// Names match without regard to case and to the `/` the provider prefixes
-/// its own form with, because a reader completing from the picker and a
-/// reader typing from memory should reach the same command. A skill is not a
-/// command: it is named inside a message, so a draft opening with one is sent
-/// as a message, with the skills in it spelled by [`completion::invocations`].
-fn slash_invocation(draft: &str, snapshot: &Snapshot) -> Option<SlashInvocation> {
-    let draft = draft.trim();
-    let rest = draft.strip_prefix(completion::COMMAND_SIGIL)?;
-    let name = &rest[..rest.find(char::is_whitespace).unwrap_or(rest.len())];
-    if name.is_empty() {
-        return None;
-    }
-    if name.eq_ignore_ascii_case(PERMISSIONS_COMMAND) && permissions_available(snapshot) {
-        return Some(if rest.eq_ignore_ascii_case(PERMISSIONS_COMMAND) {
-            SlashInvocation::Permissions
-        } else {
-            SlashInvocation::PermissionsArguments
-        });
-    }
-    if snapshot.commands.iter().any(|command| {
-        command
-            .name
-            .trim_start_matches(completion::COMMAND_SIGIL)
-            .eq_ignore_ascii_case(name)
-    }) {
-        return Some(SlashInvocation::Command(draft.to_owned()));
-    }
-    if name.eq_ignore_ascii_case(COMPACT_COMMAND) && snapshot.capabilities.compact {
-        return Some(SlashInvocation::Compact);
-    }
-    None
-}
-
 /// What the composer sends for `text`, or why it will not.
 fn submission(
     text: &str,
@@ -4681,36 +4627,17 @@ fn submission(
     attachments: &[Attachment],
     mode: PromptMode,
 ) -> Result<Command, &'static str> {
-    match (mode, slash_invocation(text, snapshot)) {
-        (_, Some(SlashInvocation::Permissions)) => {
-            Err("Permissions are managed in the native permissions panel.")
+    use chat::compose::Unsendable;
+    chat::compose::submission(text, snapshot, attachments, mode).map_err(|refusal| match refusal {
+        Unsendable::Permissions => "Permissions are managed in the native permissions panel.",
+        Unsendable::PermissionsArguments => {
+            "Use /permissions without arguments to open the permissions panel."
         }
-        (_, Some(SlashInvocation::PermissionsArguments)) => {
-            Err("Use /permissions without arguments to open the permissions panel.")
+        Unsendable::CommandWithAttachments => {
+            "Send attachments with a message, not a slash command."
         }
-        (PromptMode::Send, Some(SlashInvocation::Command(_))) if !attachments.is_empty() => {
-            Err("Send attachments with a message, not a slash command.")
-        }
-        (PromptMode::Send, Some(SlashInvocation::Command(command))) => {
-            Ok(Command::Slash { command })
-        }
-        (PromptMode::Send, Some(SlashInvocation::Compact)) if !attachments.is_empty() => {
-            Err("Send attachments with a message, not a compaction.")
-        }
-        (PromptMode::Send, Some(SlashInvocation::Compact)) => Ok(Command::Compact),
-        // A skill is asked for the way the provider asks for it, whatever the
-        // reader typed: the slash form is the composer's, the invocation is
-        // the provider's.
-        _ => Ok(Command::Prompt {
-            text: completion::invocations(
-                completion::from_leading_skill(text, &snapshot.skills),
-                &snapshot.skills,
-            )
-            .into_owned(),
-            attachments: attachments.to_vec(),
-            mode,
-        }),
-    }
+        Unsendable::CompactWithAttachments => "Send attachments with a message, not a compaction.",
+    })
 }
 
 /// Whether `current` only appends to `previous`. The client's wire lineage
@@ -6840,14 +6767,12 @@ impl Runtime {
     }
 
     fn permission_change_waits_for_turn(&self) -> bool {
-        self.session.launch.provider == Provider::Codex && self.turn_under_way()
+        chat::permission_mode::changes_between_turns(self.session.launch.provider)
+            && self.turn_under_way()
     }
 
     fn permission_change_turn_refusal(&self) -> String {
-        format!(
-            "{} takes a permission change between turns. Choose it once this turn ends.",
-            self.session.launch.provider.label()
-        )
+        chat::permission_mode::between_turns_refusal(self.session.launch.provider)
     }
 
     fn inherits_antigravity_permissions(&self) -> bool {

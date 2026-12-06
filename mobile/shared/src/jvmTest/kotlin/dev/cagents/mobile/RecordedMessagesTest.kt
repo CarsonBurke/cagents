@@ -10,6 +10,7 @@ import dev.cagents.mobile.protocol.DetailKind
 import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.ErrorCode
 import dev.cagents.mobile.protocol.Event
+import dev.cagents.mobile.protocol.FastModeState
 import dev.cagents.mobile.protocol.Feature
 import dev.cagents.mobile.protocol.FieldAnswer
 import dev.cagents.mobile.protocol.ItemBody
@@ -19,6 +20,7 @@ import dev.cagents.mobile.protocol.RequestKind
 import dev.cagents.mobile.protocol.Role
 import dev.cagents.mobile.protocol.RunState
 import dev.cagents.mobile.protocol.SendMode
+import dev.cagents.mobile.protocol.SendNow
 import dev.cagents.mobile.protocol.ServerLine
 import dev.cagents.mobile.protocol.Surface
 import dev.cagents.mobile.protocol.ToolStatus
@@ -304,6 +306,32 @@ class RecordedMessagesTest {
     }
 
     @Test
+    fun theComposerLearnsWhatTheConversationOffers() {
+        val welcome = assertIs<ServerLine.WelcomeLine>(server("welcome composer features")).welcome
+        listOf(Feature.QueueControl, Feature.ChatSettings, Feature.SlashCommands).forEach {
+            assertTrue(welcome.supports(it), it.name)
+            assertFalse(assertIs<ServerLine.WelcomeLine>(server("welcome decision features")).welcome.supports(it))
+        }
+        val update = event<Event.Conversation>("event conversation composer").update
+        val controls = assertNotNull(update.state.controls)
+        assertTrue(controls.steer && controls.queue && controls.removeQueued && controls.sendQueuedNow && controls.compact)
+        assertEquals(SendNow.Delivering, update.state.sendNow)
+        assertEquals("high", update.state.reasoning)
+        assertEquals("default", update.state.permissionMode)
+        assertEquals(FastModeState.Off, update.state.fastMode?.state)
+        assertEquals("Fast mode is disabled by the organization.", update.state.fastMode?.disabledReason)
+        val catalog = assertNotNull(update.catalog)
+        assertEquals(listOf("low", "high"), catalog.models.single().reasoning)
+        assertEquals("Ask before edits", catalog.permissionModes.single().label)
+        assertEquals("review", catalog.commands.single().name)
+        assertEquals("/release", catalog.skills.single().invocation)
+        // A computer from before the composer features sends none of it.
+        val old = event<Event.Conversation>("event conversation").update
+        assertNull(old.state.controls)
+        assertNull(old.catalog)
+    }
+
+    @Test
     fun aFeatureFromANewerComputerIsKeptButSupportsNothingKnown() {
         val line = """{"type":"welcome","api":1,"server_version":"9","features":["teleport"]}"""
         val welcome = assertIs<ServerLine.WelcomeLine>(decodeServerLine(line)).welcome
@@ -360,6 +388,12 @@ class RecordedMessagesTest {
             "conversation.interrupt" to Call.Interrupt(session),
             "conversation.answer" to Call.Answer(session, "r1", "allow", listOf(FieldAnswer("reason", listOf("ci")))),
             "conversation.answer with note" to Call.Answer(session, "r2", "deny", emptyList(), note = "Use the staging database instead."),
+            "conversation.remove_queued" to Call.RemoveQueued(session, "q1"),
+            "conversation.send_queued_now" to Call.SendQueuedNow(session),
+            "conversation.set_model" to Call.SetModel(session, "opus", "high"),
+            "conversation.set_permission_mode" to Call.SetPermissionMode(session, "plan"),
+            "conversation.set_fast_mode" to Call.SetFastMode(session, true),
+            "conversation.compact" to Call.Compact(session),
         )
         val clients = recordings.filter { it.direction == "client" }
         val encoded = mutableSetOf<String>()

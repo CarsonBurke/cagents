@@ -10,11 +10,11 @@ use super::{
     side_question,
 };
 
+pub(super) use crate::chat::compose::{COMMAND_SIGIL, from_leading_skill, invocations, unloaded};
 #[cfg(test)]
 pub(super) use cagents_ui_composer::completion::FILE_MATCHES;
 pub(super) use cagents_ui_composer::completion::{
-    COMMAND_SIGIL, Candidate, Kind, State, Token, apply, file_candidates, file_matches,
-    from_leading_skill, invocations, unloaded,
+    Candidate, Kind, State, Token, apply, file_candidates, file_matches,
 };
 
 /// The draft revision and replacement range that produced a list of rows.

@@ -44,6 +44,15 @@ enum class Feature(override val wire: String) : WireEnum {
 
     /** What each waiting session's request asks, in a line. */
     RequestSummaries("request_summaries"),
+
+    /** [ConversationState.controls]: taking back a queued message and sending the queue now. */
+    QueueControl("queue_control"),
+
+    /** Switching model, reasoning, permission mode and fast mode, and compacting. */
+    ChatSettings("chat_settings"),
+
+    /** Running the provider's slash commands and naming its skills. */
+    SlashCommands("slash_commands"),
 }
 
 @Serializable
@@ -223,7 +232,32 @@ data class ConversationUpdate(
     val items: List<Item> = emptyList(),
     val appends: List<TextAppend> = emptyList(),
     @SerialName("read_checkpoint") val readCheckpoint: String? = null,
+    /** Sent with a reset and when it changes; otherwise the last one holds. */
+    val catalog: Catalog? = null,
 )
+
+/** What a conversation offers to switch to and run. */
+@Serializable
+data class Catalog(
+    val models: List<ModelChoice> = emptyList(),
+    @SerialName("permission_modes") val permissionModes: List<PermissionMode> = emptyList(),
+    val commands: List<SlashCommand> = emptyList(),
+    val skills: List<Skill> = emptyList(),
+)
+
+@Serializable
+data class ModelChoice(val id: String, val label: String = id, val reasoning: List<String> = emptyList())
+
+@Serializable
+data class PermissionMode(val id: String, val label: String = id, val description: String = "")
+
+/** A provider command, named without its `/`. */
+@Serializable
+data class SlashCommand(val name: String, val description: String = "")
+
+/** A skill, loaded by a message that starts with its [invocation]. */
+@Serializable
+data class Skill(val name: String, val description: String = "", val invocation: String = "")
 
 @Serializable
 data class TextAppend(
@@ -251,7 +285,55 @@ data class ConversationState(
     val queued: List<QueuedMessage> = emptyList(),
     val plan: List<PlanStep> = emptyList(),
     val subagents: List<Subagent> = emptyList(),
+    /** Absent from a computer without [Feature.QueueControl]. */
+    val controls: Controls? = null,
+    @SerialName("send_now") val sendNow: SendNow? = null,
+    val reasoning: String? = null,
+    @SerialName("permission_mode") val permissionMode: String? = null,
+    @SerialName("fast_mode") val fastMode: FastMode? = null,
 )
+
+/** What the provider does with what the person writes while a turn runs. */
+@Serializable
+data class Controls(
+    val steer: Boolean = false,
+    val queue: Boolean = false,
+    @SerialName("remove_queued") val removeQueued: Boolean = false,
+    /** Send now can be asked for at this moment: into the turn, or for a queue held after a stop. */
+    @SerialName("send_queued_now") val sendQueuedNow: Boolean = false,
+    /** The history can be summarised between turns. */
+    val compact: Boolean = false,
+)
+
+@Serializable(with = SendNow.Serializer::class)
+enum class SendNow(override val wire: String) : WireEnum {
+    Requested("requested"),
+    Delivering("delivering"),
+    Stopped("stopped"),
+    Declined("declined"),
+    Unknown("");
+
+    object Serializer : WireEnumSerializer<SendNow>("SendNow", entries, Unknown)
+}
+
+@Serializable
+data class FastMode(
+    val state: FastModeState = FastModeState.Unknown,
+    /** Why only the provider can turn it on, in words for the person; it can still be turned off. */
+    @SerialName("disabled_reason") val disabledReason: String? = null,
+)
+
+@Serializable(with = FastModeState.Serializer::class)
+enum class FastModeState(override val wire: String) : WireEnum {
+    Off("off"),
+    On("on"),
+
+    /** On, but resting after heavy use. */
+    Cooldown("cooldown"),
+    Unknown("");
+
+    object Serializer : WireEnumSerializer<FastModeState>("FastModeState", entries, Unknown)
+}
 
 @Serializable
 data class QueuedMessage(val id: String, val text: String = "")

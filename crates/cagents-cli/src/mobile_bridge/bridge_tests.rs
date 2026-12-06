@@ -48,7 +48,10 @@ fn a_phone_from_before_features_still_connects_and_keeps_its_details() {
             "sidebar",
             "typed_answers",
             "action_notes",
-            "request_summaries"
+            "request_summaries",
+            "queue_control",
+            "chat_settings",
+            "slash_commands"
         ])
     );
 }
@@ -257,7 +260,6 @@ fn conversations_hold_back_while_the_phone_is_behind() {
 
 #[test]
 fn an_answer_must_choose_an_offered_action_and_known_fields() {
-    use conversation::answerable;
     let snapshot = chat::Snapshot {
         requests: vec![chat::Request {
             kind: chat::RequestKind::Question,
@@ -389,7 +391,6 @@ fn a_phones_note_reaches_the_host_as_the_answer_to_its_reserved_field() {
 
 #[test]
 fn only_denying_a_request_that_takes_a_note_carries_one() {
-    use conversation::answerable;
     let field = |id: &str| chat::Field {
         id: id.into(),
         label: id.into(),
@@ -456,5 +457,422 @@ fn bridge_presence_reads_an_openssh_connection_without_pairing_metadata() {
         "127.0.0.1 4000 127.0.0.1 22 comment",
     ] {
         assert!(ssh_endpoints(malformed).is_none(), "{malformed}");
+    }
+}
+
+/// What the bridge sends for `command` in `snapshot`, a Claude conversation.
+fn answerable(
+    snapshot: &chat::Snapshot,
+    command: chat::Command,
+) -> Result<chat::Command, api::Error> {
+    conversation::admissible(snapshot, cagents::agent::Provider::Claude, command)
+}
+
+/// A conversation that can do everything the phone's composer offers.
+fn capable() -> chat::Snapshot {
+    chat::Snapshot {
+        capabilities: chat::Capabilities {
+            steer: true,
+            queue: true,
+            compact: true,
+            model_selection: true,
+            reasoning_selection: true,
+            fast_mode: true,
+            permission_modes: vec!["default".into(), "plan".into()],
+            queue_remove: true,
+            send_queued_now: true,
+            ..chat::Capabilities::default()
+        },
+        models: vec![
+            chat::Model {
+                id: "opus".into(),
+                label: "Opus".into(),
+                reasoning: vec!["low".into(), "high".into()],
+            },
+            chat::Model {
+                id: "haiku".into(),
+                label: "Haiku".into(),
+                reasoning: Vec::new(),
+            },
+        ],
+        queued_messages: vec![chat::QueuedMessage {
+            id: "q1".into(),
+            text: "Also run clippy".into(),
+            editable: true,
+            delivery: Default::default(),
+            attachments: Vec::new(),
+        }],
+        commands: vec![chat::SlashCommand {
+            name: "review".into(),
+            description: "Review the diff".into(),
+        }],
+        skills: vec![chat::Skill {
+            name: "release".into(),
+            description: "Cut a release".into(),
+            invocation: "$release".into(),
+        }],
+        busy: true,
+        ..chat::Snapshot::default()
+    }
+}
+
+/// `capable`, between turns.
+fn idle() -> chat::Snapshot {
+    chat::Snapshot {
+        busy: false,
+        ..capable()
+    }
+}
+
+fn refusal(snapshot: &chat::Snapshot, command: chat::Command) -> api::Error {
+    answerable(snapshot, command).unwrap_err()
+}
+
+fn prompt(text: &str, mode: chat::PromptMode) -> chat::Command {
+    chat::Command::Prompt {
+        text: text.into(),
+        attachments: Vec::new(),
+        mode,
+    }
+}
+
+#[test]
+fn the_composers_controls_reach_the_daemon_when_the_conversation_offers_them() {
+    use chat::Command;
+    for (snapshot, command) in [
+        (capable(), Command::RemoveQueued { id: "q1".into() }),
+        (capable(), Command::SendQueuedNow),
+        (
+            capable(),
+            Command::SetModel {
+                model: "opus".into(),
+                reasoning: Some("high".into()),
+            },
+        ),
+        (
+            capable(),
+            Command::SetModel {
+                model: "haiku".into(),
+                reasoning: None,
+            },
+        ),
+        (
+            capable(),
+            Command::SetPermissionMode {
+                mode: "plan".into(),
+            },
+        ),
+        (capable(), Command::SetFastMode { enabled: true }),
+        (idle(), Command::Compact),
+    ] {
+        assert_eq!(answerable(&snapshot, command.clone()).unwrap(), command);
+    }
+}
+
+#[test]
+fn a_control_the_provider_lacks_is_refused_before_the_daemon_sees_it() {
+    use chat::Command;
+    let lacking = chat::Snapshot {
+        capabilities: chat::Capabilities::default(),
+        ..idle()
+    };
+    for command in [
+        Command::RemoveQueued { id: "q1".into() },
+        Command::SendQueuedNow,
+        Command::SetModel {
+            model: "opus".into(),
+            reasoning: None,
+        },
+        Command::SetFastMode { enabled: false },
+        Command::Compact,
+    ] {
+        assert_eq!(
+            refusal(&lacking, command.clone()).code,
+            api::ErrorCode::NotAllowed,
+            "{command:?}"
+        );
+    }
+    assert_eq!(
+        refusal(
+            &lacking,
+            Command::SetPermissionMode {
+                mode: "plan".into()
+            }
+        )
+        .code,
+        api::ErrorCode::BadRequest
+    );
+}
+
+/// Whether the current model has levels says nothing of the next one's: a
+/// level is checked against the model it is chosen with.
+#[test]
+fn a_reasoning_level_belongs_to_the_model_it_is_chosen_with() {
+    let current_has_none = chat::Snapshot {
+        capabilities: chat::Capabilities {
+            reasoning_selection: false,
+            ..capable().capabilities
+        },
+        ..capable()
+    };
+    let switch = |model: &str, level: &str| chat::Command::SetModel {
+        model: model.into(),
+        reasoning: Some(level.into()),
+    };
+    assert_eq!(
+        answerable(&current_has_none, switch("opus", "high")).unwrap(),
+        switch("opus", "high")
+    );
+    for (model, level) in [("opus", "max"), ("haiku", "low")] {
+        assert_eq!(
+            refusal(&current_has_none, switch(model, level)).code,
+            api::ErrorCode::BadRequest,
+            "{model} {level}"
+        );
+    }
+    assert_eq!(
+        translate::catalog(&current_has_none, cagents::agent::Provider::Claude).models[0].reasoning,
+        ["low", "high"]
+    );
+}
+
+#[test]
+fn a_control_acting_on_a_state_the_computer_moved_past_says_so() {
+    use chat::Command;
+    let mut snapshot = capable();
+    assert_eq!(
+        refusal(&snapshot, Command::RemoveQueued { id: "sent".into() }).code,
+        api::ErrorCode::NotFound
+    );
+    assert_eq!(
+        refusal(
+            &snapshot,
+            Command::SetModel {
+                model: "sonnet".into(),
+                reasoning: None,
+            }
+        )
+        .code,
+        api::ErrorCode::BadRequest
+    );
+    assert_eq!(
+        refusal(&snapshot, Command::Compact).code,
+        api::ErrorCode::NotAllowed,
+        "compaction waits for the turn, as on the desktop"
+    );
+    snapshot.queued_messages.clear();
+    assert_eq!(
+        refusal(&snapshot, Command::SendQueuedNow).code,
+        api::ErrorCode::NotFound
+    );
+    let mut read_only = idle();
+    read_only.read_only_reason = Some("Saved history".into());
+    assert_eq!(
+        refusal(&read_only, Command::Compact).code,
+        api::ErrorCode::NotAllowed
+    );
+}
+
+/// Fast mode the person has only to ask for can be turned on; one the
+/// provider keeps off says why in words, and can still be turned off.
+#[test]
+fn fast_mode_is_refused_only_for_what_the_person_cannot_change() {
+    use chat::Command;
+    let mut snapshot = capable();
+    for opt_in in ["preference", "sdk_opt_in_required"] {
+        snapshot.fast_mode = Some(chat::FastMode {
+            state: chat::FastModeState::Off,
+            disabled_reason: Some(opt_in.into()),
+        });
+        assert_eq!(
+            answerable(&snapshot, Command::SetFastMode { enabled: true }).unwrap(),
+            Command::SetFastMode { enabled: true },
+            "{opt_in}"
+        );
+        let state = translate::conversation_state(&snapshot);
+        assert_eq!(state.fast_mode.unwrap().disabled_reason, None, "{opt_in}");
+    }
+    snapshot.fast_mode = Some(chat::FastMode {
+        state: chat::FastModeState::Off,
+        disabled_reason: Some("unsupported_model".into()),
+    });
+    let said = "Fast mode is unavailable for the selected model.";
+    assert_eq!(
+        refusal(&snapshot, Command::SetFastMode { enabled: true }).message,
+        said
+    );
+    assert_eq!(
+        translate::conversation_state(&snapshot)
+            .fast_mode
+            .unwrap()
+            .disabled_reason
+            .as_deref(),
+        Some(said)
+    );
+    assert_eq!(
+        answerable(&snapshot, Command::SetFastMode { enabled: false }).unwrap(),
+        Command::SetFastMode { enabled: false },
+        "a disabled fast mode can still be turned off"
+    );
+}
+
+/// Send now is offered and taken exactly when the desktop offers it: into a
+/// running turn, or with a queue held after a stop, and not while a request
+/// is under way, declined, or a stop is still settling.
+#[test]
+fn send_now_is_asked_for_only_when_the_queue_can_go() {
+    use chat::Command;
+    let offered = |snapshot: &chat::Snapshot| {
+        translate::conversation_state(snapshot)
+            .controls
+            .unwrap()
+            .send_queued_now
+    };
+    let running = capable();
+    assert!(offered(&running));
+    assert!(answerable(&running, Command::SendQueuedNow).is_ok());
+    // Between turns, Claude sends the queue itself.
+    assert!(!offered(&idle()));
+    assert_eq!(
+        refusal(&idle(), Command::SendQueuedNow).code,
+        api::ErrorCode::NotAllowed
+    );
+    // A queue held after a stop goes when asked.
+    let mut held = idle();
+    held.capabilities.send_queued_now = false;
+    held.capabilities.queue_holds = true;
+    assert!(offered(&held));
+    assert!(answerable(&held, Command::SendQueuedNow).is_ok());
+    for (send_now, said) in [
+        (chat::SendNow::Requested, "The queue is already on its way."),
+        (
+            chat::SendNow::Declined,
+            "Nothing queued could go early; it goes when this turn ends.",
+        ),
+    ] {
+        let asked = chat::Snapshot {
+            send_now: Some(send_now),
+            ..capable()
+        };
+        assert!(!offered(&asked));
+        assert_eq!(refusal(&asked, Command::SendQueuedNow).message, said);
+    }
+    let stopping = chat::Snapshot {
+        detail: chat::TURN_STOPPING.into(),
+        ..capable()
+    };
+    assert!(!offered(&stopping));
+    assert!(answerable(&stopping, Command::SendQueuedNow).is_err());
+}
+
+/// Codex takes a permission change only between turns; the phone hears so
+/// at once, in the desktop's words, rather than the daemon's.
+#[test]
+fn a_codex_permission_change_waits_for_the_turn() {
+    let change = chat::Command::SetPermissionMode {
+        mode: "plan".into(),
+    };
+    let refused =
+        conversation::admissible(&capable(), cagents::agent::Provider::Codex, change.clone())
+            .unwrap_err();
+    assert_eq!(refused.code, api::ErrorCode::NotAllowed);
+    assert!(
+        refused
+            .message
+            .starts_with("Codex takes a permission change between turns")
+    );
+    assert_eq!(
+        conversation::admissible(&idle(), cagents::agent::Provider::Codex, change.clone()).unwrap(),
+        change
+    );
+}
+
+/// A message from the phone goes out as the same draft would from the
+/// desktop: a command sent outright runs, in the provider's spelling; a
+/// skill is named as the provider loads it; anything steered or queued is
+/// words to the turn.
+#[test]
+fn a_message_resolves_as_the_desktop_composer_resolves_it() {
+    use chat::{Command, PromptMode};
+    let snapshot = idle();
+    for (sent, became) in [
+        (
+            "/Review src/lib.rs",
+            Command::Slash {
+                command: "/review src/lib.rs".into(),
+            },
+        ),
+        ("/compact", Command::Compact),
+        ("/release 2.0", prompt("$release 2.0", PromptMode::Send)),
+        (
+            "/nonesuch and more",
+            prompt("/nonesuch and more", PromptMode::Send),
+        ),
+        ("//review", prompt("//review", PromptMode::Send)),
+    ] {
+        assert_eq!(
+            answerable(&snapshot, prompt(sent, PromptMode::Send)).unwrap(),
+            became,
+            "{sent}"
+        );
+    }
+    for mode in [PromptMode::Steer, PromptMode::Queue] {
+        assert_eq!(
+            answerable(&capable(), prompt("/review", mode)).unwrap(),
+            prompt("/review", mode)
+        );
+        assert_eq!(
+            answerable(&capable(), prompt("/release now", mode)).unwrap(),
+            prompt("$release now", mode),
+            "a skill loads whichever way it reaches the turn"
+        );
+        assert_eq!(
+            refusal(&capable(), prompt("/permissions", mode)).code,
+            api::ErrorCode::BadRequest
+        );
+    }
+    // Without permissions to manage, /permissions is the provider's to read.
+    let without = chat::Snapshot {
+        capabilities: chat::Capabilities {
+            permission_modes: Vec::new(),
+            ..idle().capabilities
+        },
+        ..idle()
+    };
+    assert_eq!(
+        answerable(&without, prompt("/permissions", PromptMode::Send)).unwrap(),
+        prompt("/permissions", PromptMode::Send)
+    );
+    // A photo goes only with a message.
+    let with_photo = Command::Prompt {
+        text: "/review".into(),
+        attachments: vec![chat::Attachment::file("shot.png")],
+        mode: PromptMode::Send,
+    };
+    assert_eq!(
+        refusal(&snapshot, with_photo).message,
+        "Send a photo with a message, not a command."
+    );
+    // Sent outright mid-turn, a command would only be refused on arrival.
+    assert_eq!(
+        refusal(&capable(), prompt("/review", PromptMode::Send)).code,
+        api::ErrorCode::NotAllowed
+    );
+}
+
+#[test]
+fn every_new_op_is_known_so_an_unparseable_one_reads_as_malformed() {
+    for op in [
+        "conversation.remove_queued",
+        "conversation.send_queued_now",
+        "conversation.set_model",
+        "conversation.set_permission_mode",
+        "conversation.set_fast_mode",
+        "conversation.compact",
+    ] {
+        let line = format!(r#"{{"type":"request","id":3,"op":"{op}","params":{{}}}}"#);
+        let (id, error) = parse_request(line.as_bytes()).unwrap_err();
+        assert_eq!(id, Some(3));
+        assert_eq!(error.code, api::ErrorCode::BadRequest, "{op}");
     }
 }

@@ -1,5 +1,6 @@
 package dev.cagents.mobile.client
 
+import dev.cagents.mobile.protocol.Catalog
 import dev.cagents.mobile.protocol.ConversationState
 import dev.cagents.mobile.protocol.ConversationUpdate
 import dev.cagents.mobile.protocol.Item
@@ -26,6 +27,8 @@ data class Conversation(
      * Its requests can't be answered on what it shows.
      */
     val stale: Boolean = false,
+    /** The last catalog the watch sent; a reset without one means a computer that sends none. */
+    val catalog: Catalog = Catalog(),
 ) {
     /** The result of applying an update: the next conversation, and whether it fell out of step. */
     data class Applied(val conversation: Conversation, val desynced: Boolean)
@@ -72,6 +75,7 @@ data class Conversation(
                 ended = null,
                 readCheckpoint = if (update.reset) update.readCheckpoint else readCheckpoint,
                 stale = stale && !update.reset,
+                catalog = update.catalog ?: if (update.reset) Catalog() else catalog,
             ),
             desynced = false,
         )
@@ -97,7 +101,7 @@ data class Conversation(
             next[at] = appended(next[at], append) ?: return Applied(this, desynced = true)
         }
         return Applied(
-            copy(state = update.state, items = next, loaded = true, ended = null),
+            copy(state = update.state, items = next, loaded = true, ended = null, catalog = update.catalog ?: catalog),
             desynced = false,
         )
     }

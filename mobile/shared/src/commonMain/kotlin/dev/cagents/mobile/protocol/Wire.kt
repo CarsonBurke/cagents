@@ -186,6 +186,40 @@ sealed class Call(val op: String) {
     }
     data class LoadEarlier(override val session: String) : OnSession("conversation.load_earlier")
     data class Interrupt(override val session: String) : OnSession("conversation.interrupt")
+    data class SendQueuedNow(override val session: String) : OnSession("conversation.send_queued_now")
+    data class Compact(override val session: String) : OnSession("conversation.compact")
+
+    data class RemoveQueued(override val session: String, val id: String) : OnSession("conversation.remove_queued") {
+        override fun params() = buildJsonObject {
+            put("session", session)
+            put("id", id)
+        }
+    }
+
+    data class SetModel(override val session: String, val model: String, val reasoning: String? = null) :
+        OnSession("conversation.set_model") {
+        override fun params() = buildJsonObject {
+            put("session", session)
+            put("model", model)
+            reasoning?.let { put("reasoning", it) }
+        }
+    }
+
+    data class SetPermissionMode(override val session: String, val mode: String) :
+        OnSession("conversation.set_permission_mode") {
+        override fun params() = buildJsonObject {
+            put("session", session)
+            put("mode", mode)
+        }
+    }
+
+    data class SetFastMode(override val session: String, val enabled: Boolean) :
+        OnSession("conversation.set_fast_mode") {
+        override fun params() = buildJsonObject {
+            put("session", session)
+            put("enabled", enabled)
+        }
+    }
 
     data class ReadDetail(
         override val session: String,
