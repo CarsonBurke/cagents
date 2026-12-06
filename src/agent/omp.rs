@@ -107,8 +107,8 @@ pub(super) fn state_root(launch: &LaunchRecipe, home: &Path) -> Option<PathBuf> 
     storage_root(launch, home, "XDG_STATE_HOME")
 }
 
-fn storage_root(launch: &LaunchRecipe, home: &Path, category: &str) -> Option<PathBuf> {
-    let profile = launch
+fn storage_profile(launch: &LaunchRecipe) -> Option<&str> {
+    launch
         .arguments
         .iter()
         .enumerate()
@@ -127,7 +127,44 @@ fn storage_root(launch: &LaunchRecipe, home: &Path, category: &str) -> Option<Pa
                 .map(String::as_str)
         })
         .map(str::trim)
-        .filter(|profile| !profile.is_empty() && *profile != "default");
+        .filter(|profile| !profile.is_empty() && *profile != "default")
+}
+
+/// Identify the launch settings that select Oh My Pi storage. A caller
+/// viewing a Device must keep these inputs without checking local paths.
+pub(crate) fn prompt_namespace(launch: &LaunchRecipe) -> Option<[u8; 32]> {
+    let explicit = |name: &str| {
+        launch
+            .environment
+            .get(name)
+            .filter(|_| !launch.unset_environment.contains(name))
+    };
+    let home = explicit("HOME").filter(|home| !home.is_empty())?;
+    let profile = storage_profile(launch);
+    if profile
+        .is_some_and(|profile| profile == "." || profile == ".." || profile.contains(['/', '\\']))
+    {
+        return None;
+    }
+    let settings = [
+        Some(home.as_str()),
+        profile,
+        explicit("OMP_PROFILE").map(String::as_str),
+        explicit("PI_PROFILE").map(String::as_str),
+        explicit("PI_CONFIG_DIR").map(String::as_str),
+        explicit("PI_CODING_AGENT_DIR").map(String::as_str),
+        explicit("XDG_DATA_HOME").map(String::as_str),
+        explicit("XDG_CONFIG_HOME").map(String::as_str),
+        explicit("XDG_STATE_HOME").map(String::as_str),
+    ];
+    let encoded = serde_json::to_vec(&settings).expect("storage settings contain only strings");
+    let mut hasher = blake3::Hasher::new_derive_key("cagents Oh My Pi recovered prompt storage v1");
+    hasher.update(&encoded);
+    Some(*hasher.finalize().as_bytes())
+}
+
+fn storage_root(launch: &LaunchRecipe, home: &Path, category: &str) -> Option<PathBuf> {
+    let profile = storage_profile(launch);
     let config = home.join(
         launch
             .environment

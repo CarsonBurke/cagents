@@ -6004,6 +6004,7 @@ impl Cagents {
                         let inserting = matches!(&pane.kind, CardKind::Chat(canonical) if !canonical.is_unstarted())
                             && self.chat_draft_inserting(pane.id);
                         if !same_session && !inserting {
+                            self.checkpoint_card_recovered_prompts(pane.id);
                             // A held title belongs to the replaced session.
                             self.reported_title_save.cards.remove(&pane.id);
                             self.forget_peer_started(pane.id);

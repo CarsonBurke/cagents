@@ -151,6 +151,7 @@ impl Cagents {
     /// its runtime is dropped, less what the reader confirmed this close
     /// discards.
     pub(in crate::app) fn keep_unsent_on_close(&mut self, card: CardId) -> bool {
+        self.checkpoint_card_recovered_prompts(card);
         let session = match self.card_state(card).map(|state| &state.kind) {
             Some(CardKind::Chat(session)) => session.id,
             Some(CardKind::Terminal(terminal)) => {

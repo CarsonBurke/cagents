@@ -3,20 +3,39 @@ use std::{collections::BTreeMap, sync::Arc};
 use cagents::{
     agent::Provider,
     chat::{self, Attachment, ItemContent},
+    model::{RecoveredChatPromptScope, RecoveredChatPrompts},
 };
+
+pub use cagents::model::RecoveredChatPrompt as Prompt;
 
 /// Sent prompts, recoverable submissions, and the draft set aside during recall.
 pub struct History<Editor> {
     entries: Vec<Prompt>,
-    recoverable: BTreeMap<Option<String>, Vec<Prompt>>,
-    recovery_thread: Option<String>,
+    recoverable: BTreeMap<RecoverySource, Vec<Prompt>>,
+    checkpointed: BTreeMap<RecoveredChatPromptScope, Vec<Prompt>>,
+    recovery_source: RecoverySource,
     browse: Option<Browse<Editor>>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Prompt {
-    pub text: String,
-    pub attachments: Vec<Attachment>,
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RecoverySource {
+    Named(RecoveredChatPromptScope),
+    Unscoped(Option<String>),
+}
+
+impl RecoverySource {
+    fn thread(&self) -> Option<&str> {
+        match self {
+            Self::Named(scope) => Some(scope.thread()),
+            Self::Unscoped(thread) => thread.as_deref(),
+        }
+    }
+}
+
+pub struct RecoveryChange {
+    pub scope: RecoveredChatPromptScope,
+    pub before: Vec<Prompt>,
+    pub after: Vec<Prompt>,
 }
 
 /// The app supplies the editor and its undo state as one owned value.
@@ -44,7 +63,8 @@ impl<Editor> Default for History<Editor> {
         Self {
             entries: Vec::new(),
             recoverable: BTreeMap::new(),
-            recovery_thread: None,
+            checkpointed: BTreeMap::new(),
+            recovery_source: RecoverySource::Unscoped(None),
             browse: None,
         }
     }
@@ -86,7 +106,7 @@ impl<Editor> History<Editor> {
     pub fn remember(&mut self, text: String, attachments: Vec<Attachment>) {
         let prompt = Prompt { text, attachments };
         if !self.is_browsing()
-            && let Some(recoverable) = self.recoverable.get_mut(&self.recovery_thread)
+            && let Some(recoverable) = self.recoverable.get_mut(&self.recovery_source)
         {
             recoverable.retain(|recovered| recovered != &prompt);
         }
@@ -103,17 +123,17 @@ impl<Editor> History<Editor> {
     /// Keeps an unsent submission separate from both the live draft and the
     /// accepted prompts that a transcript refresh can reconstruct.
     pub fn remember_recoverable(&mut self, text: String, attachments: Vec<Attachment>) {
-        self.remember_recoverable_for(self.recovery_thread.clone(), text, attachments);
+        self.remember_recoverable_for(self.recovery_source.clone(), text, attachments);
     }
 
     pub fn remember_recoverable_for(
         &mut self,
-        thread: Option<String>,
+        source: RecoverySource,
         text: String,
         attachments: Vec<Attachment>,
     ) -> usize {
         let prompt = Prompt { text, attachments };
-        let recoverable = self.recoverable.entry(thread).or_default();
+        let recoverable = self.recoverable.entry(source).or_default();
         if let Some(index) = recoverable.iter().position(|held| *held == prompt) {
             return index;
         }
@@ -125,7 +145,7 @@ impl<Editor> History<Editor> {
     /// Displays the declined submission while keeping its conversation scope.
     pub fn show_recoverable(&mut self, prompt: Prompt, draft: Draft<Editor>) {
         let index = self.remember_recoverable_for(
-            self.recovery_thread.clone(),
+            self.recovery_source.clone(),
             prompt.text,
             prompt.attachments,
         );
@@ -135,27 +155,58 @@ impl<Editor> History<Editor> {
         });
     }
 
-    pub fn recovery_thread(&self) -> Option<&str> {
-        self.recovery_thread.as_deref()
+    pub fn recovery_source(&self) -> &RecoverySource {
+        &self.recovery_source
     }
 
-    pub fn set_recovery_thread(&mut self, thread: &str) {
-        if self.recovery_thread() == Some(thread) {
+    pub fn set_recovery_source(&mut self, source: RecoverySource) {
+        if self.recovery_source == source {
             return;
         }
-        let thread = Some(thread.to_owned());
-        if self.recovery_thread.is_none()
-            && let Some(unnamed) = self.recoverable.remove(&None)
+        if self.recovery_source.thread().is_none()
+            && source.thread().is_some()
+            && let Some(unnamed) = self.recoverable.remove(&self.recovery_source)
         {
-            let named = self.recoverable.entry(thread.clone()).or_default();
+            let named = self.recoverable.entry(source.clone()).or_default();
             drop(named.splice(..0, unnamed));
         }
-        self.recovery_thread = thread;
+        self.recovery_source = source;
+    }
+
+    pub fn restore_recoverable(&mut self, saved: &RecoveredChatPrompts) {
+        let key = RecoverySource::Named(saved.owner.clone());
+        if let std::collections::btree_map::Entry::Vacant(entry) = self.recoverable.entry(key) {
+            entry.insert(saved.prompts.clone());
+            self.checkpointed
+                .insert(saved.owner.clone(), saved.prompts.clone());
+        }
+    }
+
+    /// Report only work this history edited. Another runtime that loaded the
+    /// same thread can keep additional prompts in the window's checkpoint.
+    pub fn take_recovery_changes(&mut self) -> Vec<RecoveryChange> {
+        let mut changes = Vec::new();
+        for (source, prompts) in &self.recoverable {
+            let RecoverySource::Named(scope) = source else {
+                continue;
+            };
+            let previous = self.checkpointed.get(scope).map_or(&[][..], Vec::as_slice);
+            if previous == prompts.as_slice() {
+                continue;
+            }
+            changes.push(RecoveryChange {
+                scope: scope.clone(),
+                before: previous.to_vec(),
+                after: prompts.clone(),
+            });
+            self.checkpointed.insert(scope.clone(), prompts.clone());
+        }
+        changes
     }
 
     fn current_recoverable(&self) -> &[Prompt] {
         self.recoverable
-            .get(&self.recovery_thread)
+            .get(&self.recovery_source)
             .map_or(&[], Vec::as_slice)
     }
 
@@ -175,7 +226,7 @@ impl<Editor> History<Editor> {
         };
         if let Some(prompt) = self
             .recoverable
-            .get_mut(&self.recovery_thread)
+            .get_mut(&self.recovery_source)
             .and_then(|prompts| prompts.get_mut(index))
         {
             *prompt = Prompt { text, attachments };
@@ -189,7 +240,7 @@ impl<Editor> History<Editor> {
         if let Some(recovered) = index.checked_sub(self.entries.len()) {
             // The newly submitted prompt owns the recovered entry, including
             // any edits. Its files have no claim on the parked draft's files.
-            if let Some(prompts) = self.recoverable.get_mut(&self.recovery_thread) {
+            if let Some(prompts) = self.recoverable.get_mut(&self.recovery_source) {
                 prompts.remove(recovered);
             }
             return Some(draft);

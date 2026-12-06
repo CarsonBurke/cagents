@@ -27,6 +27,7 @@ pub mod muse;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub use muse::offers_model as muse_offers_model;
 mod omp;
+pub(crate) use omp::prompt_namespace as omp_prompt_namespace;
 
 #[cfg(feature = "host")]
 pub mod observe;

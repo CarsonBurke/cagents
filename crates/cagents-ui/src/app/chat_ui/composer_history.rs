@@ -1,5 +1,6 @@
 use super::*;
-use cagents_ui_composer::history::{Draft, History, Prompt, Step};
+use crate::model::{RecoveredChatPromptScope, RecoveredChatPrompts};
+use cagents_ui_composer::history::{Draft, History, Prompt, RecoveryChange, RecoverySource, Step};
 
 pub(super) type PromptHistory = History<EditorDraft>;
 
@@ -56,6 +57,45 @@ impl Runtime {
             self.history
                 .update_recalled_submission(self.composer.text(), self.attachments.clone());
         }
+    }
+
+    pub(super) fn recovery_source(session: &chat::Session, thread: Option<&str>) -> RecoverySource {
+        thread
+            .and_then(|thread| RecoveredChatPromptScope::for_thread(session, thread))
+            .map_or_else(
+                || RecoverySource::Unscoped(thread.map(str::to_owned)),
+                RecoverySource::Named,
+            )
+    }
+
+    pub(super) fn select_recovery_source(&mut self, source: RecoverySource) {
+        if self.history.recovery_source() != &source && self.history.recalling_recoverable() {
+            self.restore_unsent_after_recall();
+        }
+        self.history.set_recovery_source(source);
+    }
+
+    pub(super) fn load_recovered_prompts(&mut self, saved: &[RecoveredChatPrompts]) {
+        if self.session.launch.provider != Provider::Omp || self.session.is_unstarted() {
+            return;
+        }
+        for saved in saved
+            .iter()
+            .filter(|saved| saved.owner.belongs_to(&self.session))
+        {
+            self.history.restore_recoverable(saved);
+        }
+        self.select_recovery_source(Self::recovery_source(
+            &self.session,
+            self.session.launch.session_id.as_deref(),
+        ));
+    }
+
+    fn recovery_changes(&mut self) -> Vec<RecoveryChange> {
+        if self.session.launch.provider == Provider::Omp {
+            self.keep_recalled_submission();
+        }
+        self.history.take_recovery_changes()
     }
 
     pub(super) fn show_refused_prompt(&mut self, text: String, attachments: Vec<Attachment>) {
@@ -138,6 +178,71 @@ impl Runtime {
         self.history
             .draft()
             .map_or(&self.attachments, |draft| &draft.attachments)
+    }
+}
+
+impl Cagents {
+    pub(super) fn checkpoint_recovered_prompts(&mut self) {
+        let active = self.cards.values_mut().filter_map(|card| match card {
+            CardRuntime::Chat(runtime) => Some(runtime.as_mut()),
+            _ => None,
+        });
+        let parked = self.chat_ui.parked.values_mut().map(Box::as_mut);
+        let changes = active
+            .chain(parked)
+            .flat_map(Runtime::recovery_changes)
+            .collect::<Vec<_>>();
+        self.apply_recovered_prompt_changes(changes);
+    }
+
+    pub(in crate::app) fn checkpoint_card_recovered_prompts(&mut self, card: CardId) -> bool {
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) else {
+            return false;
+        };
+        let changes = runtime.recovery_changes();
+        let changed = !changes.is_empty();
+        self.apply_recovered_prompt_changes(changes);
+        changed
+    }
+
+    fn apply_recovered_prompt_changes(&mut self, changes: Vec<RecoveryChange>) {
+        if changes.is_empty() {
+            return;
+        }
+        let saved = &mut Arc::make_mut(&mut self.durable).recovered_chat_prompts;
+        for RecoveryChange {
+            scope,
+            before,
+            after,
+        } in changes
+        {
+            if let Some(record) = saved.iter_mut().find(|record| record.owner == scope) {
+                if record.prompts == before {
+                    record.prompts = after;
+                    continue;
+                }
+                record
+                    .prompts
+                    .retain(|prompt| !before.contains(prompt) || after.contains(prompt));
+                for prompt in after {
+                    if !before.contains(&prompt) && !record.prompts.contains(&prompt) {
+                        record.prompts.push(prompt);
+                    }
+                }
+            } else {
+                let prompts = after
+                    .into_iter()
+                    .filter(|prompt| !before.contains(prompt))
+                    .collect::<Vec<_>>();
+                if !prompts.is_empty() {
+                    saved.push(RecoveredChatPrompts {
+                        owner: scope,
+                        prompts,
+                    });
+                }
+            }
+        }
+        saved.retain(|record| !record.prompts.is_empty());
     }
 }
 
