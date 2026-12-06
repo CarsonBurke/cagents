@@ -151,6 +151,49 @@ async fn sidebar_navigation_and_camera_checkpoint_without_saving_settings() {
 }
 
 #[test]
+fn orderly_close_saves_pending_navigation_when_settings_cannot_be_read() {
+    let directory = tempfile::tempdir().unwrap();
+    let settings_file = directory.path().join("settings.toml");
+    let unreadable = b"[unclosed";
+    std::fs::write(&settings_file, unreadable).unwrap();
+    let database = directory.path().join("window.sqlite3");
+    let boot = crate::model::BootId::new("window-view-close");
+    let (session, _) = SessionRuntime::open(database.clone(), boot.clone()).unwrap();
+    let store = session.operation_store();
+    let mut app = context_inspector_test_app(true);
+    app.session = Some(session);
+    app.settings_path = Some(settings_file.clone());
+    app.settings_write_blocked = true;
+    let window = window::Id::unique();
+    app.core.set_main_window_id(Some(window));
+
+    let project = ProjectId::new();
+    drop(app.update(Message::Sidebar(SidebarAction::ToggleProject(project))));
+    drop(app.update(Message::Sidebar(SidebarAction::ToggleControls)));
+    drop(app.update(Message::Sidebar(SidebarAction::SearchChanged(
+        "query before close".into(),
+    ))));
+    assert_eq!(
+        serde_json::to_value(app.sidebar_state.saved_view()).unwrap()["query"],
+        "query before close"
+    );
+    assert!(app.window_view_save_pending);
+    assert!(store.load_window_view().unwrap().is_none());
+
+    drop(app.update(Message::WindowCloseRequested(window)));
+    assert!(app.exit.is_some());
+    drop(app);
+
+    let (reopened, _) = SessionRuntime::open(database, boot).unwrap();
+    let saved = reopened.operation_store().load_window_view().unwrap().unwrap();
+    let view = serde_json::from_str::<WindowView>(&saved).unwrap();
+    let sidebar = serde_json::to_value(view.sidebar).unwrap();
+    assert_eq!(sidebar["query"], "query before close");
+    assert_eq!(sidebar["collapsed_projects"], serde_json::json!([project]));
+    assert_eq!(std::fs::read(settings_file).unwrap(), unreadable);
+}
+
+#[test]
 fn a_window_view_restores_the_file_filter_only_for_its_saved_checkout() {
     let directory = tempfile::tempdir().unwrap();
     let projects = ["first", "second"].map(|name| {
