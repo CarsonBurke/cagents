@@ -19093,6 +19093,23 @@
               ]
             ]
           }
+        ],
+        [
+          "RetireUnnamedChannel",
+          {
+            "Struct": [
+              [
+                "home",
+                {
+                  "Container": "cagents::workspace_model::ChannelIncarnation"
+                }
+              ],
+              [
+                "expected_view_revision",
+                "U64"
+              ]
+            ]
+          }
         ]
       ]
     },

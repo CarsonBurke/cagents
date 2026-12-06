@@ -5247,9 +5247,7 @@ fn presentation_projection_rejects_ahead_structure_aliases_metadata_and_transfer
         Err("pane source or runtime is unsettled")
     );
     app.cards.insert(pane.id, retained_failure);
-    app.shared_views
-        .requested_transfers
-        .insert(uuid::Uuid::new_v4(), pane.id);
+    app.mark_pane_moving(pane.id);
     assert_eq!(
         app.presentation_projection_ready(&before, &after, None),
         Err("workspace lifecycle is unsettled")
@@ -11345,13 +11343,30 @@ fn publish_home_channel(app: &mut Cagents, id: ChannelId, title: &str) {
             ordinal: 9,
             checkout: None,
         });
-    if let Some(channel) = Arc::make_mut(&mut app.durable)
-        .channels
-        .iter_mut()
-        .find(|channel| channel.id == id)
-    {
-        channel.ordinal = 9;
-        channel.shared = true;
+    let project_id = app
+        .sidebar_model
+        .projects
+        .iter()
+        .find(|project| project.repository == Path::new("/home-project/.git"))
+        .unwrap()
+        .id;
+    let channels = &mut Arc::make_mut(&mut app.durable).channels;
+    match channels.iter_mut().find(|channel| channel.id == id) {
+        Some(channel) => {
+            channel.ordinal = 9;
+            channel.shared = true;
+        }
+        None => channels.push(crate::model::ProjectChannel {
+            id,
+            project_id,
+            title: title.into(),
+            title_source: crate::model::ChannelTitleSource::Prompt,
+            ordinal: 9,
+            shared: true,
+            cards: vec![],
+            focused: None,
+            checkout: None,
+        }),
     }
     app.workspace_model.views.push(View::empty(id));
 }
@@ -11454,7 +11469,111 @@ fn a_channel_made_to_move_a_pane_back_retires_when_the_pane_went_elsewhere() {
     );
     assert!(
         edits.iter().any(|edit| matches!(edit,
-            ModelEdit::RetireEmptyChannel { home, .. } if home.channel == made)),
+            ModelEdit::RetireUnnamedChannel { home, .. } if home.channel == made)),
         "{edits:?}"
     );
+}
+
+#[test]
+fn a_refused_move_back_retires_only_its_new_destination() {
+    let (mut app, pane, home, rx) = move_back_fixture("/home-project");
+    drop(app.move_pane_back(pane.id, home));
+    let (made, _) = requested_channel(&rx).unwrap();
+    publish_home_channel(&mut app, made, &pane.title);
+    drop(app.reconcile_shared_views());
+    let (scope, operation) = std::iter::from_fn(|| rx.try_recv().ok())
+        .find_map(|edit| match edit {
+            ModelEdit::ChangeView {
+                scope,
+                operation,
+                change:
+                    Change::Transfer {
+                        id,
+                        destination: Scope::Channel(to),
+                        ..
+                    },
+                ..
+            } if id == pane.id && to == made => Some((scope, operation)),
+            _ => None,
+        })
+        .expect("the move requested the new channel");
+    drop(app.apply_workspace_model_update(ModelUpdate::ViewRefused {
+        scope: scope.clone(),
+        operation,
+        error: "fixture rejected move".into(),
+    }));
+    assert!(std::iter::from_fn(|| rx.try_recv().ok()).any(|edit| {
+        matches!(edit, ModelEdit::RetireUnnamedChannel { home, .. } if home.channel == made)
+    }));
+    assert!(!app.pane_transfer_pending(pane.id));
+    assert_eq!(
+        app.pane_transfer_source(pane.id)
+            .map(|(view, _)| &view.scope),
+        Some(&scope)
+    );
+}
+
+#[test]
+fn a_refused_move_back_creation_can_be_retried_without_a_local_channel() {
+    let (mut app, pane, home, rx) = move_back_fixture("/home-project");
+    drop(app.move_pane_back(pane.id, home));
+    let (first, _) = requested_channel(&rx).unwrap();
+    assert_eq!(app.pane_move_back_project(pane.id), None);
+    assert!(
+        app.durable
+            .channels
+            .iter()
+            .all(|channel| channel.id != first)
+    );
+
+    drop(
+        app.apply_workspace_model_update(ModelUpdate::ChannelCreationRefused {
+            channel: first,
+            error: "fixture refused the new channel".into(),
+        }),
+    );
+    assert_eq!(app.pane_move_back_project(pane.id), Some(home));
+    drop(app.move_pane_back(pane.id, home));
+    let (retry, _) = requested_channel(&rx).unwrap();
+    assert_ne!(retry, first);
+
+    // A delayed refusal for the old intent cannot cancel this new request.
+    drop(
+        app.apply_workspace_model_update(ModelUpdate::ChannelCreationRefused {
+            channel: first,
+            error: "delayed refusal".into(),
+        }),
+    );
+    assert_eq!(app.pane_move_back_project(pane.id), None);
+    publish_home_channel(&mut app, retry, &pane.title);
+    drop(app.reconcile_shared_views());
+    assert_eq!(transfers_to(&rx, pane.id, retry), 1);
+}
+
+#[test]
+fn a_removed_move_back_destination_releases_the_wait_after_creation() {
+    let (mut app, pane, home, rx) = move_back_fixture("/home-project");
+    drop(app.move_pane_back(pane.id, home));
+    let (made, _) = requested_channel(&rx).unwrap();
+    app.set_workspace_reopening(Some(WorkspaceReopening::Unverified));
+    publish_home_channel(&mut app, made, &pane.title);
+    drop(app.reconcile_shared_views());
+    assert!(
+        app.shared_views.moves_awaiting_channel[0]
+            .published
+            .is_some()
+    );
+    assert_eq!(transfers_to(&rx, pane.id, made), 0);
+
+    let mut model = (*app.workspace_model).clone();
+    model.sequence += 1;
+    model.channels.retain(|channel| channel.id != made);
+    model
+        .views
+        .retain(|view| view.scope != Scope::Channel(made));
+    drop(app.apply_workspace_model_update(ModelUpdate::Read(model)));
+    app.set_workspace_reopening(None);
+    drop(app.reconcile_shared_views());
+    assert!(app.shared_views.moves_awaiting_channel.is_empty());
+    assert_eq!(app.pane_move_back_project(pane.id), Some(home));
 }

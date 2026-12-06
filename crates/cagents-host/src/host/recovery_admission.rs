@@ -244,7 +244,8 @@ fn model_access(edit: &ModelEdit) -> Access<'static> {
         | ModelEdit::SuggestConversationTitle { .. }
         | ModelEdit::RetiredChannelWorkChanged
         // Only a channel whose view holds no pane.
-        | ModelEdit::RetireEmptyChannel { .. } => Access::Open,
+        | ModelEdit::RetireEmptyChannel { .. }
+        | ModelEdit::RetireUnnamedChannel { .. } => Access::Open,
         ModelEdit::CloseProject { .. }
         | ModelEdit::CloseConfirmedProject { .. }
         | ModelEdit::DeleteChannel { .. }

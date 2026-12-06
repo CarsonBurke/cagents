@@ -661,7 +661,9 @@ impl WorkspaceModel {
             }
             // Retirement requires canonical pane evidence, so an optimistic
             // client cannot infer whether it was accepted.
-            ModelEdit::RetireEmptyChannel { .. } | ModelEdit::RetiredChannelWorkChanged => {}
+            ModelEdit::RetireEmptyChannel { .. }
+            | ModelEdit::RetireUnnamedChannel { .. }
+            | ModelEdit::RetiredChannelWorkChanged => {}
             ModelEdit::DeleteChannel { id } => {
                 self.channels.retain(|channel| channel.id != *id);
             }
@@ -787,6 +789,11 @@ pub enum ModelEdit {
     /// how a window carries over an order it arranged before the order was
     /// shared, without overwriting one another window has arranged since.
     SeedProjectOrder { order: Vec<PathBuf> },
+    /// Retires an empty destination only while it has no user-given name.
+    RetireUnnamedChannel {
+        home: ChannelIncarnation,
+        expected_view_revision: u64,
+    },
 }
 
 impl ModelEdit {
@@ -903,7 +910,8 @@ impl ModelEdit {
             | Self::DeleteChannel { .. }
             | Self::AgentsChanged
             | Self::RetiredChannelWorkChanged
-            | Self::RetireEmptyChannel { .. }) => edit,
+            | Self::RetireEmptyChannel { .. }
+            | Self::RetireUnnamedChannel { .. }) => edit,
         })
     }
 
@@ -918,6 +926,13 @@ impl ModelEdit {
                     repository: repository.clone(),
                 })
             }
+            Self::RetireUnnamedChannel {
+                home,
+                expected_view_revision,
+            } => std::borrow::Cow::Owned(Self::RetireEmptyChannel {
+                home: *home,
+                expected_view_revision: *expected_view_revision,
+            }),
             edit => std::borrow::Cow::Borrowed(edit),
         }
     }
@@ -1682,6 +1697,13 @@ mod tests {
                     expected_view_revision: u64::MAX,
                 },
                 14,
+            ),
+            (
+                ModelEdit::RetireUnnamedChannel {
+                    home,
+                    expected_view_revision: u64::MAX,
+                },
+                18,
             ),
         ] {
             let canonical = edit.clone().canonicalized().unwrap();

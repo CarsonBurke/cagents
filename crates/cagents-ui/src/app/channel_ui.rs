@@ -437,6 +437,8 @@ pub(super) enum Retirement {
     /// It was found empty: when the person left it, or by the startup
     /// sweep. Nothing they did closed it, so a name they gave keeps it.
     Unattended,
+    /// The window made the channel for a move that did not complete.
+    FailedMove,
 }
 
 /// This window's changes to one channel's name that the registry has not
@@ -1123,31 +1125,7 @@ impl Cagents {
         if self.refuse_workspace_write() {
             return None;
         }
-        let project = self
-            .sidebar_model
-            .projects
-            .iter()
-            .find(|project| project.id == project_id)?;
-        if self.project_ui.removing.contains_key(&project.repository)
-            || self.project_ui.closed.contains(&project.repository)
-        {
-            self.status = Some(TransientNotice::warning("That project is being removed."));
-            return None;
-        }
-        // Its new panes start in this directory, so it must not be removed
-        // while the channel is being made.
-        let directory = match &checkout {
-            Some(checkout) if super::worktree_ui::worktree_directory_available(checkout) => {
-                checkout.clone()
-            }
-            _ => super::worktree_ui::project_main_checkout(project),
-        };
-        if let Err(error) = self.worktree_protections.protect_next(&directory) {
-            self.status = Some(TransientNotice::warning(format!(
-                "Cannot open this worktree yet: {error}"
-            )));
-            return None;
-        }
+        self.protect_channel_creation(project_id, checkout.as_deref())?;
         let id = ChannelId::new();
         // The registry assigns the real rank and this window learns it from
         // the answer to the publish below. Until then it takes one more than
@@ -1174,6 +1152,39 @@ impl Cagents {
         self.publish_channel_creation(id, project_id);
         self.sidebar_state.reveal_project(project_id);
         Some(id)
+    }
+
+    pub(super) fn protect_channel_creation(
+        &mut self,
+        project_id: ProjectId,
+        checkout: Option<&Path>,
+    ) -> Option<()> {
+        let project = self
+            .sidebar_model
+            .projects
+            .iter()
+            .find(|project| project.id == project_id)?;
+        if self.project_ui.removing.contains_key(&project.repository)
+            || self.project_ui.closed.contains(&project.repository)
+        {
+            self.status = Some(TransientNotice::warning("That project is being removed."));
+            return None;
+        }
+        // Its new panes start in this directory, so it must not be removed
+        // while the channel is being made.
+        let directory = match checkout {
+            Some(checkout) if super::worktree_ui::worktree_directory_available(checkout) => {
+                checkout.to_path_buf()
+            }
+            _ => super::worktree_ui::project_main_checkout(project),
+        };
+        if let Err(error) = self.worktree_protections.protect_next(&directory) {
+            self.status = Some(TransientNotice::warning(format!(
+                "Cannot open this worktree yet: {error}"
+            )));
+            return None;
+        }
+        Some(())
     }
 
     /// Where `card` was when it closed, when this window can tell: the scope
@@ -1726,6 +1737,36 @@ impl Cagents {
         }
     }
 
+    /// A failed move can leave a channel whose empty view is still being
+    /// seeded. Capture its incarnation now and retire it once the view settles.
+    pub(super) fn retire_failed_move_channel(
+        &mut self,
+        home: crate::workspace_model::ChannelIncarnation,
+    ) {
+        let channel = home.channel;
+        if self.workspace_model.identity == home.registry
+            && self
+                .workspace_model
+                .channel(channel)
+                .is_some_and(|row| row.ordinal == home.creation_ordinal)
+            && self.durable.active_channel != Some(channel)
+            && !self.channel_is_named(channel)
+            && !self.channel_ui.is_deleting(channel)
+            && !self.channel_retiring(channel)
+            && !self.channel_ui.reopening.contains_key(&channel)
+            && !self.channel_has_open_card(channel)
+            && self
+                .workspace_model
+                .views
+                .iter()
+                .find(|view| view.scope == crate::workspace_model::views::Scope::Channel(channel))
+                .is_none_or(|view| view.panes.is_empty())
+        {
+            self.capture_retire_candidates(&[channel], Retirement::FailedMove);
+            self.retire_settled_empty_channels();
+        }
+    }
+
     /// Asks once, after this window's restore settled and it joined the
     /// registry, to retire every unnamed channel it is not showing that holds
     /// nothing. Startup, including the relaunch an update makes, is when
@@ -1934,8 +1975,10 @@ impl Cagents {
                 .retire_candidates
                 .entry(home)
                 .or_insert(retirement);
-            if retirement == Retirement::Closed {
-                *candidate = Retirement::Closed;
+            if retirement == Retirement::Closed
+                || (retirement == Retirement::FailedMove && *candidate == Retirement::Unattended)
+            {
+                *candidate = retirement;
             }
         }
     }
@@ -1981,15 +2024,24 @@ impl Cagents {
             // A name given since it was found empty keeps it too.
             if self.channel_holds_unpublished_work(channel)
                 || self.channel_awaits_session(channel, view)
-                || (retirement == Retirement::Unattended && self.channel_is_named(channel))
+                || (retirement != Retirement::Closed
+                    && (self.channel_is_named(channel)
+                        || self.durable.active_channel == Some(channel)))
             {
                 self.channel_ui.retire_candidates.remove(&captured);
                 continue;
             }
             let revision = view.revision;
-            let edit = ModelEdit::RetireEmptyChannel {
-                home: captured,
-                expected_view_revision: revision,
+            let edit = if retirement == Retirement::FailedMove {
+                ModelEdit::RetireUnnamedChannel {
+                    home: captured,
+                    expected_view_revision: revision,
+                }
+            } else {
+                ModelEdit::RetireEmptyChannel {
+                    home: captured,
+                    expected_view_revision: revision,
+                }
             };
             if self.publish_model_edit(edit) {
                 self.channel_ui.retire_candidates.remove(&captured);
