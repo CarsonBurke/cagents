@@ -64,7 +64,7 @@ pub(super) struct Entry {
 }
 
 impl Cagents {
-    /// `card`'s quick actions, in their fixed order, as compact icon buttons.
+    /// `card`'s quick actions, in their fixed order, as toolbar icon buttons.
     /// The same actions show in every state; one that cannot run now is
     /// disabled, with the reason in its tooltip, so the row never moves.
     pub(super) fn inspector_toolbar_actions(&self, card: CardId) -> Vec<Element<'_, Message>> {
@@ -82,8 +82,8 @@ impl Cagents {
                 if let Some(place) = place.as_ref().filter(|place| !place.path.is_empty()) {
                     tip = tip.note(place.label.clone()).note(place.path.clone());
                 }
+                // Toolbar controls, the size of the toggle that ends the row.
                 let button = crate::ui_controls::icon_button(entry.icon, tip)
-                    .compact()
                     .id(card_control_id(card, entry.kind.control()))
                     .focus_stop()
                     .on_press_maybe(

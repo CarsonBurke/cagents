@@ -2379,79 +2379,55 @@ mod tests {
         )
     }
 
-    /// The toggle ends whichever row leads the open inspector, centred on it
-    /// as that row's text is, and sized to that row's controls: a toolbar
-    /// control on the activity block, as tall as the pane header beside it,
-    /// and a section header's compact control on the first section's header
-    /// when the block is left out.
+    /// The toggle ends the open card's toolbar, in the card's top-right
+    /// corner at the card's padding, a toolbar control the size of the
+    /// quick actions beside it and level with them.
     #[test]
-    fn the_open_inspectors_toggle_is_centred_on_the_row_it_ends() {
+    fn the_open_inspectors_toggle_ends_its_toolbar() {
         let size = iced::Size::new(1400.0, 800.0);
-        for activity in [true, false] {
-            let mut app = super::super::tests::context_inspector_test_app(true);
-            app.settings.inspector_show_activity = activity;
-            let card = app.workspace.focused().unwrap();
-            drop(app.workspace.resize_viewport(size.width));
-            app.open_pane_inspector_now(card);
-            app.sync_pane_inspectors();
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().unwrap();
+        drop(app.workspace.resize_viewport(size.width));
+        app.open_pane_inspector_now(card);
+        app.sync_pane_inspectors();
+        assert_eq!(
+            app.pane_inspector_layout(card),
+            Some(InspectorLayout::Docked)
+        );
+        let toggle = toggle_bounds(&app, card, size);
+        let (panel, controls) = panel_and_controls(&app, card, size);
+        assert_eq!(
+            (toggle.width, toggle.height),
+            (design::PRIMARY_CONTROL_SIZE, design::PRIMARY_CONTROL_SIZE),
+            "the toggle is a toolbar control"
+        );
+        let card_top = panel.y + CARD_GAP;
+        let card_right = panel.x + panel.width - app.card_trailing_gap(card);
+        assert!(
+            (toggle.y - (card_top + CARD_PADDING)).abs() <= 0.5,
+            "at the card's top padding: {toggle:?} in {panel:?}"
+        );
+        assert!(
+            (card_right - CARD_PADDING - (toggle.x + toggle.width)).abs() <= 0.5,
+            "at the card's trailing padding: {toggle:?} in {panel:?}"
+        );
+        // The quick actions on its line are the same size and level with it.
+        let line: Vec<iced::Rectangle> = controls
+            .iter()
+            .filter(|(id, bounds)| {
+                id.as_ref() != Some(&app.pane_inspector_toggle_id(card))
+                    && bounds.x >= panel.x
+                    && bounds.y < toggle.y + toggle.height
+                    && toggle.y < bounds.y + bounds.height
+            })
+            .map(|(_, bounds)| *bounds)
+            .collect();
+        assert!(!line.is_empty(), "the toolbar holds the quick actions");
+        for other in line {
             assert_eq!(
-                app.pane_inspector_layout(card),
-                Some(InspectorLayout::Docked)
-            );
-            let toggle = toggle_bounds(&app, card, size);
-            let (panel, controls) = panel_and_controls(&app, card, size);
-            // The other controls on the toggle's line in the panel, widest
-            // first.
-            let mut line: Vec<iced::Rectangle> = controls
-                .iter()
-                .filter(|(id, bounds)| {
-                    id.as_ref() != Some(&app.pane_inspector_toggle_id(card))
-                        && bounds.x >= panel.x
-                        && bounds.y < toggle.y + toggle.height
-                        && toggle.y < bounds.y + bounds.height
-                })
-                .map(|(_, bounds)| *bounds)
-                .collect();
-            line.sort_by(|a, b| b.width.total_cmp(&a.width));
-            let row = if activity {
-                // A toolbar control on a row the pane header's height.
-                assert_eq!(
-                    (toggle.width, toggle.height),
-                    (design::PRIMARY_CONTROL_SIZE, design::PRIMARY_CONTROL_SIZE),
-                    "the toggle is a toolbar control on the activity row"
-                );
-                (panel.y, design::HEADER_CONTENT_HEIGHT)
-            } else {
-                // On a section header, it is the size of the header's own
-                // controls; the widest control on the line is the section's
-                // disclosure, which spans the header's row.
-                assert_eq!(
-                    (toggle.width, toggle.height),
-                    (design::COMPACT_CONTROL_SIZE, design::COMPACT_CONTROL_SIZE),
-                    "the toggle matches a section header's controls"
-                );
-                let (header, others) = line
-                    .split_first()
-                    .expect("the first section's header shares the toggle's line");
-                for other in others {
-                    assert_eq!(
-                        (other.width, other.height),
-                        (toggle.width, toggle.height),
-                        "{other:?} beside the toggle {toggle:?}"
-                    );
-                }
-                (header.y, header.height)
-            };
-            let row_centre = row.0 + row.1 / 2.0;
-            let toggle_centre = toggle.y + toggle.height / 2.0;
-            assert!(
-                (row_centre - toggle_centre).abs() <= 0.5,
-                "activity {activity}: the toggle {toggle:?} is centred on its row \
-                 ({row:?}, centre {row_centre})"
-            );
-            assert!(
-                panel.x + panel.width - (toggle.x + toggle.width) <= design::list::GUTTER + 0.5,
-                "activity {activity}: the toggle ends the row at the gutter: {toggle:?} in {panel:?}"
+                (other.y, other.height),
+                (toggle.y, toggle.height),
+                "{other:?} beside the toggle {toggle:?}"
             );
         }
     }
