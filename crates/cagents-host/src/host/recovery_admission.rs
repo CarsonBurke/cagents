@@ -338,6 +338,7 @@ fn device_access(operation: &DeviceOperation) -> Access<'static> {
         | O::ReadImage { .. }
         | O::ReadImageAsset { .. }
         | O::ImageAssetSizes(_)
+        | O::ImageStamps { .. }
         | O::StageImagePart(_)
         | O::StageFilePart(_)
         | O::ReadFilePart(_)

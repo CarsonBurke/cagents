@@ -9669,6 +9669,22 @@
         ]
       ]
     },
+    "cagents::device_service::FileStamp": {
+      "Struct": [
+        [
+          "len",
+          "U64"
+        ],
+        [
+          "modified",
+          {
+            "Option": {
+              "Container": "core::time::Duration"
+            }
+          }
+        ]
+      ]
+    },
     "cagents::device_service::GitOperation": {
       "Enum": [
         [
@@ -10230,6 +10246,23 @@
               "Container": "cagents::device_service::file_download::PartRequest"
             }
           }
+        ],
+        [
+          "ImageStamps",
+          {
+            "Struct": [
+              [
+                "root",
+                "Str"
+              ],
+              [
+                "paths",
+                {
+                  "Seq": "Str"
+                }
+              ]
+            ]
+          }
         ]
       ]
     },
@@ -10499,6 +10532,18 @@
           {
             "Newtype": {
               "Container": "cagents::device_service::file_download::Part"
+            }
+          }
+        ],
+        [
+          "ImageStamps",
+          {
+            "Newtype": {
+              "Seq": {
+                "Option": {
+                  "Container": "cagents::device_service::FileStamp"
+                }
+              }
             }
           }
         ]
@@ -20549,6 +20594,18 @@
               "Container": "cagents::terminal::ipc::ProtocolError"
             }
           }
+        ]
+      ]
+    },
+    "core::time::Duration": {
+      "Struct": [
+        [
+          "secs",
+          "U64"
+        ],
+        [
+          "nanos",
+          "U32"
         ]
       ]
     }
