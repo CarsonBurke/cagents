@@ -7,6 +7,8 @@ pub mod acp_levels;
 pub mod compose;
 #[cfg(any(test, feature = "ui", feature = "test-support"))]
 pub mod coordination;
+#[cfg(any(feature = "ui", feature = "host"))]
+pub mod draft_permission;
 pub mod failure;
 pub mod fresh;
 pub mod notification;

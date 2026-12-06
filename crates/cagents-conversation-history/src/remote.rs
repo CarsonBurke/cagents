@@ -217,6 +217,16 @@ pub fn advanced(
     Ok(answers)
 }
 
+/// The permission mode a draft of the device's `launch` starts in, read from
+/// the device's provider configuration as
+/// [`crate::chat::draft_permission::draft`] reads this computer's.
+pub fn draft_permission(launch: crate::chat::Launch) -> Result<Option<String>, String> {
+    match ask(&mut connect()?, &Request::DraftPermission { launch })? {
+        Reply::DraftPermission(mode) => Ok(mode),
+        _ => Err(unexpected()),
+    }
+}
+
 /// What a device's agent listed of its conversations, if it was asked to,
 /// which of them something holds, and the directories they ran in that are
 /// gone.
