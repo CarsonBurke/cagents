@@ -5386,6 +5386,7 @@ fn automatic_draft_routing_keeps_launch_choices_or_leaves_the_draft_unsent() {
         (Provider::Antigravity, "plan", true),
         (Provider::Claude, "plan", true),
         (Provider::Claude, "bypassPermissions", true),
+        (Provider::Claude, "acceptEdits", true),
         (Provider::Codex, "readOnly", true),
         (Provider::Antigravity, ANTIGRAVITY_ASK, true),
         (Provider::Antigravity, "plan", false),
@@ -5394,7 +5395,7 @@ fn automatic_draft_routing_keeps_launch_choices_or_leaves_the_draft_unsent() {
         let directory = tempfile::tempdir().unwrap();
         open_session(&mut app, directory.path());
         let inherited_antigravity = provider == Provider::Antigravity && mode == ANTIGRAVITY_ASK;
-        let inherited_claude = provider == Provider::Claude && mode == "bypassPermissions";
+        let inherited_claude = provider == Provider::Claude && mode != "plan";
         if inherited_antigravity {
             app.account_ui
                 .use_homes(account::home::Homes::at(directory.path().join("accounts")));
@@ -5404,27 +5405,41 @@ fn automatic_draft_routing_keeps_launch_choices_or_leaves_the_draft_unsent() {
             app.account_ui
                 .use_homes(account::home::Homes::at("relative-accounts"));
         }
-        let alternate = if inherited_claude {
-            let path = directory.path().canonicalize().unwrap().join("linked");
-            std::fs::create_dir(&path).unwrap();
-            std::fs::write(
-                path.join("settings.json"),
-                r#"{"permissions":{"defaultMode":"acceptEdits","disableBypassPermissionsMode":"disable"}}"#,
-            )
-            .unwrap();
+        let (initial, alternate) = if inherited_claude {
+            let root = directory.path().canonicalize().unwrap();
             let mut registry = account::registry::Registry::default();
-            let key = registry
-                .link(provider, uuid::Uuid::new_v4(), path.clone(), None, None, 1)
-                .unwrap();
+            let mut linked = |name, settings| {
+                let path = root.join(name);
+                std::fs::create_dir(&path).unwrap();
+                std::fs::write(path.join("settings.json"), settings).unwrap();
+                let key = registry
+                    .link(provider, uuid::Uuid::new_v4(), path.clone(), None, None, 1)
+                    .unwrap();
+                Account {
+                    provider,
+                    home: account::AccountHome::Linked { key, path },
+                }
+            };
+            let allowed = linked("allowed", "{}");
+            let restricted = linked(
+                "restricted",
+                r#"{"permissions":{"defaultMode":"acceptEdits","disableBypassPermissionsMode":"disable"}}"#,
+            );
+            let (initial, alternate) = if mode == "acceptEdits" {
+                (restricted, allowed)
+            } else {
+                (allowed, restricted)
+            };
+            registry.set_default(&initial);
             app.account_ui.set_registry(registry);
-            app.settings.set_chat_permission_mode(provider, mode);
-            Account {
-                provider,
-                home: account::AccountHome::Linked { key, path },
-            }
-            .id()
+            app.settings
+                .set_chat_permission_mode(provider, "bypassPermissions");
+            (initial.id(), alternate.id())
         } else {
-            app.account_ui.add_managed_fixture(provider, 105)
+            (
+                Account::system(provider).id(),
+                app.account_ui.add_managed_fixture(provider, 105),
+            )
         };
         if inherited_antigravity {
             let home = app
@@ -5438,12 +5453,21 @@ fn automatic_draft_routing_keeps_launch_choices_or_leaves_the_draft_unsent() {
         }
         let card = draft_chat_for_provider(&mut app, provider);
         let target = chat_runtime(&app, card).target;
+        if inherited_claude {
+            let runtime = chat_runtime(&app, card);
+            assert_eq!(runtime.chosen_permission_mode(), Some(mode));
+            assert_eq!(
+                draft_permission_mode(&runtime.session.launch.recipe, provider).as_deref(),
+                Some(mode)
+            );
+            assert_eq!(
+                app.chat_account(provider, &runtime.session.launch.recipe),
+                Some(initial.clone())
+            );
+        }
         let now = crate::chat::now_ms().unwrap();
         for (id, status) in [
-            (
-                Account::system(provider).id(),
-                account::UsageStatus::NeedsLogin,
-            ),
+            (initial, account::UsageStatus::NeedsLogin),
             (alternate.clone(), account::UsageStatus::Ok),
         ] {
             let ticket = app.account_ui.begin_probe_for_test(

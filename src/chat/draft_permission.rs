@@ -441,15 +441,21 @@ fn codex_draft_permission_mode(recipe: &LaunchRecipe, requirements_file: &Path) 
         }
     }
     let requirements = codex_requirements(requirements_file).unwrap_or_default();
+    let sandbox_modes = codex_allowlist(&requirements, "allowed_sandbox_modes");
+    if sandbox_modes.is_some_and(|allowed| !allows(allowed, "read-only")) {
+        return None;
+    }
     let approval = codex_configured_policy(
         explicit_approval,
         config.get("approval_policy").and_then(toml::Value::as_str),
         codex_allowlist(&requirements, "allowed_approval_policies"),
+        |allowed| allowed.first().and_then(toml::Value::as_str),
     );
     let sandbox = codex_configured_policy(
         explicit_sandbox,
         config.get("sandbox_mode").and_then(toml::Value::as_str),
-        codex_allowlist(&requirements, "allowed_sandbox_modes"),
+        sandbox_modes,
+        |_| Some("read-only"),
     );
     codex_mode(approval, sandbox).map(str::to_owned)
 }
@@ -458,21 +464,22 @@ fn codex_configured_policy<'a>(
     explicit: Option<&'a str>,
     configured: Option<&'a str>,
     allowed: Option<&'a [toml::Value]>,
+    fallback: impl FnOnce(&'a [toml::Value]) -> Option<&'a str>,
 ) -> Option<&'a str> {
     let mode = explicit.or(configured);
     let Some(allowed) = allowed else {
         return mode;
     };
-    if mode.is_some() && allowed.iter().any(|value| value.as_str() == mode) {
+    if mode.is_some_and(|mode| allows(allowed, mode)) {
         return mode;
     }
-    // A singleton requirement fixes the fallback of a provider default.
-    // An explicit flag still belongs to the user, and a larger allowlist
-    // leaves Codex to choose among those modes when it starts.
-    match (explicit, allowed) {
-        (None, [only]) => only.as_str(),
-        _ => None,
-    }
+    // Policy chooses a fallback for provider configuration. An explicit
+    // flag still belongs to the user and can be refused by the provider.
+    explicit.is_none().then(|| fallback(allowed)).flatten()
+}
+
+fn allows(allowed: &[toml::Value], mode: &str) -> bool {
+    allowed.iter().any(|value| value.as_str() == Some(mode))
 }
 
 #[cfg(test)]
@@ -615,7 +622,7 @@ mod tests {
         let requirements = fixture.path().join("requirements.toml");
         fs::write(
             &requirements,
-            "allowed_approval_policies = ['on-request']\nallowed_sandbox_modes = ['workspace-write']",
+            "allowed_approval_policies = ['on-request', 'untrusted']\nallowed_sandbox_modes = ['read-only', 'workspace-write']",
         )
         .unwrap();
         let mut recipe = LaunchRecipe {
@@ -627,9 +634,13 @@ mod tests {
         };
         assert_eq!(
             codex_draft_permission_mode(&recipe, &requirements).as_deref(),
-            Some("workspaceWrite")
+            Some("readOnly")
         );
         recipe.arguments = vec!["--sandbox".into(), "danger-full-access".into()];
+        assert_eq!(codex_draft_permission_mode(&recipe, &requirements), None);
+
+        recipe.arguments.clear();
+        fs::write(&requirements, "allowed_sandbox_modes = ['workspace-write']").unwrap();
         assert_eq!(codex_draft_permission_mode(&recipe, &requirements), None);
     }
 }

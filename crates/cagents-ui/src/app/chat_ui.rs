@@ -10383,8 +10383,34 @@ impl Cagents {
                 .get(REMEMBERED_DRAFT_PERMISSION)
                 .cloned()
         {
+            // Automatic routing is part of Send. Revalidate the mode the
+            // composer actually showed, including an earlier policy fallback.
+            let preview = runtime.chosen_permission_mode();
+            let requested = if automatic {
+                preview
+            } else {
+                Some(mode.as_str())
+            };
             restore_provider_draft_permission(&mut session.launch.recipe, account.provider);
-            start_in_permission_mode(&mut session, Some(&mode));
+            start_in_permission_mode(&mut session, requested);
+            if automatic {
+                let effective = draft_permission_mode(&session.launch.recipe, account.provider);
+                let most_permissive = matches!(
+                    (account.provider, preview),
+                    (Provider::Claude, Some("bypassPermissions")) | (Provider::Codex, Some("yolo"))
+                );
+                if effective.is_none() || (effective.as_deref() != preview && !most_permissive) {
+                    runtime.note_attempt(
+                        "The available account couldn't keep this draft's permission mode. Your message wasn’t sent.",
+                    );
+                    return None;
+                }
+            }
+            session
+                .launch
+                .recipe
+                .environment
+                .insert(REMEMBERED_DRAFT_PERMISSION.into(), mode);
         }
         if session == runtime.session {
             return Some(Task::none());
