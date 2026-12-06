@@ -12983,17 +12983,19 @@ impl Cagents {
         self.chat_ui.blocked_starts.remove(&card);
         self.chat_ui.blocked_details.remove(&card);
         let mut snapshot = self.chat_draft_snapshot(session.launch.provider);
-        // A choice made in another draft, such as the one this card held
-        // before a peer replaced it, is not this draft's.
-        let saved_model = if self
-            .chat_ui
-            .draft_models
-            .get(&card)
-            .is_some_and(|saved| saved.applies_to(&session))
-        {
-            self.chat_ui.draft_models.remove(&card)
-        } else {
+        // A reservation can arrive before the peer's started descriptor.
+        // Hold the previous choice through that gap without applying it to
+        // an unstarted descriptor with a different identity.
+        let awaiting_successor = self.chat_ui.draft_models.get(&card).is_some_and(|saved| {
+            Self::shared_chat_succeeds_draft_model(&self.workspace_model, card, saved, &session)
+        });
+        let saved_model = if awaiting_successor {
             None
+        } else {
+            self.chat_ui
+                .draft_models
+                .remove(&card)
+                .filter(|saved| saved.applies_to(&session))
         };
         // The draft's own record is the latest choice any window made; this
         // window's saved one is for a draft saved before drafts kept theirs.
@@ -13567,8 +13569,24 @@ impl Cagents {
         self.carry_unsent_chat(card, started);
         if started
             && let Some(model) = self.chat_ui.draft_models.get_mut(&card)
+            && Self::shared_chat_succeeds_draft_model(&self.workspace_model, card, model, session)
+        {
+            model.session = session.id;
+        }
+        if follows_start {
+            self.chat_ui.peer_started.insert(card, session.id);
+        }
+    }
+
+    fn shared_chat_succeeds_draft_model(
+        workspace: &crate::workspace_model::WorkspaceModel,
+        card: CardId,
+        model: &ChatDraftModel,
+        session: &chat::Session,
+    ) -> bool {
+        model.session != session.id
             && model.provider == session.launch.provider
-            && self.workspace_model.views.iter().any(|view| {
+            && workspace.views.iter().any(|view| {
                 view.chat_pane_successions.contains(
                     &crate::workspace_model::views::ChatPaneSuccession {
                         pane: card,
@@ -13577,12 +13595,6 @@ impl Cagents {
                     },
                 )
             })
-        {
-            model.session = session.id;
-        }
-        if follows_start {
-            self.chat_ui.peer_started.insert(card, session.id);
-        }
     }
 
     /// Captures the unsent text and attachments of `card`'s chat runtime, which is

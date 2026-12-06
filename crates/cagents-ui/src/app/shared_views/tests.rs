@@ -8382,13 +8382,21 @@ fn first_start_empty_view_does_not_convert_creation_to_local_only() {
         edits
             .iter()
             .filter(|edit| matches!(edit,
-        ModelEdit::ChangeView { change: Change::Insert { pane, .. }, .. } if pane.id == card))
+        ModelEdit::ChangeView { change: Change::Insert { pane, .. }, .. }
+            if pane.id == card && pane.kind == CardKind::Chat(source.clone())))
             .count(),
         1
     );
-    assert!(edits.iter().any(|edit| matches!(edit,
-        ModelEdit::ChangeView { change: Change::Update { before, pane }, .. }
-            if pane.id == card && before.kind == CardKind::Chat(source.clone()) && pane.kind == CardKind::Chat(candidate.clone()))));
+    // Only provider admission may reserve the candidate in the shared view.
+    // Until its task runs, the local candidate still projects the source.
+    assert!(
+        app.local_view_panes(&Scope::Channel(channel))
+            .iter()
+            .any(|pane| pane.id == card && pane.kind == CardKind::Chat(source.clone()))
+    );
+    assert!(!edits.iter().any(|edit| matches!(edit,
+        ModelEdit::ChangeView { change: Change::Update { pane, .. }, .. }
+            if pane.id == card && matches!(&pane.kind, CardKind::Chat(session) if session.id == candidate.id))));
     drop(provider);
 }
 

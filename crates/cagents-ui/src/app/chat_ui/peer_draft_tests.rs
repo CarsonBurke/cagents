@@ -411,6 +411,12 @@ fn a_returned_draft_recovers_its_model_and_effort_after_attaching() {
                     peer.card,
                     CardKind::Chat(candidate.clone()),
                 ));
+                let runtime = draft_runtime(&peer.app, peer.card);
+                assert_eq!(
+                    runtime.snapshot.selected_model.as_deref(),
+                    Some("other-model")
+                );
+                assert!(!runtime.draft_model_chosen);
             }
             peer.draft = candidate;
         }
