@@ -13039,7 +13039,10 @@ impl Cagents {
             Some(CardRuntime::Loading) if self.terminal_retry_pending(id) => self
                 .terminal_retry_view(id)
                 .expect("retry presentation exists"),
-            Some(CardRuntime::Loading) if self.startup_terminal_gave_up(id) => {
+            Some(CardRuntime::Loading)
+                if self.startup_terminal_gave_up(id)
+                    || self.restored_terminal_waiting_for_registry(id) =>
+            {
                 widget::container(
                     widget::container(
                         widget::column::with_children(vec![
