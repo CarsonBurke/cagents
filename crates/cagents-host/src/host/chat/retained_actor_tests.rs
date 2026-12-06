@@ -5425,6 +5425,12 @@ fn resume_exited_claude(case: ExitedClaudeCase) {
             .map(str::to_owned)
             .collect::<Vec<_>>()
     };
+    let idle = |handle: &Handle| {
+        matches!(
+            handle.check_update_readiness(),
+            Ok(chat::runtime::UpdateReadiness::Idle)
+        )
+    };
     let prompt = |handle: &Handle, text: &str| {
         handle
             .command(chat::Command::Prompt {
@@ -5470,9 +5476,15 @@ fn resume_exited_claude(case: ExitedClaudeCase) {
         "actor never initialized",
     );
     prompt(&handle, "A turn that names the conversation");
+    // The marker follows the provider's result frame. The actor can still
+    // be processing that result when the file first appears.
     wait_until(
-        || root.join("provider-done").exists() && handle.confirmed_session_id().is_some(),
-        "fixture provider never confirmed its conversation",
+        || {
+            root.join("provider-done").exists()
+                && handle.confirmed_session_id().is_some()
+                && idle(&handle)
+        },
+        "fixture provider never confirmed its completed conversation",
     );
     let conversation = handle.confirmed_session_id();
     // The card holds the descriptor the daemon publishes for its chat.
@@ -5507,12 +5519,7 @@ fn resume_exited_claude(case: ExitedClaudeCase) {
             let alternate_home = root.join("home").join(home);
             fs::create_dir(&alternate_home).unwrap();
             wait_until(
-                || {
-                    matches!(
-                        owner.check_update_readiness(),
-                        Ok(chat::runtime::UpdateReadiness::Idle)
-                    )
-                },
+                || idle(&owner),
                 "the source actor must settle before its automatic switch",
             );
             // The exact readiness reply can be ahead of the proxy's snapshot.
@@ -5580,15 +5587,7 @@ fn resume_exited_claude(case: ExitedClaudeCase) {
             "CLAUDE_CONFIG_DIR".into(),
             alternate_home.to_str().unwrap().into(),
         );
-        wait_until(
-            || {
-                matches!(
-                    handle.check_update_readiness(),
-                    Ok(chat::runtime::UpdateReadiness::Idle)
-                )
-            },
-            "the first turn never settled",
-        );
+        wait_until(|| idle(&handle), "the first turn never settled");
         fs::write(root.join("fail-handoff-on-shutdown"), "").unwrap();
         // Read the actor after its readiness reply. The proxy's resident
         // snapshot can still be one publication behind the conditional close.
@@ -5781,8 +5780,12 @@ fn resume_exited_claude(case: ExitedClaudeCase) {
     }
     prompt(&resumed, "A follow-up after resuming");
     wait_until(
-        || root.join("provider-done").exists() && resumed.confirmed_session_id() == conversation,
-        "the resumed conversation never answered",
+        || {
+            root.join("provider-done").exists()
+                && resumed.confirmed_session_id() == conversation
+                && idle(&resumed)
+        },
+        "the resumed conversation never finished answering",
     );
     assert_eq!(lines("prompts").len(), original_sends + 1);
     process(
