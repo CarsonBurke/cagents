@@ -1383,7 +1383,17 @@ while [ "$#" -gt 0 ]; do
             read -r state runtime <"$sessions/$session"
             printf "export XDG_RUNTIME_DIR='%s'\\n" "$runtime"
             exit 0 ;;
-        stop) rm -f "$sessions/$session"; exit 0 ;;
+        stop)
+            if [ "${{FAKE_HARNESS_STOP:-}}" = refuse ]; then
+                printf '%s\n' 'fixture harness refused to stop the session' >&2
+                exit 1
+            fi
+            rm -f "$sessions/$session"
+            if [ "${{FAKE_HARNESS_STOP:-}}" = runtime-left ]; then
+                printf '%s\n' 'fixture harness left the runtime behind' >&2
+                exit 1
+            fi
+            exit 0 ;;
         start)
             # Started as the runner names it, with a fresh runtime.
             if [ "${{CHECK_STORAGE_LOCK:-}}" = yes ] && flock -n "$XDG_STATE_HOME" true; then
@@ -1599,6 +1609,26 @@ exit 1
             cwd=self.root, env=self.env | {"XDG_RUNTIME_DIR": str(runtime)},
             capture_output=True, text=True, timeout=HANG_GUARD)
         self.assertIn("caller-survived", result.stdout, result.stderr)
+        self.assert_stopped(runtime, process)
+
+    def test_a_refused_stop_keeps_the_live_session_and_blocks_replacement(self):
+        runtime, process = self.session("refused", state="live")
+        for flags in (["--stop-instance", "refused"],
+                      ["--browserless", "--instance", "refused", "--fresh-daemon", "--keep"]):
+            with self.subTest(flags=flags):
+                result = self.run_runner(*flags, FAKE_HARNESS_STOP="refuse")
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("fixture harness refused to stop the session", result.stderr)
+                self.assertNotIn("stopped instance refused", result.stdout)
+                self.assertTrue(runtime.is_dir())
+                self.assertIsNone(process.poll())
+        self.assertNotIn("start --backend", self.harness_calls.read_text())
+
+    def test_a_stop_cleans_up_after_the_harness_stopped_the_session_but_left_the_runtime(self):
+        runtime, process = self.session("cleanup", state="live")
+        result = self.run_runner("--stop-instance", "cleanup", FAKE_HARNESS_STOP="runtime-left")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("stopped instance cleanup", result.stdout)
         self.assert_stopped(runtime, process)
 
     def test_only_a_private_session_runtime_is_stopped_or_swept(self):
