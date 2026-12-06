@@ -684,6 +684,105 @@ async fn saved_output(task: Task<Message>) -> Message {
     .expect("private workspace save did not complete")
 }
 
+fn restore_past_deadline() -> (Cagents, CardId) {
+    let (mut app, cards) = waiting(1);
+    let card = cards[0];
+    app.shared_views.attached.insert(card);
+    app.startup_gate.inspected = Some(Instant::now());
+    drop(app.verify_startup_gate());
+    drop(deliver(
+        &mut app,
+        Ok(StartupState::Restoring { awaiting: 1 }),
+    ));
+    elapse(&mut app, launcher_budget(1));
+    drop(app.verify_startup_gate());
+    assert!(app.startup_gate.reported);
+    assert!(app.notice_stands(NoticeKey::StartupRecovery));
+    assert_eq!(
+        app.startup_terminal_tab_status(card),
+        Some(Some(("Waiting for the shared workspace", true)))
+    );
+    (app, card)
+}
+
+fn inspect_late(
+    app: &Cagents,
+    proof: crate::model::HostSessionProof,
+    state: StartupState,
+) -> LateInspection {
+    let restore = app.startup_gate.late_restore.clone().unwrap();
+    LateInspection {
+        outcome: Ok(Observation {
+            socket: restore.socket.clone(),
+            proof,
+            state,
+        }),
+        restore,
+    }
+}
+
+#[test]
+fn a_late_retained_restore_settles_the_previously_waiting_pane() {
+    let (mut app, card) = restore_past_deadline();
+    let still_restoring = inspect_late(
+        &app,
+        fixture_proof(),
+        StartupState::Restoring { awaiting: 2 },
+    );
+    assert!(
+        cosmic::iced::runtime::task::into_stream(app.late_restore_inspected(still_restoring))
+            .is_some()
+    );
+    let retained = inspect_late(
+        &app,
+        fixture_proof(),
+        StartupState::Retained {
+            detail: DETAIL.into(),
+        },
+    );
+    assert!(
+        cosmic::iced::runtime::task::into_stream(app.late_restore_inspected(retained)).is_none()
+    );
+    assert!(app.startup_gate.reported && app.startup_gate.retained);
+    assert!(app.startup_gate.late_restore.is_none());
+    assert_eq!(app.startup_gate.reported_notice(), Some(RETAINED_NOTICE));
+    assert!(app.notice_stands(NoticeKey::StartupRecovery));
+    assert_eq!(
+        app.startup_terminal_tab_status(card),
+        Some(Some(("Reconnect unavailable", false)))
+    );
+    assert!(
+        app.startup_gave_up_caption(card)
+            .contains("cannot reconnect until the terminal service restarts")
+    );
+}
+
+#[test]
+fn ready_or_a_different_daemon_retires_the_late_inspection_without_a_retained_notice() {
+    let mut replacement = fixture_proof();
+    replacement.host_incarnation = "replacement".into();
+    for (proof, state) in [
+        (fixture_proof(), StartupState::Ready),
+        (
+            replacement,
+            StartupState::Retained {
+                detail: DETAIL.into(),
+            },
+        ),
+    ] {
+        let (mut app, _) = restore_past_deadline();
+        let inspection = inspect_late(&app, proof, state);
+        let report = app.startup_gate.reported_notice().unwrap().to_owned();
+        assert!(
+            cosmic::iced::runtime::task::into_stream(app.late_restore_inspected(inspection))
+                .is_none()
+        );
+        assert!(!app.startup_gate.retained);
+        assert!(app.startup_gate.late_restore.is_none());
+        assert_eq!(app.startup_gate.reported_notice(), Some(report.as_str()));
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn window_retry_replies_from_the_current_workspace_after_an_incomplete_launch() {

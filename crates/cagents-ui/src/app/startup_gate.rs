@@ -50,9 +50,11 @@ pub(super) struct State {
     /// The daemon kept its original owners, so no pane they hold reconnects
     /// while that daemon runs.
     retained: bool,
-    /// What this window's report said, so a failed update's notice that only
+    /// What this window last reported, so a failed update's notice that only
     /// repeats it is not shown twice.
     reported_notice: Option<String>,
+    /// A daemon still restoring when the launcher received its report.
+    late_restore: Option<LateRestore>,
     /// A durable current window proof awaiting the coordinator's completion.
     rechecked_job: Option<uuid::Uuid>,
     /// Terminals the gate is waiting on without anything settling them.
@@ -101,6 +103,19 @@ struct Observation {
     socket: PathBuf,
     proof: crate::model::HostSessionProof,
     state: StartupState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LateRestore {
+    socket: PathBuf,
+    proof: crate::model::HostSessionProof,
+    last_answer: Instant,
+}
+
+#[derive(Clone, Debug)]
+pub struct LateInspection {
+    restore: LateRestore,
+    outcome: Result<Observation, String>,
 }
 
 #[derive(Clone, Debug)]
@@ -827,7 +842,7 @@ impl Cagents {
                 if self.startup_budget_spent(now) {
                     let reason =
                         self.reconnecting_report(self.startup_gate.pending.as_ref().unwrap());
-                    return self.finish_startup_with_notice(reason);
+                    return self.finish_startup_at_deadline(reason);
                 }
                 let gate = &self.startup_gate;
                 if gate
@@ -850,7 +865,7 @@ impl Cagents {
                     Settled::Save => {}
                     Settled::Wait => return Task::batch([poll(), self.inspect_daemon_startup()]),
                     Settled::Report(reason) => {
-                        return self.finish_startup_with_notice(StartupReport::Incomplete(reason));
+                        return self.finish_startup_at_deadline(StartupReport::Incomplete(reason));
                     }
                 }
                 self.startup_gate.retire_inspections();
@@ -1034,15 +1049,7 @@ impl Cagents {
             // attaches decide whether this window needs one.
             let socket =
                 crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string())?;
-            let mut client = crate::control::ControlClient::connect(&socket)
-                .map_err(|error| error.to_string())?;
-            let proof = client.proof().clone();
-            let state = client.startup_state().map_err(|error| error.to_string())?;
-            Ok(Observation {
-                socket,
-                proof,
-                state,
-            })
+            read_startup_state(socket)
         })
     }
 
@@ -1086,14 +1093,20 @@ impl Cagents {
             return Task::none();
         }
         self.startup_gate.outstanding = None;
+        if self.startup_gate.reported {
+            // A pre-report request still owned the worker slot at the deadline.
+            // Release it before starting the separately owned follow-up.
+            return self
+                .startup_gate
+                .late_restore
+                .clone()
+                .map_or_else(Task::none, inspect_late_restore);
+        }
         if self.startup_gate.inspecting.as_ref() != Some(&inspection.context) {
             return Task::none();
         }
         self.startup_gate.inspecting = None;
-        if self.startup_gate.reported
-            || self.startup_gate.saving
-            || self.startup_gate.opened != Some(inspection.context.opened)
-        {
+        if self.startup_gate.saving || self.startup_gate.opened != Some(inspection.context.opened) {
             return Task::none();
         }
         // Its restoring is why panes are refused, so that time does not count
@@ -1164,7 +1177,7 @@ impl Cagents {
             return Task::none();
         };
         let reason = retained_reason(detail);
-        let notice = TransientNotice::warning(RETAINED_NOTICE).with_details(bounded_detail(detail));
+        let notice = retained_notice(detail);
         self.startup_gate.retained = true;
         self.report_startup_notice(Err(reason), notice)
     }
@@ -1225,6 +1238,79 @@ impl Cagents {
         crate::terminal::ipc::daemon_socket_path().ok()
     }
 
+    /// Answer the launcher by its deadline. The window can still learn the
+    /// outcome of a restore already confirmed in progress for this owner.
+    fn finish_startup_at_deadline(&mut self, report: StartupReport) -> Task<Message> {
+        let late = self.startup_gate.daemon.as_ref().and_then(|observed| {
+            matches!(observed.daemon.state, StartupState::Restoring { .. }).then(|| LateRestore {
+                socket: observed.daemon.socket.clone(),
+                proof: observed.daemon.proof.clone(),
+                last_answer: Instant::now(),
+            })
+        });
+        let Some(late) = late else {
+            return self.finish_startup_with_notice(report);
+        };
+        let report = match report {
+            StartupReport::PaneNotes(notes) => StartupReport::Incomplete(format!(
+                "{}{notes}",
+                instance::UI_LAUNCH_RECOVERY_INCOMPLETE_PREFIX
+            )),
+            report => report,
+        };
+        let followup = if self.startup_gate.outstanding.is_none() {
+            inspect_late_restore(late.clone())
+        } else {
+            Task::none()
+        };
+        self.startup_gate.late_restore = Some(late);
+        Task::batch([self.finish_startup_with_notice(report), followup])
+    }
+
+    pub(super) fn late_restore_inspected(&mut self, inspection: LateInspection) -> Task<Message> {
+        let mut restore = inspection.restore;
+        if self.startup_gate.late_restore.as_ref() != Some(&restore) {
+            return Task::none();
+        }
+        self.startup_gate.late_restore = None;
+        if self.update_prepared
+            || self.exit.is_some()
+            || self.startup_inspection_endpoint().as_ref() != Some(&restore.socket)
+            || self
+                .startup_connected_owners()
+                .iter()
+                .any(|(_, proof)| proof != &restore.proof)
+        {
+            return Task::none();
+        }
+        match inspection.outcome {
+            Ok(observed)
+                if observed.socket == restore.socket && observed.proof == restore.proof =>
+            {
+                match observed.state {
+                    StartupState::Restoring { .. } => restore.last_answer = Instant::now(),
+                    StartupState::Ready => return Task::none(),
+                    StartupState::Retained { detail } => {
+                        // Update the pane and the notice without answering the
+                        // launch handshake a second time.
+                        self.startup_gate.retained = true;
+                        self.startup_gate.reported_notice = Some(RETAINED_NOTICE.to_owned());
+                        self.resolve_notice(NoticeKey::StartupRecovery);
+                        self.report_notice(
+                            retained_notice(&detail).with_key(NoticeKey::StartupRecovery),
+                        );
+                        return Task::none();
+                    }
+                }
+            }
+            // Give the same owner time to answer a temporarily missed request.
+            Err(_) if restore.last_answer.elapsed() < SETTLED_ANSWER_BOUND => {}
+            _ => return Task::none(),
+        }
+        self.startup_gate.late_restore = Some(restore.clone());
+        inspect_late_restore(restore)
+    }
+
     fn finish_startup_with_notice(&mut self, outcome: StartupReport) -> Task<Message> {
         let notice = incomplete_notice(outcome.message());
         let result = match outcome {
@@ -1261,6 +1347,7 @@ impl Cagents {
             return false;
         }
         self.startup_gate.rechecked_job = None;
+        self.startup_gate.late_restore = None;
         self.startup_gate.retained = false;
         self.startup_gate.reported_notice = None;
         self.resolve_notice(NoticeKey::StartupRecovery);
@@ -1490,6 +1577,31 @@ fn incomplete_notice(reason: &str) -> TransientNotice {
     }
 }
 
+fn read_startup_state(socket: PathBuf) -> Result<Observation, String> {
+    let mut client =
+        crate::control::ControlClient::connect(&socket).map_err(|error| error.to_string())?;
+    let proof = client.proof().clone();
+    let state = client.startup_state().map_err(|error| error.to_string())?;
+    Ok(Observation {
+        socket,
+        proof,
+        state,
+    })
+}
+
+/// Only a confirmed, unresolved restore schedules a follow-up request.
+fn inspect_late_restore(restore: LateRestore) -> Task<Message> {
+    cosmic::task::future(async move {
+        tokio::time::sleep(INSPECT_EVERY).await;
+        let socket = restore.socket.clone();
+        let outcome = tokio::task::spawn_blocking(move || read_startup_state(socket))
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|state| state);
+        Message::LateStartupStateInspected(LateInspection { restore, outcome })
+    })
+}
+
 /// The production producer and private fixtures share this exact worker
 /// boundary. Eligibility and physical occupancy are retired independently.
 fn inspection_task(
@@ -1523,6 +1635,10 @@ fn inspect_existing_daemon(
 /// The hold lasts as long as its daemon, which admits fresh work beside it
 /// and stops only once no held original owns work, so its steps end there.
 const RETAINED_NOTICE: &str = "The update couldn't reopen every saved session, so cagents is holding them as they were. Their original processes are still running, and nothing was closed or deleted. New conversations and terminals can start meanwhile. To end the hold, let the held sessions finish or close them, then run `cagents daemon stop` and reopen cagents. The update has not been verified.";
+
+fn retained_notice(detail: &str) -> TransientNotice {
+    TransientNotice::warning(RETAINED_NOTICE).with_details(bounded_detail(detail))
+}
 
 /// How the retained report begins, in every build that has written one.
 const RETAINED_LEAD: &str =
