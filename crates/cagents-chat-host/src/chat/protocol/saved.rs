@@ -340,10 +340,45 @@ fn sync_fact_parents(
         {
             break;
         }
-        sync(&parent)?;
+        if let Err(error) = sync(&parent)
+            && !can_skip_parent_sync(&parent, &error)
+        {
+            return Err(error);
+        }
         child = parent;
     }
     Ok(())
+}
+
+fn can_skip_parent_sync(parent: &Root, error: &io::Error) -> bool {
+    if error.raw_os_error() != Some(libc::EACCES) {
+        return false;
+    }
+    // A searchable ancestor can forbid reopening for sync. If the kernel
+    // also denies creating entries there, this write could only have used
+    // its existing child. Keep walking to sync the ancestor's own entry.
+    // SAFETY: parent keeps the descriptor live and both C strings are static.
+    // Linux uses the kernel check directly so ACLs are honored.
+    #[cfg(target_os = "linux")]
+    let access = unsafe {
+        libc::syscall(
+            libc::SYS_faccessat2,
+            parent.as_fd().as_raw_fd(),
+            c"".as_ptr(),
+            libc::W_OK | libc::X_OK,
+            libc::AT_EMPTY_PATH | libc::AT_EACCESS,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    let access = unsafe {
+        libc::faccessat(
+            parent.as_fd().as_raw_fd(),
+            c".".as_ptr(),
+            libc::W_OK | libc::X_OK,
+            libc::AT_EACCESS,
+        )
+    };
+    access < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EACCES)
 }
 
 fn directory_mount(directory: &Root) -> io::Result<Option<u64>> {
@@ -668,6 +703,32 @@ mod tests {
         assert_eq!(
             find::<Record>(&root, "session", "record").unwrap(),
             Some(Record(2))
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn replacement_accepts_search_only_ancestors_that_cannot_publish_children() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if crate::daemon::current_uid() == 0 {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().canonicalize().unwrap().join("parent");
+        let root = parent.join("instance");
+        fs::create_dir_all(&root).unwrap();
+
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o100)).unwrap();
+        let established_parent = replace(&root, "session", &Record(1));
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o300)).unwrap();
+        let writable_parent = replace(&root, "session", &Record(2));
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+
+        established_parent.unwrap();
+        assert_eq!(
+            writable_parent.unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
         );
     }
 
