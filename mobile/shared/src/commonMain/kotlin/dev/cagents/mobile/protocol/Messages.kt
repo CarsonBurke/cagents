@@ -17,7 +17,22 @@ data class Welcome(
     @SerialName("server_version") val serverVersion: String,
     val host: String? = null,
     @SerialName("conversation_details") val conversationDetails: Boolean = false,
-)
+    /** The optional capabilities the computer serves, including ones this app doesn't know. */
+    val features: Set<String> = emptySet(),
+) {
+    /** Whether the computer serves [feature]; a computer from before `features` names none but details. */
+    fun supports(feature: Feature): Boolean =
+        feature.wire in features || (feature == Feature.ConversationDetails && conversationDetails)
+}
+
+/**
+ * An optional capability a computer advertises in [Welcome.features]. A
+ * control appears only when its feature is served; see docs/mobile-api.md.
+ */
+enum class Feature(override val wire: String) : WireEnum {
+    /** Reading saved output, patches and images, and sending a photo. */
+    ConversationDetails("conversation_details"),
+}
 
 @Serializable
 data class RemoteError(

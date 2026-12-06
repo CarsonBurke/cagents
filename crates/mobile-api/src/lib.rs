@@ -318,8 +318,33 @@ pub struct Welcome {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
     /// The server supports the transcript detail and image attachment ops.
+    /// Kept for phones from before [`Welcome::features`]; it is set exactly
+    /// when `features` holds [`Feature::ConversationDetails`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub conversation_details: bool,
+    /// The optional capabilities this server serves. A client shows a
+    /// control only when the feature behind it is here; a server from before
+    /// this field sends none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<Feature>,
+}
+
+/// An optional capability, advertised in [`Welcome::features`].
+///
+/// A feature may span ops, parameters, fields and changed behaviour of an
+/// existing op, which is why a client can't learn it from `unknown_op`. Its
+/// meaning never changes once a release advertises it: a capability that
+/// must change incompatibly gets a new name, and the server may keep
+/// advertising the old one while it still serves it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Feature {
+    /// `conversation.output`, `conversation.diff`, `conversation.image`
+    /// and `conversation.send_image`.
+    ConversationDetails,
+    /// A feature from a newer server.
+    #[serde(other)]
+    Unknown,
 }
 
 /// One bounded detail page. Omit `cursor` for the first request and echo

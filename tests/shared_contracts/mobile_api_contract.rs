@@ -425,6 +425,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 server_version: "0.1.3".into(),
                 host: Some("desktop".into()),
                 conversation_details: false,
+                features: Vec::new(),
             })),
         ),
         (
@@ -434,6 +435,17 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 server_version: "0.1.3".into(),
                 host: Some("desktop".into()),
                 conversation_details: true,
+                features: Vec::new(),
+            })),
+        ),
+        (
+            "welcome features",
+            server(ServerLine::Welcome(Welcome {
+                api: 1,
+                server_version: "0.1.4".into(),
+                host: Some("desktop".into()),
+                conversation_details: true,
+                features: vec![Feature::ConversationDetails],
             })),
         ),
         (
@@ -898,6 +910,18 @@ fn a_reader_tolerates_what_a_later_version_adds() {
     };
     assert_eq!(sessions.sessions[0].surface, Surface::Unknown);
     assert_eq!(sessions.sessions[0].activity, Activity::Unknown);
+
+    let ServerLine::Welcome(welcome) = serde_json::from_value(json!({
+        "type": "welcome", "api": 1, "server_version": "9.0.0",
+        "features": ["conversation_details", "teleport"]
+    }))
+    .unwrap() else {
+        panic!("a welcome");
+    };
+    assert_eq!(
+        welcome.features,
+        [Feature::ConversationDetails, Feature::Unknown]
+    );
 
     let item: Item = serde_json::from_value(json!({
         "id": "x", "role": "narrator", "kind": "hologram", "colour": "blue"

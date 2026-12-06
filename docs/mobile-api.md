@@ -16,9 +16,10 @@ API version 1 covers:
 - sending, steering or queueing a message, interrupting a turn, and answering
   approvals and questions.
 
-On computers that advertise `conversation_details`, a client can also read
-saved command and tool output, reported file diffs and stored images, and send
-an image with a message.
+Further capabilities are optional, and a computer lists those it serves in
+its [features](#features). On computers with `conversation_details`, a client
+can also read saved command and tool output, reported file diffs and stored
+images, and send an image with a message.
 
 ## Connecting
 
@@ -141,12 +142,47 @@ The client's first line names the API versions it speaks:
 The server chooses the newest version both speak:
 
 ```json
-{"type":"welcome","api":1,"server_version":"0.42.0","host":"workstation"}
+{"type":"welcome","api":1,"server_version":"0.42.0","host":"workstation","conversation_details":true,"features":["conversation_details"]}
 ```
 
 When they share none, the server answers with an `unsupported_api` error
 (without an `id`) whose message says which side to update, and exits. Anything
 other than `hello` first gets a `bad_request` error and the bridge exits.
+
+### Features
+
+`features` lists the optional capabilities this computer serves, as strings.
+Show a control only when the feature behind it is listed. Where the person
+would look for a missing one, say that it needs a newer cagents on that
+computer, by the name the person knows it by, rather than offering an action
+that fails.
+Decide by features, never by comparing `server_version`.
+
+| Feature | Capability |
+| --- | --- |
+| `conversation_details` | `conversation.output`, `conversation.diff`, `conversation.image` and `conversation.send_image`. |
+
+- An absent `features` means the computer predates the list and has no
+  feature beyond what `conversation_details` says.
+- The order means nothing, and a client ignores a feature it doesn't know.
+- A feature can span ops, parameters, fields, events and a changed rule for
+  an existing op, so `unknown_op` can't stand in for it.
+- A computer lists a feature only when it serves all of it in the negotiated
+  API version.
+- A feature's meaning never changes. A capability that must change in a way
+  an older client can't follow gets a new name, and the computer keeps
+  serving and listing the old one for as long as it speaks this API
+  version.
+- Per-session fields, such as `terminal_watchable`, still say whether one
+  session allows the action now. A feature says the computer can do it at
+  all.
+- `conversation_details: true` is also sent on its own, for apps installed
+  before `features`. It is true exactly when `features` lists
+  `conversation_details`. Later features are only in `features`.
+
+A change that adds a feature adds its name to `Feature` in
+`crates/mobile-api`, to the bridge's list once it serves all of it, to this
+table, and to the app's `Feature`, with a recorded welcome that lists it.
 
 ## Requests
 
@@ -310,7 +346,7 @@ Each request has a `kind` (`approval`, `question` or `consent`), a `title` and
 
 ### Transcript details and images
 
-A Welcome with `conversation_details: true` advertises these operations.
+The `conversation_details` feature advertises these operations.
 The transcript keeps sending compact previews. Request detail when the person
 opens a row, using an item ID from the current watch. A diff's path must be
 one of the files in that item. It selects reported edits in transcript order,
@@ -398,13 +434,15 @@ A client must therefore:
 
 - ignore fields it doesn't know (in kotlinx.serialization,
   `Json { ignoreUnknownKeys = true }`);
-- send only ops, parameters and values the server's `welcome` version
-  defines, or handle `unknown_op` and `bad_request` from an older server;
+- send only ops, parameters and values the server's `welcome` version and
+  features define, or handle `unknown_op` and `bad_request` from an older
+  server;
 - map an enum value it doesn't know to an unknown case rather than failing
   (an `Unknown` case with a custom serializer or `coerceInputValues`), and an
   item `kind` it doesn't know to a placeholder;
 - ignore events it doesn't know;
-- treat `unknown_op` as a feature this computer's cagents doesn't have yet.
+- treat `unknown_op` as a feature this computer's cagents doesn't have yet,
+  and tell the person to update cagents on that computer.
 
 `crates/mobile-api/fixtures/v1.jsonl` records an example of every message.
 `tests/shared_contracts/mobile_api_contract.rs` checks that each still decodes and says the

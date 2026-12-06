@@ -46,3 +46,4 @@
 {"direction":"server","message":{"commands":[{"accepts":"pull_request","description":"Review a pull request","id":"57a1eeb8-7745-47d6-ab1a-9adc040f10bb","input":"What to focus on","name":"Review changes","revision":2}],"id":28,"type":"ok"},"name":"ok command list"}
 {"direction":"server","message":{"id":29,"session":"8d4f2a8e-3c55-4b8e-9d2a-1f0c6b7e5a10","type":"ok"},"name":"ok command run started"}
 {"direction":"client","message":{"id":29,"op":"run_command","params":{"command_id":"57a1eeb8-7745-47d6-ab1a-9adc040f10bb","idempotency_key":"1f649977-05c0-4dc7-95be-e20a21620dcb","input":"Check the migration","revision":2,"subject":{"host":"github.com","kind":"pull_request","number":42,"owner":"example","repo":"project"}},"type":"request"},"name":"run_command"}
+{"direction":"server","message":{"api":1,"conversation_details":true,"features":["conversation_details"],"host":"desktop","server_version":"0.1.4","type":"welcome"},"name":"welcome features"}
