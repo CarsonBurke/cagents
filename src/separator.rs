@@ -66,14 +66,21 @@ pub(crate) fn physical_bounds(
 }
 
 pub(crate) fn horizontal<'a, Message: 'a>() -> Element<'a, Message> {
-    Element::new(Separator(Axis::Horizontal))
+    Element::new(Separator(Axis::Horizontal, crate::design::rule))
+}
+
+/// A horizontal rule in the window's own tone, wherever it is drawn: one
+/// that continues a rule drawn on the window's background across a pane on
+/// another layer.
+pub(crate) fn window_horizontal<'a, Message: 'a>() -> Element<'a, Message> {
+    Element::new(Separator(Axis::Horizontal, crate::design::window_rule))
 }
 
 pub(crate) fn vertical<'a, Message: 'a>() -> Element<'a, Message> {
-    Element::new(Separator(Axis::Vertical))
+    Element::new(Separator(Axis::Vertical, crate::design::rule))
 }
 
-struct Separator(Axis);
+struct Separator(Axis, fn(&Theme) -> iced::Color);
 
 impl<Message> Widget<Message, Theme, Renderer> for Separator {
     fn size(&self) -> Size<Length> {
@@ -110,7 +117,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Separator {
                 snap: false,
                 ..Default::default()
             },
-            crate::design::rule(theme),
+            (self.1)(theme),
         );
     }
 }

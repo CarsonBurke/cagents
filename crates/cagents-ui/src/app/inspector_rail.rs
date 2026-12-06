@@ -8,8 +8,9 @@
 
 use super::*;
 
-/// How wide the rail is.
-pub(super) const RAIL_WIDTH: f32 = 40.0;
+/// How wide the rail's card is: a toolbar control and the card's padding.
+pub(super) const RAIL_WIDTH: f32 =
+    design::PRIMARY_CONTROL_SIZE + 2.0 * pane_inspector::CARD_PADDING;
 
 /// What the rail says.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,13 +64,8 @@ impl Cagents {
     /// What `card`'s rail shows.
     pub(super) fn inspector_rail_summary(&self, card: CardId) -> Summary {
         let status = self
-            .settings
-            .inspector_show_activity
-            .then(|| {
-                self.card_state(card)
-                    .and_then(|state| self.activity_status(card, state))
-            })
-            .flatten();
+            .card_state(card)
+            .and_then(|state| self.activity_status(card, state));
         // As the Work section's header counts it: only once listed, and
         // only when there is something to count.
         let work = (self.tracks_work(card)
@@ -85,8 +81,8 @@ impl Cagents {
         }
     }
 
-    /// `card`'s rail: one control the rail's height that expands the
-    /// inspector over the content, on the inspector's own surface.
+    /// `card`'s rail: one control that expands the inspector over the
+    /// content, on a narrow card of the inspector's own surface.
     pub(super) fn inspector_rail(&self, card: CardId) -> Element<'_, Message> {
         let summary = self.inspector_rail_summary(card);
         let label = summary.label();
@@ -114,8 +110,7 @@ impl Cagents {
         }
         let content = widget::column::with_children(marks)
             .spacing(space::XS)
-            .width(Length::Fill)
-            .height(Length::Fill);
+            .width(Length::Fill);
         let expand = (!self.modal_is_open()).then_some(Message::ExpandPaneInspector(card));
         let button = widget::button::custom(content)
             .name(label)
@@ -123,7 +118,6 @@ impl Cagents {
             .class(crate::ui_controls::control_style(false, None))
             .padding([space::XXS, 0.0])
             .width(Length::Fill)
-            .height(Length::Fill)
             .on_press_maybe(expand.clone());
         // Space presses it as Enter does.
         let button = crate::interaction::focused_key(button, move |event| {
@@ -131,13 +125,25 @@ impl Cagents {
                 .clone()
                 .filter(|_| crate::interaction::is_space_press(event))
         });
-        // As tall as the pane, it shows its tooltip beside it, level with the
-        // pointer, rather than above it at the window's top edge.
+        // Beside the pane's edge, it shows its tooltip beside it, level with
+        // the pointer, rather than above it over the pane's header.
         let button = crate::interaction::tooltip_beside(button, tip);
-        design::docked_primary_layer(button)
-            .padding(space::XXS)
-            .width(Length::Fixed(RAIL_WIDTH))
-            .height(Length::Fill)
-            .into()
+        // The inspector's card, narrowed to its marks, where the open card
+        // would float.
+        widget::container(
+            design::floating_primary_layer(button)
+                .padding(pane_inspector::CARD_PADDING)
+                .width(Length::Fixed(RAIL_WIDTH)),
+        )
+        .padding(
+            Padding::ZERO
+                .top(pane_inspector::CARD_GAP)
+                .bottom(pane_inspector::CARD_GAP)
+                .left(pane_inspector::CARD_GAP)
+                .right(self.card_trailing_gap(card)),
+        )
+        .align_y(Alignment::Start)
+        .height(Length::Fill)
+        .into()
     }
 }

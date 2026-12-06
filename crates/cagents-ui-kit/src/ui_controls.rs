@@ -56,9 +56,9 @@ pub use icon::{
     passive_icon, provider_artwork, provider_icon,
 };
 pub use icon_button::{
-    FOCUS_RING_REACH, IconButton, control_style, floating_control_style, focus_ring, hover_fill,
-    icon_button, outlined_control_style, pressed_fill, ring_clip, segmented_controls,
-    selected_fill, toolbar_actions,
+    FOCUS_RING_REACH, IconButton, activity_button, control_style, floating_control_style,
+    focus_ring, hover_fill, icon_button, outlined_control_style, pressed_fill, ring_clip,
+    segmented_controls, selected_fill, toolbar_actions,
 };
 pub use labeled_controls::labeled_controls;
 pub use labelled::labelled;
@@ -84,6 +84,6 @@ pub use reserved::reserved;
 pub use responsive::responsive;
 pub use shrinkable::shrinkable;
 pub use tabs::{
-    QUIET_TAB_UNDERLINE, QuietTab, TAB_END, TabEnd, ViewTab, nested_view_tabs, quiet_tab,
-    quiet_tab_with_end, view_tab_height, view_tabs,
+    QUIET_TAB_UNDERLINE, QuietTab, TAB_END, TabEnd, ViewTab, nested_view_tabs, pill_tabs,
+    quiet_tab, quiet_tab_with_end, view_tab_height, view_tabs,
 };

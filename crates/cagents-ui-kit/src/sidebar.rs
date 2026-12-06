@@ -1994,7 +1994,7 @@ impl ChangesTab {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Changes => "Changes",
+            Self::Changes => "Uncommitted",
             Self::Branch => "Branch",
             Self::History => "History",
         }
@@ -3576,6 +3576,11 @@ pub struct SidebarView {
     files_filter_open: bool,
     #[serde(default, deserialize_with = "known_or_default")]
     change_list_mode: FileListMode,
+    /// Whether the user chose `change_list_mode`. Until they do, changed
+    /// files list flat; see [`SidebarState::change_list_mode`]. `None` in a
+    /// view saved before the choice was recorded.
+    #[serde(default)]
+    change_list_mode_chosen: Option<bool>,
     #[serde(default, deserialize_with = "known_or_default")]
     changes_tab: ChangesTab,
     /// Whether the user chose `changes_tab` for the worktree it was saved
@@ -3798,7 +3803,10 @@ pub struct SidebarState {
     panel_open: bool,
     files_query: String,
     files_filter_open: bool,
+    /// The tree/flat arrangement the user chose for changed files; read
+    /// through [`Self::change_list_mode`], which is flat until they choose.
     change_list_mode: FileListMode,
+    change_list_mode_chosen: bool,
     /// Which view of the Git panel is showing. Local to the surface, like
     /// every other draft here, so a worktree switch resets it.
     changes_tab: ChangesTab,
@@ -4152,12 +4160,24 @@ impl SidebarState {
             files_query: self.files_query.clone(),
             files_filter_open: self.files_filter_open,
             change_list_mode: self.change_list_mode,
+            change_list_mode_chosen: Some(self.change_list_mode_chosen),
             changes_tab: if self.changes_tab_chosen {
                 self.changes_tab
             } else {
                 ChangesTab::default()
             },
             changes_tab_chosen: self.changes_tab_chosen,
+        }
+    }
+
+    /// How changed files are arranged: the user's choice, or flat until they
+    /// make one. A flat list reads each file as its name with its folder
+    /// beside it, which a short list of changes needs more than a tree.
+    pub fn change_list_mode(&self) -> FileListMode {
+        if self.change_list_mode_chosen {
+            self.change_list_mode
+        } else {
+            FileListMode::Flat
         }
     }
 
@@ -4175,6 +4195,11 @@ impl SidebarState {
         self.files_query = view.files_query;
         self.files_filter_open = view.files_filter_open;
         self.change_list_mode = view.change_list_mode;
+        // A view saved before the choice was recorded wrote tree, the old
+        // default, whether or not anyone chose it; flat was always chosen.
+        self.change_list_mode_chosen = view
+            .change_list_mode_chosen
+            .unwrap_or(view.change_list_mode == FileListMode::Flat);
         self.changes_tab = view.changes_tab;
         // A view saved before this was recorded kept any tab but Changes
         // only because someone chose it.
@@ -5646,7 +5671,10 @@ impl SidebarState {
                     self.files_query.clear();
                 }
             }
-            SidebarAction::SetChangeListMode { mode, .. } => self.change_list_mode = *mode,
+            SidebarAction::SetChangeListMode { mode, .. } => {
+                self.change_list_mode = *mode;
+                self.change_list_mode_chosen = true;
+            }
             SidebarAction::SetChangesTab { tab, .. } => {
                 self.changes_tab = *tab;
                 self.changes_tab_settled = true;
@@ -7011,7 +7039,9 @@ fn view_inner<'a>(
             ))
             .padding([0.0, space::XS]),
         )
-        .push(design::horizontal_rule())
+        // The rule beneath the header runs on from the window's, across
+        // the pane's own layer.
+        .push(design::window_horizontal_rule())
         .push(
             widget::container(header(
                 model,
@@ -7054,29 +7084,28 @@ fn view_inner<'a>(
     ));
     content = content.width(Length::Fill).height(Length::Fill);
 
-    widget::container(crate::interaction::layer(
-        widget::container(content)
+    design::docked_primary_layer(
+        crate::interaction::layer(
+            widget::container(content)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+            // The pane's fill sets it apart from the content, as the
+            // inspector's does, so its edge draws no rule at rest. The compact
+            // rail has one width, so its edge has no handle either: a drag
+            // there would silently retune a width the rail does not render.
+            widget::container(if compact {
+                Element::from(cosmic::iced::widget::Space::new())
+            } else {
+                resize_handle(width, modal_open).into()
+            })
+            .align_x(Alignment::End)
             .width(Length::Fill)
             .height(Length::Fill)
             .into(),
-        // The compact rail has one width, so its edge is a rule and
-        // nothing more: a drag there would silently retune a width the
-        // rail does not render.
-        widget::container(if compact {
-            Element::from(
-                widget::container(crate::design::vertical_rule())
-                    .width(crate::splitter::WIDTH)
-                    .height(Length::Fill),
-            )
-        } else {
-            resize_handle(width, modal_open).into()
-        })
-        .align_x(Alignment::End)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into(),
-    ))
-    .class(design::docked_primary(corner.rounded))
+        ),
+        corner.rounded,
+    )
     .width(Length::Fixed(width))
     .height(Length::Fill)
     .into()
@@ -11373,33 +11402,7 @@ fn worktree_panel<'a>(
             navigation,
             width,
         ),
-        None => widget::container(
-            widget::column::with_children(vec![
-                worktree_icon().icon().size(28).into(),
-                design::heading(if state.active_worktree().is_some() {
-                    "Loading worktree"
-                } else {
-                    "No worktree selected"
-                })
-                .into(),
-                design::caption(if state.active_worktree().is_some() {
-                    "Reading files, working-tree changes, and branch history."
-                } else {
-                    "Choose a worktree in Projects, or open a repository."
-                })
-                .wrapping(cosmic::iced::widget::text::Wrapping::Word)
-                .width(Length::Fill)
-                .into(),
-                crate::ui_controls::button::secondary("Open folder")
-                    .on_press_maybe(gated(SidebarAction::OpenRepositoryPicker, modal_open))
-                    .into(),
-            ])
-            .spacing(space::S)
-            .width(Length::Fill),
-        )
-        .padding(space::M)
-        .width(Length::Fill)
-        .into(),
+        None => unbound_placeholder(state, modal_open),
     };
     let pane = if settings_footer {
         widget::column::with_children(vec![
@@ -11422,6 +11425,38 @@ fn worktree_panel<'a>(
         .into()
 }
 
+/// What a worktree panel shows with no worktree read: that one is loading,
+/// or that none is chosen, with a way to open one.
+fn unbound_placeholder<'a>(state: &SidebarState, modal_open: bool) -> Element<'a, SidebarAction> {
+    widget::container(
+        widget::column::with_children(vec![
+            worktree_icon().icon().size(28).into(),
+            design::heading(if state.active_worktree().is_some() {
+                "Loading worktree"
+            } else {
+                "No worktree selected"
+            })
+            .into(),
+            design::caption(if state.active_worktree().is_some() {
+                "Reading files, working-tree changes, and branch history."
+            } else {
+                "Choose a worktree in Projects, or open a repository."
+            })
+            .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+            .width(Length::Fill)
+            .into(),
+            crate::ui_controls::button::secondary("Open folder")
+                .on_press_maybe(gated(SidebarAction::OpenRepositoryPicker, modal_open))
+                .into(),
+        ])
+        .spacing(space::S)
+        .width(Length::Fill),
+    )
+    .padding(space::M)
+    .width(Length::Fill)
+    .into()
+}
+
 pub fn bound_source_control<'a>(
     model: &'a SidebarModel,
     state: &SidebarState,
@@ -11433,17 +11468,29 @@ pub fn bound_source_control<'a>(
         .filter(|source| &source.key == key)
 }
 
-/// The worktree title row: the worktree's identity, then the options of the
-/// view on screen - the file filter for Files, the tree/flat switch for a
-/// list of changed files - and nothing else. Navigation lives in its own row
-/// beneath, so an option never sits beside a peer it does not belong to.
-fn source_control_header<'a>(
+/// What heads a worktree panel, before it is laid out as a row: what is
+/// running, the title and its tooltip, and the controls that end the row.
+struct HeaderParts<'a> {
+    activity: Option<&'static str>,
+    title: &'a str,
+    tooltip: &'a str,
+    controls: Vec<Element<'a, SidebarAction>>,
+}
+
+/// The worktree's identity, then the options of the view on screen - the
+/// file filter for Files, the tree/flat switch for a list of changed files -
+/// and nothing else. Navigation lives in its own row beneath, so an option
+/// never sits beside a peer it does not belong to.
+///
+/// `compact` sizes the controls for a dense header row.
+fn source_control_header_parts<'a>(
     state: &'a SidebarState,
     source: &'a SourceControlModel,
     worktree: Option<&'a SidebarWorktree>,
     modal_open: bool,
     view: PanelView,
-) -> Element<'a, SidebarAction> {
+    compact: bool,
+) -> HeaderParts<'a> {
     let chrome = &source.chrome;
     let key = &source.key;
     let activity = source.progress_label().or_else(|| {
@@ -11460,87 +11507,113 @@ fn source_control_header<'a>(
             None
         }
     });
-    // Replace the identity glyph in place: neither the title nor the body
-    // gives up room when a background read or mutation starts.
-    let mut header = widget::row::with_children(vec![
-        crate::interaction::tooltip(
-            widget::container(if activity.is_some() {
-                crate::ui_controls::activity_spinner(14.0, design::muted_icon_color)
-            } else {
-                worktree_icon().icon().size(ROW_ICON_SIZE).into()
-            })
-            .center(Length::Fixed(ROW_ICON_WIDTH)),
-            activity.unwrap_or("Worktree"),
-        ),
-        widget::container(crate::interaction::tooltip(
-            crate::ui_controls::FadeText::heading(
-                worktree.map_or(&*chrome.subheading, |row| &*row.chrome.label),
-            )
-            .width(Length::Fill),
-            worktree.map_or(&*chrome.subheading, |row| &*row.chrome.tooltip),
-        ))
-        .width(Length::Fill)
-        .into(),
-    ]);
+    let scale = |button: crate::ui_controls::IconButton<'a, SidebarAction>| {
+        if compact { button.compact() } else { button }
+    };
+    let mut controls = Vec::with_capacity(3);
     // Pushing belongs to the branch the header names, not to the commit box:
     // committed work is pushed from whichever Git view is open, and the
     // commit box is gone while there is nothing to commit. Files and Pull
     // requests have no place for the publish form it may open.
     if matches!(view, PanelView::Git(_))
         && matches!(source.data_state, SidebarDataState::Ready)
-        && let Some(upload) = upload_control(source, modal_open)
+        && let Some(upload) = upload_control(source, modal_open, compact)
     {
-        header = header.push(upload);
+        controls.push(upload);
     }
     if let Some(branch) = worktree
         .and_then(|row| row.branch.as_deref())
         .filter(|_| !worktree.is_some_and(|row| row.detached))
     {
-        header = header.push(icon_action(
-            Icon::CopyPath,
-            format!("Copy branch {branch}"),
-            gated(
+        controls.push(
+            scale(crate::ui_controls::icon_button(
+                Icon::CopyPath,
+                format!("Copy branch {branch}"),
+            ))
+            .on_press_maybe(gated(
                 SidebarAction::ProjectCommand {
                     project_id: key.project_id,
                     worktree_id: Some(key.worktree_id),
                     command: ProjectCommand::CopyBranch,
                 },
                 modal_open,
-            ),
-            entity_id("source.copy-branch", key.worktree_id),
-        ));
+            ))
+            .id(entity_id("source.copy-branch", key.worktree_id))
+            .into(),
+        );
     }
     match view {
         PanelView::Files => {
-            header = header.push(
-                crate::ui_controls::icon_button(
+            controls.push(
+                scale(crate::ui_controls::icon_button(
                     Icon::Search,
                     if state.files_filter_open {
                         "Hide file filter"
                     } else {
                         "Filter files"
                     },
-                )
+                ))
                 .selected(state.files_filter_open)
                 .on_press_maybe(gated(
                     SidebarAction::ToggleFilesFilter { key: key.clone() },
                     modal_open,
                 ))
-                .id(chrome.files_filter_id.clone()),
+                .id(chrome.files_filter_id.clone())
+                .into(),
             );
         }
         // File browsing is always a tree, so only a list of changed files
         // offers the tree/flat switch: the flat list exists for reading
         // diffs, not for browsing. An empty list has nothing to arrange.
         PanelView::Git(tab) if lists_changed_files(source, tab) => {
-            header = header.push(list_mode_toggle(
+            controls.push(list_mode_toggle(
                 key,
                 chrome,
-                state.change_list_mode,
+                state.change_list_mode(),
                 modal_open,
+                compact,
             ));
         }
         PanelView::Git(_) | PanelView::PullRequests => {}
+    }
+    HeaderParts {
+        activity,
+        title: worktree.map_or(&*chrome.subheading, |row| &*row.chrome.label),
+        tooltip: worktree.map_or(&*chrome.subheading, |row| &*row.chrome.tooltip),
+        controls,
+    }
+}
+
+/// The worktree title row of the standalone and full-height panels.
+fn source_control_header<'a>(
+    state: &'a SidebarState,
+    source: &'a SourceControlModel,
+    worktree: Option<&'a SidebarWorktree>,
+    modal_open: bool,
+    view: PanelView,
+) -> Element<'a, SidebarAction> {
+    let parts = source_control_header_parts(state, source, worktree, modal_open, view, false);
+    // Replace the identity glyph in place: neither the title nor the body
+    // gives up room when a background read or mutation starts.
+    let mut header = widget::row::with_children(vec![
+        crate::interaction::tooltip(
+            widget::container(if parts.activity.is_some() {
+                crate::ui_controls::activity_spinner(14.0, design::muted_icon_color)
+            } else {
+                worktree_icon().icon().size(ROW_ICON_SIZE).into()
+            })
+            .center(Length::Fixed(ROW_ICON_WIDTH)),
+            parts.activity.unwrap_or("Worktree"),
+        ),
+        widget::container(crate::interaction::tooltip(
+            crate::ui_controls::FadeText::heading(parts.title).width(Length::Fill),
+            parts.tooltip,
+        ))
+        .width(Length::Fill)
+        .into(),
+    ]);
+    for control in parts.controls {
+        header = header.push(control);
     }
     header
         .align_y(Alignment::Center)
@@ -11587,6 +11660,112 @@ fn source_control_notices<'a>(
         ))
 }
 
+/// What a worktree panel shows beneath its header and navigation, before
+/// it is laid out: the notices, the view's content at its natural height,
+/// and the commit box, which the layout pins below the content.
+struct PanelParts<'a> {
+    notices: cosmic::iced::widget::Column<'a, SidebarAction, cosmic::Theme, cosmic::Renderer>,
+    /// Whether `notices` says anything; empty, it still takes its spacing.
+    has_notices: bool,
+    content: PanelContent<'a>,
+    footer: Option<Element<'a, SidebarAction>>,
+}
+
+enum PanelContent<'a> {
+    /// Nothing beneath the notices: the worktree is loading or unreadable,
+    /// or the shell renders the view; see `worktree_sidebar_with_body`.
+    None,
+    Files(FilesParts<'a>),
+    /// A Git view's rows, then the publish form when it is open.
+    Git(Element<'a, SidebarAction>),
+}
+
+fn panel_parts<'a>(
+    state: &'a SidebarState,
+    source: &'a SourceControlModel,
+    editors: &'a [SidebarEditor],
+    file_management: bool,
+    modal_open: bool,
+    view: PanelView,
+) -> PanelParts<'a> {
+    let chrome = &source.chrome;
+    let key = &source.key;
+    let mut notices = source_control_notices(source);
+    let has_notices = source.error.is_some()
+        || matches!(source.data_state, SidebarDataState::Error(_))
+        || (matches!(source.data_state, SidebarDataState::Ready)
+            && source.unpushable_reason().is_some());
+    let content =
+        match (&source.data_state, view) {
+            // A read usually finishes within a frame or two, and a caption that
+            // says "loading" for that long is a flash of text where the files
+            // are about to be. The panel stays blank under its header; the
+            // header's own busy spinner is what says a read is running.
+            (SidebarDataState::Loading, _) => PanelContent::None,
+            (SidebarDataState::Error(message), _) => {
+                notices = notices
+                    .push(
+                        design::caption(format!("Couldn’t read this worktree. {message}"))
+                            .wrapping(cosmic::iced::widget::text::Wrapping::Word),
+                    )
+                    .push(
+                        crate::ui_controls::button::secondary("Try again")
+                            .id(chrome.retry_id.clone())
+                            .on_press_maybe(gated(
+                                SidebarAction::RefreshWorktree { key: key.clone() },
+                                modal_open,
+                            )),
+                    );
+                PanelContent::None
+            }
+            (SidebarDataState::Ready, PanelView::PullRequests) => PanelContent::None,
+            (SidebarDataState::Ready, PanelView::Files) => PanelContent::Files(
+                files_section_parts(state, source, modal_open, editors, file_management),
+            ),
+            (SidebarDataState::Ready, PanelView::Git(tab)) => {
+                let body = match tab {
+                    ChangesTab::Changes => changes_section(state, source, modal_open),
+                    ChangesTab::Branch => branch_changes_section(state, source, modal_open),
+                    ChangesTab::History => history_section(state, source, modal_open),
+                };
+                // The publish form is several rows tall and grows a wrapping
+                // refusal, so it scrolls with the rows: pinned beside the commit
+                // box it could push its own Cancel and Publish past the bottom of
+                // a short panel. The header opens it from any view, so every
+                // view shows it.
+                PanelContent::Git(
+                    match state
+                        .publish_draft()
+                        .filter(|draft| draft.key == source.key)
+                    {
+                        Some(publish) => widget::column::with_children(vec![
+                            body,
+                            crate::design::horizontal_rule(),
+                            publish_picker(source, publish, modal_open),
+                        ])
+                        .spacing(space::XS)
+                        .into(),
+                        None => body,
+                    },
+                )
+            }
+        };
+    // Committing is the panel's terminal action, so it sits at the panel's
+    // bottom edge rather than after however many change rows there are. It
+    // belongs to the working tree, so only the working-tree view carries it,
+    // and only while there is something to commit.
+    let footer = (matches!(content, PanelContent::Git(_))
+        && view == PanelView::Git(ChangesTab::Changes)
+        && offers_commit(state, source))
+    .then(|| changes_footer(state, source, modal_open));
+    PanelParts {
+        notices,
+        has_notices,
+        content,
+        footer,
+    }
+}
+
 /// Shared worktree identity and loading slots around file or Git navigation.
 fn source_control_panel<'a>(
     state: &'a SidebarState,
@@ -11599,116 +11778,199 @@ fn source_control_panel<'a>(
     navigation: PanelNavigation,
     width: f32,
 ) -> Element<'a, SidebarAction> {
-    let chrome = &source.chrome;
-    let key = &source.key;
     let view = PanelView::new(panel, navigation, state);
     let header = source_control_header(state, source, worktree, modal_open, view);
     let tabs = panel_navigation(source, modal_open, view, navigation, width);
-    let mut notices = source_control_notices(source);
-
-    match &source.data_state {
-        SidebarDataState::Loading => {
-            // A read usually finishes within a frame or two, and a caption
-            // that says "loading" for that long is a flash of text where the
-            // files are about to be. The panel stays blank under its header;
-            // the header's own busy spinner is what says a read is running.
-            return worktree_panel_chrome(header, tabs, notices.into(), None);
+    let parts = panel_parts(state, source, editors, file_management, modal_open, view);
+    let notices = parts.notices.into();
+    match parts.content {
+        PanelContent::None => worktree_panel_chrome(header, tabs, notices, None),
+        PanelContent::Files(files) => {
+            worktree_panel_chrome(header, tabs, notices, Some(files.scrolled(&source.key)))
         }
-        SidebarDataState::Error(message) => {
-            notices = notices
-                .push(
-                    design::caption(format!("Couldn’t read this worktree. {message}"))
-                        .wrapping(cosmic::iced::widget::text::Wrapping::Word),
-                )
-                .push(
-                    crate::ui_controls::button::secondary("Try again")
-                        .id(chrome.retry_id.clone())
-                        .on_press_maybe(gated(
-                            SidebarAction::RefreshWorktree { key: key.clone() },
-                            modal_open,
-                        )),
-                );
-            return worktree_panel_chrome(header, tabs, notices.into(), None);
-        }
-        SidebarDataState::Ready => {}
-    }
-
-    // The shell renders this panel's body; see `worktree_sidebar_with_body`.
-    if matches!(view, PanelView::PullRequests) {
-        return worktree_panel_chrome(header, tabs, notices.into(), None);
-    }
-    let PanelView::Git(tab) = view else {
-        return worktree_panel_chrome(
+        PanelContent::Git(body) => worktree_panel_chrome_with_footer(
             header,
             tabs,
-            notices.into(),
-            Some(files_section(
-                state,
-                source,
-                modal_open,
-                editors,
-                file_management,
+            notices,
+            // The rows pass under the tab row and the commit box's rule;
+            // they fade into the pane there rather than being cut at either
+            // edge.
+            Some(crate::interaction::keyboard_list(
+                crate::interaction::overflow_fade_y(
+                    widget::scrollable(
+                        widget::container(body)
+                            .padding(design::with_vertical_rail(Padding::from([0.0, space::S])))
+                            .width(Length::Fill),
+                    )
+                    .direction(sidebar_scroll_direction())
+                    .class(cosmic::style::iced::Scrollable::Minimal)
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+                    design::base,
+                ),
+                !modal_open,
             )),
-        );
-    };
+            parts.footer.map(|footer| {
+                widget::container(footer)
+                    .padding(Padding::from([space::S, space::S]))
+                    .width(Length::Fill)
+                    .into()
+            }),
+        ),
+    }
+}
 
-    let body = match tab {
-        ChangesTab::Changes => changes_section(state, source, modal_open),
-        ChangesTab::Branch => branch_changes_section(state, source, modal_open),
-        ChangesTab::History => history_section(state, source, modal_open),
+/// A source-control section of the context inspector's floating card, in
+/// pieces the card lays out itself. Everything is at its natural height: the
+/// card is as tall as its content and scrolls as one region once it runs out
+/// of room, so nothing here scrolls, fades at an edge or fills its height.
+///
+/// The body and footer carry no horizontal inset of their own; the card
+/// insets its sections. Rows keep their own small inset for their hover fill.
+pub struct InspectorPanel<'a> {
+    /// What heads the section: the branch (or a detached head or folder
+    /// label) and its tooltip. `None` while no worktree is read.
+    pub title: Option<(String, String)>,
+    /// What the header's leading glyph says is happening - loading the
+    /// worktree, searching files, loading commits, a mutation in progress -
+    /// for the app to show as a spinner; `None` at rest.
+    pub busy: Option<&'static str>,
+    /// The controls the section's header row ends with, in order: upload or
+    /// publish, copy branch, then the files filter or the tree/flat switch.
+    /// Compact icon buttons, sized for a dense header row.
+    pub controls: Vec<Element<'a, SidebarAction>>,
+    /// Notices, then for Git the Uncommitted / Branch / History pills and the
+    /// view's rows (and the publish form when open); for Files the filter,
+    /// the file rows and their pager. Arrow keys move between its rows; a
+    /// row moved to is revealed only by a scrollable inside the
+    /// [`keyboard_list`](crate::interaction::keyboard_list) that moves it,
+    /// so the card wraps its own scrollable in one too.
+    pub body: Element<'a, SidebarAction>,
+    /// The commit box, only while the Uncommitted view has something to
+    /// commit. The card pins it at its bottom edge.
+    pub footer: Option<Element<'a, SidebarAction>>,
+}
+
+/// The Git section of the context inspector's floating card; see
+/// [`InspectorPanel`].
+pub fn git_inspector_panel<'a>(
+    model: &'a SidebarModel,
+    state: &'a SidebarState,
+    modal_open: bool,
+) -> InspectorPanel<'a> {
+    inspector_panel(model, state, modal_open, WorktreePanel::Changes)
+}
+
+/// The Files section of the context inspector's floating card; see
+/// [`InspectorPanel`].
+pub fn files_inspector_panel<'a>(
+    model: &'a SidebarModel,
+    state: &'a SidebarState,
+    modal_open: bool,
+) -> InspectorPanel<'a> {
+    inspector_panel(model, state, modal_open, WorktreePanel::Files)
+}
+
+fn inspector_panel<'a>(
+    model: &'a SidebarModel,
+    state: &'a SidebarState,
+    modal_open: bool,
+    panel: WorktreePanel,
+) -> InspectorPanel<'a> {
+    let Some(source) = bound_source_control(model, state) else {
+        let loading = state.active_worktree().is_some();
+        return InspectorPanel {
+            title: None,
+            busy: loading.then_some("Loading worktree…"),
+            controls: Vec::new(),
+            // The spinner says a read is running; a caption would flash.
+            body: if loading {
+                widget::Space::new().into()
+            } else {
+                unbound_placeholder(state, modal_open)
+            },
+            footer: None,
+        };
     };
-    // The publish form is several rows tall and grows a wrapping refusal, so
-    // it stays in the scroll region: pinned beside the commit box it could
-    // push its own Cancel and Publish past the bottom of a short panel. The
-    // header opens it from any view, so every view shows it.
-    let body = match state
-        .publish_draft()
-        .filter(|draft| draft.key == source.key)
-    {
-        Some(publish) => widget::column::with_children(vec![
-            body,
-            crate::design::horizontal_rule(),
-            publish_picker(source, publish, modal_open),
-        ])
-        .spacing(space::XS)
-        .into(),
-        None => body,
-    };
-    // Committing is the panel's terminal action, so it sits at the panel's
-    // bottom edge rather than after however many change rows the scroll
-    // region happens to hold. It belongs to the working tree, so only the
-    // working-tree view carries it, and only while there is something to
-    // commit.
-    let footer = (matches!(tab, ChangesTab::Changes) && offers_commit(state, source)).then(|| {
-        widget::container(changes_footer(state, source, modal_open))
-            .padding(Padding::from([space::S, space::S]))
+    let worktree = bound_worktree(model, source);
+    let view = PanelView::new(panel, PanelNavigation::GitViews, state);
+    let header = source_control_header_parts(state, source, worktree, modal_open, view, true);
+    let file_management =
+        model.file_management && matches!(model.data_state, SidebarDataState::Ready);
+    let parts = panel_parts(
+        state,
+        source,
+        &model.external_editors,
+        file_management,
+        modal_open,
+        view,
+    );
+    // Natural height, so nothing absent may leave a gap: the notices take
+    // room only when they say something. Each child stays in its slot, so
+    // the rows' state survives a notice coming and going.
+    let notices = parts.notices;
+    let mut body = widget::column::with_capacity(3).push(slot(parts.has_notices.then(|| {
+        widget::container(notices)
+            .padding([0.0, 0.0, space::XS, 0.0])
             .width(Length::Fill)
             .into()
-    });
+    })));
+    if let PanelView::Git(_) = view {
+        body = body.push(crate::ui_controls::pill_tabs(git_view_tabs(
+            source, modal_open, view,
+        )));
+    }
+    body = match parts.content {
+        PanelContent::None => body,
+        PanelContent::Files(files) => body.push(files.natural()),
+        PanelContent::Git(content) => body.push(content),
+    };
+    InspectorPanel {
+        title: Some((header.title.to_owned(), header.tooltip.to_owned())),
+        busy: header.activity,
+        controls: header.controls,
+        body: crate::interaction::keyboard_list(body.width(Length::Fill), !modal_open),
+        footer: parts.footer,
+    }
+}
 
-    worktree_panel_chrome_with_footer(
-        header,
-        tabs,
-        notices.into(),
-        // The rows pass under the tab row and the commit box's rule; they
-        // fade into the pane there rather than being cut at either edge.
-        Some(crate::interaction::keyboard_list(
-            crate::interaction::overflow_fade_y(
-                widget::scrollable(
-                    widget::container(body)
-                        .padding(design::with_vertical_rail(Padding::from([0.0, space::S])))
-                        .width(Length::Fill),
-                )
-                .direction(sidebar_scroll_direction())
-                .class(cosmic::style::iced::Scrollable::Minimal)
-                .width(Length::Fill)
-                .height(Length::Fill),
-                design::base,
+/// The Git panel's Uncommitted, Branch and History views as tabs, each
+/// counting the files it lists.
+fn git_view_tabs<'a>(
+    source: &'a SourceControlModel,
+    modal_open: bool,
+    view: PanelView,
+) -> Vec<crate::ui_controls::ViewTab<'a, SidebarAction>> {
+    ChangesTab::ALL
+        .into_iter()
+        .map(|tab| crate::ui_controls::ViewTab {
+            label: Cow::Borrowed(tab.label()),
+            description: Cow::Borrowed(tab.description()),
+            count: match tab {
+                ChangesTab::Changes => source
+                    .change_count_label
+                    .as_deref()
+                    .map(|count| (Cow::Borrowed(count), crate::ui_controls::CountTone::Neutral)),
+                ChangesTab::Branch => match &source.branch_changes {
+                    BranchChanges::Ready(branch) if !branch.rows.is_empty() => Some((
+                        Cow::Borrowed(&*branch.count_label),
+                        crate::ui_controls::CountTone::Neutral,
+                    )),
+                    _ => None,
+                },
+                ChangesTab::History => None,
+            },
+            selected: view == PanelView::Git(tab),
+            id: Some(source.chrome.changes_tab_id(tab).clone()),
+            on_press: gated(
+                SidebarAction::SetChangesTab {
+                    key: source.key.clone(),
+                    tab,
+                },
+                modal_open,
             ),
-            !modal_open,
-        )),
-        footer,
-    )
+        })
+        .collect()
 }
 
 /// The pane's one row of navigation, or `None` where there is nothing to
@@ -11725,43 +11987,10 @@ fn panel_navigation<'a>(
     navigation: PanelNavigation,
     width: f32,
 ) -> Option<Element<'a, SidebarAction>> {
-    let key = &source.key;
     let chrome = &source.chrome;
-    let changes_count = || {
-        source
-            .change_count_label
-            .as_deref()
-            .map(|count| (Cow::Borrowed(count), crate::ui_controls::CountTone::Neutral))
-    };
     let tabs = match navigation {
         PanelNavigation::None => return None,
-        PanelNavigation::GitViews => ChangesTab::ALL
-            .into_iter()
-            .map(|tab| crate::ui_controls::ViewTab {
-                label: Cow::Borrowed(tab.label()),
-                description: Cow::Borrowed(tab.description()),
-                count: match tab {
-                    ChangesTab::Changes => changes_count(),
-                    ChangesTab::Branch => match &source.branch_changes {
-                        BranchChanges::Ready(branch) if !branch.rows.is_empty() => Some((
-                            Cow::Borrowed(&*branch.count_label),
-                            crate::ui_controls::CountTone::Neutral,
-                        )),
-                        _ => None,
-                    },
-                    ChangesTab::History => None,
-                },
-                selected: view == PanelView::Git(tab),
-                id: Some(chrome.changes_tab_id(tab).clone()),
-                on_press: gated(
-                    SidebarAction::SetChangesTab {
-                        key: key.clone(),
-                        tab,
-                    },
-                    modal_open,
-                ),
-            })
-            .collect(),
+        PanelNavigation::GitViews => git_view_tabs(source, modal_open, view),
         // The host said this is a Git worktree; see `worktree_sidebar`.
         PanelNavigation::Panels => {
             let narrow = width < FULL_PANEL_LABELS_MIN_WIDTH;
@@ -11771,7 +12000,11 @@ fn panel_navigation<'a>(
                     label: Cow::Borrowed(panel.label(narrow)),
                     description: Cow::Borrowed(panel.description()),
                     count: match panel {
-                        WorktreePanel::Changes => changes_count(),
+                        WorktreePanel::Changes => {
+                            source.change_count_label.as_deref().map(|count| {
+                                (Cow::Borrowed(count), crate::ui_controls::CountTone::Neutral)
+                            })
+                        }
                         WorktreePanel::Files | WorktreePanel::PullRequests => None,
                     },
                     selected: view.panel() == panel,
@@ -11966,13 +12199,13 @@ fn panel_section<'a>(
 /// Inside that nested column the rows are the only child kind and they carry no
 /// [`Id`], which is what makes an arity nobody can fix survivable — see
 /// [`panel_row`].
-fn files_section<'a>(
+fn files_section_parts<'a>(
     state: &'a SidebarState,
     source: &'a SourceControlModel,
     modal_open: bool,
     editors: &'a [SidebarEditor],
     file_management: bool,
-) -> Element<'a, SidebarAction> {
+) -> FilesParts<'a> {
     let key = &source.key;
     let filter_key = key.clone();
     // A text input with no `on_input` is disabled, which is what standing the
@@ -12088,18 +12321,18 @@ fn files_section<'a>(
                 widget::container(file_icon)
                     .center_x(Length::Fixed(ROW_ICON_WIDTH))
                     .into(),
-                crate::ui_controls::file_label(if flat || page > 0 {
-                    row.path.display()
+                if flat || page > 0 {
+                    flat_file_label(&row.path, row.ignored)
                 } else {
-                    Cow::Borrowed(&*chrome.label)
-                })
-                .class(if row.ignored {
-                    theme::Text::Custom(design::muted_text)
-                } else {
-                    theme::Text::Default
-                })
-                .width(Length::Fill)
-                .into(),
+                    crate::ui_controls::file_label(&*chrome.label)
+                        .class(if row.ignored {
+                            theme::Text::Custom(design::muted_text)
+                        } else {
+                            theme::Text::Default
+                        })
+                        .width(Length::Fill)
+                        .into()
+                },
             ])
             .align_y(Alignment::Center)
             .spacing(space::XS),
@@ -12137,41 +12370,111 @@ fn files_section<'a>(
                 .into()
         })),
     ]);
-    widget::column::with_children(vec![
-        widget::container(
-            widget::column::with_children(vec![
-                slot(state.files_filter_open.then(|| filter.into())),
-                slot(notice.map(|notice| design::caption(notice).into())),
-            ])
-            .spacing(space::XS),
-        )
-        .padding([0.0, space::S])
-        .width(Length::Fill)
-        .into(),
-        crate::interaction::overflow_fade_y(
-            widget::scrollable(
-                widget::container(list)
-                    .padding(design::with_vertical_rail(Padding::from([
-                        space::XS,
-                        space::S,
-                    ])))
-                    .width(Length::Fill),
-            )
-            .id(files_scroll_id(key))
-            .direction(sidebar_scroll_direction())
-            .class(cosmic::style::iced::Scrollable::Minimal)
-            .width(Length::Fill)
-            .height(Length::Fill),
-            design::base,
-        ),
-        if flat {
+    FilesParts {
+        filter: state.files_filter_open.then(|| filter.into()),
+        notice: notice.map(|notice| design::caption(notice).into()),
+        list: list.into(),
+        pager: if flat {
             cosmic::iced::widget::Space::new().height(0).into()
         } else {
             file_pager(state, key, hidden, modal_open)
         },
-    ])
-    .height(Length::Fill)
-    .into()
+    }
+}
+
+/// The tracked-file tree in pieces, laid out either filling a pane with the
+/// rows scrolling between the options and the pager, or at natural height
+/// for a region that scrolls as a whole.
+struct FilesParts<'a> {
+    /// The filter, while it is open.
+    filter: Option<Element<'a, SidebarAction>>,
+    /// Why there are no rows, or that they are still being read.
+    notice: Option<Element<'a, SidebarAction>>,
+    /// The rows, then what a flat filter left out.
+    list: Element<'a, SidebarAction>,
+    pager: Element<'a, SidebarAction>,
+}
+
+impl<'a> FilesParts<'a> {
+    /// Filling the pane, with only the rows scrolling.
+    fn scrolled(self, key: &ActiveWorktreeKey) -> Element<'a, SidebarAction> {
+        widget::column::with_children(vec![
+            widget::container(
+                widget::column::with_children(vec![slot(self.filter), slot(self.notice)])
+                    .spacing(space::XS),
+            )
+            .padding([0.0, space::S])
+            .width(Length::Fill)
+            .into(),
+            crate::interaction::overflow_fade_y(
+                widget::scrollable(
+                    widget::container(self.list)
+                        .padding(design::with_vertical_rail(Padding::from([
+                            space::XS,
+                            space::S,
+                        ])))
+                        .width(Length::Fill),
+                )
+                .id(files_scroll_id(key))
+                .direction(sidebar_scroll_direction())
+                .class(cosmic::style::iced::Scrollable::Minimal)
+                .width(Length::Fill)
+                .height(Length::Fill),
+                design::base,
+            ),
+            self.pager,
+        ])
+        .height(Length::Fill)
+        .into()
+    }
+
+    /// At its natural height, with no scrollable of its own. What is
+    /// absent leaves no gap; each part keeps its slot, so the rows' state
+    /// survives the filter opening.
+    fn natural(self) -> Element<'a, SidebarAction> {
+        let spaced = |part: Element<'a, SidebarAction>| -> Element<'a, SidebarAction> {
+            widget::container(part)
+                .padding([0.0, 0.0, space::XS, 0.0])
+                .width(Length::Fill)
+                .into()
+        };
+        widget::column::with_children(vec![
+            slot(self.filter.map(spaced)),
+            slot(self.notice.map(spaced)),
+            self.list,
+            self.pager,
+        ])
+        .width(Length::Fill)
+        .into()
+    }
+}
+
+/// A file as a flat list names it: its name, then the folder it is in as a
+/// faint caption on the same line ("cache.rs  src"). The name keeps its
+/// width; the folder gives way first in a narrow pane.
+fn flat_file_label<'a>(path: &'a RepoPath, faint: bool) -> Element<'a, SidebarAction> {
+    let name = crate::ui_controls::file_label(path.file_name()).class(if faint {
+        theme::Text::Custom(design::muted_text)
+    } else {
+        theme::Text::Default
+    });
+    match path
+        .as_path()
+        .parent()
+        .filter(|folder| !folder.as_os_str().is_empty())
+    {
+        None => name.width(Length::Fill).into(),
+        Some(folder) => widget::row::with_children(vec![
+            name.into(),
+            crate::ui_controls::shrinkable(crate::ui_controls::FadeText::caption(
+                folder.to_string_lossy(),
+            )),
+        ])
+        .spacing(space::XS)
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .into(),
+    }
 }
 
 fn file_pager<'a>(
@@ -12396,12 +12699,17 @@ fn list_mode_toggle<'a>(
     chrome: &SourceControlChrome,
     current: FileListMode,
     modal_open: bool,
+    compact: bool,
 ) -> Element<'a, SidebarAction> {
     let (label, icon, mode) = match current {
         FileListMode::Tree => ("View as list", Icon::List, FileListMode::Flat),
         FileListMode::Flat => ("View as tree", Icon::Tree, FileListMode::Tree),
     };
-    crate::ui_controls::icon_button(icon, label)
+    let mut button = crate::ui_controls::icon_button(icon, label);
+    if compact {
+        button = button.compact();
+    }
+    button
         .on_press_maybe(gated(
             SidebarAction::SetChangeListMode {
                 key: key.clone(),
@@ -12700,7 +13008,7 @@ fn branch_changes_section<'a>(
             ))
             .into();
     }
-    let flat = state.change_list_mode == FileListMode::Flat;
+    let flat = state.change_list_mode() == FileListMode::Flat;
     let scope = ChangeTreeScope::Branch;
     let collapsed = state.collapsed_change_directories.get(&scope);
     let (tree, total) = change_row_page(
@@ -12762,13 +13070,17 @@ fn branch_changes_section<'a>(
                 if flat { 0 } else { file.depth },
                 widget::row::with_children(vec![
                     crate::file_icon::icon(row.entry.path.as_path()).into(),
-                    crate::ui_controls::file_label(if !flat && row.entry.old_path.is_none() {
-                        row.entry.path.file_name()
+                    if row.entry.old_path.is_some() {
+                        crate::ui_controls::file_label(&*row.label)
+                            .width(Length::Fill)
+                            .into()
+                    } else if flat {
+                        flat_file_label(&row.entry.path, false)
                     } else {
-                        Cow::Borrowed(&*row.label)
-                    })
-                    .width(Length::Fill)
-                    .into(),
+                        crate::ui_controls::file_label(row.entry.path.file_name())
+                            .width(Length::Fill)
+                            .into()
+                    },
                     semantic_caption(&*row.status, tone),
                     design::caption(&*row.counts).into(),
                 ])
@@ -12804,7 +13116,7 @@ fn change_group_view<'a>(
     group: &'a ChangeGroup,
     modal_open: bool,
 ) -> Element<'a, SidebarAction> {
-    let flat = state.change_list_mode == FileListMode::Flat;
+    let flat = state.change_list_mode() == FileListMode::Flat;
     let scope = ChangeTreeScope::Area(group.area);
     let collapsed = state.collapsed_change_directories.get(&scope);
     let (tree, total) = change_row_page(
@@ -12942,13 +13254,17 @@ fn change_row_view<'a>(
             widget::container(crate::file_icon::icon(row.entry.path.as_path()))
                 .center_x(Length::Fixed(ROW_ICON_WIDTH))
                 .into(),
-            crate::ui_controls::file_label(if tree && row.entry.old_path.is_none() {
-                row.entry.path.file_name()
+            if row.entry.old_path.is_some() {
+                crate::ui_controls::file_label(&*chrome.label)
+                    .width(Length::Fill)
+                    .into()
+            } else if tree {
+                crate::ui_controls::file_label(row.entry.path.file_name())
+                    .width(Length::Fill)
+                    .into()
             } else {
-                Cow::Borrowed(&*chrome.label)
-            })
-            .width(Length::Fill)
-            .into(),
+                flat_file_label(&row.entry.path, false)
+            },
             widget::container(status)
                 .align_right(CHANGE_STATUS_WIDTH)
                 .center_y(Length::Fill)
@@ -13306,7 +13622,11 @@ fn offers_commit(state: &SidebarState, source: &SourceControlModel) -> bool {
 fn upload_control<'a>(
     source: &'a SourceControlModel,
     modal_open: bool,
+    compact: bool,
 ) -> Option<Element<'a, SidebarAction>> {
+    let scale = |button: crate::ui_controls::IconButton<'a, SidebarAction>| {
+        if compact { button.compact() } else { button }
+    };
     let key = &source.key;
     let chrome = &source.chrome;
     let branch = source.branch.as_ref()?;
@@ -13323,7 +13643,7 @@ fn upload_control<'a>(
             let detail = counts
                 .as_ref()
                 .map_or_else(String::new, |counts| format!(" · {counts}"));
-            let push = crate::ui_controls::icon_button(
+            let push = scale(crate::ui_controls::icon_button(
                 Icon::Push,
                 format!(
                     "Push {} to {}{detail}",
@@ -13333,7 +13653,7 @@ fn upload_control<'a>(
                         .map(|reference| format!("{}:{}", target.remote(), reference.as_str()))
                         .unwrap_or_else(|_| target.remote().to_owned())
                 ),
-            )
+            ))
             .on_press_maybe(
                 (source.can_push() && !modal_open).then(|| SidebarAction::Push {
                     key: key.clone(),
@@ -13353,10 +13673,10 @@ fn upload_control<'a>(
         // A repository with no remote has nowhere to publish to.
         None if source.remotes.is_empty() => None,
         None if !source.upstream_reported() => Some(
-            crate::ui_controls::icon_button(
+            scale(crate::ui_controls::icon_button(
                 Icon::Push,
                 format!("Publish {}… Choose a remote and upstream", branch.as_str()),
-            )
+            ))
             .on_press_maybe((source.can_publish() && !modal_open).then(|| {
                 SidebarAction::OpenPublish {
                     key: key.clone(),
@@ -14362,6 +14682,7 @@ fn resize_handle(width: f32, modal_open: bool) -> Splitter<'static, SidebarActio
         |width| SidebarAction::Resize { width },
         || SidebarAction::ResizeFinished,
     )
+    .quiet()
 }
 
 /// A badge's palette. `Warning` and `Danger` are for what needs the user;

@@ -3179,24 +3179,61 @@ fn modal_backdrop_dismisses_without_leaking_clicks_or_dismissing_surface_padding
     }
 }
 
+/// Work under way reads as under way, not done: it outranks a confirmation
+/// for the header's control, which then turns instead of showing a check,
+/// yields to anything that needs the person, and stays until its operation
+/// resolves it.
 #[test]
-fn a_device_file_open_in_progress_waits_for_its_outcome() {
+fn work_in_progress_waits_for_its_outcome_and_is_not_shown_as_done() {
     let now = Instant::now();
     let key = NoticeKey::DeviceFileOpen(uuid::Uuid::new_v4());
     let mut log = NoticeLog::default();
+    log.record_at(TransientNotice::success("Copied."), now);
     log.record_at(
-        TransientNotice::success("Opening report.pdf from fw16… 10%").with_key(key.clone()),
+        TransientNotice::progress(key.clone(), "Opening report.pdf from fw16… 10%"),
         now,
     );
-    log.record_at(TransientNotice::success("Copied."), now);
+    assert_eq!(log.severity(), Some(NoticeSeverity::Progress));
+    assert_eq!(
+        NoticeSeverity::Progress.icon(),
+        None,
+        "work under way turns rather than showing a static mark"
+    );
+
     log.expire(now + NOTICE_SUCCESS_LIFETIME * 10);
     let remaining = log
         .recent()
         .map(|entry| entry.notice.message.as_str())
         .collect::<Vec<_>>();
     assert_eq!(remaining, ["Opening report.pdf from fw16… 10%"]);
-    log.resolve(key);
-    assert!(log.is_empty());
+
+    log.record_at(
+        TransientNotice::progress(key.clone(), "Opening report.pdf from fw16… 10%"),
+        now,
+    );
+    assert_eq!(
+        log.recent().next().map(|entry| entry.repeats),
+        Some(1),
+        "the same work raised again is not a repeat"
+    );
+
+    // A flood of failures pushes out older failures before the work.
+    for n in 0..NOTICE_LOG_CAPACITY {
+        log.record_at(TransientNotice::error(format!("Failure {n}")), now);
+    }
+    assert!(log.has(key.clone()), "work under way outlasts a flood");
+
+    log.record_at(TransientNotice::warning("Saving is behind."), now);
+    assert_eq!(log.severity(), Some(NoticeSeverity::Error));
+
+    let before = log.len();
+    log.resolve(key.clone());
+    assert_eq!(
+        log.len(),
+        before - 1,
+        "resolving the work withdraws only its notice"
+    );
+    assert!(!log.has(key));
 }
 
 /// A key names one operation on one object: raising it again replaces
@@ -3914,7 +3951,6 @@ fn editor_input_projects_only_when_it_changes_what_the_projection_reads() {
             card,
             action: repository_widget::EditorLspAction::Hover(None),
         }),
-        Message::ContextSectionsMeasured(240.0),
         Message::Palette(palette_ui::Action::Query("note".into())),
         Message::ContextInspector(InspectorAction::Resize {
             width: app.settings.inspector_width + 0.2,
@@ -3923,7 +3959,6 @@ fn editor_input_projects_only_when_it_changes_what_the_projection_reads() {
         drop(app.update(message));
     }
     assert_eq!(projections(), before, "pane-local input projects nothing");
-    assert_eq!(app.context_sections_height, Some(240.0));
 
     // A clean file's first edit makes it block navigation. The capture
     // treats that as projected state, though no stage reads it yet, so the
@@ -5119,11 +5154,12 @@ fn surfaces_and_rules_reach_a_free_right_edge_while_controls_keep_out_of_its_bor
         assert_eq!(app.trailing_edge_inset(), border);
         if inspector {
             // A pane measured wide enough to dock its inspector, as the
-            // strip beside the sidebar measures itself, so the inspector
-            // ends where the window does rather than past it.
+            // strip beside the sidebar measures itself inside the resize
+            // border's inset, so the inspector ends where the strip does
+            // rather than past it.
             let sidebar =
                 sidebar::effective_width(app.projects_sidebar_mode(), app.settings.sidebar_width);
-            drop(app.workspace.resize_viewport(width - sidebar));
+            drop(app.workspace.resize_viewport(width - sidebar - border));
             let card = app.workspace.focused().unwrap();
             app.open_pane_inspector_now(card);
             assert_eq!(
@@ -12353,7 +12389,6 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         window_scale_factor: 1.0,
         window_width: 1_600.0,
         window_height: 900.0,
-        context_sections_height: None,
         window_filled: false,
         window_state_observed: false,
         right_edge_tiled: false,
