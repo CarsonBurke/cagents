@@ -1,8 +1,6 @@
 package dev.cagents.mobile.android.ui
 
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.PickVisualMediaRequest
-import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -34,21 +32,47 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import dev.cagents.mobile.client.Conversation
+import dev.cagents.mobile.client.photoHint
+import dev.cagents.mobile.client.reasoningFor
 import dev.cagents.mobile.protocol.FastModeState
 import dev.cagents.mobile.protocol.Feature
+
+/** Where the sheet was opened: the composer's + adds to the message; the conversation's settings only change it. */
+internal enum class SheetFrom { Composer, Settings }
+
+/**
+ * What the sheet has for a conversation, which also decides whether the
+ * composer shows its +.
+ */
+internal class SheetOffer(conversation: Conversation, caps: Capabilities) {
+    private val state = conversation.state
+    private val catalog = conversation.catalog
+    val settings = caps.can(Feature.ChatSettings)
+    val photo = caps.can(Feature.ConversationDetails) && state.canAttachImage
+    /** The computer that would offer photos once updated, while it doesn't. */
+    val photosOn = if (photo) null else caps.updateFor(Feature.ConversationDetails)
+    val compact = settings && state.controls?.compact == true
+    private val commands = caps.can(Feature.SlashCommands)
+    val skills = commands && catalog.skills.isNotEmpty()
+    /** Commands, skills, or compacting, whichever the computer runs. */
+    val typed = commands && (catalog.commands.isNotEmpty() || catalog.skills.isNotEmpty() || compact)
+    val any get() = photo || settings || typed
+}
 
 /**
  * What can be added to the next message and changed about the conversation:
  * a photo, a command or skill, the model and its reasoning, the permission
- * mode, fast mode, and compacting. Opened from the composer's + and the
- * conversation's settings button. Each choice shows what the computer last
- * confirmed, so a change appears once it has taken.
+ * mode, fast mode, and compacting. Opened from the composer's +, with all of
+ * it, or from the conversation's settings, with only what changes the
+ * conversation. Each choice shows what the computer last confirmed, so a
+ * change appears once it has taken.
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -59,41 +83,47 @@ internal fun ComposerSheet(
     caps: Capabilities,
     connected: Boolean,
     watch: ConversationWatch,
+    from: SheetFrom,
+    /** Opens the photo picker, which lives with the screen so its answer outlasts the sheet. */
+    pickPhoto: () -> Unit,
 ) {
     val state = conversation.state
     val catalog = conversation.catalog
-    val settings = caps.can(Feature.ChatSettings)
-    val commands = caps.can(Feature.SlashCommands)
-    val controls = state.controls
-    val context = LocalContext.current
-    val close = { watch.settingsOpen = false }
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-        if (uri != null) watch.attach(context, uri)
-    }
-    val canAttach = caps.can(Feature.ConversationDetails) && state.canAttachImage
-    val canCompact = settings && controls?.compact == true
-    val hasCommands = commands && (catalog.commands.isNotEmpty() || catalog.skills.isNotEmpty() || canCompact)
+    val offer = SheetOffer(conversation, caps)
+    val settings = offer.settings
+    val composing = from == SheetFrom.Composer
+    val close = { watch.sheet = null }
 
     ModalBottomSheet(onDismissRequest = close, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
         Column(Modifier.verticalScroll(rememberScrollState()).navigationBarsPadding().padding(bottom = 16.dp)) {
-            if (canAttach) {
+            if (composing && offer.photo) {
                 Action(Icons.Outlined.Image, "Photo", "Attach one to the next message", enabled = !watch.sending) {
                     close()
-                    picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                    pickPhoto()
                 }
             }
-            if (hasCommands) {
-                Action(Icons.Outlined.Terminal, "Commands and skills", "Type / in the message to choose one") {
+            if (composing && offer.typed) {
+                // A command sent while a turn runs would reach the agent as words; skills still load.
+                val now = !state.busy || offer.skills
+                Action(
+                    Icons.Outlined.Terminal, "Commands and skills",
+                    when {
+                        !state.busy -> "Type / in the message to choose one"
+                        offer.skills -> "Skills now, commands when this turn ends"
+                        else -> "Available when this turn ends"
+                    },
+                    enabled = now,
+                ) {
                     close()
-                    if (!watch.text.startsWith('/')) watch.input = androidx.compose.ui.text.input.TextFieldValue("/", androidx.compose.ui.text.TextRange(1))
+                    if (!watch.text.startsWith('/')) watch.input = TextFieldValue("/", TextRange(1))
                     watch.focusField()
                 }
             }
-            if (canCompact) {
+            if (offer.compact) {
                 // As on the desktop, compaction waits for the turn to end.
                 Action(
                     Icons.Outlined.Compress, "Compact conversation",
-                    if (state.busy) "Once this turn ends" else "Summarise the history to free context",
+                    if (state.busy) "Available when this turn ends" else "Summarise the history to free context",
                     enabled = connected && !state.busy,
                 ) {
                     close()
@@ -108,7 +138,7 @@ internal fun ComposerSheet(
                         val current = model.id == state.model
                         Choice(model.label, null, current, connected) {
                             // Without a level the provider returns to its default; keep the current one where the new model has it.
-                            if (!current) vm.setModel(session, model.id, state.reasoning?.takeIf { it in model.reasoning })
+                            if (!current) vm.setModel(session, model.id, reasoningFor(model, state.reasoning))
                         }
                         if (current && model.reasoning.isNotEmpty()) {
                             FlowRow(
@@ -158,13 +188,9 @@ internal fun ComposerSheet(
             }
 
             caps.updateFor(Feature.ChatSettings)?.let { computer ->
-                Text(
-                    "Update cagents on ${computer.ifBlank { "this computer" }} to change the model and permissions from here.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.fillMaxWidth().padding(16.dp),
-                )
+                Hint("Update cagents on ${computer.ifBlank { "this computer" }} to change the model and permissions from here.")
             }
+            offer.photosOn?.takeIf { composing }?.let { Hint(photoHint(it)) }
             Spacer(Modifier.height(8.dp))
         }
     }
@@ -180,7 +206,17 @@ private fun Action(icon: androidx.compose.ui.graphics.vector.ImageVector, title:
             headlineColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f),
             supportingColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f),
         ),
-        modifier = Modifier.selectable(selected = false, enabled = enabled, role = Role.Button, onClick = onClick),
+        modifier = Modifier.clickable(enabled = enabled, role = Role.Button, onClick = onClick),
+    )
+}
+
+@Composable
+private fun Hint(text: String) {
+    Text(
+        text,
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.fillMaxWidth().padding(16.dp),
     )
 }
 

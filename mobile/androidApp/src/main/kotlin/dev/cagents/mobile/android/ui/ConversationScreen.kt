@@ -46,6 +46,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -164,7 +169,7 @@ fun ConversationScreen(
                     actions = {
                         val open = conversation?.loaded == true && conversation.ended == null && !state.exited && state.readOnly == null
                         if (open && view.capabilities.can(Feature.ChatSettings)) {
-                            IconButton(onClick = { watch.settingsOpen = true }) {
+                            IconButton(onClick = { watch.sheet = SheetFrom.Settings }) {
                                 Icon(Icons.Outlined.Tune, "Conversation settings")
                             }
                         }
@@ -217,8 +222,19 @@ fun ConversationScreen(
             }
         },
     ) { padding ->
-        if (watch.settingsOpen && conversation?.loaded == true) {
-            ComposerSheet(vm, session, conversation, view.capabilities, live, watch)
+        // The sheet closes when the conversation can no longer be changed, and with the screen.
+        val changeable = conversation?.loaded == true && conversation.ended == null && !state.exited && state.readOnly == null
+        LaunchedEffect(changeable) { if (!changeable) watch.sheet = null }
+        DisposableEffect(watch) { onDispose { watch.sheet = null } }
+        val context = LocalContext.current
+        val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+            if (uri != null) watch.attach(context, uri)
+        }
+        val from = watch.sheet
+        if (from != null && changeable) {
+            ComposerSheet(vm, session, conversation, view.capabilities, live, watch, from) {
+                picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+            }
         }
         Box(Modifier.fillMaxSize().padding(padding)) {
             when {
@@ -330,8 +346,8 @@ internal class ConversationWatch(private val vm: MainViewModel, private val sess
         }
     }
 
-    /** Whether the conversation's settings sheet is open, from the composer or the menu. */
-    var settingsOpen by mutableStateOf(false)
+    /** Where the conversation's sheet was opened from, while it is open. */
+    var sheet by mutableStateOf<SheetFrom?>(null)
 
     /** Asks the composer's field for focus, as choosing "Commands" does; counts requests. */
     var focusRequests by mutableIntStateOf(0)

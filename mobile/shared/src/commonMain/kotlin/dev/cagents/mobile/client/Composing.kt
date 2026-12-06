@@ -2,6 +2,7 @@ package dev.cagents.mobile.client
 
 import dev.cagents.mobile.protocol.Catalog
 import dev.cagents.mobile.protocol.Controls
+import dev.cagents.mobile.protocol.ModelChoice
 import dev.cagents.mobile.protocol.SendMode
 import dev.cagents.mobile.protocol.SendNow
 
@@ -55,24 +56,35 @@ data class Suggestion(
  * What to offer while [draft] is a `/` and the start of a name, best first:
  * names that start with what is typed, then those that contain it. Nothing
  * once the name is followed by a space, or when the computer runs no
- * commands.
+ * commands. While a turn runs ([busy]) only skills: a command sent then
+ * would reach the agent as words, so commands wait for the turn to end.
  */
-fun suggestions(draft: String, catalog: Catalog, controls: Controls?, commands: Boolean, limit: Int = 8): List<Suggestion> {
+fun suggestions(draft: String, catalog: Catalog, controls: Controls?, commands: Boolean, busy: Boolean = false, limit: Int = 8): List<Suggestion> {
     if (!commands || !draft.startsWith('/') || draft.any { it.isWhitespace() }) return emptyList()
     val typed = draft.substring(1)
     val offered = buildList {
-        catalog.commands.forEach { add(Suggestion(it.name, it.description, "/${it.name} ", skill = false)) }
-        if (controls?.compact == true && catalog.commands.none { it.name.equals(COMPACT, ignoreCase = true) }) {
-            add(Suggestion(COMPACT, "Summarise the conversation to free context", "/$COMPACT", skill = false))
+        if (!busy) {
+            catalog.commands.forEach { add(Suggestion(it.name, it.description, "/${it.name} ", skill = false)) }
+            if (controls?.compact == true && catalog.commands.none { it.name.equals(COMPACT, ignoreCase = true) }) {
+                add(Suggestion(COMPACT, "Summarise the conversation to free context", "/$COMPACT ", skill = false))
+            }
         }
         catalog.skills.forEach { skill ->
-            if (skill.invocation.isNotEmpty()) add(Suggestion(skill.name, skill.description, "${skill.invocation} ", skill = true))
+            // Every skill can be named as a command, which the computer rewrites to the provider's spelling.
+            val invocation = skill.invocation.ifEmpty { "/${skill.name}" }
+            add(Suggestion(skill.name, skill.description, "$invocation ", skill = true))
         }
     }
     val starting = offered.filter { it.name.startsWith(typed, ignoreCase = true) }
     val containing = offered.filter { it !in starting && it.name.contains(typed, ignoreCase = true) }
     return (starting + containing).take(limit)
 }
+
+/**
+ * The reasoning level to ask for with [model]: the current one where the new
+ * model offers it, or none, which leaves the provider's default.
+ */
+fun reasoningFor(model: ModelChoice, current: String?): String? = current?.takeIf { it in model.reasoning }
 
 /** How a request to send the queue now stands, for the person, while it matters. */
 fun sendNowCaption(state: SendNow?): String? = when (state) {

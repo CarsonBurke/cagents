@@ -1,11 +1,15 @@
 package dev.cagents.mobile
 
+import dev.cagents.mobile.client.busyModeCaption
+import dev.cagents.mobile.client.busyModeSwitch
 import dev.cagents.mobile.client.busyModes
+import dev.cagents.mobile.client.reasoningFor
 import dev.cagents.mobile.client.sendNowCaption
 import dev.cagents.mobile.client.sendQueueNowLabel
 import dev.cagents.mobile.client.suggestions
 import dev.cagents.mobile.protocol.Catalog
 import dev.cagents.mobile.protocol.Controls
+import dev.cagents.mobile.protocol.ModelChoice
 import dev.cagents.mobile.protocol.SendMode
 import dev.cagents.mobile.protocol.SendNow
 import dev.cagents.mobile.protocol.Skill
@@ -43,6 +47,43 @@ class ComposingTest {
         assertEquals(emptyList(), suggestions("review", catalog, everything, commands = true))
         assertEquals(emptyList(), suggestions("/", catalog, everything, commands = false))
         assertEquals(5, suggestions("/", catalog, everything, commands = true).size)
+        assertEquals("/compact ", suggestions("/compact", catalog, everything, commands = true).single().insert)
+    }
+
+    @Test
+    fun aListedCompactIsOfferedOnce() {
+        val listed = catalog.copy(commands = catalog.commands + SlashCommand("compact", "The provider's own"))
+        assertEquals(listOf("The provider's own"), suggestions("/compact", listed, everything, commands = true).map { it.description })
+    }
+
+    @Test
+    fun aSkillWithoutItsOwnSpellingIsNamedAsACommand() {
+        val bare = Catalog(skills = listOf(Skill("bisect", "Find the commit")))
+        assertEquals("/bisect ", suggestions("/bis", bare, everything, commands = true).single().insert)
+    }
+
+    @Test
+    fun onlySkillsAreOfferedWhileATurnRuns() {
+        val offered = suggestions("/", catalog, everything, commands = true, busy = true)
+        assertEquals(listOf("release", "review"), offered.map { it.name })
+        assertTrue(offered.all { it.skill })
+    }
+
+    @Test
+    fun aNewModelKeepsTheReasoningItOffers() {
+        val opus = ModelChoice("opus", "Opus", listOf("low", "high", "xhigh"))
+        assertEquals("xhigh", reasoningFor(opus, "xhigh"))
+        assertNull(reasoningFor(opus, "max"), "a level the model lacks leaves the provider's default")
+        assertNull(reasoningFor(ModelChoice("haiku"), "high"))
+        assertNull(reasoningFor(opus, null))
+    }
+
+    @Test
+    fun theBusyLineSaysWhatSendDoesAndTheOtherWay() {
+        assertEquals("Sends now, steering the agent", busyModeCaption(SendMode.Steer))
+        assertEquals("Queue instead", busyModeSwitch(SendMode.Queue))
+        assertEquals("Steer instead", busyModeSwitch(SendMode.Steer))
+        assertEquals("Waits until this turn ends", busyModeCaption(SendMode.Queue))
     }
 
     @Test
