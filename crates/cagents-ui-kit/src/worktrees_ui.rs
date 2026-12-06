@@ -53,6 +53,9 @@ const MENU_WIDTH: f32 = 280.0;
 /// A worktree row's height before it has been measured: name and facts, then
 /// its path and the panes working in it.
 const ROW_ESTIMATE: f32 = 58.0;
+/// From a checkout row's edge to its glyph, and from a project heading's
+/// edge to the project's glyph above them.
+const ROW_INSET: f32 = design::list::INSET;
 
 /// What an agent or terminal working in a checkout is doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1047,10 +1050,13 @@ impl<'a> View<'a> {
                 .spacing(space::S)
                 .align_y(Alignment::Center),
         )
+        // The project's glyph and name stand on its checkouts' glyph and
+        // name columns, inside the rows' inset.
         .padding(Padding {
             top: if first { 0.0 } else { space::M },
             bottom: space::XXS,
-            ..Padding::ZERO
+            left: ROW_INSET,
+            right: ROW_INSET,
         })
         .width(Length::Fill)
         .into()
@@ -1284,10 +1290,7 @@ impl<'a> View<'a> {
                 .align_y(Alignment::Center)
                 .into(),
             widget::container(widget::column::with_children(details).spacing(space::XXS))
-                .padding(Padding {
-                    left: f32::from(design::ROW_ICON_SIZE) + space::S,
-                    ..Padding::ZERO
-                })
+                .padding(Padding::ZERO.left(design::list::TEXT_INDENT))
                 .into(),
         ])
         .spacing(space::XS);
@@ -1302,7 +1305,7 @@ impl<'a> View<'a> {
             .name(name)
             .id(menu.control_id("open"))
             .class(crate::work_ui::card_style(selected))
-            .padding([space::XS + space::XXS, space::S])
+            .padding([space::XS + space::XXS, ROW_INSET])
             .width(Length::Fill)
             .on_press_maybe(self.sidebar(SidebarAction::ActivateRow(Activation::open(
                 Current::Project(project),
@@ -1444,10 +1447,7 @@ impl<'a> View<'a> {
                 .align_y(Alignment::Center)
                 .into(),
             widget::container(widget::column::with_children(details).spacing(space::XXS))
-                .padding(Padding {
-                    left: f32::from(design::ROW_ICON_SIZE) + space::S,
-                    ..Padding::ZERO
-                })
+                .padding(Padding::ZERO.left(design::list::TEXT_INDENT))
                 .into(),
         ])
         .spacing(space::XS);
@@ -1468,7 +1468,7 @@ impl<'a> View<'a> {
             ))
             .id(menu.control_id("open"))
             .class(crate::work_ui::card_style(selected))
-            .padding([space::XS + space::XXS, space::S])
+            .padding([space::XS + space::XXS, ROW_INSET])
             .width(Length::Fill)
             .on_press_maybe(open.and_then(|open| self.sidebar(open)));
         let row = widget::mouse_area(button);

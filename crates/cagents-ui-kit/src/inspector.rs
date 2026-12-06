@@ -18,7 +18,7 @@ use cosmic::{
 };
 
 use crate::{
-    design::{self, InspectorLayout, space},
+    design::{self, InspectorLayout, list, space},
     editor_assistance::AttachmentState,
     lsp::{
         LocationKind, LspCoordinates, LspDiagnostic, LspLocation, LspPosition, LspSeverity,
@@ -736,7 +736,7 @@ pub fn problems_view(card: CardId, lsp: &LspInspectorContext) -> Element<'static
                     .class(cosmic::theme::Text::Custom(design::muted_text)),
             )
             // In line with the status lines' text, past their glyphs.
-            .padding(cosmic::iced::Padding::ZERO.left(SUMMARY_INSET))
+            .padding(cosmic::iced::Padding::ZERO.left(list::label_offset()))
             .center_y(design::DENSE_ROW_HEIGHT)
             .into(),
         );
@@ -826,10 +826,6 @@ fn sentence(fragment: &str) -> String {
     }
 }
 
-/// Where a status line's summary starts: past the line's padding, its glyph
-/// and the gap after it.
-const SUMMARY_INSET: f32 = space::XS + design::COMPACT_ICON_SIZE as f32 + space::XS;
-
 fn status_line_view(
     card: CardId,
     line: StatusLine,
@@ -844,15 +840,14 @@ fn status_line_view(
         StatusTone::Error => toned_glyph(Icon::Error, design::destructive_color),
     };
     let unfolds = line.unfolds();
-    let mut lead = vec![
-        glyph,
+    let mut summary = vec![
         crate::ui_controls::FadeText::caption(line.summary.clone())
             .width(Length::Fill)
             .into(),
     ];
     if unfolds {
         // Says the line opens, rather than leaving it to a hover.
-        lead.push(toned_glyph(
+        summary.push(toned_glyph(
             if open {
                 Icon::ChevronDown
             } else {
@@ -861,10 +856,16 @@ fn status_line_view(
             design::muted_icon_color,
         ));
     }
-    let lead = widget::row::with_children(lead)
-        .spacing(space::XS)
-        .align_y(cosmic::iced::Alignment::Center)
-        .width(Length::Fill);
+    // The glyph on the section header's disclosure column and the summary on
+    // its title column; see `design::list`.
+    let lead = crate::ui_controls::leading(
+        Some(glyph),
+        widget::row::with_children(summary)
+            .spacing(space::XS)
+            .align_y(cosmic::iced::Alignment::Center)
+            .width(Length::Fill),
+    )
+    .width(Length::Fill);
     let lead: Element<'static, InspectorAction> = if unfolds {
         let mut button = widget::button::custom(widget::container(lead).center_y(Length::Fill))
             .name(format!(
@@ -873,7 +874,7 @@ fn status_line_view(
                 if open { "hide details" } else { "show details" }
             ))
             .class(crate::ui_controls::button::quiet_class())
-            .padding([0.0, space::XS])
+            .padding([0.0, list::INSET])
             .width(Length::Fill)
             .height(design::DENSE_ROW_HEIGHT)
             .on_press(InspectorAction::ToggleLanguageServerDetails(card));
@@ -883,7 +884,7 @@ fn status_line_view(
         button.into()
     } else {
         widget::container(lead)
-            .padding([0.0, space::XS])
+            .padding([0.0, list::INSET])
             .center_y(design::DENSE_ROW_HEIGHT)
             .width(Length::Fill)
             .into()
@@ -933,7 +934,7 @@ fn status_line_view(
         // Under the summary, past its glyph.
         .padding(
             cosmic::iced::Padding::ZERO
-                .left(SUMMARY_INSET)
+                .left(list::label_offset())
                 .bottom(space::XS),
         )
         .width(Length::Fill)
@@ -1016,14 +1017,16 @@ pub fn locations_view(
 }
 
 /// A section's rows at their own height: the inspector card scrolls them
-/// with every other section.
+/// with every other section. They sit in the list grid's gutter, as the
+/// section headers above them do, so their highlights, glyphs and text share
+/// the headers' edges and columns.
 fn section_rows(rows: Vec<Element<'static, InspectorAction>>) -> Element<'static, InspectorAction> {
     widget::container(
         widget::column::with_children(rows)
             .spacing(space::S)
             .width(Length::Fill),
     )
-    .padding(cosmic::iced::Padding::from([space::XS, space::M]))
+    .padding(list::edge_padding(space::XS, space::XS))
     .width(Length::Fill)
     .into()
 }
@@ -1194,32 +1197,43 @@ fn fact_element(fact: Fact) -> Element<'static, InspectorAction> {
                 name
             };
             widget::button::custom(
-                widget::column::with_children(vec![
-                    design::caption(fact.label).into(),
-                    fact_body(fact.value, false),
-                ])
+                crate::ui_controls::on_label_column(
+                    widget::column::with_children(vec![
+                        design::caption(fact.label).into(),
+                        fact_body(fact.value, false),
+                    ])
+                    .width(Length::Fill),
+                )
                 .width(Length::Fill),
             )
             .class(crate::sidebar::sidebar_button_style(false))
             .name(name)
-            .padding([0.0, space::XS])
+            .padding([0.0, list::INSET])
             .width(Length::Fill)
             .on_press(action)
             .into()
         }
-        None => widget::column::with_children(vec![
-            design::caption(fact.label).into(),
-            fact_body(fact.value, true),
-        ])
+        None => widget::container(
+            widget::column::with_children(vec![
+                design::caption(fact.label).into(),
+                fact_body(fact.value, true),
+            ])
+            .width(Length::Fill),
+        )
+        .padding(cosmic::iced::Padding::ZERO.left(list::label_offset()))
         .width(Length::Fill)
         .into(),
     };
     if let Some(diagnostic) = copy {
         widget::column::with_children(vec![
             body,
-            widget::button::text("Copy full diagnostic")
-                .on_press(InspectorAction::CopyLspDiagnostic(diagnostic))
-                .into(),
+            // Under the diagnostic's text rather than the row's edge.
+            widget::container(
+                widget::button::text("Copy full diagnostic")
+                    .on_press(InspectorAction::CopyLspDiagnostic(diagnostic)),
+            )
+            .padding(cosmic::iced::Padding::ZERO.left(list::label_offset()))
+            .into(),
         ])
         .width(Length::Fill)
         .into()

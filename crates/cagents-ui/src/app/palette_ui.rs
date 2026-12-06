@@ -1528,7 +1528,7 @@ impl Cagents {
             return Some(
                 widget::container(widget::column::with_children(children).spacing(space::S))
                     .class(overlay_card())
-                    .padding(20)
+                    .padding(space::L)
                     .width(RECORDER_WIDTH)
                     .into(),
             );
@@ -1585,7 +1585,10 @@ impl Cagents {
                 .id(identity.widget_id())
                 .name(label)
                 .class(palette_row_style(selected == Some(index)))
-                .padding([0, 12])
+                // A row's highlight spans the search field's width and its
+                // label starts on the field's text column, past the column
+                // the field's glyph takes; see `design::list`.
+                .padding([0.0, design::list::label_offset()])
                 .width(Length::Fill)
                 .height(ROW_HEIGHT)
                 .on_press_maybe(hold.is_none().then(|| {
@@ -1596,22 +1599,33 @@ impl Cagents {
             })
             .collect();
         let mut rows = rows;
+        let caption = |text: String| -> Element<'_, Message> {
+            widget::container(design::caption(text))
+                .padding(iced::Padding::ZERO.left(design::list::label_offset()))
+                .into()
+        };
         if rows.is_empty() {
-            rows.push(design::caption(self.palette_empty_caption(query)).into());
+            rows.push(caption(self.palette_empty_caption(query).to_owned()));
         }
         // The saved commands' own state leads them: still being read, or
         // unreadable, the list beneath is not all there is.
         if let Some(status) = self.command_catalog_caption(query) {
-            rows.insert(0, design::caption(status).into());
+            rows.insert(0, caption(status));
         }
         let rows = widget::column::with_children(rows);
         Some(
             widget::container(
+                // The field and the rows share the list grid: one edge for the
+                // field's border and the rows' highlights, with the thumb in
+                // the trailing gutter; see `design::list`.
                 widget::column::with_children(vec![
-                    input.into(),
+                    widget::container(input)
+                        .padding(design::list::edge_padding(0.0, 0.0))
+                        .into(),
                     widget::container(crate::interaction::overflow_fade_y(
                         widget::scrollable(
-                            widget::container(rows.spacing(ROW_SPACING)).padding([0, 16]),
+                            rows.spacing(ROW_SPACING)
+                                .padding(design::list::scroll_padding(0.0)),
                         )
                         .id(widget::Id::new("palette.commands"))
                         .height(Length::Shrink),
@@ -1619,7 +1633,7 @@ impl Cagents {
                     ))
                     .max_height(360)
                     .into(),
-                    if self.selected_saved_command().is_some() {
+                    widget::container(if self.selected_saved_command().is_some() {
                         crate::interaction::key_hints([
                             (&["Up", "Down"][..], "choose"),
                             (&["Enter"][..], "run"),
@@ -1632,11 +1646,14 @@ impl Cagents {
                             (&["Enter"][..], "run"),
                             (&["Escape"][..], "close"),
                         ])
-                    },
+                    })
+                    // On the field glyph's column.
+                    .padding([0.0, design::list::icon_x()])
+                    .into(),
                 ])
                 .spacing(space::S),
             )
-            .padding(space::M)
+            .padding([space::M, 0.0])
             .width(PALETTE_WIDTH)
             .class(overlay_card())
             .into(),

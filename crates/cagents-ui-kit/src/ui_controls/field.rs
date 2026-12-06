@@ -21,7 +21,7 @@ use crate::design::{self, space};
 /// The line box of a field's text, which with [`INSET_Y`] makes the field one
 /// dense row high.
 const LINE_HEIGHT: f32 = 18.0;
-const INSET_Y: f32 = (design::DENSE_ROW_HEIGHT - LINE_HEIGHT) / 2.0;
+pub const INSET_Y: f32 = (design::DENSE_ROW_HEIGHT - LINE_HEIGHT) / 2.0;
 
 /// A single-line text field.
 ///
@@ -49,12 +49,9 @@ pub fn search<'a, Message: Clone + 'static>(
 ) -> TextInput<'a, Message> {
     text(placeholder, value)
         .padding([INSET_Y, design::list::INSET])
-        .leading_icon(
-            widget::container(widget::icon(Icon::Search.handle()).size(design::ROW_ICON_SIZE))
-                .class(design::transparent())
-                .center_x(Length::Fixed(design::list::ICON))
-                .into(),
-        )
+        .leading_icon(super::icon_slot(
+            widget::icon(Icon::Search.handle()).size(design::ROW_ICON_SIZE),
+        ))
 }
 
 /// The trailing control that empties a field, for `.trailing_icon(..)`.

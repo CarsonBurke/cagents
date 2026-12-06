@@ -32,6 +32,10 @@ pub const ICON: f32 = ROW_ICON_SIZE as f32;
 /// same 8px between its leading icon and its text, which is what lets a
 /// search field's placeholder start on the label column.
 pub const GAP: f32 = space::S;
+/// From the start of the icon column to the label column. A line led by a
+/// glyph puts its text here, and a caption or detail beneath it starts here
+/// too, whether or not the line itself has a glyph.
+pub const TEXT_INDENT: f32 = ICON + GAP;
 
 /// The line box of a two-line row's second line, in the caption role.
 pub const CAPTION_LINE: f32 = 14.0;
@@ -47,12 +51,12 @@ pub const fn icon_x() -> f32 {
 
 /// Where the label column starts, from the pane edge.
 pub const fn label_x() -> f32 {
-    GUTTER + INSET + ICON + GAP
+    GUTTER + label_offset()
 }
 
 /// Where the label column starts, from a highlight or field edge.
 pub const fn label_offset() -> f32 {
-    INSET + ICON + GAP
+    INSET + TEXT_INDENT
 }
 
 /// The padding of a scrollable list's content: the gutter on both sides, with

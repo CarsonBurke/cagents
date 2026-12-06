@@ -7147,7 +7147,14 @@ impl Cagents {
             .filter(|account| account.account.provider == provider)?;
         let now = self.account_ui.now_ms;
         let (_, others) = self.chip_lead(provider)?;
-        let mut sections = vec![self.account_details(shown, now, Placement::Popover)];
+        // The details start where the switcher's rows start their content,
+        // inside the rows' highlight, so the provider's glyph and the
+        // account's name stand on the rows' gauge and name columns.
+        let mut sections = vec![
+            widget::container(self.account_details(shown, now, Placement::Popover))
+                .padding([0.0, design::list::INSET])
+                .into(),
+        ];
         if others > 0 {
             sections.push(design::horizontal_rule());
             sections.push(self.account_switcher(provider, &shown.id, now));
