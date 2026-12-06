@@ -897,16 +897,15 @@ impl Cagents {
         self.refresh_ui.projects.retain(|id, cancellation| {
             self.repository_generations.contains_key(id) && !cancellation.is_cancelled()
         });
-        // A picker read has a provisional ID until discovery identifies its
-        // repository. Prioritize that explicit intent: a focus-regain poll of
-        // the existing row must not supersede its listing under another ID.
-        // Only live reads block polling; failed, cancelled, and retired opens
-        // cannot leave automatic refresh waiting for an acknowledgement.
-        if self
-            .refresh_ui
-            .projects
-            .keys()
-            .any(|id| self.project_ui.reopening.contains_key(id))
+        // A focus-regain poll of the existing row must not supersede a
+        // picker read under another ID. Wait through discovery and the read,
+        // then resume polling without waiting for a publication receipt.
+        if !self.project_ui.resolving_picks.is_empty()
+            || self
+                .refresh_ui
+                .projects
+                .keys()
+                .any(|id| self.project_ui.reopening.contains_key(id))
         {
             return Task::batch(tasks);
         }

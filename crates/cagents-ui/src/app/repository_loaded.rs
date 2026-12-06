@@ -72,6 +72,103 @@ impl Cagents {
         }
     }
 
+    pub(super) fn resolve_picked_repository(
+        &mut self,
+        path: PathBuf,
+        project_id: ProjectId,
+        kind: Option<ProjectKind>,
+    ) -> Task<Message> {
+        if !self.project_ui.resolving_picks.insert(project_id) {
+            return Task::none();
+        }
+        let known = self
+            .sidebar_model
+            .projects
+            .iter()
+            .map(|project| (project.repository.clone(), project.kind))
+            .chain(
+                self.workspace_model
+                    .projects
+                    .iter()
+                    .map(|project| (project.repository.clone(), project.kind)),
+            )
+            .collect::<Vec<_>>();
+        cosmic::task::future(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                let checkout = path.canonicalize().map_err(|error| {
+                    format!("could not resolve project {}: {error}", path.display())
+                })?;
+                let kind = kind.or_else(|| {
+                    known
+                        .into_iter()
+                        .find_map(|(repository, kind)| (repository == checkout).then_some(kind))
+                });
+                let location = if kind == Some(ProjectKind::Folder) {
+                    crate::project_location::ProjectLocation {
+                        key: checkout.clone(),
+                        kind: ProjectKind::Folder,
+                    }
+                } else {
+                    let location = crate::project_location::discover(&checkout)?;
+                    if kind == Some(ProjectKind::Git) && location.kind != ProjectKind::Git {
+                        return Err(format!(
+                            "{} is no longer a Git checkout",
+                            checkout.display()
+                        ));
+                    }
+                    location
+                };
+                Ok((checkout, location))
+            })
+            .await
+            .map_err(|error| format!("project picker discovery join failed: {error}"))
+            .and_then(|result| result);
+            Message::RepositoryLocationResolved { project_id, result }
+        })
+    }
+
+    pub(super) fn picked_repository_resolved(
+        &mut self,
+        project_id: ProjectId,
+        result: Result<(PathBuf, crate::project_location::ProjectLocation), String>,
+    ) -> Task<Message> {
+        if !self.project_ui.resolving_picks.remove(&project_id) {
+            return Task::none();
+        }
+        let (checkout, location) = match result {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                self.status = Some(TransientNotice::error(error.clone()));
+                finish_repository_load_failure(&mut self.sidebar_model, project_id, error);
+                return Task::none();
+            }
+        };
+        if self.project_ui.is_reopening(&location.key) {
+            self.status = Some(TransientNotice::warning(
+                "This project is still opening. Try again when it finishes.",
+            ));
+            return Task::none();
+        }
+        if self
+            .project_ui
+            .closing
+            .values()
+            .any(|key| *key == location.key)
+        {
+            self.status = Some(TransientNotice::warning(
+                "Wait for this project to finish closing before reopening it.",
+            ));
+            return Task::none();
+        }
+
+        if self.sidebar_model.projects.is_empty() {
+            self.sidebar_model.data_state = SidebarDataState::Loading;
+        }
+        self.cancel_published_project_reopen(&location.key);
+        self.project_ui.reopening.insert(project_id, location.key);
+        self.begin_repository_load(checkout, project_id, true, Some(location.kind))
+    }
+
     pub(super) fn repository_loaded(
         &mut self,
         open_cards: bool,
@@ -82,6 +179,18 @@ impl Cagents {
         if self.repository_generations.get(&project_id) != Some(&generation) {
             return ControlFlow::Break(Task::none());
         }
+        let result = result.and_then(|loaded| {
+            if open_cards
+                && self
+                    .project_ui
+                    .reopening
+                    .get(&project_id)
+                    .is_some_and(|key| *key != loaded.project.repository)
+            {
+                return Err("The selected folder changed projects. Open it again.".into());
+            }
+            Ok(loaded)
+        });
         let result = match result {
             Ok(loaded) if open_cards && self.workspace_write_held() => {
                 self.project_ui.held_repository_opens.insert(
@@ -127,7 +236,12 @@ impl Cagents {
         let mut task = Task::none();
         match result {
             Ok(loaded) => 'loaded: {
-                if self.project_ui.closed.contains(&loaded.project.repository) {
+                let repository = &loaded.project.repository;
+                if open_cards && self.project_ui.reopening.get(&project_id) == Some(repository) {
+                    // Only the validated picker load may lift the tombstone.
+                    // Background reads still see the project as closed.
+                    self.project_ui.closed.remove(repository);
+                } else if self.project_ui.closed.contains(repository) {
                     self.repository_generations.remove(&project_id);
                     return ControlFlow::Break(Task::none());
                 }

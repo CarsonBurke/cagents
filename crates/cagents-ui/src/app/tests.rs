@@ -13627,17 +13627,17 @@ fn explicit_picker_reads_prevent_focus_refresh_until_failure_or_cancellation() {
         let repository = directory.path().canonicalize().unwrap();
         let project = ProjectId::new();
         let mut app = context_inspector_test_app(false);
-        app.sidebar_model
-            .projects
-            .push(restored_sidebar_project(project, "Existing", &repository));
+        app.sidebar_model.projects.push(
+            restored_sidebar_project(project, "Existing", &repository)
+                .with_kind(ProjectKind::Folder),
+        );
         app.sidebar_state.apply(&SidebarAction::OpenRepository {
             project_id: project,
             repository: repository.clone(),
         });
         app.core.set_main_window_id(Some(window::Id::RESERVED));
         let picked = ProjectId::new();
-        drop(app.repository_load_task(repository.clone(), Some(picked), true));
-        let generation = app.repository_generations[&picked];
+        let picker = app.repository_load_task(repository.clone(), Some(picked), true);
         drop(app.update(Message::RefreshUi(refresh_ui::Action::Focused(
             window::Id::RESERVED,
             true,
@@ -13646,6 +13646,8 @@ fn explicit_picker_reads_prevent_focus_refresh_until_failure_or_cancellation() {
             !app.repository_generations.contains_key(&project),
             "focus must not outrank the unresolved picker"
         );
+        drop(app.update(task_app_message(picker)));
+        let generation = app.repository_generations[&picked];
         drop(app.update(Message::RefreshUi(refresh_ui::Action::Tick)));
         assert!(
             !app.repository_generations.contains_key(&project),

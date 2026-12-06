@@ -3923,6 +3923,10 @@ pub enum Message {
     },
     OpenRepository,
     RepositorySelected(Result<PathBuf, String>),
+    RepositoryLocationResolved {
+        project_id: ProjectId,
+        result: Result<(PathBuf, crate::project_location::ProjectLocation), String>,
+    },
     DeviceProjectLoaded {
         project_id: ProjectId,
         generation: u64,
@@ -5686,28 +5690,19 @@ impl Cagents {
             return self.device_project_load_task(path, project_id.unwrap_or_default(), kind);
         }
         let project_id = project_id.unwrap_or_default();
-        if open_cards && let Ok(repository) = crate::workspace_model::canonical_repository(&path) {
-            if self.project_ui.is_reopening(&repository) {
-                self.status = Some(TransientNotice::warning(
-                    "This project is still opening. Try again when it finishes.",
-                ));
-                return Task::none();
-            }
-            if self
-                .project_ui
-                .closing
-                .values()
-                .any(|closing| *closing == repository)
-            {
-                self.status = Some(TransientNotice::warning(
-                    "Wait for this project to finish closing before reopening it.",
-                ));
-                return Task::none();
-            }
-            self.project_ui.closed.remove(&repository);
-            self.cancel_published_project_reopen(&repository);
-            self.project_ui.reopening.insert(project_id, repository);
+        if open_cards {
+            return self.resolve_picked_repository(path, project_id, kind);
         }
+        self.begin_repository_load(path, project_id, false, kind)
+    }
+
+    fn begin_repository_load(
+        &mut self,
+        path: PathBuf,
+        project_id: ProjectId,
+        open_cards: bool,
+        kind: Option<ProjectKind>,
+    ) -> Task<Message> {
         self.repository_load_sequence = self.repository_load_sequence.wrapping_add(1);
         let generation = self.repository_load_sequence;
         self.repository_generations.insert(project_id, generation);
@@ -18741,16 +18736,7 @@ impl Cagents {
                 Message::RepositorySelected(result)
             }),
             Message::RepositorySelected(result) => match result {
-                Ok(path) => {
-                    if self.sidebar_model.projects.is_empty() {
-                        self.sidebar_model.data_state = SidebarDataState::Loading;
-                    }
-                    // A picker path is not a repository identity: it may be a
-                    // checkout, subdirectory, symlink, or linked worktree. Do
-                    // not revoke an existing project's data as though this
-                    // selection were an explicit refresh.
-                    self.repository_load_task(path, None, true)
-                }
+                Ok(path) => self.repository_load_task(path, None, true),
                 Err(error) => {
                     if !error.to_ascii_lowercase().contains("cancel") {
                         self.status = Some(TransientNotice::error(error));
@@ -18758,6 +18744,9 @@ impl Cagents {
                     Task::none()
                 }
             },
+            Message::RepositoryLocationResolved { project_id, result } => {
+                self.picked_repository_resolved(project_id, result)
+            }
             Message::DeviceProjectLoaded {
                 project_id,
                 generation,

@@ -108,6 +108,8 @@ pub struct State {
     next_close_generation: u64,
     /// Prevents an older model read or repository load from reopening a close.
     pub(super) closed: HashSet<PathBuf>,
+    /// Picker selections resolving their repository before starting a read.
+    pub(super) resolving_picks: HashSet<ProjectId>,
     /// A deliberate reopen outranks a cached close until its model edit lands.
     pub(super) reopening: HashMap<ProjectId, PathBuf>,
     pub(super) published_reopens: HashMap<PathBuf, Arc<super::workspace_model_sync::ProjectReopen>>,
@@ -6633,6 +6635,128 @@ pub(in crate::app) mod tests {
     }
 
     #[test]
+    fn a_picker_reopens_the_common_project_from_its_checkout_or_linked_subdirectory() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        git(&root, &["init", "-b", "main", "checkout"]);
+        let checkout = root.join("checkout");
+        git(&checkout, &["commit", "--allow-empty", "-m", "initial"]);
+        let linked = root.join("linked");
+        git(
+            &checkout,
+            &["worktree", "add", "-b", "linked", linked.to_str().unwrap()],
+        );
+        let linked_subdir = linked.join("subdir");
+        std::fs::create_dir(&linked_subdir).unwrap();
+        let repository = checkout.join(".git");
+
+        for (selection, selected_worktree) in [(&checkout, &checkout), (&linked_subdir, &linked)] {
+            let mut app = super::super::tests::context_inspector_test_app(false);
+            let (publish, queued) = super::super::workspace_model_sync::test_model_channel();
+            app.workspace_model_tx = publish;
+            app.project_ui.closed.insert(repository.clone());
+
+            let location = super::super::tests::task_app_message(
+                app.update(Message::RepositorySelected(Ok(selection.clone()))),
+            );
+            let Message::RepositoryLocationResolved { project_id, result } = location else {
+                panic!("the picker must resolve its project before loading");
+            };
+            assert_eq!(result.as_ref().unwrap().1.key, repository);
+            let load = app.picked_repository_resolved(project_id, result);
+            assert_eq!(app.project_ui.reopening.get(&project_id), Some(&repository));
+            assert!(app.project_ui.closed.contains(&repository));
+
+            // A stale refresh that finishes while the picker is loading must
+            // still observe the tombstone and cannot publish a reopen.
+            let stale =
+                super::super::load_repository(&checkout, None, CancellationToken::default())
+                    .unwrap();
+            let stale_id = stale.project.id;
+            app.repository_generations.insert(stale_id, 0);
+            drop(app.update(Message::RepositoryLoaded {
+                open_cards: false,
+                project_id: stale_id,
+                generation: 0,
+                result: Ok(Box::new(stale)),
+            }));
+            assert!(app.sidebar_model.projects.is_empty());
+            assert!(queued.try_recv().is_err());
+
+            drop(app.update(super::super::tests::task_app_message(load)));
+            assert!(!app.project_ui.closed.contains(&repository));
+            assert_eq!(
+                app.sidebar_model.project(project_id).unwrap().repository,
+                repository
+            );
+            assert_eq!(app.active_workspace.as_ref(), Some(selected_worktree));
+            assert!(std::iter::from_fn(|| queued.try_recv().ok()).any(|edit| {
+                matches!(edit, crate::workspace_model::ModelEdit::ReopenProject { repository: key, .. }
+                    if key == repository)
+            }));
+        }
+    }
+
+    #[test]
+    fn a_picker_cannot_lift_another_projects_tombstone_or_interrupt_a_close() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        for name in ["first", "second"] {
+            git(&root, &["init", "-b", "main", name]);
+            git(
+                &root.join(name),
+                &["commit", "--allow-empty", "-m", "initial"],
+            );
+        }
+        let checkout = root.join("first");
+        let first = checkout.join(".git");
+        let second = root.join("second/.git");
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        app.project_ui
+            .closed
+            .extend([first.clone(), second.clone()]);
+        let closing_project = ProjectId::new();
+        app.project_ui
+            .closing
+            .insert(closing_project, first.clone());
+
+        let resolve = |app: &mut Cagents| {
+            super::super::tests::task_app_message(
+                app.update(Message::RepositorySelected(Ok(checkout.clone()))),
+            )
+        };
+        let resolved = resolve(&mut app);
+        drop(app.update(resolved));
+        assert!(app.repository_generations.is_empty());
+        assert!(app.project_ui.reopening.is_empty());
+        assert!(app.project_ui.closed.contains(&first));
+        app.project_ui.closing.remove(&closing_project);
+
+        let resolved = resolve(&mut app);
+        let Message::RepositoryLocationResolved { project_id, result } = resolved else {
+            panic!("the picker must resolve its project before loading");
+        };
+        drop(app.picked_repository_resolved(project_id, result));
+        let wrong = super::super::load_repository(
+            &root.join("second"),
+            Some(project_id),
+            CancellationToken::default(),
+        )
+        .unwrap();
+        let generation = app.repository_generations[&project_id];
+        drop(app.update(Message::RepositoryLoaded {
+            open_cards: true,
+            project_id,
+            generation,
+            result: Ok(Box::new(wrong)),
+        }));
+        assert!(app.sidebar_model.projects.is_empty());
+        assert!(app.project_ui.reopening.is_empty());
+        assert!(app.project_ui.closed.contains(&first));
+        assert!(app.project_ui.closed.contains(&second));
+    }
+
+    #[test]
     fn focus_regain_does_not_hide_a_new_worktree_opened_through_the_picker() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap();
@@ -6657,7 +6781,8 @@ pub(in crate::app) mod tests {
             &["worktree", "add", "-b", "linked", linked.to_str().unwrap()],
         );
         let picked = ProjectId::new();
-        drop(app.repository_load_task(linked.clone(), Some(picked), true));
+        let picker = app.repository_load_task(linked.clone(), Some(picked), true);
+        drop(app.update(super::super::tests::task_app_message(picker)));
         let generation = app.repository_generations[&picked];
         let listing =
             super::super::load_repository(&linked, Some(picked), CancellationToken::default())
@@ -6742,7 +6867,8 @@ pub(in crate::app) mod tests {
         // The worktree's own folder is picked to be opened, and that open
         // lands while the worktree is being deleted.
         let picked = ProjectId::new();
-        let _ = app.repository_load_task(linked_path.clone(), Some(picked), true);
+        let picker = app.repository_load_task(linked_path.clone(), Some(picked), true);
+        drop(app.update(super::super::tests::task_app_message(picker)));
         let picked_listing =
             super::super::load_repository(&linked_path, None, CancellationToken::default())
                 .unwrap();
