@@ -99,6 +99,13 @@ data class RemoteState(
      * being [live]: what it shows is as of then.
      */
     val lastHeard: TimeMark? = null,
+    /**
+     * How many times the computer changed since the app started, counted
+     * once what is shown can no longer be the old one's. Whatever the app
+     * keeps for each computer follows this, rather than the settings, so
+     * nothing of the old computer is kept as the new one's.
+     */
+    val computerChanges: Int = 0,
 ) {
     /**
      * Whether what is shown is up to date and an action reaches the
@@ -294,7 +301,9 @@ class RemoteController(
         }
         // Hidden at once, while the old connection closes, so nothing of it
         // can be opened meanwhile.
-        if (computerChanged) _state.value = RemoteState(connection = ConnectionState.Connecting())
+        if (computerChanged) {
+            _state.value = RemoteState(connection = ConnectionState.Connecting(), computerChanges = _state.value.computerChanges)
+        }
         stopping.withLock {
             disconnect()
             locked {
@@ -302,7 +311,7 @@ class RemoteController(
                 if (computerChanged) {
                     resyncing.clear()
                     recoveries.clear()
-                    _state.value = RemoteState()
+                    _state.value = RemoteState(computerChanges = _state.value.computerChanges + 1)
                 }
                 restarts--
                 startLocked()

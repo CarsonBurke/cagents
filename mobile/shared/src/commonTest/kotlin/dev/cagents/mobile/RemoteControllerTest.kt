@@ -454,8 +454,11 @@ class RemoteControllerTest {
     @Test
     fun anotherComputerStartsWithNothingFromTheLast() = runTest {
         val controller = following()
+        assertEquals(0, controller.state.value.computerChanges)
         controller.restart(computerChanged = true)
-        assertEquals(RemoteState(), controller.state.value.copy(connection = ConnectionState.Offline))
+        // Counted once nothing of the last computer shows, so what the app
+        // keeps for each computer follows what it shows.
+        assertEquals(RemoteState(computerChanges = 1), controller.state.value.copy(connection = ConnectionState.Offline))
 
         val other = bridge.acceptWelcomed()
         other.ok(other.expect("sessions.watch"))
@@ -493,6 +496,7 @@ class RemoteControllerTest {
         val controller = following()
         controller.restart()
         assertTrue(S in controller.state.value.conversations)
+        assertEquals(0, controller.state.value.computerChanges)
         val again = bridge.acceptWelcomed()
         again.ok(again.expect("conversation.watch"))
     }

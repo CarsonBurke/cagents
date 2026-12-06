@@ -35,13 +35,20 @@ data class AttentionEntry(
     val detail: String?,
     /** The notices it stands for, which clearing it acknowledges. */
     val notices: List<String> = emptyList(),
+    /**
+     * The problem its session still reports, as [AttentionInbox.problemKey]
+     * names it, which clearing it dismisses on this phone: the computer
+     * keeps no notice of it to acknowledge.
+     */
+    val problem: String? = null,
 ) {
     /**
      * Whether clearing it makes sense. A request still waiting for an answer
      * stays until it is answered: clearing only its notice would look like
      * declining it while the agent kept waiting.
      */
-    val clearable: Boolean get() = notices.isNotEmpty() && !(ask.needsAnswer && session?.waitingNow == true)
+    val clearable: Boolean get() =
+        (notices.isNotEmpty() || problem != null) && !(ask.needsAnswer && session?.waitingNow == true)
 }
 
 private val Session.waitingNow get() = activity == Activity.Waiting && !exited
@@ -74,10 +81,26 @@ data class AttentionInbox(
     fun unseen(seen: Set<String>): Boolean = count > 0 || news.any { it !in seen }
 
     companion object {
-        fun of(sessions: List<Session>, notices: List<Notice>): AttentionInbox =
-            of(SessionOverview.of(sessions, notices), sessions)
+        /**
+         * Names the problem [session] reports, so dismissing it hides only
+         * this one: should it report another, or this again after working
+         * past it, that shows. Null when it reports none.
+         */
+        fun problemKey(session: Session): String? = session.failure?.takeIf { it.isNotBlank() }?.let { failure ->
+            "${session.id}/${failure.length}/${failure.hashCode().toUInt().toString(16)}"
+        }
 
-        fun of(overview: SessionOverview, sessions: List<Session>): AttentionInbox {
+        /** The problems [sessions] report, as [problemKey] names them, dismissed or not. */
+        fun problems(sessions: List<Session>): Set<String> = sessions.mapNotNullTo(HashSet(), ::problemKey)
+
+        /**
+         * What [sessions] and [notices] ask of the person, leaving out the
+         * problems they [dismissed], as [problemKey] names them.
+         */
+        fun of(sessions: List<Session>, notices: List<Notice>, dismissed: Set<String> = emptySet()): AttentionInbox =
+            of(SessionOverview.of(sessions, notices), sessions, dismissed)
+
+        fun of(overview: SessionOverview, sessions: List<Session>, dismissed: Set<String> = emptySet()): AttentionInbox {
             val needsYou = overview.attention.map { item ->
                 when (item) {
                     is AttentionItem.FromNotice -> AttentionEntry(
@@ -115,6 +138,9 @@ data class AttentionInbox(
                         session = session,
                         detail = notice.preview?.takeIf { it.isNotBlank() } ?: session?.failure?.takeIf { it.isNotBlank() },
                         notices = listOf(notice.id),
+                        // Its session's failure would show as a problem once
+                        // the notice is gone; clearing the card clears both.
+                        problem = session?.let(::problemKey),
                     )
                 }
             val reported = outcomes.mapNotNullTo(HashSet()) { it.session?.id }
@@ -122,7 +148,10 @@ data class AttentionInbox(
             val problems = sessions
                 .filter { !it.failure.isNullOrBlank() && !it.exited && it.activity != Activity.Working }
                 .filter { it.id !in asking && it.id !in reported }
-                .map { AttentionEntry(key = "problem/${it.id}", ask = Ask.Problem, session = it, detail = it.failure) }
+                .mapNotNull { session ->
+                    val problem = problemKey(session)?.takeIf { it !in dismissed } ?: return@mapNotNull null
+                    AttentionEntry(key = "problem/${session.id}", ask = Ask.Problem, session = session, detail = session.failure, problem = problem)
+                }
 
             val (finished, failed) = outcomes.partition { it.ask == Ask.Finished || it.ask == Ask.Stopped }
             return AttentionInbox(
