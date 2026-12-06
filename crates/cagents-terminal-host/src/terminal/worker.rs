@@ -3079,25 +3079,32 @@ impl TerminalHandle {
         let expected = self
             .holder_identity()
             .ok_or("The paired terminal has no authenticated holder identity")?;
+        let original = self
+            .inner
+            .published
+            .original_holder_process
+            .get()
+            .ok_or("The paired terminal has no original holder process evidence")?;
         match self.close_checked(true) {
             super::ipc::TerminalCloseResult::Closed => {}
             other => return Err(format!("Paired terminal close is unconfirmed: {other:?}")),
         }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        loop {
-            if super::holder::cleanup::confirmed_with_role(
-                source,
-                expected,
-                proof,
-                self.inner.published.original_holder_role.get(),
-            )? {
-                return Ok(());
-            }
-            if std::time::Instant::now() >= deadline {
-                return Err("The exact terminal holder has not proved its release".into());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+        // ReleaseProved publishes the receipt and removes discovery before
+        // exiting. Wait on this worker's original pin before inspecting either.
+        if !original
+            .wait_for_exit(Duration::from_secs(2))
+            .map_err(|error| format!("Could not observe the original terminal holder: {error}"))?
+        {
+            return Err("The original terminal holder has not exited after release".into());
         }
+        super::holder::cleanup::confirmed_with_role(
+            source,
+            expected,
+            proof,
+            self.inner.published.original_holder_role.get(),
+        )?
+        .then_some(())
+        .ok_or_else(|| "The exact terminal holder exited without a matching release receipt".into())
     }
 
     pub fn preserve_completed_for_restart(&self) {
