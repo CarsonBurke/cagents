@@ -50,7 +50,6 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -222,10 +221,10 @@ fun ConversationScreen(
             }
         },
     ) { padding ->
-        // The sheet closes when the conversation can no longer be changed, and with the screen.
+        // The sheet closes when the conversation can no longer be changed. It
+        // outlives a rotation or theme change, and goes with the screen's watch.
         val changeable = conversation?.loaded == true && conversation.ended == null && !state.exited && state.readOnly == null
         LaunchedEffect(changeable) { if (!changeable) watch.sheet = null }
-        DisposableEffect(watch) { onDispose { watch.sheet = null } }
         val context = LocalContext.current
         val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
             if (uri != null) watch.attach(context, uri)
