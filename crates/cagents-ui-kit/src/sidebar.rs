@@ -1877,7 +1877,7 @@ impl std::fmt::Display for RowCount {
 /// All three parts travel together because none of them identifies a worktree
 /// on its own: an id is unique only within a project, and a path can be reused
 /// by a worktree that was removed and recreated.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct ActiveWorktreeKey {
     pub project_id: ProjectId,
     pub worktree_id: WorktreeId,
