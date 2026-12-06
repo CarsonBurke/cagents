@@ -818,49 +818,6 @@ pub(super) fn view<'a>(
     crate::interaction::keyed_list_rows_with_spacing(children, ROW_SPACING)
 }
 
-/// How tall [`view`] draws the list, and how much of that the shown work's
-/// expansion adds.
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
-pub(crate) struct Height {
-    pub content: f32,
-    pub expanded: f32,
-}
-
-/// The height [`view`] gives the same arguments, from the row heights it
-/// draws. Each note line is counted once; a note that wraps scrolls.
-pub(super) fn height(
-    state: &State,
-    choices: &Choices,
-    work: &[Work<'_>],
-    shown: Option<Work<'_>>,
-    with_note: bool,
-) -> Height {
-    let expanded = shown
-        .filter(|shown| work.iter().any(|work| work.is(&shown.key())))
-        .filter(|shown| state.details_open(choices, *shown))
-        .and_then(|shown| shown.pull_request())
-        .map(detail_rows)
-        .filter(|rows| *rows > 0)
-        .map_or(0.0, |rows| {
-            ROW_SPACING + rows as f32 * design::DENSE_ROW_HEIGHT
-        });
-    let mut heights: Vec<f32> = work.iter().map(row_height).collect();
-    let notes = if with_note {
-        state.list.as_deref().map_or(0, note_lines)
-    } else {
-        0
-    };
-    if notes > 0 {
-        heights.push(notes as f32 * list::CAPTION_LINE + 2.0 * NOTE_PADDING);
-    }
-    let rows: f32 = heights.iter().sum();
-    let between = heights.len().saturating_sub(1) as f32 * ROW_SPACING;
-    Height {
-        content: rows + between + expanded,
-        expanded,
-    }
-}
-
 /// Why the list may be incomplete or out of date, when it may be.
 fn note<'a>(list: &ConversationPullRequests) -> Option<Element<'a, Action>> {
     let line = |text: String| {
@@ -886,11 +843,6 @@ fn note<'a>(list: &ConversationPullRequests) -> Option<Element<'a, Action>> {
             .padding([NOTE_PADDING, list::INSET])
             .into()
     })
-}
-
-/// How many lines [`note`] draws, unwrapped.
-fn note_lines(list: &ConversationPullRequests) -> usize {
-    usize::from(list.forge_error.is_some()) + usize::from(coverage_note(&list.transcript).is_some())
 }
 
 /// What the list says about how much of the conversation it was read from,
@@ -1058,11 +1010,6 @@ impl RowParts<'_> {
             .collect::<Vec<_>>()
             .join(", ")
     }
-}
-
-/// How tall [`work_row`] draws any work: one dense line.
-fn row_height(_: &Work<'_>) -> f32 {
-    design::DENSE_ROW_HEIGHT
 }
 
 fn row_parts<'a>(
@@ -2246,8 +2193,7 @@ mod tests {
         };
         let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         let viewport = Rectangle::with_size(Size::new(260.0, 400.0));
-        let cursor =
-            mouse::Cursor::Available(Point::new(20.0, row_height(&Work::Worktree(&docs)) / 2.0));
+        let cursor = mouse::Cursor::Available(Point::new(20.0, design::DENSE_ROW_HEIGHT / 2.0));
         let update = |element: &mut Element<'_, Action>, tree: &mut Tree, event| {
             let layout = element.as_widget_mut().layout(
                 tree,
@@ -2452,93 +2398,6 @@ mod tests {
 
     /// The height the list reports is the height it lays out at, so its
     /// section neither clips a row nor leaves a gap below the last.
-    #[test]
-    fn the_reported_height_is_the_laid_out_height() {
-        use cosmic::iced::advanced::{layout, widget::Tree};
-
-        let mut state = State::default();
-        let conversation = TerminalId::new();
-        state.retarget(Some(conversation));
-        let mut created = row(1, Relation::Created);
-        created.checks = (0..CHECKS_SHOWN + 2)
-            .map(|index| check(&format!("check {index}"), CheckState::Passed))
-            .chain([check("lint", CheckState::Failed)])
-            .collect();
-        // Every row is one line: a lone worktree's, an unread pull
-        // request's and a read one's alike.
-        let mut unread = row(5, Relation::Pushed);
-        unread.pull_request = None;
-        state.update(
-            with_worktrees(
-                conversation,
-                1,
-                vec![
-                    created,
-                    row(2, Relation::Pushed),
-                    unread,
-                    row(3, Relation::Mentioned),
-                    row(4, Relation::Mentioned),
-                ],
-                vec![worktree("/repo/notes", None)],
-            ),
-            &Observations::default(),
-        );
-        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-        let keys: Vec<WorkKey> = state.work(None, &|_| true).iter().map(Work::key).collect();
-        // Shown work, whether it was chosen and so unfolds its checks, and
-        // whether the list is the Mentioned section's rather than Work's.
-        for (shown, chosen, mentions) in [
-            (None, false, false),
-            (Some(0), false, false),
-            (Some(0), true, false),
-            (Some(0), true, true),
-            // A pull request with no checks unfolds nothing.
-            (Some(1), true, false),
-            (Some(1), true, true),
-        ] {
-            let key = shown.map(|index: usize| keys[index].clone());
-            let mut choices = Choices::default();
-            if chosen && let Some(key) = &key {
-                state.choose(&mut choices, key.clone(), false);
-            }
-            let work = state.work(None, &|_| true);
-            let mentioned = state.mentioned(true);
-            let rows = if mentions { &mentioned } else { &work };
-            let shown = key
-                .as_ref()
-                .and_then(|key| work.iter().copied().find(|work| work.is(key)));
-            let mut element = view(
-                CardId::new(),
-                &state,
-                &choices,
-                rows,
-                key.as_ref(),
-                true,
-                true,
-                &|_| true,
-                &|_, _| false,
-                &|_| None,
-            );
-            let mut tree = Tree::new(&element);
-            let node = element.as_widget_mut().layout(
-                &mut tree,
-                &renderer,
-                &layout::Limits::new(
-                    cosmic::iced::Size::ZERO,
-                    cosmic::iced::Size::new(280.0, 2000.0),
-                ),
-            );
-            let height = height(&state, &choices, rows, shown, true);
-            assert!(
-                (node.size().height - height.content).abs() < 0.5,
-                "{key:?} chosen {chosen} in mentions {mentions}: laid out {} but reported {height:?}",
-                node.size().height,
-            );
-        }
-    }
-
-    /// Returning to a conversation shows the work chosen in it, not the
-    /// work chosen in the one visited in between.
     #[test]
     fn each_conversation_keeps_the_work_chosen_in_it() {
         let mut state = State::default();

@@ -102,12 +102,8 @@ pub(super) struct WorkSummary {
     /// Whether the Work section has rows, counted or not: the worktree the
     /// conversation runs in has one too.
     pub lists_work: bool,
-    /// How tall the Work list draws, which bounds its section's height.
-    pub height: conversation::Height,
     /// The pull requests the Mentioned section lists, for its header.
     pub mentioned: usize,
-    /// How tall the Mentioned list draws.
-    pub mentioned_height: conversation::Height,
     shown: Option<WorkKey>,
     pub scope: WorkScope,
 }
@@ -523,11 +519,6 @@ impl Cagents {
         let work = conversation.work(here.as_deref(), &openable);
         let choices = &self.pull_request_inspector.choices;
         let shown = conversation.shown(choices, &work, &mentioned, here.as_deref(), &openable);
-        // The list's notes go under its work, or under its mentions when it
-        // has no work to list.
-        let height = conversation::height(conversation, choices, &work, shown, listed);
-        let mentioned_height =
-            conversation::height(conversation, choices, &mentioned, shown, !listed);
         let scope = match shown {
             None => WorkScope::Focus,
             Some(shown) => match (shown.worktree(), shown.pull_request()) {
@@ -550,9 +541,7 @@ impl Cagents {
         WorkSummary {
             count: conversation.work_count(),
             lists_work: listed,
-            height,
             mentioned: mentioned.len(),
-            mentioned_height,
             shown: shown.map(|work| work.key()),
             scope,
         }
@@ -892,23 +881,12 @@ mod tests {
         // are listed in their own section rather than counted with the work.
         assert!(!app.settings.show_mentioned_pull_requests);
         assert!(!app.tracks_mentions(chat));
-        let unexpanded = |height: conversation::Height| height.content - height.expanded;
-        // Every row is one dense line, whether or not its pull request's
-        // state is read yet.
-        let row = design::DENSE_ROW_HEIGHT;
         let summary = app.work_summary(chat);
         assert_eq!((summary.count, summary.mentioned), (1, 0));
-        assert_eq!(unexpanded(summary.height), row);
         app.settings.show_mentioned_pull_requests = true;
         assert!(app.tracks_mentions(chat));
         let summary = app.work_summary(chat);
         assert_eq!((summary.count, summary.mentioned), (1, 1));
-        assert_eq!(
-            unexpanded(summary.height),
-            row,
-            "the work list is unchanged"
-        );
-        assert_eq!(unexpanded(summary.mentioned_height), row);
         assert_eq!(
             app.context_section_order(chat),
             [Section::Work, Section::Mentioned, Section::Workspace]

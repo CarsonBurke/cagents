@@ -12074,8 +12074,7 @@ impl Cagents {
         // no toggle either.
         let inspector = card.is_some() && self.pane_has_inspector(id);
         let inspector_closed = inspector && self.pane_shows_inspector_toggle(id);
-        let toolbar_toggle =
-            || inspector_closed.then(|| self.pane_inspector_toggle(id, false));
+        let toolbar_toggle = || inspector_closed.then(|| self.pane_inspector_toggle(id, false));
         let toolbar_hosts_toggle = browser_session.is_some()
             || matches!(
                 self.cards.get(&id),

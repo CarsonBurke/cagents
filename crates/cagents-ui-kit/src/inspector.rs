@@ -1017,9 +1017,7 @@ pub fn locations_view(
 
 /// A section's rows at their own height: the inspector card scrolls them
 /// with every other section.
-fn section_rows(
-    rows: Vec<Element<'static, InspectorAction>>,
-) -> Element<'static, InspectorAction> {
+fn section_rows(rows: Vec<Element<'static, InspectorAction>>) -> Element<'static, InspectorAction> {
     widget::container(
         widget::column::with_children(rows)
             .spacing(space::S)

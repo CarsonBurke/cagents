@@ -1217,8 +1217,7 @@ impl Cagents {
     ) -> Element<'_, Message> {
         let trailing = self.card_trailing_gap(card);
         let inner = (width - CARD_GAP - trailing).max(0.0);
-        let sections =
-            self.context_card_view(card, inner, self.pane_inspector_toggle(card, open));
+        let sections = self.context_card_view(card, inner, self.pane_inspector_toggle(card, open));
         let overlay = open
             && self.pane_inspector_layout(card) == Some(InspectorLayout::Overlay)
             && !self.modal_is_open();
@@ -1233,12 +1232,11 @@ impl Cagents {
                 ))
             .then_some(Message::ClosePaneInspector(card))
         });
-        let surface: Element<'_, Message> = widget::container(
-            design::floating_primary_layer(sections).width(Length::Fill),
-        )
-        .padding(Padding::ZERO.left(CARD_GAP))
-        .width(Length::Fill)
-        .into();
+        let surface: Element<'_, Message> =
+            widget::container(design::floating_primary_layer(sections).width(Length::Fill))
+                .padding(Padding::ZERO.left(CARD_GAP))
+                .width(Length::Fill)
+                .into();
         // The handle stands in the gap before the card, along its straight
         // edge between the corners, so its accent never crosses the card.
         let handle: Element<'_, Message> = if resizable {
@@ -1256,12 +1254,7 @@ impl Cagents {
         };
         widget::container(crate::interaction::layer(surface, handle))
             .id(card_control_id(card, "inspector.panel"))
-            .padding(
-                Padding::ZERO
-                    .top(CARD_GAP)
-                    .bottom(CARD_GAP)
-                    .right(trailing),
-            )
+            .padding(Padding::ZERO.top(CARD_GAP).bottom(CARD_GAP).right(trailing))
             .align_y(Alignment::Start)
             .width(width)
             .height(Length::Fill)
