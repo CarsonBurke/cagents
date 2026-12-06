@@ -443,14 +443,14 @@ mod tests {
         );
         let proc = temp.path().join("proc");
         fs::create_dir_all(proc.join("fd")).unwrap();
-        let observe = |report| {
+        let observe = |report: Option<ReportedSession>| {
             recovery_observation(
                 &ProcessView::Proc(proc.clone()),
                 process.pid,
                 launch.clone(),
                 process.start,
                 true,
-                report,
+                report.as_ref(),
             )
             .unwrap()
             .and_then(|hint| recipe_from_hint(&hint))
@@ -461,10 +461,10 @@ mod tests {
                 .session(&homes, process, Provider::Claude, &launch)
                 .unwrap()
         };
-        assert_eq!(observe(Some(&session())), None);
+        assert_eq!(observe(Some(session())), None);
         fs::write(&transcript, "{}\n").unwrap();
         assert_eq!(
-            Provider::Claude.resume_id(&observe(Some(&session())).unwrap().arguments),
+            Provider::Claude.resume_id(&observe(Some(session())).unwrap().arguments),
             Some(NEW)
         );
 
@@ -487,7 +487,7 @@ mod tests {
             .unwrap()
             .set_modified(sent_at + std::time::Duration::from_secs(1))
             .unwrap();
-        assert_eq!(observe(Some(&session())), None);
+        assert_eq!(observe(Some(session())), None);
     }
 
     #[test]
