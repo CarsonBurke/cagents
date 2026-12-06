@@ -5662,6 +5662,42 @@ fn resume_exited_claude(case: ExitedClaudeCase) {
     assert!(snapshot.exited);
     assert_eq!(lines("launches"), ["new"]);
 
+    // A second window is observing the daemon's saved pane. Publish it
+    // before prepare so the real successor reserves this pane's allocation.
+    use crate::workspace_model::views::{Change, Pane, Scope};
+    let scope = Scope::Worktree {
+        repository: root.join("project"),
+        path: root.join("project"),
+    };
+    let pane = Pane {
+        id: crate::model::CardId::new(),
+        title: "Retained Claude".into(),
+        user_title: None,
+        kind: crate::model::CardKind::Chat(card.clone()),
+        width_fraction: 1.0,
+        scope: Some(root.join("project")),
+        pending_terminal_start: false,
+    };
+    let registry = super::super::workspace::writer(&host).unwrap();
+    let revision = {
+        let mut registry = registry.lock().unwrap();
+        registry
+            .apply(&ModelEdit::OpenProject {
+                repository: root.join("project"),
+                name: "Retained fixture".into(),
+                kind: ProjectKind::Folder,
+            })
+            .unwrap();
+        registry
+            .apply(&ModelEdit::SeedView {
+                scope: scope.clone(),
+                panes: vec![pane.clone()],
+                closed: vec![],
+            })
+            .unwrap();
+        registry.view_revision(&scope).unwrap()
+    };
+
     // Resume retires the stopped actor and prepares one successor on the
     // same conversation, without starting anything itself.
     let ServerResponse::ChatResumePrepared { session: successor } = process_inner(
@@ -5687,15 +5723,20 @@ fn resume_exited_claude(case: ExitedClaudeCase) {
         || !identity.record.holder.is_current() && !identity.record.root.is_current(),
         "the stopped actor never exited",
     );
-    // A second press before the first start lands may prepare again, but
-    // can never start a second provider beside the first.
-    let again = process_inner(
+    // If a second preparation wins, its reservation supersedes the first.
+    // Only the current allocation can start from the saved pane.
+    let (successor, superseded) = match process_inner(
         &host,
         3,
         ClientRequest::ChatPrepareResume {
             source: card.clone(),
         },
-    );
+    ) {
+        Ok(ServerResponse::ChatResumePrepared { session }) if session.id != successor.id => {
+            (session, Some(successor))
+        }
+        _ => (successor, None),
+    };
     let ServerResponse::ChatAttached {
         session: started,
         snapshot,
@@ -5716,13 +5757,13 @@ fn resume_exited_claude(case: ExitedClaudeCase) {
     assert!(chat::is_retained_resume_commit(&card, &started));
     let resumed = host.lock().unwrap().chats[&started.id].handle.clone();
     let _resumed_cleanup = Cleanup(resumed.actor_identity().unwrap().record);
-    if let Ok(ServerResponse::ChatResumePrepared { session: second }) = again {
+    if let Some(superseded) = superseded {
         assert!(
             process(
                 &host,
                 3,
                 ClientRequest::ChatStart {
-                    session: second,
+                    session: superseded,
                     source: None,
                     terminate_source: false,
                     execution_environment: Default::default(),
@@ -5747,6 +5788,36 @@ fn resume_exited_claude(case: ExitedClaudeCase) {
     wait_until(
         || resumed.attachment_snapshot().ready,
         "the successor never initialized",
+    );
+    let published = super::super::workspace::edit_delta(
+        &host,
+        2,
+        ModelEdit::ChangeView {
+            scope: scope.clone(),
+            expected_revision: revision,
+            operation: uuid::Uuid::new_v4(),
+            change: Change::Update {
+                before: pane.clone(),
+                pane: Pane {
+                    kind: crate::model::CardKind::Chat(started.clone()),
+                    ..pane.clone()
+                },
+            },
+        },
+    )
+    .unwrap();
+    let proof = published
+        .effects
+        .chat_transfer_source
+        .expect("the saved resume has a successor proof");
+    assert_eq!((proof.previous, &proof.current), (card.id, &started));
+    assert!(
+        registry
+            .lock()
+            .unwrap()
+            .model()
+            .unwrap()
+            .chat_pane_keeps_draft(pane.id, &card, &started)
     );
     if let Some(detached) = &detached {
         detached.assert_running();

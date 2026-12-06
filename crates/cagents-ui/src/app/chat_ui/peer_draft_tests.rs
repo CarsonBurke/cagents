@@ -291,6 +291,137 @@ fn attempt_target(peer: &Peer) -> Target {
     }
 }
 
+#[test]
+fn a_peers_retained_resume_keeps_this_windows_unsent_draft() {
+    use crate::workspace_model::{
+        ModelEdit,
+        delta::{ChatTransferSource, EditEffects, ViewRevision},
+        views::ChatPaneSuccession,
+    };
+
+    for proven in [false, true] {
+        let mut peer = peer();
+        let mut stopped = started(&peer.draft);
+        stopped.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+        stopped.native_continuity = chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+        let handle = ClientHandle::fixture(
+            stopped.clone(),
+            Snapshot {
+                session_id: stopped.launch.session_id.clone(),
+                exited: true,
+                ..Snapshot::default()
+            },
+        );
+        stopped.proof = handle.proof();
+        drop(project(
+            &mut peer.app,
+            peer.channel,
+            peer.card,
+            CardKind::Chat(stopped.clone()),
+        ));
+        let attach = attempt_target(&peer);
+        drop(peer.app.handle_chat_ui(Action::Ready(
+            attach,
+            Ready(Arc::new(Mutex::new(Some(Ok(Arc::new(handle)))))),
+        )));
+        assert_eq!(
+            super::tests::chat_runtime(&peer.app, peer.card).session,
+            stopped
+        );
+        write(&mut peer.app, peer.card, "Keep this unsent note");
+        const FILE: &str = "/project/draft.txt";
+        let Some(CardRuntime::Chat(runtime)) = peer.app.cards.get_mut(&peer.card) else {
+            unreachable!("the stopped chat attached");
+        };
+        runtime.replace_attachments(vec![Attachment::file(FILE)]);
+
+        let mut resumed = stopped.clone();
+        resumed.id = TerminalId::new();
+        let ancestor = chat::Session {
+            id: TerminalId::new(),
+            ..stopped.clone()
+        };
+        let scope = Scope::Channel(peer.channel);
+        let view = peer
+            .app
+            .workspace_model
+            .views
+            .iter_mut()
+            .find(|view| view.scope == scope)
+            .unwrap();
+        view.chat_pane_successions.push(ChatPaneSuccession {
+            pane: peer.card,
+            previous: ancestor.id,
+            current: stopped.id,
+        });
+        let before = view.panes[0].clone();
+        let pane = Pane {
+            kind: CardKind::Chat(resumed.clone()),
+            ..before.clone()
+        };
+        let revision = view.revision;
+        let edit = ModelEdit::ChangeView {
+            scope: scope.clone(),
+            expected_revision: revision,
+            operation: uuid::Uuid::new_v4(),
+            change: Change::Update { before, pane },
+        };
+        let update = test_server::observed(
+            &peer.app.workspace_model,
+            peer.app.workspace_model.sequence + 1,
+            edit,
+            EditEffects {
+                views: vec![ViewRevision {
+                    scope,
+                    before: Some(revision),
+                    after: Some(revision + 1),
+                }],
+                chat_transfer_source: proven.then(|| {
+                    Box::new(ChatTransferSource {
+                        previous: stopped.id,
+                        current: resumed.clone(),
+                    })
+                }),
+                ..EditEffects::default()
+            },
+        );
+        drop(peer.app.apply_workspace_model_update(update));
+        assert_eq!(
+            peer.app
+                .workspace_model
+                .chat_pane_keeps_draft(peer.card, &ancestor, &resumed),
+            proven
+        );
+        let attached = attempt_target(&peer);
+        let handle = ClientHandle::fixture(
+            resumed.clone(),
+            Snapshot {
+                session_id: resumed.launch.session_id.clone(),
+                ready: true,
+                ..Snapshot::default()
+            },
+        );
+        drop(peer.app.handle_chat_ui(Action::Ready(
+            attached,
+            Ready(Arc::new(Mutex::new(Some(Ok(Arc::new(handle)))))),
+        )));
+        let runtime = super::tests::chat_runtime(&peer.app, peer.card);
+        assert_eq!(runtime.session.id, resumed.id);
+        assert_eq!(
+            runtime.composer.text(),
+            if proven { "Keep this unsent note" } else { "" }
+        );
+        assert_eq!(
+            runtime.attachments,
+            if proven {
+                vec![Attachment::file(FILE)]
+            } else {
+                vec![]
+            }
+        );
+    }
+}
+
 /// The other window's start failed or was cancelled while this one was still
 /// attaching: it returns to the draft, and the late answer changes nothing.
 #[test]
