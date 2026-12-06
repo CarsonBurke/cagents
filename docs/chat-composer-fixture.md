@@ -257,7 +257,10 @@ gets a boundary that starts a new parent chain, linked back to the earlier
 turns only by `logicalParentUuid`, then the summary and the command recorded
 as one run in the terminal, with its output. To offer **Compact** in the composer,
 advertise the command in `fixture-commands.json`, such as
-`{"commands":[{"name":"compact","description":"Compact"}]}`. Reopen the
+`{"commands":[{"name":"compact","description":"Compact"}]}`. Its `skills`,
+names or `{"name", "description"}` objects, are listed among the commands
+unmarked, as Claude Code lists skills, so the composer offers them as skills;
+the commands are marked as Claude Code's own. Reopen the
 conversation afterwards to check that the turns before the compaction are
 still there, followed by **Context compacted** with the summary inside.
 

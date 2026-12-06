@@ -928,9 +928,18 @@ handle_control() {
             metadata=$(jq -cn --argjson metadata "$metadata" --slurpfile listed "$models_file" '$metadata + {models: $listed[0].models}')
         fi
         # Optional advertised commands and skills: a JSON object with
-        # `commands` ([{name, description}]) and `skills` ([name]).
+        # `commands` ([{name, description}]) and `skills` (names, or
+        # {name, description}). As Claude Code does, the commands are marked
+        # as its own (`builtin`, unless a command says otherwise) and each
+        # skill is listed among them unmarked, which is how a skill is told
+        # apart from a command.
         if [ -f "$config/fixture-commands.json" ]; then
-            metadata=$(jq -cn --argjson metadata "$metadata" --slurpfile extra "$config/fixture-commands.json" '$metadata + $extra[0]')
+            metadata=$(jq -cn --argjson metadata "$metadata" --slurpfile extra "$config/fixture-commands.json" '
+                ($extra[0].skills // [] | map(if type == "string" then {name: ., description: ""} else . end)) as $skills
+                | $metadata + $extra[0] + {
+                    commands: (($extra[0].commands // [] | map({builtin: true} + .)) + $skills),
+                    skills: ($skills | map(.name))
+                }')
         fi
         if [ -f "$config/fixture-unconfirmed-model" ]; then
             metadata=$(printf '%s' "$metadata" | jq -c 'del(.model)')
