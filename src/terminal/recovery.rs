@@ -429,9 +429,11 @@ pub fn inspect(
     let (recipe, kind) = match plan {
         Ok((recipe, kind)) => (recipe, kind.label()),
         Err(_) if explicit_retry => {
-            if session.resume_hint.as_deref().is_some_and(|hint| {
-                reopens_unconfirmed_conversation(hint, &session.launch)
-            }) {
+            if session
+                .resume_hint
+                .as_deref()
+                .is_some_and(|hint| reopens_unconfirmed_conversation(hint, &session.launch))
+            {
                 return Err(RETRY_UNAVAILABLE.into());
             }
             (session.launch.clone(), "explicit replay")
@@ -468,7 +470,9 @@ pub fn replacement_session(
         predecessor: Some(source.id),
         launch: recipe.clone(),
         transcript_path,
-        resume_hint: source.agent_resume_recipe().and_then(|_| source.resume_hint.clone()),
+        resume_hint: source
+            .agent_resume_recipe()
+            .and_then(|_| source.resume_hint.clone()),
         continuity: TerminalContinuity::RelaunchAvailable {
             recipe,
             last_exit: None,

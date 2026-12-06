@@ -73,8 +73,6 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::ChatListPage { .. }
         | R::VerifyChatTerminalHandoff { .. }
         | R::Attach { .. }
-        | R::AttachRecovered { .. }
-        | R::DeviceOperation { operation: crate::device_service::Operation::RecoverTerminal(_) }
         | R::Detach { .. }
         | R::Snapshot { .. }
         | R::TerminalAcknowledge { .. }

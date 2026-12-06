@@ -3,6 +3,8 @@
 
 mod cleanup;
 mod transport;
+#[cfg(feature = "test-support")]
+pub use cleanup::fixture_initialize_close_receipts;
 #[cfg(target_os = "macos")]
 pub use cleanup::inspect_closed_source;
 #[cfg(any(test, feature = "test-support"))]

@@ -3,17 +3,22 @@ use std::{collections::HashMap, os::unix::net::UnixStream, path::Path, time::Dur
 
 use crate::{
     daemon::{RecoveryLease, RuntimePaths},
-    device_service::{Reply, TerminalRecoveryAttachment, TerminalRecoveryRequest},
     model::{HostSessionProof, TerminalId, TerminalSession},
     terminal::{
-        ipc::{ClientRequest, ProtocolError, ProtocolErrorCode, TerminalDescriptor},
+        ipc::{
+            ClientRequest, ProtocolError, ProtocolErrorCode, TerminalDescriptor,
+            named::{RecoverTerminal, TerminalRecoveryAttachment},
+        },
         recovery::{self, Inventory, RecoveryPlan},
     },
     workspace_model::views::CapturedTerminalSource,
 };
 
 use super::{WireFailure, ensure_request_open, ensure_startup_recovery_request, request_abandoned};
-use crate::host::{agent_execution::terminals, state::{ClientId, HostState, SharedHost}};
+use crate::host::{
+    agent_execution::terminals,
+    state::{ClientId, HostState, SharedHost},
+};
 
 struct RecoveryInventory<'a> {
     host: &'a SharedHost,
@@ -60,19 +65,34 @@ fn unavailable(message: impl Into<String>) -> ProtocolError {
 pub(super) fn answer(
     host: &SharedHost,
     client: ClientId,
-    request: &TerminalRecoveryRequest,
-    stream: Option<&UnixStream>,
-) -> Result<Reply, WireFailure> {
+    request: &RecoverTerminal,
+    stream: &UnixStream,
+) -> Result<Option<Box<TerminalRecoveryAttachment>>, WireFailure> {
     let source = &request.source;
     recovery::require_live_proof(source).map_err(unavailable)?;
+    {
+        let gate = super::control_gate(host);
+        let _shared = gate.shared();
+        super::ensure_control_open(host)?;
+        terminals::admit_user(host, client)?;
+    }
     let paths = RuntimePaths::discover().map_err(|error| {
-        unavailable(format!("Cannot locate the device's terminal service: {error}"))
+        unavailable(format!(
+            "Cannot locate the device's terminal service: {error}"
+        ))
     })?;
     // The same lock an on-device window and Close use. Keep it through the
     // normal daemon replay admission and worker publication, not the reply.
     let _lease = RecoveryLease::acquire(&paths.socket, Duration::from_secs(5))
         .map_err(|error| unavailable(format!("Cannot serialize terminal recovery: {error}")))?;
-    let proof = host.lock().unwrap_or_else(|error| error.into_inner()).proof().clone();
+    if request_abandoned(stream, true) {
+        return Err(WireFailure::Abandoned);
+    }
+    let proof = host
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .proof()
+        .clone();
     let mut inventory = RecoveryInventory {
         host,
         client,
@@ -92,7 +112,9 @@ pub(super) fn answer(
     )
     .map_err(unavailable)?;
     let reply = match plan {
-        RecoveryPlan::Attach { session, completed, .. } => {
+        RecoveryPlan::Attach {
+            session, completed, ..
+        } => {
             let worker = inventory.workers[&session.id];
             Some(TerminalRecoveryAttachment {
                 session: *session,
@@ -101,13 +123,19 @@ pub(super) fn answer(
                 started_here: false,
             })
         }
-        RecoveryPlan::Relaunch { id, recipe, host: owner } => {
+        RecoveryPlan::Relaunch {
+            id,
+            recipe,
+            host: owner,
+        } => {
             let Some(open) = request.open.as_ref() else {
-                return Ok(Reply::TerminalRecovery(None));
+                return Ok(None);
             };
             let transcript = source.transcript_path.as_ref().and_then(|_| {
                 crate::instance::project_dirs().map(|dirs| {
-                    dirs.data_dir().join("transcripts").join(format!("{id}.log"))
+                    dirs.data_dir()
+                        .join("transcripts")
+                        .join(format!("{id}.log"))
                 })
             });
             let replacement = recovery::replacement_session(source, id, recipe, transcript);
@@ -130,13 +158,16 @@ pub(super) fn answer(
             ensure_request_open(host, &spawn)?;
             ensure_startup_recovery_request(host, &spawn)?;
             terminals::admit(host, client, &spawn)?;
-            if stream.is_some_and(|stream| request_abandoned(stream, true)) {
+            crate::host::account_lifecycle::admit(host, &spawn)?;
+            crate::host::worktree_removal::admit(host, &spawn)?;
+            if request_abandoned(stream, true) {
                 return Err(WireFailure::Abandoned);
             }
             if super::current_proof(host) != owner {
                 return Err(unavailable("The device daemon changed during recovery").into());
             }
-            let (terminal, worker) = crate::host::state::spawn_recovered_terminal(host, client, spawn)?;
+            let (terminal, worker) =
+                crate::host::state::spawn_recovered_terminal(host, client, spawn)?;
             HostState::announce_created(host, client, terminal.session.id);
             Some(TerminalRecoveryAttachment {
                 session: terminal.session,
@@ -146,7 +177,7 @@ pub(super) fn answer(
             })
         }
     };
-    Ok(Reply::TerminalRecovery(reply.map(Box::new)))
+    Ok(reply.map(Box::new))
 }
 
 fn validate_capture(

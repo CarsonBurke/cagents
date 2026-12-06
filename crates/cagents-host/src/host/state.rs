@@ -6115,6 +6115,7 @@ pub(crate) fn spawn_terminal(
         session,
         options,
         TerminalPaneStart::Unbound,
+        true,
     )
     .map(|(terminal, _)| terminal)
 }
@@ -6132,6 +6133,7 @@ pub(super) fn spawn_terminal_retry(
         session,
         options,
         TerminalPaneStart::Retry(capture),
+        true,
     )
     .map(|(terminal, _)| terminal)
 }
@@ -6145,12 +6147,26 @@ pub(super) fn spawn_recovered_terminal(
 ) -> Result<(TerminalDescriptor, uuid::Uuid), ProtocolError> {
     use crate::terminal_ipc::ClientRequest;
     let (terminal, handle) = match request {
-        ClientRequest::Spawn { session, options } => {
-            spawn_client_terminal(shared, client, session, options, TerminalPaneStart::Unbound)?
-        }
-        ClientRequest::SpawnTerminalRetry { capture, session, options } => {
-            spawn_client_terminal(shared, client, session, options, TerminalPaneStart::Retry(&capture))?
-        }
+        ClientRequest::Spawn { session, options } => spawn_client_terminal(
+            shared,
+            client,
+            session,
+            options,
+            TerminalPaneStart::Unbound,
+            false,
+        )?,
+        ClientRequest::SpawnTerminalRetry {
+            capture,
+            session,
+            options,
+        } => spawn_client_terminal(
+            shared,
+            client,
+            session,
+            options,
+            TerminalPaneStart::Retry(&capture),
+            false,
+        )?,
         _ => unreachable!("recovery prepares an ordinary or shared terminal Spawn"),
     };
     Ok((terminal, handle.execution_instance()))
@@ -6162,6 +6178,7 @@ fn spawn_client_terminal(
     mut session: TerminalSession,
     options: TerminalSpawnOptions,
     pane: TerminalPaneStart<'_>,
+    subscribe: bool,
 ) -> Result<(TerminalDescriptor, TerminalHandle), ProtocolError> {
     // Only a native actor's paired view or a trusted checkpoint can issue
     // allocation evidence. A generic client spawn is an ordinary terminal.
@@ -6180,6 +6197,7 @@ fn spawn_client_terminal(
         None,
         None,
         super::agent_execution::terminals::acting_for(shared, client_id),
+        subscribe,
     )
 }
 
@@ -6331,6 +6349,7 @@ pub(super) fn spawn_handoff_terminal(
         None,
         directory,
         None,
+        true,
     )
 }
 
@@ -6392,6 +6411,7 @@ fn start_terminal_view_owned(
         None,
         None,
         None,
+        true,
     )
 }
 
@@ -6417,6 +6437,7 @@ pub(super) fn spawn_codex_view_reserved(
         Some(transition),
         None,
         None,
+        true,
     )
 }
 
@@ -6470,6 +6491,7 @@ pub(super) fn spawn_console_replacement(
         )),
         None,
         None,
+        true,
     )?;
     let mut state = shared.lock().unwrap_or_else(|p| p.into_inner());
     state.adopt_upgrade_lineage(source, previous_sources, &relaunches)?;
@@ -6490,6 +6512,7 @@ fn start_terminal_view_owned_reserved(
     transition: Option<&super::chat::TerminalViewReservation<'_>>,
     mut directory: Option<ManagedTerminalDirectory>,
     owner: Option<crate::agent_execution::Lineage>,
+    subscribe: bool,
 ) -> Result<(TerminalDescriptor, TerminalHandle), ProtocolError> {
     let (pending_pane, retry) = match pane {
         TerminalPaneStart::Unbound => (None, None),
@@ -6521,11 +6544,9 @@ fn start_terminal_view_owned_reserved(
     }
     validate_launch(&session)?;
     validate_spawn_options(&options)?;
-    // A native chat starts its terminal from the chat's own connection, which
-    // reads only that chat's frames and ends its presentation on anything
-    // else. The window attaches the terminal on a terminal connection once it
-    // has the handoff, so that requester never subscribes to it here.
-    let subscriber = execution_environment.is_none().then_some(client_id);
+    // Chat and recovery control connections only carry acknowledgement of
+    // ownership. Their windows attach separately to get presentation.
+    let subscriber = (subscribe && execution_environment.is_none()).then_some(client_id);
     if owner.is_none() && retry.is_none() {
         let repair = {
             let state = shared.lock().unwrap_or_else(|p| p.into_inner());

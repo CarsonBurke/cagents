@@ -590,6 +590,9 @@ fn cleanup_refusal_is_reported_and_healthy_owners_still_stop() {
         source.clone(),
     )
     .unwrap();
+    // Finish the private ledger's first schema commit before the holder's
+    // bounded Release. The test exercises refusal isolation and a repaired close.
+    chat::native_holder::fixture_initialize_close_receipts().unwrap();
     let directory = registry::directory(Kind::Native).unwrap();
     let evidence = registry::evidence(&registry::socket(&directory, id), Kind::Native)
         .unwrap()

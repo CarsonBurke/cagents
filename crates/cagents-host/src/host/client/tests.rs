@@ -5549,3 +5549,286 @@ fn capability_hello_answers_only_clients_that_offered_capabilities() {
         server.join().unwrap();
     }
 }
+
+#[test]
+fn checked_terminal_attach_refuses_before_subscribing_to_another_worker() {
+    use crate::terminal_ipc::{
+        SUPPRESS_GRID_REPLAY,
+        named::{
+            AttachCheckedTerminal, AttachCheckedTerminalReply, Frame, NamedEnvelope, Operation,
+        },
+        read_frame, write_frame,
+    };
+
+    let (proof, host) = panic_test_host("checked-terminal-attachment");
+    let (terminal_id, fixture) = replay_terminal(&host);
+    let worker = fixture.handle.execution_instance();
+    for negotiated in [false, true] {
+        let (mut client, daemon) = UnixStream::pair().unwrap();
+        client.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).unwrap();
+        let shared = Arc::clone(&host);
+        let server = thread::spawn(move || serve_fixture_user(daemon, 1, shared));
+        let connect = ClientEnvelope {
+            version: PROTOCOL_VERSION,
+            request_id: 1,
+            proof: None,
+            request: ClientRequest::Connect {
+                expected_host: Some(proof.clone()),
+                resume: Vec::new(),
+            },
+        };
+        let capability = AttachCheckedTerminal::CAPABILITY;
+        if negotiated {
+            write_frame(
+                &mut client,
+                &Capabilities::only(capability).with_frame(connect),
+            )
+            .unwrap();
+        } else {
+            write_frame(&mut client, &connect).unwrap();
+        }
+        let hello = read_hello::<ServerEnvelope>(&mut client, MAX_FRAME_BYTES)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            hello
+                .capabilities
+                .unwrap()
+                .is_some_and(|names| names.contains(capability)),
+            negotiated,
+        );
+        let request = |id, worker| {
+            NamedEnvelope::new(
+                PROTOCOL_VERSION,
+                id,
+                proof.clone(),
+                capability,
+                AttachCheckedTerminal {
+                    terminal_id,
+                    worker,
+                    after_generation: SUPPRESS_GRID_REPLAY,
+                    after_event_sequence: 0,
+                },
+            )
+            .unwrap()
+        };
+        let rejected = request(
+            2,
+            if negotiated {
+                uuid::Uuid::new_v4()
+            } else {
+                worker
+            },
+        );
+        write_frame(&mut client, &rejected.wire()).unwrap();
+        let error: ServerEnvelope = read_frame(&mut client).unwrap().unwrap();
+        assert_eq!(error.request_id, Some(2));
+        assert!(matches!(error.message, ServerMessage::Error(error)
+            if error.code == if negotiated { ProtocolErrorCode::ProofMismatch }
+                             else { ProtocolErrorCode::InvalidRequest }));
+        assert!(
+            !host
+                .lock()
+                .unwrap()
+                .descriptor(1, terminal_id)
+                .unwrap()
+                .attached
+        );
+        if negotiated {
+            write_frame(&mut client, &request(3, worker).wire()).unwrap();
+            let Frame::Named(reply) = FrameCodec::new(MAX_FRAME_BYTES)
+                .read_decoding(&mut client, Frame::<ServerEnvelope>::decode)
+                .unwrap()
+                .unwrap()
+            else {
+                panic!("checked reply must precede the replay")
+            };
+            assert_eq!(reply.request_id, 3);
+            let attached: AttachCheckedTerminalReply = reply.decode_payload().unwrap();
+            assert_eq!(attached.worker, worker);
+            assert_eq!(attached.terminal.session.id, terminal_id);
+            assert!(attached.terminal.attached);
+        }
+        drop(client);
+        server.join().unwrap();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn named_device_terminal_recovery_replays_once_and_binds_both_reads_to_its_worker() {
+    use crate::{
+        control::ControlClient,
+        daemon::{HostLease, RuntimePaths},
+        model::{LaunchRecipe, TerminalContinuity, TerminalSession},
+        terminal_ipc::named::{RecoverTerminal, TerminalRecoveryOpen},
+    };
+
+    let name = thread::current().name().unwrap().to_owned();
+    let Some(root) = super::super::exit_drain_tests::private_runtime_case(&name, None) else {
+        return;
+    };
+    let proof = HostSessionProof {
+        host_session_id: uuid::Uuid::new_v4().to_string().into(),
+        boot_id: crate::daemon::read_boot_id().unwrap(),
+        host_incarnation: uuid::Uuid::new_v4().to_string().into(),
+    };
+    let paths = RuntimePaths::discover().unwrap();
+    let _lease = HostLease::acquire(&paths, &proof).unwrap();
+    let _listener = std::os::unix::net::UnixListener::bind(&paths.socket).unwrap();
+    let mut state = HostState::new(proof.clone());
+    state.install_model(super::super::model::Registry::at(&root.join("registry.sqlite3")).unwrap());
+    let host = Arc::new(super::super::state::HostLock::new(state));
+    let (stream, peer) = UnixStream::pair().unwrap();
+    let daemon_host = Arc::clone(&host);
+    let server = thread::spawn(move || serve_fixture_user(peer, 1, daemon_host));
+    let mut client = ControlClient::from_stream(stream).unwrap();
+    let source = TerminalSession {
+        id: TerminalId::new(),
+        launch: LaunchRecipe {
+            program: "/bin/cat".into(),
+            arguments: Vec::new(),
+            working_directory: root,
+            environment: Default::default(),
+            unset_environment: Default::default(),
+        },
+        transcript_path: None,
+        resume_hint: None,
+        owned_codex_listener: None,
+        predecessor: None,
+        recovery_origin: None,
+        continuity: TerminalContinuity::DetachedSameBoot {
+            host_session_id: "departed".into(),
+            boot_id: proof.boot_id.clone(),
+            host_incarnation: "departed".into(),
+        },
+    };
+    let inspect = || RecoverTerminal {
+        source: source.clone(),
+        open: None,
+    };
+    let replay = || RecoverTerminal {
+        source: source.clone(),
+        open: Some(Box::new(TerminalRecoveryOpen {
+            explicit_retry: true,
+            options: Default::default(),
+            capture: None,
+        })),
+    };
+    assert!(
+        client
+            .recover_terminal_on_device(inspect())
+            .unwrap()
+            .is_none()
+    );
+    assert!(client.list().unwrap().is_empty());
+    let worker = client
+        .recover_terminal_on_device(replay())
+        .unwrap()
+        .unwrap();
+    assert!(worker.started_here);
+    assert_eq!(worker.session.predecessor, Some(source.id));
+    assert!(!worker.worker.is_nil());
+    assert_eq!(client.list().unwrap().len(), 1);
+    assert!(
+        !client.list().unwrap()[0].attached,
+        "recovery is a control connection"
+    );
+    drop(client);
+    server.join().unwrap();
+
+    let (stream, peer) = UnixStream::pair().unwrap();
+    let daemon_host = Arc::clone(&host);
+    let server = thread::spawn(move || serve_fixture_user(peer, 2, daemon_host));
+    let mut client = ControlClient::from_stream(stream).unwrap();
+    for request in [inspect(), replay()] {
+        let returned = client.recover_terminal_on_device(request).unwrap().unwrap();
+        assert!(!returned.started_here);
+        assert_eq!(returned.session.id, worker.session.id);
+        assert_eq!(returned.worker, worker.worker);
+    }
+    assert_eq!(client.list().unwrap().len(), 1);
+    drop(client);
+    server.join().unwrap();
+    let handle = host.lock().unwrap().terminals[&worker.session.id]
+        .handle
+        .clone();
+    handle
+        .shutdown_until(Instant::now() + Duration::from_secs(5))
+        .unwrap();
+}
+
+#[test]
+fn named_workspace_read_requires_a_negotiated_capability() {
+    use crate::{
+        control::ControlClient,
+        terminal_ipc::{capabilities::Capability, named::NamedEnvelope, read_frame, write_frame},
+    };
+
+    let (proof, host) = panic_test_host("named-workspace");
+    let directory = crate::fixture_tempdir().unwrap();
+    host.lock().unwrap().install_model(
+        super::super::model::Registry::at(&directory.path().join("registry.sqlite3")).unwrap(),
+    );
+    let capability = Capability::WorkspaceSequenceNamed;
+    let (stream, peer) = UnixStream::pair().unwrap();
+    let daemon_host = Arc::clone(&host);
+    let daemon = thread::spawn(move || serve(peer, 1, daemon_host));
+    let mut client = ControlClient::from_stream(stream).unwrap();
+    assert!(client.supports(capability));
+    assert!(client.read_workspace_sequence().unwrap().is_some());
+    drop(client);
+    daemon.join().unwrap();
+
+    let (mut stream, peer) = UnixStream::pair().unwrap();
+    stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).unwrap();
+    let daemon = thread::spawn(move || serve(peer, 2, host));
+    let connect = ClientEnvelope {
+        version: PROTOCOL_VERSION,
+        request_id: 1,
+        proof: None,
+        request: ClientRequest::Connect {
+            expected_host: Some(proof.clone()),
+            resume: Vec::new(),
+        },
+    };
+    write_frame(&mut stream, &connect).unwrap();
+    let welcome: ServerEnvelope = read_frame(&mut stream).unwrap().unwrap();
+    assert!(matches!(
+        welcome.message,
+        ServerMessage::Response {
+            response: ServerResponse::Connected { .. }
+        }
+    ));
+
+    let named = NamedEnvelope::new(PROTOCOL_VERSION, 2, proof.clone(), capability, ()).unwrap();
+    write_frame(&mut stream, &named.wire()).unwrap();
+    let refusal: ServerEnvelope = read_frame(&mut stream).unwrap().unwrap();
+    assert_eq!(refusal.request_id, Some(2));
+    assert!(matches!(
+        refusal.message,
+        ServerMessage::Error(error) if error.code == ProtocolErrorCode::InvalidRequest
+    ));
+
+    let legacy = ClientEnvelope {
+        version: PROTOCOL_VERSION,
+        request_id: 3,
+        proof: Some(proof),
+        request: ClientRequest::ReadWorkspaceMetadata {
+            query: crate::workspace_model::metadata::Query::Sequence,
+        },
+    };
+    write_frame(&mut stream, &legacy).unwrap();
+    let sequence: ServerEnvelope = read_frame(&mut stream).unwrap().unwrap();
+    assert_eq!(sequence.request_id, Some(3));
+    assert!(matches!(
+        sequence.message,
+        ServerMessage::Response {
+            response: ServerResponse::WorkspaceMetadata(
+                crate::workspace_model::metadata::Reply::Sequence { .. },
+            ),
+        }
+    ));
+    drop(stream);
+    daemon.join().unwrap();
+}

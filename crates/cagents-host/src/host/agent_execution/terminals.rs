@@ -125,7 +125,6 @@ fn access(request: &ClientRequest) -> Access<'_> {
         R::ReserveTerminalIds
         | R::CompletePendingTerminal { .. }
         | R::SpawnTerminalRetry { .. }
-        | R::AttachRecovered { .. }
         | R::RetryPendingTerminalSave { .. }
         | R::DeviceOperation { .. }
         | R::DeviceTrust { .. }
@@ -258,24 +257,42 @@ fn require_external_peer(requires_authority: bool) -> Result<(), ProtocolError> 
     }
 }
 
+fn connection_authority(
+    host: &SharedHost,
+    client_id: ClientId,
+) -> Result<(Option<Lineage>, bool), ProtocolError> {
+    // A linked computer's connection whose capability lapsed or was revoked
+    // is closing; until it has, it may do nothing, not even prove itself.
+    let state = host.lock().unwrap_or_else(|p| p.into_inner());
+    if state.peers.ended(client_id) {
+        return Err(denied(super::super::device_trust::ended()));
+    }
+    Ok((
+        state.agent_clients.get(&client_id).copied(),
+        state.client_requires_session_authority(client_id),
+    ))
+}
+
+pub(in crate::host) fn admit_user(
+    host: &SharedHost,
+    client_id: ClientId,
+) -> Result<(), ProtocolError> {
+    let (lineage, requires_authority) = connection_authority(host, client_id)?;
+    if lineage.is_some() {
+        return Err(denied(
+            "Only the person's window may recover its saved terminal",
+        ));
+    }
+    require_external_peer(requires_authority)
+}
+
 /// Refuses requests outside the connection's authority.
 pub(in crate::host) fn admit(
     host: &SharedHost,
     client_id: ClientId,
     request: &ClientRequest,
 ) -> Result<(), ProtocolError> {
-    // A linked computer's connection whose capability lapsed or was revoked
-    // is closing; until it has, it may do nothing, not even prove itself.
-    let (lineage, requires_authority) = {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if state.peers.ended(client_id) {
-            return Err(denied(super::super::device_trust::ended()));
-        }
-        (
-            state.agent_clients.get(&client_id).copied(),
-            state.client_requires_session_authority(client_id),
-        )
-    };
+    let (lineage, requires_authority) = connection_authority(host, client_id)?;
     if carries_foreign_peer_capability(host, client_id, request) {
         return Err(denied(
             "A device capability acts only on the connection that proved it",

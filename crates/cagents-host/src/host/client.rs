@@ -17,6 +17,7 @@ use crate::{
         ShutdownOutcome, TerminalDescriptor, TerminalScroll, TerminalSnapshot, TerminalVisibility,
         WireTerminalEvent,
         capabilities::{Capabilities, Hello, read_hello},
+        named::Frame as RequestFrame,
         validate_proof,
     },
 };
@@ -33,10 +34,11 @@ use super::{
 pub(super) mod older_clients;
 use older_clients::{is_cli_peer, older_client};
 
-mod terminal_recovery;
+mod named;
 mod project_sessions;
 #[cfg(any(test, feature = "development"))]
 mod reply_fixture;
+mod terminal_recovery;
 mod terminal_retained_close;
 
 #[cfg(test)]
@@ -341,29 +343,36 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
     // an update. Any other older client is refused as before.
     let mut protocol = None;
     let mut older = None;
+    let mut negotiated = Capabilities::default();
     #[cfg(feature = "development")]
     let mut fixture_peer = None;
     loop {
-        let frame = if connected {
+        let (envelope, offer) = if connected {
             // An older CLI's requests are read as it encoded them; see
             // `REQUEST_FIELDS_DECODED_WITHOUT`.
-            crate::terminal_ipc::decoding_from(protocol.unwrap_or(PROTOCOL_VERSION), || {
-                codec.read::<ClientEnvelope>(&mut reader).map(|envelope| {
-                    envelope.map(|envelope| Hello {
-                        envelope,
-                        capabilities: Ok(None),
-                    })
-                })
-            })
+            let frame =
+                crate::terminal_ipc::decoding_from(protocol.unwrap_or(PROTOCOL_VERSION), || {
+                    codec.read_decoding(&mut reader, RequestFrame::decode)
+                });
+            match frame {
+                Ok(Some(RequestFrame::Baseline(envelope))) => (envelope, Ok(None)),
+                Ok(Some(RequestFrame::Named(frame))) => {
+                    if !named::serve(&host, client_id, &reader, &delivery, frame, negotiated) {
+                        break;
+                    }
+                    continue;
+                }
+                _ => break,
+            }
         } else {
-            read_handshake_frame(&mut reader, handshake_deadline)
-        };
-        let Ok(Some(Hello {
-            envelope,
-            capabilities: offer,
-        })) = frame
-        else {
-            break;
+            let Ok(Some(Hello {
+                envelope,
+                capabilities,
+            })) = read_handshake_frame(&mut reader, handshake_deadline)
+            else {
+                break;
+            };
+            (envelope, capabilities)
         };
         if protocol.is_none() {
             // After the first frame, Darwin's peer PID names the process that
@@ -503,6 +512,7 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
             {
                 break;
             }
+            negotiated = capabilities.unwrap_or_default();
             for message in replay {
                 let message = ServerEnvelope {
                     version: PROTOCOL_VERSION,
@@ -540,7 +550,7 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
                 ..
             }
         );
-        let hold = matches!(request, ClientRequest::Attach { .. } | ClientRequest::AttachRecovered { .. }).then(|| delivery.replay_hold());
+        let hold = matches!(request, ClientRequest::Attach { .. }).then(|| delivery.replay_hold());
         // Register even before ordinary exit starts: its writer can enter
         // after process_request releases control, before this reply is queued.
         // Retrying shutdown can also let the worker finish before the stop reply.
@@ -749,7 +759,6 @@ fn ensure_request_open(host: &SharedHost, request: &ClientRequest) -> Result<(),
     if matches!(
         request,
         ClientRequest::Attach { .. }
-            | ClientRequest::AttachRecovered { .. }
             | ClientRequest::Detach { .. }
             | ClientRequest::Snapshot { .. }
             | ClientRequest::TerminalAcknowledge { .. }
@@ -1626,10 +1635,7 @@ fn process_wire_request(
     // connection's thread with nothing held, and each read it makes is
     // admitted on its own.
     if let ClientRequest::DeviceOperation {
-        operation: operation @ (
-            crate::device_service::Operation::CloseTerminalProof(_)
-            | crate::device_service::Operation::RecoverTerminal(_)
-        ),
+        operation: crate::device_service::Operation::CloseTerminalProof(proof),
     } = &request
     {
         {
@@ -1641,15 +1647,7 @@ fn process_wire_request(
         if stream.is_some_and(|stream| request_abandoned(stream, true)) {
             return Err(WireFailure::Abandoned);
         }
-        let reply = match operation {
-            crate::device_service::Operation::CloseTerminalProof(proof) => {
-                close_terminal_proof(host, (**proof).clone())?
-            }
-            crate::device_service::Operation::RecoverTerminal(recovery) => {
-                terminal_recovery::answer(host, client_id, recovery, stream)?
-            }
-            _ => unreachable!("only admitted terminal proof requests run outside the control gate"),
-        };
+        let reply = close_terminal_proof(host, (**proof).clone())?;
         if stream.is_some_and(|stream| request_abandoned(stream, true)) {
             return Err(WireFailure::Abandoned);
         }
@@ -3151,12 +3149,18 @@ fn process_admitted_request(
             });
             Ok((ServerResponse::Spawned { terminal }, extras, false))
         }
-        ClientRequest::Attach { terminal_id, after_generation, after_event_sequence } => {
-            attach_terminal_for_replay(host, client_id, terminal_id, after_generation, after_event_sequence, None)
-        }
-        ClientRequest::AttachRecovered { terminal_id, worker, after_generation, after_event_sequence } => {
-            attach_terminal_for_replay(host, client_id, terminal_id, after_generation, after_event_sequence, Some(worker))
-        }
+        ClientRequest::Attach {
+            terminal_id,
+            after_generation,
+            after_event_sequence,
+        } => attach_terminal_for_replay(
+            host,
+            client_id,
+            terminal_id,
+            after_generation,
+            after_event_sequence,
+            None,
+        ),
         ClientRequest::Detach { terminal_id } => {
             host.lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -3915,15 +3919,13 @@ fn attach_terminal_for_replay(
             ));
         }
         let terminal = attach_for_replay(&mut state, client_id, terminal_id)?;
-        let terminal =
-            DescriptorProjection::new(terminal, &state.terminals[&terminal_id].handle);
+        let terminal = DescriptorProjection::new(terminal, &state.terminals[&terminal_id].handle);
         state.resume_presentation(client_id, terminal_id, after_generation);
         let events = state.replay_events(terminal_id, after_event_sequence)?;
         let worker = state.worker_marker(terminal_id)?;
         (terminal, events, worker)
     };
-    let snapshot =
-        super::state::client_snapshot(host, client_id, terminal_id, after_generation)?;
+    let snapshot = super::state::client_snapshot(host, client_id, terminal_id, after_generation)?;
     let terminal = terminal.resolve_transcript();
     let mut extras = replay_messages(
         terminal_id,

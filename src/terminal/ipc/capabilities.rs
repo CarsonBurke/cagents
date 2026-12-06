@@ -13,15 +13,30 @@ const MAX_NAMES_BYTES: usize = 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Capability {
     WorkspaceSequence,
+    WorkspaceSequenceNamed,
+    RecoverTerminal,
+    AttachCheckedTerminal,
 }
 
 impl Capability {
-    const ALL: &[Self] = &[Self::WorkspaceSequence];
+    const ALL: &[Self] = &[
+        Self::WorkspaceSequence,
+        Self::WorkspaceSequenceNamed,
+        Self::RecoverTerminal,
+        Self::AttachCheckedTerminal,
+    ];
 
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::WorkspaceSequence => "workspace.sequence.v1",
+            Self::WorkspaceSequenceNamed => "workspace.sequence.named.v1",
+            Self::RecoverTerminal => "terminal.recover.v1",
+            Self::AttachCheckedTerminal => "terminal.attach_checked.v1",
         }
+    }
+
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|entry| entry.name() == name)
     }
 
     fn bit(self) -> u64 {
@@ -34,6 +49,15 @@ impl Capability {
 pub struct Capabilities(u64);
 
 impl Capabilities {
+    pub fn only(capability: Capability) -> Self {
+        Self(capability.bit())
+    }
+
+    /// The control connection does not handle streaming terminal replay.
+    pub fn for_control_client() -> Self {
+        Self(Self::supported().0 & !Capability::AttachCheckedTerminal.bit())
+    }
+
     pub fn supported() -> Self {
         Self(
             Capability::ALL
@@ -68,19 +92,23 @@ pub struct Hello<T> {
     pub capabilities: Result<Option<Capabilities>, postcard::Error>,
 }
 
+impl<T: DeserializeOwned> Hello<T> {
+    pub fn decode(payload: &[u8]) -> Result<Self, FrameError> {
+        let (envelope, trailing) = postcard::take_from_bytes(payload)?;
+        Ok(Self {
+            envelope,
+            capabilities: read_capabilities(trailing),
+        })
+    }
+}
+
 /// Read one handshake frame. Callers decide whether the envelope admits
 /// capability negotiation before consulting the result for its trailer.
 pub fn read_hello<T: DeserializeOwned>(
     reader: &mut impl Read,
     maximum: usize,
 ) -> Result<Option<Hello<T>>, FrameError> {
-    read_frame_decoding(reader, maximum, |payload| {
-        let (envelope, trailing) = postcard::take_from_bytes(payload)?;
-        Ok(Hello {
-            envelope,
-            capabilities: read_capabilities(trailing),
-        })
-    })
+    read_frame_decoding(reader, maximum, Hello::decode)
 }
 
 fn read_capabilities(trailing: &[u8]) -> Result<Option<Capabilities>, postcard::Error> {
@@ -96,7 +124,7 @@ fn read_capabilities(trailing: &[u8]) -> Result<Option<Capabilities>, postcard::
     }
     let mut known = Capabilities::default();
     for name in names.split('\n') {
-        if let Some(capability) = Capability::ALL.iter().find(|entry| entry.name() == name) {
+        if let Some(capability) = Capability::from_name(name) {
             known.0 |= capability.bit();
         }
     }
@@ -136,7 +164,7 @@ mod tests {
             &(
                 283_u16,
                 MAGIC,
-                "workspace.sequence.v1\nfuture.v1\nworkspace.sequence.v1",
+                "workspace.sequence.v1\nfuture.v1\nworkspace.sequence.named.v1\nworkspace.sequence.v1",
             ),
         )
         .unwrap();
@@ -144,7 +172,11 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(hello.envelope, 283);
-        assert_eq!(hello.capabilities.unwrap(), Some(Capabilities::supported()));
+        let names = hello.capabilities.unwrap().unwrap();
+        assert!(names.contains(Capability::WorkspaceSequence));
+        assert!(names.contains(Capability::WorkspaceSequenceNamed));
+        assert!(!names.contains(Capability::RecoverTerminal));
+        assert!(!names.contains(Capability::AttachCheckedTerminal));
     }
 
     #[test]

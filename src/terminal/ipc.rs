@@ -9,6 +9,7 @@ use thiserror::Error;
 
 pub mod capabilities;
 pub(crate) mod client_session;
+pub mod named;
 
 use crate::{
     instance,
@@ -1201,13 +1202,6 @@ pub enum ClientRequest {
         origin: Box<PaneResumeOrigin>,
         source: crate::chat::Session,
         with_queue: bool,
-    },
-    /// Attach to the exact worker selected by the device's recovery.
-    AttachRecovered {
-        terminal_id: TerminalId,
-        worker: uuid::Uuid,
-        after_generation: u64,
-        after_event_sequence: u64,
     },
 }
 
@@ -3152,6 +3146,14 @@ impl FrameCodec {
         &mut self,
         reader: &mut impl Read,
     ) -> Result<Option<T>, FrameError> {
+        self.read_decoding(reader, |payload| Ok(postcard::from_bytes(payload)?))
+    }
+
+    pub fn read_decoding<T>(
+        &mut self,
+        reader: &mut impl Read,
+        decode: impl FnOnce(&[u8]) -> Result<T, FrameError>,
+    ) -> Result<Option<T>, FrameError> {
         let length = if let Some(length) = self.payload_length {
             length
         } else {
@@ -3198,7 +3200,7 @@ impl FrameCodec {
         let started =
             tracing::enabled!(target: "cagents::terminal_pipeline", tracing::Level::TRACE)
                 .then(std::time::Instant::now);
-        let value = postcard::from_bytes(&self.read_buffer[..length]);
+        let value = decode(&self.read_buffer[..length]);
         self.prefix_read = 0;
         self.payload_length = None;
         self.payload_read = 0;
