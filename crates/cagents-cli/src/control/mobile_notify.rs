@@ -9,7 +9,7 @@ use super::{AppError, CommandOutput, control_daemon_client};
 use cagents::{
     mobile::{
         notify::{self, Detail, Settings},
-        pairing::AuthorizedKeys,
+        pairing::{AuthorizedKeys, NotificationTopicError},
     },
     notifications::TestOutcome,
 };
@@ -155,13 +155,16 @@ fn status(
         Detail::Titles => "titles",
     };
     let phone_selected = settings.phone.is_some();
-    let phone_problem = if phone_selected {
-        paired_topic(settings, keys)
+    let phone_problem = settings.phone.as_deref().and_then(|phone| match keys() {
+        Ok(keys) => keys
+            .notification_topic_for_selection(phone, settings.phone_generation, &settings.server)
             .err()
-            .map(|error| error.message)
-    } else {
-        None
-    };
+            .map(|problem| (problem.message().to_owned(), recovery(problem))),
+        Err(error) => Some((
+            error.message,
+            "Run this command on the computer and under the user account that paired the phone.",
+        )),
+    });
     let phone_ready = phone_selected && phone_problem.is_none();
     let mut human = format!(
         "Mobile notifications  {enabled}\nServer                {}\nDetail                {detail}\nSuccessful runs       {}\nPhone selected        {}",
@@ -169,9 +172,8 @@ fn status(
         if settings.finished { "on" } else { "off" },
         if phone_selected { "yes" } else { "no" },
     );
-    if let Some(problem) = &phone_problem {
-        human.push_str(&format!("\nPhone setup           {problem}"));
-        human.push_str("\nAfter a pairing change, run cagents mobile notify set --phone PHONE and subscribe again.");
+    if let Some((problem, recovery)) = &phone_problem {
+        human.push_str(&format!("\nPhone setup           {problem}\n{recovery}"));
     } else if phone_ready {
         human.push_str("\nPhone setup           ready");
     }
@@ -184,9 +186,28 @@ fn status(
             "finished": settings.finished,
             "phone_selected": phone_selected,
             "phone_ready": phone_ready,
-            "phone_problem": phone_problem,
+            "phone_problem": phone_problem.map(|(message, _)| message),
         }),
         human,
+    }
+}
+
+fn recovery(problem: NotificationTopicError) -> &'static str {
+    use NotificationTopicError::*;
+
+    match problem {
+        PairingsUnreadable => {
+            "Check that ~/.ssh/authorized_keys is a readable file you own, then run status again."
+        }
+        PhoneUnpaired => {
+            "Pair the phone in cagents on this computer. Then run cagents mobile notify set --phone PHONE and subscribe again."
+        }
+        ConsentMissing | ConsentOutdated | TopicMissing => {
+            "Run cagents mobile notify set --phone PHONE and subscribe again."
+        }
+        TopicUnreadable => {
+            "Check that ~/.ssh/cagents-notify is a private directory you own. Remove the phone from cagents and pair it again to replace its topic. Then run cagents mobile notify set --phone PHONE and subscribe again."
+        }
     }
 }
 
@@ -275,6 +296,21 @@ mod tests {
         }
         assert!(cli(&["subscribe"]).is_err()); // --json never emits the subscription secret
         keys.remove_phone(&key).unwrap();
+        let status = cli(&["status"]).unwrap();
+        assert_eq!(status.data["enabled"], true);
+        assert_eq!(status.data["phone_selected"], true);
+        assert_eq!(status.data["phone_ready"], false);
+        assert_eq!(
+            status.data["phone_problem"],
+            "The selected phone is no longer paired"
+        );
+        assert!(status.human.contains("Pair the phone in cagents"));
+        assert!(
+            status
+                .human
+                .contains("cagents mobile notify set --phone PHONE")
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
         assert_eq!(
             cli(&["set", "--enabled", "false"]).unwrap().data["enabled"],
             false
@@ -312,6 +348,19 @@ mod tests {
         );
         assert!(cli(&["set", "--enabled", "true"], &path, &keys).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), saved);
+        keys.remove_phone(&key).unwrap();
+        let status = cli(&["status"], &path, &keys).unwrap();
+        assert_eq!(
+            status.data["phone_problem"],
+            "The selected phone is no longer paired"
+        );
+        assert!(status.human.contains("Pair the phone in cagents"));
+        keys.add_phone(
+            &key,
+            "Fixture phone",
+            "/fixture/cagents daemon bridge --mobile",
+        )
+        .unwrap();
         cli(&["set", "--phone", "Fixture phone"], &path, &keys).unwrap();
         assert!(Settings::load(&path).unwrap().selected_phone().is_ok());
     }
@@ -348,7 +397,7 @@ mod tests {
         assert!(
             status
                 .human
-                .contains("cagents mobile notify set --phone PHONE")
+                .ends_with("Run cagents mobile notify set --phone PHONE and subscribe again.")
         );
         assert_eq!(std::fs::read(&path).unwrap(), saved);
         assert_eq!(keys.read().unwrap(), unmarked);
@@ -358,6 +407,66 @@ mod tests {
         assert_eq!(status.data["enabled"], true);
         assert_eq!(status.data["phone_ready"], true);
         assert!(status.data["phone_problem"].is_null());
+    }
+
+    #[test]
+    fn status_distinguishes_an_unreadable_topic_from_one_reselection_can_recreate() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("mobile-notify.json");
+        let keys = AuthorizedKeys::in_home(root.path());
+        let key = PublicKey::ed25519(&[3; 32]);
+        keys.add_phone(
+            &key,
+            "Fixture phone",
+            "/fixture/cagents daemon bridge --mobile",
+        )
+        .unwrap();
+        let cli = |args: &[&str]| cli(args, &path, &keys);
+        cli(&["set", "--phone", "Fixture phone", "--enabled", "true"]).unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        let authorization = keys.read().unwrap();
+        let topic_path = std::fs::read_dir(keys.path().with_file_name("cagents-notify"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let corrupt = "private-data-in-an-invalid-topic-record";
+        std::fs::write(&topic_path, corrupt).unwrap();
+
+        let status = cli(&["status"]).unwrap();
+        assert_eq!(status.data["enabled"], true);
+        assert_eq!(status.data["phone_selected"], true);
+        assert_eq!(status.data["phone_ready"], false);
+        assert_eq!(
+            status.data["phone_problem"],
+            "The selected phone has no readable notification topic"
+        );
+        assert!(
+            status
+                .human
+                .contains("Remove the phone from cagents and pair it again")
+        );
+        for secret in [corrupt, &key.fingerprint(), topic_path.to_str().unwrap()] {
+            assert!(!status.human.contains(secret));
+            assert!(!status.data.to_string().contains(secret));
+        }
+        assert!(cli(&["set", "--phone", "Fixture phone"]).is_err());
+        assert_eq!(std::fs::read_to_string(&topic_path).unwrap(), corrupt);
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        assert_eq!(keys.read().unwrap(), authorization);
+
+        std::fs::remove_file(&topic_path).unwrap();
+        let missing = cli(&["status"]).unwrap();
+        assert_eq!(missing.data, status.data);
+        assert!(
+            missing
+                .human
+                .ends_with("Run cagents mobile notify set --phone PHONE and subscribe again.")
+        );
+        let ready = cli(&["set", "--phone", "Fixture phone"]).unwrap();
+        assert_eq!(ready.data["enabled"], true);
+        assert_eq!(ready.data["phone_ready"], true);
     }
 
     #[test]
