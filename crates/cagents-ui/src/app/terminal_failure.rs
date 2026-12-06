@@ -1213,6 +1213,15 @@ impl Cagents {
             other => other,
         })
     }
+    /// Where "New terminal" from failed pane `card` opens: the pane's own
+    /// directory, as saved for it, on a device as here.
+    pub(super) fn failed_pane_directory(&self, card: CardId) -> Option<PathBuf> {
+        self.card_state(card)
+            .and_then(super::worktree_ui::card_directory)
+            .map(Path::to_path_buf)
+            .or_else(|| self.terminal_directory())
+    }
+
     pub(super) fn update_terminal_failure(&mut self, action: Action) -> Task<Message> {
         match action {
             Action::Copy(intent) => self
@@ -1224,17 +1233,9 @@ impl Cagents {
                     iced::clipboard::write(details.copy_text()).map(cosmic::Action::App)
                 })
                 .unwrap_or_else(Task::none),
-            Action::NewTerminal(card) => {
-                // The pane's own directory, except on a remote device, where
-                // a new terminal opens where any other would.
-                let directory = (!crate::device::is_remote())
-                    .then(|| self.card_state(card))
-                    .flatten()
-                    .and_then(super::worktree_ui::card_directory)
-                    .map(Path::to_path_buf)
-                    .or_else(|| self.terminal_directory());
-                directory.map_or_else(Task::none, |directory| self.add_terminal(directory))
-            }
+            Action::NewTerminal(card) => self
+                .failed_pane_directory(card)
+                .map_or_else(Task::none, |directory| self.add_terminal(directory)),
             Action::Probed {
                 card,
                 operation,

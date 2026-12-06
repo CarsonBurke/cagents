@@ -1969,13 +1969,16 @@ impl Cagents {
         Task::batch([viewport, residency, source_control, returns_to_remove])
     }
 
+    /// Where a new terminal or conversation opens: the focused terminal's
+    /// directory, then the channel's or worktree's, then the focused pane's.
+    /// Each is saved or reported data, so a device window uses them as they
+    /// are; it falls back to the device's home.
     pub(super) fn terminal_directory(&self) -> Option<PathBuf> {
-        if crate::device::is_remote() {
-            return self
-                .active_workspace
-                .clone()
-                .or_else(|| crate::device::home().cloned());
-        }
+        self.scoped_directory()
+            .or_else(|| crate::device::home().cloned())
+    }
+
+    fn scoped_directory(&self) -> Option<PathBuf> {
         if let Some(path) = self
             .workspace
             .focused()
@@ -4103,6 +4106,68 @@ mod tests {
         assert_eq!(
             insertion_indices(workspace.cards(), &state.cards, None),
             (2, 3)
+        );
+    }
+
+    #[test]
+    fn a_device_window_opens_new_terminals_where_its_panes_are() {
+        const CHILD: &str = "CAGENTS_TEST_DEVICE_TERMINAL_DIRECTORY";
+        const TEST: &str =
+            "app::worktree_ui::tests::a_device_window_opens_new_terminals_where_its_panes_are";
+        if std::env::var_os(CHILD).is_none() {
+            let root = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD, "1")
+                .env("XDG_CONFIG_HOME", root.path().join("config"))
+                .env("XDG_DATA_HOME", root.path().join("data"))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+
+        crate::device::save(crate::device::Device {
+            name: "directory-test".into(),
+            host: "fixture-device".into(),
+            executable: "cagents".into(),
+        })
+        .unwrap();
+        crate::device::select(Some("directory-test")).unwrap();
+        assert!(crate::device::is_remote());
+
+        // Paths on the device, which this computer need not have.
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let other = terminal("/device/other");
+        let failed = terminal("/device/repo/src");
+        app.durable = Arc::new(WorkspaceState {
+            cards: vec![other.clone(), failed.clone()].into(),
+            focused: Some(other.id),
+            ..WorkspaceState::default()
+        });
+        app.workspace = Cagents::rebuild_workspace(&app.durable);
+        app.workspace.resize_viewport(1_280.0);
+        app.active_workspace = None;
+        assert_eq!(
+            app.terminal_directory(),
+            Some(PathBuf::from("/device/other"))
+        );
+        assert_eq!(
+            app.failed_pane_directory(failed.id),
+            Some(PathBuf::from("/device/repo/src"))
+        );
+        // The shell's reported directory leads, as on this computer.
+        app.terminal_working_directories
+            .insert(other.id, PathBuf::from("/device/other/build"));
+        assert_eq!(
+            app.terminal_directory(),
+            Some(PathBuf::from("/device/other/build"))
         );
     }
 
