@@ -364,7 +364,8 @@ watch)
     sshd_pid=$(cat "$base/sshd.pid")
     # shellcheck source=/dev/null
     . "$state"
-    while sleep 15; do
+    while :; do
+        sleep 15 || true
         # A fixture started again at this path has a watchdog of its own.
         [ "$(cat "$base/watchdog.pid" 2>/dev/null)" = $$ ] || [ ! -e "$state" ] || exit 0
         reason=
