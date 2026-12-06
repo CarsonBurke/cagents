@@ -172,6 +172,17 @@ internal fun Composer(
                 }
             }
         }
+        // A command typed during a turn has nothing to match; say why rather than nothing.
+        if (busy && commands && offered.isEmpty() && text.startsWith('/') && text.none { it.isWhitespace() } &&
+            conversation.catalog.commands.isNotEmpty()
+        ) {
+            Text(
+                "Commands run when this turn ends",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 16.dp, bottom = 8.dp),
+            )
+        }
         image?.let { PhotoTray(it, removable = !sending && !preparing) { watch.image = null } }
         if (preparing) CircularProgressIndicator(Modifier.padding(bottom = 8.dp).size(20.dp), strokeWidth = 2.dp)
         watch.imageError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
