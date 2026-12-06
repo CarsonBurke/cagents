@@ -48,8 +48,8 @@ class AttentionInboxTest {
                 asks = true,
                 title = "Agent needs your attention",
                 session = "approve",
-                preview = "An earlier request",
-                request = RequestKind.Approval,
+                preview = "An earlier question",
+                request = RequestKind.Question,
             ),
         )
         val inbox = AttentionInbox.of(sessions, notices)
@@ -57,6 +57,8 @@ class AttentionInboxTest {
         assertEquals(asks.summary, bySession.getValue("question").detail)
         // The current request outranks what the notice said when it arrived.
         assertEquals(runs.summary, bySession.getValue("approve").detail)
+        // and its heading says what that request is, so the two agree.
+        assertEquals(Ask.Approval, bySession.getValue("approve").ask)
         // A terminal agent has no summary, and its card keeps the plain ask.
         assertEquals(null, bySession.getValue("terminal").detail)
         assertEquals(Ask.Approval, bySession.getValue("terminal").ask)

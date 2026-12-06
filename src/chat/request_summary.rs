@@ -69,7 +69,12 @@ fn question(request: &Request) -> (String, usize) {
         .iter()
         .all(|field| field.label.is_empty() || field.label == request.title);
     if message_first {
-        return (prose(scanned(&request.description)), 0);
+        let message = prose(scanned(&request.description));
+        // A form whose fields have only titles keeps its question there,
+        // and some providers send no message beside it.
+        if !message.is_empty() || request.fields.is_empty() {
+            return (message, 0);
+        }
     }
     let asked = request.fields.iter().find_map(|field| {
         let [label, description] = [field.label.trim(), field.description.trim()];
@@ -92,11 +97,9 @@ fn question(request: &Request) -> (String, usize) {
 
 /// The tool and what it acts on: `Bash: cargo test`, `Edit src/lib.rs`.
 fn approval(request: &Request, directory: Option<&Path>) -> (String, usize) {
-    let tool = request
-        .title
-        .strip_prefix("Claude: ")
-        .unwrap_or(&request.title)
-        .trim();
+    // Agents name a call in Markdown, often a command in backticks.
+    let title = prose(&request.title);
+    let tool = title.strip_prefix("Claude: ").unwrap_or(&title).trim();
     let (prose_text, fence) = split_fence(scanned(&request.description));
     let joined = |target: &str| match (tool.is_empty(), target.is_empty()) {
         (_, true) => tool.to_owned(),
@@ -121,21 +124,120 @@ fn approval(request: &Request, directory: Option<&Path>) -> (String, usize) {
         }
         // A command reads whole, its lines joined.
         Some(("sh" | "bash", command)) => (joined(command.trim()), 0),
-        // Other arguments read one to a line, as `key: value`; the first is
-        // the one that fits beside its key.
-        Some((_, arguments)) => {
-            let first = arguments
-                .lines()
-                .map(str::trim)
-                .find(|line| !line.is_empty());
-            let value = first.map_or("", |line| match line.split_once(": ") {
-                Some((key, value)) if is_key(key) => value.trim(),
-                _ => line,
-            });
-            (joined(&relative(value, directory)), 0)
+        // Other arguments read one to a line, as `key: value`.
+        Some((_, arguments)) => (joined(&relative(&argument(arguments), directory)), 0),
+        // Codex asks to run a command after the reason it gives, followed by
+        // where it would run.
+        None => {
+            if let Some(command) = command_before_directory(prose_text) {
+                return (format!("Run: {command}"), 0);
+            }
+            // Otherwise the description is the command or the files a call
+            // acts on, or a reason; it is read literally, not as Markdown.
+            let mut lines = prose_text.lines().map(str::trim).filter(|line| said(line));
+            let Some(first) = lines.next() else {
+                return (tool.to_owned(), 0);
+            };
+            let more = if looks_like_path(first) {
+                lines.filter(|line| looks_like_path(line)).count()
+            } else {
+                0
+            };
+            let target = relative(&presentation::line(first, SUMMARY_CHARS), directory);
+            // A call's title often already names what it acts on.
+            let titled = relative_within(tool, directory);
+            if titled.contains(&target) {
+                (titled, more)
+            } else {
+                (joined(&target), more)
+            }
         }
-        None => (joined(&first_line(prose_text)), 0),
     }
+}
+
+/// The argument that says what a call acts on. Claude's arguments arrive
+/// in alphabetical order, so the first is not the most telling one; a
+/// value under a key that looks secret is never read.
+fn argument(arguments: &str) -> String {
+    const TELLING: [&str; 9] = [
+        "command",
+        "url",
+        "file_path",
+        "notebook_path",
+        "pattern",
+        "query",
+        "path",
+        "description",
+        "prompt",
+    ];
+    let mut lines = arguments.lines().peekable();
+    let mut members = Vec::new();
+    while let Some(line) = lines.next() {
+        if line.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        if !is_key(key) || secret(key) {
+            continue;
+        }
+        let mut value = value.trim().to_owned();
+        // A value too long for its key's line follows it, indented.
+        if value.is_empty()
+            && let Some(next) = lines
+                .peek()
+                .filter(|next| next.starts_with(char::is_whitespace))
+        {
+            let next = next.trim();
+            value = next.strip_prefix("- ").unwrap_or(next).to_owned();
+        }
+        if said(&value) {
+            members.push((key, value));
+        }
+    }
+    TELLING
+        .iter()
+        .find_map(|telling| members.iter().find(|(key, _)| key == telling))
+        .or(members.first())
+        .map(|(_, value)| presentation::line(value, SUMMARY_CHARS))
+        .unwrap_or_default()
+}
+
+/// The command in a description that ends with where it would run: the line
+/// before `Working directory: …`.
+fn command_before_directory(text: &str) -> Option<&str> {
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let at = lines
+        .iter()
+        .position(|line| line.starts_with("Working directory: "))?;
+    let command = *lines.get(at.checked_sub(1)?)?;
+    (!command.is_empty() && command != "(command not supplied)").then_some(command)
+}
+
+/// Whether a line says something rather than introducing what follows or
+/// standing for a value the provider left out.
+fn said(line: &str) -> bool {
+    !line.is_empty() && !line.ends_with(':') && !line.ends_with("(not supplied)")
+}
+
+fn secret(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    key == "key"
+        || key.ends_with("_key")
+        || key.ends_with("-key")
+        || key.ends_with("apikey")
+        || [
+            "token",
+            "secret",
+            "password",
+            "passwd",
+            "authorization",
+            "credential",
+            "cookie",
+        ]
+        .iter()
+        .any(|word| key.contains(word))
 }
 
 /// What the request is called, or the start of what it says, when nothing
@@ -198,6 +300,18 @@ fn is_key(key: &str) -> bool {
         && key
             .chars()
             .all(|character| character.is_alphanumeric() || matches!(character, '_' | '-'))
+}
+
+/// `text` with each path inside `directory` named relative to it.
+fn relative_within(text: &str, directory: Option<&Path>) -> String {
+    let Some(prefix) = directory
+        .and_then(Path::to_str)
+        .map(|directory| format!("{}/", directory.trim_end_matches('/')))
+        .filter(|prefix| prefix.len() > 1)
+    else {
+        return text.to_owned();
+    };
+    text.replace(&prefix, "")
 }
 
 /// `path` relative to `directory` when it lies inside it.

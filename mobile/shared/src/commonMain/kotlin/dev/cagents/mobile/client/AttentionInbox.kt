@@ -106,15 +106,18 @@ data class AttentionInbox(
         fun of(overview: SessionOverview, sessions: List<Session>, dismissed: Set<String> = emptySet()): AttentionInbox {
             val needsYou = overview.attention.map { item ->
                 when (item) {
-                    is AttentionItem.FromNotice -> AttentionEntry(
-                        key = item.key,
-                        ask = askOf(item.notice, item.session),
-                        session = item.session,
-                        // What the session waits on now outranks what its notice said then.
-                        detail = item.session?.takeIf { item.notice.kind == NoticeKind.Waiting }?.asking
-                            ?: item.notice.preview?.takeIf { it.isNotBlank() },
-                        notices = item.covers,
-                    )
+                    is AttentionItem.FromNotice -> {
+                        // What the session waits on now outranks what its notice
+                        // said then, which may have been an earlier request.
+                        val current = item.session?.takeIf { item.notice.kind == NoticeKind.Waiting && it.asking != null }
+                        AttentionEntry(
+                            key = item.key,
+                            ask = current?.let(::askOf) ?: askOf(item.notice, item.session),
+                            session = item.session,
+                            detail = current?.asking ?: item.notice.preview?.takeIf { it.isNotBlank() },
+                            notices = item.covers,
+                        )
+                    }
                     is AttentionItem.Waiting -> AttentionEntry(
                         key = item.key,
                         ask = askOf(item.entry.session),
