@@ -1704,8 +1704,7 @@ impl Cagents {
             return self.open_utility_card(card.kind);
         }
         if let Some(entry) = self.kept_chat_entry(id)
-            && !crate::device::is_remote()
-            && !entry.session.launch.recipe.working_directory.is_dir()
+            && self.kept_chat_lost_checkout(&entry)
         {
             return self.reopen_kept_chat(entry);
         }
@@ -1827,7 +1826,7 @@ impl Cagents {
             return false;
         }
         let directory = &entry.session.launch.recipe.working_directory;
-        if !crate::device::is_remote() && !directory.is_dir() {
+        if self.kept_chat_lost_checkout(entry) {
             return true;
         }
         use channel_ui::ClosedCardHome;
