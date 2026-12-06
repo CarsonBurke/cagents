@@ -1,14 +1,18 @@
 package dev.cagents.mobile.android.ui
 
 import androidx.compose.animation.animateContentSize
+import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -35,6 +39,7 @@ import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.StopCircle
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
@@ -50,15 +55,30 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.Measurable
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import dev.cagents.mobile.client.isBlankThinking
 import dev.cagents.mobile.protocol.CommandAction
@@ -70,14 +90,14 @@ import dev.cagents.mobile.protocol.ToolStatus
 
 /** One transcript item. Prose reads in full; tool activity is one line until opened. */
 @Composable
-internal fun TranscriptItem(item: Item, onDetail: ((TranscriptDetail) -> Unit)? = null) {
+internal fun TranscriptItem(item: Item, onDetail: ((TranscriptDetail) -> Unit)? = null, streaming: Boolean = false) {
     if (item.isBlankThinking) return
     when (val body = item.body) {
         is ItemBody.Text -> when {
             item.role == Role.User -> UserMessage(body.text)
             body.thinking -> Thinking(item.id, body.text)
             item.role == Role.System -> SystemLine(body.text)
-            else -> AssistantText(body.text, quiet = body.commentary)
+            else -> AssistantText(body.text, quiet = body.commentary, finished = !streaming)
         }
         is ItemBody.Command -> ActivityRow(
             id = item.id,
@@ -202,30 +222,208 @@ private fun UserMessage(text: String) {
 }
 
 @Composable
-private fun AssistantText(text: String, quiet: Boolean) {
+private fun AssistantText(text: String, quiet: Boolean, finished: Boolean) {
     val markdown = remember { IncrementalMarkdown() }
-    val blocks = remember(text) { markdown.blocks(text) }
+    val blocks = remember(text, finished) { markdown.blocks(text, finished) }
     val color = if (quiet) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface
     val style = if (quiet) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodyLarge
+    // A list item's marker takes a column of its own, wide enough for the
+    // answer's longest number, and a nested list's marker sits where its
+    // parent's text starts.
+    val longestMarker = remember(blocks) {
+        blocks.maxOfOrNull { (it as? MarkdownBlock.ListItem)?.marker.let { m -> if (m is ListMarker.Number) "${m.number}".length + 1 else 0 } } ?: 0
+    }
+    val markerWidth = with(LocalDensity.current) { (style.fontSize * maxOf(1.5f, 0.62f * longestMarker)).toDp() }
+    val step = markerWidth + MARKER_GAP
     SelectionContainer {
-        Column(
-            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            blocks.forEach { block ->
-                when (block) {
-                    is MarkdownBlock.Code -> Code(block.text)
-                    is MarkdownBlock.Heading -> Text(
-                        inlineMarkdown(block.text),
-                        style = if (block.level <= 2) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleSmall,
-                        color = color,
-                    )
-                    is MarkdownBlock.Paragraph -> Text(inlineMarkdown(block.text), style = style, color = color)
+        MarkdownColumn(blocks, style, color, markerWidth, step, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp))
+    }
+}
+
+@Composable
+private fun MarkdownColumn(blocks: List<MarkdownBlock>, style: TextStyle, color: Color, markerWidth: Dp, step: Dp, modifier: Modifier = Modifier) {
+    Column(modifier) {
+        blocks.forEachIndexed { index, block ->
+            if (index > 0) {
+                // A list's items sit closer together than the blocks around them.
+                val tight = block.inList && blocks[index - 1].inList && (block as? MarkdownBlock.ListItem)?.marker != ListMarker.None
+                Spacer(Modifier.height(if (tight) 4.dp else 8.dp))
+            }
+            // Its own scope, so a block already shown is skipped as the answer streams on.
+            MarkdownBlockView(block, style, color, markerWidth, step)
+        }
+    }
+}
+
+@Composable
+private fun MarkdownBlockView(block: MarkdownBlock, style: TextStyle, color: Color, markerWidth: Dp, step: Dp) {
+    when (block) {
+        is MarkdownBlock.Code -> Code(block.text, modifier = Modifier.padding(start = step * block.depth))
+        is MarkdownBlock.Heading -> Text(
+            inlineMarkdown(block.text),
+            style = if (block.level <= 2) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleSmall,
+            color = color,
+        )
+        is MarkdownBlock.Paragraph -> Text(inlineMarkdown(block.text), style = style, color = color)
+        is MarkdownBlock.ListItem -> Row(Modifier.padding(start = step * block.depth)) {
+            Text(
+                when (val marker = block.marker) {
+                    ListMarker.Bullet -> BULLETS[block.depth % BULLETS.size]
+                    is ListMarker.Number -> "${marker.number}${marker.delimiter}"
+                    ListMarker.None -> ""
+                },
+                style = style,
+                color = color,
+                textAlign = TextAlign.End,
+                maxLines = 1,
+                modifier = Modifier.widthIn(min = markerWidth),
+            )
+            Spacer(Modifier.width(MARKER_GAP))
+            Text(inlineMarkdown(block.text), style = style, color = color, modifier = Modifier.weight(1f))
+        }
+        is MarkdownBlock.Quote -> {
+            // The bar drawn rather than laid out, so the quote measures no
+            // intrinsics, which a table within it can't give.
+            val bar = MaterialTheme.colorScheme.outlineVariant
+            MarkdownColumn(
+                block.blocks,
+                style,
+                MaterialTheme.colorScheme.onSurfaceVariant,
+                markerWidth,
+                step,
+                Modifier
+                    .padding(start = step * block.depth)
+                    .drawBehind {
+                        val width = QUOTE_BAR.toPx()
+                        // At the start edge, which is the right one in a right-to-left layout.
+                        val x = if (layoutDirection == LayoutDirection.Rtl) size.width - width else 0f
+                        drawRoundRect(bar, Offset(x, 0f), Size(width, size.height), CornerRadius(2.dp.toPx()))
+                    }
+                    .padding(start = QUOTE_BAR + 12.dp),
+            )
+        }
+        MarkdownBlock.Rule -> HorizontalDivider(Modifier.padding(vertical = 4.dp))
+        is MarkdownBlock.Table -> MarkdownTable(block, Modifier.padding(start = step * block.depth))
+    }
+}
+
+/**
+ * A pipe table: each column as wide as its widest cell, up to a limit past
+ * which its cells wrap. Wider than the screen, columns give up their room
+ * down to their longest words before the whole scrolls sideways.
+ */
+@Composable
+private fun MarkdownTable(table: MarkdownBlock.Table, modifier: Modifier = Modifier) {
+    val colors = MaterialTheme.colorScheme
+    val style = MaterialTheme.typography.bodyMedium
+    val horizontal = rememberScrollState()
+    val rule = colors.outlineVariant
+    val cell = @Composable { text: String, column: Int, header: Boolean ->
+        Text(
+            inlineMarkdown(text),
+            style = style,
+            fontWeight = if (header) FontWeight.SemiBold else null,
+            textAlign = when (table.alignments[column]) {
+                CellAlignment.Start -> TextAlign.Start
+                CellAlignment.Center -> TextAlign.Center
+                CellAlignment.End -> TextAlign.End
+            },
+            modifier = Modifier
+                .then(if (header) Modifier.background(colors.surfaceContainerHigh) else Modifier)
+                .drawBehind { drawLine(rule, Offset(0f, size.height), Offset(size.width, size.height), 1.dp.toPx()) }
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+        )
+    }
+    BoxWithConstraints(modifier.fillMaxWidth()) {
+        val available = constraints.maxWidth
+        Layout(
+            content = {
+                table.header.forEachIndexed { column, text -> cell(text, column, true) }
+                table.rows.forEach { row -> row.forEachIndexed { column, text -> cell(text, column, false) } }
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .sidewaysScrollAffordance(horizontal, colors.background, colors.onSurfaceVariant.copy(alpha = 0.45f))
+                .horizontalScroll(horizontal)
+                .padding(bottom = 8.dp),
+        ) { measurables, _ ->
+            val columns = table.header.size
+            val limit = TABLE_COLUMN_LIMIT.roundToPx()
+            fun widest(column: Int, width: (Measurable) -> Int) =
+                (column until measurables.size step columns).maxOf { width(measurables[it]) }.coerceAtMost(limit)
+            val wanted = IntArray(columns) { column -> widest(column) { it.maxIntrinsicWidth(Constraints.Infinity) } }
+            val least = IntArray(columns) { column -> widest(column) { it.minIntrinsicWidth(Constraints.Infinity) } }
+            val widths = fitColumns(wanted, least, available)
+            val heights = measurables.indices.chunked(columns).map { row ->
+                row.maxOf { measurables[it].minIntrinsicHeight(widths[it % columns]) }
+            }
+            val placeables = measurables.mapIndexed { i, measurable ->
+                measurable.measure(Constraints.fixed(widths[i % columns], heights[i / columns]))
+            }
+            layout(widths.sum(), heights.sum()) {
+                var y = 0
+                placeables.chunked(columns).forEachIndexed { row, cells ->
+                    var x = 0
+                    cells.forEachIndexed { column, placeable ->
+                        placeable.place(x, y)
+                        x += widths[column]
+                    }
+                    y += heights[row]
                 }
             }
         }
     }
 }
+
+private val TABLE_COLUMN_LIMIT = 240.dp
+
+private val QUOTE_BAR = 3.dp
+
+/**
+ * Column widths for [available] room: each as [wanted] when they all fit.
+ * Else the widest give up room first, all held to one width but none below
+ * its [least] (its longest word), so short columns such as file names stay
+ * on one line; when even the longest words don't fit, those, scrolling
+ * sideways.
+ */
+internal fun fitColumns(wanted: IntArray, least: IntArray, available: Int): IntArray {
+    val floor = IntArray(wanted.size) { minOf(least[it], wanted[it]) }
+    if (wanted.sum() <= available) return wanted
+    if (floor.sum() >= available) return floor
+    fun heldTo(cap: Int) = IntArray(wanted.size) { maxOf(floor[it], minOf(wanted[it], cap)) }
+    // The widest cap that fits: heldTo(0) is the floors, which do.
+    var low = 0
+    var high = wanted.max()
+    while (low < high) {
+        val cap = (low + high + 1) / 2
+        if (heldTo(cap).sum() <= available) low = cap else high = cap - 1
+    }
+    val widths = heldTo(low)
+    // A pixel each, first columns first, to the held ones: fewer are left than are held.
+    var left = available - widths.sum()
+    for (i in widths.indices) {
+        if (left == 0) break
+        if (widths[i] < wanted[i] && widths[i] == low) {
+            widths[i]++
+            left--
+        }
+    }
+    return widths
+}
+
+private val MARKER_GAP = 6.dp
+
+/** A list's bullets, by how deeply it is nested. */
+private val BULLETS = listOf("•", "◦", "▪")
+
+private val MarkdownBlock.inList: Boolean
+    get() = when (this) {
+        is MarkdownBlock.ListItem -> true
+        is MarkdownBlock.Code -> depth > 0
+        is MarkdownBlock.Quote -> depth > 0
+        is MarkdownBlock.Table -> depth > 0
+        else -> false
+    }
 
 @Composable
 private fun Thinking(id: String, text: String) {
@@ -361,12 +559,20 @@ private fun Delivery(id: String, body: ItemBody.Delivery) {
     }
 }
 
+/**
+ * Text kept as written, in monospace. A long line scrolls sideways rather
+ * than wrapping; while more of it lies past an edge, that edge fades out
+ * and a thin bar beneath shows how much there is and where the view is.
+ */
 @Composable
-fun Code(text: String, clipped: Boolean = false, preserveTrailingWhitespace: Boolean = false) {
+fun Code(text: String, clipped: Boolean = false, preserveTrailingWhitespace: Boolean = false, modifier: Modifier = Modifier) {
+    val background = MaterialTheme.colorScheme.surfaceContainerHigh
+    val thumb = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+    val horizontal = rememberScrollState()
     Surface(
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        color = background,
         shape = RoundedCornerShape(8.dp),
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth(),
     ) {
         Column {
             if (clipped) {
@@ -380,8 +586,9 @@ fun Code(text: String, clipped: Boolean = false, preserveTrailingWhitespace: Boo
             Box(
                 Modifier
                     .heightIn(max = 360.dp)
+                    .sidewaysScrollAffordance(horizontal, background, thumb)
                     .verticalScroll(rememberScrollState())
-                    .horizontalScroll(rememberScrollState()),
+                    .horizontalScroll(horizontal),
             ) {
                 Text(
                     if (preserveTrailingWhitespace) text else text.trimEnd(),
@@ -395,6 +602,45 @@ fun Code(text: String, clipped: Boolean = false, preserveTrailingWhitespace: Boo
     }
 }
 
+private val EDGE_FADE = 28.dp
+private val THUMB_HEIGHT = 3.dp
+
+/**
+ * Shows that [state] can scroll sideways: fades the edges with more beyond
+ * them into [background], and draws a [thumb] along the bottom. Drawn from
+ * the scroll position alone, so scrolling never recomposes.
+ */
+private fun Modifier.sidewaysScrollAffordance(state: ScrollState, background: Color, thumb: Color) = drawWithContent {
+    drawContent()
+    val max = state.maxValue
+    if (max <= 0 || max == Int.MAX_VALUE) return@drawWithContent
+    val fade = EDGE_FADE.toPx().coerceAtMost(size.width / 4)
+    if (state.value < max) {
+        drawRect(
+            Brush.horizontalGradient(listOf(background.copy(alpha = 0f), background), startX = size.width - fade, endX = size.width),
+            topLeft = Offset(size.width - fade, 0f),
+            size = Size(fade, size.height),
+        )
+    }
+    if (state.value > 0) {
+        drawRect(
+            Brush.horizontalGradient(listOf(background, background.copy(alpha = 0f)), startX = 0f, endX = fade),
+            size = Size(fade, size.height),
+        )
+    }
+    val inset = 6.dp.toPx()
+    val track = size.width - 2 * inset
+    val viewport = state.viewportSize.toFloat().takeIf { it > 0f } ?: size.width
+    val length = (track * viewport / (viewport + max)).coerceAtLeast(24.dp.toPx())
+    val height = THUMB_HEIGHT.toPx()
+    drawRoundRect(
+        thumb,
+        topLeft = Offset(inset + (track - length) * state.value / max, size.height - height - 2.dp.toPx()),
+        size = Size(length, height),
+        cornerRadius = CornerRadius(height / 2),
+    )
+}
+
 private fun toolName(name: String): String =
     if (name.startsWith("mcp__")) name.removePrefix("mcp__").replace("__", " · ") else name
 
@@ -402,142 +648,6 @@ private fun formatDuration(ms: Long): String = when {
     ms < 1000 -> "${ms}ms"
     ms < 60_000 -> "%.1fs".format(ms / 1000.0)
     else -> "${ms / 60_000}m ${(ms % 60_000) / 1000}s"
-}
-
-// ---------------------------------------------------------------------------
-// A small Markdown subset: fenced code, headings, paragraphs, and inline
-// `code`, **bold** and *emphasis*. Lists stay as written, which reads well.
-// ---------------------------------------------------------------------------
-
-sealed interface MarkdownBlock {
-    data class Paragraph(val text: String) : MarkdownBlock
-    data class Heading(val level: Int, val text: String) : MarkdownBlock
-    data class Code(val text: String) : MarkdownBlock
-}
-
-fun markdownBlocks(text: String): List<MarkdownBlock> {
-    val lines = text.lines()
-    val reader = BlockReader()
-    for (i in 0 until lines.lastIndex) reader.line(lines[i])
-    return reader.ending(lines.last())
-}
-
-/**
- * Markdown's blocks read a whole line at a time, so text that grows is read
- * once: a paragraph or code block still open keeps growing until a line
- * closes it.
- */
-private class BlockReader {
-    /** The blocks closed so far. */
-    private val closed = mutableListOf<MarkdownBlock>()
-    private val paragraph = StringBuilder()
-    private val code = StringBuilder()
-    private var inCode = false
-
-    fun line(line: String) {
-        val trimmed = line.trimStart()
-        when {
-            isFence(trimmed) -> {
-                if (inCode) {
-                    closed += codeBlock("")
-                    code.clear()
-                } else {
-                    paragraphBlock("")?.let(closed::add)
-                    paragraph.clear()
-                }
-                inCode = !inCode
-            }
-            inCode -> code.append(line).append('\n')
-            isHeading(trimmed) -> {
-                paragraphBlock("")?.let(closed::add)
-                paragraph.clear()
-                closed += heading(trimmed)
-            }
-            line.isBlank() -> {
-                paragraphBlock("")?.let(closed::add)
-                paragraph.clear()
-            }
-            else -> paragraph.append(line).append('\n')
-        }
-    }
-
-    /**
-     * The blocks of the text read, ending with [last], a line with no line
-     * break after it. Leaves this reader as it was, for the text to go on.
-     */
-    fun ending(last: String): List<MarkdownBlock> {
-        val trimmed = last.trimStart()
-        val open = when {
-            // A fence still open is code still streaming.
-            isFence(trimmed) -> if (inCode) listOf(codeBlock("")) else listOfNotNull(paragraphBlock(""), MarkdownBlock.Code(""))
-            inCode -> listOf(codeBlock(last))
-            isHeading(trimmed) -> listOfNotNull(paragraphBlock(""), heading(trimmed))
-            last.isBlank() -> listOfNotNull(paragraphBlock(""))
-            else -> listOfNotNull(paragraphBlock(last))
-        }
-        return if (open.isEmpty()) closed.toList() else closed + open
-    }
-
-    private fun paragraphBlock(more: String): MarkdownBlock? {
-        val text = if (more.isEmpty()) paragraph.toString() else "$paragraph$more\n"
-        return if (text.isBlank()) null else MarkdownBlock.Paragraph(text.trim('\n'))
-    }
-
-    private fun codeBlock(more: String) = MarkdownBlock.Code("$code$more".trimEnd('\n'))
-
-    private fun isFence(trimmed: String) = trimmed.startsWith("```")
-
-    private fun isHeading(trimmed: String) = trimmed.startsWith("#") && trimmed.trimStart('#').startsWith(" ")
-
-    private fun heading(trimmed: String): MarkdownBlock {
-        val level = trimmed.takeWhile { it == '#' }.length
-        return MarkdownBlock.Heading(level, trimmed.drop(level).trim())
-    }
-}
-
-/**
- * [markdownBlocks] for text that grows, as an answer streams. Each whole
- * line is read once, so an append costs its own length and the block still
- * open, not the whole answer. Text that doesn't extend the last is read
- * again from the start.
- */
-class IncrementalMarkdown {
-    private var reader = BlockReader()
-    private var text = ""
-
-    /** How much of [text] [reader] has read: whole lines, as [String.lines] has them. */
-    private var read = 0
-
-    /** Whether the last line read ended in a \r at the end of [text], which a \n may yet join. */
-    private var lastEndedInReturn = false
-
-    fun blocks(new: String): List<MarkdownBlock> {
-        if (new.length < read || !new.regionMatches(0, text, 0, read)) {
-            reader = BlockReader()
-            read = 0
-            lastEndedInReturn = false
-        }
-        text = new
-        if (lastEndedInReturn && read < new.length) {
-            if (new[read] == '\n') read++
-            lastEndedInReturn = false
-        }
-        var start = read
-        var i = read
-        while (i < new.length) {
-            val c = new[i]
-            if (c == '\n' || c == '\r') {
-                reader.line(new.substring(start, i))
-                lastEndedInReturn = c == '\r' && i + 1 == new.length
-                i += if (c == '\r' && i + 1 < new.length && new[i + 1] == '\n') 2 else 1
-                start = i
-            } else {
-                i++
-            }
-        }
-        read = start
-        return reader.ending(new.substring(read))
-    }
 }
 
 private val inlinePattern = Regex("""`([^`]+)`|\*\*([^*]+)\*\*|(?<![\w*])\*([^*\s][^*]*)\*(?![\w*])""")

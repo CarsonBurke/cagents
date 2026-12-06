@@ -150,6 +150,14 @@ pub fn total(lines: &[Line]) -> Decimal {
 }
 ```
 
+| File | What changed |
+|---|---|
+| `src/invoice.rs` | Sums the exact amounts and rounds once, at the total, with banker's rounding |
+| `tests/rounding.rs` | `many_lines` checks a 100-line invoice of `0.333` totals `33.30` |
+
+> The tax export still rounds each line on its own, so its total can differ
+> from the invoice's by a cent.
+
 ## Still to check
 
 1. The tax export reads per-line amounts, so it may now disagree with the

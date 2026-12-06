@@ -374,7 +374,9 @@ private fun Transcript(
             modifier = Modifier.fillMaxSize(),
         ) {
             items(reversed, key = { it.id }, contentType = { it.body::class }) { item ->
-                TranscriptItem(item, if (details) ({ detail = it }) else null)
+                // Only the newest item of a working turn may still be arriving.
+                val streaming = conversation.state.busy && item.id == newest
+                TranscriptItem(item, if (details) ({ detail = it }) else null, streaming)
             }
             val state = conversation.state
             if (state.hasEarlier || state.loadingEarlier) {
