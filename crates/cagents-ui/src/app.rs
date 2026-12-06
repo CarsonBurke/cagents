@@ -21453,7 +21453,7 @@ fn load_project(
         Some(ProjectKind::Folder) => true,
         Some(ProjectKind::Git) => false,
         None => {
-            let location = crate::project_location::discover(&directory)?;
+            let location = crate::project_location::discover_checkout(&directory)?;
             location.kind == ProjectKind::Folder
         }
     };

@@ -108,8 +108,10 @@ pub struct State {
     next_close_generation: u64,
     /// Prevents an older model read or repository load from reopening a close.
     pub(super) closed: HashSet<PathBuf>,
-    /// Picker selections resolving their repository before starting a read.
-    pub(super) resolving_picks: HashSet<ProjectId>,
+    /// Picker selections resolving their repository, with the closes each saw.
+    pub(super) resolving_picks: HashMap<ProjectId, HashSet<PathBuf>>,
+    /// The identity each pick must still have when its full read returns.
+    pub(super) resolved_picks: HashMap<ProjectId, PathBuf>,
     /// A deliberate reopen outranks a cached close until its model edit lands.
     pub(super) reopening: HashMap<ProjectId, PathBuf>,
     pub(super) published_reopens: HashMap<PathBuf, Arc<super::workspace_model_sync::ProjectReopen>>,
@@ -895,6 +897,7 @@ impl Cagents {
                 .close_started
                 .insert(project, Instant::now());
             self.repository_generations.remove(&project);
+            self.project_ui.resolved_picks.remove(&project);
             if self.project_has_unsaved_editors(project) {
                 self.status = Some(self.closed_elsewhere_notice(project));
             }
@@ -6754,6 +6757,48 @@ pub(in crate::app) mod tests {
         assert!(app.project_ui.reopening.is_empty());
         assert!(app.project_ui.closed.contains(&first));
         assert!(app.project_ui.closed.contains(&second));
+    }
+
+    #[test]
+    fn a_later_close_wins_over_an_ordinary_picker_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let checkout = directory.path().canonicalize().unwrap();
+        git(&checkout, &["init", "-b", "main"]);
+        git(&checkout, &["commit", "--allow-empty", "-m", "initial"]);
+        let repository = checkout.join(".git");
+        let poll = super::super::tests::task_app_message;
+
+        for close_during_discovery in [true, false] {
+            let mut app = super::super::tests::context_inspector_test_app(false);
+            let loaded =
+                super::super::load_repository(&checkout, None, CancellationToken::default())
+                    .unwrap();
+            let project = loaded.project.id;
+            app.repository_generations.insert(project, 0);
+            drop(app.update(Message::RepositoryLoaded {
+                open_cards: false,
+                project_id: project,
+                generation: 0,
+                result: Ok(Box::new(loaded)),
+            }));
+            let (publish, queued) = super::super::workspace_model_sync::test_model_channel();
+            app.workspace_model_tx = publish;
+            let resolved = poll(app.update(Message::RepositorySelected(Ok(checkout.clone()))));
+
+            if close_during_discovery {
+                drop(app.close_shared_project(&repository, &[]));
+                drop(app.update(resolved));
+            } else {
+                let loaded = poll(app.update(resolved));
+                assert!(!app.project_ui.is_reopening(&repository));
+                drop(app.close_shared_project(&repository, &[]));
+                drop(app.update(loaded));
+            }
+            assert!(app.project_ui.closed.contains(&repository));
+            assert!(app.project_ui.resolved_picks.is_empty());
+            assert!(!app.project_ui.is_reopening(&repository));
+            assert!(queued.try_recv().is_err());
+        }
     }
 
     #[test]

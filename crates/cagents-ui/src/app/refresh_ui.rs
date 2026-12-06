@@ -702,9 +702,10 @@ impl Cagents {
     }
 
     pub(super) fn read_in_flight(&self) -> bool {
-        self.refresh_ui.projects.iter().any(|(id, cancellation)| {
-            self.repository_generations.contains_key(id) && !cancellation.is_cancelled()
-        })
+        !self.project_ui.resolving_picks.is_empty()
+            || self.refresh_ui.projects.iter().any(|(id, cancellation)| {
+                self.repository_generations.contains_key(id) && !cancellation.is_cancelled()
+            })
     }
 
     /// Compute the next selected/other project poll without turning a
@@ -905,7 +906,7 @@ impl Cagents {
                 .refresh_ui
                 .projects
                 .keys()
-                .any(|id| self.project_ui.reopening.contains_key(id))
+                .any(|id| self.project_ui.resolved_picks.contains_key(id))
         {
             return Task::batch(tasks);
         }
@@ -1538,6 +1539,25 @@ mod tests {
             Some(project)
         );
         assert_eq!(app.project_refresh_deadline(now, false), Some(now));
+    }
+
+    #[test]
+    fn github_deadline_rearms_after_picker_discovery_fails() {
+        let (mut app, _) = super::super::tests::pull_request_test_app(&[]);
+        app.refresh_ui.focused = true;
+        app.sync_refresh_reconciliation_deadline();
+        let now = Instant::now();
+        let due = app
+            .project_refresh_deadline(now, false)
+            .expect("GitHub poll");
+        let picker = ProjectId::new();
+        drop(app.repository_load_task("/unreadable-picker".into(), Some(picker), true));
+        assert_eq!(app.project_refresh_deadline(now, false), None);
+        drop(app.update(Message::RepositoryLocationResolved {
+            project_id: picker,
+            result: Err("fixture discovery failed".into()),
+        }));
+        assert_eq!(app.project_refresh_deadline(now, false), Some(due));
     }
 
     #[test]

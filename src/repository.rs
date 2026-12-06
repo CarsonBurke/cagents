@@ -7163,14 +7163,14 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         if let Some(repository) = repository {
             command = command.args([OsStr::new("-C"), repository.as_os_str()]);
         }
-        command
+        command = command
             .args(["-c", "core.fsmonitor=false"])
             .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_PAGER", "cat")
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
-            .env_remove("GIT_COMMON_DIR")
+            .env("GIT_PAGER", "cat");
+        for variable in crate::project_location::GIT_REPOSITORY_ENVIRONMENT {
+            command = command.env_remove(variable);
+        }
+        command
     }
 }
 

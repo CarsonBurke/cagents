@@ -86,9 +86,12 @@ impl Cagents {
         project_id: ProjectId,
         kind: Option<ProjectKind>,
     ) -> Task<Message> {
-        if !self.project_ui.resolving_picks.insert(project_id) {
+        if self.project_ui.resolving_picks.contains_key(&project_id) {
             return Task::none();
         }
+        self.project_ui
+            .resolving_picks
+            .insert(project_id, self.project_ui.closed.clone());
         let known = self
             .sidebar_model
             .projects
@@ -117,7 +120,7 @@ impl Cagents {
                         kind: ProjectKind::Folder,
                     }
                 } else {
-                    let location = crate::project_location::discover(&checkout)?;
+                    let location = crate::project_location::discover_checkout(&checkout)?;
                     if kind == Some(ProjectKind::Git) && location.kind != ProjectKind::Git {
                         return Err(format!(
                             "{} is no longer a Git checkout",
@@ -144,9 +147,9 @@ impl Cagents {
         project_id: ProjectId,
         result: Result<PickedRepository, String>,
     ) -> Task<Message> {
-        if !self.project_ui.resolving_picks.remove(&project_id) {
+        let Some(closed_at_selection) = self.project_ui.resolving_picks.remove(&project_id) else {
             return Task::none();
-        }
+        };
         let PickedRepository {
             checkout,
             repository,
@@ -165,23 +168,37 @@ impl Cagents {
             ));
             return Task::none();
         }
-        if self
-            .project_ui
-            .closing
-            .values()
-            .any(|key| *key == repository)
+        if self.project_ui.removing.contains_key(&repository)
+            || self
+                .project_ui
+                .closing
+                .values()
+                .any(|key| *key == repository)
         {
             self.status = Some(TransientNotice::warning(
                 "Wait for this project to finish closing before reopening it.",
             ));
             return Task::none();
         }
+        if self.project_ui.closed.contains(&repository) {
+            if !closed_at_selection.contains(&repository) {
+                self.status = Some(TransientNotice::warning(
+                    "The project closed while it was opening. Open it again.",
+                ));
+                return Task::none();
+            }
+            self.cancel_published_project_reopen(&repository);
+            self.project_ui
+                .reopening
+                .insert(project_id, repository.clone());
+        }
 
         if self.sidebar_model.projects.is_empty() {
             self.sidebar_model.data_state = SidebarDataState::Loading;
         }
-        self.cancel_published_project_reopen(&repository);
-        self.project_ui.reopening.insert(project_id, repository);
+        self.project_ui
+            .resolved_picks
+            .insert(project_id, repository);
         self.begin_repository_load(checkout, project_id, true, Some(kind))
     }
 
@@ -196,14 +213,16 @@ impl Cagents {
             return ControlFlow::Break(Task::none());
         }
         let result = result.and_then(|loaded| {
-            if open_cards
-                && self
-                    .project_ui
-                    .reopening
-                    .get(&project_id)
-                    .is_some_and(|key| *key != loaded.project.repository)
-            {
-                return Err("The selected folder changed projects. Open it again.".into());
+            if open_cards && let Some(key) = self.project_ui.resolved_picks.get(&project_id) {
+                if *key != loaded.project.repository {
+                    return Err("The selected folder changed projects. Open it again.".into());
+                }
+                if self.project_ui.removing.contains_key(key)
+                    || (self.project_ui.closed.contains(key)
+                        && self.project_ui.reopening.get(&project_id) != Some(key))
+                {
+                    return Err("The project closed while it was opening. Open it again.".into());
+                }
             }
             Ok(loaded)
         });
@@ -221,6 +240,9 @@ impl Cagents {
             }
             result => result,
         };
+        if open_cards {
+            self.project_ui.resolved_picks.remove(&project_id);
+        }
         self.refresh_ui.projects.remove(&project_id);
         if let Some(repository) = self.shared_repository_loads.remove(&project_id) {
             self.shared_repositories_in_flight.remove(&repository);
@@ -382,8 +404,8 @@ impl Cagents {
                         // the provisional id never gets a row of its own.
                         if let Some(repository) = self.project_ui.reopening.remove(&project_id) {
                             self.project_ui.reopening.insert(existing_id, repository);
-                            self.publish_loaded_workspace_project(existing_id);
                         }
+                        self.publish_loaded_workspace_project(existing_id);
                     }
                     // What the project adds, such as its new worktree
                     // rows and the selection moving to one, is

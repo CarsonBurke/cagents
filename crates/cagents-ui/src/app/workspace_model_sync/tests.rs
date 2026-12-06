@@ -5926,6 +5926,7 @@ fn a_delayed_reopen_reply_cannot_settle_a_new_picker_load_before_it_publishes() 
     assert!(!app.project_ui.is_reopening(&repository));
     assert!(old_reopen.cancelled.is_cancelled());
 
+    app.project_ui.closed.insert(repository.clone());
     let picker = ProjectId::new();
     drop(app.project_load_task(repository.clone(), Some(picker), true, None));
     drop(app.update(Message::RepositoryLocationResolved {
