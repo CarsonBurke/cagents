@@ -32,7 +32,7 @@ mod fixture {
             unix::{
                 fs::{OpenOptionsExt, PermissionsExt},
                 net::UnixStream,
-                process::CommandExt,
+                process::{CommandExt, ExitStatusExt},
             },
         },
         path::{Path, PathBuf},
@@ -437,7 +437,8 @@ mod fixture {
             // Check EVERY iteration, including successful reap and EINTR paths.
             // Continuous orphan churn cannot evade the original owner's budget.
             let cancelled = owner_cancelled(owner, deadline_ns)?;
-            let waited = unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) };
+            let mut status = 0;
+            let waited = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
             if waited < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
                 return Ok((reaped, cancelled));
             }
@@ -447,6 +448,10 @@ mod fixture {
                 ));
             }
             if waited > 0 {
+                let status = ExitStatus::from_raw(status);
+                if !status.success() {
+                    eprintln!("shutdown fixture descendant {waited}: {status}");
+                }
                 reaped += 1;
                 continue;
             }
@@ -552,28 +557,41 @@ mod fixture {
                 std::env::var_os(ROOT)
                     .ok_or_else(|| io::Error::other("missing late-writer root"))?,
             );
-            let script = r#"import os,pathlib,sys,time
-root=pathlib.Path(sys.argv[1]); body=int(sys.argv[2]); proc=pathlib.Path('/proc')/str(body)/'stat'
-def identity():
- try: return proc.read_bytes().rsplit(b')',1)[1].split()[19]
- except FileNotFoundError: return None
-original=identity(); os.setsid(); (root/'late-ready').write_text(str(os.getpid()))
-deadline=time.monotonic()+5
-while original is not None and identity()==original:
- if time.monotonic()>=deadline: raise RuntimeError('original body did not exit')
- time.sleep(0.005)
+            // The body waits for late-ready, so the writer opens the pidfd
+            // while the original body still owns that PID. The guardian's
+            // deadline bounds the family, including this wait.
+            let script = r#"import os,pathlib,select,sys
+root=pathlib.Path(sys.argv[1]); body=int(sys.argv[2])
+body_fd=os.pidfd_open(body)
+os.setsid()
+exited=select.poll()
+exited.register(body_fd, select.POLLIN)
+(root/'late-ready').write_text(str(os.getpid()))
+if not exited.poll()[0][1] & select.POLLIN:
+ raise RuntimeError('body pidfd did not report exit')
+os.close(body_fd)
 (root/'late-payload').write_text('written after original body exit')
 "#;
-            let _child = Command::new("/usr/bin/python3")
+            let stderr = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(root.join("late-writer.stderr"))?;
+            let mut child = Command::new("/usr/bin/python3")
                 .args(["-c", script])
                 .arg(&root)
                 .arg(std::process::id().to_string())
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stderr(Stdio::from(stderr))
                 .spawn()?;
             let deadline = Instant::now() + crate::test_timing::EVENTUALLY;
             while !root.join("late-ready").exists() {
+                if let Some(status) = child.try_wait()? {
+                    return Err(io::Error::other(format!(
+                        "late writer exited before it was ready: {status}"
+                    )));
+                }
                 if Instant::now() >= deadline {
                     return Err(io::Error::other("late writer did not start"));
                 }
@@ -596,7 +614,12 @@ while original is not None and identity()==original:
         let control = std::env::var(CONTROL).unwrap();
         fs::write(root.join("control-payload"), "private failure evidence").unwrap();
         match control.as_str() {
-            "late" => assert_eq!(unsafe { libc::atexit(start_late_writer) }, 0),
+            "late" | "late-write-error" => {
+                if control == "late-write-error" {
+                    fs::create_dir(root.join("late-payload")).unwrap();
+                }
+                assert_eq!(unsafe { libc::atexit(start_late_writer) }, 0);
+            }
             "failure" => panic!("intentional private fixture body failure"),
             "missing-capture" => fs::remove_file(root.join("test.stderr")).unwrap(),
             "oversized-capture" => io::stderr()
@@ -620,17 +643,46 @@ while original is not None and identity()==original:
         let run = run(&root, BODY_CONTROL, Some("late"), LIMIT, false);
         let proof = run
             .success(&root, BODY_CONTROL)
-            .unwrap_or_else(|error| panic!("{error}: {}", run.guardian_stderr));
+            .unwrap_or_else(|error| panic!("{}", late_writer_failure(&root, &run, &error)));
         assert!(
             proof.receipt.descendants_reaped >= 1,
             "the late writer must belong to this guardian"
         );
         assert_eq!(
-            fs::read_to_string(root.join("late-payload")).unwrap(),
+            fs::read_to_string(root.join("late-payload")).unwrap_or_else(|error| {
+                panic!("{}", late_writer_failure(&root, &run, &error.to_string()));
+            }),
             "written after original body exit"
         );
         evidence.remove_after_assertions(&proof);
         assert!(!root.exists());
+    }
+
+    fn late_writer_failure(root: &Path, run: &Run, error: &str) -> String {
+        let writer = read_log(root, "late-writer.stderr").unwrap_or_else(|error| error);
+        format!(
+            "{error}; retained {}:\nBODY STDERR:\n{}\nWRITER STDERR:\n{writer}\nGUARDIAN STDERR:\n{}",
+            root.display(),
+            run.stderr,
+            run.guardian_stderr
+        )
+    }
+
+    #[test]
+    fn late_writer_failure_records_its_error_and_exit_status() {
+        let (evidence, root) = directory();
+        let run = run(&root, BODY_CONTROL, Some("late-write-error"), LIMIT, false);
+        let proof = run.success(&root, BODY_CONTROL).unwrap();
+        let writer = fs::read_to_string(root.join("late-ready")).unwrap();
+        let failure = late_writer_failure(&root, &run, "late write failed");
+        assert!(failure.contains("IsADirectoryError"), "{failure}");
+        assert!(
+            failure.contains(&format!(
+                "shutdown fixture descendant {writer}: exit status: 1"
+            )),
+            "{failure}"
+        );
+        evidence.remove_after_assertions(&proof);
     }
 
     #[test]
