@@ -34,7 +34,8 @@ pub enum Action {
     ShowChanges { card: CardId, key: WorkKey },
     /// Put a row's link, branch or path on the clipboard.
     Copy { text: String, notice: String },
-    /// Open a row's worktree in the file manager.
+    /// Open a row's worktree in the file manager, or in a device window,
+    /// in the device's files.
     OpenFolder(PathBuf),
     /// Open the page of the candidate filed from a row's worktree.
     OpenCandidate(crate::candidates::CandidateId),
@@ -248,8 +249,13 @@ impl Cagents {
                 self.status = Some(TransientNotice::success(notice));
                 iced::clipboard::write(text)
             }
+            // A device window's worktree is on the device, where this
+            // computer's file manager can't reach.
+            Action::OpenFolder(path) if crate::device::is_remote() => {
+                self.browse_device_folder(path)
+            }
             Action::OpenFolder(path) => {
-                project_ui::launch_task(PathBuf::from("xdg-open"), path, false)
+                project_ui::launch_task(PathBuf::from(file_manager::FOLDER_OPENER), path, false)
             }
             Action::OpenCandidate(id) => self.open_candidates(Some(id)),
             Action::OpenCheck(url) | Action::OpenInBrowser(url) => self.open_clicked_link(url),
