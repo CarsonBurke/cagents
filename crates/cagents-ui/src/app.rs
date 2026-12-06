@@ -4024,6 +4024,7 @@ pub enum Message {
     StartupReported(Result<(), String>),
     VerifyStartupPanes,
     StartupStateInspected(startup_gate::Inspection),
+    LateStartupStateInspected(startup_gate::LateInspection),
     StartupPanesSaved(Result<SettingsSaved, String>, Result<(), String>),
     UiUpdate(instance::UiUpdateRequest),
     #[cfg(target_os = "linux")]
@@ -19284,6 +19285,7 @@ impl Cagents {
             }
             Message::VerifyStartupPanes => self.verify_startup_gate(),
             Message::StartupStateInspected(state) => self.startup_state_inspected(state),
+            Message::LateStartupStateInspected(state) => self.late_restore_inspected(state),
             Message::StartupPanesSaved(settings, saved) => {
                 self.startup_panes_saved(settings, saved)
             }
