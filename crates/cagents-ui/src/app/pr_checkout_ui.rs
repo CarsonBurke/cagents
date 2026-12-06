@@ -69,7 +69,10 @@ impl Cagents {
             ));
             return Task::none();
         }
-        self.status = Some(TransientNotice::success("Preparing PR checkout…"));
+        self.status = Some(TransientNotice::progress(
+            NoticeKey::PrCheckout(card),
+            "Preparing PR checkout…",
+        ));
         cosmic::task::future(async move {
             let work = target.clone();
             let result = tokio::task::spawn_blocking(move || {
@@ -96,6 +99,9 @@ impl Cagents {
         target: pull_request_review::CheckoutTarget,
         result: Result<pull_request_review::checkout::PreparedCheckout, String>,
     ) -> Task<Message> {
+        // Preparing is over whatever came of it: the outcome shows in the
+        // pane or the worktree dialog, or nowhere for a review left behind.
+        self.resolve_notice(NoticeKey::PrCheckout(card));
         if !matches!(self.cards.get(&card), Some(CardRuntime::PullRequests(pane))
             if pane.project(&self.sidebar_model) == Some(project)
                 && pane.review.selection_generation() == generation
@@ -186,5 +192,31 @@ impl Cagents {
                 Task::none()
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Preparing shows as work under way until it ends, however it ends:
+    /// here for a review that was left behind meanwhile, whose outcome shows
+    /// nowhere.
+    #[test]
+    fn a_finished_preparation_withdraws_its_progress_notice() {
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let card = CardId::new();
+        app.report_notice(TransientNotice::progress(
+            NoticeKey::PrCheckout(card),
+            "Preparing PR checkout…",
+        ));
+        assert_eq!(app.notices.severity(), Some(NoticeSeverity::Progress));
+        let target = pull_request_review::CheckoutTarget::read_only(
+            PathBuf::from("/nonexistent/repository"),
+            7,
+            crate::repository::Oid::parse("a".repeat(40)).unwrap(),
+        );
+        let _ = app.pr_checkout_ready(card, ProjectId::new(), 0, target, Err("refused".into()));
+        assert!(!app.notices.has(NoticeKey::PrCheckout(card)));
     }
 }
