@@ -926,6 +926,20 @@ if Path('warning-' + lane).exists():
             self.assertEqual(json.loads(path.read_text())["background_tests"]["lanes"], {})
             self.assertEqual(self.recorded_tests()[2:], [[tested, lane] for lane in sentinel.TEST_LANES])
 
+    def test_an_exact_request_uses_its_own_fixture_marker_baseline(self):
+        root, marker = self.stray_fixture_root()
+        tested = self.commit("release fixtures use a different temporary directory")
+        with patch.dict(os.environ, SENTINEL_YIELD_TEST="host", TMPDIR=str(self.root)):
+            self.tick()
+        progress = json.loads((self.state / "state.json").read_text())["background_tests"]
+        self.assertNotIn(str(marker), progress["markers_before"])
+
+        with patch.dict(os.environ, TMPDIR=str(root)):
+            verdict = sentinel.require_tests(self.repo, self.state, tested)
+        self.assertEqual(verdict["outside_code"], ["host"])
+        self.assertIsNone(sentinel.read_verdict(self.state, tested))
+        self.assertEqual(self.recorded_tests().count([tested, "cli"]), 1)
+
     def test_the_prebuild_starts_before_the_tests_without_waiting_and_on_every_tick(self):
         self.tick()
         self.now += 1

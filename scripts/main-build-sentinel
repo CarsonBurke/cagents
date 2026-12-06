@@ -758,7 +758,8 @@ def test_commit(repository, directory, state, sha, background=False):
     packages = workspace_packages(checkout)
     # Keep the baseline from before any lane could create a marker another
     # lane sees, even when the pass yields between them.
-    saved_markers = progress.get("markers_before") if progress.get("sha") == sha else None
+    saved_markers = (progress.get("markers_before")
+                     if background and progress.get("sha") == sha else None)
     markers_before = (enclosing_git_markers(os.environ, repository) if saved_markers is None
                       else {marker: tuple(identity) for marker, identity in saved_markers.items()})
     remaining = [lane for lane in TEST_LANES if lane not in lanes
