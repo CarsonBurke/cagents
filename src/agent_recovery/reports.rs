@@ -181,17 +181,17 @@ pub fn install(homes: &Homes, provider: Provider, launch: &LaunchRecipe) -> io::
         return Ok(());
     };
     let _lock = homes.try_lifecycle_lock()?;
-    install_at(&root, name)
+    install_at(provider, &root, name)
 }
 
 pub(crate) fn install_in_new_home(provider: Provider, root: &Path) -> io::Result<()> {
     if let Some(name) = configuration(provider) {
-        install_at(root, name)?;
+        install_at(provider, root, name)?;
     }
     Ok(())
 }
 
-fn install_at(root: &Path, name: &str) -> io::Result<()> {
+fn install_at(provider: Provider, root: &Path, name: &str) -> io::Result<()> {
     let directory = crate::fs_safety::Root::open(root)?;
     let relative = Path::new(name);
     let original = match crate::fs_safety::open_beneath(&directory, relative) {
