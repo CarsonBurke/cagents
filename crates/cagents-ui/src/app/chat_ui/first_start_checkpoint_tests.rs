@@ -2598,6 +2598,54 @@ fn cancelling_a_shared_first_send_waits_for_its_own_retirement() {
 }
 
 #[test]
+fn a_peer_closing_the_pane_ends_its_cancelled_send_rollback_read() {
+    let (mut app, _directory, card, target) = fixture_for_provider(Provider::Claude);
+    let channel = crate::model::ChannelId::new();
+    Arc::make_mut(&mut app.durable)
+        .channels
+        .push(crate::model::ProjectChannel {
+            id: channel,
+            project_id: ProjectId::new(),
+            title: "First send".into(),
+            title_source: Default::default(),
+            ordinal: 1,
+            shared: false,
+            cards: vec![card],
+            focused: Some(card),
+            checkout: None,
+        });
+    app.workspace_model.identity = uuid::Uuid::new_v4();
+    let _requests = shared_channel(&mut app, channel, card);
+    let (target, attempt, result) = checkpoint(app.start_chat_draft(target));
+    drop(app.draft_start_checkpointed(target, attempt, result));
+    let composer = runtime(&app, card).target;
+    drop(app.handle_chat_ui(Action::CancelQueued(composer)));
+    let retirement = app.chat_ui.first_send_rollbacks[&card].target;
+    drop(app.handle_chat_ui(Action::Ready(
+        retirement,
+        Ready(Arc::new(Mutex::new(Some(Err(chat::StartFailure::retry(
+            "lost first-send reply",
+        )))))),
+    )));
+    assert!(app.chat_ui.retiring.contains(&retirement));
+    let read = app.handle_chat_ui(Action::Retired(retirement, Ok(())));
+    assert!(read.units() > 0);
+
+    // Shared projection drops runtime state through this boundary when it
+    // detaches a pane. The in-flight read can still deliver a late answer.
+    app.shared_chat_detach(card);
+    assert!(!app.chat_ui.first_send_rollbacks.contains_key(&card));
+
+    let late_read = app.handle_chat_ui(Action::FirstSendRollbackRead(
+        retirement,
+        true,
+        Err("workspace is offline".into()),
+    ));
+    assert_eq!(late_read.units(), 0);
+    assert!(!app.chat_start_pending(card));
+}
+
+#[test]
 fn giving_up_a_first_send_before_admission_restores_the_authoritative_draft() {
     use crate::workspace_model::views::{Change, Pane, Scope};
     for (waiting_for_seed, cancel) in [(true, true), (false, true), (false, false)] {

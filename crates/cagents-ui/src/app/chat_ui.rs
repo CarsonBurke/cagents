@@ -13571,6 +13571,7 @@ impl Cagents {
         // Dropping a phase also fences a late attachment result. Unlike
         // abandoned creator starts, it grants no authority to close an actor.
         self.chat_ui.phases.remove(&card);
+        self.chat_ui.first_send_rollbacks.remove(&card);
         self.forget_settled_reopening_checkpoint(card);
         self.release_draft_start_capture(card);
         self.chat_ui.parked.remove(&card);
