@@ -1,0 +1,88 @@
+package dev.cagents.mobile.android.ui
+
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+
+class DecisionSheetRoomTest {
+    private val statusBar = 24.dp
+    private val titleBar = 88.dp // the status bar and a title bar
+
+    @Test
+    fun aTallScreenLeavesTheTitleAndAGlimpseOfTheConversation() {
+        val room = roomFor(height = 860.dp, width = 412.dp, above = titleBar, statusBar = statusBar, screen = 915.dp)
+        assertEquals(Fit.Stacked, room.fit)
+        assertEquals(860.dp - titleBar - 56.dp, room.limit)
+    }
+
+    @Test
+    fun whatShowsBelowTheTitleIsKeptInView() {
+        val plain = roomFor(height = 860.dp, width = 412.dp, above = titleBar, statusBar = statusBar, screen = 915.dp)
+        val banner = roomFor(height = 860.dp, width = 412.dp, above = titleBar + 72.dp, statusBar = statusBar, screen = 915.dp)
+        assertEquals(plain.limit - 72.dp, banner.limit)
+    }
+
+    @Test
+    fun aShortScreenGivesTheSheetAllTheHeightBelowTheTitle() {
+        val room = roomFor(height = 380.dp, width = 860.dp, above = titleBar, statusBar = statusBar, screen = 411.dp)
+        assertEquals(Fit.Beside, room.fit)
+        assertEquals(380.dp - titleBar, room.limit)
+        assertEquals(Fit.Tight, roomFor(380.dp, 400.dp, titleBar, statusBar, 411.dp).fit)
+    }
+
+    @Test
+    fun theKeyboardUpOnItsSideRisesOverTheTitleButNeverTheStatusBar() {
+        // Below the title there's less than a line of the request and a note.
+        val room = roomFor(height = 200.dp, width = 480.dp, above = titleBar, statusBar = statusBar, screen = 411.dp)
+        assertEquals(MIN_ROOM, room.limit)
+        assertTrue(room.limit <= 200.dp - statusBar)
+
+        val shorter = roomFor(height = 150.dp, width = 480.dp, above = titleBar, statusBar = statusBar, screen = 411.dp)
+        assertEquals(150.dp - statusBar, shorter.limit)
+    }
+
+    @Test
+    fun theRequestKeepsSomeOfTheSheetHoweverMuchTheAnswersWant() {
+        val stacked = roomFor(860.dp, 412.dp, titleBar, statusBar, 915.dp)
+        assertEquals(REQUEST_IN_VIEW, stacked.keep(noting = false))
+        assertEquals(REQUEST_IN_VIEW, stacked.keep(noting = true))
+
+        val tight = roomFor(300.dp, 400.dp, titleBar, statusBar, 411.dp)
+        assertEquals(tight.limit / 2, tight.keep(noting = false))
+        // Writing a note, it keeps less, but still some.
+        val noting = tight.keep(noting = true)
+        assertTrue(noting > 0.dp && noting < tight.limit / 2)
+
+        // On the shortest sheet the request's headline stays above a note...
+        val keyboard = roomFor(200.dp, 480.dp, titleBar, statusBar, 411.dp)
+        assertEquals(REQUEST_FLOOR, keyboard.keep(noting = true))
+        // ...unless there isn't room for both, when the note takes it all.
+        val large = roomFor(147.dp, 880.dp, titleBar, statusBar, 411.dp)
+        assertEquals(147.dp - statusBar, large.limit)
+        assertEquals(0.dp, large.keep(noting = true))
+    }
+
+    @Test
+    fun theAnswersLeaveTheRequestItsShareButStayReachable() {
+        // A header and the request's share come first.
+        assertEquals(1000 - 120 - 250, answersRoom(most = 1000, header = 120, keep = 250))
+        // A header too large for both leaves the answers a share of the sheet.
+        assertEquals(300, answersRoom(most = 1000, header = 900, keep = 250))
+        assertEquals(0, answersRoom(most = 0, header = 0, keep = 250))
+    }
+
+    @Test
+    fun aLongHeaderLeavesTheRequestAndItsAnswersTheirShare() {
+        for (most in listOf(300, 640, 1000, 2000)) {
+            val header = headerRoom(most)
+            val keep = minOf(250, (most * REQUEST_SHARE).toInt())
+            val answers = answersRoom(most, header, keep)
+            assertTrue(header + answers + minOf(keep, most - header - answers) <= most, "most=$most")
+            assertTrue(most - header - answers > 0, "the request's body keeps some of $most")
+        }
+    }
+
+    private operator fun Dp.div(by: Int): Dp = this / by.toFloat()
+}

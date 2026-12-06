@@ -1493,13 +1493,12 @@ mod tests {
                 "block or unblock a scope"
             }
             _ => {
-                let CardKind::Terminal(session) = &app.card_state(id).unwrap().kind else {
+                let CardKind::Terminal(_) = &app.card_state(id).unwrap().kind else {
                     return "none";
                 };
-                let session = session.clone();
                 let defaults = &mut app.shared_views.defaults;
                 if defaults.remove(&id).is_none() {
-                    defaults.insert(id, session);
+                    defaults.insert(id, TerminalStartIntent::Background);
                 }
                 "start or settle a default terminal"
             }

@@ -818,49 +818,6 @@ pub(super) fn view<'a>(
     crate::interaction::keyed_list_rows_with_spacing(children, ROW_SPACING)
 }
 
-/// How tall [`view`] draws the list, and how much of that the shown work's
-/// expansion adds.
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
-pub(crate) struct Height {
-    pub content: f32,
-    pub expanded: f32,
-}
-
-/// The height [`view`] gives the same arguments, from the row heights it
-/// draws. Each note line is counted once; a note that wraps scrolls.
-pub(super) fn height(
-    state: &State,
-    choices: &Choices,
-    work: &[Work<'_>],
-    shown: Option<Work<'_>>,
-    with_note: bool,
-) -> Height {
-    let expanded = shown
-        .filter(|shown| work.iter().any(|work| work.is(&shown.key())))
-        .filter(|shown| state.details_open(choices, *shown))
-        .and_then(|shown| shown.pull_request())
-        .map(detail_rows)
-        .filter(|rows| *rows > 0)
-        .map_or(0.0, |rows| {
-            ROW_SPACING + rows as f32 * design::DENSE_ROW_HEIGHT
-        });
-    let mut heights: Vec<f32> = work.iter().map(row_height).collect();
-    let notes = if with_note {
-        state.list.as_deref().map_or(0, note_lines)
-    } else {
-        0
-    };
-    if notes > 0 {
-        heights.push(notes as f32 * list::CAPTION_LINE + 2.0 * NOTE_PADDING);
-    }
-    let rows: f32 = heights.iter().sum();
-    let between = heights.len().saturating_sub(1) as f32 * ROW_SPACING;
-    Height {
-        content: rows + between + expanded,
-        expanded,
-    }
-}
-
 /// Why the list may be incomplete or out of date, when it may be.
 fn note<'a>(list: &ConversationPullRequests) -> Option<Element<'a, Action>> {
     let line = |text: String| {
@@ -886,11 +843,6 @@ fn note<'a>(list: &ConversationPullRequests) -> Option<Element<'a, Action>> {
             .padding([NOTE_PADDING, list::INSET])
             .into()
     })
-}
-
-/// How many lines [`note`] draws, unwrapped.
-fn note_lines(list: &ConversationPullRequests) -> usize {
-    usize::from(list.forge_error.is_some()) + usize::from(coverage_note(&list.transcript).is_some())
 }
 
 /// What the list says about how much of the conversation it was read from,
@@ -922,6 +874,14 @@ fn uncommitted(worktree: &ConversationWorktree) -> Option<String> {
     ))
 }
 
+/// A lone worktree's uncommitted changes as its row says them in faint
+/// text after its name: `4 uncommitted`. [`uncommitted`] says them in full
+/// on hover.
+fn uncommitted_count(worktree: &ConversationWorktree) -> Option<String> {
+    let count = worktree.changed_paths.filter(|count| *count > 0)?;
+    Some(format!("{count} uncommitted"))
+}
+
 /// What a pull request's number says on hover: its size, and how old its
 /// state is while GitHub cannot be reached to refresh it.
 fn pull_request_detail(
@@ -949,7 +909,8 @@ fn pull_request_detail(
     detail
 }
 
-/// A merged or closed pull request's state, which its second line names.
+/// A merged or closed pull request's state, which its row names after its
+/// number.
 fn finished_state(
     row: &ConversationPullRequest,
 ) -> Option<crate::sidebar::WorktreePullRequestState> {
@@ -989,32 +950,39 @@ fn pull_request_marks<'a>(row: &ConversationPullRequest) -> Vec<(Element<'a, Act
 
 /// What a row of the Work list draws and says.
 ///
-/// A row names its work and marks what may need the user: an open pull
-/// request's checks and review, and a worktree's uncommitted changes. It
-/// does not say how the conversation came to list it. Counts, sizes and
+/// A row is one line: it names its work, says in faint text after the name
+/// which pull request it is and whether it finished, or how much a lone
+/// worktree holds uncommitted, and marks at its end what may need the user:
+/// an open pull request's checks and review, and its worktree's uncommitted
+/// changes. It does not say how the conversation came to list it. Sizes and
 /// folders are on hover.
 struct RowParts<'a> {
     glyph: Element<'a, Action>,
     name: String,
     /// The name read out: a pull request's adds its state and number, which
-    /// its glyph and second line draw.
+    /// its glyph and faint text draw.
     spoken: String,
-    /// A pull request's number on the second line, after its repository
-    /// when that is not the conversation's. A row without one is one line.
-    number: Option<String>,
+    /// The faint text after the name: a pull request's number, after its
+    /// repository when that is not the conversation's, and its state once
+    /// it is merged or closed; or a lone worktree's uncommitted count. The
+    /// name gives way to it when the row is narrow.
+    faint: Option<String>,
     /// What the row's name says of the pull request beyond its marks: its
     /// size, and how old its state is.
     number_detail: Vec<String>,
-    /// What the number says on hover: the worktree's folder, then the
-    /// details.
-    number_tip: Option<String>,
+    /// What the faint text says on hover: the pull request's details, or
+    /// the worktree's uncommitted changes in full.
+    faint_tip: Option<String>,
     /// What the label says on hover: the worktree's folder.
     label_tip: Option<String>,
     /// Glyphs that give way to opening the pull request on hover.
     marks: Vec<(Element<'a, Action>, String)>,
-    /// The worktree's uncommitted changes. Their mark stays while the
-    /// pointer is on the row, so its tooltip can be read.
+    /// The worktree's uncommitted changes, read out.
     uncommitted: Option<String>,
+    /// Whether they are marked at the row's end, for a pull request's
+    /// worktree, rather than in the faint text. The mark stays while the
+    /// pointer is on the row, so its tooltip can be read.
+    uncommitted_mark: bool,
     /// Said when the worktree is not in Projects, which its folder's
     /// tooltip explains.
     unlisted: Option<&'static str>,
@@ -1044,15 +1012,6 @@ impl RowParts<'_> {
     }
 }
 
-/// How tall [`work_row`] draws `work`: two lines for a pull request whose
-/// number goes beneath its title, one for anything else.
-fn row_height(work: &Work<'_>) -> f32 {
-    match work {
-        Work::PullRequest { row, .. } if row.pull_request.is_some() => list::TWO_LINE_HEIGHT,
-        _ => design::ROW_HEIGHT,
-    }
-}
-
 fn row_parts<'a>(
     list: Option<&ConversationPullRequests>,
     work: Work<'_>,
@@ -1076,14 +1035,14 @@ fn row_parts<'a>(
                 .as_ref()
                 .map(crate::sidebar::WorktreePullRequestState::from_work);
             let number = number_label(list, row);
-            // Not yet known, a pull request is named by its number, which a
-            // second line would only repeat. A finished one says so in words
-            // after its number, not only by its glyph.
-            let (name, second) = match &row.pull_request {
+            // Not yet known, a pull request is named by its number, which
+            // the faint text would only repeat. A finished one says so in
+            // words after its number, not only by its glyph.
+            let (name, faint) = match &row.pull_request {
                 Some(pull_request) => (
                     pull_request.title.clone(),
                     Some(match finished_state(row) {
-                        Some(finished) => format!("{number} · {}", finished.label()),
+                        Some(finished) => format!("{number} {}", finished.label()),
                         None => number.clone(),
                     }),
                 ),
@@ -1093,31 +1052,31 @@ fn row_parts<'a>(
                 Some(state) => format!("{name}, {}, {number}", state.label().to_lowercase()),
                 None => format!("{name}, state unknown"),
             };
-            // The folder is said on hover of the number, beneath the title,
-            // so the tooltip doesn't open over that number; a row without
-            // one says it on its name.
+            // The folder is said on hover of the name, and the pull
+            // request's size and staleness on hover of its number; a row
+            // without a number says them all on its name. Tooltips open
+            // below the row, so neither covers the other's text.
             let folder = worktree.map(|worktree| folder(&worktree.path));
             let number_detail = pull_request_detail(list, row);
-            let (label_tip, number_tip) = match second {
-                Some(_) => {
-                    let tip = folder
-                        .into_iter()
-                        .chain(number_detail.iter().cloned())
-                        .collect::<Vec<_>>();
-                    (None, (!tip.is_empty()).then(|| tip.join("\n")))
-                }
-                None => (folder, None),
+            let joined = |tip: Vec<String>| (!tip.is_empty()).then(|| tip.join("\n"));
+            let (label_tip, faint_tip) = match faint {
+                Some(_) => (folder, joined(number_detail.clone())),
+                None => (
+                    joined(folder.into_iter().chain(number_detail.clone()).collect()),
+                    None,
+                ),
             };
             RowParts {
                 glyph: crate::ui_controls::pull_request_state_glyph(state, design::ROW_ICON_SIZE),
                 name,
                 spoken,
-                number: second,
+                faint,
                 number_detail,
-                number_tip,
+                faint_tip,
                 label_tip,
                 marks: pull_request_marks(row),
                 uncommitted: worktree.and_then(uncommitted),
+                uncommitted_mark: true,
                 unlisted: worktree.and_then(|worktree| unlisted(&worktree.path)),
             }
         }
@@ -1130,12 +1089,13 @@ fn row_parts<'a>(
                 ),
                 spoken: name.clone(),
                 name,
-                number: None,
+                faint: uncommitted_count(worktree),
                 number_detail: Vec::new(),
-                number_tip: None,
+                faint_tip: uncommitted(worktree),
                 label_tip: Some(folder(&worktree.path)),
                 marks: Vec::new(),
                 uncommitted: uncommitted(worktree),
+                uncommitted_mark: false,
                 unlisted: unlisted(&worktree.path),
             }
         }
@@ -1148,15 +1108,16 @@ fn row_parts<'a>(
                 ),
                 spoken: format!("{name}, where this conversation runs"),
                 name,
-                number: None,
+                faint: None,
                 number_detail: Vec::new(),
-                number_tip: None,
+                faint_tip: None,
                 label_tip: Some(format!(
                     "{}\nWhere this conversation runs",
                     crate::ui_controls::display_path(path)
                 )),
                 marks: Vec::new(),
                 uncommitted: None,
+                uncommitted_mark: false,
                 unlisted: None,
             }
         }
@@ -1183,39 +1144,43 @@ fn work_row<'a>(
     let RowParts {
         glyph,
         name,
-        number,
-        number_tip,
+        faint,
+        faint_tip,
         label_tip,
         marks,
         uncommitted,
+        uncommitted_mark,
         ..
     } = parts;
-    // The tooltips sit on the label and the number rather than the whole
+    // The tooltips sit on the name and the faint text rather than the whole
     // row, so none of them covers another's, or the marks'.
-    let label = crate::ui_controls::row_label(name);
+    let tipped = |element: Element<'a, Action>, tip: Option<String>| match tip {
+        Some(tip) => crate::interaction::tooltip(element, tip),
+        None => element,
+    };
+    // The faint text keeps its room and the name fades before it, so a
+    // narrow row still says which pull request it is.
+    let label = match faint {
+        Some(faint) => crate::ui_controls::trailing(
+            tipped(crate::ui_controls::fade_text(name).into(), label_tip),
+            tipped(
+                crate::ui_controls::FadeText::caption(faint).into(),
+                faint_tip,
+            ),
+            space::S,
+        ),
+        None => tipped(crate::ui_controls::row_label(name), label_tip),
+    };
     let mut row = crate::ui_controls::list_row(None, "")
-        .label(match label_tip {
-            Some(tip) => crate::interaction::tooltip(label, tip),
-            None => label,
-        })
+        .label(label)
         .icon_element(glyph)
         .name(described)
         .selected(marked)
+        .dense()
         .on_press(Action::Choose {
             card,
             key: work.key(),
         });
-    if let Some(number) = number {
-        let line: Element<'a, Action> = crate::ui_controls::FadeText::caption(number)
-            .line_height(iced::widget::text::LineHeight::Absolute(
-                list::CAPTION_LINE.into(),
-            ))
-            .into();
-        row = row.caption_element(match number_tip {
-            Some(tip) => crate::interaction::tooltip(line, tip),
-            None => line,
-        });
-    }
     let idle = (!marks.is_empty()).then(|| -> Element<'a, Action> {
         widget::row::with_children(marks.into_iter().map(|(mark, _)| mark).collect::<Vec<_>>())
             .spacing(space::XS)
@@ -1274,7 +1239,7 @@ fn work_row<'a>(
     // The changes mark comes last on every row, so it lines up down the
     // list, and stays while the pointer is on the row so its tooltip can be
     // read.
-    if let Some(said) = uncommitted {
+    if let Some(said) = uncommitted.filter(|_| uncommitted_mark) {
         row = row.trailing(crate::ui_controls::uncommitted_glyph(
             said,
             design::COMPACT_ICON_SIZE,
@@ -2228,8 +2193,7 @@ mod tests {
         };
         let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         let viewport = Rectangle::with_size(Size::new(260.0, 400.0));
-        let cursor =
-            mouse::Cursor::Available(Point::new(20.0, row_height(&Work::Worktree(&docs)) / 2.0));
+        let cursor = mouse::Cursor::Available(Point::new(20.0, design::DENSE_ROW_HEIGHT / 2.0));
         let update = |element: &mut Element<'_, Action>, tree: &mut Tree, event| {
             let layout = element.as_widget_mut().layout(
                 tree,
@@ -2268,10 +2232,11 @@ mod tests {
         ));
     }
 
-    /// A pull request's title runs to its row's end at rest, keeping no
-    /// room for the actions a hover shows over its end; a mark that is
-    /// present ends it instead. Revealing the actions moves nothing, and a
-    /// press on one is the action's, not the row's.
+    /// A long pull request title gives way to its number, and the two run
+    /// to the row's end at rest, keeping no room for the actions a hover
+    /// shows over its end; a mark that is present ends them instead.
+    /// Revealing the actions moves nothing, and a press on one is the
+    /// action's, not the row's.
     #[test]
     fn a_pull_request_title_runs_under_its_hidden_actions() {
         use cosmic::iced::{
@@ -2310,14 +2275,21 @@ mod tests {
         let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         let card = CardId::new();
         let choices = Choices::default();
-        let mut checked = row(2, Relation::Created);
+        let long = |number| {
+            let mut long = row(number, Relation::Created);
+            long.pull_request.as_mut().unwrap().title =
+                format!("Change {number} keys the response cache by locale and more");
+            long
+        };
+        let mut checked = long(2);
         checked.checks = vec![check("lint", CheckState::Failed)];
-        for (pull_request, marked) in [(row(1, Relation::Created), false), (checked, true)] {
+        for (pull_request, marked) in [(long(1), false), (checked, true)] {
             let title = pull_request
                 .pull_request
                 .as_ref()
                 .map(|pr| pr.title.clone())
                 .unwrap();
+            let number = format!("#{}", pull_request.number);
             let mut state = State::default();
             let conversation = TerminalId::new();
             state.retarget(Some(conversation));
@@ -2350,28 +2322,35 @@ mod tests {
                     element
                         .as_widget_mut()
                         .operate(tree, Layout::new(node), &renderer, &mut parts);
-                    let title = parts
-                        .texts
-                        .iter()
-                        .find(|(text, _)| *text == title)
-                        .expect("the title is laid out")
-                        .1;
-                    (title, parts.focusables)
+                    let text = |said: &str| {
+                        parts
+                            .texts
+                            .iter()
+                            .find(|(text, _)| text == said)
+                            .unwrap_or_else(|| panic!("{said:?} is laid out"))
+                            .1
+                    };
+                    (text(&title), text(&number), parts.focusables)
                 };
-            let (resting, focusables) = parts(&mut element, &mut tree, &node);
+            let (resting, faint, focusables) = parts(&mut element, &mut tree, &node);
             let [row, .., browser] = focusables[..] else {
                 panic!("the row and its actions: {focusables:?}");
             };
+            assert_eq!(row.height, design::DENSE_ROW_HEIGHT, "one dense line");
+            assert!(
+                resting.x + resting.width < faint.x,
+                "{title:?} {resting:?} gives way to its number {faint:?}"
+            );
             let content_end = row.x + row.width - list::INSET;
             if marked {
                 assert!(
-                    resting.x + resting.width < content_end - design::COMPACT_ICON_SIZE as f32,
-                    "{title:?} {resting:?} runs under its checks mark"
+                    faint.x + faint.width < content_end - design::COMPACT_ICON_SIZE as f32,
+                    "{number:?} {faint:?} runs under its checks mark"
                 );
             } else {
                 assert!(
-                    (resting.x + resting.width - content_end).abs() < 0.5,
-                    "{title:?} {resting:?} stops short of the row's end at {content_end}"
+                    (faint.x + faint.width - content_end).abs() < 0.5,
+                    "{number:?} {faint:?} stops short of the row's end at {content_end}"
                 );
             }
             // The pointer over the shown browser action, over the end of the
@@ -2419,92 +2398,6 @@ mod tests {
 
     /// The height the list reports is the height it lays out at, so its
     /// section neither clips a row nor leaves a gap below the last.
-    #[test]
-    fn the_reported_height_is_the_laid_out_height() {
-        use cosmic::iced::advanced::{layout, widget::Tree};
-
-        let mut state = State::default();
-        let conversation = TerminalId::new();
-        state.retarget(Some(conversation));
-        let mut created = row(1, Relation::Created);
-        created.checks = (0..CHECKS_SHOWN + 2)
-            .map(|index| check(&format!("check {index}"), CheckState::Passed))
-            .chain([check("lint", CheckState::Failed)])
-            .collect();
-        // A lone worktree's row is one line, beside the pull requests' two.
-        let mut unread = row(5, Relation::Pushed);
-        unread.pull_request = None;
-        state.update(
-            with_worktrees(
-                conversation,
-                1,
-                vec![
-                    created,
-                    row(2, Relation::Pushed),
-                    unread,
-                    row(3, Relation::Mentioned),
-                    row(4, Relation::Mentioned),
-                ],
-                vec![worktree("/repo/notes", None)],
-            ),
-            &Observations::default(),
-        );
-        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-        let keys: Vec<WorkKey> = state.work(None, &|_| true).iter().map(Work::key).collect();
-        // Shown work, whether it was chosen and so unfolds its checks, and
-        // whether the list is the Mentioned section's rather than Work's.
-        for (shown, chosen, mentions) in [
-            (None, false, false),
-            (Some(0), false, false),
-            (Some(0), true, false),
-            (Some(0), true, true),
-            // A pull request with no checks unfolds nothing.
-            (Some(1), true, false),
-            (Some(1), true, true),
-        ] {
-            let key = shown.map(|index: usize| keys[index].clone());
-            let mut choices = Choices::default();
-            if chosen && let Some(key) = &key {
-                state.choose(&mut choices, key.clone(), false);
-            }
-            let work = state.work(None, &|_| true);
-            let mentioned = state.mentioned(true);
-            let rows = if mentions { &mentioned } else { &work };
-            let shown = key
-                .as_ref()
-                .and_then(|key| work.iter().copied().find(|work| work.is(key)));
-            let mut element = view(
-                CardId::new(),
-                &state,
-                &choices,
-                rows,
-                key.as_ref(),
-                true,
-                true,
-                &|_| true,
-                &|_, _| false,
-                &|_| None,
-            );
-            let mut tree = Tree::new(&element);
-            let node = element.as_widget_mut().layout(
-                &mut tree,
-                &renderer,
-                &layout::Limits::new(
-                    cosmic::iced::Size::ZERO,
-                    cosmic::iced::Size::new(280.0, 2000.0),
-                ),
-            );
-            let height = height(&state, &choices, rows, shown, true);
-            assert!(
-                (node.size().height - height.content).abs() < 0.5,
-                "{key:?} chosen {chosen} in mentions {mentions}: laid out {} but reported {height:?}",
-                node.size().height,
-            );
-        }
-    }
-
-    /// Returning to a conversation shows the work chosen in it, not the
-    /// work chosen in the one visited in between.
     #[test]
     fn each_conversation_keeps_the_work_chosen_in_it() {
         let mut state = State::default();
@@ -2795,14 +2688,15 @@ mod tests {
             worktree: Some(&checked_out),
         };
         let parts = row_parts(list, work, &|_| true);
-        assert_eq!(parts.number.as_deref(), Some("#9"), "under the title");
-        // The folder is on the number's hover, not the title's, whose
-        // tooltip would open over the number.
-        assert_eq!(parts.label_tip, None);
+        assert_eq!(parts.faint.as_deref(), Some("#9"), "after the title");
+        // The folder is on the title's hover, the pull request's size on
+        // its number's.
+        assert_eq!(parts.label_tip.as_deref(), Some("/repo/fix-cache"));
         assert_eq!(
-            parts.number_tip.as_deref(),
-            Some("/repo/fix-cache\n+120 −30 in the pull request")
+            parts.faint_tip.as_deref(),
+            Some("+120 −30 in the pull request")
         );
+        assert!(parts.uncommitted_mark, "its worktree's changes are a mark");
         assert_eq!(
             parts.described(work, false, false),
             "Show Change 9, draft, #9, Checks: 1 running, Review required, \
@@ -2839,8 +2733,8 @@ mod tests {
             worktree: None,
         };
         assert_eq!(
-            row_parts(list, work, &|_| true).number.as_deref(),
-            Some("#3 · Merged")
+            row_parts(list, work, &|_| true).faint.as_deref(),
+            Some("#3 Merged")
         );
         merged.pull_request.as_mut().unwrap().state = PullRequestState::Closed;
         let work = Work::PullRequest {
@@ -2848,13 +2742,13 @@ mod tests {
             worktree: None,
         };
         let parts = row_parts(list, work, &|_| true);
-        assert_eq!(parts.number.as_deref(), Some("#3 · Closed"));
+        assert_eq!(parts.faint.as_deref(), Some("#3 Closed"));
         assert_eq!(
             parts.described(work, false, false),
             "Show Change 3, closed, #3"
         );
 
-        // Another repository is named with its number, beneath the title.
+        // Another repository is named with its number, after the title.
         let mut upstream = row(4, Relation::Reviewed);
         upstream.repository = repo("upstream");
         let work = Work::PullRequest {
@@ -2862,19 +2756,20 @@ mod tests {
             worktree: None,
         };
         let parts = row_parts(list, work, &|_| true);
-        assert_eq!(parts.number.as_deref(), Some("upstream/repo#4"));
+        assert_eq!(parts.faint.as_deref(), Some("upstream/repo#4"));
         assert_eq!(
             parts.described(work, false, false),
             "Show Change 4, open, upstream/repo#4"
         );
-        // Not yet read, it is named by its number, with no second line.
+        // Not yet read, it is named by its number, with no faint text to
+        // repeat it.
         upstream.pull_request = None;
         let work = Work::PullRequest {
             row: &upstream,
             worktree: None,
         };
         let parts = row_parts(list, work, &|_| true);
-        assert_eq!(parts.number, None);
+        assert_eq!(parts.faint, None);
         assert_eq!(
             parts.described(work, false, false),
             "Show upstream/repo#4, state unknown"
@@ -2894,6 +2789,11 @@ mod tests {
             listed.described(work, true, false),
             "repo/notes, shown below, 1 uncommitted change"
         );
+        // A lone worktree says its changes in faint text after its name,
+        // in full on hover, rather than marking them.
+        assert_eq!(listed.faint.as_deref(), Some("1 uncommitted"));
+        assert_eq!(listed.faint_tip.as_deref(), Some("1 uncommitted change"));
+        assert!(!listed.uncommitted_mark);
         assert!(
             parts.label_tip.as_deref().is_some_and(
                 |tip| tip.ends_with("Not in Projects, so its changes are not shown here")
@@ -2905,6 +2805,7 @@ mod tests {
         let mut clean = edited.clone();
         clean.changed_paths = Some(0);
         assert_eq!(uncommitted(&clean), None);
+        assert_eq!(uncommitted_count(&clean), None);
     }
 
     #[test]

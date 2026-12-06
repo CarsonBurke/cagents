@@ -3843,10 +3843,10 @@ fn an_unprojected_worktree_default_remains_a_local_migration_intention() {
         channel.cards.retain(|id| *id != pane.id);
     }
     durable.card_scopes.insert(pane.id, path);
-    let CardKind::Terminal(session) = pane.kind else {
-        panic!("terminal fixture")
-    };
-    app.shared_views.defaults.insert(pane.id, session);
+    assert!(matches!(pane.kind, CardKind::Terminal(_)));
+    app.shared_views
+        .defaults
+        .insert(pane.id, TerminalStartIntent::Background);
     app.workspace_model.views.push(View::empty(scope.clone()));
     assert_eq!(app.local_view_cards(&scope), [pane.id]);
     assert!(
@@ -5374,7 +5374,11 @@ fn presentation_projection_preserves_an_unrelated_draft_and_pending_history() {
     drop(app.select_channel(destination));
     assert_eq!(app.durable.active_channel, Some(destination));
     assert!(app.workspace.order().next().is_none());
-    drop(app.add_default_pane(PathBuf::from("/repo"), settings::DefaultPane::NativeChat));
+    drop(app.add_default_pane(
+        PathBuf::from("/repo"),
+        settings::DefaultPane::NativeChat,
+        TerminalStartIntent::Background,
+    ));
     // The placeholder is saved with the navigation that opened it.
     drop(app.update(Message::NavigationSaveDue(app.navigation_save_generation)));
     let draft = app.workspace.focused().unwrap();
@@ -5528,7 +5532,11 @@ fn presentation_duplicate_local_placement_uses_full_recovery_and_keeps_active_dr
     drop(app.select_channel(destination));
     assert_eq!(app.durable.active_channel, Some(destination));
     assert!(app.workspace.order().next().is_none());
-    drop(app.add_default_pane(PathBuf::from("/repo"), settings::DefaultPane::NativeChat));
+    drop(app.add_default_pane(
+        PathBuf::from("/repo"),
+        settings::DefaultPane::NativeChat,
+        TerminalStartIntent::Background,
+    ));
     // The placeholder is saved with the navigation that opened it.
     drop(app.update(Message::NavigationSaveDue(app.navigation_save_generation)));
     let draft = app.workspace.focused().unwrap();
@@ -6992,7 +7000,11 @@ fn empty_shared_views_keep_unused_defaults_local_until_used() {
     let (mut app, a, _, _) = fixture();
     app.active_workspace = Some(PathBuf::from("/repo"));
     Arc::make_mut(&mut app.durable).active_channel = Some(a);
-    drop(app.add_default_pane(PathBuf::from("/repo"), settings::DefaultPane::NativeChat));
+    drop(app.add_default_pane(
+        PathBuf::from("/repo"),
+        settings::DefaultPane::NativeChat,
+        TerminalStartIntent::Background,
+    ));
     let card = app.workspace.focused().unwrap();
     assert!(app.chat_is_unused_default(card));
     assert!(app.local_view_panes(&Scope::Channel(a)).is_empty());
@@ -8465,7 +8477,11 @@ fn automatic_terminal_waits_for_authoritative_empty_view_reservation() {
     Arc::make_mut(&mut app.durable).active_channel = Some(a);
     let (tx, rx) = test_model_channel();
     app.workspace_model_tx = tx;
-    drop(app.add_default_pane(PathBuf::from("/repo"), settings::DefaultPane::Terminal));
+    drop(app.add_default_pane(
+        PathBuf::from("/repo"),
+        settings::DefaultPane::Terminal,
+        TerminalStartIntent::Background,
+    ));
     let id = app.workspace.focused().unwrap();
     assert!(app.shared_views.defaults.contains_key(&id));
     assert!(app.terminal_starts.lock().unwrap().is_empty());
@@ -8491,7 +8507,11 @@ fn unpublished_default_chat() -> (
     app.workspace_model.views = vec![View::empty(channel)];
     let (sender, receiver) = test_model_channel();
     app.workspace_model_tx = sender;
-    drop(app.add_default_pane(PathBuf::from("/repo"), settings::DefaultPane::NativeChat));
+    drop(app.add_default_pane(
+        PathBuf::from("/repo"),
+        settings::DefaultPane::NativeChat,
+        TerminalStartIntent::Background,
+    ));
     let card = app.workspace.focused().unwrap();
     let Some(CardRuntime::Chat(runtime)) = app.cards.get(&card) else {
         panic!("native default draft");
@@ -8563,7 +8583,11 @@ fn an_unused_default_chat_gives_way_to_a_pane_another_window_adds() {
     app.active_workspace = Some(PathBuf::from("/repo"));
     Arc::make_mut(&mut app.durable).active_channel = Some(channel);
     app.workspace_model.views = vec![View::empty(channel)];
-    drop(app.add_default_pane(PathBuf::from("/repo"), settings::DefaultPane::NativeChat));
+    drop(app.add_default_pane(
+        PathBuf::from("/repo"),
+        settings::DefaultPane::NativeChat,
+        TerminalStartIntent::Background,
+    ));
     let card = app.workspace.focused().unwrap();
     drop(app.reconcile_shared_views());
     assert_eq!(app.local_view_cards(&Scope::Channel(channel)), vec![card]);

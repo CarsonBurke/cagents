@@ -424,7 +424,6 @@ impl Cagents {
                     | Message::Frame(_)
                     | Message::Viewport { .. }
                     | Message::Lsp(_)
-                    | Message::ContextSectionsMeasured(_)
                     | Message::ContextInspector(inspector::InspectorAction::Resize { .. })
                     | Message::Palette(palette_ui::Action::Query(_))
                     | Message::ResumeConversation(

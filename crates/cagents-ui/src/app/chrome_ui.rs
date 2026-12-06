@@ -4041,7 +4041,7 @@ impl Cagents {
         }
         // The anchor must carry the actual severity. Collapsing it to a binary
         // `error` flag rendered a completed pull request as an amber warning
-        // triangle labelled "Application notices", and `NoticeSeverity::icon`
+        // triangle labelled "Application notices", and `NoticeSeverity`
         // already owns the per-severity glyph.
         let health_severity = self.save_health.as_ref().and_then(|health| {
             (matches!(
@@ -4300,22 +4300,28 @@ impl Cagents {
         let severity = self
             .notice_control_severity()
             .or(self.chrome_ui.retiring_notice_control)?;
-        let control = crate::ui_controls::icon_button(
-            severity.icon(),
-            match severity {
-                NoticeSeverity::Success => "Application notices: success",
-                NoticeSeverity::Warning => "Application notices",
-                NoticeSeverity::Error => "Application errors",
-            },
-        )
-        .selected(self.chrome_ui.popup == Some(Popup::Notices))
-        .on_press_maybe((!self.modal_is_open()).then_some(Message::ChromeUi(Action::ToggleNotices)))
-        .id(widget::Id::new(NOTICES_CONTROL_ID))
-        .tone(design::Tone::Themed(match severity {
+        let label = match severity {
+            NoticeSeverity::Success => "Application notices: success",
+            NoticeSeverity::Progress => "Application notices: in progress",
+            NoticeSeverity::Warning => "Application notices",
+            NoticeSeverity::Error => "Application errors",
+        };
+        let tone = match severity {
             NoticeSeverity::Success => design::success_color,
+            NoticeSeverity::Progress => design::activity_color,
             NoticeSeverity::Warning => design::warning_color,
             NoticeSeverity::Error => design::destructive_color,
-        }));
+        };
+        let enabled = !self.modal_is_open();
+        // Work under way turns rather than showing a check before it is done.
+        let control = match severity.icon() {
+            Some(icon) => crate::ui_controls::icon_button(icon, label),
+            None => crate::ui_controls::activity_button(tone, label),
+        }
+        .selected(self.chrome_ui.popup == Some(Popup::Notices))
+        .on_press_maybe(enabled.then_some(Message::ChromeUi(Action::ToggleNotices)))
+        .id(widget::Id::new(NOTICES_CONTROL_ID))
+        .tone(design::Tone::Themed(tone));
         let open = self.chrome_ui.popup == Some(Popup::Notices) && !self.modal_is_open();
         Some(self.chrome_popover(
             Popup::Notices,

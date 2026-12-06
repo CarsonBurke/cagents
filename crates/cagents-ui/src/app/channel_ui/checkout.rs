@@ -171,7 +171,7 @@ impl Cagents {
             }
         };
         let scope = if default_pane {
-            self.show_channel_with_default(id, created, change)
+            self.show_channel_with_default(id, created, TerminalStartIntent::Background, change)
         } else {
             self.show_channel(id, change)
         };
@@ -1162,6 +1162,38 @@ mod tests {
         fixture.open_worktree();
         assert_eq!(fixture.app.durable.active_channel, Some(created));
         assert_eq!(fixture.app.durable.channels.len(), 2);
+    }
+
+    #[test]
+    fn a_default_terminal_is_requested_only_by_explicit_channel_creation() {
+        use crate::app::workspace_model_sync::test_model_channel;
+
+        for requested in [false, true] {
+            let mut fixture = fixture();
+            let (publisher, _requests) = test_model_channel();
+            fixture.app.workspace_model_tx = publisher;
+            fixture.app.workspace_model.identity = uuid::Uuid::new_v4();
+            fixture.app.settings.default_channel_pane = settings::DefaultPane::Terminal;
+            if requested {
+                drop(
+                    fixture
+                        .app
+                        .update(Message::ChannelUi(Action::Create(fixture.project))),
+                );
+            } else {
+                fixture.open_worktree();
+            }
+            assert!(fixture.app.durable.active_channel.is_some());
+            let card = fixture.app.workspace.focused().expect("default terminal");
+            assert_eq!(
+                fixture.app.shared_views.defaults.get(&card),
+                Some(&if requested {
+                    TerminalStartIntent::Open
+                } else {
+                    TerminalStartIntent::Background
+                }),
+            );
+        }
     }
 
     /// The main checkout's own channel carries only its branch's name, which
