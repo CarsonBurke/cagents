@@ -808,8 +808,7 @@ fn reopening_before_retirement_keeps_the_channel() {
     fixture.app.workspace_model.views[0].revision = 8;
     fixture.app.retire_settled_empty_channels();
     assert!(
-        !std::iter::from_fn(|| published.try_recv().ok())
-            .any(|edit| matches!(edit, ModelEdit::RetireEmptyChannel { .. })),
+        retirements(&published).is_empty(),
         "a channel that took its card back is not retired"
     );
 
@@ -1826,7 +1825,12 @@ fn a_channel_named_from_its_conversation_gets_the_name_back() {
 
 fn retirements(received: &TestModelRequests) -> Vec<ModelEdit> {
     std::iter::from_fn(|| received.try_recv().ok())
-        .filter(|edit| matches!(edit, ModelEdit::RetireEmptyChannel { .. }))
+        .filter(|edit| {
+            matches!(
+                edit,
+                ModelEdit::RetireEmptyChannel { .. } | ModelEdit::RetireUnnamedChannel { .. }
+            )
+        })
         .collect()
 }
 
@@ -1851,13 +1855,15 @@ fn leaving_a_channel_emptied_elsewhere_retires_it() {
 
     fixture.enter_other_project();
 
+    let edits = retirements(&received);
     assert_eq!(
-        retirements(&received),
-        [ModelEdit::RetireEmptyChannel {
+        edits,
+        [ModelEdit::RetireUnnamedChannel {
             home: fixture.home,
             expected_view_revision: fixture.view_revision(),
         }]
     );
+    fixture.sent_retirement = edits.into_iter().next();
     fixture.answer_retirement(true);
     assert!(
         !fixture
@@ -1871,6 +1877,73 @@ fn leaving_a_channel_emptied_elsewhere_retires_it() {
         fixture.app.closed_channel_home(fixture.channel),
         Some(ClosedCardHome::Retired(id)) if id == fixture.channel
     ));
+}
+
+#[test]
+fn the_retirement_receipt_keeps_a_peer_name_the_window_has_not_seen() {
+    let mut fixture = fixture();
+    fixture.title_by_conversation();
+    fixture.empty_from_elsewhere();
+    let revision = fixture.view_revision();
+    let received = fixture.listen();
+    fixture.enter_other_project();
+
+    let [edit]: [ModelEdit; 1] = retirements(&received).try_into().unwrap();
+    assert_eq!(
+        edit,
+        ModelEdit::RetireUnnamedChannel {
+            home: fixture.home,
+            expected_view_revision: revision,
+        }
+    );
+    assert!(
+        fixture
+            .app
+            .channel_ui
+            .retiring
+            .contains_key(&fixture.channel)
+    );
+    assert!(!fixture.app.channel_is_named(fixture.channel));
+
+    // The daemon returns the row it kept because a peer renamed it. The
+    // rename advanced the model sequence but left the view revision alone.
+    let mut renamed = fixture
+        .app
+        .workspace_model
+        .channel(fixture.channel)
+        .unwrap()
+        .clone();
+    renamed.title = "Keep the investigation".into();
+    renamed.title_source = crate::model::ChannelTitleSource::Manual;
+    let receipt = test_server::published(
+        edit.into(),
+        EditReceipt {
+            identity: fixture.home.registry,
+            sequence: fixture.app.workspace_model.sequence + 1,
+            effects: EditEffects {
+                channels: vec![renamed.clone()],
+                ..EditEffects::default()
+            },
+        },
+        vec![],
+    );
+    drop(fixture.app.apply_workspace_model_update(receipt));
+
+    assert!(
+        !fixture
+            .app
+            .channel_ui
+            .retiring
+            .contains_key(&fixture.channel)
+    );
+    assert!(fixture.app.channel_is_named(fixture.channel));
+    assert_eq!(
+        fixture.app.workspace_model.channel(fixture.channel),
+        Some(&renamed)
+    );
+    assert_eq!(fixture.view_revision(), revision);
+    fixture.app.retire_left_channel(Some(fixture.channel));
+    assert!(retirements(&received).is_empty());
 }
 
 /// Leaving a channel never retires what it still holds: an open card of its
@@ -2001,13 +2074,15 @@ fn the_startup_sweep_retires_empty_channels_off_screen_once() {
     );
 
     swept.app.allow_empty_channel_sweep();
+    let edits = retirements(&received);
     assert_eq!(
-        retirements(&received),
-        [ModelEdit::RetireEmptyChannel {
+        edits,
+        [ModelEdit::RetireUnnamedChannel {
             home: swept.home,
             expected_view_revision: swept.view_revision(),
         }]
     );
+    swept.sent_retirement = edits.into_iter().next();
     swept.answer_retirement(false);
     swept.app.allow_empty_channel_sweep();
     swept.app.sweep_empty_channels();

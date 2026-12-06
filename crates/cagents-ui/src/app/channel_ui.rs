@@ -434,11 +434,9 @@ impl Action {
 pub(super) enum Retirement {
     /// Its last card closed here, which was the person's own act.
     Closed,
-    /// It was found empty: when the person left it, or by the startup
-    /// sweep. Nothing they did closed it, so a name they gave keeps it.
+    /// It was left empty, found by the startup sweep, or created for a
+    /// move that failed. A manual name keeps it.
     Unattended,
-    /// The window made the channel for a move that did not complete.
-    FailedMove,
 }
 
 /// This window's changes to one channel's name that the registry has not
@@ -1762,7 +1760,7 @@ impl Cagents {
                 .find(|view| view.scope == crate::workspace_model::views::Scope::Channel(channel))
                 .is_none_or(|view| view.panes.is_empty())
         {
-            self.capture_retire_candidates(&[channel], Retirement::FailedMove);
+            self.capture_retire_candidates(&[channel], Retirement::Unattended);
             self.retire_settled_empty_channels();
         }
     }
@@ -1975,9 +1973,7 @@ impl Cagents {
                 .retire_candidates
                 .entry(home)
                 .or_insert(retirement);
-            if retirement == Retirement::Closed
-                || (retirement == Retirement::FailedMove && *candidate == Retirement::Unattended)
-            {
+            if retirement == Retirement::Closed {
                 *candidate = retirement;
             }
         }
@@ -2032,16 +2028,15 @@ impl Cagents {
                 continue;
             }
             let revision = view.revision;
-            let edit = if retirement == Retirement::FailedMove {
-                ModelEdit::RetireUnnamedChannel {
+            let edit = match retirement {
+                Retirement::Closed => ModelEdit::RetireEmptyChannel {
                     home: captured,
                     expected_view_revision: revision,
-                }
-            } else {
-                ModelEdit::RetireEmptyChannel {
+                },
+                Retirement::Unattended => ModelEdit::RetireUnnamedChannel {
                     home: captured,
                     expected_view_revision: revision,
-                }
+                },
             };
             if self.publish_model_edit(edit) {
                 self.channel_ui.retire_candidates.remove(&captured);
