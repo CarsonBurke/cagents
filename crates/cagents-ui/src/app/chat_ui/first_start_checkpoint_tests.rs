@@ -2631,6 +2631,16 @@ fn a_peer_closing_the_pane_ends_its_cancelled_send_rollback_read() {
     let read = app.handle_chat_ui(Action::Retired(retirement, Ok(())));
     assert!(cosmic::iced::runtime::task::into_stream(read).is_some());
 
+    // The reader discarded the returned draft, so the peer's close can
+    // detach the pane instead of keeping its local edits.
+    drop(app.handle_chat_ui(Action::Composer(composer, text_editor::Action::SelectAll)));
+    drop(app.handle_chat_ui(Action::Composer(
+        composer,
+        text_editor::Action::Edit(text_editor::Edit::Backspace),
+    )));
+    drop(app.handle_chat_ui(Action::RemoveAttachment(composer, 0, Removal::Key)));
+    assert!(!app.shared_chat_has_local_work(card));
+
     let view = app
         .workspace_model
         .views
