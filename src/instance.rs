@@ -1535,7 +1535,7 @@ const UNLEASED_OWNER_PATIENCE: Duration = Duration::from_secs(2);
 const UNLEASED_OWNER_POLL: Duration = Duration::from_millis(25);
 /// How long a launcher waits for a peer's lock probe to finish.
 pub(crate) const PEER_PROBE_ALLOWANCE: Duration = Duration::from_millis(250);
-const PEER_PROBE_POLL: Duration = Duration::from_millis(5);
+pub(crate) const PEER_PROBE_POLL: Duration = Duration::from_millis(5);
 const OLDER_WINDOW_RUNNING: &str = "an older cagents window is running; close it and try again";
 
 fn verified_windows_in(runtime: &Path, proc_root: &Path) -> io::Result<Vec<VerifiedWindow>> {

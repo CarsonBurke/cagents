@@ -881,7 +881,8 @@ mod tests {
         let lock = serving.lock.clone();
         let updater = std::thread::spawn(move || {
             std::thread::sleep(POLL * 2);
-            let _lease = owned_lock(&lock, libc::LOCK_EX | libc::LOCK_NB).unwrap();
+            // The real updater waits for the runtime lease through any probe.
+            let _lease = owned_lock(&lock, libc::LOCK_EX).unwrap();
             taken.0.send(()).unwrap();
             release.1.recv().unwrap();
         });
