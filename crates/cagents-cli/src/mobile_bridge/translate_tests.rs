@@ -139,6 +139,7 @@ fn a_turn_that_ends_after_its_last_text_is_sent_as_idle() {
     ended.busy = false;
     let update = mirror.update("s", &ended, false).unwrap();
     assert!(update.items.is_empty() && update.appends.is_empty());
+    assert_eq!(update.order, None);
     assert!(!update.state.busy);
     assert_eq!(update.state.activity, api::Activity::Idle);
 }
