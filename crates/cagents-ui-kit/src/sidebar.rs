@@ -7011,7 +7011,9 @@ fn view_inner<'a>(
             ))
             .padding([0.0, space::XS]),
         )
-        .push(design::horizontal_rule())
+        // The rule beneath the header runs on from the window's, across
+        // the pane's own layer.
+        .push(design::window_horizontal_rule())
         .push(
             widget::container(header(
                 model,
@@ -7060,15 +7062,12 @@ fn view_inner<'a>(
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into(),
-            // The compact rail has one width, so its edge is a rule and
-            // nothing more: a drag there would silently retune a width the
-            // rail does not render.
+            // The pane's fill sets it apart from the content, as the
+            // inspector's does, so its edge draws no rule at rest. The compact
+            // rail has one width, so its edge has no handle either: a drag
+            // there would silently retune a width the rail does not render.
             widget::container(if compact {
-                Element::from(
-                    widget::container(crate::design::vertical_rule())
-                        .width(crate::splitter::WIDTH)
-                        .height(Length::Fill),
-                )
+                Element::from(cosmic::iced::widget::Space::new())
             } else {
                 resize_handle(width, modal_open).into()
             })
@@ -14364,6 +14363,7 @@ fn resize_handle(width: f32, modal_open: bool) -> Splitter<'static, SidebarActio
         |width| SidebarAction::Resize { width },
         || SidebarAction::ResizeFinished,
     )
+    .quiet()
 }
 
 /// A badge's palette. `Warning` and `Danger` are for what needs the user;
