@@ -13624,20 +13624,28 @@ fn an_agent_finishing_its_turn_marks_its_project_for_a_read() {
 fn explicit_picker_reads_prevent_focus_refresh_until_failure_or_cancellation() {
     for cancelled in [false, true] {
         let directory = tempfile::tempdir().unwrap();
-        let repository = directory.path().canonicalize().unwrap();
+        let checkout = directory.path().canonicalize().unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&checkout)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let repository = checkout.join(".git");
         let project = ProjectId::new();
         let mut app = context_inspector_test_app(false);
-        app.sidebar_model.projects.push(
-            restored_sidebar_project(project, "Existing", &repository)
-                .with_kind(ProjectKind::Folder),
-        );
+        app.sidebar_model
+            .projects
+            .push(restored_sidebar_project(project, "Existing", &repository));
         app.sidebar_state.apply(&SidebarAction::OpenRepository {
             project_id: project,
             repository: repository.clone(),
         });
         app.core.set_main_window_id(Some(window::Id::RESERVED));
         let picked = ProjectId::new();
-        let picker = app.repository_load_task(repository.clone(), Some(picked), true);
+        let picker = app.repository_load_task(checkout, Some(picked), true);
         drop(app.update(Message::RefreshUi(refresh_ui::Action::Focused(
             window::Id::RESERVED,
             true,
