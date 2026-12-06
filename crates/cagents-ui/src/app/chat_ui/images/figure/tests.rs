@@ -427,23 +427,163 @@ fn a_device_is_asked_about_every_image_in_one_request_and_only_changed_files_are
     });
     assert!(found.iter().all(|probed| probed.found == Found::Read(None)));
 
-    // A device that can't be reached keeps what is shown.
-    let found = super::found(probes, &device(Path::new("/work")), |_| {
-        Err(Unanswered::Unreached("gone".into()))
+    // A device that can't be reached, or answers something else, keeps what
+    // is shown, and has what isn't read and asked about again later.
+    for answer in [
+        Err(Unanswered::Unreached("gone".into())),
+        Ok(Reply::ImageStamps(Vec::new())),
+    ] {
+        let found = super::found(probes.clone(), &device(Path::new("/work")), |_| {
+            answer.clone()
+        });
+        let found: Vec<_> = found
+            .into_iter()
+            .map(|probed| (probed.id, probed.found))
+            .collect();
+        assert_eq!(
+            found,
+            vec![
+                (1, Found::Unchanged),
+                (2, Found::Unchanged),
+                (3, Found::Unanswered),
+                (4, Found::Unchanged),
+            ]
+        );
+    }
+}
+
+#[test]
+fn a_device_image_read_without_its_stamp_is_asked_about_again() {
+    let figures = Figures::default();
+    let id = figures.store().id(Key {
+        url: uri("/x.png"),
+        child: false,
     });
-    let found: Vec<_> = found
-        .into_iter()
-        .map(|probed| (probed.id, probed.found))
-        .collect();
-    assert_eq!(
-        found,
-        vec![
-            (1, Found::Unchanged),
-            (2, Found::Unchanged),
-            (3, Found::Read(None)),
-            (4, Found::Unchanged),
-        ]
+    let request = figures.begin(id, false, true).unwrap();
+    figures.unstamped(id, request.attempt, true);
+    figures.complete(
+        id,
+        request.attempt,
+        Outcome::Ready {
+            handle: handle(1, 1),
+            path: "/x.png".into(),
+            stamp: None,
+        },
     );
+    assert!(figures.begin(id, false, true).is_none());
+    figures.turn_finished();
+    let request = figures
+        .begin(id, false, true)
+        .expect("an image its device couldn't stamp is asked about again");
+    assert_eq!(request.known, None);
+    figures.unstamped(id, request.attempt, false);
+    figures.complete(
+        id,
+        request.attempt,
+        Outcome::Ready {
+            handle: handle(1, 1),
+            path: "/x.png".into(),
+            stamp: Some(stamp(1)),
+        },
+    );
+    assert!(!figures.store().entries[&id].unstamped);
+    figures.turn_finished();
+    assert_eq!(
+        figures.begin(id, false, true).unwrap().known,
+        Some(stamp(1)),
+        "once stamped it is checked as any other"
+    );
+}
+
+#[test]
+fn a_device_preview_shown_without_a_stamp_stays_shown_when_its_device_cant_say() {
+    let figures = Figures::default();
+    let id = figures.store().id(Key {
+        url: uri("/x.png"),
+        child: false,
+    });
+    let request = figures.begin(id, false, true).unwrap();
+    assert!(
+        !figures.shown(id, request.attempt),
+        "a first load shows nothing yet"
+    );
+    figures.unstamped(id, request.attempt, true);
+    figures.complete(
+        id,
+        request.attempt,
+        Outcome::Ready {
+            handle: handle(1, 1),
+            path: "/x.png".into(),
+            stamp: None,
+        },
+    );
+    figures.turn_finished();
+    let request = figures.begin(id, false, true).unwrap();
+    assert!(figures.shown(id, request.attempt));
+    figures.complete(id, request.attempt, Outcome::Unchanged);
+    assert!(matches!(
+        figures.store().entries[&id].state,
+        State::Ready { .. }
+    ));
+    assert!(
+        figures.store().entries[&id].unstamped,
+        "and is asked about again"
+    );
+}
+
+#[test]
+fn a_look_again_dropped_while_hidden_is_taken_again_once_shown() {
+    let figures = Figures::default();
+    figures.sync(Path::new("/work"), Some("fixture-device"), true);
+    let id = figures.store().id(Key {
+        url: uri("/x.png"),
+        child: false,
+    });
+    let request = figures.begin(id, false, true).unwrap();
+    figures.complete(
+        id,
+        request.attempt,
+        Outcome::Failed {
+            reason: Reason::Missing,
+            detail: String::new(),
+            stamp: None,
+        },
+    );
+    if let State::Failed { at, .. } = &mut figures.store().entries.get_mut(&id).unwrap().state {
+        *at -= RETRY;
+    }
+    let dropped = figures.begin(id, false, true).unwrap();
+    figures.sync(Path::new("/work"), Some("fixture-device"), false);
+    figures.sync(Path::new("/work"), Some("fixture-device"), true);
+    assert!(matches!(
+        figures.complete(id, dropped.attempt, Outcome::Unchanged),
+        Next::Nothing
+    ));
+    assert!(
+        figures.begin(id, false, true).is_some(),
+        "the image is looked at again once shown"
+    );
+}
+
+#[test]
+fn a_check_under_way_when_a_turn_finishes_is_asked_again() {
+    let figures = Figures::default();
+    let id = shown_on_device(&figures, "/x.png", stamp(1));
+    figures.turn_finished();
+    let early = figures.begin(id, false, true).unwrap();
+    figures.turn_finished();
+    assert!(
+        matches!(
+            figures.complete(id, early.attempt, Outcome::Unchanged),
+            Next::Nothing
+        ),
+        "what was found before the turn's last write is dropped"
+    );
+    let request = figures
+        .begin(id, false, true)
+        .expect("the image is checked again after the turn");
+    assert_ne!(request.attempt, early.attempt);
+    assert_eq!(request.known, Some(stamp(1)));
 }
 
 #[test]

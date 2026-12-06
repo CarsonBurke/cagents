@@ -140,6 +140,9 @@ struct Entry {
     /// A turn finished since the preview was last checked, so the next sight
     /// checks it however recently it was.
     stale: bool,
+    /// Read from a device that keeps stamps, when it couldn't give this
+    /// file's: it is asked about again, as a stamped preview would be.
+    unstamped: bool,
 }
 
 #[derive(Default)]
@@ -177,6 +180,7 @@ impl Store {
                 used: 0,
                 sight: 0,
                 stale: false,
+                unstamped: false,
             },
         );
         id
@@ -264,6 +268,9 @@ pub enum Found {
     /// The file is to be read, and recorded under this stamp, taken before
     /// it is read so that a write in between is found the next time.
     Read(Option<Stamp>),
+    /// The device couldn't say: the file is read with no stamp, and asked
+    /// about again later.
+    Unanswered,
 }
 
 /// A device image's [`Found`], for the request it answers.
@@ -301,6 +308,7 @@ impl Figures {
             let forget = store.origin.is_some();
             store.origin = Some(origin);
             if forget {
+                store.probes.clear();
                 for entry in store.entries.values_mut() {
                     entry.state = State::Unseen { size: None };
                     unanswered(entry);
@@ -310,6 +318,7 @@ impl Figures {
         }
         let hidden = std::mem::replace(&mut store.hidden, !visible);
         if !visible {
+            store.probes.clear();
             // Pixels are given back, and a load in flight or waiting for
             // memory is dropped: each is asked for again once it is seen,
             // as is an image that could not be shown, whose look again
@@ -320,6 +329,12 @@ impl Figures {
                     State::Ready { .. } => release(entry),
                     State::Loading { size } | State::Waiting { size } => {
                         entry.state = State::Unseen { size };
+                        entry.checking = false;
+                        entry.attempt = entry.attempt.wrapping_add(1);
+                    }
+                    // A look again in flight may be dropped unanswered while
+                    // hidden; it is taken again once shown.
+                    State::Failed { .. } if entry.checking => {
                         entry.checking = false;
                         entry.attempt = entry.attempt.wrapping_add(1);
                     }
@@ -355,9 +370,17 @@ impl Figures {
         let mut store = self.store();
         let mut changed = false;
         for entry in store.entries.values_mut() {
-            if let State::Ready { stamp: Some(_), .. } = entry.state {
+            if let State::Ready { stamp, .. } = &entry.state
+                && (stamp.is_some() || entry.unstamped)
+            {
                 entry.stale = true;
-                entry.sight = entry.sight.wrapping_add(1);
+                if entry.checking {
+                    // A check under way may have looked before the turn's
+                    // last write: its answer is dropped and it asks again.
+                    unanswered(entry);
+                } else {
+                    entry.sight = entry.sight.wrapping_add(1);
+                }
                 changed = true;
             }
         }
@@ -388,6 +411,24 @@ impl Figures {
         probes
     }
 
+    /// Whether image `id` shows a preview while `attempt` checks it.
+    fn shown(&self, id: u64, attempt: u64) -> bool {
+        self.store().entries.get(&id).is_some_and(|entry| {
+            entry.attempt == attempt && matches!(entry.state, State::Ready { .. })
+        })
+    }
+
+    /// Records whether image `id`'s read for `attempt` goes without the stamp
+    /// its device keeps, so that it is asked about again.
+    fn unstamped(&self, id: u64, attempt: u64, unstamped: bool) {
+        let mut store = self.store();
+        if let Some(entry) = store.entries.get_mut(&id)
+            && entry.attempt == attempt
+        {
+            entry.unstamped = unstamped;
+        }
+    }
+
     /// What loading image `id` needs now, if anything, for a transcript
     /// showing a child conversation or not.
     fn begin(&self, id: u64, child: bool, remote: bool) -> Option<Request> {
@@ -410,7 +451,7 @@ impl Figures {
             State::Loading { .. } => return None,
             _ if entry.checking => return None,
             State::Ready { checked, stamp, .. }
-                if stamp.is_some()
+                if (stamp.is_some() || entry.unstamped)
                     && (entry.stale
                         || checked.elapsed()
                             >= if remote {
@@ -742,16 +783,7 @@ pub(in crate::app::chat_ui) fn probe(runtime: &mut Runtime) -> Task<Message> {
             })
         })
         .await
-        .unwrap_or_else(|_| {
-            unanswered
-                .into_iter()
-                .map(|Probe { id, request }| Probed {
-                    id,
-                    request,
-                    found: Found::Read(None),
-                })
-                .collect()
-        });
+        .unwrap_or_else(|_| unanswered_probes(unanswered));
         action(Action::FiguresProbed(target, probed))
     })
 }
@@ -782,25 +814,12 @@ fn found(
             paths: chunk.to_vec(),
         }) {
             Ok(Reply::ImageStamps(found)) if found.len() == chunk.len() => stamps.extend(found),
-            Err(crate::device_service::Unanswered::Outdated(_)) | Ok(_) => {
+            Err(crate::device_service::Unanswered::Outdated(_)) => {
                 answered = false;
                 break;
             }
-            Err(_) => {
-                // Nothing is known of any file; what is shown stays.
-                return probes
-                    .into_iter()
-                    .map(|Probe { id, request }| Probed {
-                        found: if request.known.is_some() {
-                            Found::Unchanged
-                        } else {
-                            Found::Read(None)
-                        },
-                        id,
-                        request,
-                    })
-                    .collect();
-            }
+            // Nothing is known of any file.
+            Ok(_) | Err(_) => return unanswered_probes(probes),
         }
     }
     let mut stamps = stamps.into_iter();
@@ -821,29 +840,54 @@ fn found(
         .collect()
 }
 
+/// `probes` when the device couldn't say anything of them: what is shown
+/// stays, and what isn't is read and asked about again later.
+fn unanswered_probes(probes: Vec<Probe>) -> Vec<Probed> {
+    probes
+        .into_iter()
+        .map(|Probe { id, request }| Probed {
+            found: if request.known.is_some() {
+                Found::Unchanged
+            } else {
+                Found::Unanswered
+            },
+            id,
+            request,
+        })
+        .collect()
+}
+
 /// Records what a device's daemon said of each image, and reads those that
 /// changed, each on an image worker as a local image is.
 pub(in crate::app::chat_ui) fn probed(runtime: &mut Runtime, probed: Vec<Probed>) -> Task<Message> {
     let origin = Origin::of(runtime);
     let target = runtime.target;
-    Task::batch(
-        probed
-            .into_iter()
-            .map(|Probed { id, request, found }| match found {
-                Found::Unchanged => complete(runtime, id, request.attempt, Outcome::Unchanged),
-                Found::Read(stamp) => {
-                    if !runtime.visible.load(Ordering::Relaxed) {
-                        return Task::none();
-                    }
-                    // The daemon has already compared the file with what is shown.
-                    let request = Request {
-                        known: None,
-                        ..request
-                    };
-                    reading(target, id, request, origin.clone(), stamp)
-                }
-            }),
-    )
+    Task::batch(probed.into_iter().map(|Probed { id, request, found }| {
+        let stamp = match found {
+            Found::Unchanged => {
+                return complete(runtime, id, request.attempt, Outcome::Unchanged);
+            }
+            Found::Read(stamp) => stamp,
+            // A preview shown without a stamp stays as one shown with one
+            // does, and is asked about again later.
+            Found::Unanswered if runtime.figures.shown(id, request.attempt) => {
+                return complete(runtime, id, request.attempt, Outcome::Unchanged);
+            }
+            Found::Unanswered => None,
+        };
+        if !runtime.visible.load(Ordering::Relaxed) {
+            return Task::none();
+        }
+        runtime
+            .figures
+            .unstamped(id, request.attempt, found == Found::Unanswered);
+        // The daemon has already compared the file with what is shown.
+        let request = Request {
+            known: None,
+            ..request
+        };
+        reading(target, id, request, origin.clone(), stamp)
+    }))
 }
 
 /// Records a worker's answer, and schedules what the image needs next.
