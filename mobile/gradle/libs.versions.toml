@@ -15,6 +15,7 @@ sshj = "0.41.2"
 bouncycastle = "1.84"
 slf4j = "2.0.17"
 camerax = "1.7.0"
+biometric = "1.4.0"
 zxing = "3.5.4"
 
 [libraries]
@@ -45,6 +46,8 @@ slf4j-nop = { module = "org.slf4j:slf4j-nop", version.ref = "slf4j" }
 camera-camera2 = { module = "androidx.camera:camera-camera2", version.ref = "camerax" }
 camera-lifecycle = { module = "androidx.camera:camera-lifecycle", version.ref = "camerax" }
 camera-view = { module = "androidx.camera:camera-view", version.ref = "camerax" }
+biometric = { module = "androidx.biometric:biometric", version.ref = "biometric" }
+biometric-compose = { module = "androidx.biometric:biometric-compose", version.ref = "biometric" }
 zxing-core = { module = "com.google.zxing:core", version.ref = "zxing" }
 
 [plugins]

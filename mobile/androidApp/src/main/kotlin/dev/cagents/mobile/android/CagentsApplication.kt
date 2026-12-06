@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Build
+import android.os.SystemClock
 import android.provider.Settings as AndroidSettings
 import android.util.Log
 import androidx.lifecycle.DefaultLifecycleObserver
@@ -13,6 +14,9 @@ import androidx.lifecycle.ProcessLifecycleOwner
 import dev.cagents.mobile.android.data.DraftStore
 import dev.cagents.mobile.android.data.Drafts
 import dev.cagents.mobile.android.data.SettingsStore
+import dev.cagents.mobile.android.lock.AppLock
+import dev.cagents.mobile.android.lock.StoredLockPreferences
+import dev.cagents.mobile.android.lock.hasScreenLock
 import dev.cagents.mobile.android.ssh.HostKeyStore
 import dev.cagents.mobile.android.ssh.Pairing
 import dev.cagents.mobile.android.ssh.PhoneKey
@@ -68,6 +72,13 @@ class AppGraph(private val app: Application) {
         ),
         config = ControllerConfig(clientVersion = BuildConfig.VERSION_NAME),
     )
+    /** Asks for the person before the app shows anything; see [AppLock]. */
+    val lock = AppLock(
+        preferences = StoredLockPreferences(app),
+        guarding = { settings.settings.value.isComplete },
+        deviceSecure = { app.hasScreenLock() },
+        now = SystemClock::elapsedRealtime,
+    )
     val pairing = Pairing(
         phoneKey = { PhoneKey.get(app) },
         deviceName = ::deviceName,
@@ -85,10 +96,15 @@ class AppGraph(private val app: Application) {
 
     init {
         ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
-            override fun onStart(owner: LifecycleOwner) =
+            override fun onStart(owner: LifecycleOwner) {
+                lock.onForeground()
                 controller.setForeground(true, connect = settings.settings.value.isComplete)
+            }
 
-            override fun onStop(owner: LifecycleOwner) = controller.setForeground(false)
+            override fun onStop(owner: LifecycleOwner) {
+                lock.onBackground()
+                controller.setForeground(false)
+            }
         })
 
         // A network coming back is worth more than the rest of a backoff. A
