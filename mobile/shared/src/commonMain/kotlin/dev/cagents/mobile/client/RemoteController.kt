@@ -9,6 +9,7 @@ import dev.cagents.mobile.protocol.Event
 import dev.cagents.mobile.protocol.Feature
 import dev.cagents.mobile.protocol.FieldAnswer
 import dev.cagents.mobile.protocol.Notice
+import dev.cagents.mobile.protocol.Project
 import dev.cagents.mobile.protocol.SendMode
 import dev.cagents.mobile.protocol.Session
 import dev.cagents.mobile.protocol.Welcome
@@ -79,6 +80,11 @@ data class RemoteState(
     val welcome: Welcome? = null,
     /** Null until the first list arrives. */
     val sessions: List<Session>? = null,
+    /**
+     * The computer's projects and channels in its sidebar's order, null
+     * until they arrive or from a computer whose cagents predates them.
+     */
+    val projects: List<Project>? = null,
     /** Unacknowledged notices, newest first. */
     val notices: List<Notice> = emptyList(),
     /** The conversations the app follows, by session ID. They are watched again after a reconnect. */
@@ -809,9 +815,9 @@ class RemoteController(
             // One still in flight as the list is let go brings it no more up to date.
             is Event.Sessions ->
                 if (foreground.value) {
-                    caughtUp(bridge) { it.copy(sessions = event.sessions) }
+                    caughtUp(bridge) { it.copy(sessions = event.sessions, projects = event.projects) }
                 } else {
-                    _state.update { it.copy(sessions = event.sessions) }
+                    _state.update { it.copy(sessions = event.sessions, projects = event.projects) }
                 }
             is Event.Notifications -> _state.update { it.copy(notices = event.notices) }
             is Event.Conversation -> {

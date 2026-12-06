@@ -32,6 +32,9 @@ data class Welcome(
 enum class Feature(override val wire: String) : WireEnum {
     /** Reading saved output, patches and images, and sending a photo. */
     ConversationDetails("conversation_details"),
+
+    /** Sessions placed in the desktop sidebar's projects, channels and worktrees, and what a waiting one waits for. */
+    Sidebar("sidebar"),
 }
 
 @Serializable
@@ -61,7 +64,29 @@ enum class ErrorCode(override val wire: String) : WireEnum {
 // ---------------------------------------------------------------------------
 
 @Serializable
-data class SessionList(val sessions: List<Session> = emptyList())
+data class SessionList(
+    val sessions: List<Session> = emptyList(),
+    /** In the desktop sidebar's order; null from a computer whose cagents predates it. */
+    val projects: List<Project>? = null,
+)
+
+/** A project open on the computer, with its channels in the desktop sidebar's order. */
+@Serializable
+data class Project(
+    val id: String,
+    val name: String = "",
+    val channels: List<ProjectChannel> = emptyList(),
+)
+
+/** A channel of a [Project]; the wire calls it `channel`. */
+@Serializable
+data class ProjectChannel(
+    val id: String,
+    /** Empty until the channel is named. */
+    val title: String = "",
+    /** The linked worktree it works in, by branch; null for the main checkout. */
+    val worktree: String? = null,
+)
 
 @Serializable
 data class Session(
@@ -72,8 +97,13 @@ data class Session(
     @SerialName("provider_label") val providerLabel: String? = null,
     val title: String? = null,
     val project: String? = null,
+    @SerialName("project_id") val projectId: String? = null,
+    val channel: String? = null,
+    /** The linked worktree it works in, by branch; null in the main checkout. */
+    val worktree: String? = null,
     val directory: String? = null,
     val activity: Activity = Activity.Unknown,
+    @SerialName("waiting_for") val waitingFor: WaitingFor? = null,
     val exited: Boolean = false,
     val failure: String? = null,
     @SerialName("active_at") val activeAt: Long? = null,
@@ -117,6 +147,17 @@ enum class Activity(override val wire: String) : WireEnum {
     Unknown("unknown");
 
     object Serializer : WireEnumSerializer<Activity>("Activity", entries, Unknown)
+}
+
+/** What a waiting session needs from the person, when its provider says. */
+@Serializable(with = WaitingFor.Serializer::class)
+enum class WaitingFor(override val wire: String) : WireEnum {
+    Approval("approval"),
+    Question("question"),
+    Plan("plan"),
+    Unknown("");
+
+    object Serializer : WireEnumSerializer<WaitingFor>("WaitingFor", entries, Unknown)
 }
 
 @Serializable

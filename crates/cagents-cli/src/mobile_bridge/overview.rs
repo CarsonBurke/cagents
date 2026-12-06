@@ -123,11 +123,25 @@ fn snapshot(control: &mut ControlClient, topic: MobileWatch) -> Result<api::Even
             } else {
                 HashMap::new()
             };
+            // The daemon announces a sessions change for every model edit, so
+            // a renamed, reordered or new channel reaches the phone too. The
+            // sidebar's arrangement refines the list: without it the phone
+            // groups sessions by project name, so failing to read it mustn't
+            // cost the list itself.
+            let model = control.read_workspace_model().ok();
+            let mut names = HashMap::new();
+            let mut name = |repository: &Path, checkout: &Path| {
+                names
+                    .entry(checkout.to_owned())
+                    .or_insert_with(|| translate::worktree_name(repository, checkout))
+                    .clone()
+            };
             let sessions = members
                 .iter()
-                .map(|member| translate::session(member, &labels))
+                .map(|member| translate::session(member, &labels, &mut name))
                 .collect();
-            Ok(api::Event::Sessions(api::Sessions { sessions }))
+            let projects = model.map(|model| translate::projects(&model, &mut name));
+            Ok(api::Event::Sessions(api::Sessions { sessions, projects }))
         }
         MobileWatch::Notifications => {
             let notices = translate::notices(&control.read_notifications()?);

@@ -22,6 +22,7 @@ import dev.cagents.mobile.protocol.SendMode
 import dev.cagents.mobile.protocol.ServerLine
 import dev.cagents.mobile.protocol.Surface
 import dev.cagents.mobile.protocol.ToolStatus
+import dev.cagents.mobile.protocol.WaitingFor
 import dev.cagents.mobile.protocol.decodeServerLine
 import dev.cagents.mobile.protocol.encodeHello
 import dev.cagents.mobile.protocol.encodeRequest
@@ -122,6 +123,25 @@ class RecordedMessagesTest {
         assertEquals(AgentOwner.Session, agent.owner)
         assertEquals(RunState.Running, agent.run)
         assertEquals(session.lineage, agent.ownerLineage)
+    }
+
+    @Test
+    fun sessionsSayWhereTheyAreInTheSidebarsOrder() {
+        assertTrue(assertIs<ServerLine.WelcomeLine>(server("welcome sidebar")).welcome.supports(Feature.Sidebar))
+        assertFalse(assertIs<ServerLine.WelcomeLine>(server("welcome features")).welcome.supports(Feature.Sidebar))
+        assertNull(event<Event.Sessions>("event sessions").projects)
+        val event = event<Event.Sessions>("event sessions in channels")
+        val session = event.sessions.single()
+        val project = assertNotNull(event.projects).single()
+        assertEquals(project.id, session.projectId)
+        assertEquals("cagents", project.name)
+        assertEquals(listOf("Migration", ""), project.channels.map { it.title })
+        assertEquals(project.channels.first().id, session.channel)
+        assertEquals("fix/migration", project.channels.first().worktree)
+        assertNull(project.channels.last().worktree)
+        assertEquals("fix/migration", session.worktree)
+        assertEquals(Activity.Waiting, session.activity)
+        assertEquals(WaitingFor.Approval, session.waitingFor)
     }
 
     @Test
