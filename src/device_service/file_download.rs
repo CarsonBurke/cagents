@@ -61,7 +61,7 @@ mod serve {
     use super::{MAX_FILE_BYTES, PART_BYTES, Part, PartRequest, display_name};
     use sha2::Digest;
     use std::{
-        collections::HashMap,
+        collections::{HashMap, HashSet},
         fs::File,
         os::unix::fs::FileExt,
         path::PathBuf,
@@ -69,7 +69,8 @@ mod serve {
         time::{Duration, Instant},
     };
 
-    /// Snapshots one window's connection holds at once.
+    /// Snapshots one connection holds at once. A window opens a connection
+    /// per file, so this bounds a client that asks for several on one.
     pub(super) const MAX_PER_CONNECTION: usize = 2;
     /// Snapshots the device holds at once, for every window, and their
     /// combined size, so a few windows can't fill its disk.
@@ -96,7 +97,7 @@ mod serve {
 
     /// A transfer is its connection's: another connection can't continue it,
     /// and it ends with that connection.
-    type Key = (u64, uuid::Uuid);
+    pub(super) type Key = (u64, uuid::Uuid);
 
     #[derive(Default)]
     struct Snapshots {
@@ -104,6 +105,9 @@ mod serve {
         /// Snapshots being taken outside the lock, and the bytes reserved
         /// for each.
         taking: HashMap<Key, u64>,
+        /// Those of `taking` whose connection has ended: still counted
+        /// until their copy stops, then never kept.
+        abandoned: HashSet<Key>,
     }
 
     impl Snapshots {
@@ -113,6 +117,13 @@ mod serve {
                 .chain(self.taking.keys())
                 .filter(|(owner, _)| *owner == connection)
                 .count()
+        }
+
+        /// Ends `key`'s reservation, answering whether its connection
+        /// ended while it was taken.
+        fn finish_taking(&mut self, key: Key) -> bool {
+            self.taking.remove(&key);
+            self.abandoned.remove(&key)
         }
 
         fn bytes(&self) -> u64 {
@@ -214,6 +225,12 @@ mod serve {
 
     type Taken = (Arc<File>, u64, String);
 
+    fn busy(name: &str) -> String {
+        format!(
+            "The device is already sending other files. Wait for them to open, then open {name} again."
+        )
+    }
+
     /// Opens the file the window asks for and copies it into a snapshot,
     /// within the device's limits.
     fn take(key: Key, request: &PartRequest) -> Result<Taken, String> {
@@ -225,8 +242,16 @@ mod serve {
         }
         // As an image is read: kernel symlink and `..` rules, no searching.
         let path = request.root.join(&request.path);
-        let reader = crate::file_read::Reader::open_nonblocking(&path)
-            .map_err(|error| format!("Couldn't open {name} on the device: {error}"))?;
+        let reader =
+            crate::file_read::Reader::open_nonblocking(&path).map_err(|error| match error.kind() {
+                std::io::ErrorKind::NotFound => format!(
+                    "{name} isn't on the device any more. It may have been moved or removed."
+                ),
+                std::io::ErrorKind::PermissionDenied => {
+                    format!("The device doesn't let cagents read {name}.")
+                }
+                _ => format!("Couldn't open {name} on the device: {error}"),
+            })?;
         if reader.info.directory {
             return Err(format!(
                 "{name} is a folder. Open it in Device files, or open a file inside it."
@@ -252,9 +277,7 @@ mod serve {
                 || snapshots.held.len() + snapshots.taking.len() >= MAX_SNAPSHOTS
                 || snapshots.bytes().saturating_add(reserved) > MAX_SNAPSHOT_BYTES
             {
-                return Err(format!(
-                    "The device is already sending other files. Wait for them to open, then open {name} again."
-                ));
+                return Err(busy(&name));
             }
             snapshots.taking.insert(key, reserved);
             Ok(())
@@ -268,11 +291,16 @@ mod serve {
             Ok((file, total, sha256))
         });
         with_snapshots(|snapshots| {
-            snapshots.taking.remove(&key);
+            let abandoned = snapshots.finish_taking(key);
             let (file, total, sha256) = taken?;
             let file = Arc::new(file);
-            // A file of one part is answered whole; there is nothing to keep.
-            if total > PART_BYTES as u64 {
+            // A file of one part is answered whole; there is nothing to keep,
+            // nor for a connection that has ended.
+            if total > PART_BYTES as u64 && !abandoned {
+                // A file that grew while it was copied may not fit after all.
+                if snapshots.bytes().saturating_add(total) > MAX_SNAPSHOT_BYTES {
+                    return Err(busy(&name));
+                }
                 snapshots.held.insert(
                     key,
                     Snapshot {
@@ -343,7 +371,21 @@ mod serve {
     pub fn forget_connection(connection: u64) {
         with_snapshots(|snapshots| {
             snapshots.held.retain(|(owner, _), _| *owner != connection);
+            let Snapshots { taking, abandoned, .. } = snapshots;
+            abandoned.extend(taking.keys().filter(|(owner, _)| *owner == connection).copied());
         });
+    }
+
+    #[cfg(test)]
+    pub(super) fn mark_taking(key: Key) {
+        with_snapshots(|snapshots| {
+            snapshots.taking.insert(key, 0);
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn finish_taking(key: Key) -> bool {
+        with_snapshots(|snapshots| snapshots.finish_taking(key))
     }
 
     #[cfg(test)]
@@ -522,9 +564,12 @@ pub fn fetch(
     let mut connection = super::ReadConnection::open(
         crate::terminal_ipc::FILE_DOWNLOAD_PROTOCOL,
         |device| {
-            let device = device.unwrap_or("The device");
+            let (device, command) = match device {
+                Some(device) => (device, format!(", or run `cagents device update {device}`")),
+                None => ("The device", String::new()),
+            };
             format!(
-                "{device} runs an older version of cagents that can't send its files to this computer. Update it from the device banner, or run `cagents device update {device}`, then open {name} again."
+                "{device} runs an older version of cagents that can't send its files to this computer. Update it from the device banner{command}, then open {name} again."
             )
         },
     )
@@ -649,6 +694,13 @@ mod tests {
             let error = serve(7_003, request(uuid::Uuid::new_v4(), source.path(), 0)).unwrap_err();
             assert!(error.contains("is a folder. Open it in Device files"), "{error}");
 
+            let gone = source.path().join("report.pdf");
+            let error = serve(7_003, request(uuid::Uuid::new_v4(), &gone, 0)).unwrap_err();
+            assert_eq!(
+                error,
+                "report.pdf isn't on the device any more. It may have been moved or removed."
+            );
+
             let fifo = source.path().join("pipe");
             let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
             // SAFETY: `name` is a valid NUL-terminated path.
@@ -719,6 +771,30 @@ mod tests {
             serve(7_007, request(uuid::Uuid::new_v4(), &path, 0)).unwrap();
             forget_connection(7_006);
             forget_connection(7_007);
+
+            // The device holds at most so many across its connections.
+            for connection in 0..MAX_SNAPSHOTS as u64 {
+                serve(7_100 + connection, request(uuid::Uuid::new_v4(), &path, 0)).unwrap();
+            }
+            let error = serve(7_200, request(uuid::Uuid::new_v4(), &path, 0)).unwrap_err();
+            assert!(error.contains("already sending other files"), "{error}");
+            for connection in 0..MAX_SNAPSHOTS as u64 {
+                forget_connection(7_100 + connection);
+            }
+            serve(7_200, request(uuid::Uuid::new_v4(), &path, 0)).unwrap();
+            forget_connection(7_200);
+        });
+    }
+
+    #[test]
+    fn a_snapshot_still_being_taken_when_its_connection_ends_is_not_kept() {
+        with_folders(|_, _| {
+            let key = (7_300, uuid::Uuid::new_v4());
+            mark_taking(key);
+            forget_connection(key.0);
+            assert!(finish_taking(key), "its connection ended while it was taken");
+            mark_taking(key);
+            assert!(!finish_taking(key), "a live connection's is kept");
         });
     }
 

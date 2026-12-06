@@ -3169,6 +3169,23 @@ fn modal_backdrop_dismisses_without_leaking_clicks_or_dismissing_surface_padding
 /// A key names one operation on one object: raising it again replaces
 /// its report, a success replaces its failure, and resolving it withdraws
 /// the report without touching anything else.
+
+#[test]
+fn a_device_file_open_in_progress_waits_for_its_outcome() {
+    let now = Instant::now();
+    let key = NoticeKey::DeviceFileOpen(uuid::Uuid::new_v4());
+    let mut log = NoticeLog::default();
+    log.record_at(TransientNotice::success("Opening report.pdf from fw16… 10%").with_key(key.clone()), now);
+    log.record_at(TransientNotice::success("Copied."), now);
+    log.expire(now + NOTICE_SUCCESS_LIFETIME * 10);
+    let remaining = log
+        .recent()
+        .map(|entry| entry.notice.message.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(remaining, ["Opening report.pdf from fw16… 10%"]);
+    log.resolve(key);
+    assert!(log.is_empty());
+}
 #[test]
 fn keyed_notices_replace_and_resolve_their_own_report() {
     let card = CardId::new();

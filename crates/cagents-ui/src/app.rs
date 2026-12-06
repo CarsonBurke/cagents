@@ -468,7 +468,10 @@ impl NoticeLog {
         // Recorded while paused, a confirmation's countdown starts with the
         // resume: `resume` moves every deadline on by the pause's length.
         let counted_from = self.paused_at.unwrap_or(now);
-        let expires_at = (notice.severity == NoticeSeverity::Success
+        // A device file's copy in progress stays until it resolves: the
+        // person waits on it, however long the link takes.
+        let in_progress = matches!(notice.key, Some(NoticeKey::DeviceFileOpen(_)));
+        let expires_at = ((notice.severity == NoticeSeverity::Success && !in_progress)
             || notice.key == Some(NoticeKey::ClipboardRead))
         .then(|| counted_from + NOTICE_SUCCESS_LIFETIME);
         // A keyed notice takes over its key's entry, whatever either says, so

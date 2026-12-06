@@ -213,13 +213,17 @@ impl Cagents {
     /// the UI thread, saying how far it has come, then hands the copy to the
     /// system's opener as a local file is.
     pub(super) fn open_device_file_in_system(&mut self, path: PathBuf) -> Task<Message> {
-        if self.workspace_inputs_blocked()
-            || self
-                .device_file_opens
-                .values()
-                .any(|open| open.path == path)
+        if self.workspace_inputs_blocked() {
+            return Task::none();
+        }
+        if let Some((id, open)) = self
+            .device_file_opens
+            .iter()
+            .find(|(_, open)| open.path == path)
         {
-            // Already on its way; its notice says how far it has come.
+            // Already on its way: say again how far it has come, in case
+            // its notice was dismissed.
+            self.status = Some(open.notice(*id, (open.tenths > 0).then_some(open.tenths * 10)));
             return Task::none();
         }
         let id = uuid::Uuid::new_v4();
