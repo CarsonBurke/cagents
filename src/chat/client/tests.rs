@@ -1567,7 +1567,7 @@ fn pane_first_send_keeps_its_basis_and_candidate_while_publication_is_pending() 
         None,
         None,
         None,
-        Some(pane),
+        Some(PaneConnection::FirstSend(pane)),
         |_| {},
     )
     .err()
@@ -1702,6 +1702,7 @@ fn a_lost_codex_resume_reply_attaches_its_allocated_listener() {
             &mut None,
             &mut None,
             Intent::RetryStart,
+            None,
             &|_| {},
         );
         worker.join().unwrap();
@@ -1926,6 +1927,7 @@ fn resume_stranded_exchange(
         &mut None,
         &mut resumed,
         Intent::Restore,
+        None,
         wake,
     );
     drop(client);
@@ -1940,6 +1942,84 @@ fn stranded_claude(session_id: Option<&str>) -> Session {
     source.native_continuity = super::super::NativeContinuity::RetainedClaudeActor { protocol: 2 };
     assert!(source.has_valid_native_continuity());
     source
+}
+
+#[test]
+fn an_explicit_shared_pane_resume_does_not_fall_back_to_history() {
+    use ipc::{read_frame, write_frame};
+
+    let proof = host_proof("current");
+    let mut source = stranded_claude(Some("47d6f073-b155-43da-a632-208e22b41f2e"));
+    source.proof = Some(proof.clone());
+    let origin = ipc::PaneResumeOrigin {
+        registry: uuid::Uuid::new_v4(),
+        card: crate::model::CardId::new(),
+        source: source.clone(),
+    };
+    let expected = origin.clone();
+    let (stream, mut peer) = UnixStream::pair().unwrap();
+    let server = thread::spawn(move || {
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let connect: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
+        assert!(matches!(connect.request, ClientRequest::Connect { .. }));
+        write_frame(
+            &mut peer,
+            &ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: Some(connect.request_id),
+                proof: proof.clone(),
+                message: ServerMessage::Response {
+                    response: ServerResponse::Connected {
+                        proof: proof.clone(),
+                        resumed: vec![],
+                    },
+                },
+            },
+        )
+        .unwrap();
+        let prepare: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
+        assert!(matches!(prepare.request,
+            ClientRequest::ChatPreparePaneResume { origin, source, with_queue: true }
+                if *origin == expected && source == expected.source
+        ));
+        write_frame(
+            &mut peer,
+            &ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: Some(prepare.request_id),
+                proof,
+                message: ServerMessage::Response {
+                    response: ServerResponse::ChatResumePreparedWithQueue {
+                        source: expected.source.id,
+                        queued: None,
+                        prepared: Err(ipc::ProtocolError::new(
+                            ipc::ProtocolErrorCode::TerminalUnavailable,
+                            "The pane moved on",
+                            true,
+                        )),
+                    },
+                },
+            },
+        )
+        .unwrap();
+        assert!(read_frame::<ClientEnvelope>(&mut peer).unwrap().is_none());
+    });
+    let failure = ClientHandle::connect_on_with_pane(
+        stream,
+        source,
+        Intent::Resume,
+        None,
+        false,
+        None,
+        None,
+        None,
+        Some(PaneConnection::Resume(origin)),
+        |_| {},
+    )
+    .err()
+    .expect("the stale pane request must fail");
+    assert!(failure.message.contains("The pane moved on"));
+    server.join().unwrap();
 }
 
 fn exited_queue_fixture(source: &Session, count: usize, text: &str) -> crate::chat::ExitedQueue {
@@ -2855,6 +2935,7 @@ fn explicit_retry_classifies_exact_history_reader_and_live_successor() {
             &mut None,
             &mut None,
             Intent::RetryStart,
+            None,
             &|_| {},
         );
         worker.join().unwrap();
@@ -2978,6 +3059,7 @@ fn negotiate_with_restore_intent(
         &mut recovery,
         &mut None,
         intent,
+        None,
         &|_| {},
     );
     (outcome, worker.join().unwrap(), recovery)
@@ -3487,6 +3569,7 @@ fn recovery_restore_keeps_exact_live_and_issued_history_attachments() {
         &mut None,
         &mut None,
         Intent::RestoreExisting,
+        None,
         &|_| {},
     )
     .unwrap();
@@ -3749,6 +3832,7 @@ fn a_restarted_daemon_still_resumes_the_conversation_a_card_was_showing() {
         &mut None,
         &mut None,
         Intent::Restore,
+        None,
         &|_| {},
     )
     .expect("a live proof attaches");
