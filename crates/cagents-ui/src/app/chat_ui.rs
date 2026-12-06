@@ -715,6 +715,10 @@ pub enum Action {
     /// A Markdown image came near the viewport and may need loading.
     LoadFigure(Target, u64),
     FigureLoaded(Target, u64, u64, images::figure::Outcome),
+    /// The device images seen since the first are asked about together.
+    ProbeFigures(Target),
+    /// What a device's daemon said of the images asked about.
+    FiguresProbed(Target, Vec<images::figure::Probed>),
     /// A while after a Markdown image could not be shown: it is looked at
     /// again if it is still near the viewport.
     RecheckFigure(Target, u64),
@@ -1301,6 +1305,8 @@ impl Action {
             Self::ImageLoaded(..) => "ImageLoaded",
             Self::LoadFigure(..) => "LoadFigure",
             Self::FigureLoaded(..) => "FigureLoaded",
+            Self::ProbeFigures(..) => "ProbeFigures",
+            Self::FiguresProbed(..) => "FiguresProbed",
             Self::RecheckFigure(..) => "RecheckFigure",
             Self::FigureOutOfSight => "FigureOutOfSight",
             Self::Figure(..) => "Figure",
@@ -1471,6 +1477,8 @@ impl Action {
                 | Self::ImageLoaded(..)
                 | Self::LoadFigure(..)
                 | Self::FigureLoaded(..)
+                | Self::ProbeFigures(..)
+                | Self::FiguresProbed(..)
                 | Self::RecheckFigure(..)
                 | Self::FigureOutOfSight
                 | Self::MarkdownPrepared(..)
@@ -8399,6 +8407,10 @@ impl Runtime {
         // A cancel armed for one turn must not carry over to the next.
         if !snapshot.busy || snapshot.turn_generation != self.snapshot.turn_generation {
             self.interrupt_armed = None;
+        }
+        // The turn may have rewritten an image the transcript shows.
+        if self.snapshot.busy && !snapshot.busy {
+            images::figure::turn_finished(self);
         }
         self.last_presented_tail = snapshot
             .items
@@ -22157,6 +22169,16 @@ impl Cagents {
             Action::FigureLoaded(target, id, attempt, outcome) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     return images::figure::complete(runtime, id, attempt, outcome);
+                }
+            }
+            Action::ProbeFigures(target) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    return images::figure::probe(runtime);
+                }
+            }
+            Action::FiguresProbed(target, probed) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    return images::figure::probed(runtime, probed);
                 }
             }
             Action::RecheckFigure(target, id) => {
