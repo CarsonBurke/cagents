@@ -2480,7 +2480,7 @@ fn tail_only_history_cannot_replace_a_channels_first_task() {
     assert_eq!(app.durable.channels[0].title, "My manual channel");
 }
 
-fn text(body: &str) -> ItemContent {
+pub(super) fn text(body: &str) -> ItemContent {
     ItemContent::Text {
         text: body.to_owned(),
         thinking: false,
@@ -7039,7 +7039,11 @@ fn presentation_child(id: &str, item: Arc<chat::Item>) -> chat::Subagent {
     }
 }
 /// An untimed transcript item.
-fn item(id: impl Into<String>, role: chat::Role, content: ItemContent) -> Arc<chat::Item> {
+pub(super) fn item(
+    id: impl Into<String>,
+    role: chat::Role,
+    content: ItemContent,
+) -> Arc<chat::Item> {
     Arc::new(chat::Item {
         id: id.into(),
         role,
