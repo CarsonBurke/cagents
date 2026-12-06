@@ -59,18 +59,19 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
-import androidx.compose.runtime.key
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -79,13 +80,14 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import dev.cagents.mobile.client.Conversation
 import dev.cagents.mobile.client.ConnectionState
+import dev.cagents.mobile.client.Conversation
 import dev.cagents.mobile.client.RemoteState
 import dev.cagents.mobile.protocol.ConversationState
 import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.PlanStatus
 import dev.cagents.mobile.protocol.SendMode
+import kotlin.time.Duration.Companion.milliseconds
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -93,7 +95,6 @@ import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
-import kotlin.time.Duration.Companion.milliseconds
 
 /** How far from the newest item still counts as at the end. */
 private const val END_SLOP_PX = 48
@@ -400,7 +401,10 @@ private fun BottomPanel(
             state.error?.let { Notice(it, error = true) }
 
             if (state.requests.isNotEmpty()) {
-                Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()).padding(top = 8.dp)) {
+                // Up to most of a tall screen, so a question whose choices are
+                // described still shows its answers' buttons without scrolling.
+                val limit = maxOf(420.dp, LocalConfiguration.current.screenHeightDp.dp * 0.62f)
+                Column(Modifier.heightIn(max = limit).verticalScroll(rememberScrollState()).padding(top = 8.dp)) {
                     state.requests.forEachIndexed { index, request ->
                         key(request.id) {
                             RequestCard(request, index) { action, answers, done ->
