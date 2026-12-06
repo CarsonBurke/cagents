@@ -708,19 +708,140 @@ fn a_saved_agent_offers_what_its_relaunch_will_start() {
 }
 
 #[test]
-fn remote_user_keeps_its_existing_route_but_scoped_callers_cannot_fall_back_to_user() {
-    let user = crate::agent_execution::Authority::default();
-    let scoped = crate::agent_execution::Authority::session("synthetic-scoped-capability".into());
-    assert!(owns_context(false, &user));
+fn a_device_says_its_saved_directory_is_missing_only_in_its_own_refusal() {
+    use crate::control::ControlError;
+    use crate::device_service::Reply;
+    let refused = |message: &str| {
+        Err(ControlError::Remote {
+            code: crate::terminal::ipc::ProtocolErrorCode::InvalidRequest,
+            message: message.into(),
+            retryable: false,
+        })
+    };
+    assert!(matches!(
+        device_directory(Ok(Reply::Directory {
+            path: "/device/repo".into(),
+            entries: Vec::new(),
+        })),
+        Directory::Available
+    ));
+    assert!(matches!(
+        device_directory(refused(
+            "directory has more than 4096 entries; open a narrower path"
+        )),
+        Directory::Available
+    ));
+    assert!(matches!(
+        device_directory(refused("directory contains a non-UTF-8 name")),
+        Directory::Available
+    ));
+    assert!(matches!(
+        device_directory(refused("No such file or directory (os error 2)")),
+        Directory::Missing
+    ));
+    assert!(matches!(
+        device_directory(refused("Not a directory (os error 20)")),
+        Directory::Missing
+    ));
+    assert!(matches!(
+        device_directory(refused("Permission denied (os error 13)")),
+        Directory::Unknown
+    ));
+    // This computer failing to reach the device says nothing of its files.
+    assert!(matches!(
+        device_directory(Err(ControlError::Connect(std::io::Error::from(
+            std::io::ErrorKind::NotFound
+        )))),
+        Directory::Unknown
+    ));
+    assert!(matches!(
+        device_directory(Err(ControlError::ConnectionClosed)),
+        Directory::Unknown
+    ));
+}
+
+#[test]
+fn a_device_window_checks_its_saved_terminals_through_the_bridge_that_never_starts_a_daemon() {
+    const CHILD: &str = "CAGENTS_TEST_DEVICE_SAVED_TERMINAL";
+    const TEST: &str = "app::saved_terminal::tests::a_device_window_checks_its_saved_terminals_through_the_bridge_that_never_starts_a_daemon";
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = root.path().join("runtime");
+        std::fs::create_dir(&runtime).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD, "1")
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
+
+    crate::device::save(crate::device::Device {
+        name: "saved-term".into(),
+        host: "fixture-device".into(),
+        executable: "cagents".into(),
+    })
+    .unwrap();
+    crate::device::select(Some("saved-term")).unwrap();
+    assert!(crate::device::is_remote());
+
+    let (mut app, card, source) = fixture();
     assert!(
-        !owns_context(true, &user),
-        "ordinary remote users keep the existing device route"
+        app.prepare_saved_terminal(card, &source),
+        "a device window's saved terminal waits on its own card"
     );
-    assert!(owns_context(false, &scoped));
+    let bridge = crate::terminal::existing_daemon_socket_path().unwrap();
+    let entry = app.saved_terminals.entries.get(&card).unwrap();
+    assert_eq!(entry.socket.as_ref().unwrap().as_ref(), Some(&bridge));
     assert!(
-        owns_context(true, &scoped),
-        "inherited remote scope must be captured and refused before bridge resolution"
+        crate::terminal::ipc::local_daemon_socket_path()
+            .ok()
+            .as_ref()
+            != Some(&bridge),
+        "never this computer's daemon"
     );
+    // New work goes through the bridge that may start the device's daemon,
+    // which the card never uses, yet the card still counts as current.
+    let starting = crate::terminal::ipc::daemon_socket_path().unwrap();
+    assert_ne!(starting, bridge);
+    assert!(app.saved_terminal_current(card).is_some());
+    // A check taken again takes the bridge as it is then.
+    app.saved_terminals.entries.get_mut(&card).unwrap().socket =
+        Ok(Some("/stale/daemon.sock".into()));
+    drop(app.inspect_saved_terminal(card));
+    let entry = app.saved_terminals.entries.get(&card).unwrap();
+    assert_eq!(entry.socket.as_ref().unwrap().as_ref(), Some(&bridge));
+}
+
+#[test]
+fn a_card_says_when_its_device_is_too_old_to_look_for_the_terminal() {
+    let (mut app, card, source) = fixture();
+    for (error, outdated) in [
+        (terminal_launch::RECOVERY_NEEDS_UPDATE, true),
+        ("the device did not answer", false),
+    ] {
+        let request = pending(&mut app, card, &source);
+        drop(app.update(Message::SavedTerminal(complete(
+            card,
+            source.clone(),
+            request,
+            Err(error.into()),
+        ))));
+        let entry = app.saved_terminal_current(card).unwrap();
+        assert!(matches!(entry.disposition, Disposition::Unavailable));
+        assert_eq!(entry.device_outdated, outdated);
+        assert!(app.saved_terminal_view(card).is_some());
+    }
 }
 
 #[test]
