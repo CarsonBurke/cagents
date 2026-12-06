@@ -504,6 +504,33 @@ pub enum Added {
     AlreadyPaired,
 }
 
+/// Why the saved relay selection cannot be used.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NotificationTopicError {
+    PairingsUnreadable,
+    PhoneUnpaired,
+    ConsentMissing,
+    ConsentOutdated,
+    TopicMissing,
+    TopicUnreadable,
+}
+
+impl NotificationTopicError {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::PairingsUnreadable => "Could not read phone pairings",
+            Self::PhoneUnpaired => "The selected phone is no longer paired",
+            Self::ConsentMissing => {
+                "Select the paired phone again with --phone to allow mobile notifications"
+            }
+            Self::ConsentOutdated => "Select the paired phone again to allow mobile notifications",
+            Self::TopicMissing | Self::TopicUnreadable => {
+                "The selected phone has no readable notification topic"
+            }
+        }
+    }
+}
+
 impl AuthorizedKeys {
     /// `~/.ssh/authorized_keys` under `home`.
     pub fn in_home(home: &Path) -> Self {
@@ -725,25 +752,43 @@ impl AuthorizedKeys {
         generation: uuid::Uuid,
         relay: &url::Url,
     ) -> Result<String, &'static str> {
-        self.check(false)
-            .map_err(|_| "Could not read phone pairings")?;
-        let current = self.read().map_err(|_| "Could not read phone pairings")?;
+        self.notification_topic_for_selection(fingerprint, Some(generation), relay)
+            .map_err(NotificationTopicError::message)
+    }
+
+    /// Diagnose a saved selection, including one made before generations were recorded.
+    pub fn notification_topic_for_selection(
+        &self,
+        fingerprint: &str,
+        generation: Option<uuid::Uuid>,
+        relay: &url::Url,
+    ) -> Result<String, NotificationTopicError> {
+        use NotificationTopicError as Problem;
+
+        self.check(false).map_err(|_| Problem::PairingsUnreadable)?;
+        let current = self.read().map_err(|_| Problem::PairingsUnreadable)?;
         let phone = current
             .lines()
             .filter_map(parse_line)
             .find(|line| {
                 line.restricted() && is_phone_line(line) && line.key.fingerprint() == fingerprint
             })
-            .ok_or("The selected phone is no longer paired")?;
-        const RESELECT: &str = "Select the paired phone again to allow mobile notifications";
-        if phone.phone_comment().1 != Some(generation) {
-            return Err(RESELECT);
-        }
-        let (topic_generation, secret) = self
-            .read_topic(&phone.key)
-            .map_err(|_| "The selected phone has no readable notification topic")?;
-        if topic_generation != generation {
-            return Err(RESELECT);
+            .ok_or(Problem::PhoneUnpaired)?;
+        let consent_problem = if generation.is_none() {
+            Problem::ConsentMissing
+        } else {
+            Problem::ConsentOutdated
+        };
+        let authorized_generation = phone.phone_comment().1.ok_or(consent_problem)?;
+        let (topic_generation, secret) = self.read_topic(&phone.key).map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                Problem::TopicMissing
+            } else {
+                Problem::TopicUnreadable
+            }
+        })?;
+        if generation != Some(authorized_generation) || topic_generation != authorized_generation {
+            return Err(consent_problem);
         }
         // Each relay gets a separate 128-bit topic, so a previous relay
         // never learns the topic used after changing servers.
