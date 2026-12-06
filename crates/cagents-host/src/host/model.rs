@@ -165,6 +165,10 @@ pub(crate) struct DeltaApplied {
 /// cannot establish which allocations belong to the same draft.
 pub(super) enum ChatSourceEdit<'a> {
     FirstSend,
+    RetainedResume {
+        previous: &'a crate::chat::Session,
+        started: &'a crate::chat::Session,
+    },
     Resume(&'a crate::chat::Session),
 }
 
@@ -739,11 +743,24 @@ impl Registry {
         chat_source: Option<ChatSourceEdit<'_>>,
         guard: impl FnOnce(bool, &rusqlite::Connection) -> Result<G, EditError>,
     ) -> Result<DeltaApplied, EditError> {
+        self.apply_chat_source_delta(edit, serving, |seen, sql| {
+            guard(seen, sql).map(|guard| (guard, chat_source))
+        })
+    }
+
+    pub(super) fn apply_chat_source_delta<'edit, G>(
+        &mut self,
+        edit: &ModelEdit,
+        serving: Option<&crate::model::HostSessionProof>,
+        guard: impl FnOnce(
+            bool,
+            &rusqlite::Connection,
+        ) -> Result<(G, Option<ChatSourceEdit<'edit>>), EditError>,
+    ) -> Result<DeltaApplied, EditError> {
         self.commit_delta(
             edit,
             serving,
-            chat_source,
-            |seen, sql| guard(seen, sql).map(|guard| (guard, false)),
+            |seen, sql| guard(seen, sql).map(|(guard, source)| (guard, false, source)),
             true,
         )
     }
@@ -759,7 +776,12 @@ impl Registry {
     where
         E: From<String> + From<EditError>,
     {
-        self.commit_delta(edit, None, None, |_, sql| guard(sql), true)
+        self.commit_delta(
+            edit,
+            None,
+            |_, sql| guard(sql).map(|(guard, cleared)| (guard, cleared, None)),
+            true,
+        )
     }
 
     #[cfg(test)]
@@ -774,12 +796,14 @@ impl Registry {
     /// layout first unless `check_schema` is false: only for a caller that
     /// holds the store alone and checked it once already, since another
     /// process could otherwise have migrated it between edits.
-    fn commit_delta<G, E>(
+    fn commit_delta<'edit, G, E>(
         &mut self,
         edit: &ModelEdit,
         serving: Option<&crate::model::HostSessionProof>,
-        chat_source: Option<ChatSourceEdit<'_>>,
-        guard: impl FnOnce(bool, &rusqlite::Connection) -> Result<(G, bool), E>,
+        guard: impl FnOnce(
+            bool,
+            &rusqlite::Connection,
+        ) -> Result<(G, bool, Option<ChatSourceEdit<'edit>>), E>,
         check_schema: bool,
     ) -> Result<DeltaApplied, E>
     where
@@ -798,7 +822,7 @@ impl Registry {
             }
             _ => false,
         };
-        let (resident_guard, provider_title_cleared) = guard(seen, &transaction)?;
+        let (resident_guard, provider_title_cleared, chat_source) = guard(seen, &transaction)?;
         let mut recorder = views::Recorder::default();
         let mut removed_channels = Vec::new();
         let changed = match edit {

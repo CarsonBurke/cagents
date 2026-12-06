@@ -251,6 +251,10 @@ fn edit_then_guarded<T, G>(
     let edit = edit
         .canonicalized()
         .map_err(|error| ProtocolError::new(ProtocolErrorCode::InvalidRequest, error, false))?;
+    // Classifying a named retained resume may read durable recovery records.
+    // Carry the checked pair into the transaction without repeating that read
+    // while holding the workspace writer or HostState.
+    let retained_resume = retained_resume_update(&edit);
     let writer = writer(host)?;
     // Always acquire this mutex outside HostState. Retain it through
     // publication so concurrent layout requests publish in commit order.
@@ -314,9 +318,9 @@ fn edit_then_guarded<T, G>(
             ..
         }
     ) {
-        apply_delta_guarded(&mut registry, &edit, Some(&serving), None, |seen, sql| {
+        apply_delta_guarded(&mut registry, &edit, Some(&serving), |seen, sql| {
             if seen {
-                return Ok(None);
+                return Ok((None, None));
             }
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
             state.validate_view_removal(&edit)?;
@@ -343,16 +347,36 @@ fn edit_then_guarded<T, G>(
                     return Err(EditError::RemovalConflict);
                 }
             }
-            Ok(Some((state, recovery)))
+            Ok((Some((state, recovery)), None))
+        })?
+    } else if let Some((source, successor)) = retained_resume {
+        apply_delta_guarded(&mut registry, &edit, Some(&serving), |seen, sql| {
+            let extra = guard(seen, sql)?;
+            if seen {
+                return Ok(((extra, None), None));
+            }
+            // The proof identifies our daemon. Only the hosted actor can
+            // establish the exact descriptor it gave the window after start.
+            let state = host.lock().unwrap_or_else(|p| p.into_inner());
+            let source = state
+                .chats
+                .get(&successor.id)
+                .is_some_and(|record| record.current_session() == *successor)
+                .then_some(ChatSourceEdit::RetainedResume {
+                    previous: source,
+                    started: successor,
+                });
+            Ok(((extra, source.is_some().then_some(state)), source))
         })?
     } else {
-        apply_delta_guarded(
-            &mut registry,
-            &edit,
-            Some(&serving),
-            resumed.map(|(_, session)| ChatSourceEdit::Resume(session)),
-            guard,
-        )?
+        apply_delta_guarded(&mut registry, &edit, Some(&serving), |seen, sql| {
+            guard(seen, sql).map(|guard| {
+                (
+                    guard,
+                    resumed.map(|(_, session)| ChatSourceEdit::Resume(session)),
+                )
+            })
+        })?
     };
     if applied.changed {
         let waiting = Instant::now();
@@ -383,6 +407,23 @@ fn edit_then_guarded<T, G>(
     }
     let then = then(&mut registry, &applied)?;
     Ok((applied, then))
+}
+
+fn retained_resume_update(
+    edit: &ModelEdit,
+) -> Option<(&crate::chat::Session, &crate::chat::Session)> {
+    let ModelEdit::ChangeView {
+        change: Change::Update { before, pane },
+        ..
+    } = edit
+    else {
+        return None;
+    };
+    let (CardKind::Chat(source), CardKind::Chat(successor)) = (&before.kind, &pane.kind) else {
+        return None;
+    };
+    (source.id != successor.id && crate::chat::is_retained_resume_commit(source, successor))
+        .then_some((source, successor))
 }
 
 fn apply_title(
@@ -434,28 +475,26 @@ pub(super) fn apply_delta(
     registry: &mut Registry,
     edit: &ModelEdit,
 ) -> Result<DeltaApplied, ProtocolError> {
-    apply_delta_guarded(registry, edit, None, None, |_, _| Ok(()))
+    apply_delta_guarded(registry, edit, None, |_, _| Ok(((), None)))
 }
 
 pub(super) fn apply_first_send_delta(
     registry: &mut Registry,
     edit: &ModelEdit,
 ) -> Result<DeltaApplied, ProtocolError> {
-    apply_delta_guarded(
-        registry,
-        edit,
-        None,
-        Some(ChatSourceEdit::FirstSend),
-        |_, _| Ok(()),
-    )
+    apply_delta_guarded(registry, edit, None, |_, _| {
+        Ok(((), Some(ChatSourceEdit::FirstSend)))
+    })
 }
 
-fn apply_delta_guarded<G>(
+fn apply_delta_guarded<'edit, G>(
     registry: &mut Registry,
     edit: &ModelEdit,
     serving: Option<&HostSessionProof>,
-    chat_source: Option<ChatSourceEdit<'_>>,
-    guard: impl FnOnce(bool, &rusqlite::Connection) -> Result<G, EditError>,
+    guard: impl FnOnce(
+        bool,
+        &rusqlite::Connection,
+    ) -> Result<(G, Option<ChatSourceEdit<'edit>>), EditError>,
 ) -> Result<DeltaApplied, ProtocolError> {
     if let ModelEdit::ChangeView {
         scope,
@@ -497,7 +536,7 @@ fn apply_delta_guarded<G>(
         }
     }
     registry
-        .apply_delta_guarded(edit, serving, chat_source, guard)
+        .apply_chat_source_delta(edit, serving, guard)
         .map_err(|error| {
             match error {
                 EditError::RemovalConflict

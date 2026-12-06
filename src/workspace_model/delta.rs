@@ -63,7 +63,7 @@ pub struct EditEffects {
     )]
     pub project_order: Option<Vec<std::path::PathBuf>>,
     /// The daemon admitted a new allocation of the same conversation on this
-    /// card, during a resume transfer or its first send.
+    /// card, during a resume or its first send.
     #[serde(
         default,
         skip_serializing_if = "crate::terminal_ipc::before_resumed_pane_moves"
@@ -339,27 +339,41 @@ impl Mirror {
                     return None;
                 }
                 let mut view = held(revision)?;
-                view.apply(change).ok()?;
                 if let Some(source) = &effects.chat_transfer_source {
                     let Change::Update { before, pane } = change else {
                         return None;
                     };
-                    if !matches!(&before.kind, crate::model::CardKind::Chat(chat) if chat.id == source.previous)
-                        || !view.panes.iter().any(|held| {
-                            held.id == pane.id
-                                && matches!(&held.kind, crate::model::CardKind::Chat(chat) if chat == &source.current)
-                        })
-                    {
+                    let crate::model::CardKind::Chat(previous) = &before.kind else {
+                        return None;
+                    };
+                    if previous.id != source.previous || !view.panes.iter().any(|held| {
+                        held.id == pane.id && matches!(&held.kind, crate::model::CardKind::Chat(chat) if chat.id == previous.id)
+                    }) {
                         return None;
                     }
-                    // A first send proves only the draft it directly replaced.
-                    view.chat_pane_successions
-                        .retain(|proof| proof.pane != pane.id);
+                    if previous.is_unstarted() {
+                        // A first send proves only the draft it directly replaced.
+                        view.chat_pane_successions
+                            .retain(|proof| proof.pane != pane.id);
+                    }
+                    // Apply custody after the kind changes, which removes all
+                    // proofs for the previous kind. Preserve only ancestors
+                    // whose last proven allocation is this resume's source.
+                    let custody = std::mem::take(&mut view.chat_pane_successions);
+                    view.apply(change).ok()?;
+                    if !view.panes.iter().any(|held| {
+                        held.id == pane.id && matches!(&held.kind, crate::model::CardKind::Chat(chat) if chat == &source.current)
+                    }) {
+                        return None;
+                    }
+                    view.chat_pane_successions = custody;
                     view.record_chat_pane_succession(views::ChatPaneSuccession {
                         pane: pane.id,
                         previous: source.previous,
                         current: source.current.id,
                     });
+                } else {
+                    view.apply(change).ok()?;
                 }
                 view.revision = *after;
                 vec![view]

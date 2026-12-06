@@ -94,6 +94,11 @@ impl Registry {
             return Ok(false);
         }
         *pane = adopted;
+        // The caller has just started and authenticated this continuation.
+        // A full view read must also let peers keep their unsent composer.
+        if stopped.id != started.id {
+            record_succession(&tx, id, stopped.id, started.id, true)?;
+        }
         view.revision = store::next_revision(&tx)?;
         terminal_retention::sync_view_pins(&tx, &view.panes)?;
         store::store(&tx, &view)?;

@@ -847,22 +847,34 @@ pub(super) fn apply_with_chat_source(
                             current,
                         )?;
                         if changed
-                            && matches!(chat_source, Some(ChatSourceEdit::FirstSend))
                             && let (
                                 Some(crate::model::CardKind::Chat(previous)),
                                 Some(crate::model::CardKind::Chat(current)),
                             ) = (previous.as_ref(), current)
-                            && previous.is_unstarted()
-                            && current.is_unstarted()
-                            && previous.id != current.id
                         {
-                            recorder.chat_source_changed(
-                                transaction,
-                                pane.id,
-                                previous.id,
-                                current,
-                                false,
-                            )?;
+                            let resumed = matches!(chat_source,
+                                Some(ChatSourceEdit::RetainedResume { previous: captured, started })
+                                    if previous == captured && current == started)
+                                && super::pane_chat_starts::holds_current_allocation(
+                                    transaction,
+                                    pane.id,
+                                    current.id,
+                                )?
+                                && Registry::predecessors_in(transaction, current.id)?
+                                    .contains(&previous.id);
+                            let first_send = matches!(chat_source, Some(ChatSourceEdit::FirstSend))
+                                && previous.is_unstarted()
+                                && current.is_unstarted()
+                                && previous.id != current.id;
+                            if resumed || first_send {
+                                recorder.chat_source_changed(
+                                    transaction,
+                                    pane.id,
+                                    previous.id,
+                                    current,
+                                    resumed,
+                                )?;
+                            }
                         }
                         changed
                     }
