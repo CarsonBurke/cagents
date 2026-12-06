@@ -4571,22 +4571,10 @@ pub(in crate::app) mod tests {
         use crate::app::tests::{DAEMON_OUTAGE, DAEMON_OUTAGE_ERROR};
 
         removal_callback_test(|| {
-            let (mut app, repository, _, _) = removal_receipt_app();
+            let (mut app, channel, _, _) =
+                super::super::channel_ui::tests::channel_with_a_conversation();
             let project = app.sidebar_model.projects[0].id;
-            let channel = ChannelId::new();
-            Arc::make_mut(&mut app.durable)
-                .channels
-                .push(crate::model::ProjectChannel {
-                    id: channel,
-                    project_id: project,
-                    title: "Investigation".into(),
-                    title_source: Default::default(),
-                    ordinal: 0,
-                    shared: true,
-                    cards: vec![],
-                    focused: None,
-                    checkout: None,
-                });
+            let repository = app.sidebar_model.projects[0].repository.clone();
             app.project_ui
                 .confirmed_local_channels
                 .insert(repository.clone(), BTreeSet::from([channel]));
