@@ -6916,7 +6916,12 @@ pub fn claude_configured_default_mode(recipe: &LaunchRecipe) -> Option<String> {
     }
     let homes = crate::account::home::Homes::installation();
     let system_home = crate::account::Account::system(Provider::Claude).resolved_home();
-    claude_configured_default_mode_in(recipe, homes.as_ref(), system_home.as_deref())
+    let mode = claude_configured_default_mode_in(recipe, homes.as_ref(), system_home.as_deref())?;
+    Some(if draft_permission::forbids_mode(recipe, Provider::Claude, &mode) {
+        "manual".into()
+    } else {
+        mode
+    })
 }
 
 /// The `permissions.defaultMode` a Claude CLI reads itself under `recipe`:

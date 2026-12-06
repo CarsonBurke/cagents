@@ -179,6 +179,48 @@ fn a_remembered_mode_the_provider_does_not_offer_leaves_its_default() {
     assert_eq!(session, before);
 }
 
+#[test]
+fn a_blocked_remembered_mode_leaves_the_selected_accounts_default() {
+    use crate::account::{AccountHome, registry::Registry};
+    use std::fs;
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let fixture = tempfile::tempdir().unwrap();
+    let provider = Provider::Claude;
+    let path = fixture.path().canonicalize().unwrap();
+    let settings = path.join("settings.json");
+    fs::write(
+        &settings,
+        r#"{"permissions":{"defaultMode":"acceptEdits","disableBypassPermissionsMode":"disable"}}"#,
+    )
+    .unwrap();
+    let mut registry = Registry::default();
+    let key = registry
+        .link(provider, uuid::Uuid::new_v4(), path.clone(), None, None, 1)
+        .unwrap();
+    registry.set_default(&Account {
+        provider,
+        home: AccountHome::Linked { key, path },
+    });
+    app.account_ui.set_registry(registry);
+    app.settings
+        .set_chat_permission_mode(provider, "bypassPermissions");
+
+    let blocked = draft_chat_for_provider(&mut app, provider);
+    assert_eq!(draft_mode(&app, blocked), both("acceptEdits"));
+    assert_eq!(
+        app.settings.chat_permission_mode(provider),
+        Some("bypassPermissions")
+    );
+
+    // A fresh draft on the same home can use the preference again once its
+    // policy allows it. The draft already open keeps the mode it started in.
+    fs::write(settings, r#"{"permissions":{"defaultMode":"acceptEdits"}}"#).unwrap();
+    let allowed = draft_chat_for_provider(&mut app, provider);
+    assert_eq!(draft_mode(&app, allowed), both("bypassPermissions"));
+    assert_eq!(draft_mode(&app, blocked), both("acceptEdits"));
+}
+
 /// A draft that already names its mode keeps it: one reopened from what
 /// was saved, or moved off to another provider and given that provider's.
 #[test]

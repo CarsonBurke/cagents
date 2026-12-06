@@ -9374,6 +9374,11 @@ fn start_in_permission_mode(session: &mut chat::Session, mode: Option<&str>) {
     }) else {
         return;
     };
+    if !crate::device::is_remote()
+        && chat::draft_permission::forbids_mode(&session.launch.recipe, provider, mode)
+    {
+        return;
+    }
     let mut recipe = session.launch.recipe.clone();
     set_draft_permission_mode(&mut recipe, provider, mode);
     if matches!(
