@@ -5358,7 +5358,9 @@ impl Runtime {
         let attachments = prompt.attachments;
         if self.has_unsent_words_or_attachments() || self.history.is_browsing() {
             self.history.remember_recoverable(text, attachments);
-            self.note("At the start of the composer, press Up to recall the refused prompt.".into());
+            self.note(
+                "At the start of the composer, press Up to recall the refused prompt.".into(),
+            );
         } else {
             self.prepend_to_draft(&text, attachments);
         }
