@@ -251,6 +251,7 @@ def consume_claude(home, body):
     if body.get("program") != "cedar_ember" or not isinstance(key, str) or not key:
         return 400, {"error": "fixture requires cedar_ember, grant_id and request_id"}, False
     with state_file(home) as state:
+        state["grant_post_count"] = state.get("grant_post_count", 0) + 1
         if key in state["claims"]:
             claim = state["claims"][key]
             if claim["grant_id"] != identifier:
@@ -377,7 +378,12 @@ def server(root):
                 self.response(404, {})
                 return
             with state_file(home, readonly=True) as state:
-                limits = served_usage(state["usage"]["rate_limits"], self.headers.get("User-Agent"))
+                usage = state["usage"]["rate_limits"]
+                if "anytime_grants" in state and self.path.endswith("?cedar_ember=1&skip_spend=1"):
+                    usage = copy.deepcopy(usage)
+                    usage["cedar_ember"]["grants"] = state["anytime_grants"]
+                    usage["cedar_ember"]["at_limit"] = False
+                limits = served_usage(usage, self.headers.get("User-Agent"))
             self.response(200, limits)
 
         def do_POST(self):

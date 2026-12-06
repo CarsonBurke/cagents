@@ -340,35 +340,46 @@ for line in sys.stdin:
     assert_eq!(fresh.status, ConsumeStatus::Unavailable);
     assert_eq!(state(&root, "claude")["consume_count"], 1);
     std::fs::write(&marker, saved_marker).unwrap();
-    let set_fable_scope = |scopes| {
+    let saved = state(&root, "claude");
+    let original_grants = &saved["usage"]["rate_limits"]["cedar_ember"]["grants"];
+    let mut anytime_grant = original_grants
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|grant| grant["id"] == "fable-fixture")
+        .unwrap()
+        .clone();
+    anytime_grant["clears"] = json!(["seven_day"]);
+    let mut wall_grant = anytime_grant.clone();
+    wall_grant["clears"] = json!(["seven_day", "new_allowance"]);
+    let posts = &saved["grant_post_count"];
+    assert_eq!(*posts, 1);
+    for anytime_grants in [json!([]), json!([anytime_grant])] {
         change_state(&root, "claude", |state| {
-            let grant = state["usage"]["rate_limits"]["cedar_ember"]["grants"]
-                .as_array_mut()
-                .unwrap()
-                .iter_mut()
-                .find(|grant| grant["id"] == "fable-fixture")
-                .unwrap();
-            grant["clears"] = scopes;
+            state["usage"]["rate_limits"]["cedar_ember"]["grants"] = json!([wall_grant]);
+            state["anytime_grants"] = anytime_grants;
         });
-    };
-    set_fable_scope(json!(["seven_day_overage_included", "new_allowance"]));
-    for (key, status) in [
-        ("claude-success", ConsumeStatus::Unconfirmed),
-        ("claude-new-unknown-scope", ConsumeStatus::Unavailable),
-    ] {
-        let outcome = consume(
-            claude.clone(),
-            "cedar_ember/fable-fixture".into(),
-            key.into(),
-            claude_identity.clone(),
-            cache.clone(),
-            None,
-        )
-        .await;
-        assert_eq!(outcome.status, status);
-        assert_eq!(state(&root, "claude")["consume_count"], 1);
+        for (key, status) in [
+            ("claude-success", ConsumeStatus::Unconfirmed),
+            ("claude-new-unknown-scope", ConsumeStatus::Unavailable),
+        ] {
+            let outcome = consume(
+                claude.clone(),
+                "cedar_ember/fable-fixture".into(),
+                key.into(),
+                claude_identity.clone(),
+                cache.clone(),
+                None,
+            )
+            .await;
+            assert_eq!(outcome.status, status);
+            assert_eq!(state(&root, "claude")["grant_post_count"], *posts);
+        }
     }
-    set_fable_scope(json!(["seven_day_overage_included"]));
+    change_state(&root, "claude", |state| {
+        state["usage"]["rate_limits"]["cedar_ember"]["grants"] = original_grants.clone();
+        state.as_object_mut().unwrap().remove("anytime_grants");
+    });
     let replay = consume(
         claude.clone(),
         "cedar_ember/fable-fixture".into(),

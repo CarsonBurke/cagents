@@ -125,13 +125,15 @@ impl Client {
     }
 
     pub(super) async fn inventory(&self) -> Result<Vec<super::super::UsageReset>, String> {
+        use super::super::claude::parse_resets;
+
         let grants = self
             .request("GET", "/api/oauth/usage?cedar_ember=1&skip_spend=1", None)
             .await;
         let sessions = self
             .request("GET", "/api/oauth/usage?at_wall=1&skip_spend=1", None)
             .await;
-        let mut body = grants?;
+        let body = grants?;
         let sessions = sessions?;
         if !body.is_object()
             || !sessions.is_object()
@@ -142,25 +144,46 @@ impl Client {
             return Err("Claude reset availability could not be read".into());
         }
         let now = now_ms() / 1000;
+        let mut anytime = parse_resets(&json!({"cedar_ember":body["cedar_ember"]}), now);
+        let mut wall = parse_resets(&json!({"cedar_ember":sessions["cedar_ember"]}), now);
+        // A grant's eligibility depends on the offer context. Its effect
+        // must be understood in both responses before we can spend it.
+        let incomplete: std::collections::BTreeSet<_> = anytime
+            .iter()
+            .chain(&wall)
+            .filter(|reset| reset.scopes.is_empty())
+            .map(|reset| reset.id.clone())
+            .collect();
+        for reset in anytime.iter_mut().chain(&mut wall) {
+            if incomplete.contains(&reset.id) {
+                reset.scopes.clear();
+                reset.usable = false;
+                reset.unused_limit_hold = None;
+                reset.claude_usage = None;
+            }
+        }
         // Claude Code asks at_wall for rejected-limit offers and uses the
         // cedar_ember query for its anytime command. These are separate offer
         // contexts, so an ineligible anytime block cannot veto a usable wall
         // offer. Select the complete block, keeping its grant order/counts.
         let wall_offer = sessions["cedar_ember"]["eligible"].as_bool() == Some(true)
             && sessions["cedar_ember"]["at_limit"].as_bool() == Some(true)
-            && super::super::claude::parse_resets(
-                &json!({"cedar_ember":sessions["cedar_ember"]}),
-                now,
-            )
-            .iter()
-            .any(|reset| reset.is_available(now as i64));
-        if wall_offer || !body["cedar_ember"].is_object() {
-            body["cedar_ember"] = sessions["cedar_ember"].clone();
+            && wall.iter().any(|reset| reset.is_available(now as i64));
+        let (mut selected, other) = if wall_offer || !body["cedar_ember"].is_object() {
+            (wall, anytime)
+        } else {
+            (anytime, wall)
+        };
+        for reset in other {
+            if reset.scopes.is_empty() && !selected.iter().any(|chosen| chosen.id == reset.id) {
+                selected.push(reset);
+            }
         }
-        if sessions.get("juniper_tide").is_some() {
-            body["juniper_tide"] = sessions["juniper_tide"].clone();
-        }
-        Ok(super::super::claude::parse_resets(&body, now_ms() / 1000))
+        let session = sessions
+            .get("juniper_tide")
+            .unwrap_or(&body["juniper_tide"]);
+        selected.extend(parse_resets(&json!({"juniper_tide":session}), now));
+        Ok(selected)
     }
 
     /// Verify the frozen bearer rather than trusting separate CLI metadata.
@@ -850,6 +873,41 @@ mod offer_context_tests {
             [super::super::super::ResetScope::AccountWeekly]
         );
         assert!(resets[0].is_available((now_ms() / 1000) as i64));
+    }
+
+    #[tokio::test]
+    async fn either_offer_can_show_that_a_grants_scope_is_incomplete() {
+        let mut wall = offer("shared", true, true, "seven_day");
+        wall["cedar_ember"]["grants"][0]["clears"] = json!(["seven_day", "new_allowance"]);
+        let mut anytime = offer("shared", true, false, "seven_day");
+        let unrelated = offer("other", true, false, "five_hour");
+        anytime["cedar_ember"]["grants"]
+            .as_array_mut()
+            .unwrap()
+            .push(unrelated["cedar_ember"]["grants"][0].clone());
+
+        for (anytime, expected_usable) in [
+            (json!({"cedar_ember": {"grants": []}}), &[][..]),
+            (anytime, &["cedar_ember/other"][..]),
+        ] {
+            let (client, worker) = server(vec![anytime, wall.clone()]);
+            let resets = client.inventory().await.unwrap();
+            worker.join().unwrap();
+            let grant = resets
+                .iter()
+                .find(|reset| reset.id == "cedar_ember/shared")
+                .unwrap();
+            assert_eq!(grant.available_count, 2);
+            assert!(grant.scopes.is_empty());
+            assert!(!grant.usable);
+            let now = (now_ms() / 1000) as i64;
+            let usable: Vec<_> = resets
+                .iter()
+                .filter(|reset| reset.is_available(now))
+                .map(|reset| reset.id.as_str())
+                .collect();
+            assert_eq!(usable, expected_usable);
+        }
     }
     fn profile() -> Value {
         json!({"account":{"email":"fixture@example.test"},
