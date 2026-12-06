@@ -68,10 +68,12 @@ fun AttentionScreen(
     onSettings: () -> Unit,
 ) {
     val inbox by vm.inbox.collectAsStateWithLifecycle()
-    // Showing, the news in it is seen, and so is news that arrives while it shows.
-    LaunchedEffect(inbox) { vm.attentionSeen(inbox) }
     val now = rememberNow()
     DestinationScaffold("Attention", vm, snackbar, onSettings) { remote, padding ->
+        // Showing, the news in it is seen, and so is news that arrives while
+        // it shows; not before the computer has said what there is, which
+        // would forget what was seen.
+        LaunchedEffect(inbox, remote.loaded) { if (remote.loaded) vm.attentionSeen(inbox) }
         val channels = remember(remote.projects) {
             remote.projects.orEmpty().flatMap { project -> project.channels.map { it.id to it.title } }.toMap()
         }

@@ -89,7 +89,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** The person is looking at [inbox] in Attention: its news is seen. */
     fun attentionSeen(inbox: AttentionInbox) {
         // Only what shows now, so the set doesn't grow with cleared notices.
-        seenNotices.set(inbox.news)
+        // Nothing showing keeps the set: the notices may not have arrived yet,
+        // and an ID once cleared doesn't come back.
+        if (inbox.news.isNotEmpty()) seenNotices.set(inbox.news)
     }
 
     /** Clears every notice of [entries] that can be cleared, as each card's Clear would. */

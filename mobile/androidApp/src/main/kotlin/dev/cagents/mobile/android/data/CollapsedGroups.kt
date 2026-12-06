@@ -12,27 +12,33 @@ open class ComputerSet(
     private val prefix: String,
     private val computer: () -> String,
 ) {
-    private val _values = MutableStateFlow(read())
-    val values: StateFlow<Set<String>> = _values.asStateFlow()
-
     // The computer's identity joins its parts with NULs, which the
     // preferences' XML can't hold.
-    private fun key() = prefix + MessageDigest.getInstance("SHA-256")
+    private fun keyNow() = prefix + MessageDigest.getInstance("SHA-256")
         .digest(computer().toByteArray())
         .joinToString("") { "%02x".format(it) }
         .take(32)
 
-    private fun read(): Set<String> = prefs.getStringSet(key(), emptySet()).orEmpty().toSet()
+    // The key of the computer whose set [values] holds, until [reload], so
+    // a write between a switch and its reload can't land on the other one.
+    private var key = keyNow()
+    private val _values = MutableStateFlow(read())
+    val values: StateFlow<Set<String>> = _values.asStateFlow()
+
+    private fun read(): Set<String> = prefs.getStringSet(key, emptySet()).orEmpty().toSet()
 
     /** Reads the current computer's set again, as after switching computers. */
+    @Synchronized
     fun reload() {
+        key = keyNow()
         _values.value = read()
     }
 
+    @Synchronized
     fun set(next: Set<String>) {
         if (next == _values.value) return
         _values.value = next
-        prefs.edit().putStringSet(key(), next).apply()
+        prefs.edit().putStringSet(key, next).apply()
     }
 }
 
