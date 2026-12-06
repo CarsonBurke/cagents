@@ -86,8 +86,8 @@ impl Cagents {
     /// Where `card` works: its branch and project, as Projects lists them,
     /// else its folder, with the full path, home as `~`, which its quick
     /// actions name in their tooltips.
-    pub(super) fn pane_place(&self, card: &CardState) -> Place {
-        let Some(directory) = super::worktree_ui::card_directory(card) else {
+    pub(super) fn pane_place(&self, card: CardId) -> Place {
+        let Some(directory) = self.quick_action_directory(card) else {
             return Place {
                 label: "No folder".to_owned(),
                 path: String::new(),
@@ -213,7 +213,7 @@ mod tests {
             unreachable!("the test app's pane is a terminal")
         };
         session.launch.working_directory = directory.into();
-        app.pane_place(app.card_state(terminal).unwrap()).label
+        app.pane_place(terminal).label
     }
 
     #[test]

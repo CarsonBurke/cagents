@@ -68,7 +68,7 @@ impl Cagents {
     /// The same actions show in every state; one that cannot run now is
     /// disabled, with the reason in its tooltip, so the row never moves.
     pub(super) fn inspector_toolbar_actions(&self, card: CardId) -> Vec<Element<'_, Message>> {
-        let place = self.card_state(card).map(|state| self.pane_place(state));
+        let place = self.pane_place(card);
         let modal = self.modal_is_open();
         self.inspector_toolbar_entries(card, crate::device::is_remote())
             .into_iter()
@@ -79,7 +79,7 @@ impl Cagents {
                 } else if entry.editors.len() > 1 {
                     tip = tip.note("Right-click for other editors.");
                 }
-                if let Some(place) = place.as_ref().filter(|place| !place.path.is_empty()) {
+                if !place.path.is_empty() {
                     tip = tip.note(place.label.clone()).note(place.path.clone());
                 }
                 // Toolbar controls, the size of the toggle that ends the row.
@@ -118,13 +118,24 @@ impl Cagents {
             .collect()
     }
 
+    /// The folder `card`'s quick actions act in: the pane's own, or, for a
+    /// browser, which names none, the worktree its inspector shows.
+    pub(super) fn quick_action_directory(&self, card: CardId) -> Option<&Path> {
+        let state = self.card_state(card)?;
+        match &state.kind {
+            CardKind::Browser(_) => self
+                .sidebar_state
+                .active_worktree()
+                .map(|key| key.canonical_path.as_path()),
+            _ => super::worktree_ui::card_directory(state),
+        }
+    }
+
     /// What each of `card`'s quick actions is and whether it can run, in
     /// the toolbar's order. `remote` is whether this is a device window,
     /// whose folders are on the device.
     pub(super) fn inspector_toolbar_entries(&self, card: CardId, remote: bool) -> Vec<Entry> {
-        let directory = self
-            .card_state(card)
-            .and_then(super::worktree_ui::card_directory);
+        let directory = self.quick_action_directory(card);
         let folder = |action: Action| directory.map(|_| action).ok_or(Cow::Borrowed(NO_FOLDER));
         ORDER
             .into_iter()
@@ -199,11 +210,7 @@ impl Cagents {
             | Action::ShowFolder(card) => *card,
         };
         // Where the pane works now, which may have changed since it drew.
-        let Some(directory) = self
-            .card_state(card)
-            .and_then(super::worktree_ui::card_directory)
-            .map(Path::to_path_buf)
-        else {
+        let Some(directory) = self.quick_action_directory(card).map(Path::to_path_buf) else {
             return Task::none();
         };
         match action {
@@ -316,5 +323,40 @@ mod tests {
         let entries = app.inspector_toolbar_entries(gone, false);
         assert_eq!(kinds(&entries), ORDER);
         assert_eq!(reasons(&entries), vec![Some(NO_FOLDER.to_owned()); 3]);
+    }
+
+    /// A browser names no folder of its own; its actions act in the
+    /// worktree its inspector shows, and only while it shows one.
+    #[test]
+    fn a_browsers_toolbar_acts_in_the_worktree_its_inspector_shows() {
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().unwrap();
+        let url = Url::parse("https://example.test/").unwrap();
+        app.card_state_mut(card).unwrap().kind = CardKind::Browser(crate::model::BrowserSession {
+            id: crate::model::BrowserId::new(),
+            current_url: url.clone(),
+            history: vec![url],
+            history_index: 0,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            fidelity: crate::model::BrowserRestoreFidelity::HistoryAndScroll,
+        });
+        app.sidebar_state = sidebar::SidebarState::default();
+        assert_eq!(app.quick_action_directory(card), None);
+        let entries = app.inspector_toolbar_entries(card, true);
+        assert_eq!(reasons(&entries)[0], Some(NO_FOLDER.to_owned()));
+
+        app.sidebar_model = sidebar::test_support::panel_model();
+        app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
+        let bound = app
+            .sidebar_state
+            .active_worktree()
+            .unwrap()
+            .canonical_path
+            .clone();
+        assert_eq!(app.quick_action_directory(card), Some(bound.as_path()));
+        let entries = app.inspector_toolbar_entries(card, true);
+        assert!(matches!(entries[0].press, Ok(Action::NewTerminal(id)) if id == card));
+        assert!(matches!(entries[2].press, Ok(Action::ShowFolder(id)) if id == card));
     }
 }
