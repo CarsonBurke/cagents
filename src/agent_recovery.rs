@@ -1014,8 +1014,40 @@ fn claude_process_identity(
     launch: &LaunchRecipe,
     start: u64,
 ) -> Option<SessionIdentity> {
-    // Claude refuses a relative configuration directory, so one never holds
-    // this process's record.
+    let record = read_claude_process_record(session_root, pid, start)?;
+    Some(record.identity(session_root, launch))
+}
+
+#[cfg(feature = "host")]
+struct ClaudeProcessRecord {
+    id: Option<String>,
+    interactive: bool,
+}
+
+#[cfg(feature = "host")]
+impl ClaudeProcessRecord {
+    fn identity(self, session_root: &Path, launch: &LaunchRecipe) -> SessionIdentity {
+        let session = (|| {
+            if !self.interactive {
+                return None;
+            }
+            let id = self.id?;
+            let cwd = fs::canonicalize(&launch.working_directory).ok()?;
+            crate::agent::claude_transcript(session_root, &cwd, &id)
+                .ok()
+                .filter(|transcript| transcript.is_file())
+                .map(|_| SessionIdentity::Exact(id))
+        })();
+        session.unwrap_or(SessionIdentity::Ambiguous)
+    }
+}
+
+#[cfg(feature = "host")]
+fn read_claude_process_record(
+    session_root: &Path,
+    pid: i32,
+    start: u64,
+) -> Option<ClaudeProcessRecord> {
     if !session_root.is_absolute() {
         return None;
     }
@@ -1027,18 +1059,13 @@ fn claude_process_identity(
     if record["pid"].as_i64() != Some(i64::from(pid)) || started != Some(start) {
         return None;
     }
-    let identity = (|| {
-        if record["kind"] != "interactive" || !record["parkedJobId"].is_null() {
-            return None;
-        }
-        let id = record["sessionId"].as_str().filter(|id| exact_id(id))?;
-        let cwd = fs::canonicalize(&launch.working_directory).ok()?;
-        crate::agent::claude_transcript(session_root, &cwd, id)
-            .ok()
-            .filter(|transcript| transcript.is_file())
-            .map(|_| SessionIdentity::Exact(id.to_owned()))
-    })();
-    Some(identity.unwrap_or(SessionIdentity::Ambiguous))
+    Some(ClaudeProcessRecord {
+        id: record["sessionId"]
+            .as_str()
+            .filter(|id| exact_id(id))
+            .map(str::to_owned),
+        interactive: record["kind"] == "interactive" && record["parkedJobId"].is_null(),
+    })
 }
 
 #[cfg(all(feature = "host", any(target_os = "linux", test)))]

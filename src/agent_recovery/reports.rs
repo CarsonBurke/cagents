@@ -1,7 +1,7 @@
 //! Conversation lifecycle evidence sent by a provider hook in a managed account.
 use super::{
-    AgentProcessIdentity, ForegroundRequest, ProcessView, SessionIdentity, claude_process_identity,
-    claude_process_record, exact_id, read_process_launch,
+    AgentProcessIdentity, ForegroundRequest, ProcessView, SessionIdentity, claude_process_record,
+    exact_id, read_claude_process_record, read_process_launch,
 };
 use crate::{account::home::Homes, agent::Provider, model::LaunchRecipe};
 use serde::{Deserialize, Serialize};
@@ -30,6 +30,7 @@ pub struct Report {
     provider: Provider,
     account: PathBuf,
     sent_at: SystemTime,
+    receipt_session: Option<String>,
     hook: Hook,
 }
 
@@ -84,7 +85,9 @@ impl Report {
 
     /// A late end notification belongs only to the conversation it ended.
     pub fn supersedes(&self, previous: &Self) -> bool {
-        (self.account != previous.account || self.hook != previous.hook)
+        (self.account != previous.account
+            || self.hook != previous.hook
+            || self.receipt_session != previous.receipt_session)
             && (self.hook.hook_event_name != "SessionEnd"
                 || self.hook.session_id == previous.hook.session_id)
     }
@@ -103,54 +106,54 @@ impl Report {
         {
             return None;
         }
-        if self.hook.source.as_deref() == Some("fork") {
-            // A background fork can run this hook without switching the TUI.
-            return None;
-        }
         let id = &self.hook.session_id;
         let directory = self.account.join(provider.session_directory());
         let ended = self.hook.hook_event_name == "SessionEnd";
-        let saved = !ended
-            && self.hook.transcript_path.as_ref().is_some_and(|path| {
-                path.is_absolute()
-                    && path.canonicalize().is_ok_and(|path| {
-                        path.starts_with(&directory)
-                            && provider.session_file_id(&path).as_ref() == Some(id)
-                            && path.is_file()
-                    })
-            });
+        // Claude can run fork hooks for an in-place branch or a background copy.
+        let forked = self.hook.source.as_deref() == Some("fork");
+        let mut session = ReportedSession {
+            id: id.clone(),
+            saved: !ended
+                && !forked
+                && self.hook.transcript_path.as_ref().is_some_and(|path| {
+                    path.is_absolute()
+                        && path.canonicalize().is_ok_and(|path| {
+                            path.starts_with(&directory)
+                                && provider.session_file_id(&path).as_ref() == Some(id)
+                                && path.is_file()
+                        })
+                }),
+        };
         let receipt = claude_process_record(&self.account, process.pid);
-        // A running CLI can disable its hooks, or a report can be lost.
-        // Only consider a provider receipt that could know something newer.
         let receipt_changed = ended
+            || forked
+            || !session.saved
             || fs::metadata(receipt)
                 .and_then(|metadata| metadata.modified())
                 .is_ok_and(|modified| modified > self.sent_at);
-        if provider == Provider::Claude
-            && receipt_changed
-            && let Some(receipt) =
-                claude_process_identity(&self.account, process.pid, launch, process.start)
+        if receipt_changed
+            && let Some(record) =
+                read_claude_process_record(&self.account, process.pid, process.start)
         {
-            match receipt {
-                SessionIdentity::Exact(current) if &current != id => {
-                    return Some(ReportedSession {
-                        id: current,
-                        saved: true,
-                    });
-                }
-                SessionIdentity::Ambiguous => {
-                    return Some(ReportedSession {
-                        id: id.clone(),
-                        saved: false,
-                    });
-                }
-                _ => {}
+            let matches_report = record.id.as_ref() == Some(id);
+            // Status and title changes can rewrite the old ID. Only a change
+            // from the identity at hook time can identify a later switch.
+            let advanced = record.id.is_some()
+                && record.id != self.receipt_session
+                && (self.receipt_session.is_some() || ended);
+            if !record.interactive
+                || (!matches_report && (advanced || self.receipt_session.is_none()))
+            {
+                session.saved = false;
+            }
+            if (advanced || (matches_report && !forked))
+                && !(ended && matches_report)
+                && let SessionIdentity::Exact(id) = record.identity(&self.account, launch)
+            {
+                return Some(ReportedSession { id, saved: true });
             }
         }
-        Some(ReportedSession {
-            id: id.clone(),
-            saved,
-        })
+        Some(session)
     }
 }
 
@@ -180,21 +183,24 @@ pub fn install(homes: &Homes, provider: Provider, home: &Path) -> io::Result<()>
     let Some(root) = managed_root(homes, provider, home) else {
         return Ok(());
     };
-    install_at(provider, &root, name)
+    install_at(provider, &root, name, false)
 }
 
 pub(crate) fn install_in_new_home(provider: Provider, root: &Path) -> io::Result<()> {
     if let Some(name) = configuration(provider) {
-        install_at(provider, root, name)?;
+        install_at(provider, root, name, true)?;
     }
     Ok(())
 }
 
-fn install_at(provider: Provider, root: &Path, name: &str) -> io::Result<()> {
+fn install_at(provider: Provider, root: &Path, name: &str, new_home: bool) -> io::Result<()> {
     let directory = crate::fs_safety::Root::open(root)?;
     let relative = Path::new(name);
     let original = match crate::fs_safety::open_beneath(&directory, relative) {
-        Ok(file) => Some(read_config(file)?),
+        Ok(file) if new_home => Some(read_config(file)?),
+        // Claude or the user can save established settings independently
+        // of cagents' account lease. Leave that file to its owner.
+        Ok(_) => return Ok(()),
         Err(error) if error.is_not_found() => None,
         Err(error) => return Err(io::Error::other(error)),
     };
@@ -340,6 +346,8 @@ fn send_hook(provider: Provider) -> Option<()> {
                 return None;
             }
             let account = provider.session_root(&launch.exact?)?.canonicalize().ok()?;
+            let receipt_session = read_claude_process_record(&account, pid, launch.start)
+                .and_then(|record| record.id);
             let report = Report {
                 token,
                 pid,
@@ -347,6 +355,7 @@ fn send_hook(provider: Provider) -> Option<()> {
                 provider,
                 account,
                 sent_at,
+                receipt_session,
                 hook,
             };
             let bytes = serde_json::to_vec(&report).ok()?;
@@ -409,6 +418,7 @@ mod tests {
                 "provider": Provider::Claude,
                 "account": account.canonicalize().unwrap(),
                 "sent_at": sent_at,
+                "receipt_session": OLD,
                 "hook": {
                     "hook_event_name": name,
                     "source": source,
@@ -468,26 +478,74 @@ mod tests {
             Some(NEW)
         );
 
-        // Claude can reload settings and stop delivering hooks. Its later
-        // receipt proves the saved report belongs to a past conversation.
         let record = claude_process_record(&account, process.pid);
         fs::create_dir_all(record.parent().unwrap()).unwrap();
-        fs::write(
-            &record,
-            serde_json::json!({
-                "pid": process.pid,
-                "procStart": process.start.to_string(),
-                "kind": "interactive",
-                "sessionId": OLD,
-            })
-            .to_string(),
-        )
-        .unwrap();
-        File::open(record)
-            .unwrap()
-            .set_modified(sent_at + std::time::Duration::from_secs(1))
+        let write_receipt = |id| {
+            fs::write(
+                &record,
+                serde_json::json!({
+                    "pid": process.pid,
+                    "procStart": process.start.to_string(),
+                    "kind": "interactive",
+                    "sessionId": id,
+                })
+                .to_string(),
+            )
             .unwrap();
+            File::open(&record)
+                .unwrap()
+                .set_modified(sent_at + std::time::Duration::from_secs(1))
+                .unwrap();
+        };
+        // A status-only rewrite of the previously seen ID cannot invalidate
+        // a hook report. A changed ID, even without a saved file, can.
+        write_receipt(OLD);
+        assert_eq!(
+            Provider::Claude.resume_id(&observe(Some(session())).unwrap().arguments),
+            Some(NEW)
+        );
+        write_receipt("a1b2c3d4-3333-4111-8111-123456789abc");
         assert_eq!(observe(Some(session())), None);
+
+        // Forking can be a background copy. Without a changed provider
+        // receipt, the fork payload cannot authorize a resume.
+        write_receipt(OLD);
+        let fork = Report::decode(&event("SessionStart", "fork", NEW, token), token).unwrap();
+        let unconfirmed = fork
+            .session(&homes, process, Provider::Claude, &launch)
+            .unwrap();
+        assert_eq!(observe(Some(unconfirmed)), None);
+
+        // Some hook payloads omit their path. A matching receipt can still
+        // confirm the saved transcript through the existing provider lookup.
+        let project: String = launch
+            .working_directory
+            .canonicalize()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .chars()
+            .map(|character| {
+                if character.is_ascii_alphanumeric() {
+                    character
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let project = account.join("projects").join(project);
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join(format!("{NEW}.jsonl")), "{}\n").unwrap();
+        write_receipt(NEW);
+        let mut without_path = report.clone();
+        without_path.hook.transcript_path = None;
+        let matched = without_path
+            .session(&homes, process, Provider::Claude, &launch)
+            .unwrap();
+        assert_eq!(
+            Provider::Claude.resume_id(&observe(Some(matched)).unwrap().arguments),
+            Some(NEW)
+        );
     }
 
     #[test]
@@ -498,6 +556,8 @@ mod tests {
         let original = r#"{"theme":"dark","hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"local-hook"}]}]}}"#;
         fs::write(&settings, original).unwrap();
         install(&homes, Provider::Claude, &account).unwrap();
+        assert_eq!(fs::read_to_string(&settings).unwrap(), original);
+        install_in_new_home(Provider::Claude, &account).unwrap();
         let installed = fs::read(&settings).unwrap();
         install(&homes, Provider::Claude, &account).unwrap();
         assert_eq!(fs::read(&settings).unwrap(), installed);
