@@ -34,6 +34,7 @@ fn execute_on(
         NotifyCommand::Status => Ok(status(
             "mobile.notify.status",
             &Settings::load(path).map_err(error)?,
+            &keys,
         )),
         NotifyCommand::Set {
             enabled,
@@ -92,15 +93,12 @@ fn execute_on(
                     settings.phone = Some(selected.key.fingerprint());
                 }
                 if settings.enabled {
-                    let (fingerprint, generation) = settings.selected_phone()?;
-                    keys()
-                        .map_err(|_| "Could not find your phone pairings")?
-                        .notification_topic(fingerprint, generation, &settings.server)?;
+                    paired_topic(settings, &keys).map_err(|error| error.message)?;
                 }
                 Ok(())
             })
             .map_err(error)?;
-            Ok(status("mobile.notify.set", &settings))
+            Ok(status("mobile.notify.set", &settings, &keys))
         }
         NotifyCommand::Subscribe => {
             if json || !io::stdout().is_terminal() {
@@ -109,10 +107,7 @@ fn execute_on(
                 ));
             }
             let settings = Settings::load(path).map_err(error)?;
-            let (phone, generation) = settings.selected_phone().map_err(error)?;
-            let topic = keys()?
-                .notification_topic(phone, generation, &settings.server)
-                .map_err(error)?;
+            let topic = paired_topic(&settings, &keys)?;
             Ok(CommandOutput {
                 command: "mobile.notify.subscribe",
                 data: json!({}),
@@ -139,12 +134,47 @@ fn execute_on(
     }
 }
 
-fn status(command: &'static str, settings: &Settings) -> CommandOutput {
+fn paired_topic(
+    settings: &Settings,
+    keys: &impl Fn() -> Result<AuthorizedKeys, AppError>,
+) -> Result<String, AppError> {
+    let (phone, generation) = settings.selected_phone().map_err(error)?;
+    keys()?
+        .notification_topic(phone, generation, &settings.server)
+        .map_err(error)
+}
+
+fn status(
+    command: &'static str,
+    settings: &Settings,
+    keys: &impl Fn() -> Result<AuthorizedKeys, AppError>,
+) -> CommandOutput {
     let enabled = if settings.enabled { "on" } else { "off" };
     let detail = match settings.detail {
         Detail::Generic => "generic",
         Detail::Titles => "titles",
     };
+    let phone_selected = settings.phone.is_some();
+    let phone_problem = if phone_selected {
+        paired_topic(settings, keys)
+            .err()
+            .map(|error| error.message)
+    } else {
+        None
+    };
+    let phone_ready = phone_selected && phone_problem.is_none();
+    let mut human = format!(
+        "Mobile notifications  {enabled}\nServer                {}\nDetail                {detail}\nSuccessful runs       {}\nPhone selected        {}",
+        settings.server,
+        if settings.finished { "on" } else { "off" },
+        if phone_selected { "yes" } else { "no" },
+    );
+    if let Some(problem) = &phone_problem {
+        human.push_str(&format!("\nPhone setup           {problem}"));
+        human.push_str("\nAfter a pairing change, run cagents mobile notify set --phone PHONE and subscribe again.");
+    } else if phone_ready {
+        human.push_str("\nPhone setup           ready");
+    }
     CommandOutput {
         command,
         data: json!({
@@ -152,18 +182,11 @@ fn status(command: &'static str, settings: &Settings) -> CommandOutput {
             "server": settings.server,
             "detail": detail,
             "finished": settings.finished,
-            "phone_selected": settings.phone.is_some(),
+            "phone_selected": phone_selected,
+            "phone_ready": phone_ready,
+            "phone_problem": phone_problem,
         }),
-        human: format!(
-            "Mobile notifications  {enabled}\nServer                {}\nDetail                {detail}\nSuccessful runs       {}\nPhone selected        {}",
-            settings.server,
-            if settings.finished { "on" } else { "off" },
-            if settings.phone.is_some() {
-                "yes"
-            } else {
-                "no"
-            },
-        ),
+        human,
     }
 }
 
@@ -204,6 +227,8 @@ mod tests {
         let status = cli(&["status"]).unwrap();
         assert_eq!(status.data["enabled"], false);
         assert_eq!(status.data["detail"], "generic");
+        assert_eq!(status.data["phone_ready"], false);
+        assert!(status.data["phone_problem"].is_null());
         assert!(!path.exists());
         assert!(cli(&["test"]).is_err());
         assert!(cli(&["set", "--enabled", "true"]).is_err());
@@ -234,6 +259,9 @@ mod tests {
         assert_eq!(selected.data["enabled"], true);
         assert_eq!(selected.data["detail"], "titles");
         assert_eq!(selected.data["phone_selected"], true);
+        let status = cli(&["status"]).unwrap();
+        assert_eq!(status.data["phone_ready"], true);
+        assert!(status.data["phone_problem"].is_null());
         let saved = std::fs::read(&path).unwrap();
         let excessive_server = format!("https://{}.org", "x".repeat(5000));
         assert!(cli(&["set", "--server", &excessive_server]).is_err());
@@ -241,6 +269,8 @@ mod tests {
         for secret in [topic.as_str(), phone] {
             assert!(!selected.human.contains(secret));
             assert!(!selected.data.to_string().contains(secret));
+            assert!(!status.human.contains(secret));
+            assert!(!status.data.to_string().contains(secret));
             assert!(!std::fs::read_to_string(&path).unwrap().contains(&topic));
         }
         assert!(cli(&["subscribe"]).is_err()); // --json never emits the subscription secret
@@ -270,10 +300,64 @@ mod tests {
         })
         .unwrap();
         let saved = std::fs::read(&path).unwrap();
+        let status = cli(&["status"], &path, &keys).unwrap();
+        assert_eq!(status.data["enabled"], true);
+        assert_eq!(status.data["phone_selected"], true);
+        assert_eq!(status.data["phone_ready"], false);
+        assert!(
+            status.data["phone_problem"]
+                .as_str()
+                .unwrap()
+                .contains("--phone")
+        );
         assert!(cli(&["set", "--enabled", "true"], &path, &keys).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), saved);
         cli(&["set", "--phone", "Fixture phone"], &path, &keys).unwrap();
         assert!(Settings::load(&path).unwrap().selected_phone().is_ok());
+    }
+
+    #[test]
+    fn status_reports_a_same_key_repairing_until_the_phone_is_selected_again() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("mobile-notify.json");
+        let keys = AuthorizedKeys::in_home(root.path());
+        let key = PublicKey::ed25519(&[3; 32]);
+        keys.add_phone(
+            &key,
+            "Fixture phone",
+            "/fixture/cagents daemon bridge --mobile",
+        )
+        .unwrap();
+        let unmarked = keys.read().unwrap();
+        let cli = |args: &[&str]| cli(args, &path, &keys);
+        cli(&["set", "--phone", "Fixture phone", "--enabled", "true"]).unwrap();
+        let saved = std::fs::read(&path).unwrap();
+
+        // Replacing the authorization in an older version leaves relay settings alone.
+        std::fs::write(keys.path(), &unmarked).unwrap();
+        let status = cli(&["status"]).unwrap();
+        assert_eq!(status.data["enabled"], true);
+        assert_eq!(status.data["phone_selected"], true);
+        assert_eq!(status.data["phone_ready"], false);
+        assert!(
+            status.data["phone_problem"]
+                .as_str()
+                .unwrap()
+                .contains("again")
+        );
+        assert!(
+            status
+                .human
+                .contains("cagents mobile notify set --phone PHONE")
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        assert_eq!(keys.read().unwrap(), unmarked);
+
+        cli(&["set", "--phone", "Fixture phone"]).unwrap();
+        let status = cli(&["status"]).unwrap();
+        assert_eq!(status.data["enabled"], true);
+        assert_eq!(status.data["phone_ready"], true);
+        assert!(status.data["phone_problem"].is_null());
     }
 
     #[test]
