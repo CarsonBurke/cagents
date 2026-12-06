@@ -350,7 +350,18 @@ fn update_in(
     per_caller: Option<usize>,
     total: Option<usize>,
 ) -> Result<Limits, UpdateError> {
-    use crate::{fs_safety, instance, secure_file};
+    update_with_lock(directory, per_caller, total, |lock| {
+        crate::instance::owned_file_lock(lock, libc::LOCK_EX)
+    })
+}
+
+fn update_with_lock(
+    directory: &Path,
+    per_caller: Option<usize>,
+    total: Option<usize>,
+    acquire: impl FnOnce(std::fs::File) -> io::Result<crate::instance::OwnedLock>,
+) -> Result<Limits, UpdateError> {
+    use crate::{fs_safety, secure_file};
 
     if per_caller.is_none() && total.is_none() {
         return load_from(directory).map_err(UpdateError::Read);
@@ -368,7 +379,7 @@ fn update_in(
     secure_file::validate_private_open_file(&directory.join(LOCK_NAME), &lock)
         .map_err(UpdateError::Write)?;
     // The lock lives next to the file so it survives the atomic replacement.
-    let _lock = instance::owned_file_lock(lock, libc::LOCK_EX).map_err(UpdateError::Write)?;
+    let _lock = acquire(lock).map_err(UpdateError::Write)?;
     let limits = match replacement {
         Some(limits) => limits,
         None => {
@@ -637,26 +648,42 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_partial_limit_changes_preserve_both_values() {
+    fn a_waiting_partial_update_uses_the_limits_written_under_the_lock() {
+        use crate::{fs_safety::Root, instance};
+
         let temp = tempfile::tempdir().unwrap();
         let directory = temp.path();
-        let start = std::sync::Barrier::new(2);
-        std::thread::scope(|scope| {
-            let caller = scope.spawn(|| {
-                start.wait();
-                update_in(directory, Some(12), None).unwrap();
-            });
-            start.wait();
-            update_in(directory, None, Some(64)).unwrap();
-            caller.join().unwrap();
-        });
+        let initial = Limits::default();
+        save_to(directory, initial).unwrap();
+        let root = Root::open(directory).unwrap();
+        let first_writer = instance::owned_lock(&directory.join(LOCK_NAME), libc::LOCK_EX).unwrap();
+        let first_edit = Limits {
+            per_caller: 12,
+            ..initial
+        };
+
+        let updated = update_with_lock(directory, None, Some(64), |lock| {
+            // Use the second writer's descriptor to prove it found the first
+            // writer. Publish at this point so a read before acquisition sees
+            // the old version even if the entire test runs on one thread.
+            assert!(matches!(
+                lock.try_lock(),
+                Err(std::fs::TryLockError::WouldBlock)
+            ));
+            save_in(&root, first_edit).unwrap();
+            drop(first_writer);
+            instance::owned_file_lock(lock, libc::LOCK_EX)
+        })
+        .unwrap();
+
         assert_eq!(
-            load_from(directory).unwrap(),
+            updated,
             Limits {
-                per_caller: 12,
                 total: 64,
+                ..first_edit
             }
         );
+        assert_eq!(load_from(directory).unwrap(), updated);
     }
 
     #[test]
