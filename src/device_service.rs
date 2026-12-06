@@ -3241,6 +3241,38 @@ pub fn request(operation: Operation) -> Result<Reply, String> {
     )
 }
 
+/// Whether a failed file save could still have published.
+#[cfg(feature = "ui")]
+#[derive(Debug, Clone)]
+pub struct FileSaveFailure {
+    pub message: String,
+    pub outcome_unknown: bool,
+}
+
+/// Sends an editor Write to the selected device. The daemon reports an error
+/// only before publication. Failure to receive its answer is ambiguous.
+#[cfg(feature = "ui")]
+pub fn request_editor_save(operation: Operation) -> Result<Reply, FileSaveFailure> {
+    let mut client = connect_described(
+        crate::agent_execution::Authority::from_environment(),
+        crate::control::daemon_autostart_disabled(),
+        || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
+        ready_client,
+        reader_message,
+    )
+    .map_err(|message| FileSaveFailure {
+        message,
+        outcome_unknown: false,
+    })?;
+    client.device_operation(operation).map_err(|error| {
+        let outcome_unknown = !matches!(error, crate::control::ControlError::Remote { .. });
+        FileSaveFailure {
+            message: reader_message(error),
+            outcome_unknown,
+        }
+    })
+}
+
 /// [`request`] for an operation whose refusal is shown to the person who
 /// asked for it in place of its result. The daemon words its own refusals for
 /// them; the protocol code it attaches is for programs, so only a transport

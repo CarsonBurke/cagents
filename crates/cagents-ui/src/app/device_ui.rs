@@ -1,9 +1,9 @@
 //! Native tools for remote files and source control. They never resolve a
 //! selected device's path through the local filesystem.
 use super::*;
-use crate::device_service::{GitOperation, Operation, ReadFailure, Reply};
+use crate::device_service::{FileSaveFailure, GitOperation, Operation, ReadFailure, Reply};
 use cosmic::widget::text_editor;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 /// How a device is named to the person: this computer is "This device",
 /// a saved one goes by its own name.
@@ -299,6 +299,10 @@ pub enum Action {
         generation: u64,
         result: Result<Reply, String>,
     },
+    SaveFailed {
+        generation: u64,
+        failure: FileSaveFailure,
+    },
     SaveVerified {
         generation: u64,
         result: Result<Reply, String>,
@@ -431,7 +435,7 @@ impl Panel {
 struct UnconfirmedFileSave {
     root: PathBuf,
     path: PathBuf,
-    content: String,
+    submissions: HashSet<blake3::Hash>,
 }
 
 pub(super) struct State {
@@ -1815,6 +1819,7 @@ impl Cagents {
             && !matches!(
                 &action,
                 Action::Loaded { .. }
+                    | Action::SaveFailed { .. }
                     | Action::SaveVerified { .. }
                     | Action::Recreated { .. }
                     | Action::ImageLoaded { .. }
@@ -2195,6 +2200,7 @@ impl Cagents {
                 return Task::none();
             }
             Action::DiscardChanges => {
+                self.device_ui.unconfirmed_save = None;
                 self.device_ui.content = text_editor::Content::with_text(&self.device_ui.original);
                 self.device_ui.notice = Some("Unsaved changes discarded".into());
                 return Task::none();
@@ -2387,6 +2393,39 @@ impl Cagents {
                     None => Task::none(),
                 };
             }
+            Action::SaveFailed {
+                generation,
+                failure,
+            } => {
+                if generation != self.device_ui.generation {
+                    return Task::none();
+                }
+                let Some(Operation::Write {
+                    root,
+                    path,
+                    content,
+                    ..
+                }) = self
+                    .device_ui
+                    .pending
+                    .take_if(|operation| matches!(operation, Operation::Write { .. }))
+                else {
+                    return Task::none();
+                };
+                self.device_ui.busy = false;
+                if failure.outcome_unknown {
+                    let save = self.device_ui.unconfirmed_save.get_or_insert_with(|| {
+                        UnconfirmedFileSave {
+                            root,
+                            path,
+                            submissions: HashSet::new(),
+                        }
+                    });
+                    save.submissions.insert(blake3::hash(content.as_bytes()));
+                }
+                self.device_ui.notice = Some(failure.message);
+                return Task::none();
+            }
             Action::SaveVerified { generation, result } => {
                 return self.finish_device_save_verification(generation, result);
             }
@@ -2427,21 +2466,6 @@ impl Cagents {
                     Err(error) => {
                         self.device_ui.linked_file = None;
                         self.device_ui.linked_fragment = None;
-                        if let Some(Operation::Write {
-                            root,
-                            path,
-                            content,
-                            ..
-                        }) = pending
-                        {
-                            self.device_ui.unconfirmed_save = Some(UnconfirmedFileSave {
-                                root,
-                                path,
-                                content,
-                            });
-                            self.device_ui.notice = Some(error);
-                            return Task::none();
-                        }
                         let creating = matches!(
                             pending,
                             Some(Operation::Git {
@@ -2695,6 +2719,21 @@ impl Cagents {
         operation: Operation,
         read: DirectoryRead,
     ) -> Task<Message> {
+        let checking_save = matches!(
+            &operation,
+            Operation::Write { root, path, .. }
+                if self.device_ui.unconfirmed_save.as_ref().is_some_and(|save|
+                    save.root == *root && save.path == *path)
+        );
+        self.send_device_operation(operation, read, checking_save)
+    }
+
+    fn send_device_operation(
+        &mut self,
+        operation: Operation,
+        read: DirectoryRead,
+        checking_save: bool,
+    ) -> Task<Message> {
         self.device_ui.directory_read = (matches!(operation, Operation::List { .. })
             || (!self.device_ui.choosing && matches!(operation, Operation::Discover { .. })))
         .then_some(read);
@@ -2746,25 +2785,43 @@ impl Cagents {
                 },
             );
         }
-        let (operation, checking_save) = match operation {
-            Operation::Write {
-                ref root, ref path, ..
-            } if self
-                .device_ui
-                .unconfirmed_save
-                .as_ref()
-                .is_some_and(|save| save.root == *root && save.path == *path) =>
-            {
-                (
-                    Operation::Read {
-                        root: root.clone(),
-                        path: path.clone(),
-                    },
-                    true,
-                )
-            }
-            operation => (operation, false),
+        let operation = match operation {
+            Operation::Write { root, path, .. } if checking_save => Operation::Read { root, path },
+            operation => operation,
         };
+        if writing_file && !checking_save {
+            let save = Task::perform(
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        crate::device_service::request_editor_save(operation)
+                    })
+                    .await
+                    .unwrap_or_else(|error| {
+                        Err(FileSaveFailure {
+                            message: error.to_string(),
+                            outcome_unknown: true,
+                        })
+                    })
+                },
+                move |result| {
+                    let action = match result {
+                        Ok(reply) => Action::Loaded {
+                            generation,
+                            result: Ok(reply),
+                        },
+                        Err(failure) => Action::SaveFailed {
+                            generation,
+                            failure,
+                        },
+                    };
+                    cosmic::Action::App(Message::Device(action))
+                },
+            );
+            return Task::batch([
+                iced::widget::operation::focus(file_editor_id()).map(cosmic::Action::App),
+                save,
+            ]);
+        }
         let request: fn(Operation) -> Result<Reply, String> = match &operation {
             Operation::Git {
                 operation: GitOperation::CreateWorktreeFromBranch { .. },
@@ -2829,26 +2886,38 @@ impl Cagents {
                 return Task::none();
             }
         };
-        let matches_submission = self
-            .device_ui
-            .unconfirmed_save
-            .as_ref()
-            .is_some_and(|save| save.root == root && save.path == path && save.content == observed);
-        if !matches_submission && observed != expected {
-            self.device_ui.notice =
-                Some("The file changed on the device. Your edits are still in the editor.".into());
-            return Task::none();
-        }
+        if observed != expected {
+            let matches_submission = self
+                .device_ui
+                .unconfirmed_save
+                .as_ref()
+                .is_some_and(|save| {
+                    save.root == root
+                        && save.path == path
+                        && save
+                            .submissions
+                            .contains(&blake3::hash(observed.as_bytes()))
+                });
+            if !matches_submission {
+                self.device_ui.notice = Some(
+                    "The file changed on the device. Your edits are still in the editor.".into(),
+                );
+                return Task::none();
+            }
 
-        self.device_ui.unconfirmed_save = None;
-        self.device_ui.original = observed.clone();
-        if content == observed {
-            self.device_ui.notice = Some("Saved text verified on device".into());
-            return Task::none();
+            self.device_ui.unconfirmed_save = None;
+            self.device_ui.original = observed.clone();
+            if content == observed {
+                self.device_ui.notice = Some("Saved text verified on device".into());
+                return Task::none();
+            }
         }
+        // If the device still has the old baseline, an earlier write might
+        // publish before this retry. Keep its submission until an advance
+        // of the baseline or an acknowledgement rules it out.
         // Keep the snapshot from the Save action. Newer edits remain dirty,
         // and the daemon still compares against the exact verified bytes.
-        self.start_device_operation(
+        self.send_device_operation(
             Operation::Write {
                 root,
                 path,
@@ -2856,6 +2925,7 @@ impl Cagents {
                 content,
             },
             DirectoryRead::default(),
+            false,
         )
     }
 
@@ -3849,7 +3919,8 @@ impl State {
     }
 
     pub(super) fn dirty(&self) -> bool {
-        self.file.is_some() && self.content.text() != self.original
+        self.file.is_some()
+            && (self.unconfirmed_save.is_some() || self.content.text() != self.original)
     }
     pub(super) fn busy(&self) -> bool {
         self.busy
@@ -6554,15 +6625,22 @@ mod tests {
         }
     }
 
+    fn fail_device_save(app: &mut Cagents, message: &str, outcome_unknown: bool) {
+        drop(app.update_device(Action::SaveFailed {
+            generation: app.device_ui.generation,
+            failure: FileSaveFailure {
+                message: message.into(),
+                outcome_unknown,
+            },
+        }));
+    }
+
     #[test]
     fn a_lost_device_save_reply_reconciles_the_submitted_bytes_before_writing_new_edits() {
         for observed in ["unsaved draft", "original"] {
             let mut app = loaded_file();
             drop(app.update_device(Action::Save));
-            drop(app.update_device(Action::Loaded {
-                generation: app.device_ui.generation,
-                result: Err("connection closed before replying".into()),
-            }));
+            fail_device_save(&mut app, "connection closed before replying", true);
             assert_eq!(app.device_ui.original, "original");
 
             app.device_ui.content = text_editor::Content::with_text("second draft");
@@ -6592,13 +6670,83 @@ mod tests {
     }
 
     #[test]
+    fn verification_can_recognize_a_prior_save_that_published_while_a_retry_was_waiting() {
+        let mut app = loaded_file();
+        drop(app.update_device(Action::Save));
+        fail_device_save(&mut app, "connection closed before replying", true);
+
+        app.device_ui.content = text_editor::Content::with_text("second draft");
+        drop(app.update_device(Action::Save));
+        drop(app.update_device(Action::SaveVerified {
+            generation: app.device_ui.generation,
+            result: Ok(Reply::Text("original".into())),
+        }));
+        assert!(matches!(&app.device_ui.pending,
+            Some(Operation::Write { expected, content, .. })
+                if expected == "original" && content == "second draft"
+        ));
+        fail_device_save(&mut app, "file changed on the device", false);
+
+        assert_eq!(
+            app.device_ui.unconfirmed_save.as_ref().unwrap().submissions,
+            HashSet::from([blake3::hash(b"unsaved draft")])
+        );
+
+        drop(app.update_device(Action::Save));
+        drop(app.update_device(Action::SaveVerified {
+            generation: app.device_ui.generation,
+            result: Ok(Reply::Text("unsaved draft".into())),
+        }));
+        assert!(matches!(&app.device_ui.pending,
+            Some(Operation::Write { expected, content, .. })
+                if expected == "unsaved draft" && content == "second draft"
+        ));
+        drop(app.update_device(Action::Loaded {
+            generation: app.device_ui.generation,
+            result: Ok(Reply::Saved),
+        }));
+        assert_eq!(app.device_ui.original, "second draft");
+        assert!(!app.device_ui.dirty());
+    }
+
+    #[test]
+    fn a_lost_device_save_reply_keeps_an_edit_back_to_the_original_dirty() {
+        let mut app = loaded_file();
+        drop(app.update_device(Action::Save));
+        drop(app.update_device(Action::Edit(text_editor::Action::SelectAll)));
+        drop(app.update_device(Action::Edit(text_editor::Action::Edit(
+            text_editor::Edit::Paste(std::sync::Arc::new("original".into())),
+        ))));
+        assert_eq!(app.device_ui.content.text(), "original");
+
+        fail_device_save(&mut app, "connection closed before replying", true);
+        assert!(app.device_ui.dirty());
+        drop(app.update_device(Action::Close));
+        assert!(app.device_ui.open);
+
+        drop(app.update_device(Action::Save));
+        drop(app.update_device(Action::SaveVerified {
+            generation: app.device_ui.generation,
+            result: Ok(Reply::Text("unsaved draft".into())),
+        }));
+        assert!(matches!(
+            &app.device_ui.pending,
+            Some(Operation::Write { expected, content, .. })
+                if expected == "unsaved draft" && content == "original"
+        ));
+        fail_device_save(&mut app, "connection closed before replying again", true);
+        assert!(app.device_ui.dirty());
+        drop(app.update_device(Action::DiscardChanges));
+        assert!(!app.device_ui.dirty());
+        drop(app.update_device(Action::Close));
+        assert!(!app.device_ui.open);
+    }
+
+    #[test]
     fn verification_of_a_lost_device_save_reply_never_reloads_a_dirty_editor() {
         let mut app = loaded_file();
         drop(app.update_device(Action::Save));
-        drop(app.update_device(Action::Loaded {
-            generation: app.device_ui.generation,
-            result: Err("connection closed before replying".into()),
-        }));
+        fail_device_save(&mut app, "connection closed before replying", true);
         app.device_ui.content = text_editor::Content::with_text("new edits");
 
         drop(app.update_device(Action::Save));
