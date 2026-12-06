@@ -48,11 +48,10 @@ pub(super) struct DeviceFileOpen {
 impl DeviceFileOpen {
     fn notice(&self, id: uuid::Uuid, percent: Option<u64>) -> TransientNotice {
         let progress = percent.map_or_else(String::new, |percent| format!(" {percent}%"));
-        TransientNotice::success(format!(
-            "Opening {} from {}…{progress}",
-            self.name, self.device
-        ))
-        .with_key(NoticeKey::DeviceFileOpen(id))
+        TransientNotice::progress(
+            NoticeKey::DeviceFileOpen(id),
+            format!("Opening {} from {}…{progress}", self.name, self.device),
+        )
     }
 }
 
