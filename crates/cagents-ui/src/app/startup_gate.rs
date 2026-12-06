@@ -112,6 +112,7 @@ struct Observation {
 struct LateRestore {
     socket: PathBuf,
     proof: crate::model::HostSessionProof,
+    connected_cards: HashSet<CardId>,
     last_answer: Instant,
 }
 
@@ -1045,6 +1046,9 @@ impl Cagents {
         if !current {
             self.startup_gate.daemon = None;
         }
+        if self.current_restore().is_none() {
+            self.startup_gate.restoring = None;
+        }
     }
 
     /// Asks the daemon off the UI thread, at most one request at a time. A
@@ -1156,6 +1160,12 @@ impl Cagents {
                         owner: LateRestore {
                             socket: observed.daemon.socket.clone(),
                             proof: observed.daemon.proof.clone(),
+                            connected_cards: observed
+                                .context
+                                .owners
+                                .iter()
+                                .map(|(card, _)| *card)
+                                .collect(),
                             last_answer: now,
                         },
                         awaiting,
@@ -1292,11 +1302,18 @@ impl Cagents {
     }
 
     fn restore_owner_current(&self, restore: &LateRestore) -> bool {
-        self.startup_inspection_endpoint().as_ref() == Some(&restore.socket)
-            && self
-                .startup_connected_owners()
+        if self.startup_inspection_endpoint().as_ref() != Some(&restore.socket) {
+            return false;
+        }
+        let owners = self.startup_connected_owners();
+        // New panes can attach to the same daemon while it restores. Losing
+        // a connection that proved the original owner invalidates the answer.
+        owners.iter().all(|(_, proof)| proof == &restore.proof)
+            && owners
                 .iter()
-                .all(|(_, proof)| proof == &restore.proof)
+                .filter(|(card, _)| restore.connected_cards.contains(card))
+                .count()
+                == restore.connected_cards.len()
     }
 
     pub(super) fn late_restore_inspected(&mut self, inspection: LateInspection) -> Task<Message> {

@@ -771,6 +771,7 @@ fn a_changed_pane_inventory_at_the_deadline_keeps_the_confirmed_restore() {
             Ok(StartupState::Restoring { awaiting: 2 }),
         ));
         end_terminals(&mut app, &cards[..settled]);
+        connected_chat(&mut app);
         elapse(&mut app, launcher_budget(2));
         drop(app.verify_startup_gate());
         assert!(app.startup_gate.reported);
@@ -1398,6 +1399,7 @@ fn a_settled_answer_dropped_with_its_owner_is_not_silence() {
     let reason = reported(&app).expect("the cap bounds the wait");
     assert_readable(reason);
     assert!(reason.contains("did not confirm"), "{reason}");
+    assert!(app.startup_gate.late_restore.is_none());
 }
 
 #[test]
