@@ -150,6 +150,12 @@ impl TerminalRecord {
         self.display_title.as_deref()
     }
 
+    /// What that title calls the agent last reported running here.
+    fn agent_terminal_title(&self) -> Option<&str> {
+        self.agent_provider?
+            .terminal_title(self.display_title.as_deref()?, self.current_directory())
+    }
+
     /// The shell-reported working directory, falling back to the launch one.
     pub(super) fn current_directory(&self) -> &std::path::Path {
         self.working_directory
@@ -7947,13 +7953,18 @@ fn record_event_from(
         };
         record.event_sequence = record.event_sequence.saturating_add(1);
         let sequence = record.event_sequence;
+        // A spinner retitles the terminal several times a second; only a
+        // change in what the title calls its agent reaches the phone.
+        let mut agent_renamed = false;
         if let WireTerminalEvent::TitleChanged { title } = &wire_event {
+            let before = record.agent_terminal_title().map(str::to_owned);
             record.display_title = Some(
                 title
                     .chars()
                     .take(crate::terminal_ipc::MAX_TERMINAL_TITLE_CHARACTERS)
                     .collect(),
             );
+            agent_renamed = record.agent_terminal_title() != before.as_deref();
         }
         if let WireTerminalEvent::ConversationTitleChanged { title } = &wire_event {
             record.conversation_title = Some((sequence, title.clone()));
@@ -8004,6 +8015,7 @@ fn record_event_from(
             state.inventory_generation += 1;
         }
         if completed
+            || agent_renamed
             || matches!(
                 wire_event,
                 WireTerminalEvent::ConversationTitleChanged { .. }

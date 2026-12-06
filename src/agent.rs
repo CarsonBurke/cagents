@@ -759,7 +759,8 @@ impl Provider {
             }
             Self::Codex => codex_title_without_status(title).trim(),
             // Claude exposes names through its PID-scoped inventory. Arbitrary
-            // OSC titles are not an alternative to that authoritative source.
+            // OSC titles are not an alternative to that authoritative source;
+            // they only label the agent, through `terminal_title`.
             Self::Claude => return None,
             // Neither has a title grammar that separates a conversation's
             // name from the rest of its terminal title.
@@ -785,7 +786,10 @@ impl Provider {
     /// it last gave its terminal, which the terminal's pane shows, without
     /// the leading glyph that only animates its activity. Providers with a
     /// title grammar already name the conversation from it, so what that
-    /// grammar refuses stays unnamed here too.
+    /// grammar refuses stays unnamed here too. A command line, such as the
+    /// title a shell gave the agent's command before the agent set one, or
+    /// the "command · directory" a terminal shows for a program that sets
+    /// none, names no conversation either.
     pub fn terminal_title<'a>(self, title: &'a str, cwd: &std::path::Path) -> Option<&'a str> {
         if matches!(self, Self::Omp | Self::Codex) {
             return self.conversation_title(title, cwd);
@@ -795,13 +799,18 @@ impl Provider {
             _ => title,
         }
         .trim();
-        (!placeholder_title(label, cwd) && !label.eq_ignore_ascii_case(self.label()))
-            .then_some(label)
+        let command = label
+            .split_whitespace()
+            .next()
+            .is_some_and(|word| self.programs().any(|program| program == word));
+        (!placeholder_title(label, cwd)
+            && !label.eq_ignore_ascii_case(self.label())
+            && !command
+            && crate::names::process_title_command(label, cwd).is_none())
+        .then_some(label)
     }
 }
 
-/// Strip Codex's activity decoration from the conversation name. The app
-/// renders status with icons using observed activity, never inferred title text.
 /// A title that names no conversation: empty, the working directory, or a
 /// provider's name or idle state.
 fn placeholder_title(label: &str, cwd: &std::path::Path) -> bool {
@@ -827,6 +836,8 @@ fn is_activity_glyph(glyph: char) -> bool {
     matches!(glyph, '\u{2800}'..='\u{28ff}' | '✳')
 }
 
+/// Strip Codex's activity decoration from the conversation name. The app
+/// renders status with icons using observed activity, never inferred title text.
 pub fn codex_title_without_status(title: &str) -> &str {
     for marker in ["[ ! ] ", "[ . ] ", "[!] ", "[.] "] {
         if let Some(status) = title.strip_prefix(marker)
@@ -1021,7 +1032,19 @@ mod tests {
             Provider::Claude.terminal_title("Offline-mode cleanup", cwd),
             Some("Offline-mode cleanup")
         );
-        for placeholder in ["✳ Claude Code", "⠂ project", "/repo/project", "✳", "  "] {
+        for placeholder in [
+            "✳ Claude Code",
+            "⠂ project",
+            "/repo/project",
+            "✳",
+            "  ",
+            // Command lines, not names: a shell's title for the command and
+            // the terminal's own for a program that sets none.
+            "claude ~/repo/project",
+            "claude --resume",
+            "claude · project",
+            "node · project",
+        ] {
             assert_eq!(Provider::Claude.terminal_title(placeholder, cwd), None);
         }
         // A glyph is stripped only as the title's first character.

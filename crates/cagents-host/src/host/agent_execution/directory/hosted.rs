@@ -17,6 +17,9 @@ pub(in crate::host) struct Live {
     pub(in crate::host::agent_execution) surface: Surface,
     pub(in crate::host) provider: Option<Provider>,
     pub(in crate::host) title: Option<String>,
+    /// What an agent's terminal title calls it, for one neither its provider
+    /// nor its channel names.
+    pub(in crate::host) terminal_title: Option<String>,
     pub(in crate::host) state: ActivityState,
     pub(in crate::host) directory: PathBuf,
     /// A chat whose provider exited; only channel listings include one.
@@ -96,6 +99,7 @@ impl Hosted {
                     surface: Surface::Chat,
                     provider: Some(provider),
                     title: handle.title(),
+                    terminal_title: None,
                     state: if exited {
                         ActivityState::Idle
                     } else {
@@ -118,10 +122,10 @@ impl Hosted {
                 let activity = handle.agent_activity();
                 // A plain shell's title is a command or a location, never a
                 // name, so only an agent's stands in for one.
-                let title = title.or_else(|| {
-                    let provider = activity?.provider;
-                    provider
-                        .terminal_title(display_title.as_deref()?, &self.directory)
+                let terminal_title = activity.zip(display_title).and_then(|(activity, title)| {
+                    activity
+                        .provider
+                        .terminal_title(&title, &self.directory)
                         .map(str::to_owned)
                 });
                 Some(Live {
@@ -129,6 +133,7 @@ impl Hosted {
                     surface: Surface::Terminal,
                     provider: activity.map(|activity| activity.provider),
                     title,
+                    terminal_title,
                     state: activity.map_or(ActivityState::Unknown, |activity| activity.state),
                     directory: self.directory,
                     exited: false,
@@ -261,8 +266,8 @@ mod tests {
             live_sessions(&host)
                 .into_iter()
                 .find(|session| session.id == id)
+                .map(|session| session.title.or(session.terminal_title))
                 .unwrap()
-                .title
         };
 
         let (unnamed, _unnamed) = terminal("✳ Offline-mode cleanup", true);
