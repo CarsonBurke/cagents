@@ -31,6 +31,7 @@ import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
@@ -303,8 +304,12 @@ private fun AttentionCard(item: AttentionItem, now: Long, live: Boolean, onOpen:
             }
             if (item is AttentionItem.FromNotice) {
                 // Dismissing reaches the computer, so it waits for the connection.
-                IconButton(onClick = { onDismiss(item.covers) }, enabled = live) {
-                    Icon(Icons.Outlined.Close, "Dismiss notification", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                IconButton(
+                    onClick = { onDismiss(item.covers) },
+                    enabled = live,
+                    colors = IconButtonDefaults.iconButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant),
+                ) {
+                    Icon(Icons.Outlined.Close, "Dismiss notification")
                 }
             }
         }

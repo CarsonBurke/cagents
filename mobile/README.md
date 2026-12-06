@@ -23,8 +23,9 @@ What it does:
   return, the app checks the connection or reconnects, then resumes watching
   what you had open. Repeated failures while you are using the app back off.
   Once the computer has sent nothing for 10 seconds, and whenever the
-  phone's network changes, the app checks that it still answers; a slow
-  link still sending isn't taken for a lost one. While it doesn't, or the connection is
+  phone's network changes, the app checks that it still answers. A slow
+  link still sending isn't taken for a lost one, but an answer 30 seconds
+  late gets a fresh connection. While it doesn't answer, or the connection is
   being made again, each screen says when it was last updated, and answers,
   messages and Stop wait until the app has caught up.
 

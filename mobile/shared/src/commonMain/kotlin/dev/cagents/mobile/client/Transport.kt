@@ -1,5 +1,7 @@
 package dev.cagents.mobile.client
 
+import kotlin.time.TimeMark
+
 /**
  * A way to reach `cagents daemon bridge --mobile`, such as an SSH connection
  * running it as the remote command.
@@ -19,6 +21,13 @@ interface LineChannel {
 
     /** Closes the connection; a pending [readLine] then returns null or throws. */
     fun close()
+
+    /**
+     * When bytes last moved either way, partway through a line too, if this
+     * channel can tell: a long line on a slow link is still the computer
+     * being there.
+     */
+    val lastActivity: TimeMark? get() = null
 }
 
 /**

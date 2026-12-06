@@ -76,12 +76,13 @@ fun ConnectionBanner(
 ) {
     val outOfDate = hasData && !live && connection !is ConnectionState.NeedsAction
     // Connected and catching up is usually over in a moment, as on coming
-    // back to the app: only said once it takes a while.
+    // back to the app: only said once it takes a while. A banner already
+    // up, as while reconnecting, goes straight on to say it.
     val catchingUp = outOfDate && connection == ConnectionState.Connected
-    var waited by remember { mutableStateOf(false) }
+    val wasVisible = remember { VisibleBefore() }
+    var waited by remember(catchingUp) { mutableStateOf(wasVisible.value) }
     LaunchedEffect(catchingUp) {
-        waited = false
-        if (catchingUp) {
+        if (catchingUp && !waited) {
             delay(CATCH_UP_GRACE)
             waited = true
         }
@@ -91,7 +92,10 @@ fun ConnectionBanner(
     // What it said last, so it shrinks away with its text rather than empty.
     val current = BannerContent(showOutOfDate, connection, lastHeard)
     var last by remember { mutableStateOf(current) }
-    SideEffect { if (visible) last = current }
+    SideEffect {
+        wasVisible.value = visible
+        if (visible) last = current
+    }
     val shown = if (visible) current else last
     AnimatedVisibility(visible = visible, enter = expandVertically(), exit = shrinkVertically()) {
         if (shown.outOfDate) {
@@ -145,6 +149,9 @@ private fun StateBanner(connection: ConnectionState, onRetry: () -> Unit, onSett
         }
     }
 }
+
+/** Whether the banner was up as of the last composition, read as the next one decides. */
+private class VisibleBefore(var value: Boolean = false)
 
 private data class BannerContent(val outOfDate: Boolean, val connection: ConnectionState, val lastHeard: TimeMark?)
 

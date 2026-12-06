@@ -29,6 +29,7 @@ import net.schmizz.sshj.transport.verification.HostKeyVerifier
 import net.schmizz.sshj.userauth.UserAuthException
 import net.schmizz.sshj.userauth.keyprovider.KeyProvider
 import java.io.BufferedReader
+import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStreamReader
 import java.io.OutputStream
@@ -42,6 +43,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.TimeMark
+import kotlin.time.TimeSource
 
 /**
  * Loads the phone's key for each connection, failing in a way that tells the
@@ -351,7 +354,21 @@ private class SshLineChannel(
     private val client: SSHClient,
     command: Session.Command,
 ) : LineChannel {
-    private val reader = BufferedReader(InputStreamReader(command.inputStream, Charsets.UTF_8))
+    @Volatile
+    override var lastActivity: TimeMark? = null
+        private set
+
+    /** Each chunk that arrives, partway through a line too, is the computer being there. */
+    private val reader = BufferedReader(
+        InputStreamReader(
+            object : FilterInputStream(command.inputStream) {
+                override fun read(): Int = super.read().also { if (it >= 0) moved() }
+
+                override fun read(b: ByteArray, off: Int, len: Int): Int = super.read(b, off, len).also { if (it > 0) moved() }
+            },
+            Charsets.UTF_8,
+        ),
+    )
     private val output: OutputStream = command.outputStream
     private val writeLock = Mutex()
     private val closed = AtomicBoolean()
@@ -390,9 +407,19 @@ private class SshLineChannel(
 
     override suspend fun writeLine(line: String) = writeLock.withLock {
         withContext(Dispatchers.IO) {
-            output.write((line + "\n").toByteArray(Charsets.UTF_8))
-            output.flush()
+            // In pieces, since the link taking each one, its window opened by
+            // the computer, is the computer being there.
+            val bytes = (line + "\n").toByteArray(Charsets.UTF_8)
+            for (start in bytes.indices step WRITE_CHUNK) {
+                output.write(bytes, start, minOf(WRITE_CHUNK, bytes.size - start))
+                output.flush()
+                moved()
+            }
         }
+    }
+
+    private fun moved() {
+        lastActivity = TimeSource.Monotonic.markNow()
     }
 
     /**
@@ -405,3 +432,5 @@ private class SshLineChannel(
         client.disconnectQuietly()
     }
 }
+
+private const val WRITE_CHUNK = 16 * 1024

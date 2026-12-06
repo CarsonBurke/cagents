@@ -23,6 +23,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.SerializationException
+import kotlin.time.Duration
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 
@@ -181,6 +182,9 @@ class BridgeSession(
         }
         waiting.forEach { it.completeExceptionally(ConnectionLost(reason)) }
     }
+
+    /** How long nothing at all has moved on the connection: no line, and no part of one either way. */
+    fun quietFor(): Duration = minOf(lastHeard.elapsedNow(), channel.lastActivity?.elapsedNow() ?: Duration.INFINITE)
 
     /** Whether [close] has been called: nothing read from here on is this connection's to act on. */
     @kotlin.concurrent.Volatile
