@@ -28,7 +28,7 @@ mod fixture {
         io::{self, Read, Write},
         net::Shutdown,
         os::{
-            fd::{AsRawFd, FromRawFd},
+            fd::{AsRawFd, FromRawFd, OwnedFd},
             unix::{
                 fs::{OpenOptionsExt, PermissionsExt},
                 net::UnixStream,
@@ -557,12 +557,15 @@ mod fixture {
                 std::env::var_os(ROOT)
                     .ok_or_else(|| io::Error::other("missing late-writer root"))?,
             );
-            // The body waits for late-ready, so the writer opens the pidfd
-            // while the original body still owns that PID. The guardian's
-            // deadline bounds the family, including this wait.
+            // Open the pidfd in the body itself. Even if cancellation ends it
+            // before Python runs, the inherited descriptor still names this body.
+            let descriptor = unsafe { libc::syscall(libc::SYS_pidfd_open, libc::getpid(), 0) };
+            if descriptor < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let body = unsafe { OwnedFd::from_raw_fd(descriptor as i32) };
             let script = r#"import os,pathlib,select,sys
-root=pathlib.Path(sys.argv[1]); body=int(sys.argv[2])
-body_fd=os.pidfd_open(body)
+root=pathlib.Path(sys.argv[1]); body_fd=sys.stdin.fileno()
 os.setsid()
 exited=select.poll()
 exited.register(body_fd, select.POLLIN)
@@ -580,8 +583,7 @@ os.close(body_fd)
             let mut child = Command::new("/usr/bin/python3")
                 .args(["-c", script])
                 .arg(&root)
-                .arg(std::process::id().to_string())
-                .stdin(Stdio::null())
+                .stdin(Stdio::from(body))
                 .stdout(Stdio::null())
                 .stderr(Stdio::from(stderr))
                 .spawn()?;
