@@ -302,8 +302,11 @@ fn command_basis(
         None
     };
 
-    // A separate denial doesn't acquire a recovery time from quota windows.
-    if snapshot.ordinary_usage_allowed == Some(false) {
+    // Codex's denial can expire when an exhausted account-wide window refills.
+    // A model quota or a reset before the denial cannot explain its expiry.
+    if snapshot.ordinary_usage_allowed == Some(false)
+        && (variant.provider != Provider::Codex || !snapshot.account_limit_has_reset(now))
+    {
         return Err(RoutingRefusal::Limited { reset_ms: None });
     }
     let debit = account

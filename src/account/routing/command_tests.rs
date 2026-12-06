@@ -275,23 +275,38 @@ fn uses_the_nominal_span_for_a_known_reset_with_no_reported_span() {
 #[test]
 fn keeps_weekly_evidence_when_the_session_window_has_reset() {
     let id = Account::system(Provider::Codex).id();
-    let mut usage = UsageSnapshot {
-        observed_at: NOW - 1,
-        status: UsageStatus::Limited,
-        ..reading([
-            window(WindowKind::Session, 1.0, Some(0)),
-            window(WindowKind::Weekly, 0.20, Some(DAY)),
-        ])
-    };
     let variants = [variant(Provider::Codex)];
-    let accounts = [account(&id, Provider::Codex, Some(&usage))];
-    let decision = route_command(&variants, &accounts, None, NOW);
-    let score = pace(&decision);
-    assert_eq!(score.window, ScoredWindow::Weekly);
-    assert_eq!(score.remaining_basis_points, 8_000);
-    assert_eq!(score.reset_ms, Some(NOW + DAY * 1_000));
+    let read = |allowed, primary_used| {
+        codex::parse_rate_limits(
+            &serde_json::json!({
+                "ordinaryUsageAllowed": allowed,
+                "rateLimits": {
+                    "primary": {"usedPercent": primary_used, "resetsAt": NOW / 1_000},
+                    "secondary": {"usedPercent": 20, "resetsAt": NOW / 1_000 + DAY},
+                }
+            }),
+            NOW - 1,
+        )
+    };
+    for allowed in [None, Some(false)] {
+        let usage = read(allowed, 100);
+        assert_eq!(usage.status, UsageStatus::Limited);
+        assert_eq!(usage.ordinary_usage_allowed, allowed);
+        let accounts = [account(&id, Provider::Codex, Some(&usage))];
+        assert!(
+            route_command(&variants, &accounts, None, NOW - 1)
+                .chosen()
+                .is_none()
+        );
 
-    usage.windows[0].used = 0.20;
+        let decision = route_command(&variants, &accounts, None, NOW);
+        let score = pace(&decision);
+        assert_eq!(score.window, ScoredWindow::Weekly);
+        assert_eq!(score.remaining_basis_points, 8_000);
+        assert_eq!(score.reset_ms, Some(NOW + DAY * 1_000));
+    }
+
+    let usage = read(Some(false), 20);
     let accounts = [account(&id, Provider::Codex, Some(&usage))];
     let decision = route_command(&variants, &accounts, None, NOW);
     assert!(decision.chosen().is_none());
@@ -841,36 +856,31 @@ fn an_unconfigured_system_login_is_never_a_fallback() {
 }
 
 #[test]
-fn a_reset_does_not_clear_explicit_provider_denial() {
+fn a_scoped_or_earlier_reset_does_not_clear_a_codex_account_denial() {
     let id = Account::system(Provider::Codex).id();
-    let variants = [variant(Provider::Codex)];
-    let mut snapshot = UsageSnapshot {
-        status: UsageStatus::Limited,
-        ordinary_usage_allowed: Some(false),
-        ..reading([window(WindowKind::Session, 1.0, Some(0))])
-    };
-    snapshot.observed_at -= 1;
-    for (allowed, time_left, expected) in [
-        (
-            Some(false),
-            0,
-            Err(RoutingRefusal::Limited { reset_ms: None }),
-        ),
-        (
-            Some(false),
-            HOUR,
-            Err(RoutingRefusal::Limited { reset_ms: None }),
-        ),
-        (None, 0, Ok(RoutingBasis::Unmeasured(UsageGap::Stale))),
+    let variants = [CommandVariant {
+        model: Some("spark"),
+        ..variant(Provider::Codex)
+    }];
+    let mut scoped = window(WindowKind::Scoped, 1.0, Some(0));
+    scoped.key = "spark:primary".into();
+    for (observed_at, spent) in [
+        (NOW, window(WindowKind::Session, 1.0, Some(0))),
+        (NOW - 1, scoped),
     ] {
-        snapshot.ordinary_usage_allowed = allowed;
-        snapshot.windows[0] = window(WindowKind::Session, 1.0, Some(time_left));
+        let snapshot = UsageSnapshot {
+            observed_at,
+            status: UsageStatus::Limited,
+            ordinary_usage_allowed: Some(false),
+            ..reading([spent, window(WindowKind::Weekly, 0.20, Some(DAY))])
+        };
         let accounts = [account(&id, Provider::Codex, Some(&snapshot))];
         let decision = route_command(&variants, &accounts, None, NOW);
-        let (candidate, _) = decision
-            .quota_override()
-            .unwrap_or_else(|| (decision.chosen().unwrap(), None));
-        assert_eq!(candidate.outcome, expected);
+        assert!(decision.chosen().is_none());
+        assert_eq!(
+            decision.quota_override().unwrap().0.outcome,
+            Err(RoutingRefusal::Limited { reset_ms: None })
+        );
     }
 }
 
