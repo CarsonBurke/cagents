@@ -40,7 +40,7 @@ class ComputerSetTest {
     }
 
     @Test
-    fun whatShowsOfTheNewComputerWaitsForItsSet() {
+    fun aChangeMadeBeforeTheNewComputersSetLoadsIsDropped() {
         val store = MapStore()
         val seen = SeenNotices(store, computer = "a", changes = 0)
         // The new computer's sessions show before its set is loaded.

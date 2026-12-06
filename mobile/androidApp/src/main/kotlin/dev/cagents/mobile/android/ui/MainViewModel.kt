@@ -85,7 +85,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             Attention(AttentionInbox.of(sessions.orEmpty(), notices, dismissed), loaded = sessions != null, changes)
         }
         .flowOn(Dispatchers.Default)
-        .stateIn(viewModelScope, SharingStarted.Eagerly, Attention(AttentionInbox(emptyList(), emptyList(), emptyList()), false, 0))
+        .stateIn(viewModelScope, SharingStarted.Eagerly, Attention(AttentionInbox(emptyList(), emptyList(), emptyList()), false, remote.value.computerChanges))
 
     /** What needs the person, for Attention and its badge. */
     val inbox: StateFlow<AttentionInbox> = attention
@@ -119,9 +119,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * cleared.
      */
     fun clear(entries: List<AttentionEntry>) {
-        val clearing = entries.filter { it.clearable }
+        // Only what still shows, and as of the computer it shows from: a
+        // card of the last computer's, tapped as a switch lands, clears
+        // nothing of the new one's.
+        val shown = attention.value
+        val showing = shown.inbox.run { needsYou + failed + finished }.mapTo(HashSet()) { it.key }
+        val clearing = entries.filter { it.clearable && it.key in showing }
         if (clearing.isEmpty()) return
-        val changes = attention.value.computerChanges
+        val changes = shown.computerChanges
         val problems = clearing.mapNotNullTo(HashSet()) { it.problem }
         if (problems.isNotEmpty()) dismissedProblems.update(changes) { it + problems }
         val notices = clearing.flatMap { it.notices }.distinct()

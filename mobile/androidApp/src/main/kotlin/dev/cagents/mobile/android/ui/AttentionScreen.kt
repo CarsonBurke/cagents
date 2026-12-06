@@ -73,7 +73,7 @@ fun AttentionScreen(
         // Showing, the news in it is seen, and so is news that arrives while
         // it shows; but not while a conversation opened from it holds the
         // person's eye beside it, as on a tablet.
-        LaunchedEffect(inbox, selected) { if (selected == null) vm.attentionSeen() }
+        LaunchedEffect(inbox, selected, remote.loaded) { if (selected == null) vm.attentionSeen() }
         val clearOne = remember(vm) { { entry: AttentionEntry -> vm.clear(listOf(entry)) } }
         val channels = remember(remote.projects) {
             remote.projects.orEmpty().flatMap { project -> project.channels.map { it.id to it.title } }.toMap()
