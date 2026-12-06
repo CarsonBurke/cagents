@@ -103,10 +103,13 @@ async fn sidebar_navigation_and_camera_checkpoint_without_saving_settings() {
     ] {
         drop(app.update(Message::Sidebar(action)));
         assert!(app.window_view_save_pending);
+        app.window_view_save_pending = false;
     }
     drop(app.update(Message::Sidebar(SidebarAction::ToggleInProgress)));
     drop(app.update(Message::FoldInProgress { refocus: false }));
     assert!(app.sidebar_state.in_progress_collapsed());
+    assert!(app.window_view_save_pending);
+    app.window_view_save_pending = false;
     drop(app.update(Message::Viewport {
         generation: app.workspace_view_generation,
         event: WorkspaceViewportEvent::Scrolled(workspace_widget::ViewportSample {
@@ -115,6 +118,7 @@ async fn sidebar_navigation_and_camera_checkpoint_without_saving_settings() {
             user_input: true,
         }),
     }));
+    assert!(app.window_view_save_pending, "scrolling arms its own checkpoint");
     let expected = app.capture_window_view();
     assert_ne!(serde_json::to_value(&expected.sidebar).unwrap(), old_sidebar);
     assert!(expected.worktree_offsets[directory.path()] > 0.0);
@@ -144,6 +148,62 @@ async fn sidebar_navigation_and_camera_checkpoint_without_saving_settings() {
     // Its older navigation must not replace the view the checkpoint wrote.
     old_settings.run().unwrap();
     assert_eq!(store.load_window_view().unwrap().as_deref(), Some(saved.as_str()));
+}
+
+#[test]
+fn a_window_view_restores_the_file_filter_only_for_its_saved_checkout() {
+    let directory = tempfile::tempdir().unwrap();
+    let projects = ["first", "second"].map(|name| {
+        let checkout = directory.path().join(name);
+        std::fs::create_dir(&checkout).unwrap();
+        let mut project = SidebarProject::new(
+            ProjectId::new(),
+            RepositoryId::new(),
+            name.into(),
+            checkout,
+            Vec::new(),
+            Vec::new(),
+        );
+        project.kind = crate::model::ProjectKind::Folder;
+        project
+    });
+    let [first, second] = &projects;
+    let mut writer = context_inspector_test_app(false);
+    writer.sidebar_model.projects = projects.to_vec();
+    drop(writer.select_worktree(second.repository.clone(), false));
+    let key = writer.sidebar_state.active_worktree().unwrap().clone();
+    assert_eq!(key.project_id, second.id);
+
+    for action in [
+        SidebarAction::ToggleProject(first.id),
+        SidebarAction::ToggleControls,
+        SidebarAction::SearchChanged("all projects".into()),
+        SidebarAction::FilesQueryChanged {
+            key,
+            query: "only in the second checkout".into(),
+        },
+    ] {
+        writer.sidebar_state.apply(&action);
+    }
+    let saved = serde_json::to_string(&writer.capture_window_view()).unwrap();
+
+    // The view checkpoint can reach SQLite before the workspace snapshot.
+    for (restored, files_query) in [
+        (first, ""),
+        (second, "only in the second checkout"),
+    ] {
+        let mut app = context_inspector_test_app(false);
+        app.sidebar_model.projects = projects.to_vec();
+        Arc::make_mut(&mut app.durable).active_worktree = Some(restored.repository.clone());
+        let view = serde_json::from_str(&saved).unwrap();
+        drop(app.restore_window_view(Some(view), Some(restored.id)));
+
+        assert_eq!(app.sidebar_state.active_worktree().unwrap().project_id, restored.id);
+        assert_eq!(app.sidebar_state.files_query(), files_query);
+        let sidebar = serde_json::to_value(app.sidebar_state.saved_view()).unwrap();
+        assert_eq!(sidebar["query"], "all projects");
+        assert_eq!(sidebar["collapsed_projects"], serde_json::json!([first.id]));
+    }
 }
 
 #[test]

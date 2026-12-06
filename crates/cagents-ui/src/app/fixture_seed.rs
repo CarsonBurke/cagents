@@ -260,6 +260,7 @@ pub(crate) fn seed_store(
             "selection": null,
         }))
         .map_err(|error| format!("The sidebar's saved view changed shape: {error}"))?,
+        sidebar_binding: None,
         worktree_offsets: window
             .worktree_offsets
             .iter()

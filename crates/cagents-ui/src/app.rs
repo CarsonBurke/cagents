@@ -3123,6 +3123,9 @@ struct WindowView {
     #[serde(default)]
     context_sections: context_sections::Sections,
     sidebar: sidebar::SidebarView,
+    /// Older views used the workspace snapshot's scope as their binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sidebar_binding: Option<WindowSidebarBinding>,
     worktree_offsets: HashMap<PathBuf, f32>,
     /// Each channel's strip offset. Absent from a window saved before
     /// channels kept their own.
@@ -3135,6 +3138,11 @@ struct WindowView {
     settings_search: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     acknowledged_merged_worktree_notices: BTreeMap<crate::model::WorktreeId, String>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct WindowSidebarBinding {
+    worktree: Option<ActiveWorktreeKey>,
 }
 
 /// Orders view-only saves together with the view carried by a settings save.
@@ -5717,11 +5725,17 @@ impl Cagents {
                 self.durable.active_channel.is_none() && self.durable.active_worktree == worktree
             }
         };
-        self.sidebar_state.restore_view(if kept_scope {
-            view.sidebar
-        } else {
-            view.sidebar.without_worktree_panel()
+        // The view and workspace have separate checkpoints. The inspector
+        // can also bind the panel to a checkout outside the active scope.
+        let kept_binding = view.sidebar_binding.as_ref().is_none_or(|binding| {
+            binding.worktree.as_ref() == self.sidebar_state.active_worktree()
         });
+        self.sidebar_state
+            .restore_view(if kept_scope && kept_binding {
+                view.sidebar
+            } else {
+                view.sidebar.without_worktree_panel()
+            });
         if let Some(category) = view.settings_category {
             self.settings_category = category;
         }
@@ -16121,6 +16135,9 @@ impl Cagents {
             inspector_choices: Some(self.saved_inspector_choices()),
             context_sections: self.context_sections,
             sidebar: self.sidebar_state.saved_view(),
+            sidebar_binding: Some(WindowSidebarBinding {
+                worktree: self.sidebar_state.active_worktree().cloned(),
+            }),
             worktree_offsets: self.worktree_offsets.clone(),
             channel_offsets: self.channel_offsets.clone(),
             settings_category: Some(self.settings_category),
@@ -16150,7 +16167,9 @@ impl Cagents {
     }
 
     fn checkpoint_window_view(&mut self) -> Task<Message> {
-        self.window_view_save_pending = false;
+        if !std::mem::take(&mut self.window_view_save_pending) {
+            return Task::none();
+        }
         let Some(session) = &self.session else {
             return Task::none();
         };
