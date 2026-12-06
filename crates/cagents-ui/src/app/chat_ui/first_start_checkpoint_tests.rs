@@ -425,6 +425,96 @@ fn cancelling_a_shared_first_send_waits_for_its_own_retirement() {
 }
 
 #[test]
+fn giving_up_a_first_send_before_admission_restores_the_authoritative_draft() {
+    use crate::workspace_model::views::{Change, Pane, Scope};
+    for (waiting_for_seed, cancel) in [(true, true), (false, true), (false, false)] {
+        let (mut app, _directory, card, composer) = fixture_for_provider(Provider::Claude);
+        let source = runtime(&app, card).session.clone();
+        let images = runtime(&app, card).attachments.clone();
+        let channel = crate::model::ChannelId::new();
+        Arc::make_mut(&mut app.durable)
+            .channels
+            .push(crate::model::ProjectChannel {
+                id: channel,
+                project_id: ProjectId::new(),
+                title: "First send".into(),
+                title_source: Default::default(),
+                ordinal: 1,
+                shared: false,
+                cards: vec![card],
+                focused: Some(card),
+                checkout: None,
+            });
+        app.workspace_model.identity = uuid::Uuid::new_v4();
+        let (requests, seed) = if waiting_for_seed {
+            let (publisher, requests) = test_model_channel();
+            app.workspace_model_tx = publisher;
+            app.persist();
+            let seed = requests.try_recv().expect("the original draft is seeding");
+            let mut view = View::empty(channel);
+            view.revision = 1;
+            view.panes
+                .push(Pane::from_card(app.card_state(card).unwrap(), None).unwrap());
+            (requests, Some((seed, view)))
+        } else {
+            (shared_channel(&mut app, channel, card), None)
+        };
+        let (target, attempt, result) = checkpoint(app.start_chat_draft(composer));
+        drop(app.draft_start_checkpointed(target, attempt, result));
+        let candidate = runtime(&app, card).session.clone();
+        assert_ne!(candidate.id, source.id);
+        assert_eq!(app.first_send_held(card), waiting_for_seed);
+        let start = app.chat_ui.attempt(card).map(|attempt| attempt.target);
+        if cancel {
+            drop(app.handle_chat_ui(Action::CancelQueued(composer)));
+        }
+        if let Some(start) = start {
+            drop(app.handle_chat_ui(Action::Ready(
+                start,
+                Ready(Arc::new(Mutex::new(Some(Err(chat::StartFailure::retry(
+                    "fixture host refused before reserving the candidate",
+                )))))),
+            )));
+            assert!(app.chat_start_pending(card));
+            app.persist();
+            drop(app.handle_chat_ui(Action::Retired(start, Ok(()))));
+        }
+        if let Some((seed, view)) = seed {
+            acknowledge_seed(&mut app, seed, view);
+        }
+        app.persist();
+        app.session
+            .as_ref()
+            .unwrap()
+            .flush(Duration::from_secs(5))
+            .unwrap();
+        assert!(!app.chat_start_pending(card));
+        assert_eq!(runtime(&app, card).session, source);
+        assert_eq!(stored(&app, card), source);
+        assert_eq!(
+            runtime(&app, card).composer.text(),
+            "First prompt remains local"
+        );
+        assert_eq!(runtime(&app, card).attachments, images);
+        assert_eq!(
+            app.workspace_model
+                .views
+                .iter()
+                .find(|view| view.scope == Scope::Channel(channel))
+                .unwrap()
+                .panes[0]
+                .kind,
+            CardKind::Chat(source)
+        );
+        assert!(
+            !std::iter::from_fn(|| requests.try_recv().ok()).any(|edit| matches!(edit,
+            ModelEdit::ChangeView { change: Change::Update { pane, .. }, .. }
+                if matches!(&pane.kind, CardKind::Chat(session) if session.id == candidate.id)))
+        );
+    }
+}
+
+#[test]
 fn refused_or_unavailable_first_start_checkpoint_preserves_draft_and_never_starts() {
     for unavailable in [false, true] {
         let (mut app, _directory, card, target) = fixture();

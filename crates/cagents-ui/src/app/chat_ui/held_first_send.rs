@@ -96,15 +96,15 @@ impl Cagents {
         let Some(runtime) = self.chat_card_runtime_mut(target) else {
             return Task::none();
         };
+        let source = runtime
+            .queued
+            .as_ref()
+            .and_then(|queued| queued.shared_source.clone());
         runtime.unqueue();
         runtime.view_refused = Some(scope.clone());
         runtime.error = Some(refusal(scope).into());
-        let shown = runtime.session.clone();
         self.chat_ui.view_refusals.insert(target.card);
-        Task::batch([
-            self.adopt_stored_draft_session(target.card),
-            self.restore_failed_draft_start_focus(target, &shown),
-        ])
+        self.restore_held_first_send(target, source)
     }
 
     /// Starts each held first message whose scope this reconcile admitted,
@@ -211,13 +211,31 @@ impl Cagents {
         let Some(runtime) = self.chat_card_runtime_mut(target) else {
             return Task::none();
         };
+        let source = runtime
+            .queued
+            .as_ref()
+            .and_then(|queued| queued.shared_source.clone());
         runtime.unqueue();
         runtime.error = Some(error.into());
-        let shown = runtime.session.clone();
-        Task::batch([
-            self.adopt_stored_draft_session(target.card),
-            self.restore_failed_draft_start_focus(target, &shown),
-        ])
+        self.restore_held_first_send(target, source)
+    }
+
+    fn restore_held_first_send(
+        &mut self,
+        target: Target,
+        source: Option<CardKind>,
+    ) -> Task<Message> {
+        let restored = match source {
+            Some(source) => self.restore_unadmitted_first_send(target, source),
+            None => self.adopt_stored_draft_session(target.card),
+        };
+        let focus = self
+            .chat_card_runtime_mut(target)
+            .map(|runtime| runtime.session.clone())
+            .map_or_else(Task::none, |session| {
+                self.restore_failed_draft_start_focus(target, &session)
+            });
+        Task::batch([restored, focus])
     }
 
     /// Offers the refused scope to the shared workspace again and sends the

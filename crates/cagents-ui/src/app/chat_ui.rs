@@ -3715,8 +3715,26 @@ struct FirstSendRollback {
     target: Target,
     composer: Target,
     draft: chat::Session,
+    started: chat::Session,
     shared_source: CardKind,
 }
+
+impl FirstSendRollback {
+    fn owns(&self, session: &chat::Session) -> bool {
+        if self.draft == *session || self.started == *session {
+            return true;
+        }
+        if session.is_unstarted() && session.id == self.draft.id {
+            // The host reserves the exact candidate before the restored
+            // composer puts its model choice back on that draft.
+            let mut reserved = self.draft.clone();
+            reserved.launch.draft_model = None;
+            return reserved == *session;
+        }
+        chat::is_confirmed_identity_update(&self.started, session)
+    }
+}
+
 impl Queued {
     fn submission_text<'a>(&'a self, snapshot: &Snapshot) -> &'a str {
         // A provider command learned during startup takes precedence over a
@@ -11775,7 +11793,7 @@ impl Cagents {
 
     pub(super) fn first_send_rollback_covers(&self, card: CardId, session: &chat::Session) -> bool {
         self.chat_ui.first_send_rollbacks.get(&card).is_some_and(|rollback| {
-            session.id == rollback.draft.id
+            rollback.owns(session)
                 || (session.is_unstarted()
                     && matches!(&rollback.shared_source, CardKind::Chat(source) if source.id == session.id))
         })
@@ -16579,6 +16597,7 @@ impl Cagents {
                 target: retirement,
                 composer: target,
                 draft,
+                started: started.clone(),
                 shared_source,
             },
         );
@@ -16587,6 +16606,37 @@ impl Cagents {
         // the writer can accept the draft again.
         self.persist();
         self.end_chat_at(retirement, handle, Some(started), retire_conversation)
+    }
+
+    fn canonical_first_send_pane(&self, card: CardId) -> Option<&CardKind> {
+        self.workspace_model.views.iter().find_map(|view| {
+            view.panes
+                .iter()
+                .find(|pane| pane.id == card)
+                .map(|pane| &pane.kind)
+        })
+    }
+
+    /// A local candidate has no authority to replace the original shared
+    /// draft. Put the composer and its saved identity back on the original
+    /// draft, or follow the peer that changed the pane in the meantime.
+    fn restore_unadmitted_first_send(&mut self, target: Target, source: CardKind) -> Task<Message> {
+        let CardKind::Chat(source) = source else {
+            return self.reconcile_shared_views();
+        };
+        let canonical = match self.canonical_first_send_pane(target.card) {
+            Some(CardKind::Chat(shared)) if shared.id == source.id && shared.is_unstarted() => {
+                shared.clone()
+            }
+            Some(_) => return self.reconcile_shared_views(),
+            None => source.clone(),
+        };
+        let Some(runtime) = self.chat_card_runtime_mut(target) else {
+            return Task::none();
+        };
+        runtime.session = source;
+        self.replace_chat_conversation(target.card, canonical.clone());
+        self.adopt_shared_draft_session(target.card, &canonical)
     }
 
     /// Takes back a first message its conversation does not have yet.
@@ -16618,7 +16668,7 @@ impl Cagents {
             {
                 self.chat_ui
                     .abandoned
-                    .insert(attempt.target, attempt.session);
+                    .insert(attempt.target, attempt.session.clone());
                 if let Some(shared_source) = shared_source {
                     self.chat_ui.first_send_rollbacks.insert(
                         target.card,
@@ -16626,6 +16676,7 @@ impl Cagents {
                             target: attempt.target,
                             composer: target,
                             draft,
+                            started: attempt.session,
                             shared_source,
                         },
                     );
@@ -16633,7 +16684,10 @@ impl Cagents {
                     return Task::none();
                 }
             }
-            return self.adopt_stored_draft_session(target.card);
+            return match shared_source {
+                Some(source) => self.restore_unadmitted_first_send(target, source),
+                None => self.adopt_stored_draft_session(target.card),
+            };
         }
         self.revert_chat_draft(target, None)
     }
@@ -18263,12 +18317,12 @@ impl Cagents {
                     // Whatever the start produced is given up now; a failed
                     // start is still checked against the inventory, because a
                     // lost reply is not proof the daemon started nothing.
-                    if self
-                        .chat_ui
-                        .first_send_rollbacks
-                        .get(&target.card)
-                        .is_some_and(|rollback| rollback.target == target)
+                    if let Some(rollback) = self.chat_ui.first_send_rollbacks.get_mut(&target.card)
+                        && rollback.target == target
                     {
+                        if let Ok(handle) = &result {
+                            rollback.started = handle.session();
+                        }
                         return self.end_chat_at(
                             target,
                             result.ok(),
@@ -18980,7 +19034,14 @@ impl Cagents {
                                 Provider::Antigravity,
                                 &attempt.session.launch.recipe,
                             );
+                        let mut returning = None;
                         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card) {
+                            returning = runtime.queued.as_ref().and_then(|queued| {
+                                queued
+                                    .shared_source
+                                    .clone()
+                                    .map(|source| (runtime.target, queued.draft.clone(), source))
+                            });
                             runtime.unqueue();
                             runtime.capacity_refusal = (failure.recovery
                                 == chat::Recovery::Capacity)
@@ -18990,6 +19051,27 @@ impl Cagents {
                             // disappear when the home becomes available again.
                             runtime.error = (!needs_link).then_some(failure.message);
                         }
+                        let retire = if let Some((composer, draft, shared_source)) = returning {
+                            self.chat_ui.first_send_rollbacks.insert(
+                                target.card,
+                                FirstSendRollback {
+                                    target,
+                                    composer,
+                                    draft,
+                                    started: attempt.session.clone(),
+                                    shared_source,
+                                },
+                            );
+                            self.persist();
+                            self.end_chat_at(
+                                target,
+                                None,
+                                Some(attempt.session.clone()),
+                                retire_conversation,
+                            )
+                        } else {
+                            self.retire_chat(target.card, None, Some(attempt.session.clone()))
+                        };
                         let restore = match failure.recovery {
                             chat::Recovery::Account(removed) => self.offer_chat_account_restore(
                                 target.card,
@@ -19000,10 +19082,7 @@ impl Cagents {
                             chat::Recovery::UpdateRecovery => self.update_refused(),
                             _ => Task::none(),
                         };
-                        return Task::batch([
-                            self.retire_chat(target.card, None, Some(attempt.session)),
-                            restore,
-                        ]);
+                        return Task::batch([retire, restore]);
                     }
                     Err(failure)
                         if failure.recovery == chat::Recovery::AccountSwitchSourceClosed
@@ -19323,14 +19402,13 @@ impl Cagents {
                 } else {
                     None
                 };
+                let retired = result.is_ok();
                 if let Err(error) = result {
                     self.status = Some(TransientNotice::error(format!(
                         "A conversation this app gave up could not be confirmed stopped: {error}"
                     )));
-                    if returning.is_some() {
-                        return self.reconcile_shared_views();
-                    }
-                } else if let Some(rollback) = returning
+                }
+                if let Some(rollback) = returning
                     && self.card_state(target.card).is_some_and(|state| state.existence.is_open()
                         && matches!(&state.kind, CardKind::Chat(session) if session.id == rollback.draft.id))
                     && let Some(CardRuntime::Chat(runtime)) = self.cards.get(&target.card)
@@ -19338,9 +19416,13 @@ impl Cagents {
                     && runtime.target == rollback.composer
                     && runtime.session == rollback.draft
                 {
-                    let draft_target = runtime.target;
-                    self.replace_chat_conversation(target.card, rollback.draft);
-                    return self.load_draft_details(draft_target);
+                    if retired && matches!(self.canonical_first_send_pane(target.card),
+                        Some(CardKind::Chat(shared)) if rollback.owns(shared))
+                    {
+                        self.replace_chat_conversation(target.card, rollback.draft);
+                        return self.load_draft_details(rollback.composer);
+                    }
+                    return self.restore_unadmitted_first_send(rollback.composer, rollback.shared_source);
                 }
             }
             Action::ReturnedLocally(target, result) => {
