@@ -356,6 +356,10 @@ fn device_access(operation: &DeviceOperation) -> Access<'static> {
             | GitOperation::Worktrees
             | GitOperation::CreateWorktree { .. }
             | GitOperation::CreateWorktreeFromBranch { .. }
+            // Makes a checkout where one is missing, as creating one does.
+            // It replaces only that worktree's own record, whose folder is
+            // already gone, so no checkout a recovery holds is removed.
+            | GitOperation::RecreateWorktree { .. }
             | GitOperation::Diff { .. }
             | GitOperation::Stage { .. }
             | GitOperation::Unstage { .. }

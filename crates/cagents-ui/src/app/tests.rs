@@ -1951,7 +1951,7 @@ pub(super) fn headless_renderer() -> cosmic::Renderer {
 }
 
 /// Every accessibility node `element` exposes when laid out within `size`.
-fn accessible_nodes<M>(
+pub(super) fn accessible_nodes<M>(
     element: &mut cosmic::Element<'_, M>,
     renderer: &cosmic::Renderer,
     size: iced::Size,

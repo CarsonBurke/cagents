@@ -478,7 +478,12 @@ pub const CONVERSATION_HISTORY_PROTOCOL: u16 = 275;
 /// Version 276 appends the `StageFilePart` device operation and its
 /// `FileStaging` reply, which carry a file other than an image that a device
 /// window sends from its own computer to the device in parts.
-pub const PROTOCOL_VERSION: u16 = 276;
+///
+/// Version 277 appends `GitOperation::RecreateWorktree`, which checks a removed
+/// worktree's own branch out again where it was. A window asks an older device
+/// nothing, and says to update it.
+pub const PROTOCOL_VERSION: u16 = 277;
+pub const RECREATE_WORKTREE_PROTOCOL: u16 = 277;
 pub const CANDIDATES_PROTOCOL: u16 = 272;
 /// The first protocol whose daemon moves a pane to another project's channel,
 /// and places an agent in one, keeping it at work in its own checkout. A CLI

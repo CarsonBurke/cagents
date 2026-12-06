@@ -383,15 +383,21 @@ impl Cagents {
         let text = missing.notice();
         let mut actions = Vec::new();
         if missing.recreatable() {
+            // A device window waits on the device to make it.
+            let recreating = self.recreating_device_worktree(&missing.path);
             actions.push(crate::interaction::tooltip(
-                widget::button::text("Recreate worktree")
-                    .id(widget::Id::new("missing-checkout.recreate"))
-                    .name("Make the worktree again on its branch, where it was")
-                    .class(notice_surface_button(severity))
-                    .on_press_maybe(
-                        enabled
-                            .then_some(Message::MissingCheckout(Action::Recreate(missing.channel))),
-                    ),
+                widget::button::text(if recreating {
+                    "Recreating worktree…"
+                } else {
+                    "Recreate worktree"
+                })
+                .id(widget::Id::new("missing-checkout.recreate"))
+                .name("Make the worktree again on its branch, where it was")
+                .class(notice_surface_button(severity))
+                .on_press_maybe(
+                    (enabled && !recreating)
+                        .then_some(Message::MissingCheckout(Action::Recreate(missing.channel))),
+                ),
                 missing.path.display().to_string(),
             ));
         }

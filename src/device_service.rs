@@ -187,6 +187,75 @@ pub enum GitOperation {
     CloseAndRemoveWorktree {
         name: String,
     },
+    /// Check an existing branch out again in a removed worktree's own folder,
+    /// as a local window's Recreate worktree does. `path` must be absent and
+    /// either directly in the project's `.worktrees` folder or still recorded
+    /// by Git. A missing `branch` is read from Git's record of the worktree.
+    /// Taking over the worktree's own missing record is the only override:
+    /// a branch checked out anywhere else is refused. Answered with
+    /// [`Reply::WorktreeCreated`]. Appended wire tag, since
+    /// [`crate::terminal_ipc::RECREATE_WORKTREE_PROTOCOL`].
+    RecreateWorktree {
+        repository: PathBuf,
+        path: PathBuf,
+        branch: Option<String>,
+    },
+}
+
+/// The device's refusal of [`GitOperation::RecreateWorktree`] when the
+/// worktree's branch no longer exists there.
+#[cfg(feature = "host")]
+fn recreated_branch_gone_error(branch: &str) -> String {
+    format!("The branch {branch} no longer exists.")
+}
+
+/// The device's refusal of [`GitOperation::RecreateWorktree`] when Git
+/// records the worktree on another branch than the window `asked` for.
+#[cfg(feature = "host")]
+fn recreated_branch_recorded_error(path: &std::path::Path, record: &str, asked: &str) -> String {
+    format!(
+        "Git records the worktree at {} on {record}, not {asked}.",
+        path.display()
+    )
+}
+
+/// The branch Git records the worktree on, when the device refused
+/// [`GitOperation::RecreateWorktree`] because the window `asked` for another.
+pub fn recreated_branch_recorded<'a>(error: &'a str, asked: &str) -> Option<&'a str> {
+    let (_, record) = error
+        .strip_prefix("Git records the worktree at ")?
+        .strip_suffix(&format!(", not {asked}."))?
+        .rsplit_once(" on ")?;
+    Some(record)
+}
+
+/// The branch a device's refusal of [`GitOperation::RecreateWorktree`] says
+/// no longer exists there, if that is the refusal.
+pub fn recreated_branch_gone(error: &str) -> Option<&str> {
+    error
+        .strip_prefix("The branch ")?
+        .strip_suffix(" no longer exists.")
+}
+
+/// The device's refusal of [`GitOperation::RecreateWorktree`] when neither the
+/// window nor Git's records name the worktree's branch.
+pub const RECREATED_BRANCH_UNKNOWN: &str =
+    "Git no longer records which branch this worktree was on.";
+
+/// What a window says when the device's daemon predates
+/// [`GitOperation::RecreateWorktree`]. Without a device, the daemon is this
+/// computer's, older than this window.
+pub fn recreate_outdated(device: Option<&str>) -> String {
+    match device {
+        Some(device) => format!(
+            "{device} runs an older cagents that can't recreate a worktree where it was. Run \
+             `cagents device update {device}` and recreate it again, or make it on a new branch \
+             below."
+        ),
+        None => "This computer's cagents service is older than this window. Restart cagents \
+                 and recreate the worktree again, or make it on a new branch below."
+            .to_owned(),
+    }
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
@@ -722,6 +791,22 @@ fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
             );
             create_worktree_command(command, &name, &branch, Some(&base))?
         }
+        GitOperation::RecreateWorktree {
+            repository,
+            path,
+            branch,
+        } => {
+            let service = crate::repository::RepositoryService::system("git");
+            let actual = service
+                .common_dir(&root, &CancellationToken::new())
+                .map_err(|error| error.to_string())?;
+            if actual != repository {
+                return Err("The checkout no longer belongs to the selected repository.".into());
+            }
+            let command = recreate_worktree_command(command, &service, &repository, &path, branch)?;
+            created = Some(path);
+            command
+        }
         GitOperation::RemoveWorktree { .. } | GitOperation::CloseAndRemoveWorktree { .. } => {
             return Err("Worktree removal requires daemon admission".into());
         }
@@ -793,68 +878,28 @@ fn create_worktree_command(
     branch: &str,
     base: Option<&str>,
 ) -> Result<crate::process::CommandSpec, String> {
-    use crate::process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor};
     worktree_name(name)?;
     let root = command
         .current_dir
-        .as_ref()
+        .clone()
         .ok_or("repository directory unavailable")?;
-    let verify = |args: &[&str]| {
-        let mut check = CommandSpec::new("git")
-            .cwd(root)
-            .args(["check-ref-format"])
-            .args(args.iter().copied());
-        check.timeout = command.timeout;
-        SystemProcessExecutor
-            .execute(&check, &CancellationToken::new())
-            .map(|output| output.success)
-            .map_err(|error| error.to_string())
-    };
     // The short name is passed to -b. Reject checkout shorthand before Git
     // can expand it while checking a new branch name.
-    if branch.starts_with('-')
-        || branch.contains("@{")
-        || branch.len() > 256
-        || !verify(&["--branch", branch])?
-    {
+    if !valid_branch_name(&command, &root, branch)? {
         return Err("Enter a valid name for the new branch.".into());
     }
     let start = if let Some(base) = base {
-        let reference = format!("refs/heads/{base}");
-        if base.len() > 256 || !verify(&[&reference])? {
+        if base.len() > 256 || !ref_format(&command, &root, &[&format!("refs/heads/{base}")])? {
             return Err("The starting branch name is invalid.".into());
         }
-        let mut find = CommandSpec::new("git")
-            .cwd(root)
-            .args(["show-ref", "--hash", "--verify", "--"])
-            .arg(reference);
-        find.timeout = command.timeout;
-        let output = SystemProcessExecutor
-            .execute(&find, &CancellationToken::new())
-            .map_err(|error| error.to_string())?;
-        if !output.success {
-            return Err(format!(
-                "The starting branch {base} no longer exists on this device."
-            ));
-        }
-        Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        Some(branch_oid(&command, &root, base)?.ok_or_else(|| {
+            format!("The starting branch {base} no longer exists on this device.")
+        })?)
     } else {
         None
     };
     let directory = root.join(crate::settings::DEFAULT_MANAGED_WORKTREE_DIRECTORY);
-    let service = crate::repository::RepositoryService::system("git");
-    service
-        .ensure_managed_directory_ignored(root, &directory, &CancellationToken::new())
-        .map_err(|error| error.to_string())?;
-    service
-        .ignore_legacy_managed_worktrees(root, &CancellationToken::new())
-        .map_err(|error| error.to_string())?;
-    crate::secure_file::reject_symlink_components(&directory).map_err(|error| error.to_string())?;
-    match std::fs::create_dir(&directory) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && directory.is_dir() => {}
-        Err(error) => return Err(error.to_string()),
-    }
+    prepare_managed_directory(&root, &directory)?;
     let mut command = command.args(["worktree", "add"]);
     if start.is_some() {
         command = command.arg("--no-track");
@@ -868,6 +913,205 @@ fn create_worktree_command(
         command = command.arg(start);
     }
     Ok(command)
+}
+
+/// `git worktree add` of an existing branch at a removed worktree's own
+/// folder: see [`GitOperation::RecreateWorktree`] for what it allows.
+#[cfg(feature = "host")]
+fn recreate_worktree_command(
+    command: crate::process::CommandSpec,
+    service: &crate::repository::RepositoryService,
+    repository: &std::path::Path,
+    path: &std::path::Path,
+    branch: Option<String>,
+) -> Result<crate::process::CommandSpec, String> {
+    use crate::process::{CancellationToken, ProcessExecutor, SystemProcessExecutor};
+    use std::path::Component;
+    let root = command
+        .current_dir
+        .clone()
+        .ok_or("repository directory unavailable")?;
+    if path
+        .components()
+        .any(|part| matches!(part, Component::ParentDir))
+    {
+        return Err("The worktree's folder can't contain `..`.".into());
+    }
+    if !path.is_absolute() {
+        return Err("The worktree's folder must be an absolute path.".into());
+    }
+    let (Some(parent), Some(_)) = (path.parent(), path.file_name()) else {
+        return Err("The worktree's folder is not a folder path.".into());
+    };
+    let mut list = service.worktree_list_command(repository);
+    list.stdout_limit = MAX_TEXT_BYTES as usize;
+    list.timeout = command.timeout;
+    let output = SystemProcessExecutor
+        .execute(&list, &CancellationToken::new())
+        .map_err(|error| error.to_string())?;
+    if !output.success {
+        return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+    }
+    let listed = parse_navigation(&output.stdout)?;
+    let recorded = listed.iter().find(|worktree| worktree.path == path);
+    let managed = root.join(crate::settings::DEFAULT_MANAGED_WORKTREE_DIRECTORY);
+    if parent == managed {
+        prepare_managed_directory(&root, &managed)?;
+    } else if recorded.is_none() {
+        // Anywhere else, Git's own record is what says a worktree was there.
+        return Err(
+            "Only a worktree in the project's .worktrees folder, or one Git still records, can be \
+             recreated where it was."
+                .into(),
+        );
+    }
+    crate::secure_file::reject_symlink_components(parent).map_err(|error| error.to_string())?;
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(_) => {
+            return Err(format!(
+                "Something is already at {}, so the worktree can't be made there.",
+                path.display()
+            ));
+        }
+        Err(error) => return Err(error.to_string()),
+    }
+    // The folder is gone, so a record of it is a missing one, which the
+    // recreated worktree takes over. A locked record is kept as Git keeps it.
+    if recorded.is_some_and(|worktree| worktree.locked) {
+        return Err(format!(
+            "Git keeps a locked record of a worktree at {path}. Unlock it with `git worktree \
+             unlock {path}`, then recreate it again.",
+            path = path.display()
+        ));
+    }
+    let replaces_missing = recorded.is_some_and(|worktree| !worktree.bare);
+    // The record listed above is Git's own word on the worktree's branch,
+    // read in this same operation, so it stands over the window's memory.
+    let record_branch = recorded
+        .and_then(|worktree| worktree.branch.as_deref())
+        .map(|reference| reference.strip_prefix("refs/heads/").unwrap_or(reference));
+    let branch = match (branch, record_branch) {
+        (Some(branch), Some(record)) if branch != record => {
+            return Err(recreated_branch_recorded_error(path, record, &branch));
+        }
+        (Some(branch), _) => branch,
+        (None, Some(record)) => record.to_owned(),
+        (None, None) => return Err(RECREATED_BRANCH_UNKNOWN.into()),
+    };
+    if !valid_branch_name(&command, &root, &branch)? {
+        return Err(format!("{branch} is not a valid branch name."));
+    }
+    if branch_oid(&command, &root, &branch)?.is_none() {
+        return Err(recreated_branch_gone_error(&branch));
+    }
+    let reference = format!("refs/heads/{branch}");
+    if let Some(elsewhere) = listed.iter().find(|worktree| {
+        worktree.path != path && worktree.branch.as_deref() == Some(reference.as_str())
+    }) {
+        return Err(format!(
+            "{branch} is already checked out at {}; use that worktree or switch its branch first.",
+            elsewhere.path.display()
+        ));
+    }
+    // The worktree's own missing record goes first, so the add needs no
+    // --force, which would also pass over Git's own checks of the branch,
+    // such as another worktree rebasing it. Without --force, Git keeps a
+    // folder that has appeared there since.
+    if replaces_missing {
+        let mut remove = command.clone().args(["worktree", "remove", "--"]).arg(path);
+        remove.stdout_limit = MAX_TEXT_BYTES as usize;
+        let output = SystemProcessExecutor
+            .execute(&remove, &CancellationToken::new())
+            .map_err(|error| error.to_string())?;
+        if !output.success {
+            return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+        }
+    }
+    Ok(command
+        .args(["worktree", "add", "--"])
+        .arg(path)
+        .arg(branch))
+}
+
+/// Whether `branch` is a branch name Git accepts and no checkout shorthand
+/// (`-…`, `@{…}`) it would expand.
+#[cfg(feature = "host")]
+fn valid_branch_name(
+    command: &crate::process::CommandSpec,
+    root: &std::path::Path,
+    branch: &str,
+) -> Result<bool, String> {
+    Ok(!branch.starts_with('-')
+        && !branch.contains("@{")
+        && branch.len() <= 256
+        && ref_format(command, root, &["--branch", branch])?)
+}
+
+/// `git check-ref-format ARGS` in `root`, within `command`'s timeout.
+#[cfg(feature = "host")]
+fn ref_format(
+    command: &crate::process::CommandSpec,
+    root: &std::path::Path,
+    args: &[&str],
+) -> Result<bool, String> {
+    use crate::process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor};
+    let mut check = CommandSpec::new("git")
+        .cwd(root)
+        .args(["check-ref-format"])
+        .args(args.iter().copied());
+    check.timeout = command.timeout;
+    SystemProcessExecutor
+        .execute(&check, &CancellationToken::new())
+        .map(|output| output.success)
+        .map_err(|error| error.to_string())
+}
+
+/// The commit local branch `branch` names in `root`, or `None` when there is
+/// no such branch.
+#[cfg(feature = "host")]
+fn branch_oid(
+    command: &crate::process::CommandSpec,
+    root: &std::path::Path,
+    branch: &str,
+) -> Result<Option<String>, String> {
+    use crate::process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor};
+    let mut find = CommandSpec::new("git")
+        .cwd(root)
+        .args(["show-ref", "--hash", "--verify", "--"])
+        .arg(format!("refs/heads/{branch}"));
+    find.timeout = command.timeout;
+    let output = SystemProcessExecutor
+        .execute(&find, &CancellationToken::new())
+        .map_err(|error| error.to_string())?;
+    Ok(output
+        .success
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned()))
+}
+
+/// Makes the project's `.worktrees` folder, ignored by Git, for a worktree
+/// to go in.
+#[cfg(feature = "host")]
+fn prepare_managed_directory(
+    root: &std::path::Path,
+    directory: &std::path::Path,
+) -> Result<(), String> {
+    use crate::process::CancellationToken;
+    let service = crate::repository::RepositoryService::system("git");
+    service
+        .ensure_managed_directory_ignored(root, directory, &CancellationToken::new())
+        .map_err(|error| error.to_string())?;
+    service
+        .ignore_legacy_managed_worktrees(root, &CancellationToken::new())
+        .map_err(|error| error.to_string())?;
+    crate::secure_file::reject_symlink_components(directory).map_err(|error| error.to_string())?;
+    match std::fs::create_dir(directory) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && directory.is_dir() => {
+            Ok(())
+        }
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 #[cfg(feature = "host")]
@@ -2034,6 +2278,211 @@ mod tests {
         assert_eq!(git(&["branch", "--show-current"]), "main\n");
     }
 
+    /// Recreate checks a removed worktree's own branch out again where it
+    /// was: taking over only that worktree's missing record, reading the
+    /// branch from it, and refusing a branch the record doesn't name, a
+    /// branch checked out or held by a missing record elsewhere, a gone
+    /// branch, a locked record, an occupied folder, a symlinked `.worktrees`
+    /// and a folder outside it that Git doesn't record.
+    #[test]
+    fn a_removed_worktree_is_recreated_on_its_own_branch_where_it_was() {
+        let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
+            module_path!(),
+            "::a_removed_worktree_is_recreated_on_its_own_branch_where_it_was"
+        )) else {
+            return;
+        };
+        let directory = crate::repository::retained_managed_fixture_directory();
+        let root = directory.path().canonicalize().unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                ])
+                .current_dir(&root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["commit", "--allow-empty", "-m", "main"]);
+        git(&[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/report",
+            ".worktrees/report",
+        ]);
+        git(&[
+            "-C",
+            ".worktrees/report",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "report work",
+        ]);
+        let tip = git(&["rev-parse", "refs/heads/feat/report"]);
+        let repository = root.join(".git");
+        let path = root.join(".worktrees/report");
+        let recreate = |path: &std::path::Path, branch: Option<&str>| {
+            execute(Operation::Git {
+                root: root.clone(),
+                operation: GitOperation::RecreateWorktree {
+                    repository: repository.clone(),
+                    path: path.to_path_buf(),
+                    branch: branch.map(str::to_owned),
+                },
+            })
+        };
+        let created = Ok(Reply::WorktreeCreated { path: path.clone() });
+        let checked_out = || {
+            (
+                git(&["-C", ".worktrees/report", "branch", "--show-current"]),
+                git(&["-C", ".worktrees/report", "rev-parse", "HEAD"]),
+            )
+        };
+
+        // Deleted without Git: its record still names the branch, and is
+        // taken over.
+        assert!(
+            recreate(&path, None)
+                .unwrap_err()
+                .starts_with("Something is already at")
+        );
+        std::fs::remove_dir_all(&path).unwrap();
+        let other_branch = recreate(&path, Some("main")).unwrap_err();
+        assert_eq!(
+            other_branch,
+            format!(
+                "Git records the worktree at {} on feat/report, not main.",
+                path.display()
+            )
+        );
+        assert_eq!(
+            recreated_branch_recorded(&other_branch, "main"),
+            Some("feat/report")
+        );
+        assert_eq!(recreate(&path, None), created);
+        assert_eq!(checked_out(), ("feat/report\n".into(), tip.clone()));
+
+        // Removed by Git: no record, so the window's branch is the one.
+        git(&["worktree", "remove", ".worktrees/report"]);
+        assert_eq!(recreate(&path, None).unwrap_err(), RECREATED_BRANCH_UNKNOWN);
+        assert!(
+            recreate(&path, Some("main"))
+                .unwrap_err()
+                .starts_with("main is already checked out at")
+        );
+        assert_eq!(recreate(&path, Some("feat/report")), created);
+        assert_eq!(checked_out(), ("feat/report\n".into(), tip));
+
+        // The branch is checked out there now, so nowhere else gets it.
+        let other = root.join(".worktrees/other");
+        assert!(
+            recreate(&other, Some("feat/report"))
+                .unwrap_err()
+                .starts_with("feat/report is already checked out at")
+        );
+        git(&["worktree", "remove", ".worktrees/report"]);
+        git(&["branch", "-D", "feat/report"]);
+        let gone = recreate(&path, Some("feat/report")).unwrap_err();
+        assert_eq!(recreated_branch_gone(&gone), Some("feat/report"), "{gone}");
+        assert!(
+            recreate(&path, Some("-b"))
+                .unwrap_err()
+                .contains("not a valid branch name")
+        );
+
+        // Outside .worktrees, only a folder Git still records.
+        git(&["branch", "side"]);
+        let outside = root.join("outside");
+        assert!(
+            recreate(&outside, Some("side"))
+                .unwrap_err()
+                .starts_with("Only a worktree in the project's .worktrees folder")
+        );
+        git(&["worktree", "add", "-q", "outside", "side"]);
+        std::fs::remove_dir_all(&outside).unwrap();
+        assert_eq!(
+            recreate(&outside, None),
+            Ok(Reply::WorktreeCreated {
+                path: outside.clone()
+            })
+        );
+        for escape in [".worktrees/../escape", ".worktrees/report/.."] {
+            assert_eq!(
+                recreate(&root.join(escape), Some("side")).unwrap_err(),
+                "The worktree's folder can't contain `..`."
+            );
+        }
+        assert!(
+            recreate(std::path::Path::new(".worktrees/report"), Some("side"))
+                .unwrap_err()
+                .contains("absolute path")
+        );
+
+        // A branch another worktree's missing record holds stays its own.
+        git(&["worktree", "add", "-q", "-b", "held", ".worktrees/held"]);
+        std::fs::remove_dir_all(root.join(".worktrees/held")).unwrap();
+        assert!(
+            recreate(&root.join(".worktrees/fresh"), Some("held"))
+                .unwrap_err()
+                .starts_with("held is already checked out at")
+        );
+
+        // A locked record is kept as Git keeps it.
+        git(&[
+            "worktree",
+            "add",
+            "-q",
+            "--lock",
+            "-b",
+            "locked",
+            ".worktrees/locked",
+        ]);
+        let locked = root.join(".worktrees/locked");
+        std::fs::remove_dir_all(&locked).unwrap();
+        assert!(
+            recreate(&locked, None)
+                .unwrap_err()
+                .starts_with("Git keeps a locked record of a worktree at")
+        );
+        assert!(!locked.exists());
+
+        // The project's .worktrees is never followed out of it.
+        std::fs::rename(root.join(".worktrees"), root.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(root.join("elsewhere"), root.join(".worktrees")).unwrap();
+        let linked = recreate(&root.join(".worktrees/fresh"), Some("feat/fresh")).unwrap_err();
+        assert!(
+            linked.contains("symbolic links are not allowed"),
+            "{linked}"
+        );
+        assert!(!root.join("elsewhere/fresh").exists());
+        assert!(
+            execute(Operation::Git {
+                root: root.clone(),
+                operation: GitOperation::RecreateWorktree {
+                    repository: root.join("wrong.git"),
+                    path: path.clone(),
+                    branch: Some("main".into()),
+                },
+            })
+            .unwrap_err()
+            .contains("selected repository")
+        );
+        assert_eq!(git(&["branch", "--show-current"]), "main\n");
+    }
+
     #[test]
     fn final_device_worktree_removal_preserves_a_new_untracked_file() {
         use crate::process::{CancellationToken, ProcessExecutor, SystemProcessExecutor};
@@ -2992,6 +3441,57 @@ impl ReadConnection {
     pub fn request(&mut self, operation: Operation) -> Result<Reply, ReadFailure> {
         self.0.device_operation(operation).map_err(read_failure)
     }
+}
+
+/// Why [`request_since`] has no reply.
+#[cfg(feature = "ui")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unanswered {
+    /// The daemon predates the operation, so it wasn't asked, in what the
+    /// caller's `outdated` says.
+    Outdated(String),
+    /// The daemon carried the operation out and refused it, in its own words.
+    Refused(String),
+    /// The daemon wasn't reached, or didn't take the operation up, as when it
+    /// is busy; asking again may do.
+    Unreached(String),
+}
+
+/// [`request_for_reader`] for an operation appended at protocol `since`. An
+/// older daemon could not decode it, so it is not sent, and the error is
+/// what `outdated` says for the device's name, or for none when the daemon
+/// is this computer's.
+#[cfg(feature = "ui")]
+pub fn request_since(
+    operation: Operation,
+    since: u16,
+    outdated: impl FnOnce(Option<&str>) -> String,
+) -> Result<Reply, Unanswered> {
+    let mut client = connect_described(
+        crate::agent_execution::Authority::from_environment(),
+        crate::control::daemon_autostart_disabled(),
+        || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
+        ready_client,
+        reader_message,
+    )
+    .map_err(Unanswered::Unreached)?;
+    if client.protocol() < since {
+        return Err(Unanswered::Outdated(outdated(
+            crate::device::selected().map(|device| device.name.as_str()),
+        )));
+    }
+    client
+        .device_operation(operation)
+        .map_err(|error| match error {
+            // What the operation itself returned: the daemon answers every
+            // failure of a device operation it carried out so.
+            crate::control::ControlError::Remote {
+                code: crate::terminal_ipc::ProtocolErrorCode::InvalidRequest,
+                message,
+                ..
+            } => Unanswered::Refused(message),
+            error => Unanswered::Unreached(reader_message(error)),
+        })
 }
 
 /// [`request`] for a caller that leaves its state as it was, and says so,
