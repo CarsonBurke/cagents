@@ -343,6 +343,8 @@ def lacks_change(root, base, head, path, history):
         pr_edits = {(old.start, old.stop): [line[1:] for line in body if line.startswith(b"+")]
                     for old, _, body in diff_edits(pr_patch)}
         written = {line for lines in pr_edits.values() for line in lines}
+        replacements = {number: line for (start, stop), lines in pr_edits.items()
+                        if len(lines) == stop - start for number, line in enumerate(lines, start)}
         deleted = None
         for commit, subject, changes in history:
             if len(changes) != 1 or changes[0][4] != "M":
@@ -357,7 +359,7 @@ def lacks_change(root, base, head, path, history):
                     return commit, subject
                 if len(hunks) == 1:
                     continue
-            parent_to_base = None
+            parent_to_base = commit_to_base = None
             for hunk in hunks:
                 single = header + hunk
                 old, new = hunk_ranges(hunk)
@@ -367,12 +369,20 @@ def lacks_change(root, base, head, path, history):
                     # the PR. A new copy elsewhere can fool Git's apply check.
                     if any(line not in written for line in removed.values()):
                         continue
-                    context_matches = applies("head", single)
-                    if not context_matches and len(removed) != len(added):
+                    if applies("head", single):
+                        if parent_to_base is None:
+                            parent_to_base = list(diff_edits(file_patch(root, path, parent, base, 0)))
+                        if restores_lines(removed, parent_to_base, pr_edits):
+                            return commit, subject
+                    if len(removed) != len(added) or not consecutive(removed) or not consecutive(added):
                         continue
-                    if parent_to_base is None:
-                        parent_to_base = list(diff_edits(file_patch(root, path, parent, base, 0)))
-                    if not restores_lines(removed, parent_to_base, pr_edits, context_matches):
+                    # Follow the lines the historical hunk wrote, even when
+                    # later main edits shifted them or rewrote their context.
+                    if commit_to_base is None:
+                        commit_to_base = [(old, new) for old, new, _ in
+                                          diff_edits(file_patch(root, path, commit, base, 0))]
+                    if not all(replacements.get(line_at_base(number, commit_to_base)) == text
+                               for number, text in zip(sorted(added), removed.values())):
                         continue
                 else:
                     # Repeated context can make a retained addition apply
@@ -415,29 +425,34 @@ def diff_edits(patch):
         yield old, new, hunk.split(b"\n")[1:]
 
 
-def restores_lines(removed, main_changes, pr_edits, context_matches):
+def restores_lines(removed, main_changes, pr_edits):
     """Whether the PR reverses the base edits that removed this hunk's lines."""
-    pending = set(removed)
+    restored = 0
     for old, base, body in main_changes:
-        lines = {line for line in pending if line in old}
-        if not lines:
-            continue
-        before = [line[1:] for line in body if line.startswith(b"-")]
-        same_length = len(old) == len(base)
-        if (context_matches or same_length) and pr_edits.get((base.start, base.stop)) == before:
-            pending.difference_update(lines)
-        elif same_length:
-            # Main can rewrite neighboring lines into the same diff range.
-            # In an equal-length replacement, compare the original text at
-            # each position the PR replaces, leaving untouched neighbors alone.
-            for (start, stop), written in pr_edits.items():
-                if base.start <= start < stop <= base.stop:
-                    first, last = start - base.start, stop - base.start
-                    if written == before[first:last]:
-                        pending.difference_update(range(old.start + first, old.start + last))
-        if not pending:
-            return True
-    return False
+        count = sum(line in old for line in removed)
+        if count:
+            # Compare the whole edit so a new block containing old text
+            # does not count as a reversal.
+            before = [line[1:] for line in body if line.startswith(b"-")]
+            if pr_edits.get((base.start, base.stop)) == before:
+                restored += count
+    return restored == len(removed)
+
+
+def consecutive(lines):
+    return max(lines) - min(lines) + 1 == len(lines)
+
+
+def line_at_base(line, changes):
+    """Follow a line through shifts and same-length replacements on main."""
+    offset = 0
+    for old, new in changes:
+        if line < old.start:
+            break
+        if line in old:
+            return new.start + line - old.start if len(old) == len(new) else None
+        offset = new.stop - old.stop
+    return line + offset
 
 
 def touched_lines(hunk, old, new):

@@ -337,7 +337,8 @@ class LandTests(unittest.TestCase):
 
     def test_restoring_a_hunk_while_keeping_later_context_is_refused(self):
         self.squash_stale("long.txt", self.lines(), self.lines({2: "first replacement\n", 11: "retained\n"}),
-                          self.lines({3: "new main context\n", 10: "feature edit\n", 11: "retained\n"}),
+                          self.lines({1: "feature heading\n", 3: "new main context\n",
+                                      10: "feature edit\n", 11: "retained\n"}),
                           later=self.lines({2: "second replacement\n", 3: "new main context\n", 11: "retained\n"}))
         self.assertEqual(self.run_land(), land.REFUSED, self.output)
         self.assertIn("long.txt lacks", self.output)
@@ -347,6 +348,13 @@ class LandTests(unittest.TestCase):
         branch = later.replace("second replacement\n", "feature edit\n") + "new block\nline 2\n"
         self.squash_stale("long.txt", self.lines(), self.lines({2: "first replacement\n", 11: "retained\n"}),
                           branch, later=later)
+        self.assertEqual(self.run_land(), 0, self.output)
+
+    def test_renaming_a_new_block_beside_a_moved_main_replacement_can_land(self):
+        before = self.lines({2: "staging a\nstaging b\nretired a\nretired b\n"})
+        first = self.lines({2: "prod a\nprod b\nretired a\nretired b\n", 11: "retained\n"})
+        later = self.lines({2: "preview a\npreview b\nprod a\nprod b\n", 11: "retained\n"})
+        self.squash_stale("long.txt", before, first, later.replace("preview", "staging"), later=later)
         self.assertEqual(self.run_land(), 0, self.output)
 
     def squash_stale(self, path, before, after, branch, *, later=None):
