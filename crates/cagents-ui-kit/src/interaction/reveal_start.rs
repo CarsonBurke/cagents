@@ -17,7 +17,7 @@ pub fn reveal_start<Message: Send + 'static>(target: Id) -> Task<Message> {
         target,
         scrollables: Vec::new(),
         ancestors: Vec::new(),
-        opened: false,
+        opened: None,
         offsets: Vec::new(),
     })
 }
@@ -37,24 +37,29 @@ struct Find {
     /// The scrollables the walk is inside, outermost first, by index into
     /// `scrollables`.
     ancestors: Vec<usize>,
-    /// Whether the last widget reported was a scrollable, whose `traverse`
-    /// comes next: a scrollable reports itself, then walks what it holds.
-    opened: bool,
+    /// The scrollable just reported, whose `traverse` comes next: a
+    /// scrollable reports itself, then walks what it holds.
+    opened: Option<usize>,
     /// The offset to scroll each scrollable to, by ID.
     offsets: Vec<(Id, f32)>,
 }
 
 impl Find {
-    /// Scrolls the innermost scrollable around `target` that can scroll
-    /// vertically, if `target`'s start is out of its view. A pane strip
-    /// around a card scrolls only sideways, so it is passed over.
+    /// Scrolls the innermost scrollable around `target` that holds its
+    /// start vertically, if that start is out of its view. A pane strip
+    /// around a card scrolls only sideways, its content no taller than the
+    /// card, so it is passed over; a card that doesn't overflow stops the
+    /// search rather than handing it to something further out.
     fn reveal(&mut self, target: Rectangle) {
         let Some(holder) = self
             .ancestors
             .iter()
             .rev()
             .map(|index| &self.scrollables[*index])
-            .find(|seen| seen.content.height > seen.bounds.height)
+            .find(|seen| {
+                seen.content.y <= target.y && target.y < seen.content.y + seen.content.height
+            })
+            .filter(|seen| seen.content.height > seen.bounds.height)
         else {
             return;
         };
@@ -79,18 +84,18 @@ fn start_offset(seen: &Seen, target: Rectangle) -> Option<f32> {
 
 impl<T: 'static> Operation<T> for Find {
     fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<T>)) {
-        let opened = std::mem::take(&mut self.opened);
-        if opened {
-            self.ancestors.push(self.scrollables.len() - 1);
+        let opened = self.opened.take();
+        if let Some(index) = opened {
+            self.ancestors.push(index);
         }
         operate(self);
-        if opened {
+        if opened.is_some() {
             self.ancestors.pop();
         }
     }
 
     fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
-        self.opened = false;
+        self.opened = None;
         if id == Some(&self.target) {
             self.reveal(bounds);
         }
@@ -110,7 +115,7 @@ impl<T: 'static> Operation<T> for Find {
             content,
             translation,
         });
-        self.opened = true;
+        self.opened = Some(self.scrollables.len() - 1);
     }
 
     fn finish(&self) -> operation::Outcome<T> {
@@ -291,7 +296,7 @@ mod tests {
                 target: id("region"),
                 scrollables: Vec::new(),
                 ancestors: Vec::new(),
-                opened: false,
+                opened: None,
                 offsets: Vec::new(),
             }));
         }
