@@ -1460,7 +1460,9 @@ dependencies = [
 name = "cagents-host"
 version = "0.2.9"
 dependencies = [
+ "aes-gcm",
  "ashpd 0.12.3",
+ "base64 0.22.1",
  "cagents",
  "cagents-chat-host",
  "cagents-conversation-history",
@@ -1476,9 +1478,11 @@ dependencies = [
  "directories",
  "futures-util",
  "getrandom 0.4.3",
+ "hkdf",
  "jiff",
  "libc",
  "notify",
+ "p256",
  "postcard",
  "rusqlite",
  "rustix 1.1.4",

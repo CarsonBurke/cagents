@@ -125,7 +125,11 @@ fn settings_watch_root(path: &Path) -> Option<&Path> {
     path.ancestors().skip(1).find(|path| path.is_dir())
 }
 
-fn watch_settings(path: &Path, wake: &Sender<()>, failed: &Arc<AtomicBool>) -> Option<PathWatcher> {
+pub(super) fn watch_settings(
+    path: &Path,
+    wake: &Sender<()>,
+    failed: &Arc<AtomicBool>,
+) -> Option<PathWatcher> {
     // Watch the directory because saving settings replaces the file. If the
     // first configuration has not been created, watch its nearest ancestor.
     let root = settings_watch_root(path)?;
@@ -451,10 +455,10 @@ impl Resolver for PublicResolver {
     }
 }
 
-struct Http(ureq::Agent);
+pub(super) struct Http(ureq::Agent);
 
 impl Http {
-    fn configuration() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
+    pub(super) fn configuration() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
         ureq::Agent::config_builder()
             .proxy(None)
             .max_redirects(0)
@@ -463,12 +467,16 @@ impl Http {
             .max_idle_connections(0)
     }
 
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self(ureq::Agent::with_parts(
             Self::configuration().https_only(true).build(),
             DefaultConnector::default(),
             PublicResolver,
         ))
+    }
+
+    pub(super) fn agent(&self) -> &ureq::Agent {
+        &self.0
     }
 
     fn post(&self, server: &Url, topic: &str, alert: Alert) -> Result<(), Failure> {
