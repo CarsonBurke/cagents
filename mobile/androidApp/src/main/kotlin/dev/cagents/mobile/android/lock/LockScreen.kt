@@ -1,5 +1,7 @@
 package dev.cagents.mobile.android.lock
 
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalActivity
 import androidx.biometric.AuthenticationRequest
 import androidx.biometric.AuthenticationResult
 import androidx.biometric.BiometricPrompt
@@ -29,16 +31,16 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
@@ -86,6 +88,10 @@ private fun outcomeOf(result: AuthenticationResult): PromptOutcome = when (resul
 @Composable
 fun LockGate(lock: AppLock, content: @Composable () -> Unit) {
     val gate by lock.gate.collectAsStateWithLifecycle()
+    // Back leaves the app as Home would, rather than finishing it, which on
+    // Android 10 and 11 would drop what waits behind the lock.
+    val activity = LocalActivity.current
+    BackHandler(enabled = gate != Gate.Open) { activity?.moveTaskToBack(true) }
     when (gate) {
         Gate.Open -> content()
         Gate.Locked -> LockedScreen(lock)
@@ -97,6 +103,7 @@ fun LockGate(lock: AppLock, content: @Composable () -> Unit) {
 private fun LockedScreen(lock: AppLock) {
     var problem by remember { mutableStateOf<String?>(null) }
     val prompt = rememberUnlockPrompt { outcome ->
+        lock.promptEnded()
         when (outcome) {
             PromptOutcome.Confirmed -> lock.unlocked()
             PromptOutcome.Dismissed -> problem = null
@@ -104,15 +111,12 @@ private fun LockedScreen(lock: AppLock) {
             is PromptOutcome.Failed -> problem = outcome.message
         }
     }
-    val unlock = { prompt(unlockRequest("Unlock cagents")) }
+    val request = remember { unlockRequest("Unlock cagents") }
     val prompts by lock.prompts.collectAsStateWithLifecycle()
-    // Each moment asks once, when the screen is showing; dismissing the prompt leaves the person here.
-    var asked by rememberSaveable { mutableIntStateOf(-1) }
+    // Each moment asks once, while the screen is showing; dismissing the
+    // prompt leaves the person here, with Unlock.
     LifecycleResumeEffect(prompts) {
-        if (asked != prompts) {
-            asked = prompts
-            unlock()
-        }
+        if (lock.claimPrompt()) prompt(request)
         onPauseOrDispose {}
     }
 
@@ -122,7 +126,13 @@ private fun LockedScreen(lock: AppLock) {
         body = "Use your fingerprint, face or screen lock to follow and steer your agents.",
         note = problem,
     ) {
-        Button(onClick = unlock, modifier = Modifier.fillMaxWidth().height(48.dp)) { Text("Unlock") }
+        Button(
+            onClick = {
+                lock.promptStarted()
+                prompt(request)
+            },
+            modifier = Modifier.fillMaxWidth().height(48.dp),
+        ) { Text("Unlock") }
     }
 }
 
@@ -137,10 +147,10 @@ private fun NoScreenLockScreen(lock: AppLock) {
     LockLayout(
         icon = Icons.Outlined.LockOpen,
         title = "Set a screen lock to protect cagents",
-        body = "cagents asks for your fingerprint, face or screen lock before anyone can answer your agents' " +
-            "approvals or send them messages. This phone has no screen lock, so it can't ask, and anyone " +
-            "holding the phone can use cagents.",
-        note = "You can turn off the app lock in Settings.",
+        body = "cagents asks for your fingerprint, face or screen lock before anyone can follow or steer your " +
+            "agents from this phone. This phone has no screen lock, so it can't ask, and anyone holding it can " +
+            "use cagents.",
+        note = "If you continue, cagents won't ask again until this phone has a screen lock.",
     ) {
         Button(onClick = { context.openScreenLockSettings() }, modifier = Modifier.fillMaxWidth().height(48.dp)) {
             Text("Set a screen lock")
@@ -169,7 +179,12 @@ private fun LockLayout(
                 Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primaryContainer) {
                     Icon(icon, null, Modifier.padding(20.dp).size(40.dp), tint = MaterialTheme.colorScheme.onPrimaryContainer)
                 }
-                Text(title, style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center)
+                Text(
+                    title,
+                    style = MaterialTheme.typography.headlineSmall,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.semantics { heading() },
+                )
                 Text(
                     body,
                     style = MaterialTheme.typography.bodyLarge,

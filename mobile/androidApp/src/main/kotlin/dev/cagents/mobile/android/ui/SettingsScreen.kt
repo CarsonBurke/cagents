@@ -474,6 +474,7 @@ private fun AppLockSection(lock: AppLock, snackbar: SnackbarHostState) {
         onPauseOrDispose {}
     }
     val prompt = rememberUnlockPrompt { outcome ->
+        lock.promptEnded()
         when (outcome) {
             PromptOutcome.Confirmed -> lock.setEnabled(false)
             PromptOutcome.Dismissed -> Unit
@@ -487,7 +488,10 @@ private fun AppLockSection(lock: AppLock, snackbar: SnackbarHostState) {
     val change = { on: Boolean ->
         when {
             on -> lock.setEnabled(true)
-            secure -> prompt(unlockRequest("Turn off app lock", "Confirm it's you"))
+            secure -> {
+                lock.promptStarted()
+                prompt(unlockRequest("Turn off app lock", "Confirm it's you"))
+            }
             else -> lock.setEnabled(false)
         }
     }

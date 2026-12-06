@@ -50,6 +50,61 @@ class AppLockTest {
     }
 
     @Test
+    fun eachMomentIsAskedAboutOnce() {
+        val lock = lock()
+        assertTrue(lock.claimPrompt())
+        // The screen showing again, as after rotating, doesn't ask again.
+        assertFalse(lock.claimPrompt())
+        lock.promptEnded()
+        assertFalse(lock.claimPrompt())
+        lock.away(2)
+        assertTrue(lock.claimPrompt())
+    }
+
+    @Test
+    fun aPromptThatIsAScreenOfItsOwnIsNotGoingAway() {
+        // Android 10's screen lock check takes the app out of the foreground.
+        val lock = lock()
+        assertTrue(lock.claimPrompt())
+        val asked = lock.prompts.value
+        lock.away(90)
+        assertEquals(asked, lock.prompts.value)
+        assertFalse(lock.claimPrompt())
+        lock.promptEnded()
+        lock.unlocked()
+        assertEquals(Gate.Open, lock.gate.value)
+
+        // Likewise while confirming a change in Settings.
+        lock.promptStarted()
+        lock.away(90)
+        lock.promptEnded()
+        assertEquals(Gate.Open, lock.gate.value)
+    }
+
+    @Test
+    fun goingAwayFromASettingsPromptStillLocks() {
+        val lock = lock()
+        lock.unlocked()
+        lock.promptStarted()
+        lock.onBackground()
+        // Leaving cancels the prompt.
+        lock.promptEnded()
+        now += 90_000
+        lock.onForeground()
+        assertEquals(Gate.Locked, lock.gate.value)
+    }
+
+    @Test
+    fun aPromptThatNeverAnsweredStopsHoldingTheLockOpen() {
+        val lock = lock()
+        lock.unlocked()
+        lock.promptStarted()
+        now += AppLock.PROMPT_GRACE.inWholeMilliseconds
+        lock.away(60)
+        assertEquals(Gate.Locked, lock.gate.value)
+    }
+
+    @Test
     fun nothingToGuardBeforeAComputerIsSetUp() {
         paired = false
         val lock = lock()

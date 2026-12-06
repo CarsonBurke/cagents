@@ -29,8 +29,9 @@ fun Context.hasScreenLock(): Boolean = getSystemService(KeyguardManager::class.j
 
 /**
  * A prompt that takes a strong biometric or the screen lock. Android 10
- * can't offer the screen lock beside only strong biometrics, so there it
- * takes any biometric BiometricPrompt offers, or the screen lock.
+ * can't offer the screen lock beside strong biometrics alone, and given a
+ * weak one with the screen lock, androidx.biometric shows Android's own
+ * screen lock check there, so Android 10 asks for the screen lock.
  */
 fun unlockRequest(title: String, subtitle: String? = null): AuthenticationRequest =
     AuthenticationRequest.biometricRequest(title, Fallback.DeviceCredential) {

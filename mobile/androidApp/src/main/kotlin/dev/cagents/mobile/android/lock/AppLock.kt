@@ -65,6 +65,12 @@ class AppLock(
      */
     val prompts: StateFlow<Int> = _prompts.asStateFlow()
 
+    /** The last moment asked about, so each is asked about once. */
+    private var asked = 0
+
+    /** When a prompt this app showed began; null when none is showing. */
+    private var promptSince: Long? = null
+
     /** When the app last left the foreground; null while in it. */
     private var backgroundedAt: Long? = null
 
@@ -79,12 +85,46 @@ class AppLock(
     fun onForeground() {
         val away = backgroundedAt?.let { now() - it } ?: return
         backgroundedAt = null
+        // Where the prompt is a screen of its own, as Android 10's screen lock
+        // check is, the app leaves the foreground for it; that isn't going
+        // away. A prompt dismissed by going away has ended by now.
+        if (prompting()) return
         if (away >= timeout.inWholeMilliseconds) {
             engage()
         } else if (_gate.value == Gate.Locked) {
             // Back soon after leaving the prompt: ask again.
             _prompts.value++
         }
+    }
+
+    /**
+     * Whether to ask now, unasked: the app is locked at a moment not yet
+     * asked about, with no prompt showing. Saying yes begins the prompt.
+     */
+    fun claimPrompt(): Boolean {
+        if (_gate.value != Gate.Locked || prompting() || asked == _prompts.value) return false
+        asked = _prompts.value
+        promptStarted()
+        return true
+    }
+
+    /** A prompt is showing, for unlocking or for a change in Settings. */
+    fun promptStarted() {
+        promptSince = now()
+    }
+
+    /** The prompt gave its outcome, whatever it was. */
+    fun promptEnded() {
+        promptSince = null
+    }
+
+    /**
+     * Whether a prompt is showing. One that never reported back stops
+     * counting after a while, so going away still locks.
+     */
+    private fun prompting(): Boolean {
+        val since = promptSince ?: return false
+        return now() - since < PROMPT_GRACE.inWholeMilliseconds
     }
 
     /** BiometricPrompt confirmed the person. */
@@ -138,5 +178,8 @@ class AppLock(
     companion object {
         /** Long enough to look something up in another app and come back. */
         val TIMEOUT = 1.minutes
+
+        /** Longer than anyone takes over a prompt they mean to answer. */
+        val PROMPT_GRACE = 5.minutes
     }
 }
