@@ -474,7 +474,7 @@ private fun AppLockSection(lock: AppLock, snackbar: SnackbarHostState) {
         onPauseOrDispose {}
     }
     val prompt = rememberUnlockPrompt { outcome ->
-        lock.promptEnded()
+        lock.promptEnded(confirmed = outcome == PromptOutcome.Confirmed)
         when (outcome) {
             PromptOutcome.Confirmed -> lock.setEnabled(false)
             PromptOutcome.Dismissed -> Unit

@@ -55,7 +55,7 @@ class AppLockTest {
         assertTrue(lock.claimPrompt())
         // The screen showing again, as after rotating, doesn't ask again.
         assertFalse(lock.claimPrompt())
-        lock.promptEnded()
+        lock.promptEnded(confirmed = false)
         assertFalse(lock.claimPrompt())
         lock.away(2)
         assertTrue(lock.claimPrompt())
@@ -70,14 +70,34 @@ class AppLockTest {
         lock.away(90)
         assertEquals(asked, lock.prompts.value)
         assertFalse(lock.claimPrompt())
-        lock.promptEnded()
+        lock.promptEnded(confirmed = true)
         lock.unlocked()
         assertEquals(Gate.Open, lock.gate.value)
 
         // Likewise while confirming a change in Settings.
         lock.promptStarted()
         lock.away(90)
-        lock.promptEnded()
+        lock.promptEnded(confirmed = true)
+        assertEquals(Gate.Open, lock.gate.value)
+    }
+
+    @Test
+    fun aPromptLeftUnansweredWhileAwayLocksWhenDismissed() {
+        // Android 10: Home on the screen lock check from Settings, and someone
+        // else comes back to it and backs out.
+        val lock = lock()
+        lock.unlocked()
+        lock.promptStarted()
+        lock.away(90)
+        assertEquals(Gate.Open, lock.gate.value)
+        lock.promptEnded(confirmed = false)
+        assertEquals(Gate.Locked, lock.gate.value)
+
+        // A short trip away stays open, whatever the answer.
+        lock.unlocked()
+        lock.promptStarted()
+        lock.away(5)
+        lock.promptEnded(confirmed = false)
         assertEquals(Gate.Open, lock.gate.value)
     }
 
@@ -88,7 +108,7 @@ class AppLockTest {
         lock.promptStarted()
         lock.onBackground()
         // Leaving cancels the prompt.
-        lock.promptEnded()
+        lock.promptEnded(confirmed = false)
         now += 90_000
         lock.onForeground()
         assertEquals(Gate.Locked, lock.gate.value)

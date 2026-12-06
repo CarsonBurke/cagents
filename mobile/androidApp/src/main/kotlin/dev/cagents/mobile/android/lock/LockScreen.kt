@@ -103,7 +103,7 @@ fun LockGate(lock: AppLock, content: @Composable () -> Unit) {
 private fun LockedScreen(lock: AppLock) {
     var problem by remember { mutableStateOf<String?>(null) }
     val prompt = rememberUnlockPrompt { outcome ->
-        lock.promptEnded()
+        lock.promptEnded(confirmed = outcome == PromptOutcome.Confirmed)
         when (outcome) {
             PromptOutcome.Confirmed -> lock.unlocked()
             PromptOutcome.Dismissed -> problem = null

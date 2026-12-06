@@ -74,6 +74,9 @@ class AppLock(
     /** When the app last left the foreground; null while in it. */
     private var backgroundedAt: Long? = null
 
+    /** Time away while a prompt showed, held until the prompt says whether the person was there. */
+    private var awayDuringPrompt: Long? = null
+
     init {
         engage()
     }
@@ -86,9 +89,13 @@ class AppLock(
         val away = backgroundedAt?.let { now() - it } ?: return
         backgroundedAt = null
         // Where the prompt is a screen of its own, as Android 10's screen lock
-        // check is, the app leaves the foreground for it; that isn't going
-        // away. A prompt dismissed by going away has ended by now.
-        if (prompting()) return
+        // check is, the app leaves the foreground for it, and comes back
+        // before it answers. Whether that was going away depends on the
+        // answer. A prompt dismissed by going away has ended by now.
+        if (prompting()) {
+            awayDuringPrompt = away
+            return
+        }
         if (away >= timeout.inWholeMilliseconds) {
             engage()
         } else if (_gate.value == Gate.Locked) {
@@ -113,9 +120,15 @@ class AppLock(
         promptSince = now()
     }
 
-    /** The prompt gave its outcome, whatever it was. */
-    fun promptEnded() {
+    /**
+     * The prompt gave its outcome: [confirmed] if it confirmed the person.
+     * Otherwise, time away while it showed counts as time away.
+     */
+    fun promptEnded(confirmed: Boolean) {
         promptSince = null
+        val away = awayDuringPrompt ?: return
+        awayDuringPrompt = null
+        if (!confirmed && away >= timeout.inWholeMilliseconds) engage()
     }
 
     /**
