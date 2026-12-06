@@ -11574,6 +11574,7 @@ impl Cagents {
     /// Brings the models every draft offers up to date with the catalog.
     pub(super) fn refresh_chat_drafts(&mut self) {
         let catalogs = &self.account_ui;
+        let checkpoints = &self.chat_ui.draft_checkpoints;
         for card in self.cards.values_mut() {
             let CardRuntime::Chat(runtime) = card else {
                 continue;
@@ -11589,8 +11590,14 @@ impl Cagents {
                 runtime.snapshot.selected_model.as_deref(),
                 runtime.snapshot.reasoning.as_deref(),
             );
+            // A submitted draft already captured what it will send. New
+            // catalog metadata can arrive while its identity saves.
             let available = match current {
-                (Some(model), reasoning) if !runtime.draft_model_chosen => {
+                (Some(model), reasoning)
+                    if !runtime.draft_model_chosen
+                        && runtime.queued.is_none()
+                        && !checkpoints.contains_key(&runtime.target.card) =>
+                {
                     supported_draft_preference(provider, Some(catalog), model, reasoning)
                 }
                 _ => current,
