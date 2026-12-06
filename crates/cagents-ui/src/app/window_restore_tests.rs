@@ -149,13 +149,17 @@ fn saving_the_window_before_panes_arrive_preserves_their_inspector_choices() {
 
     let opened = terminal(directory.path());
     let closed = terminal(directory.path());
+    let retained = terminal(directory.path());
     let retired = CardId::new();
     let mut settings = terminal(directory.path());
     settings.kind = CardKind::Settings;
-    Arc::make_mut(&mut app.durable).cards = vec![settings.clone()].into();
+    let durable = Arc::make_mut(&mut app.durable);
+    durable.cards = vec![settings.clone(), retained.clone()].into();
+    durable.local_only_cards.insert(retained.id);
     app.shared_views.closed.insert(retired);
+    app.shared_views.closed.insert(retained.id);
     app.pane_inspectors = pane_inspector::PaneInspectors::restore_choices(pane_inspector::Choices {
-        opened: vec![opened.id, retired, settings.id],
+        opened: vec![opened.id, retained.id, retired, settings.id],
         closed: vec![closed.id],
     });
 
@@ -165,19 +169,23 @@ fn saving_the_window_before_panes_arrive_preserves_their_inspector_choices() {
     settle_settings_task(&mut app, task);
     let view: WindowView =
         serde_json::from_str(&store.load_window_view().unwrap().unwrap()).unwrap();
-    assert_eq!(view.open_inspectors, Some(vec![opened.id]));
+    let mut expected_opened = vec![opened.id, retained.id];
+    expected_opened.sort_unstable();
+    assert_eq!(view.open_inspectors, Some(expected_opened.clone()));
     let choices = view.inspector_choices.unwrap();
-    assert_eq!(choices.opened, vec![opened.id]);
+    assert_eq!(choices.opened, expected_opened);
     assert_eq!(choices.closed, vec![closed.id]);
 
     app.pane_inspectors =
         pane_inspector::PaneInspectors::restore_choices(choices.clone()).with_default(true);
     let unchosen = terminal(directory.path());
-    Arc::make_mut(&mut app.durable).cards = vec![opened.clone(), closed.clone(), unchosen.clone()].into();
+    Arc::make_mut(&mut app.durable).cards =
+        vec![opened.clone(), closed.clone(), unchosen.clone(), retained.clone()].into();
     app.sync_pane_inspectors();
     assert!(app.pane_inspectors.is_open(opened.id));
     assert!(!app.pane_inspectors.is_open(closed.id));
     assert!(app.pane_inspectors.is_open(unchosen.id));
+    assert!(app.pane_inspectors.is_open(retained.id));
     assert_eq!(app.saved_inspector_choices(), choices);
 }
 

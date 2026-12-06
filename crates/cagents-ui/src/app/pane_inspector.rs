@@ -827,11 +827,13 @@ impl Cagents {
     fn keep_inspector_choice(&self, card: CardId) -> bool {
         // The window can save its view before the daemon's panes arrive.
         // Keep choices still waiting to be admitted unless retirement is known.
-        !self.shared_views.closed.contains(&card)
-            && self.card_state(card).map_or_else(
-                || self.pane_inspectors.restored.contains_key(&card),
-                |card| offers_inspector(&card.kind),
-            )
+        self.card_state(card).map_or_else(
+            || {
+                self.pane_inspectors.restored.contains_key(&card)
+                    && !self.shared_views.closed.contains(&card)
+            },
+            |card| offers_inspector(&card.kind),
+        )
     }
 
     /// Opens or closes the pane's inspector. A pane without one never opens
