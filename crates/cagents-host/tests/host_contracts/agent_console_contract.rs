@@ -1060,7 +1060,7 @@ fn dead_terminal_close_leaves_the_adopted_native_provider_running() {
     let holder_file = socket
         .parent()
         .unwrap()
-        .join("holders")
+        .join("native-holders")
         .join(format!("{}.json", chat.id));
     let holder: Record = serde_json::from_reader(fs::File::open(holder_file).unwrap()).unwrap();
     assert!(holder.root.is_current());
