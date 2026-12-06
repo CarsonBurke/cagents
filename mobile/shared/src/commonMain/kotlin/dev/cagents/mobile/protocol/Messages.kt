@@ -29,7 +29,7 @@ data class Welcome(
  * An optional capability a computer advertises in [Welcome.features]. A
  * control appears only when its feature is served; see docs/mobile-api.md.
  */
-enum class Feature(val wire: String) {
+enum class Feature(override val wire: String) : WireEnum {
     /** Reading saved output, patches and images, and sending a photo. */
     ConversationDetails("conversation_details"),
 }
