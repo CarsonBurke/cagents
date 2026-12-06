@@ -9419,11 +9419,11 @@ fn a_draft_completes_a_skill_and_queues_it_without_starting_early() {
     let _ = app.update(Message::ChatUi(Action::DraftSkills(
         target,
         launch,
-        vec![chat::Skill {
+        Some(vec![chat::Skill {
             name: "review".into(),
             description: "Review the change".into(),
             invocation: INVOCATION.into(),
-        }],
+        }]),
     )));
     write(&mut app, card, "/rev");
     let runtime = chat_runtime(&app, card);
@@ -9481,11 +9481,11 @@ fn a_provider_command_takes_precedence_over_a_queued_draft_skill() {
     let _ = app.update(Message::ChatUi(Action::DraftSkills(
         target,
         launch,
-        vec![chat::Skill {
+        Some(vec![chat::Skill {
             name: "review".into(),
             description: String::new(),
             invocation: "[$review](/skills/review/SKILL.md)".into(),
-        }],
+        }]),
     )));
     write(&mut app, card, "/review this change");
     submit(&mut app, card);
@@ -9537,14 +9537,14 @@ fn draft_skill_results_are_scoped_to_the_current_launch_and_card_generation() {
         let _ = app.update(Message::ChatUi(Action::DraftSkills(
             recipient,
             source,
-            vec![skill.clone()],
+            Some(vec![skill.clone()]),
         )));
         assert!(chat_runtime(&app, card).snapshot.skills.is_empty());
     }
     let _ = app.update(Message::ChatUi(Action::DraftSkills(
         target,
         launch.clone(),
-        vec![skill.clone()],
+        Some(vec![skill.clone()]),
     )));
     assert_eq!(
         chat_runtime(&app, card).snapshot.skills,
@@ -9572,10 +9572,32 @@ fn draft_skill_results_are_scoped_to_the_current_launch_and_card_generation() {
     let _ = app.update(Message::ChatUi(Action::DraftSkills(
         target,
         launch,
-        vec![skill],
+        Some(vec![skill]),
     )));
     assert!(chat_runtime(&app, card).snapshot.skills.is_empty());
     assert!(!app.chat_start_pending(card));
+}
+
+/// A device that doesn't answer leaves a draft's skills as they were, rather
+/// than emptying the list as though the provider offered none.
+#[test]
+fn unanswered_skill_discovery_keeps_the_skills_listed() {
+    let (mut app, card, _) = draft_app();
+    let runtime = chat_runtime(&app, card);
+    let target = runtime.target;
+    let launch = runtime.session.launch.clone();
+    let skill = chat::Skill {
+        name: "review".into(),
+        description: "Review the change".into(),
+        invocation: "/review".into(),
+    };
+    let _ = app.update(Message::ChatUi(Action::DraftSkills(
+        target,
+        launch.clone(),
+        Some(vec![skill.clone()]),
+    )));
+    let _ = app.update(Message::ChatUi(Action::DraftSkills(target, launch, None)));
+    assert_eq!(chat_runtime(&app, card).snapshot.skills, vec![skill]);
 }
 
 #[test]
@@ -9588,11 +9610,11 @@ fn a_running_chat_ignores_late_draft_skill_discovery() {
     let _ = app.update(Message::ChatUi(Action::DraftSkills(
         target,
         launch,
-        vec![chat::Skill {
+        Some(vec![chat::Skill {
             name: "late".into(),
             description: String::new(),
             invocation: "$late".into(),
-        }],
+        }]),
     )));
     assert_eq!(chat_runtime(&app, card).snapshot.skills, skills);
 }
