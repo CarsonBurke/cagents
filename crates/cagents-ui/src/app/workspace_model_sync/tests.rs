@@ -5718,7 +5718,7 @@ fn a_closed_identity_baseline_runs_the_restore_ready_empty_channel_sweep() {
     assert_eq!(app.channel_ui.sweep, super::super::channel_ui::Sweep::Done);
     assert!(drain(&requests).iter().any(|edit| matches!(
         edit,
-        ModelEdit::RetireEmptyChannel { home: actual, expected_view_revision: 0 }
+        ModelEdit::RetireUnnamedChannel { home: actual, expected_view_revision: 0 }
             if *actual == home
     )));
 }
@@ -9076,7 +9076,7 @@ fn a_name_cleared_in_another_window_lets_the_emptied_channel_retire() {
     assert!(
         drain(&a_requests).iter().any(|edit| matches!(
             edit,
-            ModelEdit::RetireEmptyChannel { home, .. } if home.channel == channel
+            ModelEdit::RetireUnnamedChannel { home, .. } if home.channel == channel
         )),
         "leaving the emptied, unnamed channel retires it"
     );
