@@ -199,7 +199,7 @@ build host, in the task's tool copy (`.worktrees/cev-NAME-tool`, made by
 export CAGENTS_EVIDENCE_TASK=~/.local/state/cev/NAME
 tests/fixtures/sidebar-rail-scene.sh seed      # once: projects and channels
 tests/fixtures/mobile-scene.sh live            # the agents a phone would see
-scripts/mobile-emulator start                  # 2 cores, 2 GiB, no window
+scripts/mobile-emulator start                  # waits for the emulator slot; 2 cores, 2 GiB
 scripts/mobile-emulator install androidApp-debug.apk
 scripts/mobile-pair-fixture start "$CAGENTS_EVIDENCE_TASK/target-before/dev-runtime" \
     --evidence-task "$CAGENTS_EVIDENCE_TASK"
@@ -210,6 +210,20 @@ tests/fixtures/mobile-scene.sh stream          # the working chat streams its an
 scripts/mobile-emulator adb shell input tap X Y
 scripts/mobile-emulator stop; scripts/mobile-pair-fixture stop
 ```
+
+The build host runs one emulator at a time, which every agent shares.
+`mobile-emulator start` takes that slot (the flock on
+`/var/tmp/cagents-fw16-emulator.lock`; `CAGENTS_EMULATOR_SLOTS` allows up to
+3) and waits up to `--wait-lock` seconds (default 300) for it, naming its
+holder, before giving up; `mobile-emulator status` shows who has it. The slot
+is released by `stop`, when the emulator exits or its supervisor dies, and
+after `--limit` seconds (default and most 1800), when the emulator is shut
+down whether or not you are done, so build the APK and seed the scene before
+starting it. Each emulator belongs to the task named by
+`CAGENTS_EVIDENCE_TASK` (or `CAGENTS_EMULATOR_OWNER`), and the other commands
+act only on that owner's emulator. It runs with its own adb server on a port
+the default one does not scan, so it never reaches a phone or the user's adb
+server, and its systemd scope is capped at 4 GiB and emptied when it ends.
 
 The scene has chats waiting on an approval and on a question, one at work
 that streams its answer on `stream`, finished and failed ones, and terminal
