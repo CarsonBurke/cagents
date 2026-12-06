@@ -10200,6 +10200,14 @@
               "Container": "cagents::device_service::file_upload::FilePart"
             }
           }
+        ],
+        [
+          "ReadFilePart",
+          {
+            "Newtype": {
+              "Container": "cagents::device_service::file_download::PartRequest"
+            }
+          }
         ]
       ]
     },
@@ -10463,6 +10471,14 @@
               ]
             ]
           }
+        ],
+        [
+          "FilePart",
+          {
+            "Newtype": {
+              "Container": "cagents::device_service::file_download::Part"
+            }
+          }
         ]
       ]
     },
@@ -10511,6 +10527,44 @@
               ]
             ]
           }
+        ]
+      ]
+    },
+    "cagents::device_service::file_download::Part": {
+      "Struct": [
+        [
+          "total",
+          "U64"
+        ],
+        [
+          "sha256",
+          "Str"
+        ],
+        [
+          "bytes",
+          {
+            "Seq": "U8"
+          }
+        ]
+      ]
+    },
+    "cagents::device_service::file_download::PartRequest": {
+      "Struct": [
+        [
+          "download",
+          "Bytes"
+        ],
+        [
+          "root",
+          "Str"
+        ],
+        [
+          "path",
+          "Str"
+        ],
+        [
+          "offset",
+          "U64"
         ]
       ]
     },
