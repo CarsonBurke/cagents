@@ -80,6 +80,8 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import dev.cagents.mobile.client.diffHint
+import dev.cagents.mobile.client.fullOutputHint
 import dev.cagents.mobile.client.isBlankThinking
 import dev.cagents.mobile.protocol.CommandAction
 import dev.cagents.mobile.protocol.DetailKind
@@ -88,9 +90,20 @@ import dev.cagents.mobile.protocol.ItemBody
 import dev.cagents.mobile.protocol.Role
 import dev.cagents.mobile.protocol.ToolStatus
 
-/** One transcript item. Prose reads in full; tool activity is one line until opened. */
+/**
+ * One transcript item. Prose reads in full; tool activity is one line until
+ * opened. Without [onDetail], nothing opens; given [updateOn], the computer
+ * whose cagents is too old to serve details, the item says so where they
+ * would open.
+ */
 @Composable
-internal fun TranscriptItem(item: Item, onDetail: ((TranscriptDetail) -> Unit)? = null, streaming: Boolean = false) {
+internal fun TranscriptItem(
+    item: Item,
+    onDetail: ((TranscriptDetail) -> Unit)? = null,
+    streaming: Boolean = false,
+    updateOn: String? = null,
+) {
+    val hint = updateOn?.takeIf { onDetail == null }?.let { updateHint(item.body, it) }
     if (item.isBlankThinking) return
     when (val body = item.body) {
         is ItemBody.Text -> when {
@@ -122,6 +135,7 @@ internal fun TranscriptItem(item: Item, onDetail: ((TranscriptDetail) -> Unit)? 
                     Text("Read full output")
                 }
             }
+            hint?.let { UpdateHint(it) }
         }
         is ItemBody.Changes -> {
             val added = body.files.sumOf { it.addedLines }
@@ -159,6 +173,7 @@ internal fun TranscriptItem(item: Item, onDetail: ((TranscriptDetail) -> Unit)? 
                         )
                     }
                 }
+                hint?.let { UpdateHint(it) }
             }
         }
         is ItemBody.WebSearch -> ActivityRow(
@@ -189,6 +204,7 @@ internal fun TranscriptItem(item: Item, onDetail: ((TranscriptDetail) -> Unit)? 
                     Text("Read full output")
                 }
             }
+            hint?.let { UpdateHint(it) }
         }
         is ItemBody.Image -> ActivityRow(
             id = item.id,
@@ -204,6 +220,28 @@ internal fun TranscriptItem(item: Item, onDetail: ((TranscriptDetail) -> Unit)? 
         is ItemBody.Delivery -> Delivery(item.id, body)
         is ItemBody.Unknown -> SystemLine("Something this app can't show yet (${body.kind.ifBlank { "unknown" }})")
     }
+}
+
+/**
+ * What [body] says in place of the details it would open, were [computer]'s
+ * cagents new enough to serve them; null where it has none to open.
+ */
+internal fun updateHint(body: ItemBody, computer: String): String? = when (body) {
+    is ItemBody.Command -> if (body.clipped) fullOutputHint(computer) else null
+    is ItemBody.Tool -> if (body.outputClipped) fullOutputHint(computer) else null
+    is ItemBody.Changes -> if (body.files.isNotEmpty()) diffHint(computer) else null
+    else -> null
+}
+
+/** A quiet line where a detail would open if the computer's cagents served it. */
+@Composable
+private fun UpdateHint(text: String) {
+    Text(
+        text,
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(vertical = 6.dp),
+    )
 }
 
 @Composable

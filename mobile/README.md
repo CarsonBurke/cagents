@@ -13,6 +13,9 @@ What it does:
 - **Conversations.** Follow a chat as it streams. Commands, edits and tool
   calls stay one line each until you tap them. On supported computers, open
   saved output, full file patches and stored images when you need them.
+- **Older computers.** The app shows only what the computer's cagents
+  serves. Where a newer one would do more, such as opening a command's
+  output, it says to update cagents on that computer, by name.
 - **Decisions.** Answer approvals and questions with the options the agent
   offers. Nothing is approved by default.
 - **Messages.** Send a message. While a turn runs, steer it now or queue the

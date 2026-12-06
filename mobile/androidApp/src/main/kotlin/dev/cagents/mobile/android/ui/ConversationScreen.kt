@@ -90,7 +90,9 @@ import dev.cagents.mobile.android.data.DraftKeeper
 import dev.cagents.mobile.client.ConnectionState
 import dev.cagents.mobile.client.Conversation
 import dev.cagents.mobile.client.RemoteState
+import dev.cagents.mobile.client.photoHint
 import dev.cagents.mobile.protocol.ConversationState
+import dev.cagents.mobile.protocol.Feature
 import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.PlanStatus
 import dev.cagents.mobile.protocol.SendMode
@@ -206,7 +208,7 @@ fun ConversationScreen(
         bottomBar = {
             Column(Modifier.imePadding().navigationBarsPadding()) {
                 if (conversation != null) {
-                    BottomPanel(vm, session, conversation, live, view.details, watch) { follow = true }
+                    BottomPanel(vm, session, conversation, live, view.details, view.detailsNeedUpdate, watch) { follow = true }
                 }
             }
         },
@@ -216,7 +218,8 @@ fun ConversationScreen(
                 conversation == null || (!conversation.loaded && conversation.ended == null) ->
                     Box(Modifier.fillMaxSize(), Alignment.Center) { CircularProgressIndicator() }
                 else -> Transcript(
-                    vm, session, conversation, view.details && conversation.ended == null && !state.exited, follow,
+                    vm, session, conversation, view.details && conversation.ended == null && !state.exited,
+                    view.detailsNeedUpdate, follow,
                 ) { follow = it }
             }
         }
@@ -227,12 +230,14 @@ fun ConversationScreen(
  * What a conversation's screen shows of the remote state. Its conversation
  * is the controller's own, which stays the same object until it changes.
  */
-private data class ConversationView(
+internal data class ConversationView(
     val conversation: Conversation?,
     val listedTitle: String?,
     val providerLabel: String?,
     val connection: ConnectionState,
     val details: Boolean,
+    /** The computer answered without the details, so its cagents needs updating for them. */
+    val detailsNeedUpdate: Boolean,
     val live: Boolean,
     val lastHeard: TimeMark?,
     val computer: String,
@@ -242,7 +247,8 @@ private data class ConversationView(
             val listed = remote.sessions?.firstOrNull { it.id == session }
             return ConversationView(
                 remote.conversations[session], listed?.let(::sessionTitle), listed?.providerLabel,
-                remote.connection, remote.welcome?.conversationDetails == true,
+                remote.connection, remote.supports(Feature.ConversationDetails),
+                remote.welcome != null && !remote.supports(Feature.ConversationDetails),
                 remote.live, remote.lastHeard, remote.welcome?.host.orEmpty(),
             )
         }
@@ -323,6 +329,7 @@ private fun Transcript(
     session: String,
     conversation: Conversation,
     details: Boolean,
+    detailsNeedUpdate: Boolean,
     follow: Boolean,
     onFollow: (Boolean) -> Unit,
 ) {
@@ -376,7 +383,10 @@ private fun Transcript(
             items(reversed, key = { it.id }, contentType = { it.body::class }) { item ->
                 // Only the newest item of a working turn may still be arriving.
                 val streaming = conversation.state.busy && item.id == newest
-                TranscriptItem(item, if (details) ({ detail = it }) else null, streaming)
+                TranscriptItem(
+                    item, if (details) ({ detail = it }) else null, streaming,
+                    updateOn = if (detailsNeedUpdate) vm.computer else null,
+                )
             }
             val state = conversation.state
             if (state.hasEarlier || state.loadingEarlier) {
@@ -470,6 +480,7 @@ private fun BottomPanel(
     conversation: Conversation,
     connected: Boolean,
     details: Boolean,
+    detailsNeedUpdate: Boolean,
     watch: ConversationWatch,
     onSent: () -> Unit,
 ) {
@@ -527,7 +538,7 @@ private fun BottomPanel(
                     modifier = Modifier.fillMaxWidth().padding(16.dp),
                 )
             } else {
-                Composer(vm, session, state, connected, details, watch, onSent)
+                Composer(vm, session, state, connected, details, detailsNeedUpdate, watch, onSent)
             }
         }
     }
@@ -559,6 +570,7 @@ private fun Composer(
     state: ConversationState,
     connected: Boolean,
     details: Boolean,
+    detailsNeedUpdate: Boolean,
     watch: ConversationWatch,
     onSent: () -> Unit,
 ) {
@@ -635,7 +647,15 @@ private fun Composer(
             }
         }
         Row(verticalAlignment = Alignment.Bottom) {
-            if (canAttach) {
+            if (detailsNeedUpdate) {
+                // Where the photo button would be, say what would bring it.
+                IconButton(onClick = { vm.tell(photoHint(vm.computer)) }) {
+                    Icon(
+                        Icons.Outlined.AttachFile, "Attach image, needs a newer cagents",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.38f),
+                    )
+                }
+            } else if (canAttach) {
                 if (preparing) {
                     CircularProgressIndicator(Modifier.padding(12.dp).size(20.dp), strokeWidth = 2.dp)
                 } else {
