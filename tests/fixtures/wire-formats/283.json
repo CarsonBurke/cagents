@@ -14185,6 +14185,29 @@
               ]
             ]
           }
+        ],
+        [
+          "ChatPreparePaneResume",
+          {
+            "Struct": [
+              [
+                "origin",
+                {
+                  "Container": "cagents::terminal::ipc::PaneResumeOrigin"
+                }
+              ],
+              [
+                "source",
+                {
+                  "Container": "cagents::chat::Session"
+                }
+              ],
+              [
+                "with_queue",
+                "Bool"
+              ]
+            ]
+          }
         ]
       ]
     },
@@ -14311,6 +14334,24 @@
         [
           "allow_local",
           "Bool"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::PaneResumeOrigin": {
+      "Struct": [
+        [
+          "registry",
+          "Bytes"
+        ],
+        [
+          "card",
+          "Bytes"
+        ],
+        [
+          "source",
+          {
+            "Container": "cagents::chat::Session"
+          }
         ]
       ]
     },
