@@ -307,6 +307,7 @@ mod tests {
             resolved_text: "the first message".into(),
             model: None,
             draft: sending.session.clone(),
+            shared_source: None,
             chosen: (None, None),
             since: None,
             rechecking: false,

@@ -3692,6 +3692,8 @@ struct Queued {
     /// The draft as its start was asked for, which the card goes back to if
     /// the conversation never takes the message.
     draft: chat::Session,
+    /// The pane the host has yet to replace with the reserved allocation.
+    shared_source: Option<CardKind>,
     /// The model and effort that draft showed, which it shows again then,
     /// rather than whatever another draft of its provider has chosen since.
     chosen: (Option<String>, Option<String>),
@@ -11742,6 +11744,19 @@ impl Cagents {
             .map(|pending| &pending.candidate)
     }
 
+    pub(super) fn shared_first_send_source(&self, card: &CardState) -> Option<&CardKind> {
+        let (CardKind::Chat(saved), Some(CardRuntime::Chat(runtime))) =
+            (&card.kind, self.cards.get(&card.id))
+        else {
+            return None;
+        };
+        let queued = runtime
+            .queued
+            .as_ref()
+            .filter(|queued| saved == &queued.draft)?;
+        queued.shared_source.as_ref()
+    }
+
     pub(in crate::app) fn chat_is_draft(&self, card: CardId) -> bool {
         matches!(self.cards.get(&card), Some(CardRuntime::Chat(runtime)) if runtime.is_draft())
     }
@@ -12881,11 +12896,16 @@ impl Cagents {
         let mut snapshot = self.chat_draft_snapshot(session.launch.provider);
         // A choice made in another draft, such as the one this card held
         // before a peer replaced it, is not this draft's.
-        let saved_model = self
+        let saved_model = if self
             .chat_ui
             .draft_models
-            .remove(&card)
-            .filter(|saved| saved.applies_to(&session));
+            .get(&card)
+            .is_some_and(|saved| saved.applies_to(&session))
+        {
+            self.chat_ui.draft_models.remove(&card)
+        } else {
+            None
+        };
         // The draft's own record is the latest choice any window made; this
         // window's saved one is for a draft saved before drafts kept theirs.
         let chosen = draft_choice::get(&session)
@@ -13446,31 +13466,32 @@ impl Cagents {
         }
     }
 
-    /// Carries a window-local model choice to a daemon-confirmed successor of
-    /// the draft, including a first start whose intermediate draft wasn't seen.
+    /// Holds a window-local choice through attachment to a confirmed first
+    /// send. An unstarted projection can also be a later fresh conversation,
+    /// so it cannot adopt the previous allocation's model on its own.
     pub(super) fn carry_unsent_chat_to_shared(&mut self, card: CardId, session: &chat::Session) {
-        let predecessor = match self.cards.get(&card) {
-            Some(CardRuntime::Chat(runtime))
-                if self
-                    .workspace_model
-                    .chat_pane_keeps_draft(card, &runtime.session, session) =>
-            {
-                Some(runtime.session.id)
-            }
-            _ => None,
-        };
         let started = !session.is_unstarted();
+        let follows_start = started
+            && matches!(self.cards.get(&card), Some(CardRuntime::Chat(runtime))
+            if self.workspace_model.chat_pane_keeps_draft(card, &runtime.session, session));
         self.carry_unsent_chat(card, started);
-        if let Some(predecessor) = predecessor {
-            if let Some(model) = self.chat_ui.draft_models.get_mut(&card)
-                && model.session == predecessor
-                && model.provider == session.launch.provider
-            {
-                model.session = session.id;
-            }
-            if started {
-                self.chat_ui.peer_started.insert(card, session.id);
-            }
+        if started
+            && let Some(model) = self.chat_ui.draft_models.get_mut(&card)
+            && model.provider == session.launch.provider
+            && self.workspace_model.views.iter().any(|view| {
+                view.chat_pane_successions.contains(
+                    &crate::workspace_model::views::ChatPaneSuccession {
+                        pane: card,
+                        previous: model.session,
+                        current: session.id,
+                    },
+                )
+            })
+        {
+            model.session = session.id;
+        }
+        if follows_start {
+            self.chat_ui.peer_started.insert(card, session.id);
         }
     }
 
@@ -13494,7 +13515,10 @@ impl Cagents {
             if let Some(model) = runtime.draft_model() {
                 self.chat_ui.draft_models.insert(card, model);
             } else if !runtime.session.is_unstarted()
-                && self.chat_ui.peer_started.get(&card) != Some(&runtime.session.id)
+                && (self.chat_ui.peer_started.get(&card) != Some(&runtime.session.id)
+                    || runtime
+                        .handle()
+                        .is_some_and(|handle| handle.has_accepted_user_input()))
             {
                 self.chat_ui.draft_models.remove(&card);
             }
@@ -15829,6 +15853,8 @@ impl Cagents {
             .draft_checkpoints
             .remove(&target.card)
             .expect("matching checkpoint");
+        let allow_local =
+            pending.scope.is_none() || self.durable.local_only_cards.contains(&target.card);
         let Some(runtime) = self.chat_card_runtime_mut(target) else {
             return Task::none();
         };
@@ -15843,6 +15869,7 @@ impl Cagents {
             resolved_text: pending.resolved_text,
             model: pending.model,
             draft: pending.candidate.clone(),
+            shared_source: (!allow_local).then(|| CardKind::Chat(pending.source.clone())),
             chosen,
             since: None,
             rechecking: false,
@@ -15854,15 +15881,14 @@ impl Cagents {
         runtime.model_picker = None;
         runtime.close_account_picker();
         runtime.session = pending.candidate.clone();
-        // Only the accepted checkpoint authorizes B's public projection and
-        // the first provider handshake. No fallback or first prompt precedes it.
+        // The checkpoint saves the candidate here. Only the host's reservation
+        // publishes it to the shared pane, together with its draft lineage.
         self.commit_chat_session(target.card, pending.candidate.clone());
         let pane_start = crate::terminal_ipc::PaneChatStart {
             registry: pending.registry,
             card: target.card,
             source: pending.source,
-            allow_local: pending.scope.is_none()
-                || self.durable.local_only_cards.contains(&target.card),
+            allow_local,
         };
         if !pane_start.allow_local
             && let Some(scope) = &pending.scope
@@ -19366,6 +19392,17 @@ impl Cagents {
                     }
                     wake => wake,
                 };
+                if let Some(started) = self.chat_ui.peer_started.get(&target.card)
+                    && self.chat_ui.draft_models.contains_key(&target.card)
+                    && self.chat_runtime(target).is_some_and(|runtime| {
+                        runtime.session.id == *started
+                            && runtime
+                                .handle()
+                                .is_some_and(|handle| handle.has_accepted_user_input())
+                    })
+                {
+                    self.chat_ui.draft_models.remove(&target.card);
+                }
                 // Ready refreshes the new handle. An early disconnect
                 // carries a reason the handle's liveness cannot recover.
                 if self.chat_start_pending(target.card) {

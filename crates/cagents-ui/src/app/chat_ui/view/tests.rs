@@ -8526,6 +8526,7 @@ fn queued_and_notice_widgets_copy_through_logical_catalog() {
         resolved_text: "Queued message".into(),
         model: None,
         draft: runtime.session.clone(),
+        shared_source: None,
         chosen: (None, None),
         since: None,
         rechecking: false,

@@ -2058,9 +2058,23 @@ impl Cagents {
         if let Some(held) = self.unsaved_terminal_pane(scope, id) {
             return Some(LocalPane::Held(held));
         }
+        let first_send_kind = || {
+            let source = self.shared_first_send_source(card)?;
+            Some(
+                self.workspace_model
+                    .views
+                    .iter()
+                    .find(|view| &view.scope == scope)
+                    .and_then(|view| view.panes.iter().find(|pane| pane.id == id))
+                    .map_or(source, |pane| &pane.kind),
+            )
+        };
         Some(LocalPane::Card {
             card,
-            kind: self.held_reopening_kind(scope, id).unwrap_or(&card.kind),
+            kind: self
+                .held_reopening_kind(scope, id)
+                .or_else(first_send_kind)
+                .unwrap_or(&card.kind),
             title: self
                 .held_reported_title(scope, id)
                 .unwrap_or(card.title.as_str()),
