@@ -1053,9 +1053,14 @@ impl Cagents {
         if !views::same_source_kind(&before.kind, &CardKind::Chat(source.clone())) {
             return None;
         }
+        let title = before
+            .user_title
+            .clone()
+            .unwrap_or_else(|| draft.launch.provider.chat_title().to_owned());
         let change = Change::Update {
             before: before.clone(),
             pane: Pane {
+                title,
                 kind: CardKind::Chat(draft),
                 ..before.clone()
             },
@@ -5952,12 +5957,15 @@ impl Cagents {
                     // a window still showing the stopped conversation it
                     // replaced would otherwise keep showing it, with actions
                     // that no longer apply to what the pane holds.
-                    let replaced = !rolling_back
-                        && matches!(&pane.kind, CardKind::Chat(canonical)
-                        if self.chat_shows_replaced_conversation(pane.id, canonical));
-                    if replaced {
-                        self.release_replaced_conversation(pane.id);
-                    }
+                    let replaced = if !rolling_back
+                        && let CardKind::Chat(canonical) = &pane.kind
+                        && self.chat_shows_replaced_conversation(pane.id, canonical)
+                    {
+                        self.release_replaced_conversation(pane.id, canonical.is_unstarted());
+                        true
+                    } else {
+                        false
+                    };
                     if (*saved != pane.kind || replaced) && !keeps_chat_start {
                         // Runtime metadata can change, but an exact live actor
                         // remains attached unless the session identity changes.

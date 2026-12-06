@@ -7,6 +7,10 @@ use std::ops::Deref;
 #[derive(Debug, Clone)]
 pub(super) enum Failure {
     Generic(String),
+    ChatStart {
+        source: Box<crate::chat::Session>,
+        message: String,
+    },
     Creation {
         incident: uuid::Uuid,
         code: &'static str,
@@ -37,7 +41,9 @@ impl Failure {
     }
     pub(super) fn message(&self) -> &str {
         match self {
-            Self::Generic(message) | Self::Creation { message, .. } => message,
+            Self::Generic(message)
+            | Self::Creation { message, .. }
+            | Self::ChatStart { message, .. } => message,
             Self::Terminal(details) => details.message,
         }
     }

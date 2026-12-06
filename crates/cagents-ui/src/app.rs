@@ -9991,7 +9991,16 @@ impl Cagents {
     }
 
     fn fail_runtime(&mut self, card: CardId, message: String) {
-        let mut failure = self.terminal_failure_payload(card, message.clone());
+        let failure = self.terminal_failure_payload(card, message.clone());
+        self.fail_runtime_with(card, message, failure);
+    }
+
+    fn fail_runtime_with(
+        &mut self,
+        card: CardId,
+        message: String,
+        mut failure: terminal_failure::Failure,
+    ) {
         self.sidebar_state.clear_agent_activity(card);
         self.retire_lsp_card(card);
         match self.cards.remove(&card) {
