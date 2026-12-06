@@ -900,12 +900,9 @@ impl Cagents {
             // needs regardless of file management.
             SidebarAction::FileCommand { key, path, command } => match command {
                 sidebar::FileCommand::RevealInFileManager => {
-                    if crate::device::is_remote() {
-                        self.status = Some(TransientNotice::warning(
-                            "Remote files cannot be revealed in the local file manager",
-                        ));
-                        return ControlFlow::Break(Task::none());
-                    }
+                    // A device window reveals in the device's files instead,
+                    // routed before this (`device_ui::sidebar_route`).
+                    debug_assert!(!crate::device::is_remote());
                     if !self.source_control_is_bound(&key) {
                         return ControlFlow::Break(Task::none());
                     }

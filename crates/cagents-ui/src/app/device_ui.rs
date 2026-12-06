@@ -38,6 +38,9 @@ pub(super) enum SidebarRoute {
     /// The device's Changes or Files panel stands in for the source control
     /// and file lists, which read this computer's checkout.
     DeviceTool(Panel),
+    /// The device's files, open at this folder, stand in for revealing a
+    /// file in this computer's file manager.
+    DeviceFolder(PathBuf),
     /// A checkout's pull request opens on its forge; creating one needs `gh`.
     PullRequest {
         project_id: ProjectId,
@@ -207,8 +210,20 @@ pub(super) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRoute> {
         | SidebarAction::RetryWorktreeOperation(_) => SidebarRoute::Unavailable(
             "A device's worktrees are managed in Device worktrees, in the device menu.",
         ),
+        // Revealing shows the folder holding the item, as a file manager does.
+        SidebarAction::FileCommand {
+            key,
+            path,
+            command: crate::sidebar::FileCommand::RevealInFileManager,
+        } => {
+            let mut folder = key.canonical_path.join(path.as_path());
+            folder.pop();
+            SidebarRoute::DeviceFolder(folder)
+        }
+        // Copying a path writes the device's path to the clipboard, and
+        // renaming and duplicating are never offered.
+        SidebarAction::FileCommand { .. } => return None,
         SidebarAction::OpenFileInEditor { .. }
-        | SidebarAction::FileCommand { .. }
         | SidebarAction::ToggleFilesFilter { .. }
         | SidebarAction::FilesPage { .. }
         | SidebarAction::FilesQueryChanged { .. }
@@ -1416,6 +1431,7 @@ impl Cagents {
                     recreates: None,
                 })
             }
+            SidebarRoute::DeviceFolder(path) => self.browse_device_folder(path),
             SidebarRoute::DeviceTool(panel) => self.update_device(Action::OpenIn {
                 path: self.active_workspace.clone(),
                 panel,
@@ -4793,6 +4809,32 @@ mod tests {
             },
         ] {
             assert_eq!(sidebar_route(&action), None, "{action:?}");
+        }
+        // A file is revealed in the device's files, at its folder; copying
+        // its path is clipboard work, done as locally.
+        let file = |path, command| SidebarAction::FileCommand {
+            key: key.clone(),
+            path: crate::repository::RepoPath::parse(path).unwrap(),
+            command,
+        };
+        let reveal = sidebar::FileCommand::RevealInFileManager;
+        assert_eq!(
+            sidebar_route(&file("src/main.rs", reveal)),
+            Some(SidebarRoute::DeviceFolder("/srv/demo/src".into()))
+        );
+        assert_eq!(
+            sidebar_route(&file("README.md", reveal)),
+            Some(SidebarRoute::DeviceFolder("/srv/demo".into()))
+        );
+        for command in [
+            sidebar::FileCommand::CopyPath,
+            sidebar::FileCommand::CopyRelativePath,
+        ] {
+            assert_eq!(
+                sidebar_route(&file("src/main.rs", command)),
+                None,
+                "{command:?}"
+            );
         }
         assert_eq!(
             sidebar_route(&SidebarAction::ToggleFilesFilter { key }),
