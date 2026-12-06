@@ -85,6 +85,7 @@ STUBS = {
             case ${args[i]} in
                 --root) root=${args[i + 1]} ;;
                 --portal) portal=${args[i + 1]} ;;
+                --env) case ${args[i + 1]} in XDG_CONFIG_HOME=*) config_override=${args[i + 1]#*=} ;; esac ;;
                 # Like `start`, everything after `--` is the program and its arguments.
                 --) program=("${args[@]:i + 1}"); break ;;
                 shot) shot=${args[i + 1]} ;;
@@ -113,7 +114,11 @@ STUBS = {
             rm -f "$STUB_LOG/ui-ran"
             mkdir -p "$root"
             # Like the real harness, a portal session runs the app on its own bus.
-            [ -z "${portal:-}" ] || export DBUS_SESSION_BUS_ADDRESS=stub-portal-bus XDG_CONFIG_HOME=$root/xdg-config
+            if [ -n "${portal:-}" ]; then
+                export DBUS_SESSION_BUS_ADDRESS=stub-portal-bus XDG_CONFIG_HOME=${config_override:-$root/xdg-config}
+            elif [ -n "${config_override:-}" ]; then
+                export XDG_CONFIG_HOME=$config_override
+            fi
             NIRI_SOCKET=stub-niri "${program[@]}" >>"$STUB_LOG/app-output" 2>&1 &
             # The real harness waits for a window that a failed runner never shows.
             [ ! -e "$STUB_LOG/harness-waits" ] || exec sleep STUB_HARNESS_WAIT_SECONDS
@@ -1980,8 +1985,31 @@ class Evidence(unittest.TestCase):
         self.run_tool("stop")
         self.run_tool("start", "after", "--portal", "gtk")
         self.assertEqual(self.run_tool("nested", *show).stdout,
-                         f"stub-portal-bus {self.task}/niri/xdg-config")
+                         f"stub-portal-bus {self.task}/compositor/config")
         self.run_tool("stop")
+
+    @unittest.skipUnless(shutil.which("gio"), "needs GIO to resolve and launch desktop handlers")
+    def test_the_desktop_web_handler_records_links_from_the_portals_environment(self) -> None:
+        self.built()
+        self.run_tool("start", "after", "--portal", "gtk")
+        kwin_env = dict(line.split("=", 1) for line in (self.logs / "kwin-env").read_text().splitlines())
+        bus_env = dict(line.split("=", 1) for line in (self.task / "session/app-env").read_text().splitlines())
+        # Use the portal's configuration and data directories. Exclude system
+        # applications so a missing fixture handler can't launch a browser.
+        env = {key: kwin_env[key] for key in ("HOME", "PATH", "XDG_DATA_HOME", "XDG_RUNTIME_DIR")}
+        env.update(XDG_CONFIG_HOME=bus_env["XDG_CONFIG_HOME"],
+                   XDG_CONFIG_DIRS=str(self.root / "empty"), XDG_DATA_DIRS=str(self.root / "empty"))
+        opened = self.task / "fixture/state/opened-urls"
+        urls = []
+        for scheme in ("http", "https"):
+            default = subprocess.run(["gio", "mime", f"x-scheme-handler/{scheme}"],
+                                     env=env, check=True, capture_output=True, text=True, timeout=HANG_GUARD)
+            self.assertIn("cagents-evidence-url.desktop", default.stdout.splitlines()[0])
+            url = f"{scheme}://example.invalid/path?one=1&two=2"
+            subprocess.run(["gio", "open", url], env=env, check=True, timeout=HANG_GUARD)
+            urls.append(url)
+            self.wait_for(lambda: opened.exists() and opened.read_text().splitlines() == urls,
+                          f"desktop handler recorded {url}")
 
     def test_an_unknown_portal_is_refused_before_the_lock(self) -> None:
         self.built()

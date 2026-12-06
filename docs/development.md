@@ -2910,8 +2910,8 @@ plain SSH. It runs headless: KWin's virtual backend hosts a nested niri session,
 driven by `niri-harness`, running `scripts/run-development --browserless`.
 `build SIDE CHECKOUT --integrated` (or `pair --integrated`) builds that side's UI
 with the embedded browser instead, and its sessions run the runner without
-`--browserless`, for evidence of the integrated lane. Links the app opens still
-go to the fixture's recording `xdg-open`, never a real browser.
+`--browserless`, for evidence of the integrated lane. The fixture records web
+links handed to the desktop portal or `xdg-open` in `state/opened-urls`.
 Add `start SIDE --instance NAME` to opt a new task into a named instance.
 It stays in the existing private compositor through the runner's `--in-session`
 mode; CLI and cleanup use the same name. The task keeps that selection across

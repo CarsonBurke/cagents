@@ -1213,6 +1213,26 @@ run_session() {
     fi
     mkdir -m 700 "$runtime"
     mkdir -p -- "$compositor_home"/{home,config,data,cache,state}
+    # The portal launches the desktop's default web handler, independently of
+    # the app's PATH. Give both session buses the same recording handler.
+    mkdir -p -- "$compositor_home/data/applications"
+    cat >"$compositor_home/data/applications/cagents-evidence-url.desktop" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=Native evidence URL recorder
+NoDisplay=true
+Exec=/usr/bin/env HOME=$fixture/home XDG_STATE_HOME=$fixture/state $fixture/bin/xdg-open %u
+MimeType=x-scheme-handler/http;x-scheme-handler/https;
+DESKTOP
+    cat >"$compositor_home/config/mimeapps.list" <<'MIME'
+[Default Applications]
+x-scheme-handler/http=cagents-evidence-url.desktop;
+x-scheme-handler/https=cagents-evidence-url.desktop;
+
+[Added Associations]
+x-scheme-handler/http=cagents-evidence-url.desktop;
+x-scheme-handler/https=cagents-evidence-url.desktop;
+MIME
     # KWin owns only this task's nested compositor window. Give its client
     # framebuffer both requested dimensions before niri fits its logical width;
     # scaling the old fixed 1280x800 frame also scaled away the vertical space.
@@ -1284,7 +1304,8 @@ run_inner() {
     # The nested compositor is a window in the virtual KWin desktop, which
     # sets the viewport that shots and window checks measure against.
     if ! timeout -k 5 "$startup_outer_timeout" niri-harness start --name "$session_name" --root "$harness_root" --timeout "$startup_timeout" \
-        --backend window --width "$width" ${portal:+--portal "$portal"} -- "$self" --task "$task" __app "$side" \
+        --backend window --width "$width" --env "XDG_CONFIG_HOME=$compositor_home/config" \
+        ${portal:+--portal "$portal"} -- "$self" --task "$task" __app "$side" \
         >"$logs/harness-$side.log" 2>&1; then
         failure="the app window did not appear; see $logs/harness-$side.log, $harness_root/session.log and $logs/ui-$side.log"
     elif ! source_is_current; then
