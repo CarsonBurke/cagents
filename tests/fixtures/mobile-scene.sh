@@ -49,25 +49,33 @@ channel_id() {
 # tell.)
 spawned=$fixture/mobile-scene.agents
 
-# titled JSON TITLE: whether a session listing names a session TITLE, as a
-# terminal agent is titled from fixture-terminal-turns.json.
+# titled JSON TITLE: whether a session listing names a session TITLE that
+# hasn't exited, as a terminal agent is titled from
+# fixture-terminal-turns.json.
 titled() {
-    jq -e --arg title "$2" 'any(.data.sessions[]; .title == $title)' <<<"$1" >/dev/null
+    jq -e --arg title "$2" 'any(.data.sessions[]; .title == $title and .state != "exited")' <<<"$1" >/dev/null
+}
+
+# remember PROMPT AGENT: records that AGENT was spawned for PROMPT, in
+# place of any earlier one.
+remember() {
+    { awk -F '\t' -v prompt="$1" '$1 != prompt' "$spawned" 2>/dev/null || true; printf '%s\t%s\n' "$1" "$2"; } >"$spawned.new"
+    mv -- "$spawned.new" "$spawned"
 }
 
 # chat PROJECT CHANNEL PROMPT [STATE]: a chat agent that reads the frames
 # written just before it, which its first turn opens as it starts. The one
-# an earlier run left in the channel stays, and says so when it is no
-# longer in STATE.
+# an earlier run left in the channel stays unless it exited, and says so
+# when it is no longer in STATE.
 chat() {
-    local project=$projects/$1 channel agent listing state
+    local project=$projects/$1 channel agent listing state spawned_json
     channel=$(channel_id "$project" "$2")
     [ -n "$channel" ] || { printf 'mobile-scene: no channel %s in %s; run sidebar-rail-scene.sh seed\n' "$2" "$1" >&2; return 1; }
     agent=$(awk -F '\t' -v prompt="$3" '$1 == prompt { id = $2 } END { print id }' "$spawned" 2>/dev/null || true)
     if [ -n "$agent" ]; then
         listing=$(evidence cli --json ls --channel "$channel")
         state=$(jq -r --arg agent "$agent" 'first(.data.sessions[] | select(.agent == $agent) | .state) // empty' <<<"$listing")
-        if [ -n "$state" ]; then
+        if [ -n "$state" ] && [ "$state" != exited ]; then
             printf 'mobile-scene: kept "%s" from an earlier run\n' "$3" >&2
             if [ -n "${4:-}" ] && [ "$state" != "$4" ]; then
                 printf 'mobile-scene: it is %s now, not %s; a fresh native-evidence task starts it again\n' "$state" "$4" >&2
@@ -75,10 +83,15 @@ chat() {
             return 0
         fi
     fi
-    agent=$(evidence cli --json agent spawn --provider claude --model haiku --surface chat \
-        --repository "$project" --channel "$channel" --prompt "$3" | jq -er '.data.agent.id')
-    { grep -Fv "$3"$'\t' "$spawned" 2>/dev/null || true; printf '%s\t%s\n' "$3" "$agent"; } >"$spawned.new"
-    mv -- "$spawned.new" "$spawned"
+    spawned_json=$(evidence cli --json agent spawn --provider claude --model haiku --surface chat \
+        --repository "$project" --channel "$channel" --prompt "$3")
+    # Recorded before anything else can fail, so a run that stops later
+    # still keeps this agent rather than starting another.
+    if ! agent=$(jq -er '.data.agent.id' <<<"$spawned_json"); then
+        printf 'mobile-scene: spawned "%s" but found no agent ID in:\n%s\n' "$3" "$spawned_json" >&2
+        return 1
+    fi
+    remember "$3" "$agent"
     sleep 4
 }
 
@@ -114,19 +127,26 @@ JSON
 JSON
     chat glacier-ml "Eval harness" "Run the full evaluation suite against the new tokenizer"
 
+    # A second failure, so a section holds more than one card to clear at once.
+    cat >"$frames" <<'JSON'
+{"type":"result","uuid":"m-failed2-@TURN@","subtype":"error_during_execution","is_error":true,"errors":["Chrome failed to start: no display for the login test's browser."]}
+{"_end":true}
+JSON
+    chat atlas "Flaky login test" "Find why the login test fails on CI one run in ten"
+
     cat >"$frames" <<'JSON'
 {"type":"assistant","uuid":"m-approve-@TURN@-a","message":{"id":"m-approve-@TURN@-a","role":"assistant","content":[{"type":"text","text":"The rail badges are drawn twice when a channel has both unread and waiting agents. I've fixed the count; now I need to clear the stale build output before the snapshot tests will pass."}]}}
 {"type":"control_request","request_id":"m-permission-@TURN@","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"m-tool-@TURN@","input":{"command":"rm -rf target/snapshots && cargo test -p cagents-ui-kit rail::","description":"Clear stale snapshots and rerun the rail tests"}}}
 {"_sleep":3600}
 JSON
-    chat cagents "Sidebar rail" "Fix the rail badge counting waiting agents twice"
+    chat cagents "Sidebar rail" "Fix the rail badge counting waiting agents twice" waiting
 
     cat >"$frames" <<'JSON'
 {"type":"assistant","uuid":"m-question-@TURN@-a","message":{"id":"m-question-@TURN@-a","role":"assistant","content":[{"type":"text","text":"I found three crash reports for resume on iOS 18. They have different stacks, so I'd like to start with the one that matters most to you."}]}}
 {"type":"control_request","request_id":"m-question-@TURN@","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","tool_use_id":"m-qtool-@TURN@","input":{"questions":[{"question":"Which crash report should I start with?","header":"Report","multiSelect":false,"options":[{"label":"Newest","description":"From this morning's TestFlight build"},{"label":"Most frequent","description":"Seen 40 times this week"},{"label":"Oldest open","description":"Reported by a customer in October"}]}]}}}
 {"_sleep":3600}
 JSON
-    chat ferry "Crash on resume" "Find why the app crashes when resuming from the background"
+    chat ferry "Crash on resume" "Find why the app crashes when resuming from the background" waiting
 
     # Terminal agents: one at work, one stopped at a permission prompt.
     cat >"$config/fixture-terminal-turns.json" <<'JSON'
