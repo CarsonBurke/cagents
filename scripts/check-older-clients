@@ -8,7 +8,8 @@ that proof, but CI does not run Rust tests. A protocol bump that merges beside a
 change to the older clients can leave them unproven, so this runs on the merge
 result: PROTOCOL_VERSION must have a recording, which must be the latest, and
 every literal `proven_at` must name it. It checks the claim, not the proof: a
-re-proof still needs the Rust test.
+re-proof still needs the Rust test. Named capabilities use independent
+recordings under wire-formats/capabilities and leave the baseline proof intact.
 """
 
 import argparse

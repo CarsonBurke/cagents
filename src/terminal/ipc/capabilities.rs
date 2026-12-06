@@ -13,15 +13,21 @@ const MAX_NAMES_BYTES: usize = 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Capability {
     WorkspaceSequence,
+    WorkspaceSequenceNamed,
 }
 
 impl Capability {
-    const ALL: &[Self] = &[Self::WorkspaceSequence];
+    const ALL: &[Self] = &[Self::WorkspaceSequence, Self::WorkspaceSequenceNamed];
 
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::WorkspaceSequence => "workspace.sequence.v1",
+            Self::WorkspaceSequenceNamed => "workspace.sequence.named.v1",
         }
+    }
+
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|entry| entry.name() == name)
     }
 
     fn bit(self) -> u64 {
@@ -96,7 +102,7 @@ fn read_capabilities(trailing: &[u8]) -> Result<Option<Capabilities>, postcard::
     }
     let mut known = Capabilities::default();
     for name in names.split('\n') {
-        if let Some(capability) = Capability::ALL.iter().find(|entry| entry.name() == name) {
+        if let Some(capability) = Capability::from_name(name) {
             known.0 |= capability.bit();
         }
     }
@@ -136,7 +142,7 @@ mod tests {
             &(
                 283_u16,
                 MAGIC,
-                "workspace.sequence.v1\nfuture.v1\nworkspace.sequence.v1",
+                "workspace.sequence.v1\nfuture.v1\nworkspace.sequence.named.v1\nworkspace.sequence.v1",
             ),
         )
         .unwrap();
