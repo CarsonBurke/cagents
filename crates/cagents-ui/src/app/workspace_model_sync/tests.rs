@@ -5821,47 +5821,58 @@ fn an_unchanged_explicit_open_acknowledges_the_pending_reopen() {
 
 #[test]
 fn an_observed_reopen_cancels_an_outstanding_publication_for_the_previous_close() {
-    let (mut app, project, repository) = app_with_project();
-    let mut closed = registry(Vec::new());
-    closed.sequence = 2;
-    closed.closed_projects.push(repository.clone());
-    // As after a successful picker read, the sidebar holds the provisional
-    // open while the shared model still holds the original close.
-    assert!(app.install_workspace_model_snapshot(closed.clone()));
-    let requests = intercept_publishes(&mut app);
-    app.project_ui.reopening.insert(project, repository.clone());
-    app.publish_project_opened(project);
-    let pending = requests.try_recv_request().expect("queued explicit reopen");
-    let request = pending.reopen.as_ref().unwrap();
+    for through_picker in [true, false] {
+        let (mut app, project, repository) = app_with_project();
+        let mut closed = registry(Vec::new());
+        closed.sequence = 2;
+        closed.closed_projects.push(repository.clone());
+        // As after a successful picker read, the sidebar holds the provisional
+        // open while the shared model still holds the original close.
+        assert!(app.install_workspace_model_snapshot(closed.clone()));
+        let requests = intercept_publishes(&mut app);
+        if through_picker {
+            app.project_ui.reopening.insert(project, repository.clone());
+            app.publish_project_opened(project);
+        } else {
+            let remote = held_project(&repository);
+            app.publish_model_edit(ModelEdit::ReopenProject {
+                repository: repository.clone(),
+                name: remote.name,
+                kind: remote.kind,
+            });
+        }
+        let pending = requests.try_recv_request().expect("queued explicit reopen");
+        let request = pending.reopen.as_ref().unwrap();
 
-    let mut reopened = closed.clone();
-    reopened.closed_projects.clear();
-    reopened.projects.push(held_project(&repository));
-    reopened.sequence = 1;
-    drop(app.apply_workspace_model_update(connected(reopened.clone())));
-    assert!(
-        !request.cancelled.is_cancelled(),
-        "a stale read proves no reopen"
-    );
-    assert!(app.project_ui.is_reopening(&repository));
-    reopened.sequence = 3;
-    drop(app.apply_workspace_model_update(connected(reopened)));
-    assert!(request.cancelled.is_cancelled());
-    assert!(!app.project_ui.is_reopening(&repository));
+        let mut reopened = closed.clone();
+        reopened.closed_projects.clear();
+        reopened.projects.push(held_project(&repository));
+        reopened.sequence = 1;
+        drop(app.apply_workspace_model_update(connected(reopened.clone())));
+        assert!(
+            !request.cancelled.is_cancelled(),
+            "a stale read proves no reopen"
+        );
+        assert_eq!(app.project_ui.is_reopening(&repository), through_picker);
+        reopened.sequence = 3;
+        drop(app.apply_workspace_model_update(connected(reopened)));
+        assert!(request.cancelled.is_cancelled());
+        assert!(!app.project_ui.is_reopening(&repository));
 
-    closed.sequence = 4;
-    drop(app.apply_workspace_model_update(connected(closed.clone())));
-    assert!(app.project_ui.closed.contains(&repository));
-    assert!(app.workspace_model.project(&repository).is_none());
-    // A successor registry must not rebind a request whose original close
-    // was already superseded.
-    closed.identity = uuid::Uuid::new_v4();
-    drop(app.apply_workspace_model_update(connected(closed)));
-    assert!(
-        drain(&requests)
-            .iter()
-            .all(|edit| !matches!(edit, ModelEdit::ReopenProject { .. }))
-    );
+        closed.sequence = 4;
+        drop(app.apply_workspace_model_update(connected(closed.clone())));
+        assert!(app.project_ui.closed.contains(&repository));
+        assert!(app.workspace_model.project(&repository).is_none());
+        // A successor registry must not rebind a request whose original close
+        // was already superseded.
+        closed.identity = uuid::Uuid::new_v4();
+        drop(app.apply_workspace_model_update(connected(closed)));
+        assert!(
+            drain(&requests)
+                .iter()
+                .all(|edit| !matches!(edit, ModelEdit::ReopenProject { .. }))
+        );
+    }
 }
 
 #[test]

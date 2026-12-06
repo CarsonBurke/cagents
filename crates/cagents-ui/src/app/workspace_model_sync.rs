@@ -2090,7 +2090,8 @@ impl Cagents {
         self.shared_views.quarantined.extend(fenced);
         let pending_reopen = same_registry
             && (!self.project_ui.reopening.is_empty()
-                || !self.project_ui.resolving_picks.is_empty());
+                || !self.project_ui.resolving_picks.is_empty()
+                || !self.project_ui.published_reopens.is_empty());
         for project in &model.projects {
             if pending_reopen
                 && self
