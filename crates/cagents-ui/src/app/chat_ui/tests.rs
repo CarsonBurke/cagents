@@ -16999,15 +16999,14 @@ fn a_pane_a_view_brings_back_after_its_stop_goes_once_it_is_placed() {
     assert!(app.chat_ui.attempt(card).is_none());
 }
 
-/// A closed pane's conversation stopped, and another window then put a
-/// different conversation in the pane before the view refused the removal.
-/// The pane comes back with that conversation, which the stop was nothing
-/// to: it stays and attaches.
+/// Another window replaces the conversation in a closed pane before the
+/// view refuses its removal. The new conversation opens with the local
+/// draft while the original conversation keeps its queue and any refusal.
 #[test]
 fn a_pane_given_a_new_conversation_after_its_stop_stays_when_it_comes_back() {
     let prompt = "Keep this local draft after the pane comes back.";
     let attachment = chat::Attachment::file("/fixture/handoff-note.txt");
-    for same_allocation in [false, true] {
+    for (same_allocation, refused) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let card = live_chat(&mut app, Some(KNOWN_THREAD));
         let channel = active_shared_channel(&mut app, card);
@@ -17017,7 +17016,13 @@ fn a_pane_given_a_new_conversation_after_its_stop_stays_when_it_comes_back() {
         };
         drop(app.update(Message::CloseCard(card)));
         let target = app.background_close_for_test(card).unwrap();
-        drop(app.update(Message::ChatUi(Action::Retired(target, Ok(())))));
+        let outcome = if refused {
+            Err("the daemon kept the old conversation".into())
+        } else {
+            Ok(())
+        };
+        drop(app.update(Message::ChatUi(Action::Retired(target, outcome))));
+        assert_eq!(app.has_close_failure_notices(), refused);
         let queued =
             chat::QueuedMessage::new("old-waiting".into(), "Waiting on the old thread".into());
         Arc::make_mut(&mut app.durable).kept_chat_drafts.insert(
@@ -17056,6 +17061,7 @@ fn a_pane_given_a_new_conversation_after_its_stop_stays_when_it_comes_back() {
         let (archive, draft) = app.durable.kept_chat_drafts.iter().next().unwrap();
         assert_eq!(app.kept_chat_entry(*archive).unwrap().session, source);
         assert_eq!(draft.waiting, vec![queued]);
+        assert_eq!(app.has_close_failure_notices(), refused);
         app.publish_view_changes();
         assert!(
             !app.shared_views.pending.iter().any(|(_, _, change)| {

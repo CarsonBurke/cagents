@@ -1291,6 +1291,20 @@ impl Cagents {
         self.show_returned_close(card)
     }
 
+    /// The closed descriptor still identifies the owner of any saved queue
+    /// even when the stop was refused or its in-memory record is gone.
+    pub(in crate::app) fn reclaim_replaced_closed_chat_draft(
+        &mut self,
+        card: CardId,
+        source: &chat::Session,
+        replacement: &chat::Session,
+    ) {
+        if !source.is_unstarted() && !returned_pane_source_matches(source, replacement) {
+            self.forget_saved_draft_echo(card);
+            self.reclaim_reused_pane_draft(card, source.clone());
+        }
+    }
+
     /// Admission is already replacing the pane. Let that path save the
     /// removal together with the replacement and its draft.
     pub(super) fn release_reused_pane_removal(&mut self, card: CardId) -> Task<Message> {
