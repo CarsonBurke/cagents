@@ -3207,12 +3207,33 @@ fn work_in_progress_waits_for_its_outcome_and_is_not_shown_as_done() {
         .collect::<Vec<_>>();
     assert_eq!(remaining, ["Opening report.pdf from fw16… 10%"]);
 
-    log.record_at(TransientNotice::warning("Saving is behind."), now);
-    assert_eq!(log.severity(), Some(NoticeSeverity::Warning));
+    log.record_at(
+        TransientNotice::progress(key.clone(), "Opening report.pdf from fw16… 10%"),
+        now,
+    );
+    assert_eq!(
+        log.recent().next().map(|entry| entry.repeats),
+        Some(1),
+        "the same work raised again is not a repeat"
+    );
 
-    log.resolve(key);
-    assert_eq!(log.len(), 1, "resolving the work withdraws only its notice");
-    assert_eq!(log.severity(), Some(NoticeSeverity::Warning));
+    // A flood of failures pushes out older failures before the work.
+    for n in 0..NOTICE_LOG_CAPACITY {
+        log.record_at(TransientNotice::error(format!("Failure {n}")), now);
+    }
+    assert!(log.has(key.clone()), "work under way outlasts a flood");
+
+    log.record_at(TransientNotice::warning("Saving is behind."), now);
+    assert_eq!(log.severity(), Some(NoticeSeverity::Error));
+
+    let before = log.len();
+    log.resolve(key.clone());
+    assert_eq!(
+        log.len(),
+        before - 1,
+        "resolving the work withdraws only its notice"
+    );
+    assert!(!log.has(key));
 }
 
 /// A key names one operation on one object: raising it again replaces

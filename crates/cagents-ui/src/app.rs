@@ -524,7 +524,11 @@ impl NoticeLog {
         if let Some(index) = previous {
             let mut entry = self.entries.remove(index).expect("index came from the log");
             if entry.notice == notice {
-                entry.repeats = entry.repeats.saturating_add(1);
+                // Work under way raised again is the same work, not a repeat:
+                // "Repeated 2 times" would read as a second copy running.
+                if notice.severity != NoticeSeverity::Progress {
+                    entry.repeats = entry.repeats.saturating_add(1);
+                }
                 entry.expires_at = expires_at;
                 self.entries.push_back(entry);
                 return;
@@ -543,14 +547,19 @@ impl NoticeLog {
             // The notice just recorded always stays: it is what the reader is
             // being told now. Among the rest the oldest entry of the lowest
             // severity goes first, so a run of confirmations or warnings
-            // cannot push out a failure that nothing has resolved.
+            // cannot push out a failure that nothing has resolved. Work under
+            // way goes last of all: its operation is still running and will
+            // resolve it, and running operations are few.
             let earlier = self.entries.len() - 1;
             let index = self
                 .entries
                 .iter()
                 .take(earlier)
                 .enumerate()
-                .min_by_key(|(_, entry)| entry.notice.severity)
+                .min_by_key(|(_, entry)| {
+                    let severity = entry.notice.severity;
+                    (severity == NoticeSeverity::Progress, severity)
+                })
                 .map(|(index, _)| index)
                 .expect("an overflowing log holds more than the new entry");
             self.entries.remove(index);
