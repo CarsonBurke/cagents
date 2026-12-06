@@ -10230,13 +10230,6 @@ impl Cagents {
         let Some(word) = runtime.file_completion_word() else {
             return Task::none();
         };
-        if crate::device::is_remote() {
-            return if runtime.file_suggestions.show_device_notice() {
-                self.update_device(super::device_ui::Action::Open)
-            } else {
-                Task::none()
-            };
-        }
         let checkout = &runtime.session.launch.recipe.working_directory;
         let opened = previous_word != Some(word);
         let Some(request) = runtime

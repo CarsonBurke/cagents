@@ -11,9 +11,14 @@ use super::completion;
 /// Recheck on composer input so even checkouts without file watches stay
 /// current, while a burst of typing shares one listing.
 const MAX_AGE: Duration = Duration::from_secs(2);
+/// A device's listing comes over its connection with the rest of a
+/// source-control snapshot, so a device window rechecks less often.
+const DEVICE_MAX_AGE: Duration = Duration::from_secs(15);
 const INITIAL_RETRY_DELAY: Duration = Duration::from_millis(250);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// A device's read crosses its connection, which may be slow to answer.
+const DEVICE_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The allocation identifies one read, even across leaving and returning to
 /// the same checkout while its old read is still running.
@@ -72,7 +77,77 @@ impl Request {
         &self,
         previous: Option<Arc<[String]>>,
     ) -> Result<ReadResult, ReadError> {
+        if crate::device::is_remote() {
+            return self.read_device(previous).await;
+        }
         Self::read_with(&mut self.command(), previous).await
+    }
+
+    /// A device window's conversation works in a checkout on the device, so
+    /// the device's Git lists it: the same listing, from the source-control
+    /// snapshot the device's Files and Changes read.
+    async fn read_device(&self, previous: Option<Arc<[String]>>) -> Result<ReadResult, ReadError> {
+        use crate::repository::{RepositoryRequest, SnapshotOptions, SnapshotRead};
+        let worktree = (*self.0).clone();
+        let cancellation = crate::process::CancellationToken::default();
+        let reader = cancellation.clone();
+        let read = tokio::task::spawn_blocking(move || {
+            cagents_source_control::answer_repository(
+                RepositoryRequest::Snapshot {
+                    worktree,
+                    options: SnapshotOptions {
+                        untracked_changes: false,
+                        untracked_files: true,
+                    },
+                    previous: None,
+                    files: true,
+                },
+                &reader,
+            )?
+            .into_snapshot()
+        });
+        let snapshot = match tokio::time::timeout(DEVICE_READ_TIMEOUT, read).await {
+            Err(_) => {
+                cancellation.cancel();
+                return Err(ReadError {
+                    reason: Failure::TimedOut,
+                    detail: "the device's file listing timed out".into(),
+                });
+            }
+            Ok(Err(error)) => {
+                return Err(ReadError {
+                    reason: Failure::ListingFailed,
+                    detail: error.to_string(),
+                });
+            }
+            Ok(Ok(Err(error))) => {
+                return Err(ReadError {
+                    reason: if error.contains("not a git repository") {
+                        Failure::NotRepository
+                    } else if error.starts_with("The device checkout could not be found") {
+                        Failure::CheckoutUnavailable
+                    } else {
+                        Failure::ListingFailed
+                    },
+                    detail: error,
+                });
+            }
+            Ok(Ok(Ok(SnapshotRead::Unchanged))) => return Ok(ReadResult::Unchanged),
+            Ok(Ok(Ok(SnapshotRead::Changed { snapshot, .. }))) => snapshot,
+        };
+        let mut paths: Vec<String> = snapshot
+            .files
+            .paths
+            .iter()
+            .filter_map(|path| path.as_os_str().to_str().map(str::to_owned))
+            .collect();
+        paths.sort_unstable();
+        paths.dedup();
+        Ok(if previous.as_deref() == Some(paths.as_slice()) {
+            ReadResult::Unchanged
+        } else {
+            ReadResult::Listed(paths.into())
+        })
     }
 
     async fn read_with(
@@ -169,7 +244,6 @@ struct Finished {
 pub(super) struct State {
     finished: Option<Finished>,
     pending: Option<Request>,
-    device_notice_shown: bool,
 }
 
 impl State {
@@ -178,8 +252,9 @@ impl State {
         self.pending = None;
     }
 
-    pub(super) fn show_device_notice(&mut self) -> bool {
-        !std::mem::replace(&mut self.device_notice_shown, true)
+    #[cfg(test)]
+    pub(super) fn is_reading(&self) -> bool {
+        self.pending.is_some()
     }
 
     pub(super) fn begin(&mut self, checkout: &Path, now: Instant, opened: bool) -> Option<Request> {
@@ -246,7 +321,11 @@ impl State {
         finished.failure = result.as_ref().err().map(|error| error.reason);
         let delay = if finished.failure.is_none() {
             finished.next_retry_delay = INITIAL_RETRY_DELAY;
-            MAX_AGE
+            if crate::device::is_remote() {
+                DEVICE_MAX_AGE
+            } else {
+                MAX_AGE
+            }
         } else {
             let delay = finished.next_retry_delay;
             finished.next_retry_delay = (delay * 2).min(MAX_RETRY_DELAY);
