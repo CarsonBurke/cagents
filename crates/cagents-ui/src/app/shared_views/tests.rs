@@ -6348,6 +6348,70 @@ fn closed_terminal_shared_adoption_preserves_closure_and_both_drafts() {
 }
 
 #[test]
+fn shared_terminal_reappearance_saves_with_its_predecessors_close() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let mut canonical = app.durable.cards[0].clone();
+    let old = canonical.id;
+    let CardKind::Terminal(terminal) = &canonical.kind else {
+        panic!("terminal fixture")
+    };
+    let terminal = terminal.clone();
+    let (runtime, _) = crate::session::SessionRuntime::open(
+        directory.path().join("state.sqlite3"),
+        crate::model::BootId::new("peer-terminal-reappearance"),
+    )
+    .unwrap();
+    runtime.snapshot(Arc::clone(&app.durable));
+    runtime.flush(Duration::from_secs(5)).unwrap();
+    let store = runtime.operation_store();
+    app.session = Some(runtime);
+
+    // Both peer edges were received before the window writer checkpointed
+    // the old pane's retirement.
+    app.shared_views.closed.insert(old);
+    app.detach_shared_pane(old);
+    canonical.id = CardId::new();
+    let pane = Pane::from_card(&canonical, None).unwrap();
+    assert!(
+        store
+            .load_card(old, None)
+            .unwrap()
+            .unwrap()
+            .existence
+            .is_open()
+    );
+    app.prepare_terminal_restoration(&pane);
+    assert_eq!(app.shared_views.restorations.len(), 1);
+    assert!(app.shared_views.adoptions.is_empty());
+    let durable = Arc::make_mut(&mut app.durable);
+    durable.focused = Some(canonical.id);
+    durable.cards.push(canonical.clone());
+    let runtime = app.session.as_ref().unwrap();
+    runtime.snapshot_terminal_panes(
+        Arc::clone(&app.durable),
+        Vec::new(),
+        app.shared_views.restorations.clone(),
+    );
+    runtime.flush(Duration::from_secs(5)).unwrap();
+
+    let retired = store.load_card(old, None).unwrap().unwrap();
+    assert_eq!(retired.existence, app.card_state(old).unwrap().existence);
+    assert_eq!(retired.kind, CardKind::Terminal(terminal.clone()));
+    let reopened = store.load_card(canonical.id, None).unwrap().unwrap();
+    assert!(reopened.existence.is_open());
+    assert_eq!(reopened.kind, CardKind::Terminal(terminal));
+    assert_eq!(
+        store
+            .load_workspace(app.durable.id, None)
+            .unwrap()
+            .unwrap()
+            .focused,
+        Some(canonical.id)
+    );
+}
+
+#[test]
 fn shared_pull_request_adoption_initializes_native_viewer() {
     let (mut app, channel, _, mut pane) = fixture();
     pane.kind = CardKind::PullRequests(crate::model::PullRequestView {

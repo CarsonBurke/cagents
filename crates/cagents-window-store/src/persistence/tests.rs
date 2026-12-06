@@ -936,6 +936,57 @@ fn closed_terminal_admission_selects_actual_owner_among_archives() {
     assert_eq!(owner, canonical.to_string());
 }
 
+#[test]
+fn canonical_terminal_restoration_cannot_take_an_unconfirmed_owner() {
+    let directory = tempdir().unwrap();
+    let boot_id = boot("terminal-without-close");
+    let store = StateStore::open(directory.path().join("state.sqlite3"), boot_id.clone()).unwrap();
+    let mut state = workspace_with_terminal(&boot_id);
+    let alias = state.cards[0].id;
+    let CardKind::Terminal(session) = &state.cards[0].kind else {
+        panic!("terminal fixture")
+    };
+    let terminal = session.id;
+    let mut lane = SaveLane::default();
+    lane.save(&store, &state).unwrap();
+
+    // Omitting a pane from a snapshot is not a confirmed close.
+    let mut canonical = state.cards[0].clone();
+    canonical.id = CardId::new();
+    state.cards = vec![canonical.clone()].into();
+    state.focused = Some(canonical.id);
+    let commit = store
+        .save_workspace_with_terminal_panes(
+            &state,
+            SnapshotBase {
+                workspace: lane.workspace,
+                cards: &lane.cards,
+            },
+            &[],
+            &[TerminalPaneRestoration {
+                canonical: canonical.id,
+                terminal,
+            }],
+        )
+        .unwrap();
+    assert!(
+        commit.refused.iter().any(|error| {
+            matches!(error, StoreError::Card { card, .. } if *card == canonical.id)
+        })
+    );
+    assert!(store.load_card(canonical.id, None).unwrap().is_none());
+    let inner = store.lock_inner().unwrap();
+    let owner: String = inner
+        .connection
+        .query_row(
+            "SELECT card_id FROM terminal_recipes WHERE terminal_id=?1",
+            [terminal.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(owner, alias.to_string());
+}
+
 /// A terminal ownership transfer commits with its own two panes or not at
 /// all, but another pane storage refuses is set aside as in any snapshot.
 /// Refusing the window for it left every other pane unsaved, and every

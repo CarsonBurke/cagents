@@ -516,19 +516,20 @@ pub struct TerminalPaneAdoption {
     pub terminal: TerminalId,
 }
 
-/// A daemon-authorized canonical terminal whose archived owner is resolved by
-/// the persistence writer. The UI never needs to read storage to enqueue it.
+/// A daemon-authorized canonical terminal whose retired owner is resolved by
+/// the persistence writer. Its old pane can close in the same checkpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TerminalPaneRestoration {
     pub canonical: CardId,
     pub terminal: TerminalId,
 }
 
-fn select_closed_terminal_adoption(
+fn select_terminal_adoption(
     connection: &Connection,
     state: &WorkspaceState,
     canonical: CardId,
     terminal: TerminalId,
+    closes_with_snapshot: bool,
 ) -> Result<Option<TerminalPaneAdoption>> {
     let owner: Option<(String, String, String)> = connection
         .query_row(
@@ -542,19 +543,20 @@ fn select_closed_terminal_adoption(
         return Ok(None);
     };
     let alias = parse_id("terminal owner", &owner)?;
-    if alias == canonical
-        || workspace != state.id.to_string()
-        || !matches!(
-            from_json::<Existence>("terminal owner existence", &existence)?,
-            Existence::Closed { .. }
-        )
-    {
+    if alias == canonical || workspace != state.id.to_string() {
         return Ok(None);
     }
     let Some(source) = state.cards.iter().find(|card| card.id == alias) else {
         return Ok(None);
     };
-    if source.existence != from_json::<Existence>("terminal owner existence", &existence)?
+    let stored = from_json::<Existence>("terminal owner existence", &existence)?;
+    // A canonical shared pane can be presented in the same snapshot that
+    // records its predecessor's close. The adoption transaction checks the
+    // old card's generation and moves its recipe with that tombstone.
+    let matching_closure = source.existence == stored
+        || (closes_with_snapshot && stored.is_open() && !is_snapshot_absence(&source.existence));
+    if source.existence.is_open()
+        || !matching_closure
         || !matches!(&source.kind, CardKind::Terminal(session) if session.id == terminal)
     {
         return Ok(None);
@@ -1015,7 +1017,7 @@ impl StateStore {
     ) -> Result<Option<TerminalPaneAdoption>> {
         let inner = self.lock_inner()?;
         ensure_open(&inner)?;
-        select_closed_terminal_adoption(&inner.connection, state, canonical, terminal)
+        select_terminal_adoption(&inner.connection, state, canonical, terminal, false)
     }
 
     /// Repair one already-closed historical owner from an authoritative shared
@@ -1330,11 +1332,12 @@ impl StateStore {
                 );
                 continue;
             }
-            if let Some(adoption) = select_closed_terminal_adoption(
+            if let Some(adoption) = select_terminal_adoption(
                 &transaction,
                 state,
                 restoration.canonical,
                 restoration.terminal,
+                true,
             )? && !adoptions.contains(&adoption)
             {
                 adoptions.push(adoption);
