@@ -92,6 +92,9 @@ const RECOGNIZED: u8 = 2;
 /// conversation its launch names, if any, but the launch carries options exact
 /// recovery won't replay.
 const CONFIRMED: u8 = 3;
+/// A provider report withheld exact identity, and the observed launch could
+/// not fit in a saved hint. The original launch is not recovery authority.
+const UNCONFIRMED_REPORT_HINT: &str = r#"{"version":4}"#;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -180,6 +183,9 @@ pub fn names_conversation(launch: &LaunchRecipe) -> bool {
 /// left: the hint is recognition-only, observation never confirmed the
 /// conversation the launch, or the agent's observed launch, names.
 pub fn reopens_unconfirmed_conversation(hint: &str, launch: &LaunchRecipe) -> bool {
+    if hint == UNCONFIRMED_REPORT_HINT {
+        return true;
+    }
     if hint.len() > MAX_HINT_BYTES {
         return false;
     }
@@ -499,6 +505,11 @@ pub fn observed_hint_from_launch(launch: &LaunchRecipe) -> Option<String> {
     })
     .ok()?;
     (hint.len() <= MAX_HINT_BYTES).then_some(hint)
+}
+
+/// Whether a saved hint prevents using the terminal's original resume arguments.
+pub fn withholds_original_resume(hint: &str) -> bool {
+    hint == UNCONFIRMED_REPORT_HINT || observed_launch_from_hint(hint).is_some()
 }
 
 pub fn observed_launch_from_hint(hint: &str) -> Option<LaunchRecipe> {
@@ -2194,7 +2205,11 @@ fn recovery_evidence(
     // Even when the launch is too large to persist a hint, a live report can
     // revoke old resume authority before a native handoff uses other evidence.
     if reported.is_some() {
-        Half::Found((hint.ok().flatten(), reported))
+        let hint = hint
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| UNCONFIRMED_REPORT_HINT.into());
+        Half::Found((Some(hint), reported))
     } else {
         observed_half(hint.map(|hint| hint.map(|hint| (Some(hint), None))))
     }

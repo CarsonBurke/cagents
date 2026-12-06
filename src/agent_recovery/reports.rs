@@ -377,7 +377,10 @@ fn send_hook(provider: Provider) -> Option<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::agent_recovery::{recipe_from_hint, recovery_evidence, recovery_observation};
+    use crate::model::agent_recovery::{
+        recipe_from_hint, recovery_evidence, recovery_observation,
+        reopens_unconfirmed_conversation, withholds_original_resume,
+    };
 
     const OLD: &str = "a1b2c3d4-1111-4111-8111-123456789abc";
     const NEW: &str = "a1b2c3d4-2222-4111-8111-123456789abc";
@@ -567,16 +570,21 @@ mod tests {
         let hint = recovery_observation(
             &ProcessView::Proc(temp.path().join("proc")),
             101,
-            launch,
+            launch.clone(),
             81,
             true,
             Some(&report),
         );
         assert_eq!(hint, Ok(None));
-        assert_eq!(
-            recovery_evidence(hint, Some(report.clone())).resolve(),
-            Ok(Some((None, Some(report))))
-        );
+        let (saved_hint, live_report) = recovery_evidence(hint, Some(report.clone()))
+            .resolve()
+            .unwrap()
+            .unwrap();
+        let saved_hint = saved_hint.unwrap();
+        assert_eq!(live_report, Some(report));
+        assert_eq!(recipe_from_hint(&saved_hint), None);
+        assert!(withholds_original_resume(&saved_hint));
+        assert!(reopens_unconfirmed_conversation(&saved_hint, &launch));
     }
 
     #[test]
