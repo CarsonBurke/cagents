@@ -154,22 +154,25 @@ other than `hello` first gets a `bad_request` error and the bridge exits.
 `features` lists the optional capabilities this computer serves, as strings.
 Show a control only when the feature behind it is listed. Where the person
 would look for a missing one, say that it needs a newer cagents on that
-computer, naming it by `host`, rather than offering an action that fails.
+computer, by the name the person knows it by, rather than offering an action
+that fails.
 Decide by features, never by comparing `server_version`.
 
 | Feature | Capability |
 | --- | --- |
 | `conversation_details` | `conversation.output`, `conversation.diff`, `conversation.image` and `conversation.send_image`. |
 
-- An absent `features` means none: the computer predates the list.
+- An absent `features` means the computer predates the list and has no
+  feature beyond what `conversation_details` says.
 - The order means nothing, and a client ignores a feature it doesn't know.
 - A feature can span ops, parameters, fields, events and a changed rule for
   an existing op, so `unknown_op` can't stand in for it.
 - A computer lists a feature only when it serves all of it in the negotiated
   API version.
 - A feature's meaning never changes. A capability that must change in a way
-  an older client can't follow gets a new name; the computer can keep
-  listing the old one while it still serves it.
+  an older client can't follow gets a new name, and the computer keeps
+  serving and listing the old one for as long as it speaks this API
+  version.
 - Per-session fields, such as `terminal_watchable`, still say whether one
   session allows the action now. A feature says the computer can do it at
   all.
