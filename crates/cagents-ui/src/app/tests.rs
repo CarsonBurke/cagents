@@ -12281,6 +12281,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         settings_draft: SettingsDraft::from_settings(&settings),
         settings_base: settings.clone(),
         settings_save_generation: 0,
+        pending_chat_preferences: HashMap::new(),
         settings_ack_generation: 0,
         settings_reset_generation: None,
         settings_save_lane: Arc::new(std::sync::Mutex::new(None)),
