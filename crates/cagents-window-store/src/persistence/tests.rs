@@ -955,7 +955,7 @@ fn canonical_terminal_restoration_cannot_take_an_unconfirmed_owner() {
     canonical.id = CardId::new();
     state.cards = vec![canonical.clone()].into();
     state.focused = Some(canonical.id);
-    let commit = store
+    let refusal = store
         .save_workspace_with_terminal_panes(
             &state,
             SnapshotBase {
@@ -968,11 +968,15 @@ fn canonical_terminal_restoration_cannot_take_an_unconfirmed_owner() {
                 terminal,
             }],
         )
-        .unwrap();
+        .unwrap_err();
+    assert!(matches!(refusal, StoreError::Card { card, .. } if card == canonical.id));
     assert!(
-        commit.refused.iter().any(|error| {
-            matches!(error, StoreError::Card { card, .. } if *card == canonical.id)
-        })
+        store
+            .load_card(alias, None)
+            .unwrap()
+            .unwrap()
+            .existence
+            .is_open()
     );
     assert!(store.load_card(canonical.id, None).unwrap().is_none());
     let inner = store.lock_inner().unwrap();
