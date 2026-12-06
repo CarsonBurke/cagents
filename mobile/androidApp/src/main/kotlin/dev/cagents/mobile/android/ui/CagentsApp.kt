@@ -59,7 +59,7 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel()) {
         navigator.push(PairingRoute(offer))
     }
 
-    // A conversation asked for from outside, such as from a notification.
+    // A conversation the app's own notification asked for.
     val requested by vm.requestedConversation.collectAsStateWithLifecycle()
     LaunchedEffect(requested) {
         val session = requested ?: return@LaunchedEffect
@@ -67,7 +67,7 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel()) {
             if (navigator.destination != Destination.Attention) navigator.select(Destination.Agents)
             navigator.openConversation(session)
         }
-        vm.conversationOpened()
+        vm.conversationOpened(session)
     }
 
 

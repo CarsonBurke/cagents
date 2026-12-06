@@ -36,5 +36,13 @@
                 <data android:scheme="cagents-mobile" android:host="pair" />
             </intent-filter>
         </activity>
+        <!-- Opens a conversation for the app's own notifications. Not exported:
+             another app can't start it, nor pass a session to MainActivity. -->
+        <activity
+            android:name=".OpenConversationActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.NoDisplay" />
     </application>
 </manifest>

@@ -72,6 +72,8 @@ class AppGraph(private val app: Application) {
         ),
         config = ControllerConfig(clientVersion = BuildConfig.VERSION_NAME),
     )
+    /** Conversations the app's own notifications ask to open. */
+    val conversationLinks = ConversationLinks()
     /** Asks for the person before the app shows anything; see [AppLock]. */
     val lock = AppLock(
         preferences = StoredLockPreferences(app),

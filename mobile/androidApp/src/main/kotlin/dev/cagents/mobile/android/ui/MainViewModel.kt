@@ -93,16 +93,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         .distinctUntilChanged()
         .stateIn(viewModelScope, SharingStarted.Eagerly, Link(remote.value))
 
-    private val _requestedConversation = MutableStateFlow<String?>(null)
-    /** A conversation asked for from outside the app, such as a notification, until it is shown. */
-    val requestedConversation: StateFlow<String?> = _requestedConversation.asStateFlow()
+    /** A conversation the app's own notification asked for, until it is shown. */
+    val requestedConversation: StateFlow<String?> = graph.conversationLinks.requested
 
-    fun requestConversation(session: String) {
-        _requestedConversation.value = session
-    }
-
-    fun conversationOpened() {
-        _requestedConversation.value = null
+    fun conversationOpened(session: String) {
+        graph.conversationLinks.opened(session)
     }
 
     private val _phoneKey = MutableStateFlow<Result<PhoneKeyInfo>?>(null)
