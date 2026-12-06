@@ -209,6 +209,25 @@ class OfflineReviewCache(unittest.TestCase):
         context = self.graphql(self.refresh_query())
         self.assertIn("PR_fixture57", context.stdout)
 
+    def test_live_checkout_query_matches_the_existing_worktree_and_remote_branch(self):
+        seed = json.loads(self.helper("--live").stdout)
+        source = (ROOT / "src/github/checkout.rs").read_text()
+        query = re.search(r'"(query\(\$owner:[^"]+)"', source)[1]
+        response = json.loads(self.graphql(query).stdout.split("\n\n", 1)[1])
+        repository = response["data"]["repository"]
+        self.assertEqual(repository["viewerPermission"], "WRITE")
+        head = repository["pullRequest"]
+        branch = head["headRefName"]
+        self.assertEqual(head["headRepository"], {
+            "name": "fixture-app", "owner": {"login": "octo-org"}, "viewerPermission": "WRITE",
+            "url": "https://github.com/octo-org/fixture-app", "sshUrl": "git@github.com:octo-org/fixture-app.git",
+        })
+        self.assertEqual(self.git(seed["worktree"], "symbolic-ref", "--short", "HEAD"), branch)
+        self.assertEqual(self.git(seed["worktree"], "rev-parse", "HEAD"), head["headRefOid"])
+        self.assertEqual(self.git(seed["worktree"], "rev-parse", "--abbrev-ref", "@{upstream}"), f"origin/{branch}")
+        ref = f"refs/heads/{branch}"
+        self.assertEqual(self.git(seed["project"], "ls-remote", "--refs", "origin", ref), f"{head['headRefOid']}\t{ref}")
+
     def test_website_review_has_four_files_two_already_viewed(self):
         printed = json.loads(self.helper("--live", "--website").stdout)
         review = json.loads(self.graphql(self.refresh_query()).stdout.split("\n\n", 1)[1])

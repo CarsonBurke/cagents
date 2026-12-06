@@ -268,6 +268,7 @@ def seed_live_review(fixture, project, config, oids, entries, viewed=()):
     if not upstream.exists():
         git(fixture, "init", "--quiet", "--bare", str(upstream))
     git(project, "push", "--quiet", upstream.as_uri(), f"+{oids['base']}:refs/heads/main",
+        f"+{oids['head']}:refs/heads/{BRANCH}",
         f"+{oids['head']}:refs/pull/{NUMBER}/head")
     git(project, "config", "--replace-all", f"url.{upstream.as_uri()}.insteadOf", MIXED_CASE_REMOTE)
     write(config / "fixture-forge-canonical-repository", CANONICAL_SLUG + "\n")

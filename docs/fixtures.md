@@ -475,7 +475,7 @@ no pull requests and no review requests except those seeded below:
 | `gh pr list ... --json FIELDS` | `[]`, or the seeded pull requests below; `--author @me` means `fixture` |
 | `gh pr view N` | a seeded pull request, or gh's error for an unknown number |
 | `gh pr checks N` | gh's `no checks reported` for a seeded pull request; a seed's checks reach the app through `statusCheckRollup` in `gh pr view` and the queries below instead |
-| `gh api graphql` | the seeded open pull requests for the review-request poll and the pull request browser, and their review-request history; empty pages for the browser's search; not found for a pull request's own queries |
+| `gh api graphql` | seeded open pull requests and review-request history, empty search pages, and review and checkout data for pull requests with `fixtureReviewFiles` |
 | `gh api repos/OWNER/NAME/issues?creator=LOGIN&...` | the creator's most recently updated seeded pull request, with an `Etag` that changes when that row does, and gh's `HTTP 304` failure when `If-None-Match` still matches it |
 | `gh api repos/OWNER/NAME/releases` | `[]`; any other REST endpoint is `404 Not Found` |
 
@@ -620,8 +620,9 @@ evidence shot sidebar-avatar
 Run the review fixture with `--live` in a fresh native-evidence task. It gives
 the project the remote `https://github.com/Octo-Org/Fixture-App` while the
 forge reports `octo-org/fixture-app` as the canonical name. The forge answers
-review context, files and discussion reads for #57, and Git fetches the
-base and head from the fixture's local repository.
+review context, files, discussion and checkout reads for #57. Git fetches the
+base, pull request head and `fix/cache-key` branch from the fixture's local
+repository.
 
 ```sh
 scripts/native-evidence env python3 -I "$PWD/tests/fixtures/offline-review-cache.py" --live
@@ -630,7 +631,8 @@ scripts/native-evidence cli project open '{fixture}/project'
 
 Open **Pull requests in project** from the Worktrees pane and select
 **Key the response cache by locale**. The review should load its two changed
-files from a fresh fetch and show the review controls. Use the regular
+files from a fresh fetch and show the review controls. **Check out pull
+request** offers the existing `.worktrees/cache-key` checkout. Use the regular
 cached fixture below for a read-only review with a draft. The forge enables
 fresh review reads per pull request through its `fixtureReviewFiles` array.
 To supply canonical casing for another repository, put its `OWNER/NAME` in
