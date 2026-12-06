@@ -233,10 +233,7 @@ mod tests {
             let Some(CardRuntime::PullRequests(pane)) = app.cards.get_mut(&card) else {
                 panic!("review pane");
             };
-            drop(
-                pane.review
-                    .update(Action::Open(test_support::target(number))),
-            );
+            drop(pane.review.update(Action::Open(target)));
             let generation = pane.review.selection_generation();
             drop(pane.review.update(Action::Loaded {
                 generation,
