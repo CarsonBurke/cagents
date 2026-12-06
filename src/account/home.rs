@@ -915,7 +915,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let homes = Homes::at(directory.path().join("accounts"));
         let (key, home) = homes.create(Provider::Claude, None).unwrap();
-        fs::remove_dir(&home).unwrap();
+        fs::rename(&home, directory.path().join("original-home")).unwrap();
         let target = directory.path().join("target");
         fs::create_dir_all(&target).unwrap();
         fs::write(target.join("file"), "x").unwrap();
