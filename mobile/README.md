@@ -186,3 +186,35 @@ Settings:
 ```sh
 scripts/mobile-pair-fixture authorize 'ssh-ed25519 AAAA...'
 ```
+
+### Capture the app against a busy computer
+
+For screenshots and review evidence of what the app really shows, run it in a
+headless emulator on the build host, paired with a native-evidence fixture
+computer whose daemon holds a realistic set of agents. From an SSH shell on the
+build host, in the task's tool copy (`.worktrees/cev-NAME-tool`, made by
+`scripts/native-evidence --remote fw16`), with the task's session running:
+
+```sh
+export CAGENTS_EVIDENCE_TASK=~/.local/state/cev/NAME
+tests/fixtures/sidebar-rail-scene.sh seed      # once: projects and channels
+tests/fixtures/mobile-scene.sh live            # the agents a phone would see
+scripts/mobile-emulator start                  # 2 cores, 2 GiB, no window
+scripts/mobile-emulator install androidApp-debug.apk
+scripts/mobile-pair-fixture start "$CAGENTS_EVIDENCE_TASK/target-before/dev-runtime" \
+    --evidence-task "$CAGENTS_EVIDENCE_TASK"
+scripts/mobile-emulator pair "$(scripts/mobile-pair-fixture code)"
+scripts/mobile-pair-fixture allow              # once the phone shows its fingerprint
+scripts/mobile-emulator shot sessions          # shots/sessions.webp
+tests/fixtures/mobile-scene.sh stream          # the working chat streams its answer
+scripts/mobile-emulator adb shell input tap X Y
+scripts/mobile-emulator stop; scripts/mobile-pair-fixture stop
+```
+
+The scene has chats waiting on an approval and on a question, one at work
+that streams its answer on `stream`, finished and failed ones, and terminal
+agents. `mobile-emulator shot` uses the emulator's own capture: with software
+rendering, `adb shell screencap` can keep returning the launch splash.
+`adb shell cmd uimode night yes` gives the dark theme, and `wm size` with
+`wm density` a tablet-sized layout. The pairing screen names the build host's
+user and hostname; mask them before publishing a capture.

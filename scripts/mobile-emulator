@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# Run the Android app in a headless emulator on the machine with the Android
+# SDK (the build host, fw16), for evidence of what the app really shows.
+#
+#   scripts/mobile-emulator start [--avd NAME] [--port PORT]   # boot, wait until ready
+#   scripts/mobile-emulator install APK                       # install or replace the app
+#   scripts/mobile-emulator pair CODE                         # open a pairing code in the app
+#   scripts/mobile-emulator shot NAME [DIR]                   # DIR/NAME.webp (default ./shots)
+#   scripts/mobile-emulator adb ARGUMENTS...                  # adb, aimed at this emulator
+#   scripts/mobile-emulator stop                              # shut it down
+#
+# The host is shared with its owner and other agents, so the emulator is
+# modest and leaves nothing behind: 2 cores and 2 GiB, no window, audio or
+# boot animation, software rendering, and -read-only, which runs a copy of
+# the AVD's disk that is thrown away at exit, so several agents can boot the
+# same AVD and none of them changes it. It still uses KVM. Stop it as soon
+# as you have the evidence; `start` refuses to run a second one on a port.
+#
+# The AVD defaults to cagents-mobile (Android 36, 1080x2400 at 420 dpi, a
+# virtual-scene back camera). Pair it with scripts/mobile-pair-fixture, which
+# the emulator reaches at 10.0.2.2: `pair CODE` opens the code the way the
+# system camera would, and the app asks before using it.
+#
+# Over SSH from another machine, run this from the build host's checkout,
+# such as the tool copy native-evidence keeps at .worktrees/cev-TASK-tool.
+set -euo pipefail
+
+sdk=${ANDROID_HOME:-$HOME/Android/Sdk}
+port=${CAGENTS_EMULATOR_PORT:-5580}
+avd=${CAGENTS_EMULATOR_AVD:-cagents-mobile}
+adb=$sdk/platform-tools/adb
+die() { echo "mobile-emulator: $*" >&2; exit 1; }
+[ $# -ge 1 ] || die "usage: see the comment at the top of $0"
+command=$1
+shift
+while [ $# -gt 0 ] && [ "$command" = start ]; do
+    case $1 in
+        --avd) avd=$2; shift 2 ;;
+        --port) port=$2; shift 2 ;;
+        *) die "unknown option $1" ;;
+    esac
+done
+serial=emulator-$port
+state=${XDG_RUNTIME_DIR:-/tmp}/cagents-mobile-emulator-$port
+device() { "$adb" -s "$serial" "$@"; }
+
+case $command in
+start)
+    [ -x "$sdk/emulator/emulator" ] || die "no emulator under $sdk; install it with sdkmanager emulator"
+    if [ -s "$state.pid" ] && kill -0 "$(cat "$state.pid")" 2>/dev/null; then
+        die "an emulator already runs on port $port (pid $(cat "$state.pid")); stop it or pick --port"
+    fi
+    "$adb" start-server >/dev/null 2>&1
+    setsid nohup nice -n 10 "$sdk/emulator/emulator" -avd "$avd" -port "$port" -read-only \
+        -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect \
+        -cores 2 -memory 2048 -camera-back virtualscene >"$state.log" 2>&1 </dev/null &
+    echo $! >"$state.pid"
+    deadline=$((SECONDS + 300))
+    until [ "$(device shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; do
+        kill -0 "$(cat "$state.pid")" 2>/dev/null || die "the emulator exited; see $state.log"
+        [ $SECONDS -lt $deadline ] || die "not booted after 300 s; see $state.log"
+        sleep 2
+    done
+    # Steady screenshots: no animations, a fixed clock and full battery,
+    # no notification icons, and the screen kept on.
+    device shell settings put global window_animation_scale 0
+    device shell settings put global transition_animation_scale 0
+    device shell settings put global animator_duration_scale 0
+    device shell svc power stayon true
+    device shell settings put global sysui_demo_allowed 1
+    device shell am broadcast -a com.android.systemui.demo -e command enter >/dev/null
+    device shell am broadcast -a com.android.systemui.demo -e command clock -e hhmm 0930 >/dev/null
+    device shell am broadcast -a com.android.systemui.demo -e command battery -e level 100 -e plugged false >/dev/null
+    device shell am broadcast -a com.android.systemui.demo -e command notifications -e visible false >/dev/null
+    device shell am broadcast -a com.android.systemui.demo -e command network -e wifi show -e level 4 >/dev/null
+    device shell input keyevent KEYCODE_WAKEUP
+    device shell wm dismiss-keyguard 2>/dev/null || true
+    echo "$serial ready ($avd)"
+    ;;
+install)
+    [ $# -eq 1 ] || die "install needs an APK"
+    device install -r "$1"
+    ;;
+pair)
+    [ $# -eq 1 ] || die "pair needs a pairing code"
+    device shell am start -a android.intent.action.VIEW -c android.intent.category.BROWSABLE -d "\"$1\"" >/dev/null
+    ;;
+shot)
+    [ $# -ge 1 ] || die "shot needs a name"
+    dir=${2:-shots}
+    mkdir -p "$dir"
+    # The emulator's own capture of its display: with software rendering,
+    # the guest's screencap can keep returning the launch splash.
+    png=$(cd "$dir" && pwd)/$1.png
+    device emu screenrecord screenshot "$png" >/dev/null
+    for _ in $(seq 20); do [ -s "$png" ] && break; sleep 0.25; done
+    [ -s "$png" ] || die "the emulator wrote no screenshot"
+    magick "$png" -quality 90 "$dir/$1.webp"
+    rm "$png"
+    echo "$dir/$1.webp"
+    ;;
+adb) device "$@" ;;
+stop)
+    if [ -s "$state.pid" ]; then
+        pid=$(cat "$state.pid")
+        device emu kill >/dev/null 2>&1 || true
+        for _ in $(seq 30); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+        kill "$pid" 2>/dev/null || true
+    fi
+    rm -f "$state.pid"
+    echo "stopped $serial"
+    ;;
+*) die "unknown command $command" ;;
+esac
