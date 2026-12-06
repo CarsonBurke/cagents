@@ -1597,27 +1597,23 @@ fn limits(
         ));
     }
     let path = concurrency::path().map_err(|error| refused(error.to_string()))?;
-    let unwritable = |error: std::io::Error| refused(format!("{}: {error}", path.display()));
-    // Both given replace whatever the file holds, even a file that cannot be
-    // read, which is how a person repairs it.
-    let mut limits = match (per_caller, total) {
-        (Some(per_caller), Some(total)) => concurrency::Limits { per_caller, total },
-        _ => concurrency::load().map_err(|error| {
-            refused(format!(
-                "{}: {error}. The daemon is using the defaults; `--per-caller N --total N` together replace the file",
-                path.display()
-            ))
-        })?,
+    let unreadable = |error| {
+        refused(format!(
+            "{}: {error}. The daemon is using the defaults; `--per-caller N --total N` together replace the file",
+            path.display()
+        ))
     };
-    if changed {
-        limits = concurrency::Limits {
-            per_caller: per_caller.unwrap_or(limits.per_caller),
-            total: total.unwrap_or(limits.total),
-        }
-        .validate()
-        .map_err(refused)?;
-        concurrency::save(limits).map_err(unwritable)?;
-    }
+    let limits = if changed {
+        concurrency::update(per_caller, total).map_err(|error| match error {
+            concurrency::UpdateError::Read(error) => unreadable(error),
+            concurrency::UpdateError::Invalid(error) => refused(error),
+            concurrency::UpdateError::Write(error) => {
+                refused(format!("{}: {error}", path.display()))
+            }
+        })?
+    } else {
+        concurrency::load().map_err(unreadable)?
+    };
     Ok(CommandOutput {
         command: "agent.limits",
         human: if changed {
