@@ -7758,6 +7758,25 @@ fn a_reorder_waiting_for_seed_follows_only_adopted_canonical_panes() {
             app.workspace.order().collect::<Vec<_>>(),
             vec![first.id, alias.id, next.id]
         );
+        let expected_width = if alias_is_anchor {
+            None
+        } else {
+            drop(app.update(Message::ChromeUi(chrome_ui::Action::Rename(alias.id))));
+            drop(
+                app.update(Message::ChromeUi(chrome_ui::Action::RenameChanged(
+                    "Pinned alias".into(),
+                ))),
+            );
+            drop(app.update(Message::ChromeUi(chrome_ui::Action::RenameSubmit)));
+            drop(app.update(Message::ResizeCard {
+                card: alias.id,
+                width: 860.0,
+            }));
+            drop(app.update(Message::ResizeCardFinished(alias.id)));
+            let width = app.card_state(alias.id).unwrap().width_fraction;
+            assert_ne!(width, alias.width_fraction);
+            Some(width)
+        };
         assert!(requests.try_recv_request().is_err());
 
         let before = app.workspace_model.clone();
@@ -7783,34 +7802,55 @@ fn a_reorder_waiting_for_seed_follows_only_adopted_canonical_panes() {
         }
         drop(app.apply_workspace_model_update(seeded_view(seed, &before, &accepted)));
 
-        let mut published = Vec::new();
-        while let Ok(request) = requests.try_recv_request() {
-            if let ModelEdit::ChangeView {
-                scope: reported,
-                change: Change::Move { id, before },
-                ..
-            } = &request.edit
-            {
-                assert_eq!(reported, &scope);
-                assert!(
-                    !block_adoption,
-                    "a blocked adoption grants no canonical placement authority"
-                );
-                assert_ne!(*id, alias.id);
-                assert_ne!(*before, Some(alias.id));
-                published.push(request);
-            }
-        }
+        let published = std::iter::from_fn(|| requests.try_recv_request().ok())
+            .filter(|request| matches!(&request.edit, ModelEdit::ChangeView { .. }))
+            .collect::<Vec<_>>();
         if block_adoption {
+            assert!(
+                published.is_empty(),
+                "a blocked adoption grants no canonical placement authority"
+            );
             assert!(app.shared_views.blocked.contains(&scope));
             assert!(app.card_state(alias.id).unwrap().existence.is_open());
             continue;
         }
-        assert_eq!(published.len(), 1);
+        let mut operations = HashSet::new();
+        let mut moves = 0;
+        for request in &published {
+            let ModelEdit::ChangeView {
+                scope: reported,
+                operation,
+                change,
+                ..
+            } = &request.edit
+            else {
+                unreachable!()
+            };
+            assert_eq!(reported, &scope);
+            assert!(operations.insert(*operation));
+            match change {
+                Change::Move { id, before } => {
+                    assert_ne!(*id, alias.id);
+                    assert_ne!(*before, Some(alias.id));
+                    moves += 1;
+                }
+                Change::Update { before, pane } => {
+                    assert_eq!(pane.id, canonical.id);
+                    assert_eq!(pane.kind, before.kind);
+                    assert_eq!(pane.user_title.as_deref(), Some("Pinned alias"));
+                    assert_eq!(Some(pane.width_fraction), expected_width);
+                }
+                unexpected => panic!("unexpected seeded publication: {unexpected:?}"),
+            }
+        }
+        assert_eq!(moves, 1);
+        assert_eq!(published.len(), 1 + usize::from(expected_width.is_some()));
         let order = [first.id, canonical.id, next.id];
         assert_eq!(app.workspace.order().collect::<Vec<_>>(), order);
-        let reply = commit_fixture_view_edit(&mut accepted, published.pop().unwrap());
-        drop(app.apply_workspace_model_update(reply));
+        for request in published {
+            let reply = commit_fixture_view_edit(&mut accepted, request);
+            drop(app.apply_workspace_model_update(reply));
+        }
         app.persist();
         assert_eq!(app.workspace.order().collect::<Vec<_>>(), order);
         assert!(requests.try_recv_request().is_err());
