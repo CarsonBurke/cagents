@@ -4,6 +4,7 @@
 #
 #   scripts/mobile-pair-fixture start CAGENTS_BIN_DIR [--host ADDRESS]... [--port PORT]
 #                                     [--host-key ed25519|ecdsa|rsa] [--certificate]
+#                                     [--evidence-task TASK]
 #   scripts/mobile-pair-fixture code              # prints a new pairing code, writes code.png
 #   scripts/mobile-pair-fixture requests          # the phone's request, once it has asked
 #   scripts/mobile-pair-fixture allow | decline   # answer it, as the desktop's popover does
@@ -27,6 +28,16 @@
 # allow does what `Pairing::allow` does: it replaces the one-time line with
 # the phone's restricted `--mobile` line and writes the decision.
 #
+# --evidence-task TASK runs the phone's bridges in that native-evidence
+# task's fixture instead, through `native-evidence --task TASK cli`, so the
+# phone sees the fixture's daemon and the sessions a steps file or `cli`
+# made there, beside the desktop app's capture of the same data. The bridge
+# then works while the task's session runs, as its daemon does. Give it the
+# task's directory on this machine, such as ~/.local/state/cev/NAME on the
+# build host, and CAGENTS_BIN_DIR as that task's side, such as
+# TASK/target-before/dev-runtime. NATIVE_EVIDENCE names the tool to run
+# (default: the task's tool copy from `--remote`, else this checkout's).
+#
 # --host-key picks the host key's type, ed25519 by default; pairing codes
 # need ed25519, but a computer set up by hand may have any. --certificate
 # also gives sshd a host certificate for it, signed by a throwaway CA, which
@@ -42,6 +53,16 @@ base=${CAGENTS_PAIR_FIXTURE:-/var/tmp/cagents-pair-fixture-$USER}
 state=$base/state
 
 die() { echo "mobile-pair-fixture: $*" >&2; exit 1; }
+
+# What an authorized phone's key runs: the bridge, with a HOME and runtime
+# directory of the fixture's own, or inside a native-evidence task's fixture.
+bridge_command() {
+    if [ -n "${evidence_task:-}" ]; then
+        printf '%s --task %s cli daemon bridge --mobile' "${evidence_tool:?}" "$evidence_task"
+    else
+        printf 'env HOME=%s/home XDG_RUNTIME_DIR=%s/run %s/cagents daemon bridge --mobile' "$base" "$base" "$bin"
+    fi
+}
 [ $# -ge 1 ] || die "usage: see the comment at the top of $0"
 command=$1
 shift
@@ -56,9 +77,18 @@ start)
     port=2244
     key_type=ed25519
     certificate=false
+    evidence_task=
     while [ $# -gt 0 ]; do
         case $1 in
             --host) hosts+=("$2"); shift 2 ;;
+            --evidence-task)
+                [ -f "$2/.native-evidence" ] || die "$2 is not a native-evidence task directory"
+                evidence_task=$(cd "$2" && pwd)
+                # It goes into an authorized_keys command="..." unquoted.
+                [[ $evidence_task =~ ^[A-Za-z0-9._/-]+$ ]] ||
+                    die "--evidence-task's path may hold only letters, digits, dots, dashes, underscores and slashes"
+                shift 2
+                ;;
             --port) port=$2; shift 2 ;;
             --host-key)
                 case $2 in ed25519 | ecdsa | rsa) key_type=$2 ;; *) die "--host-key is ed25519, ecdsa or rsa" ;; esac
@@ -99,6 +129,18 @@ EOF
         printf 'port=%q\n' "$port"
         printf 'key_type=%q\n' "$key_type"
         printf 'hosts=(%s)\n' "$(printf '%q ' "${hosts[@]}")"
+        printf 'evidence_task=%q\n' "$evidence_task"
+        if [ -n "$evidence_task" ]; then
+            tool=${NATIVE_EVIDENCE:-}
+            if [ -z "$tool" ]; then
+                # The copy `--remote` made for this task runs its sessions;
+                # otherwise the checkout this script came from.
+                tool=$(dirname "$0")/native-evidence
+                copy=$(git -C "$(dirname "$0")" rev-parse --show-toplevel 2>/dev/null)/.worktrees/cev-${evidence_task##*/}-tool/scripts/native-evidence
+                [ -x "$copy" ] && tool=$copy
+            fi
+            printf 'evidence_tool=%q\n' "$(cd "$(dirname "$tool")" && pwd)/${tool##*/}"
+        fi
     } >"$state"
     sshd=$(command -v sshd || echo /usr/sbin/sshd)
     "$sshd" -f "$base/sshd_config" -E "$base/sshd.log"
@@ -208,17 +250,15 @@ allow | decline)
     [ -e "$base/pairing" ] || die "no pairing; run code first"
     # shellcheck source=/dev/null
     source "$state"
-    /usr/bin/python3 -I - "$base" "$bin" "$command" <<'PY'
+    /usr/bin/python3 -I - "$base" "$command" "$(bridge_command)" <<'PY'
 import json, os, sys, tempfile
-base, bin_dir, outcome = sys.argv[1:]
+base, outcome, bridge = sys.argv[1:]
 directory, line = open(os.path.join(base, "pairing")).read().split("\n", 1)
 request = json.load(open(os.path.join(directory, "request.json")))
 keys_path = os.path.join(base, "authorized_keys")
 kept = [l for l in open(keys_path).read().splitlines(keepends=True) if l != line]
 if outcome == "allow":
-    environment = f"HOME={base}/home XDG_RUNTIME_DIR={base}/run"
-    kept.append(f'command="env {environment} {bin_dir}/cagents daemon bridge --mobile",restrict '
-                f"{request['key']} {request['name']}\n")
+    kept.append(f'command="{bridge}",restrict {request["key"]} {request["name"]}\n')
 with open(keys_path, "w") as f:
     f.writelines(kept)
 word = "allowed" if outcome == "allow" else "declined"
@@ -237,8 +277,7 @@ authorize)
     [[ $* != *$'\n'* && $* =~ $pattern ]] || die "authorize needs an Ed25519 or P-256 phone public key"
     key="${BASH_REMATCH[2]} ${BASH_REMATCH[3]}"
     ssh-keygen -lf /dev/stdin <<<"$key" >/dev/null 2>&1 || die "invalid phone public key"
-    printf 'command="env HOME=%s/home XDG_RUNTIME_DIR=%s/run %s/cagents daemon bridge --mobile",restrict %s phone-by-hand\n' \
-        "$base" "$base" "$bin" "$key" >>"$base/authorized_keys"
+    printf 'command="%s",restrict %s phone-by-hand\n' "$(bridge_command)" "$key" >>"$base/authorized_keys"
     echo "authorized $key"
     ;;
 stop)

@@ -2950,7 +2950,9 @@ scripts/native-evidence stop
 
 For a realistic workspace instead of an empty one, `scripts/native-evidence seed
 --profile realistic` generates one with [`scripts/fixture-workspace`](fixture-workspace.md)
-and saves it as the seed.
+and saves it as the seed. `seed-device NAME --profile NAME` does the same for a
+[fixture device](fixtures.md#a-device), whose home then keeps projects and
+agent histories of its own.
 
 Run `scripts/native-evidence --help` for every command. Beyond a hand-written
 harness, it provides:

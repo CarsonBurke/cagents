@@ -894,7 +894,7 @@ fn a_refused_card_is_named_with_its_remedy() {
     assert!(!line.contains("closing the pane"), "{line}");
 }
 
-fn launch_recipe(working_directory: impl Into<PathBuf>) -> LaunchRecipe {
+pub(super) fn launch_recipe(working_directory: impl Into<PathBuf>) -> LaunchRecipe {
     LaunchRecipe {
         unset_environment: Default::default(),
         program: "/bin/sh".into(),

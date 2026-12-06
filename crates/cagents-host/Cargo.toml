@@ -38,6 +38,7 @@ name = "codex_continuity_qualification"
 required-features = ["qualification"]
 
 [dependencies]
+cagents-conversation-history = { path = "../cagents-conversation-history", features = ["host"] }
 cagents-source-control = { path = "../cagents-source-control", features = ["host"] }
 cagents-fixture-workspace = { path = "../cagents-fixture-workspace" }
 cagents = { path = "../..", default-features = false, features = ["host"] }

@@ -114,6 +114,13 @@ pub enum Operation {
     CloseTerminalRetained(Box<crate::close_proof::RetainedCloseRequest>),
     /// Receipt sizes on this backend, with no displaying-machine paths.
     ImageAssetSizes(Vec<crate::chat::ImageReference>),
+    /// A device window's Resume conversation: a
+    /// `cagents_conversation_history::wire::Request` as JSON text, answered
+    /// from this device's provider histories. As text, like
+    /// [`Operation::Repository`], so its request can grow without moving the
+    /// protocol. Appended wire tag, since
+    /// [`crate::terminal_ipc::CONVERSATION_HISTORY_PROTOCOL`].
+    ConversationHistory(String),
 }
 /// Removing a project preserves independently owned sessions. Deleting a
 /// checkout closes all sessions inside the directory that is going away.
@@ -237,6 +244,8 @@ pub enum Reply {
     TerminalRetainedClosed,
     /// One size (or unknown) per requested receipt, in request order.
     ImageAssetSizes(Vec<Option<u64>>),
+    /// The answer to [`Operation::ConversationHistory`], as JSON text.
+    ConversationHistory(String),
 }
 
 /// Daemon-resolved directories used for workspace navigation. No displaying
@@ -345,6 +354,9 @@ pub fn execute(operation: Operation) -> Result<Reply, String> {
         Operation::AccountProbeAfterLogin { account } => probe_account(account, true, true),
         Operation::Repository(_) => {
             Err("Repository operations require the daemon's Git service".into())
+        }
+        Operation::ConversationHistory(_) => {
+            Err("Conversation histories are read by the daemon's history service".into())
         }
         Operation::Home => {
             let path = std::env::var_os("HOME")
@@ -2934,6 +2946,39 @@ pub fn request_read(operation: Operation) -> Result<Reply, ReadFailure> {
         ready_client,
         read_failure,
     )
+}
+
+/// A connection that sends several reads in turn, as a listing read page by
+/// page does, to a daemon that answers operations appended at protocol
+/// `since`. An older daemon is refused before anything is sent, in the
+/// words `outdated` gives it for the device's name, or for none when it is
+/// this computer's, since it could not decode the operation.
+#[cfg(feature = "ui")]
+pub struct ReadConnection(crate::control::ControlClient);
+
+#[cfg(feature = "ui")]
+impl ReadConnection {
+    pub fn open(
+        since: u16,
+        outdated: impl FnOnce(Option<&str>) -> String,
+    ) -> Result<Self, ReadFailure> {
+        let client = connect_described(
+            crate::agent_execution::Authority::from_environment(),
+            crate::control::daemon_autostart_disabled(),
+            || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
+            ready_client,
+            read_failure,
+        )?;
+        if client.protocol() < since {
+            let device = crate::device::selected().map(|device| device.name.as_str());
+            return Err(ReadFailure::Failed(outdated(device)));
+        }
+        Ok(Self(client))
+    }
+
+    pub fn request(&mut self, operation: Operation) -> Result<Reply, ReadFailure> {
+        self.0.device_operation(operation).map_err(read_failure)
+    }
 }
 
 /// [`request`] for a caller that leaves its state as it was, and says so,

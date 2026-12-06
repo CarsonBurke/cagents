@@ -204,6 +204,7 @@ fn snapshot(reading: &[&Row], observed_at: u64) -> UsageSnapshot {
         observed_at,
         source: UsageSource::Recorded,
         plan: None,
+        codex_partial_observations: Default::default(),
         codex_plan_observed_at: None,
         plan_display_name: None,
         rate_limit_tier: None,

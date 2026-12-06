@@ -305,8 +305,20 @@ fn select_reset<'a>(
         // first attempt already depleted the originally selected one.
         let reset = resets
             .iter()
-            .find(|reset| reset.id == id && (recovery || reset.is_available(now)))
+            .find(|reset| reset.id == id)
             .ok_or_else(|| AppError::new("account_reset", "The original reset is no longer listed. Its result remains unconfirmed; do not spend a different reset with this key"))?;
+        if reset.scopes.is_empty() {
+            return Err(AppError::new(
+                "account_reset",
+                "The provider did not report every limit this reset clears",
+            ));
+        }
+        if !recovery && !reset.is_available(now) {
+            return Err(AppError::new(
+                "account_reset",
+                "The selected reset is no longer available",
+            ));
+        }
         if scope.is_some_and(|scope| {
             !matches!(
                 scope_match(scope, reset),
@@ -693,6 +705,29 @@ mod tests {
         assert!(require_verified_hosted_scope(&recovered, false).is_ok());
         let verified = prepare_selection(&resets, Some("Fable"), Some("fable"), true, 100).unwrap();
         assert!(require_verified_hosted_scope(&verified, true).is_ok());
+    }
+
+    #[test]
+    fn cli_refuses_unknown_reset_scope_before_confirmation_or_recovery() {
+        let resets = cagents::account::claude::parse_resets(
+            &json!({"cedar_ember": {
+                "eligible": true, "at_limit": true,
+                "grants": [{
+                    "id": "mixed", "resets_left": 1, "usable_now": true,
+                    "clears": ["seven_day", "new_allowance"],
+                }]
+            }}),
+            100,
+        );
+        assert!(select_reset(&resets, Some("Weekly"), None, false, 100).is_err());
+        for recovery in [false, true] {
+            let refusal =
+                select_reset(&resets, None, Some("cedar_ember/mixed"), recovery, 100).unwrap_err();
+            assert_eq!(
+                refusal.message,
+                "The provider did not report every limit this reset clears"
+            );
+        }
     }
 
     #[test]

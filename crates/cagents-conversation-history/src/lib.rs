@@ -1,0 +1,220 @@
+//! The conversations kept in providers' histories, as the Resume conversation
+//! picker lists them.
+//!
+//! A window reads this computer's histories itself. A device window asks the
+//! device's daemon, which reads its own with the same code and answers in
+//! bounded pages ([`wire`]), so both list the same rows.
+#![cfg(any(feature = "host", feature = "ui"))]
+
+// The modules name the shared library's modules from this crate's root, as
+// they did when they were the application's.
+use cagents::*;
+
+pub mod catalog;
+#[cfg(feature = "host")]
+pub mod device;
+#[cfg(feature = "ui")]
+pub mod remote;
+pub mod scan;
+pub mod wire;
+
+pub use catalog::{Cache, Found};
+pub use scan::{HEAD_BYTES, Summary, first_prompt};
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Transcripts read for one page at most, and for the first, which lists the
+/// newest conversations at once.
+pub const PAGE: usize = 512;
+pub const FIRST_PAGE: usize = 64;
+
+/// Where a run keeps what it read for the next, beside the app's other caches.
+pub fn store_path() -> Option<PathBuf> {
+    crate::instance::project_dirs().map(|dirs| dirs.cache_dir().join("resume-catalog"))
+}
+
+/// Which of `directories` no longer exist, each looked at once.
+pub fn missing_directories<'a>(
+    directories: impl IntoIterator<Item = &'a Path>,
+    checked: &mut HashSet<PathBuf>,
+) -> Vec<PathBuf> {
+    directories
+        .into_iter()
+        .filter(|directory| checked.insert(directory.to_path_buf()))
+        .filter(|directory| {
+            matches!(std::fs::metadata(directory), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        })
+        .map(Path::to_path_buf)
+        .collect()
+}
+
+/// What one page of a listing read: the conversations among its
+/// transcripts, newest first, how far into the listing it read, and the
+/// directories those conversations ran in that no longer exist.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct Page {
+    pub conversations: Vec<Found>,
+    pub read: usize,
+    pub missing: Vec<PathBuf>,
+}
+
+/// One reading of every transcript the seeds' providers keep on this
+/// computer, newest first, page by page. What it reads is kept in `cache`,
+/// and saved to `store` once every transcript has been read.
+pub struct Listing {
+    seeds: Vec<chat::Launch>,
+    candidates: Vec<catalog::Candidate>,
+    names: Vec<Arc<HashMap<String, String>>>,
+    cache: Arc<Cache>,
+    store: Option<PathBuf>,
+    checked: HashSet<PathBuf>,
+    saved: bool,
+    /// Whether a full reading drops from the cache what it didn't find.
+    prune: bool,
+}
+
+impl Listing {
+    /// Finds every transcript, without reading any, and which of `check`
+    /// no longer exist.
+    pub fn open(
+        seeds: Vec<chat::Launch>,
+        cache: Arc<Cache>,
+        store: Option<PathBuf>,
+        check: &[PathBuf],
+        cancel: &AtomicBool,
+    ) -> (Self, Vec<PathBuf>) {
+        if let Some(store) = &store {
+            cache.restore(store);
+        }
+        let mut checked = HashSet::new();
+        let missing = missing_directories(check.iter().map(PathBuf::as_path), &mut checked);
+        let candidates = catalog::candidates(&seeds, cancel);
+        let names = catalog::names(&seeds);
+        let listing = Self {
+            seeds,
+            candidates,
+            names,
+            cache,
+            store,
+            checked,
+            saved: false,
+            prune: true,
+        };
+        (listing, missing)
+    }
+
+    /// Keeps in the cache what it didn't find, for a cache other listings,
+    /// of other accounts' histories, share.
+    pub fn shared(mut self) -> Self {
+        self.prune = false;
+        self
+    }
+
+    /// How many transcripts it holds.
+    pub fn total(&self) -> usize {
+        self.candidates.len()
+    }
+
+    /// Reads up to `limit` transcripts from `from`, and fewer when the
+    /// conversations found would take more than `budget` bytes to send.
+    pub fn read(
+        &mut self,
+        from: usize,
+        limit: usize,
+        budget: Option<usize>,
+        cancel: &AtomicBool,
+    ) -> Page {
+        let from = from.min(self.candidates.len());
+        let end = self.candidates.len().min(from + limit.min(PAGE));
+        // Transcripts are many small reads, which a cold disk answers faster
+        // side by side.
+        let workers = std::thread::available_parallelism()
+            .map_or(4, std::num::NonZero::get)
+            .min(8);
+        let found = catalog::find_all(
+            &self.cache,
+            &self.seeds,
+            &self.candidates[from..end],
+            workers,
+            cancel,
+        );
+        let mut read = end;
+        let mut spent = 0;
+        let mut conversations = Vec::with_capacity(found.len());
+        for (index, mut found) in found {
+            if let Some(name) = self
+                .names
+                .get(found.seed)
+                .and_then(|names| names.get(found.id()))
+            {
+                found.title = name.clone();
+                found.titled = true;
+                found.named = true;
+            }
+            if let Some(budget) = budget {
+                // One that can't be sent, such as one in a directory whose
+                // name isn't UTF-8, is left out rather than failing the page.
+                let Ok(bytes) = serde_json::to_vec(&found) else {
+                    continue;
+                };
+                spent += bytes.len();
+                // Always one, so a listing moves on whatever the budget.
+                if spent > budget && !conversations.is_empty() {
+                    read = from + index;
+                    break;
+                }
+            }
+            conversations.push(found);
+        }
+        if cancel.load(Ordering::Relaxed) {
+            read = from;
+            conversations.clear();
+        }
+        let missing = missing_directories(
+            conversations.iter().map(Found::directory),
+            &mut self.checked,
+        );
+        if read == self.candidates.len() {
+            self.save();
+        }
+        Page {
+            conversations,
+            read,
+            missing,
+        }
+    }
+
+    /// Saves what was read for the next run, once, keeping only the
+    /// transcripts this listing found: only a reading of every one knows
+    /// which are gone.
+    fn save(&mut self) {
+        let Some(store) = self.store.as_deref().filter(|_| !self.saved) else {
+            return;
+        };
+        self.saved = true;
+        let live = self.prune.then(|| {
+            self.candidates
+                .iter()
+                .map(|candidate| candidate.path.as_path())
+                .collect::<HashSet<_>>()
+        });
+        if let Err(error) = self.cache.save(store, live.as_ref()) {
+            tracing::warn!(%error, path = %store.display(), "Could not save the conversation catalog");
+        }
+    }
+
+    /// Saves what a listing that stopped early read, for the next run.
+    pub fn finish(&mut self) {
+        if let Some(store) = self.store.as_deref().filter(|_| !self.saved)
+            && let Err(error) = self.cache.save(store, None)
+        {
+            tracing::warn!(%error, path = %store.display(), "Could not save the conversation catalog");
+        }
+        self.saved = true;
+    }
+}
+
+cagents::test_binary_setup!();

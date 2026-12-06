@@ -67,6 +67,7 @@ required-features = ["hot-reload"]
 cagents-terminal-client = { path = "../cagents-terminal-client", features = ["ui"] }
 cagents-work-client = { path = "../cagents-work-client" }
 cagents-ui-terminal = { path = "../cagents-ui-terminal" }
+cagents-conversation-history = { path = "../cagents-conversation-history", features = ["ui"] }
 cagents-source-control = { path = "../cagents-source-control", features = ["ui"] }
 cagents-fixture-workspace = { path = "../cagents-fixture-workspace" }
 cagents = { path = "../..", default-features = false, features = ["ui"] }

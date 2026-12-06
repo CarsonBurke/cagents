@@ -7,13 +7,17 @@
 //! describes, in memory and on disk between runs, and a transcript that only
 //! grew is read from where its last summary stopped, so a history is read in
 //! full once and then only as it changes.
-use super::scan::{self, Scan, Summary};
-use super::*;
+use crate::agent::Provider;
+use crate::chat;
+use crate::model::TerminalId;
+use crate::scan::{self, Scan, Summary};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, BufWriter, Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -39,7 +43,7 @@ pub struct Candidate {
 
 /// A saved conversation as listed, without the session it would resume as.
 /// The session is built only for the one the reader chooses.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Found {
     pub seed: usize,
     pub path: PathBuf,
@@ -178,13 +182,13 @@ pub struct Cache {
 
 /// Every transcript in the seeds' session stores, newest first, or as many
 /// as were found before `cancel` was set.
-pub fn candidates(seeds: &[chat::Session], cancel: &AtomicBool) -> Vec<Candidate> {
+pub fn candidates(seeds: &[chat::Launch], cancel: &AtomicBool) -> Vec<Candidate> {
     let mut roots = HashSet::new();
     let mut paths = HashSet::new();
     let mut candidates = Vec::new();
     for (index, seed) in seeds.iter().enumerate() {
-        let provider = seed.launch.provider;
-        let Some(root) = provider.session_root(&seed.launch.recipe) else {
+        let provider = seed.provider;
+        let Some(root) = provider.session_root(&seed.recipe) else {
             continue;
         };
         let (root, depth) = match provider {
@@ -406,32 +410,36 @@ impl Cache {
     }
 }
 
-/// The conversations `candidates` hold, in their order, read by up to
-/// `workers` threads until `cancel` is set.
+/// The conversations `candidates` hold, in their order, each with its index
+/// in `candidates`, read by up to `workers` threads until `cancel` is set.
 pub fn find_all(
     cache: &Cache,
-    seeds: &[chat::Session],
+    seeds: &[chat::Launch],
     candidates: &[Candidate],
     workers: usize,
     cancel: &AtomicBool,
-) -> Vec<Found> {
-    let find = |chunk: &[Candidate]| {
+) -> Vec<(usize, Found)> {
+    let find = |start: usize, chunk: &[Candidate]| {
         chunk
             .iter()
+            .enumerate()
             .take_while(|_| !cancel.load(Ordering::Relaxed))
-            .filter_map(|candidate| {
-                cache.find_with_cancel(seeds[candidate.seed].launch.provider, candidate, cancel)
+            .filter_map(|(index, candidate)| {
+                cache
+                    .find_with_cancel(seeds[candidate.seed].provider, candidate, cancel)
+                    .map(|found| (start + index, found))
             })
             .collect::<Vec<_>>()
     };
     let size = candidates.len().div_ceil(workers.max(1)).max(1);
     if candidates.len() <= size {
-        return find(candidates);
+        return find(0, candidates);
     }
     std::thread::scope(|scope| {
         candidates
             .chunks(size)
-            .map(|chunk| scope.spawn(move || find(chunk)))
+            .enumerate()
+            .map(|(chunk, candidates)| scope.spawn(move || find(chunk * size, candidates)))
             .collect::<Vec<_>>()
             .into_iter()
             .flat_map(|reader| reader.join().unwrap_or_default())
@@ -442,16 +450,16 @@ pub fn find_all(
 /// Codex names by the seed's actual account root and conversation ID. A
 /// copied session ID in another account is a different resume choice. Shared
 /// roots are read once and share their immutable result across seed recipes.
-pub fn names(seeds: &[chat::Session]) -> Vec<Arc<HashMap<String, String>>> {
+pub fn names(seeds: &[chat::Launch]) -> Vec<Arc<HashMap<String, String>>> {
     let mut roots = HashMap::<PathBuf, Arc<HashMap<String, String>>>::new();
     let empty = Arc::new(HashMap::new());
     seeds
         .iter()
         .map(|seed| {
-            if seed.launch.provider != Provider::Codex {
+            if seed.provider != Provider::Codex {
                 return empty.clone();
             }
-            let Some(root) = Provider::Codex.session_root(&seed.launch.recipe) else {
+            let Some(root) = Provider::Codex.session_root(&seed.recipe) else {
                 return empty.clone();
             };
             let path = root.join("session_index.jsonl");
@@ -549,7 +557,11 @@ mod tests {
 
     fn discover(seeds: &[chat::Session]) -> Vec<(Found, chat::Session)> {
         let cache = Cache::default();
-        candidates(seeds, &AtomicBool::new(false))
+        let launches = seeds
+            .iter()
+            .map(|seed| seed.launch.clone())
+            .collect::<Vec<_>>();
+        candidates(&launches, &AtomicBool::new(false))
             .iter()
             .filter_map(|candidate| {
                 let seed = &seeds[candidate.seed];
@@ -862,7 +874,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            names(std::slice::from_ref(&seed))[0]
+            names(std::slice::from_ref(&seed.launch))[0]
                 .get(id)
                 .map(String::as_str),
             Some("Renamed")
@@ -878,7 +890,9 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                names(std::slice::from_ref(&seed))[0].get(id).cloned(),
+                names(std::slice::from_ref(&seed.launch))[0]
+                    .get(id)
+                    .cloned(),
                 crate::workspace_model::channel_title(&title)
             );
         }
@@ -924,7 +938,12 @@ mod tests {
             seeds.push(seed);
         }
         seeds.push(seeds[0].clone());
-        let names = names(&seeds);
+        let names = names(
+            &seeds
+                .iter()
+                .map(|seed| seed.launch.clone())
+                .collect::<Vec<_>>(),
+        );
         assert_eq!(
             names[0].get(id).map(String::as_str),
             Some("Account 0 title")

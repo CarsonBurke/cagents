@@ -417,7 +417,9 @@ impl Cagents {
                     | Message::LifecycleSweep
                     | Message::LifecycleSweepElapsed(_)
                     | Message::ChromeUi(
-                        chrome_ui::Action::HoverTab(_) | chrome_ui::Action::UnhoverTab(_)
+                        chrome_ui::Action::HoverTab(_)
+                            | chrome_ui::Action::UnhoverTab(_)
+                            | chrome_ui::Action::TabsMeasured(_)
                     )
                     | Message::Frame(_)
                     | Message::Viewport { .. }

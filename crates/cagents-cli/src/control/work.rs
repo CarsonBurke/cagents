@@ -436,9 +436,9 @@ fn list(
                 cagents::chat::now_ms().unwrap_or_default(),
             )
         },
-        |mut board| {
-            let omitted = listing.omit(&mut board.items, listing.limit);
-            board_json(&board, &scope, &omitted, &arguments.fields)
+        |board| {
+            let cards = listing.select(&board.items);
+            board_json(&board, &scope, &cards, &arguments.fields)
         },
     ))
 }
@@ -493,38 +493,39 @@ struct Listing<'a> {
     current: Option<&'a Path>,
 }
 
-impl Listing<'_> {
-    /// Whether `item` is listed when it is the `index`th card of its column:
-    /// one of the newest `limit`, or the card of the worktree this shell is in.
-    fn shows(&self, item: &Item, index: usize, limit: usize) -> bool {
-        limit == 0
-            || index < limit
-            || self.current.is_some_and(|current| {
-                item.worktree
-                    .as_ref()
-                    .is_some_and(|worktree| worktree.path == current)
-            })
-    }
+struct ListedCards<'a> {
+    visible: Vec<&'a Item>,
+    omitted: BTreeMap<Column, usize>,
+}
 
-    /// Keeps the cards of each column [`Self::shows`] lists, in board order,
-    /// and counts the rest by column.
-    fn omit(
-        &self,
-        items: &mut Vec<Item>,
-        limit: usize,
-    ) -> std::collections::BTreeMap<Column, usize> {
+impl Listing<'_> {
+    /// Keep the newest cards of each column and the current checkout's card.
+    /// The visible cards stay in board order.
+    fn select<'a>(&self, items: &'a [Item]) -> ListedCards<'a> {
+        let mut cards = ListedCards {
+            visible: Vec::new(),
+            omitted: BTreeMap::new(),
+        };
+        if self.limit == 0 {
+            cards.visible.extend(items);
+            return cards;
+        }
         let mut seen = std::collections::HashMap::<Column, usize>::new();
-        let mut omitted = std::collections::BTreeMap::new();
-        items.retain(|item| {
-            let index = seen.entry(item.column).or_default();
-            let shown = self.shows(item, *index, limit);
-            *index += 1;
-            if !shown {
-                *omitted.entry(item.column).or_default() += 1;
+        for item in items {
+            let count = seen.entry(item.column).or_default();
+            if *count < self.limit
+                || item
+                    .worktree
+                    .as_ref()
+                    .is_some_and(|worktree| self.current == Some(worktree.path.as_path()))
+            {
+                cards.visible.push(item);
+            } else {
+                *cards.omitted.entry(item.column).or_default() += 1;
             }
-            shown
-        });
-        omitted
+            *count += 1;
+        }
+        cards
     }
 }
 
@@ -536,7 +537,7 @@ impl Listing<'_> {
 fn board_json(
     board: &Board,
     scope: &Scope,
-    omitted: &std::collections::BTreeMap<Column, usize>,
+    listed: &ListedCards<'_>,
     selected: &[String],
 ) -> Value {
     let bases: std::collections::HashMap<&Path, Option<&str>> = board
@@ -545,8 +546,8 @@ fn board_json(
         .map(|project| (project.repository.as_path(), project.base.as_deref()))
         .collect();
     let detail = Detail::of(selected);
-    let cards: Vec<Value> = board
-        .items
+    let cards: Vec<Value> = listed
+        .visible
         .iter()
         .map(|item| {
             card_json(
@@ -559,7 +560,7 @@ fn board_json(
     if detail == Detail::Complete {
         return Row::new(Detail::Sparse)
             .put("cards", super::fields::select(cards, selected))
-            .put("omitted", omitted)
+            .put("omitted", &listed.omitted)
             .into_value();
     }
     let projects: Vec<Value> = board
@@ -588,7 +589,7 @@ fn board_json(
         .put("stale_after_days", board.stale_after_days)
         .put("linear_unavailable", &board.linear_unavailable)
         .put("cards", cards)
-        .put("omitted", omitted)
+        .put("omitted", &listed.omitted)
         .into_value()
 }
 
@@ -729,6 +730,7 @@ const HEADERS: [&str; 9] = [
 /// on every row, and its worktrees are shown relative to it; across projects
 /// each row names its own and shows its worktree in full.
 fn board_human(board: &Board, listing: &Listing<'_>, now_ms: u64) -> String {
+    let cards = listing.select(&board.items);
     let single = match board.projects.as_slice() {
         [project] => Some(project),
         _ => board
@@ -743,46 +745,30 @@ fn board_human(board: &Board, listing: &Listing<'_>, now_ms: u64) -> String {
             }),
     };
     let root = single.and_then(|project| project.root.as_deref());
-    let columns: Vec<(Column, Vec<&Item>)> = Column::ALL
+    let (columns, rows): (Vec<_>, Vec<_>) = Column::ALL
         .into_iter()
-        .map(|column| {
-            (
-                column,
-                board
-                    .items
-                    .iter()
-                    .filter(|item| item.column == column)
-                    .collect::<Vec<_>>(),
-            )
-        })
-        .filter(|(_, items)| !items.is_empty())
-        .collect();
-    let rows: Vec<Vec<[String; 9]>> = columns
-        .iter()
-        .map(|(_, items)| {
-            items
+        .filter_map(|column| {
+            let rows: Vec<_> = cards
+                .visible
                 .iter()
-                .enumerate()
-                .filter(|(index, item)| listing.shows(item, *index, listing.limit))
-                .map(|(_, item)| {
+                .filter(|item| item.column == column)
+                .map(|item| {
                     let mut row = row(item, root, now_ms);
                     if single.is_some() {
                         row[1].clear();
                     }
                     row
                 })
-                .collect()
+                .collect();
+            (!rows.is_empty()).then_some((column, rows))
         })
-        .collect();
+        .unzip();
     let kept = super::format::columns_in_use(&rows.concat());
     let mut sections = Vec::new();
-    let mut truncated = Vec::new();
-    for ((column, items), rows) in columns.iter().zip(rows) {
-        let count = if rows.len() < items.len() {
-            truncated.push(*column);
-            format!("{} of {}", rows.len(), items.len())
-        } else {
-            items.len().to_string()
+    for (column, rows) in columns.iter().zip(rows) {
+        let count = match cards.omitted.get(column) {
+            Some(omitted) => format!("{} of {}", rows.len(), rows.len() + omitted),
+            None => rows.len().to_string(),
         };
         sections.push(format!(
             "{} ({count})\n{}",
@@ -870,12 +856,12 @@ fn board_human(board: &Board, listing: &Listing<'_>, now_ms: u64) -> String {
     let command = format!("{program} work{projects}");
     let mut steps: Vec<(String, &str)> = Vec::new();
     // One column to finish: the one listed, or the only one cut short.
-    let rest = listing.column.or(match truncated.as_slice() {
-        [only] => Some(*only),
-        _ => None,
-    });
+    let rest = match (listing.column, cards.omitted.len()) {
+        (None, 1) => cards.omitted.keys().next().copied(),
+        (column, _) => column,
+    };
     match rest {
-        _ if truncated.is_empty() => {}
+        _ if cards.omitted.is_empty() => {}
         Some(column) => steps.push((
             format!(
                 "{command} --column {} --limit 0",
@@ -891,7 +877,7 @@ fn board_human(board: &Board, listing: &Listing<'_>, now_ms: u64) -> String {
     if listing.placed {
         steps.push((format!("{program} work --all"), "lists every project"));
     }
-    if columns.iter().any(|(column, _)| *column == Column::Landed) {
+    if columns.contains(&Column::Landed) {
         // Removal looks in this directory's project unless told otherwise.
         let project = match (single, listing.project) {
             (_, Some(project)) => format!(" --project {project}"),
@@ -1443,17 +1429,19 @@ mod tests {
         assert!(all.contains("IN PROGRESS (12)\n"), "{all}");
         assert!(all.contains("work-11"), "{all}");
 
-        let listed = |items: &mut Vec<Item>, listing: &Listing<'_>, limit| {
-            let omitted = listing.omit(items, limit);
-            (items.iter().map(Item::label).collect::<Vec<_>>(), omitted)
-        };
-        let mut items = board.items.clone();
-        let (labels, omitted) = listed(&mut items, &listing(2, false), 2);
-        assert_eq!(labels, ["work-0", "work-1", "done"]);
-        assert_eq!(omitted, [(Column::InProgress, 10)].into());
-        let (labels, omitted) = listed(&mut items, &listing(0, false), 0);
-        assert_eq!(labels.len(), 3);
-        assert!(omitted.is_empty());
+        let cards = listing(2, false).select(&board.items);
+        assert_eq!(
+            cards
+                .visible
+                .into_iter()
+                .map(Item::label)
+                .collect::<Vec<_>>(),
+            ["work-0", "work-1", "done"]
+        );
+        assert_eq!(cards.omitted, [(Column::InProgress, 10)].into());
+        let all_cards = listing(0, false).select(&board.items);
+        assert_eq!(all_cards.visible.len(), board.items.len());
+        assert!(all_cards.omitted.is_empty());
     }
 
     /// The card of the worktree this shell is in is listed however old, so
@@ -1493,11 +1481,75 @@ mod tests {
         assert!(human.contains("IN PROGRESS (11 of 13)\n"), "{human}");
         assert!(human.contains("\nwork-11 "), "{human}");
         assert!(!human.contains("work-10 "), "{human}");
-        let mut items = board.items.clone();
-        inside.omit(&mut items, 3);
+        let limited = Listing { limit: 3, ..inside }.select(&board.items);
         assert_eq!(
-            items.iter().map(Item::label).collect::<Vec<_>>(),
+            limited
+                .visible
+                .into_iter()
+                .map(Item::label)
+                .collect::<Vec<_>>(),
             ["work-0", "work-1", "work-2", "work-11"]
+        );
+    }
+
+    #[test]
+    fn work_listing_formats_agree_on_interleaved_cards_and_omissions() {
+        let mut skipped = card("active-older", Column::Active);
+        skipped.error = Some("git index unreadable".into());
+        let current_path = Path::new("/repo/.worktrees/current");
+        let mut current = card("review-current", Column::InReview);
+        current.worktree = Some(Worktree {
+            path: current_path.into(),
+            primary: false,
+            locked: false,
+            created_at_unix_ms: None,
+        });
+        let board = board(
+            vec![project("repo")],
+            vec![
+                card("review-new", Column::InReview),
+                card("active-new", Column::Active),
+                skipped,
+                card("review-older", Column::InReview),
+                current,
+            ],
+        );
+        let listing = Listing {
+            current: Some(current_path),
+            ..listing(1, false)
+        };
+        let cards = listing.select(&board.items);
+        let json = board_json(&board, &Scope::All, &cards, &["card".into()]);
+        assert_eq!(
+            json,
+            json!({
+                "cards": [
+                    {"card": "review-new"},
+                    {"card": "active-new"},
+                    {"card": "review-current"},
+                ],
+                "omitted": {"active": 1, "in_review": 1},
+            }),
+        );
+
+        let human = board_human(&board, &listing, NOW);
+        let visible: Vec<_> = human
+            .lines()
+            .filter_map(|line| line.split_once(' ').map(|(first, _)| first))
+            .filter(|first| matches!(*first, "active-new" | "review-new" | "review-current"))
+            .collect();
+        assert_eq!(visible, ["active-new", "review-new", "review-current"]);
+        assert!(human.contains("ACTIVE (1 of 2)\n"), "{human}");
+        assert!(human.contains("IN REVIEW (2 of 3)\n"), "{human}");
+        assert!(!human.contains("\nreview-older "), "{human}");
+        assert!(!human.contains("\nactive-older "), "{human}");
+        assert!(
+            human.contains("active-older: its changes could not be read: git index unreadable"),
+            "{human}"
+        );
+        assert!(
+            human.contains("cagents work --column COLUMN --limit 0"),
+            "{human}"
         );
     }
 

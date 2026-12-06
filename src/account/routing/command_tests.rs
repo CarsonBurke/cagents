@@ -229,7 +229,7 @@ fn the_lowest_surplus_within_the_preferred_period_binds_in_either_order() {
             let Ok(RoutingBasis::Pace(score)) = &candidate.outcome else {
                 panic!("both windows have allowance");
             };
-            assert_eq!(score.reset_ms, window_reset_ms(&second));
+            assert_eq!(score.reset_ms, second.reset_ms());
             assert_eq!(score.surplus_basis_points(), -1_000);
         }
     }
@@ -250,7 +250,7 @@ fn uses_the_nominal_span_for_a_known_reset_with_no_reported_span() {
                 span_secs: None,
                 ..window(kind, 0.05, reset)
             };
-            let reset_ms = window_reset_ms(&unknown_window);
+            let reset_ms = unknown_window.reset_ms();
             let unknown_usage = reading([unknown_window]);
             let accounts = [
                 account(&unknown, Provider::Codex, Some(&unknown_usage)),
@@ -470,7 +470,7 @@ fn checks_each_applicable_window_and_estimates_in_flight_use() {
             None => {
                 assert!(decision.chosen().is_none());
                 let (choice, reset) = decision.quota_override().unwrap();
-                assert_eq!(reset, window_reset_ms(&usage.windows[0]));
+                assert_eq!(reset, usage.windows[0].reset_ms());
                 assert!(matches!(
                     choice.outcome,
                     Err(RoutingRefusal::LowAllowance { .. })

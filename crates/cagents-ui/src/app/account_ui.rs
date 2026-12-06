@@ -43,7 +43,6 @@ pub(super) fn install_url(provider: Provider) -> Option<&'static str> {
 use cagents_ui_accounts::probe::Request;
 use cagents_ui_accounts::probe::{
     Admission, Completion, LoginWatch, ProbeOwner, Reply, Usage, reset_since, same_usage_login,
-    window_reset_since,
 };
 
 use crate::account::{
@@ -1675,7 +1674,8 @@ fn usage_is_old(snapshot: &UsageSnapshot, now: Millis) -> bool {
 }
 
 fn window_is_stale(snapshot: &UsageSnapshot, window: &UsageWindow, now: Millis) -> bool {
-    usage_is_old(snapshot, now) || window_reset_since(window, snapshot.observed_at, now)
+    now.saturating_sub(snapshot.window_observed_at(window)) > schedule::DISPLAY_STALE_AFTER
+        || snapshot.window_has_reset(window, now)
 }
 
 /// One account usage figure: its label and gauge always describe the same
@@ -1830,8 +1830,7 @@ struct Chip {
 /// every window refilled, none does.
 fn lead_window(snapshot: &UsageSnapshot, now: Millis) -> Option<&UsageWindow> {
     account::tightest(
-        leading_windows(snapshot)
-            .filter(|window| !window_reset_since(window, snapshot.observed_at, now)),
+        leading_windows(snapshot).filter(|window| !snapshot.window_has_reset(window, now)),
     )
 }
 
@@ -1853,8 +1852,7 @@ fn leading_windows(snapshot: &UsageSnapshot) -> impl Iterator<Item = &UsageWindo
 /// figures. One model's allowance still running does not hold the account.
 fn all_refilled(snapshot: &UsageSnapshot, now: Millis) -> bool {
     let mut leading = leading_windows(snapshot).peekable();
-    leading.peek().is_some()
-        && leading.all(|window| window_reset_since(window, snapshot.observed_at, now))
+    leading.peek().is_some() && leading.all(|window| snapshot.window_has_reset(window, now))
 }
 
 /// Once an account window refills, the remaining figures determine urgency.
@@ -1866,18 +1864,14 @@ fn summary_status(snapshot: &UsageSnapshot, now: Millis) -> UsageStatus {
     ) {
         return snapshot.status;
     }
-    let mut refilled = leading_windows(snapshot)
-        .filter(|window| window_reset_since(window, snapshot.observed_at, now));
     if snapshot.ordinary_usage_allowed == Some(false) {
-        return if refilled
-            .any(|window| window.kind != account::WindowKind::Scoped && window.used >= 1.0)
-        {
+        return if snapshot.account_limit_has_reset(now) {
             UsageStatus::Ok
         } else {
             UsageStatus::Limited
         };
     }
-    if refilled.next().is_some() {
+    if leading_windows(snapshot).any(|window| snapshot.window_has_reset(window, now)) {
         UsageStatus::Ok
     } else {
         snapshot.status
@@ -2011,7 +2005,7 @@ fn preview_chips(
     let mut chips: Vec<_> = windows
         .into_iter()
         .map(|window| {
-            let refilled = window_reset_since(window, snapshot.observed_at, now);
+            let refilled = snapshot.window_has_reset(window, now);
             let mut summary = chip_with_window(
                 account,
                 name,
@@ -2276,7 +2270,10 @@ fn chip_with_window(
             let as_of = stale.then(|| {
                 format!(
                     "as of {}",
-                    account::format_local_moment(unix_seconds(snapshot.observed_at), now_seconds)
+                    account::format_local_moment(
+                        unix_seconds(snapshot.window_observed_at(window)),
+                        now_seconds
+                    )
                 )
             });
             let mut text = figure.text.clone();
@@ -2300,14 +2297,14 @@ fn chip_with_window(
                     .iter()
                     .filter(|other| other.key != window.key)
                 {
-                    tooltip = tooltip.row(window_row_at(other, snapshot.observed_at, now, mode));
+                    tooltip = tooltip.row(window_row_at(snapshot, other, now, mode));
                 }
             } else if let Some(scoped) = snapshot
                 .binding_window()
                 .filter(|binding| binding.key != window.key)
             {
                 // Keep the provider's binding window visible in the details.
-                tooltip = tooltip.row(window_row_at(scoped, snapshot.observed_at, now, mode));
+                tooltip = tooltip.row(window_row_at(snapshot, scoped, now, mode));
             }
             if status == UsageStatus::Limited {
                 tooltip = tooltip.warning("Limited until it resets.");
@@ -2360,12 +2357,12 @@ fn window_row(
 }
 
 fn window_row_at(
+    snapshot: &UsageSnapshot,
     window: &UsageWindow,
-    observed_at: Millis,
     now: Millis,
     mode: AccountUsageDisplay,
 ) -> TipRow<'static> {
-    if window_reset_since(window, observed_at, now) {
+    if snapshot.window_has_reset(window, now) {
         TipRow::new(window.label.clone(), "Refilled").detail("since the last check")
     } else {
         window_row(window, mode, unix_seconds(now))
@@ -2437,7 +2434,10 @@ fn account_gauge(
     // the figures say. A window that could lead and has refilled since then
     // may have lifted either.
     let limited = report_limit(snapshot, summary_status(snapshot, now), lead);
-    let old = usage_is_old(snapshot, now);
+    let old = lead.map_or_else(
+        || usage_is_old(snapshot, now),
+        |window| window_is_stale(snapshot, window, now),
+    );
     // Every window refilled since the check leaves no current figure: they
     // are as good as unused, but only the next check can say so.
     let stale = old || account.usage().failure.is_some() || (lead.is_none() && !limited);
@@ -2460,7 +2460,7 @@ fn account_gauge(
                 .iter()
                 .filter(|window| !lead.is_some_and(|lead| std::ptr::eq(*window, lead))),
         )
-        .map(|window| window_row_at(window, snapshot.observed_at, now, mode))
+        .map(|window| window_row_at(snapshot, window, now, mode))
         .collect();
     // Each kind of reset is a row of its own: what it clears, how many, and
     // when the first expires and whether it can be spent.
@@ -2501,10 +2501,13 @@ fn account_gauge(
         ));
     }
     if old {
+        let observed_at = lead.map_or(snapshot.observed_at, |window| {
+            snapshot.window_observed_at(window)
+        });
         notes.push((
             format!(
                 "As of {}",
-                account::format_local_moment(unix_seconds(snapshot.observed_at), now_seconds)
+                account::format_local_moment(unix_seconds(observed_at), now_seconds)
             ),
             TipTone::Secondary,
         ));
@@ -9661,6 +9664,31 @@ mod tests {
     }
 
     #[test]
+    fn codex_status_and_tooltip_age_the_windows_a_partial_report_omits() {
+        use serde_json::json;
+
+        let mut reading = account::codex::parse_rate_limits(
+            &json!({"rateLimits": {
+                "primary": {"usedPercent": 30, "resetsAt": unix_seconds(NOW) + 3600},
+                "secondary": {"usedPercent": 99, "resetsAt": unix_seconds(NOW) - 60},
+            }}),
+            NOW - 120_000,
+        );
+        let update = account::codex::parse_update(&json!({"rateLimits": {
+            "primary": {"usedPercent": 35, "resetsAt": unix_seconds(NOW) + 3600},
+        }}))
+        .unwrap();
+        assert!(LiveReport::CodexLimits(update).apply(&mut reading, NOW, NOW));
+
+        let mut state = AccountState::new(Account::system(Provider::Codex));
+        state.usage_for_test().present = true;
+        state.usage_for_test().snapshot = Some(reading);
+        let summary = chip(&state, "Codex", NOW, AccountUsageDisplay::Left);
+        assert!(summary.text.starts_with("65% left"), "{}", summary.text);
+        assert!(summary.tooltip.plain().contains("Refilled"));
+    }
+
+    #[test]
     fn a_signed_out_account_asks_for_a_sign_in_and_an_unanswered_one_says_so() {
         let signed_out = UsageSnapshot::state(UsageStatus::NeedsLogin, "signed out", NOW);
         let chip_for_login = chip(
@@ -14363,6 +14391,7 @@ mod app_tests {
                 observed_at: now,
                 source: UsageSource::Probe,
                 plan: None,
+                codex_partial_observations: Default::default(),
                 codex_plan_observed_at: None,
                 plan_display_name: None,
                 rate_limit_tier: None,
@@ -18007,6 +18036,7 @@ mod app_tests {
         };
         let reading = |at| UsageSnapshot {
             plan: identity.plan.clone(),
+            codex_partial_observations: Default::default(),
             codex_plan_observed_at: Some(at),
             ..UsageSnapshot::state(UsageStatus::Ok, "", at)
         };
