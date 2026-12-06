@@ -67,8 +67,11 @@ impl Internal {
             .map(|(start, _)| start)
             .unwrap_or(cursor);
 
-        self.topmost_line_changed =
-            Some(selection_start.line.min(topmost_line_before_edit));
+        let changed_line = selection_start.line.min(topmost_line_before_edit);
+        // Layout consumes the marker. More edits can arrive before it does.
+        self.topmost_line_changed = Some(
+            changed_line.min(self.topmost_line_changed.unwrap_or(changed_line)),
+        );
 
         if !record {
             return Vec::new();
