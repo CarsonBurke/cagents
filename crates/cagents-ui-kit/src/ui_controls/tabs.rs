@@ -348,7 +348,7 @@ pub fn pill_tabs<'a, Message: Clone + 'a>(tabs: Vec<ViewTab<'a, Message>>) -> El
 }
 
 /// The height of one [`pill_tabs`] pill.
-pub const PILL_TAB_HEIGHT: f32 = design::COMPACT_CONTROL_SIZE;
+const PILL_TAB_HEIGHT: f32 = design::COMPACT_CONTROL_SIZE;
 
 fn pill_tab<'a, Message: Clone + 'a>(tab: ViewTab<'a, Message>) -> Element<'a, Message> {
     let ViewTab {
