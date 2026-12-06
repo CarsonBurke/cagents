@@ -10,7 +10,7 @@
 # and its session running:
 #
 #   tests/fixtures/sidebar-rail-scene.sh seed   # once: the projects and channels
-#   tests/fixtures/mobile-scene.sh live         # each session: the agents
+#   tests/fixtures/mobile-scene.sh live         # the agents; again, only those missing
 #   tests/fixtures/mobile-scene.sh stream       # the working chat streams its answer
 #
 # Then pair the phone with scripts/mobile-pair-fixture start ...
@@ -43,23 +43,39 @@ channel_id() {
         jq -r --arg title "$2" '[.. | objects | select(.title? == $title) | (.id // .channel_id)] | first // empty'
 }
 
+# titled JSON TITLE: whether a session listing names a session TITLE. The
+# fixture provider titles a chat by its prompt, and a terminal agent as
+# fixture-terminal-turns.json says.
+titled() {
+    jq -e --arg title "$2" 'any(.data.sessions[]?; .title == $title)' <<<"$1" >/dev/null
+}
+
 # chat PROJECT CHANNEL PROMPT: a chat agent that reads the frames written
-# just before it, which its first turn opens as it starts.
+# just before it, which its first turn opens as it starts. A chat an earlier
+# `live` left in the channel stays, rather than showing twice.
 chat() {
     local project=$projects/$1 channel
     channel=$(channel_id "$project" "$2")
     [ -n "$channel" ] || { printf 'mobile-scene: no channel %s in %s; run sidebar-rail-scene.sh seed\n' "$2" "$1" >&2; return 1; }
+    if titled "$(evidence cli --json ls --channel "$channel")" "$3"; then
+        printf 'mobile-scene: kept "%s" from an earlier run\n' "$3" >&2
+        return 0
+    fi
     evidence cli agent spawn --provider claude --model haiku --surface chat \
         --repository "$project" --channel "$channel" --prompt "$3" >/dev/null
     sleep 4
 }
 
-# terminal PROJECT PROMPT: Claude Code's interactive CLI in a terminal of
+# terminal PROJECT PROMPT TITLE: Claude Code's interactive CLI in a terminal of
 # its own, which the daemon adopts as a terminal agent. (`agent spawn
 # --surface terminal` would start a chat with a console view instead.) An
 # adopted terminal belongs to no channel; the fixture's interactive claude
 # plays the prompt's turns from fixture-terminal-turns.json.
 terminal() {
+    if titled "$sessions" "$3"; then
+        printf 'mobile-scene: kept "%s" from an earlier run\n' "$3" >&2
+        return 0
+    fi
     evidence cli terminal spawn --cwd "$projects/$1" -- claude "$2" >/dev/null
 }
 
@@ -117,8 +133,10 @@ JSON
   }
 }
 JSON
-    terminal edge-proxy "Renew the staging TLS certificates"
-    terminal journal "Clean up the offline-mode branch"
+    local sessions
+    sessions=$(evidence cli --json ls --all)
+    terminal edge-proxy "Renew the staging TLS certificates" "Renew staging TLS"
+    terminal journal "Clean up the offline-mode branch" "Offline-mode cleanup"
 
     # The working chat: a plan, a command and an edit, then it waits for
     # `stream` and streams a long answer.
