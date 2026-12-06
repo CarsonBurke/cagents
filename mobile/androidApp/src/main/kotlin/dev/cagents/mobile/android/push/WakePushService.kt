@@ -22,8 +22,12 @@ class WakePushService : PushService() {
     override fun onMessage(message: PushMessage, instance: String) {
         // One for a computer the phone was paired with before; that registration is being undone.
         if (!graph.push.isCurrent(instance)) return
-        val kind = if (message.decrypted) WakeKind.of(message.content.decodeToString()) else null
-        if (kind == null) Log.i(TAG, "A wake of a kind this app doesn't know; checking anyway")
+        // Only a wake the computer encrypted, of a kind this app knows; a newer computer may send others.
+        val kind = WakeKind.of(message.content.decodeToString()).takeIf { message.decrypted }
+        if (kind == null) {
+            Log.i(TAG, "Ignored a wake this app can't read")
+            return
+        }
         val ledger = graph.pushStore.update { it.woken(kind) }
         WakeWorker.enqueue(this, ledger.waitBeforeCheck(System.currentTimeMillis(), WakeCheck.GAP))
     }

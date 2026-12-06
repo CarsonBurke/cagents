@@ -194,7 +194,7 @@ later), then:
    computer, the computer's key or the phone's key changes.
 3. For each event, the computer sends an encrypted Web Push whose plaintext
    is only `n:`, `d:` or `c:` and random bytes: someone is needed, something
-   finished, something was dealt with.
+   finished, something was dealt with. The app ignores a wake of any other kind.
 4. `WakePushService` counts the wake and enqueues `WakeWorker` as expedited,
    unique work, or delayed, to keep 10 seconds between checks. The worker
    connects on its own short SSH connection, reads the session list and

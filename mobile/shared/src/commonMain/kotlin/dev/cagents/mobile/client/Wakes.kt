@@ -60,7 +60,7 @@ data class WakeLedger(
     /** Whether one of those said an agent needs the person. */
     val needsYou: Boolean get() = neededAt > checkedThrough
 
-    fun woken(kind: WakeKind?): WakeLedger = (received + 1).let { count ->
+    fun woken(kind: WakeKind): WakeLedger = (received + 1).let { count ->
         copy(received = count, neededAt = if (kind == WakeKind.Needed) count else neededAt)
     }
 

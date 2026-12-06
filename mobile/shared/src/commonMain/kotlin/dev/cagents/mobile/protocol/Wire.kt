@@ -170,13 +170,14 @@ sealed class Call(val op: String) {
 
     /**
      * Asks the computer to wake this phone at [endpoint], encrypting each
-     * wake to [p256dh] and [auth]. [fingerprint] is the phone's SSH key, as
-     * the computer's authorized_keys shows it, which the registration belongs to.
+     * wake to [p256dh] and [auth]. [fingerprint], sent as `phone`, is the
+     * phone's SSH key, as the computer's authorized_keys shows it, which the
+     * registration belongs to.
      */
     data class RegisterPush(val fingerprint: String, val endpoint: String, val p256dh: String, val auth: String) :
         Call("notifications.register") {
         override fun params() = buildJsonObject {
-            put("fingerprint", fingerprint)
+            put("phone", fingerprint)
             put("endpoint", endpoint)
             put("p256dh", p256dh)
             put("auth", auth)
@@ -188,7 +189,7 @@ sealed class Call(val op: String) {
 
     /** Asks the computer to stop waking the phone whose SSH key is [fingerprint]. */
     data class UnregisterPush(val fingerprint: String) : Call("notifications.unregister") {
-        override fun params() = buildJsonObject { put("fingerprint", fingerprint) }
+        override fun params() = buildJsonObject { put("phone", fingerprint) }
     }
 
     sealed class OnSession(op: String) : Call(op) {

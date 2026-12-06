@@ -57,7 +57,7 @@ class PushWireTest {
         ).jsonObject
         assertEquals("notifications.register", register.op)
         assertEquals(
-            mapOf("fingerprint" to "SHA256:abc", "endpoint" to "https://push.example/x", "p256dh" to "BPub", "auth" to "auth"),
+            mapOf("phone" to "SHA256:abc", "endpoint" to "https://push.example/x", "p256dh" to "BPub", "auth" to "auth"),
             register.params.mapValues { it.value.jsonPrimitive.content },
         )
         // What addresses the phone stays out of logs.
@@ -65,6 +65,6 @@ class PushWireTest {
 
         val unregister = Json.parseToJsonElement(encodeRequest(8, Call.UnregisterPush("SHA256:abc"))).jsonObject
         assertEquals("notifications.unregister", unregister.op)
-        assertEquals("SHA256:abc", unregister.params["fingerprint"]!!.jsonPrimitive.content)
+        assertEquals("SHA256:abc", unregister.params["phone"]!!.jsonPrimitive.content)
     }
 }
