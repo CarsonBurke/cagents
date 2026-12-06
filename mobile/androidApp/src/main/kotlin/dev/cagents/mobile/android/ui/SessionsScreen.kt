@@ -31,6 +31,7 @@ import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
@@ -41,6 +42,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -87,75 +89,78 @@ fun SessionsScreen(
         }
     }
     val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
+    val computer = remote.welcome?.host ?: settings.label
 
-    Scaffold(
-        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
-        snackbarHost = { SnackbarHost(snackbar) },
-        topBar = {
-            Column {
-                TopAppBar(
-                    title = {
-                        Column {
-                            Text(remote.welcome?.host ?: settings.label.ifBlank { "cagents" })
-                            val subtitle = when (remote.connection) {
-                                ConnectionState.Connected -> remote.welcome?.let { "cagents ${it.serverVersion}" }
-                                else -> null
+    CompositionLocalProvider(LocalLive provides remote.live) {
+        Scaffold(
+            modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
+            snackbarHost = { SnackbarHost(snackbar) },
+            topBar = {
+                Column {
+                    TopAppBar(
+                        title = {
+                            Column {
+                                Text(remote.welcome?.host ?: settings.label.ifBlank { "cagents" })
+                                val subtitle = if (remote.live) remote.welcome?.let { "cagents ${it.serverVersion}" } else null
+                                if (subtitle != null) {
+                                    Text(
+                                        subtitle,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
                             }
-                            if (subtitle != null) {
-                                Text(
-                                    subtitle,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        }
-                    },
-                    actions = {
-                        IconButton(onClick = onSettings) { Icon(Icons.Outlined.Settings, "Settings") }
-                    },
-                    scrollBehavior = scrollBehavior,
-                )
-                ConnectionBanner(
-                    connection = remote.connection,
-                    hasData = sessions != null,
-                    onRetry = vm::retryNow,
-                    onSettings = onSettings,
-                    onReviewHostKey = vm::reviewHostKey,
-                )
-            }
-        },
-    ) { padding ->
-        when {
-            sessions == null -> Box(Modifier.fillMaxSize().padding(padding), Alignment.Center) {
-                // Only while nothing has gone wrong yet; after a failure the banner says why and what to do.
-                val connection = remote.connection
-                if (connection == ConnectionState.Connected ||
-                    (connection is ConnectionState.Connecting && connection.lastFailure == null)
-                ) {
-                    CircularProgressIndicator()
+                        },
+                        actions = {
+                            IconButton(onClick = onSettings) { Icon(Icons.Outlined.Settings, "Settings") }
+                        },
+                        scrollBehavior = scrollBehavior,
+                    )
+                    ConnectionBanner(
+                        connection = remote.connection,
+                        hasData = sessions != null,
+                        live = remote.live,
+                        lastHeard = remote.lastHeard,
+                        computer = computer,
+                        onRetry = vm::retryNow,
+                        onSettings = onSettings,
+                        onReviewHostKey = vm::reviewHostKey,
+                    )
                 }
-            }
-            overview.isEmpty -> EmptySessions(Modifier.padding(padding), remote.welcome?.host ?: settings.label)
-            else -> LazyColumn(
-                contentPadding = PaddingValues(
-                    top = padding.calculateTopPadding(),
-                    bottom = padding.calculateBottomPadding() + 16.dp,
-                ),
-                modifier = Modifier.fillMaxSize(),
-            ) {
-                if (overview.attention.isNotEmpty()) {
-                    section("Needs you", overview.attention.size)
-                    items(overview.attention, key = { it.key }) { item ->
-                        AttentionCard(item, now, onOpen = onOpen, onDismiss = { ids -> ids.forEach(vm::acknowledge) })
+            },
+        ) { padding ->
+            when {
+                sessions == null -> Box(Modifier.fillMaxSize().padding(padding), Alignment.Center) {
+                    // Only while nothing has gone wrong yet; after a failure the banner says why and what to do.
+                    val connection = remote.connection
+                    if (connection == ConnectionState.Connected || connection == ConnectionState.Unresponsive ||
+                        (connection is ConnectionState.Connecting && connection.lastFailure == null)
+                    ) {
+                        CircularProgressIndicator()
                     }
                 }
-                if (overview.working.isNotEmpty()) {
-                    section("Working", overview.working.size)
-                    sessionEntries(overview.working, overview.outcomes, now, onOpen)
-                }
-                if (overview.recent.isNotEmpty()) {
-                    section("Recent", null)
-                    sessionEntries(overview.recent, overview.outcomes, now, onOpen)
+                overview.isEmpty -> EmptySessions(Modifier.padding(padding), computer)
+                else -> LazyColumn(
+                    contentPadding = PaddingValues(
+                        top = padding.calculateTopPadding(),
+                        bottom = padding.calculateBottomPadding() + 16.dp,
+                    ),
+                    modifier = Modifier.fillMaxSize(),
+                ) {
+                    if (overview.attention.isNotEmpty()) {
+                        section("Needs you", overview.attention.size)
+                        items(overview.attention, key = { it.key }) { item ->
+                            AttentionCard(item, now, live = remote.live, onOpen = onOpen, onDismiss = { ids -> ids.forEach(vm::acknowledge) })
+                        }
+                    }
+                    if (overview.working.isNotEmpty()) {
+                        section("Working", overview.working.size)
+                        sessionEntries(overview.working, overview.outcomes, now, onOpen)
+                    }
+                    if (overview.recent.isNotEmpty()) {
+                        section("Recent", null)
+                        sessionEntries(overview.recent, overview.outcomes, now, onOpen)
+                    }
                 }
             }
         }
@@ -260,7 +265,7 @@ private fun SessionRow(
 }
 
 @Composable
-private fun AttentionCard(item: AttentionItem, now: Long, onOpen: (String) -> Unit, onDismiss: (List<String>) -> Unit) {
+private fun AttentionCard(item: AttentionItem, now: Long, live: Boolean, onOpen: (String) -> Unit, onDismiss: (List<String>) -> Unit) {
     val status = LocalStatusColors.current
     val (icon, title, subtitle, body, target) = when (item) {
         is AttentionItem.FromNotice -> {
@@ -298,8 +303,13 @@ private fun AttentionCard(item: AttentionItem, now: Long, onOpen: (String) -> Un
                 }
             }
             if (item is AttentionItem.FromNotice) {
-                IconButton(onClick = { onDismiss(item.covers) }) {
-                    Icon(Icons.Outlined.Close, "Dismiss notification", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                // Dismissing reaches the computer, so it waits for the connection.
+                IconButton(
+                    onClick = { onDismiss(item.covers) },
+                    enabled = live,
+                    colors = IconButtonDefaults.iconButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant),
+                ) {
+                    Icon(Icons.Outlined.Close, "Dismiss notification")
                 }
             }
         }

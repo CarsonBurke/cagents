@@ -86,17 +86,25 @@ class AppGraph(private val app: Application) {
             override fun onStop(owner: LifecycleOwner) = controller.setForeground(false)
         })
 
-        // A network coming back is worth more than the rest of a backoff.
+        // A network coming back is worth more than the rest of a backoff. A
+        // network lost or replaced, as on leaving Wi-Fi, leaves a connection
+        // made over it hanging, so check it at once rather than at the next keepalive.
         app.getSystemService(ConnectivityManager::class.java)?.registerDefaultNetworkCallback(
             object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    if (ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(
-                            androidx.lifecycle.Lifecycle.State.STARTED,
-                        )
-                    ) {
+                    if (visible()) {
+                        controller.checkConnection()
                         controller.retryNow()
                     }
                 }
+
+                override fun onLost(network: Network) {
+                    if (visible()) controller.checkConnection()
+                }
+
+                private fun visible() = ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(
+                    androidx.lifecycle.Lifecycle.State.STARTED,
+                )
             },
         )
 

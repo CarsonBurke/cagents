@@ -29,6 +29,7 @@ import net.schmizz.sshj.transport.verification.HostKeyVerifier
 import net.schmizz.sshj.userauth.UserAuthException
 import net.schmizz.sshj.userauth.keyprovider.KeyProvider
 import java.io.BufferedReader
+import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStreamReader
 import java.io.OutputStream
@@ -38,10 +39,13 @@ import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.security.PrivateKey
 import java.security.PublicKey
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.TimeMark
+import kotlin.time.TimeSource
 
 /**
  * Loads the phone's key for each connection, failing in a way that tells the
@@ -349,9 +353,23 @@ private class CheckingVerifier(private val hostKeys: HostKeyCheck) : HostKeyVeri
  */
 private class SshLineChannel(
     private val client: SSHClient,
-    command: Session.Command,
+    private val command: Session.Command,
 ) : LineChannel {
-    private val reader = BufferedReader(InputStreamReader(command.inputStream, Charsets.UTF_8))
+    @Volatile
+    override var lastActivity: TimeMark? = null
+        private set
+
+    /** Each chunk that arrives, partway through a line too, is the computer being there. */
+    private val reader = BufferedReader(
+        InputStreamReader(
+            object : FilterInputStream(command.inputStream) {
+                override fun read(): Int = super.read().also { if (it >= 0) moved() }
+
+                override fun read(b: ByteArray, off: Int, len: Int): Int = super.read(b, off, len).also { if (it > 0) moved() }
+            },
+            Charsets.UTF_8,
+        ),
+    )
     private val output: OutputStream = command.outputStream
     private val writeLock = Mutex()
     private val closed = AtomicBoolean()
@@ -385,14 +403,24 @@ private class SshLineChannel(
     private suspend fun refusal(): ConnectFailure? = withContext(Dispatchers.IO) {
         stderrReader.join(1_000)
         val text = synchronized(stderr) { stderr.toString().trim() }
-        text.takeIf { it.isNotEmpty() }?.let { ConnectFailure.Refused(it) }
+        if (text.isEmpty()) return@withContext null
+        // Why it exited before speaking. Such as cagents not running there
+        // yet, it may well have changed by the next attempt; but not a
+        // command that can't run or was given wrongly, which needs Settings.
+        runCatching { command.join(1, TimeUnit.SECONDS) }
+        ConnectFailure.Refused(text, passing = command.exitStatus !in LASTING_EXITS)
     }
 
     override suspend fun writeLine(line: String) = writeLock.withLock {
         withContext(Dispatchers.IO) {
+            // Not activity: a dead link still takes writes until its window fills.
             output.write((line + "\n").toByteArray(Charsets.UTF_8))
             output.flush()
         }
+    }
+
+    private fun moved() {
+        lastActivity = TimeSource.Monotonic.markNow()
     }
 
     /**
@@ -405,3 +433,6 @@ private class SshLineChannel(
         client.disconnectQuietly()
     }
 }
+
+/** Exit statuses that say the bridge's command itself is wrong: a usage error, not runnable, not found. */
+private val LASTING_EXITS = setOf(2, 126, 127)

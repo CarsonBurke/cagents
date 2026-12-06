@@ -25,13 +25,19 @@ import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -43,66 +49,212 @@ import dev.cagents.mobile.client.ConnectFailure
 import dev.cagents.mobile.client.ConnectionState
 import dev.cagents.mobile.client.hostKeyFile
 import dev.cagents.mobile.protocol.Activity
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.days
+import kotlin.time.Duration.Companion.hours
+import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeMark
+import kotlinx.coroutines.delay
 
 /**
  * Says what the connection is doing when it isn't simply connected, with
- * the one thing the person can do about it.
+ * the one thing the person can do about it. While the screen shows what
+ * came before ([hasData]) but isn't [live], it says how old that is and
+ * that actions wait.
  */
 @Composable
 fun ConnectionBanner(
     connection: ConnectionState,
     hasData: Boolean,
+    live: Boolean,
+    lastHeard: TimeMark?,
+    computer: String,
     onRetry: () -> Unit,
     onSettings: () -> Unit,
     onReviewHostKey: () -> Unit,
 ) {
-    AnimatedVisibility(
-        visible = connection != ConnectionState.Connected,
-        enter = expandVertically(),
-        exit = shrinkVertically(),
-    ) {
-        when (connection) {
-            ConnectionState.Connected -> Unit
-            // A failed attempt and the next one share one layout, so the banner
-            // doesn't jump as it moves between them every few seconds.
-            is ConnectionState.Connecting -> when {
-                connection.lastFailure != null ->
-                    Banner(
-                        icon = null,
-                        text = "${connection.lastFailure} Trying again…",
-                        progress = true,
-                        actions = listOf("Settings" to onSettings),
-                        actionsBelow = true,
-                    )
-                hasData -> LinearProgressIndicator(Modifier.fillMaxWidth())
-                else -> Banner(icon = null, text = "Connecting…", progress = true)
-            }
-            ConnectionState.Offline ->
-                Banner(Icons.Outlined.CloudOff, "Offline", actions = listOf("Connect" to onRetry))
-            is ConnectionState.Retrying ->
+    val outOfDate = hasData && !live && connection !is ConnectionState.NeedsAction
+    // Connected and catching up is usually over in a moment, as on coming
+    // back to the app: only said once it takes a while. A banner already
+    // up, as while reconnecting, goes straight on to say it.
+    val catchingUp = outOfDate && connection == ConnectionState.Connected
+    val wasVisible = remember { VisibleBefore() }
+    var waited by remember(catchingUp) { mutableStateOf(wasVisible.value) }
+    LaunchedEffect(catchingUp) {
+        if (catchingUp && !waited) {
+            delay(CATCH_UP_GRACE)
+            waited = true
+        }
+    }
+    val showOutOfDate = outOfDate && (!catchingUp || waited)
+    val visible = showOutOfDate || (!outOfDate && connection != ConnectionState.Connected && connection != ConnectionState.Unresponsive)
+    // What it said last, so it shrinks away with its text rather than empty.
+    val current = BannerContent(showOutOfDate, connection, lastHeard)
+    var last by remember { mutableStateOf(current) }
+    SideEffect {
+        wasVisible.value = visible
+        if (visible) last = current
+    }
+    val shown = if (visible) current else last
+    AnimatedVisibility(visible = visible, enter = expandVertically(), exit = shrinkVertically()) {
+        if (shown.outOfDate) {
+            OutOfDateBanner(shown.connection, shown.lastHeard, computer, onRetry, onSettings)
+        } else {
+            StateBanner(shown.connection, onRetry, onSettings, onReviewHostKey)
+        }
+    }
+}
+
+/** What the connection is doing, while there is nothing older on screen to date. */
+@Composable
+private fun StateBanner(connection: ConnectionState, onRetry: () -> Unit, onSettings: () -> Unit, onReviewHostKey: () -> Unit) {
+    when (connection) {
+        ConnectionState.Connected, ConnectionState.Unresponsive -> Unit
+        // A failed attempt and the next one share one layout, so the banner
+        // doesn't jump as it moves between them every few seconds.
+        is ConnectionState.Connecting -> when {
+            connection.lastFailure != null ->
                 Banner(
-                    Icons.Outlined.CloudOff,
-                    "${connection.message} Trying again…",
-                    // Settings stays at the right edge, where the attempt shows it too.
-                    actions = listOf("Retry now" to onRetry, "Settings" to onSettings),
+                    icon = null,
+                    text = "${connection.lastFailure} Trying again…",
+                    progress = true,
+                    actions = listOf("Settings" to onSettings),
                     actionsBelow = true,
                 )
-            is ConnectionState.NeedsAction -> when (val failure = connection.failure) {
-                is ConnectFailure.UnknownHostKey, is ConnectFailure.HostKeyChanged ->
-                    Banner(Icons.Outlined.Key, failure.message.orEmpty(), actions = listOf("Review" to onReviewHostKey))
-                is ConnectFailure.Unauthorized ->
-                    Banner(Icons.Outlined.Key, failure.message.orEmpty(), actions = listOf("Settings" to onSettings))
-                else ->
-                    Banner(
-                        Icons.Outlined.Error,
-                        failure.message.orEmpty(),
-                        actions = listOf("Settings" to onSettings),
-                        error = true,
+            else -> Banner(icon = null, text = "Connecting…", progress = true)
+        }
+        ConnectionState.Offline ->
+            Banner(Icons.Outlined.CloudOff, "Offline", actions = listOf("Connect" to onRetry))
+        is ConnectionState.Retrying ->
+            Banner(
+                Icons.Outlined.CloudOff,
+                "${connection.message} Trying again…",
+                // Settings stays at the right edge, where the attempt shows it too.
+                actions = listOf("Retry now" to onRetry, "Settings" to onSettings),
+                actionsBelow = true,
+            )
+        is ConnectionState.NeedsAction -> when (val failure = connection.failure) {
+            is ConnectFailure.UnknownHostKey, is ConnectFailure.HostKeyChanged ->
+                Banner(Icons.Outlined.Key, failure.message.orEmpty(), actions = listOf("Review" to onReviewHostKey))
+            is ConnectFailure.Unauthorized ->
+                Banner(Icons.Outlined.Key, failure.message.orEmpty(), actions = listOf("Settings" to onSettings))
+            // Such as a cagents too old for this app: worth trying again once it's updated.
+            else ->
+                Banner(
+                    Icons.Outlined.Error,
+                    failure.message.orEmpty(),
+                    actions = listOf("Try again" to onRetry, "Settings" to onSettings),
+                    actionsBelow = true,
+                    error = true,
+                )
+        }
+    }
+}
+
+/** Whether the banner was up as of the last composition, read as the next one decides. */
+private class VisibleBefore(var value: Boolean = false)
+
+private data class BannerContent(val outOfDate: Boolean, val connection: ConnectionState, val lastHeard: TimeMark?)
+
+private val CATCH_UP_GRACE = 1.5.seconds
+
+/**
+ * What the screen shows is from before the connection went: which computer
+ * is being reached again, as of when, and that actions wait for it.
+ */
+@Composable
+private fun OutOfDateBanner(
+    connection: ConnectionState,
+    lastHeard: TimeMark?,
+    computer: String,
+    onRetry: () -> Unit,
+    onSettings: () -> Unit,
+) {
+    val offline = connection == ConnectionState.Offline
+    val reason = when (connection) {
+        is ConnectionState.Connecting -> connection.lastFailure
+        is ConnectionState.Retrying -> connection.message
+        else -> null
+    }
+    var details by remember { mutableStateOf(false) }
+    val actions = buildList {
+        if (reason != null) add((if (details) "Hide details" else "Details") to { details = !details })
+        when {
+            offline -> add("Connect" to onRetry)
+            connection is ConnectionState.Retrying -> add("Retry now" to onRetry)
+        }
+        if (reason != null && details) add("Settings" to onSettings)
+    }
+    val place = computer.ifBlank { "the computer" }
+    Surface(
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp).animateContentSize(),
+    ) {
+        Column(Modifier.padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = if (actions.isEmpty()) 12.dp else 4.dp)) {
+            Row {
+                Box(Modifier.padding(top = 2.dp).size(20.dp), contentAlignment = Alignment.Center) {
+                    if (offline) {
+                        Icon(Icons.Outlined.CloudOff, contentDescription = null, Modifier.size(20.dp))
+                    } else {
+                        CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = LocalContentColor.current)
+                    }
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f).padding(end = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        when (connection) {
+                            ConnectionState.Offline -> "Offline"
+                            ConnectionState.Unresponsive -> "Waiting for $place to answer…"
+                            ConnectionState.Connected -> "Catching up with $place…"
+                            else -> "Reconnecting to $place…"
+                        },
+                        style = MaterialTheme.typography.titleSmall,
                     )
+                    Text(
+                        listOfNotNull(lastHeard?.let { "Last updated ${ageOf(it)}." }, "Actions wait until it's back.").joinToString(" "),
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    if (details) reason?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                }
+            }
+            if (actions.isNotEmpty()) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    actions.forEach { (label, onClick) -> TextButton(onClick = onClick) { Text(label, color = LocalContentColor.current) } }
+                }
             }
         }
     }
 }
+
+/** How long ago [mark] was, kept current while shown: `just now`, `40 seconds ago`, `2 min ago`. */
+@Composable
+private fun ageOf(mark: TimeMark): String {
+    var elapsed by remember(mark) { mutableStateOf(mark.elapsedNow()) }
+    LaunchedEffect(mark) {
+        while (true) {
+            delay(if (elapsed < 1.minutes) 1.seconds else 15.seconds)
+            elapsed = mark.elapsedNow()
+        }
+    }
+    return describeAge(elapsed)
+}
+
+fun describeAge(elapsed: Duration): String = when {
+    elapsed < 5.seconds -> "just now"
+    elapsed < 1.minutes -> "${elapsed.inWholeSeconds} seconds ago"
+    elapsed < 1.hours -> "${elapsed.inWholeMinutes} min ago"
+    elapsed < 1.days -> "${elapsed.inWholeHours} h ago"
+    else -> elapsed.inWholeDays.let { if (it == 1L) "1 day ago" else "$it days ago" }
+}
+
+/**
+ * Whether what the screen shows is current. When it isn't, nothing on it
+ * moves as though it were: a working agent's spinner stands still.
+ */
+val LocalLive = compositionLocalOf { true }
 
 /**
  * One line of status with what the person can do about it. Actions sit
@@ -240,11 +392,18 @@ fun ActivityMark(activity: Activity, exited: Boolean, modifier: Modifier = Modif
     Box(modifier.size(20.dp), contentAlignment = Alignment.Center) {
         when {
             exited -> Dot(MaterialTheme.colorScheme.outlineVariant)
-            activity == Activity.Working -> CircularProgressIndicator(
-                Modifier.size(16.dp),
-                strokeWidth = 2.dp,
-                color = status.working,
-            )
+            activity == Activity.Working -> if (LocalLive.current) {
+                CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = status.working)
+            } else {
+                // Working when last heard; nothing says it still is.
+                CircularProgressIndicator(
+                    progress = { 0.75f },
+                    modifier = Modifier.size(16.dp),
+                    strokeWidth = 2.dp,
+                    color = status.working.copy(alpha = 0.5f),
+                    trackColor = Color.Transparent,
+                )
+            }
             activity == Activity.Waiting -> Dot(status.attention, size = 12)
             activity == Activity.Idle -> Dot(MaterialTheme.colorScheme.outline)
             else -> Dot(MaterialTheme.colorScheme.outlineVariant)

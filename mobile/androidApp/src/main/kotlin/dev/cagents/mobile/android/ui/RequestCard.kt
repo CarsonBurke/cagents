@@ -65,6 +65,8 @@ fun RequestCard(
     request: PendingRequest,
     /** Where the card sits among the waiting requests; moving disarms it again. */
     position: Int,
+    /** Whether an answer can reach the computer now; becoming able to again arms the card afresh. */
+    enabled: Boolean,
     onAnswer: (action: String, answers: List<FieldAnswer>, done: () -> Unit) -> Unit,
 ) {
     val status = LocalStatusColors.current
@@ -77,8 +79,9 @@ fun RequestCard(
     var sending by remember(request.id) { mutableStateOf<String?>(null) }
     // A card that appears, or slides into another's place, under a finger
     // already on its way down mustn't take that tap as an answer.
-    var armed by remember(request.id, position) { mutableStateOf(false) }
-    LaunchedEffect(request.id, position) {
+    var armed by remember(request.id, position, enabled) { mutableStateOf(false) }
+    LaunchedEffect(request.id, position, enabled) {
+        if (!enabled) return@LaunchedEffect
         delay(ARM_DELAY)
         armed = true
     }

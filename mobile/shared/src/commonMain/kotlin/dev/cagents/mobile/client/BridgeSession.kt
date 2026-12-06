@@ -23,6 +23,9 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.SerializationException
+import kotlin.time.Duration
+import kotlin.time.TimeMark
+import kotlin.time.TimeSource
 
 /** The bridge answered a request with an `error`. */
 class RequestFailed(val error: RemoteError) : Exception(error.message) {
@@ -41,7 +44,13 @@ class BridgeSession(
     private val channel: LineChannel,
     private val clientName: String,
     private val clientVersion: String,
+    private val timeSource: TimeSource = TimeSource.Monotonic,
 ) {
+    /** When the bridge last sent a line, of any kind. */
+    @kotlin.concurrent.Volatile
+    var lastHeard: TimeMark = timeSource.markNow()
+        private set
+
     private val lock = Mutex()
     private var nextId = 1L
     private val pending = HashMap<Long, CompletableDeferred<DetailPage?>>()
@@ -56,7 +65,10 @@ class BridgeSession(
             if (line.isBlank()) continue
             return when (val decoded = decode(line)) {
                 is ServerLine.WelcomeLine -> decoded.welcome
-                is ServerLine.Error -> throw ConnectFailure.Refused(decoded.error.message)
+                is ServerLine.Error -> throw ConnectFailure.Refused(
+                    decoded.error.message,
+                    passing = decoded.error.code == ErrorCode.Unavailable || decoded.error.code == ErrorCode.Internal,
+                )
                 else -> throw ConnectFailure.Refused("cagents answered unexpectedly; update cagents or the app.")
             }
         }
@@ -115,6 +127,7 @@ class BridgeSession(
         var closing: String? = null
         while (true) {
             val line = channel.readLine() ?: return closing ?: "The computer closed the connection."
+            lastHeard = timeSource.markNow()
             if (line.isBlank()) continue
             val decoded = try {
                 decode(line)
@@ -173,5 +186,16 @@ class BridgeSession(
         waiting.forEach { it.completeExceptionally(ConnectionLost(reason)) }
     }
 
-    fun close() = channel.close()
+    /** How long nothing has arrived from the computer: no line, and no part of one. */
+    fun quietFor(): Duration = minOf(lastHeard.elapsedNow(), channel.lastActivity?.elapsedNow() ?: Duration.INFINITE)
+
+    /** Whether [close] has been called: nothing read from here on is this connection's to act on. */
+    @kotlin.concurrent.Volatile
+    var isClosed: Boolean = false
+        private set
+
+    fun close() {
+        isClosed = true
+        channel.close()
+    }
 }

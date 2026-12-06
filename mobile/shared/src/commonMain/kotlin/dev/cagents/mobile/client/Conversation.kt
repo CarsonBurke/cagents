@@ -20,6 +20,12 @@ data class Conversation(
     val ended: String? = null,
     /** The presentation this watch permits a visible reader to acknowledge. */
     val readCheckpoint: String? = null,
+    /**
+     * Whether what is held may be out of date: its watch ended, with the
+     * connection or in the background, and no fresh reset has come since.
+     * Its requests can't be answered on what it shows.
+     */
+    val stale: Boolean = false,
 ) {
     /** The result of applying an update: the next conversation, and whether it fell out of step. */
     data class Applied(val conversation: Conversation, val desynced: Boolean)
@@ -65,6 +71,7 @@ data class Conversation(
                 loaded = true,
                 ended = null,
                 readCheckpoint = if (update.reset) update.readCheckpoint else readCheckpoint,
+                stale = stale && !update.reset,
             ),
             desynced = false,
         )
