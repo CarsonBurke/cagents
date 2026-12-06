@@ -370,13 +370,21 @@ fn can_skip_parent_sync(parent: &Root, error: &io::Error) -> bool {
         )
     };
     #[cfg(target_os = "macos")]
-    let access = unsafe {
-        libc::faccessat(
-            parent.as_fd().as_raw_fd(),
-            c".".as_ptr(),
-            libc::W_OK | libc::X_OK,
-            libc::AT_EACCESS,
-        )
+    let access = {
+        // Darwin's sys/unistd.h defines _APPEND_OK and _EXECUTE_OK for
+        // creating a subdirectory and searching. W_OK also requires the
+        // right to create files, which an ACL can deny independently.
+        const APPEND_OK: libc::c_int = 1 << 13;
+        const EXECUTE_OK: libc::c_int = 1 << 11;
+        // SAFETY: parent retains its descriptor and the literal is static.
+        unsafe {
+            libc::faccessat(
+                parent.as_fd().as_raw_fd(),
+                c".".as_ptr(),
+                APPEND_OK | EXECUTE_OK,
+                libc::AT_EACCESS,
+            )
+        }
     };
     access < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EACCES)
 }
