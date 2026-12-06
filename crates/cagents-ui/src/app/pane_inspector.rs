@@ -1238,8 +1238,7 @@ impl Cagents {
         resizable: bool,
     ) -> Element<'_, Message> {
         let trailing = self.card_trailing_gap(card);
-        let inner = (width - CARD_GAP - trailing).max(0.0);
-        let sections = self.context_card_view(card, inner, self.pane_inspector_toggle(card, open));
+        let sections = self.context_card_view(card, self.pane_inspector_toggle(card, open));
         let overlay = open
             && self.pane_inspector_layout(card) == Some(InspectorLayout::Overlay)
             && !self.modal_is_open();

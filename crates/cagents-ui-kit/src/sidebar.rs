@@ -11856,10 +11856,9 @@ pub struct InspectorPanel<'a> {
 pub fn git_inspector_panel<'a>(
     model: &'a SidebarModel,
     state: &'a SidebarState,
-    width: f32,
     modal_open: bool,
 ) -> InspectorPanel<'a> {
-    inspector_panel(model, state, width, modal_open, WorktreePanel::Changes)
+    inspector_panel(model, state, modal_open, WorktreePanel::Changes)
 }
 
 /// The Files section of the context inspector's floating card; see
@@ -11867,17 +11866,14 @@ pub fn git_inspector_panel<'a>(
 pub fn files_inspector_panel<'a>(
     model: &'a SidebarModel,
     state: &'a SidebarState,
-    width: f32,
     modal_open: bool,
 ) -> InspectorPanel<'a> {
-    inspector_panel(model, state, width, modal_open, WorktreePanel::Files)
+    inspector_panel(model, state, modal_open, WorktreePanel::Files)
 }
 
 fn inspector_panel<'a>(
     model: &'a SidebarModel,
     state: &'a SidebarState,
-    // The card sizes the section; nothing here depends on its width yet.
-    _width: f32,
     modal_open: bool,
     panel: WorktreePanel,
 ) -> InspectorPanel<'a> {

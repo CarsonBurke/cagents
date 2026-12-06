@@ -1454,7 +1454,6 @@ mod workload {
         time("sections view", &|| {
             drop(std::hint::black_box(app.context_card_view(
                 chat,
-                360.0,
                 app.pane_inspector_toggle(chat, true),
             )))
         });

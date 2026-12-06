@@ -136,6 +136,9 @@ struct Pane<'a> {
     title: Cow<'a, str>,
     /// More about the title, on hover: the branch's upstream and path.
     tip: Option<String>,
+    /// What the section is spoken as where its title names something else:
+    /// the view a branch-titled workspace section shows, with its branch.
+    spoken: Option<String>,
     count: Option<Count>,
     /// What the section is about, after its title: the work whose changes
     /// or files it shows, and its glyph.
@@ -163,9 +166,8 @@ impl Cagents {
     }
 
     /// The height of the window beneath the header, above the status bar,
-    /// which each pane and the inspector have: an estimate of the
-    /// inspector's sections' height until they have been laid out, and
-    /// what a chat pane gives a plan a share of.
+    /// which each pane and the inspector have: what a chat pane gives a
+    /// plan a share of.
     pub(super) fn body_height(&self) -> f32 {
         let status = if self.settings.show_status_bar {
             super::account_ui::STATUS_BAR_HEIGHT
@@ -239,7 +241,7 @@ impl Cagents {
     /// `card`'s inspector's sections, in their fixed order. Work and
     /// Mentioned are present only while they have something to list, so
     /// their coming and going moves nothing else in the order.
-    fn context_panes(&self, card: CardId, width: f32) -> Vec<Pane<'_>> {
+    fn context_panes(&self, card: CardId) -> Vec<Pane<'_>> {
         let mut panes = Vec::with_capacity(6);
         let work = self.work_summary(card);
         if self.work_shown(card, &work) {
@@ -248,7 +250,7 @@ impl Cagents {
         if self.mentions_shown(card, &work) {
             panes.push(self.mentioned_pane(card, &work));
         }
-        panes.push(self.workspace_pane(card, width, work.scope.clone()));
+        panes.push(self.workspace_pane(card, work.scope.clone()));
         panes.extend(self.language_server_panes(card));
         panes
     }
@@ -256,7 +258,7 @@ impl Cagents {
     /// Which sections `card`'s inspector shows, in order, for tests.
     #[cfg(test)]
     pub(super) fn context_section_order(&self, card: CardId) -> Vec<Section> {
-        self.context_panes(card, 400.0)
+        self.context_panes(card)
             .into_iter()
             .map(|pane| pane.section)
             .collect()
@@ -269,10 +271,9 @@ impl Cagents {
     pub(super) fn context_card_view<'a>(
         &'a self,
         card: CardId,
-        width: f32,
         toggle: Element<'a, Message>,
     ) -> Element<'a, Message> {
-        let mut panes = self.context_panes(card, width);
+        let mut panes = self.context_panes(card);
         // The commit box belongs to the card rather than to the section
         // that offers it, so it stays in reach however far the card scrolls.
         let footer = panes.iter_mut().find_map(|pane| pane.footer.take());
@@ -286,6 +287,7 @@ impl Cagents {
                 section,
                 title,
                 tip,
+                spoken,
                 count,
                 scope,
                 description,
@@ -300,6 +302,7 @@ impl Cagents {
                 section,
                 title,
                 tip,
+                spoken,
                 count,
                 scope,
                 description,
@@ -310,8 +313,9 @@ impl Cagents {
                 children.push(widget::container(body).width(Length::Fill).into());
             }
         }
-        // Arrow keys move between the rows of a section, and the list that
-        // moves them reveals a row only through a scrollable inside it.
+        // Arrow keys move between the card's rows, across its sections, and
+        // the list that moves them reveals a row only through a scrollable
+        // inside it.
         let sections = crate::interaction::overflow_fade_y(
             widget::scrollable(
                 widget::column::with_children(children)
@@ -364,6 +368,7 @@ impl Cagents {
         section: Section,
         title: Cow<'a, str>,
         tip: Option<String>,
+        spoken: Option<String>,
         count: Option<Count>,
         scope: Option<(widget::icon::Handle, String)>,
         description: Option<String>,
@@ -373,13 +378,14 @@ impl Cagents {
         // The workspace section shown because it is alone has nothing to
         // collapse into, so it draws no disclosure.
         let collapsible = !(section == Section::Workspace && self.workspace_alone(card));
+        let spoken = spoken.unwrap_or_else(|| title.to_string());
         let mut name = if collapsible {
             format!(
-                "{title} section, {}",
+                "{spoken} section, {}",
                 if open { "expanded" } else { "collapsed" }
             )
         } else {
-            format!("{title} section")
+            format!("{spoken} section")
         };
         let mut label: Vec<Element<'a, Message>> = Vec::with_capacity(4);
         let heading = design::section_heading(title).wrapping(iced::widget::text::Wrapping::None);
@@ -496,6 +502,7 @@ impl Cagents {
             section: Section::Work,
             title: "Work".into(),
             tip: None,
+            spoken: None,
             count: (count > 0).then(|| (count.to_string(), CountTone::Neutral)),
             scope: None,
             description: None,
@@ -514,6 +521,7 @@ impl Cagents {
             section: Section::Mentioned,
             title: "Mentioned".into(),
             tip: None,
+            spoken: None,
             count: Some((count.to_string(), CountTone::Neutral)),
             scope: None,
             description: Some(format!(
@@ -526,12 +534,7 @@ impl Cagents {
         }
     }
 
-    fn workspace_pane(
-        &self,
-        card: CardId,
-        width: f32,
-        scope: pull_request_ui::WorkScope,
-    ) -> Pane<'_> {
+    fn workspace_pane(&self, card: CardId, scope: pull_request_ui::WorkScope) -> Pane<'_> {
         let open = self.workspace_open(card);
         let view = self.workspace_view();
         let git = !self.active_folder_scope();
@@ -594,15 +597,17 @@ impl Cagents {
             && owner
             && readable
             && !(crate::device::is_remote() && view == WorkspaceView::Files))
-            .then(|| self.workspace_panel(view, width));
+            .then(|| self.workspace_panel(view));
         let mut title: Cow<'_, str> = view.label().into();
         let mut tip = None;
+        let mut spoken = None;
         let mut controls = controls;
         let mut body = None;
         let mut footer = None;
         let (mut count, mut description) = (count, description);
         if let Some(panel) = panel {
             if let Some((branch, about)) = panel.title {
+                spoken = Some(format!("{title}, {branch}"));
                 title = branch.into();
                 tip = Some(about);
                 // The Uncommitted pill beneath counts the changes.
@@ -665,6 +670,7 @@ impl Cagents {
             section: Section::Workspace,
             title,
             tip,
+            spoken,
             count,
             scope: header,
             description,
@@ -837,7 +843,7 @@ impl Cagents {
     /// The source control or files of the worktree the window shows, as
     /// the inspector's card lays them out. A device's changes are read
     /// through its own Git and drawn as a local worktree's are.
-    fn workspace_panel(&self, view: WorkspaceView, width: f32) -> sidebar::InspectorPanel<'_> {
+    fn workspace_panel(&self, view: WorkspaceView) -> sidebar::InspectorPanel<'_> {
         let panel = match view {
             WorkspaceView::Files => sidebar::files_inspector_panel,
             WorkspaceView::SourceControl => sidebar::git_inspector_panel,
@@ -845,7 +851,6 @@ impl Cagents {
         panel(
             &self.sidebar_model,
             &self.sidebar_state,
-            width,
             self.modal_is_open(),
         )
     }
@@ -918,6 +923,7 @@ impl Cagents {
                 section: Section::Problems,
                 title: "Problems".into(),
                 tip: None,
+                spoken: None,
                 count: (count > 0).then(|| (count.to_string(), tone)),
                 scope: None,
                 description: None,
@@ -940,6 +946,7 @@ impl Cagents {
                 section: Section::Locations,
                 title: inspector::locations_title(*kind).into(),
                 tip: None,
+                spoken: None,
                 // Folded, "0" is how the header says the request found none.
                 count: Some((locations.len().to_string(), CountTone::Neutral)),
                 scope: None,
