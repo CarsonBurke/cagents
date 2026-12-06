@@ -5081,7 +5081,9 @@ impl Cagents {
             .project_ui
             .published_reopens
             .iter()
-            .filter(|(_, reopen)| reopen.registry.is_some_and(|registry| registry != identity))
+            .filter(|(_, reopen)| {
+                reopen.registry != Some(identity) || reopen.cancelled.is_cancelled()
+            })
             .map(|(repository, reopen)| {
                 reopen.cancelled.cancel();
                 ModelEdit::ReopenProject {

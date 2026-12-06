@@ -5824,12 +5824,35 @@ fn an_outstanding_project_reopen_survives_a_replacement_registrys_tombstone() {
     let (mut app, project, repository) = app_with_project();
     let mut old = registry(Vec::new());
     old.projects.push(held_project(&repository));
-    drop(app.apply_workspace_model_update(connected(old.clone())));
+    assert_eq!(app.workspace_model.identity, NO_REGISTRY);
     let requests = intercept_publishes(&mut app);
     app.project_ui.reopening.insert(project, repository.clone());
     app.publish_project_opened(project);
+    let unbound = requests.try_recv_request().unwrap();
+    assert_eq!(unbound.reopen.as_ref().unwrap().registry, None);
+
+    // Even a saved registry can answer read-only first. Its publisher must
+    // wait for the writable baseline before draining the queued open.
+    Arc::make_mut(&mut app.durable).workspace_model_identity = Some(old.identity);
+    drop(
+        app.apply_workspace_model_update(ModelUpdate::ConnectedReopening {
+            model: old.clone(),
+            closed: vec![],
+            proof: crate::model::HostSessionProof {
+                host_session_id: "reopen-session".into(),
+                boot_id: "reopen-boot".into(),
+                host_incarnation: "reopen-incarnation".into(),
+            },
+        }),
+    );
+    assert!(unbound.reopen.as_ref().unwrap().cancelled.is_cancelled());
+    assert!(drain(&requests).is_empty());
+    assert!(app.project_ui.is_reopening(&repository));
+    drop(app.apply_workspace_model_update(connected(old.clone())));
     let previous = requests.try_recv_request().unwrap();
+    assert_eq!(unbound.edit, previous.edit);
     let previous_reopen = Arc::clone(previous.reopen.as_ref().unwrap());
+    assert_eq!(previous_reopen.registry, Some(old.identity));
 
     let mut current = registry(Vec::new());
     current.closed_projects.push(repository.clone());
