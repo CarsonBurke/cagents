@@ -6373,7 +6373,7 @@ next_column = ["Alt+W", "Alt+Right"]
         // too, and reads as the new default without listing it.
         let directory = tempfile::tempdir().unwrap();
         let path = path_in(&directory);
-        let mut document = toml::Table::new();
+        let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
         document.insert("shortcut_defaults_revision".into(), 9.into());
         document.insert("keyboard_shortcuts".into(), toml::Table::new().into());
         fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
