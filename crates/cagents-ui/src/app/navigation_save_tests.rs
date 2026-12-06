@@ -169,7 +169,7 @@ fn a_window_view_restores_the_file_filter_only_for_its_saved_checkout() {
     });
     let [first, second] = &projects;
     let mut writer = context_inspector_test_app(false);
-    writer.sidebar_model.projects = projects.to_vec();
+    writer.sidebar_model.projects = projects.to_vec().into();
     drop(writer.select_worktree(second.repository.clone(), false));
     let key = writer.sidebar_state.active_worktree().unwrap().clone();
     assert_eq!(key.project_id, second.id);
@@ -193,7 +193,7 @@ fn a_window_view_restores_the_file_filter_only_for_its_saved_checkout() {
         (second, "only in the second checkout"),
     ] {
         let mut app = context_inspector_test_app(false);
-        app.sidebar_model.projects = projects.to_vec();
+        app.sidebar_model.projects = projects.to_vec().into();
         Arc::make_mut(&mut app.durable).active_worktree = Some(restored.repository.clone());
         let view = serde_json::from_str(&saved).unwrap();
         drop(app.restore_window_view(Some(view), Some(restored.id)));
