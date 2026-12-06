@@ -128,6 +128,22 @@ fn nothing_is_sent_when_nothing_the_phone_shows_changed() {
 }
 
 #[test]
+fn a_turn_that_ends_after_its_last_text_is_sent_as_idle() {
+    let mut mirror = Mirror::default();
+    let mut streaming = snapshot(vec![text("a", "The answer")]);
+    streaming.busy = true;
+    mirror.update("s", &streaming, true).unwrap();
+    // The provider's result adds no text: only the turn's state changes.
+    let mut ended = streaming.clone();
+    ended.generation += 1;
+    ended.busy = false;
+    let update = mirror.update("s", &ended, false).unwrap();
+    assert!(update.items.is_empty() && update.appends.is_empty());
+    assert!(!update.state.busy);
+    assert_eq!(update.state.activity, api::Activity::Idle);
+}
+
+#[test]
 fn new_items_and_rewritten_ones_are_sent_whole_with_the_new_order() {
     let mut mirror = Mirror::default();
     mirror
