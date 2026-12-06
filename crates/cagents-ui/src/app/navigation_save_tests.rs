@@ -169,9 +169,14 @@ fn orderly_close_saves_pending_navigation_when_settings_cannot_be_read() {
 
     let project = ProjectId::new();
     drop(app.update(Message::Sidebar(SidebarAction::ToggleProject(project))));
+    drop(app.update(Message::Sidebar(SidebarAction::ToggleControls)));
     drop(app.update(Message::Sidebar(SidebarAction::SearchChanged(
         "query before close".into(),
     ))));
+    assert_eq!(
+        serde_json::to_value(app.sidebar_state.saved_view()).unwrap()["query"],
+        "query before close"
+    );
     assert!(app.window_view_save_pending);
     assert!(store.load_window_view().unwrap().is_none());
 
