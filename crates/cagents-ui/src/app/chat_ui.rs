@@ -5353,17 +5353,14 @@ impl Runtime {
         self.resend = Some(queued);
     }
 
-    fn restore_refused_omp_prompt(&mut self, prompt: prompt::LocalPrompt, error: String) {
+    fn restore_refused_omp_prompt(&mut self, prompt: prompt::LocalPrompt) {
         let text = prompt.text().to_owned();
         let attachments = prompt.attachments;
         if self.has_unsent_words_or_attachments() || self.history.is_browsing() {
             self.history.remember_recoverable(text, attachments);
-            self.note(format!(
-                "{error} Use Up at the start of the composer to recall this prompt."
-            ));
+            self.note("At the start of the composer, press Up to recall the refused prompt.".into());
         } else {
             self.prepend_to_draft(&text, attachments);
-            self.note(error);
         }
         self.prepare_local_prompt();
     }
@@ -16646,7 +16643,7 @@ impl Cagents {
                     && error.starts_with(chat::failure::OMP_PROMPT_REFUSED) =>
             {
                 let queued = runtime.queued.take().expect("first prompt still pending");
-                runtime.restore_refused_omp_prompt(queued.prompt, error);
+                runtime.restore_refused_omp_prompt(queued.prompt);
                 let _ = runtime.present();
                 self.persist();
                 return Task::none();
@@ -21616,7 +21613,7 @@ impl Cagents {
                         let later = runtime.commands.withdraw_messages();
                         runtime.take_back_lined_up(later);
                         if let Some(outgoing) = pending.outgoing.take() {
-                            runtime.restore_refused_omp_prompt(outgoing.prompt, error);
+                            runtime.restore_refused_omp_prompt(outgoing.prompt);
                         } else {
                             runtime.note(error);
                         }
