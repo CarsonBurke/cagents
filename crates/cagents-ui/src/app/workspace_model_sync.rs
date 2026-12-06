@@ -1895,9 +1895,10 @@ impl Cagents {
                 .filter(move |id| !open.contains(id))
         }
 
+        let same_registry = model.identity == self.workspace_model.identity;
         let snapshot_sequence = model.sequence;
         let mut snapshot_closed = None;
-        if model.identity != self.workspace_model.identity {
+        if !same_registry {
             self.browser_agents.forget_registry();
             self.shared_views.snapshot_sequence = 0;
             self.shared_views.metadata_revisions.clear();
@@ -2087,7 +2088,18 @@ impl Cagents {
         let fenced =
             super::shared_views::quarantined_managed_panes(&model, &model.views, &display_index);
         self.shared_views.quarantined.extend(fenced);
+        let pending_reopen = same_registry
+            && (!self.project_ui.reopening.is_empty()
+                || !self.project_ui.resolving_picks.is_empty());
         for project in &model.projects {
+            if pending_reopen
+                && self
+                    .workspace_model
+                    .closed_projects
+                    .contains(&project.repository)
+            {
+                self.observe_project_reopened(&project.repository);
+            }
             if self.project_ui.closed.remove(&project.repository) {
                 self.cancel_shared_project_close(&project.repository);
             }
@@ -3315,6 +3327,7 @@ impl Cagents {
         // and sequence below does not invalidate a view publication.
         let model = &mut self.workspace_model.model;
         let effects = changes.effects;
+        let mut reopened_projects = Vec::new();
         let mut closed_projects = Vec::new();
         let mut removed_channels = Vec::new();
         for project in effects.projects {
@@ -3325,7 +3338,10 @@ impl Cagents {
             model
                 .closed_projects
                 .retain(|path| path != &project.repository);
-            changed |= model.closed_projects.len() != reopened;
+            if model.closed_projects.len() != reopened {
+                reopened_projects.push(project.repository.clone());
+                changed = true;
+            }
             match model
                 .projects
                 .iter_mut()
@@ -3451,6 +3467,9 @@ impl Cagents {
             changed |= model.agents.len() != held;
         }
         model.sequence = model.sequence.max(sequence);
+        for repository in reopened_projects {
+            self.observe_project_reopened(&repository);
+        }
         for repository in closed_projects {
             tasks.push(self.close_shared_project(&repository, &removed_channels));
         }
@@ -5108,6 +5127,17 @@ impl Cagents {
     pub(super) fn cancel_published_project_reopen(&mut self, repository: &Path) {
         if let Some(reopen) = self.project_ui.published_reopens.remove(repository) {
             reopen.cancelled.cancel();
+        }
+    }
+
+    /// An accepted open consumes the close these pickers agreed to lift.
+    /// Leave the repository reads running, but let a subsequent close stop
+    /// them just as it would stop a read of an already open project.
+    fn observe_project_reopened(&mut self, repository: &Path) {
+        self.cancel_published_project_reopen(repository);
+        self.project_ui.reopening.retain(|_, key| key != repository);
+        for closed_at_selection in self.project_ui.resolving_picks.values_mut() {
+            closed_at_selection.remove(repository);
         }
     }
 
