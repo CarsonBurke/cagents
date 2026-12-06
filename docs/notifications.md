@@ -70,6 +70,8 @@ servers, run `subscribe` again to get the topic for the new server.
 After removing and pairing a phone again, select it with `set --phone` and
 subscribe to its new topic. Follow the same steps once for notification
 settings saved before cagents started recording which pairing you selected.
+`cagents mobile notify status` shows whether the selected pairing is ready.
+It checks the saved settings and SSH authorization locally.
 
 ```sh
 cagents mobile notify set --enabled true
