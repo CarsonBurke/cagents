@@ -12,6 +12,7 @@
 #   tests/fixtures/sidebar-rail-scene.sh seed   # once: the projects and channels
 #   tests/fixtures/mobile-scene.sh live         # the agents; again, only those missing
 #   tests/fixtures/mobile-scene.sh stream       # the working chat streams its answer
+#   tests/fixtures/mobile-scene.sh decisions    # optional: more kinds of decision
 #
 # Then pair the phone with scripts/mobile-pair-fixture start ...
 # --evidence-task "$CAGENTS_EVIDENCE_TASK", which runs its bridge in this
@@ -228,8 +229,39 @@ MD
     rm -f -- "$frames"
 }
 
+# Decisions the phone's sheet reads differently, beside live's one approval
+# and one question: a long command with a session grant, a patch, and a chat
+# holding several requests at once (a multi-select question, a form of two
+# questions and an approval), as Claude asks parallel tool calls.
+cmd_decisions() {
+    cat >"$frames" <<'JSON'
+{"type":"assistant","uuid":"m-long-@TURN@-a","message":{"id":"m-long-@TURN@-a","role":"assistant","content":[{"type":"text","text":"The webhook signatures fail because the test keys rotated. I'll replay last night's failed deliveries against staging with the new secret."}]}}
+{"type":"control_request","request_id":"m-long-@TURN@","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"m-long-tool-@TURN@","input":{"command":"STRIPE_WEBHOOK_SECRET=$(op read 'op://staging/stripe/webhook-secret') ./scripts/replay-webhooks --since 2026-12-04T18:00:00Z --until 2026-12-05T06:00:00Z --status failed --endpoint https://staging.billing.example.test/webhooks/stripe --concurrency 4 --dry-run=false | tee /tmp/replay-$(date +%s).log","description":"Replay last night's failed Stripe deliveries against staging"},"permission_suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"./scripts/replay-webhooks:*"}],"behavior":"allow","destination":"localSettings"}]}}
+{"_sleep":3600}
+JSON
+    chat billing-service "Stripe webhooks" "Replay the Stripe webhooks that failed overnight"
+
+    cat >"$frames" <<'JSON'
+{"type":"assistant","uuid":"m-patch-@TURN@-a","message":{"id":"m-patch-@TURN@-a","role":"assistant","content":[{"type":"text","text":"Deltas for a closed message are still applied, which duplicates its last line. I'll drop them where they arrive."}]}}
+{"type":"control_request","request_id":"m-patch-@TURN@","request":{"subtype":"can_use_tool","tool_name":"Edit","tool_use_id":"m-patch-tool-@TURN@","input":{"file_path":"crates/cagents-ui-transcript/src/stream.rs","old_string":"    fn apply(&mut self, delta: Delta) {\n        let item = self.items.entry(delta.item).or_default();\n        item.text.push_str(&delta.text);\n    }","new_string":"    fn apply(&mut self, delta: Delta) {\n        // A closed message is whole; a late delta would repeat its end.\n        if self.closed.contains(&delta.item) {\n            return;\n        }\n        let item = self.items.entry(delta.item).or_default();\n        item.text.push_str(&delta.text);\n    }"}}}
+{"_sleep":3600}
+JSON
+    chat cagents "Transcript pipeline" "Fix the duplicated last line after a message closes"
+
+    cat >"$frames" <<'JSON'
+{"type":"assistant","uuid":"m-many-@TURN@-a","message":{"id":"m-many-@TURN@-a","role":"assistant","content":[{"type":"text","text":"The release notes draft is ready. Before I publish, I need a few answers and one command."}]}}
+{"type":"control_request","request_id":"m-many-@TURN@-q1","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","tool_use_id":"m-many-q1-@TURN@","input":{"questions":[{"question":"Which platforms should the notes cover?","header":"Platforms","multiSelect":true,"options":[{"label":"iOS","description":"Version 4.12, in review"},{"label":"Android","description":"Version 4.12, rolled out to 20%"},{"label":"Web","description":"Deployed Tuesday"},{"label":"Desktop"}]}]}}}
+{"type":"control_request","request_id":"m-many-@TURN@-q2","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","tool_use_id":"m-many-q2-@TURN@","input":{"questions":[{"question":"How should the search change be described?","header":"Search","multiSelect":false,"options":[{"label":"As a new feature","description":"Search now covers attachments"},{"label":"As a fix","description":"Search no longer misses attachments"}]},{"question":"Who should be credited?","header":"Credits","multiSelect":false,"options":[{"label":"The whole team"},{"label":"Nobody by name"}]}]}}}
+{"type":"control_request","request_id":"m-many-@TURN@-cmd","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"m-many-cmd-@TURN@","input":{"command":"gh release create v4.12.0 --notes-file RELEASE_NOTES.md --draft","description":"Create the draft release on GitHub"}}}
+{"_sleep":3600}
+JSON
+    chat atlas "Release notes" "Write and publish the 4.12 release notes"
+    rm -f -- "$frames"
+}
+
 case ${1:-} in
     live) cmd_live ;;
+    decisions) cmd_decisions ;;
     stream) touch "$config/fixture-release.mobile-stream" ;;
-    *) sed -n '2,24p' "$0" >&2; exit 2 ;;
+    *) sed -n '2,25p' "$0" >&2; exit 2 ;;
 esac

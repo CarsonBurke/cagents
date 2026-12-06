@@ -361,8 +361,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun loadEarlier(session: String) = act { controller.loadEarlier(session) }
 
-    fun answer(session: String, request: String, action: String, answers: List<FieldAnswer>, done: () -> Unit) =
-        act(onSuccess = { done() }, onFailure = { done() }) { controller.answer(session, request, action, answers) }
+    /** Answers a request; [done] says whether the computer took it. */
+    fun answer(session: String, request: String, action: String, answers: List<FieldAnswer>, note: String = "", done: (Boolean) -> Unit) =
+        act(onSuccess = { done(true) }, onFailure = { done(false) }) { controller.answer(session, request, action, answers, note) }
 
     private fun act(
         onSuccess: () -> Unit = {},

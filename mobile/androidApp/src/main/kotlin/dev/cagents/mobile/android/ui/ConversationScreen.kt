@@ -15,7 +15,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -24,9 +23,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.Send
@@ -73,7 +70,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
@@ -215,7 +211,7 @@ fun ConversationScreen(
                 if (conversation != null) {
                     // An ended conversation has nothing to update the computer for.
                     val caps = if (conversation.ended == null && !state.exited) view.capabilities else view.capabilities.withoutHints()
-                    BottomPanel(vm, session, conversation, live, caps, watch) { follow = true }
+                    BottomPanel(vm, session, conversation, view.directory, live, caps, watch) { follow = true }
                 }
             }
         },
@@ -242,6 +238,8 @@ internal data class ConversationView(
     val conversation: Conversation?,
     val listedTitle: String?,
     val providerLabel: String?,
+    /** Where the session works, which a command runs in unless its request names another. */
+    val directory: String?,
     val connection: ConnectionState,
     val capabilities: Capabilities,
     val live: Boolean,
@@ -253,7 +251,7 @@ internal data class ConversationView(
         fun of(remote: RemoteState, settings: ConnectionSettings, session: String): ConversationView {
             val listed = remote.sessions?.firstOrNull { it.id == session }
             return ConversationView(
-                remote.conversations[session], listed?.let(::sessionTitle), listed?.providerLabel,
+                remote.conversations[session], listed?.let(::sessionTitle), listed?.providerLabel, listed?.directory,
                 remote.connection, Capabilities.of(remote, settings), remote.live, remote.lastHeard,
             )
         }
@@ -511,39 +509,56 @@ private fun PlanStrip(state: ConversationState) {
     }
 }
 
-/** What waits for the person, what is queued, and the composer. */
+/**
+ * What waits for the person, what is queued, and the composer. While the
+ * agent waits on a decision, the decision takes the composer's place until
+ * the person chooses to reply instead.
+ */
 @Composable
 private fun BottomPanel(
     vm: MainViewModel,
     session: String,
     conversation: Conversation,
+    directory: String?,
     connected: Boolean,
     caps: Capabilities,
     watch: ConversationWatch,
     onSent: () -> Unit,
 ) {
     val state = conversation.state
-    Surface(tonalElevation = 2.dp) {
+    val decisions = rememberDecisionSheetState(session)
+    val requests = state.requests
+    // Answered or withdrawn: the next decision opens as a sheet again.
+    LaunchedEffect(requests.isEmpty()) { if (requests.isEmpty()) decisions.replying = false }
+    val blocked = state.readOnly ?: when {
+        conversation.ended != null -> "This conversation can't be followed right now."
+        state.exited -> "This conversation has ended."
+        else -> null
+    }
+    val deciding = requests.isNotEmpty() && blocked == null && !decisions.replying
+
+    Surface(tonalElevation = if (deciding) 0.dp else 2.dp) {
         Column {
             conversation.ended?.let { message ->
                 Notice(message, action = "Try again") { vm.rewatch(session) }
             }
             state.error?.let { Notice(it, error = true) }
 
-            if (state.requests.isNotEmpty()) {
-                // Up to most of a tall screen, so a question whose choices are
-                // described still shows its answers' buttons without scrolling.
-                val limit = maxOf(420.dp, LocalConfiguration.current.screenHeightDp.dp * 0.62f)
-                Column(Modifier.heightIn(max = limit).verticalScroll(rememberScrollState()).padding(top = 8.dp)) {
-                    state.requests.forEachIndexed { index, request ->
-                        key(request.id) {
-                            RequestCard(request, index, enabled = connected) { action, answers, done ->
-                                vm.answer(session, request.id, action, answers, done)
-                            }
-                        }
-                    }
-                }
+            if (deciding) {
+                DecisionSheet(
+                    requests = requests,
+                    state = decisions,
+                    directory = directory,
+                    features = DecisionFeatures.of(caps),
+                    enabled = connected,
+                    onAnswer = { request, action, answers, note, done -> vm.answer(session, request, action, answers, note, done) },
+                    onReply = { decisions.replying = true },
+                    // Only for a request that can't be answered here: otherwise deciding is how the wait ends.
+                    onStop = { vm.interrupt(session); Unit }.takeIf { state.busy && connected },
+                )
+                return@Column
             }
+            if (requests.isNotEmpty() && blocked == null) DecisionReminder(requests, decisions)
 
             if (state.queued.isNotEmpty()) {
                 Column(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
@@ -563,11 +578,6 @@ private fun BottomPanel(
                 }
             }
 
-            val blocked = state.readOnly ?: when {
-                conversation.ended != null -> "This conversation can't be followed right now."
-                state.exited -> "This conversation has ended."
-                else -> null
-            }
             if (blocked != null) {
                 Text(
                     blocked,
@@ -576,7 +586,7 @@ private fun BottomPanel(
                     modifier = Modifier.fillMaxWidth().padding(16.dp),
                 )
             } else {
-                Composer(vm, session, state, connected, caps, watch, onSent)
+                Composer(vm, session, state, connected, caps, watch, waiting = requests.isNotEmpty(), onSent)
             }
         }
     }
@@ -609,6 +619,8 @@ private fun Composer(
     connected: Boolean,
     caps: Capabilities,
     watch: ConversationWatch,
+    /** Whether the agent waits on a decision, which a stop wouldn't end. */
+    waiting: Boolean,
     onSent: () -> Unit,
 ) {
     var mode by rememberSaveable(session) { mutableStateOf(SendMode.Steer) }
@@ -711,6 +723,7 @@ private fun Composer(
                     Text(
                         when {
                             !connected -> "Waiting for the connection…"
+                            waiting -> "Reply without deciding"
                             busy -> "Steer or queue a message"
                             !state.ready -> "Starting…"
                             else -> "Message"
@@ -722,7 +735,7 @@ private fun Composer(
                 modifier = Modifier.weight(1f),
             )
             Spacer(Modifier.width(8.dp))
-            if (busy && !hasDraft) {
+            if (busy && !hasDraft && !waiting) {
                 FilledTonalIconButton(
                     onClick = { vm.interrupt(session) },
                     enabled = connected && stopArmed,
