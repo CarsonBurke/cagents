@@ -11,6 +11,10 @@ const REFUSED_FOR: Duration = Duration::from_secs(10 * 60);
 /// repo view` costs a GraphQL request.
 const REPOSITORY_FOR: Duration = Duration::from_secs(60 * 60);
 
+/// How many open pull requests a project's sidebar lists, wherever its
+/// repository is read.
+pub const SIDEBAR_PULL_REQUEST_LIMIT: u16 = 50;
+
 /// Whose credentials read which repository.
 type ListingKey = (Option<String>, GitHubRepoKey);
 
@@ -60,7 +64,68 @@ pub struct SidebarValidator {
 
 const HISTORY_FIELDS: &str = "id number title state isDraft headRefName headRefOid baseRefName baseRefOid author{login} updatedAt url headRepository{name owner{login}}";
 
+/// What a project's sidebar shows of GitHub, read through its checkout's
+/// remotes by [`GitHubService::read_repository`].
+#[derive(Debug, Clone)]
+pub struct RepositoryRead {
+    pub availability: GitHubAvailability,
+    /// The repository the remotes resolved to, even when reading its pull
+    /// requests then failed, and whether gh answered as a signed-in account.
+    pub resolved: Option<(GitHubRepoKey, bool)>,
+}
+
 impl<E: ProcessExecutor> GitHubService<E> {
+    /// Reads the GitHub repository a checkout's remotes name, whether gh is
+    /// signed in to it and, when it is, its sidebar's pull requests with
+    /// their checks. A `revalidate` read, which a refresh makes, reuses what
+    /// the last one resolved, and keeps its listing when GitHub says, for
+    /// free, that nothing changed.
+    pub fn read_repository(
+        &self,
+        checkout: &Path,
+        remotes: &[crate::repository::RemoteRecord],
+        revalidate: bool,
+        cancellation: &CancellationToken,
+    ) -> RepositoryRead {
+        let mut resolved = None;
+        let availability = (|| {
+            if !self
+                .has_associated_remote(remotes, cancellation)
+                .map_err(GitHubAvailability::from_error)?
+            {
+                return Err(GitHubAvailability::NotAssociated);
+            }
+            let key = self
+                .resolve_repository_cached(checkout, remotes, revalidate, cancellation)
+                .map_err(GitHubAvailability::from_error)?;
+            let (_, authenticated) = resolved.insert((key.clone(), false));
+            let validator = match self.sidebar_probe(&key, revalidate, cancellation) {
+                // The probe was answered as this account, so it is signed in.
+                SidebarProbe::Unchanged(listed) => {
+                    *authenticated = true;
+                    return Ok(GitHubAvailability::ready(key, listed));
+                }
+                SidebarProbe::Read(validator) => validator,
+            };
+            let auth = self
+                .auth_status(&key, cancellation)
+                .map_err(GitHubAvailability::from_error)?;
+            if auth.state != GhAuthState::Authenticated {
+                return Err(GitHubAvailability::Unauthenticated);
+            }
+            *authenticated = true;
+            let listed = self
+                .sidebar_listing(&key, validator, SIDEBAR_PULL_REQUEST_LIMIT, cancellation)
+                .map_err(GitHubAvailability::from_error)?;
+            Ok(GitHubAvailability::ready(key, listed))
+        })()
+        .unwrap_or_else(|unavailable| unavailable);
+        RepositoryRead {
+            availability,
+            resolved,
+        }
+    }
+
     /// [`Self::resolve_repository`], remembered for the checkout's remotes
     /// and, with `reuse`, answered from that.
     pub fn resolve_repository_cached(

@@ -251,6 +251,8 @@ impl Cagents {
                 };
                 match result {
                     Ok(Success { unchanged, note }) => {
+                        // Its new cagents may answer what the old one couldn't.
+                        self.device_github.device_updated();
                         let summary = if unchanged {
                             format!(
                                 "{} already had a cagents this computer can use.",

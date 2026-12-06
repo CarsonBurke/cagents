@@ -41,7 +41,10 @@ pub use authored::AuthoredPullRequests;
 pub use conditional::{Revalidation, checks_settling};
 pub use review_batches::VIEWED_BATCH_SIZE;
 pub use review_refresh::ReviewRefresh;
-pub use sidebar::{SidebarListing, SidebarProbe, SidebarValidator, append_recent_history};
+pub use sidebar::{
+    RepositoryRead, SIDEBAR_PULL_REQUEST_LIMIT, SidebarListing, SidebarProbe, SidebarValidator,
+    append_recent_history,
+};
 pub use work::Reading;
 
 const PR_LIST_FIELDS: &str = "id,number,title,state,isDraft,headRefName,headRefOid,headRepository,headRepositoryOwner,baseRefName,baseRefOid,author,updatedAt,mergedAt,closedAt,url,mergeable,mergeStateStatus,reviewDecision,labels,statusCheckRollup";
@@ -1444,7 +1447,7 @@ impl GitHubError {
 /// that reports the repository unauthenticated, unassociated or unreadable.
 /// Cached presentation rows deliberately live outside this value and cannot
 /// supply a repository to a mutation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GitHubAvailability {
     MissingCli,
     UnsupportedCli,
@@ -1507,6 +1510,22 @@ impl GitHubAvailability {
             Self::Failed { .. } => {
                 "Could not connect to GitHub. Check your connection and refresh."
             }
+        }
+    }
+
+    /// A listing as the sidebar shows it, each pull request with its checks.
+    pub fn ready(repository_key: GitHubRepoKey, listed: SidebarListing) -> Self {
+        Self::Ready {
+            repository_key,
+            pull_requests: listed
+                .pull_requests
+                .into_iter()
+                .map(|pull_request| {
+                    let checks = pull_request.check_summaries();
+                    (pull_request, checks)
+                })
+                .collect(),
+            read: listed.read,
         }
     }
 

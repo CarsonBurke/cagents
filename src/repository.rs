@@ -51,7 +51,7 @@ pub use mention_files::{
 mod request;
 #[cfg(target_os = "macos")]
 pub(crate) use complete_inventory::resolved_git_executable;
-pub use request::{RepositoryReply, RepositoryRequest};
+pub use request::{GitHubRead, RepositoryReply, RepositoryRequest};
 mod pr_checkout;
 mod pr_creation;
 #[cfg(any(test, feature = "test-support"))]

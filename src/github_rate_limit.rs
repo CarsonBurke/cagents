@@ -1,7 +1,7 @@
 //! GitHub rate-limit response classification, shared by the CLI and app.
 use std::time::{SystemTime, UNIX_EPOCH};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RateLimit {
     pub retry_at: u64,
     /// Resource-local pacing, including primary exhaustion and ambiguous rate

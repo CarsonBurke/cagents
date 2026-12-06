@@ -3,7 +3,10 @@
 #[cfg(test)]
 mod tests;
 
-use super::{CancellationToken, RepositoryReply, RepositoryRequest, RepositoryService, run};
+use super::{
+    CancellationToken, RepositoryReply, RepositoryRequest, RepositoryService, UNREADABLE_REQUEST,
+    run,
+};
 use cagents::device_service::{MAX_DEVICE_IMAGE_BYTES, Reply, mutation_lock};
 use cagents::fs_safety;
 use cagents::repository::{MentionFilesRead, MentionFilesUnavailable};
@@ -11,7 +14,7 @@ use std::path::PathBuf;
 
 pub fn execute(request: String) -> Result<Reply, String> {
     serde_json::from_str(&request)
-        .map_err(|error| format!("The device could not read this request: {error}"))
+        .map_err(|error| format!("{UNREADABLE_REQUEST}: {error}"))
         .and_then(repository)
         .map(Reply::Repository)
 }

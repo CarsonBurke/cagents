@@ -2948,6 +2948,28 @@ exec(compile(code, "native-evidence copy helper", "exec"))
             self.assertIn("title, state (OPEN, CLOSED or MERGED), headRefName, baseRefName, updatedAt, "
                           "headRepositoryOwner.login and headRepository.name", refused.stderr)
 
+    def test_the_forge_creates_a_pull_request_as_the_app_asks(self) -> None:
+        if shutil.which("jq") is None:
+            self.skipTest("jq is not installed")
+        self.built()
+        self.run_tool("start", "after")
+        self.switch_forge_on()
+        selector = "-R github.com/octo-org/app"
+        created = self.fixture_shell(
+            f"printf 'Why\\n' | gh pr create {selector} --base main --head feat/x "
+            "--title 'Add x' --body-file - --draft")
+        self.assertEqual(created.stdout, "https://github.com/octo-org/app/pull/1\n")
+        self.assertEqual(json.loads(self.fixture_shell(
+            f"gh pr view 1 {selector} --json number,title,body,isDraft,headRefName,state").stdout),
+            {"number": 1, "title": "Add x", "body": "Why", "isDraft": True,
+             "headRefName": "feat/x", "state": "OPEN"})
+        # A branch with an open one is refused, naming it, as gh refuses it.
+        again = self.fixture_shell(
+            f"gh pr create {selector} --base main --head feat/x --title Again --body-file - </dev/null",
+            check=False)
+        self.assertEqual(again.returncode, 1)
+        self.assertIn("already exists:\nhttps://github.com/octo-org/app/pull/1", again.stderr)
+
     def test_the_forge_answers_late_while_its_delay_is_set(self) -> None:
         self.built()
         self.run_tool("start", "after")

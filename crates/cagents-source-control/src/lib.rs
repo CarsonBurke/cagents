@@ -18,12 +18,22 @@ mod scale_support;
 pub use history_mutations::HistoryMutations;
 pub use index::Index;
 
+use cagents::github::{GitHubAvailability, GitHubService};
 use cagents::repository::{
-    CancellationToken, ProcessExecutor, RepositoryError, RepositoryReply, RepositoryRequest,
-    RepositoryService, SnapshotRead, WorkingFiles,
+    CancellationToken, GitHubRead, ProcessExecutor, RepositoryError, RepositoryReply,
+    RepositoryRequest, RepositoryService, SnapshotRead, WorkingFiles,
 };
 
 const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
+
+/// How a device's daemon begins its refusal of a request it can't read,
+/// which is how one from before a request was added answers it.
+pub const UNREADABLE_REQUEST: &str = "The device could not read this request";
+
+/// Whether `error`, a device's refusal, says it predates the request.
+pub fn predates_request(error: &str) -> bool {
+    error.starts_with(UNREADABLE_REQUEST)
+}
 
 /// Answers the request against the worktree it names. A device mutation carries
 /// the checkout it selected before acquiring the device lock.
@@ -115,7 +125,59 @@ fn run<E: ProcessExecutor>(
         RepositoryRequest::Skip { worktree, kind } => {
             RepositoryReply::Mutation(history.skip_operation(&worktree, kind, cancellation)?)
         }
+        RepositoryRequest::GitHub {
+            worktree,
+            revalidate,
+            branches,
+        } => RepositoryReply::GitHub(read_github(
+            service,
+            &GitHubService::system("gh"),
+            &worktree,
+            revalidate,
+            &branches,
+            cancellation,
+        )),
+        RepositoryRequest::CreatePullRequest { request, .. } => {
+            RepositoryReply::PullRequestCreated(
+                GitHubService::system("gh")
+                    .create(&request, cancellation)
+                    .map_err(|error| error.to_string()),
+            )
+        }
     })
+}
+
+/// [`RepositoryRequest::GitHub`]: the repository `worktree`'s remotes name,
+/// as a project load reads it, and where each checkout's branch pushes.
+fn read_github<E: ProcessExecutor, G: ProcessExecutor>(
+    service: &RepositoryService<E>,
+    github: &GitHubService<G>,
+    worktree: &std::path::Path,
+    revalidate: bool,
+    branches: &[(std::path::PathBuf, String)],
+    cancellation: &CancellationToken,
+) -> GitHubRead {
+    let availability = match service.remotes(worktree, cancellation) {
+        Ok(remotes) => {
+            github
+                .read_repository(worktree, &remotes, revalidate, cancellation)
+                .availability
+        }
+        Err(error) => GitHubAvailability::Failed {
+            detail: error.to_string(),
+        },
+    };
+    let head_repositories = branches
+        .iter()
+        .filter_map(|(checkout, branch)| {
+            let key = cagents::github::worktree_head_repository(checkout, branch, cancellation)?;
+            Some((checkout.clone(), key))
+        })
+        .collect();
+    GitHubRead {
+        availability,
+        head_repositories,
+    }
 }
 
 /// Answers a source-control request where the window's worktrees are: on

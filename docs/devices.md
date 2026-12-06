@@ -199,9 +199,14 @@ command looks on the device's SSH PATH first, then tries
 `~/.local/bin/cagents`. Set an explicit path to use a particular installation.
 
 The first device-window implementation uses Device files for remote filesystem
-and essential Git operations. The existing rich repository editor, language
-servers, local history resume picker, pull-request UI and advanced worktree management
-are not remote services yet; unsupported local operations are
+and essential Git operations. The device's `gh` reads each project's GitHub
+repository and pull requests, so the sidebar shows a checkout's pull request
+and checks as a local window does, and **Open or create pull request…**
+creates one with the device's `gh`; pull requests and the repository open on
+GitHub, since reviewing one fetches it into a checkout on this computer. A
+device whose cagents predates this says to update it. The existing rich
+repository editor, language servers, local history resume picker, in-app
+pull-request review and advanced worktree management are not remote services yet; unsupported local operations are
 refused in device windows and tracked in [#688](https://github.com/CarsonBurke/cagents/issues/688). Run advanced Git/worktree tools
 in a remote terminal. Accounts, native provider sign-in, and managed account
 creation, linking, registration, and removal belong to the selected device.

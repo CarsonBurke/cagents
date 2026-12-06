@@ -231,3 +231,61 @@ fn an_expired_device_push_does_not_start_another_git_command() {
     assert_eq!(failure.kind, ProcessFailureKind::TimedOut);
     assert!(!failure.started);
 }
+
+/// A device reads a project's GitHub through its own checkout's remotes,
+/// and says where each checkout's branch pushes, with no gh asked when no
+/// remote is on GitHub.
+#[test]
+fn a_device_reads_github_through_its_checkouts_remotes() {
+    use cagents::github::{GitHubAvailability, GitHubRepoKey};
+    use cagents::repository::{GitHubRead, RepositoryReply, RepositoryRequest};
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(directory.path()).unwrap();
+    for arguments in [
+        &["init", "-q", "--template=", "-b", "main"][..],
+        // Fetched from this disk, pushed to GitHub: the fetch URL names no
+        // GitHub repository, so the project isn't associated with one, but
+        // its branch pushes to one.
+        &["remote", "add", "fork", "file:///nowhere"],
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "fork",
+            "https://github.com/o/r",
+        ],
+        &["config", "branch.main.pushRemote", "fork"],
+    ] {
+        git_output(&root, arguments);
+    }
+    let request = RepositoryRequest::GitHub {
+        worktree: root.clone(),
+        revalidate: false,
+        branches: vec![(root.clone(), "main".into())],
+    };
+    let Reply::Repository(encoded) = execute(serde_json::to_string(&request).unwrap()).unwrap()
+    else {
+        panic!("a repository request has a repository reply");
+    };
+    let reply: RepositoryReply = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(
+        reply,
+        RepositoryReply::GitHub(GitHubRead {
+            availability: GitHubAvailability::NotAssociated,
+            head_repositories: vec![(
+                root,
+                GitHubRepoKey::new("github.com", None, "o", "r").unwrap()
+            )],
+        })
+    );
+}
+
+/// A device from before a request was added refuses it in words the window
+/// recognizes, so it can say to update the device.
+#[test]
+fn an_unknown_request_says_the_device_predates_it() {
+    let error = execute(r#"{"Later":{"worktree":"/srv"}}"#.into()).unwrap_err();
+    assert!(crate::predates_request(&error), "{error}");
+    assert!(!crate::predates_request("gh: connection refused"));
+}

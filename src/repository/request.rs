@@ -63,6 +63,19 @@ pub enum RepositoryRequest {
         worktree: PathBuf,
         kind: OperationKind,
     },
+    /// What a project's sidebar shows of GitHub, read through `worktree`'s
+    /// remotes, with the repository each of `branches`, a checkout and the
+    /// branch it is on, pushes to.
+    GitHub {
+        worktree: PathBuf,
+        revalidate: bool,
+        branches: Vec<(PathBuf, String)>,
+    },
+    /// `gh pr create`, run by the gh that holds the worktree.
+    CreatePullRequest {
+        worktree: PathBuf,
+        request: crate::github::CreatePullRequestRequest,
+    },
 }
 
 /// The answer to a [`RepositoryRequest`], one variant for each kind of
@@ -78,6 +91,17 @@ pub enum RepositoryReply {
     Commit(CommitOutcome),
     Push(PushOutcome),
     MentionFiles(MentionFilesRead),
+    GitHub(GitHubRead),
+    /// What gh made of the request, or why it was not asked.
+    PullRequestCreated(Result<crate::github::PullRequestCreationOutcome, String>),
+}
+
+/// The answer to [`RepositoryRequest::GitHub`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitHubRead {
+    pub availability: crate::github::GitHubAvailability,
+    /// Each checkout asked about whose branch pushes to a GitHub repository.
+    pub head_repositories: Vec<(PathBuf, crate::github_identity::GitHubRepoKey)>,
 }
 
 impl RepositoryRequest {
@@ -90,7 +114,9 @@ impl RepositoryRequest {
             | Self::BranchComparison { worktree, .. }
             | Self::Abort { worktree, .. }
             | Self::Continue { worktree, .. }
-            | Self::Skip { worktree, .. } => worktree,
+            | Self::Skip { worktree, .. }
+            | Self::GitHub { worktree, .. }
+            | Self::CreatePullRequest { worktree, .. } => worktree,
             Self::History(request) => &request.worktree,
             Self::Diff(request) => &request.worktree,
             Self::Stage(request) | Self::StageWithConflictMarkers(request) => &request.worktree,
@@ -112,6 +138,10 @@ impl RepositoryRequest {
                 | Self::CommitFiles { .. }
                 | Self::BranchComparison { .. }
                 | Self::Diff(_)
+                // Neither changes the device's checkout: creating a pull
+                // request changes only GitHub.
+                | Self::GitHub { .. }
+                | Self::CreatePullRequest { .. }
         )
     }
 
@@ -135,7 +165,9 @@ impl RepositoryRequest {
             | Self::History(_)
             | Self::CommitFiles { .. }
             | Self::BranchComparison { .. }
-            | Self::Diff(_) => return,
+            | Self::Diff(_)
+            | Self::GitHub { .. }
+            | Self::CreatePullRequest { .. } => return,
         };
         *worktree = selected.to_path_buf();
     }
@@ -158,6 +190,22 @@ impl RepositoryReply {
         match self {
             Self::MentionFiles(read) => Ok(read),
             _ => Err(unexpected("a file listing")),
+        }
+    }
+
+    pub fn into_github(self) -> Result<GitHubRead, String> {
+        match self {
+            Self::GitHub(read) => Ok(read),
+            _ => Err(unexpected("GitHub's state")),
+        }
+    }
+
+    pub fn into_pull_request_created(
+        self,
+    ) -> Result<crate::github::PullRequestCreationOutcome, String> {
+        match self {
+            Self::PullRequestCreated(outcome) => outcome,
+            _ => Err(unexpected("a pull request's outcome")),
         }
     }
 

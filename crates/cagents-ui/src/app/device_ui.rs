@@ -41,10 +41,16 @@ pub(super) enum SidebarRoute {
     /// The device's files, open at this folder, stand in for revealing a
     /// file in this computer's file manager.
     DeviceFolder(PathBuf),
-    /// A checkout's pull request opens on its forge; creating one needs `gh`.
+    /// A checkout's pull request opens on its forge, or one is created by
+    /// the device's gh.
     PullRequest {
         project_id: ProjectId,
         worktree_id: Option<crate::model::WorktreeId>,
+    },
+    /// The project's repository, or its pull requests, open on GitHub.
+    GitHub {
+        project_id: ProjectId,
+        page: super::device_github::Page,
     },
     /// A pull request opens on its forge rather than in the local review.
     OpenLink(Url),
@@ -189,7 +195,10 @@ pub(super) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRoute> {
                 project_id: *project_id,
                 worktree_id: *worktree_id,
             },
-            ProjectCommand::RepositoryUrl => SidebarRoute::Unavailable(PULL_REQUESTS_UNAVAILABLE),
+            ProjectCommand::RepositoryUrl => SidebarRoute::GitHub {
+                project_id: *project_id,
+                page: super::device_github::Page::Repository,
+            },
             ProjectCommand::OpenEditor(_) => SidebarRoute::Unavailable(
                 "External editors open files on this computer. To edit a file on the device, \
                  use Browse device files in the device menu.",
@@ -200,9 +209,14 @@ pub(super) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRoute> {
             from: None,
         },
         SidebarAction::OpenPullRequest { url, .. } => SidebarRoute::OpenLink(url.clone()),
-        SidebarAction::BrowsePullRequests { .. } | SidebarAction::CreatePullRequest { .. } => {
-            SidebarRoute::Unavailable(PULL_REQUESTS_UNAVAILABLE)
-        }
+        // Pull requests are reviewed on GitHub, since the local review
+        // fetches into this computer's checkout.
+        SidebarAction::BrowsePullRequests { project_id } => SidebarRoute::GitHub {
+            project_id: *project_id,
+            page: super::device_github::Page::PullRequests,
+        },
+        // The dialog is this window's; the device's gh creates it.
+        SidebarAction::CreatePullRequest { .. } => return None,
         // A device's worktrees are created in Device worktrees, so there is
         // no local creation to resume.
         SidebarAction::CancelWorktreeOperation(_)
@@ -234,8 +248,6 @@ pub(super) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRoute> {
 
 const CHECKOUT_NOT_LOADED: &str =
     "That checkout hasn't loaded from the device yet. Try again in a moment.";
-const PULL_REQUESTS_UNAVAILABLE: &str =
-    "Pull requests aren't available in a device window yet. Run gh in a terminal on the device.";
 
 /// The status bar's device chooser control.
 pub(super) const MENU_CONTROL_ID: &str = "device.menu";
@@ -1198,7 +1210,7 @@ impl Cagents {
             .map(|record| SidebarWorktree::from_repository(record, None))
             .collect();
         project.unreachable = None;
-        project.reloading = false;
+        let asked = std::mem::take(&mut project.reloading);
         self.device_ui.disconnected.remove(&project_id);
         // The device answered: any project still lost is read now.
         self.device_ui.probe.recovered(project_id, Instant::now());
@@ -1206,9 +1218,10 @@ impl Cagents {
         // The branch each worktree is on, for its channel's Recreate once it
         // is removed: the device's Git records, not this computer's, say.
         self.remember_worktree_branches(project_id);
+        let github = self.device_checkouts_listed(project_id, records, asked);
         self.refresh_sidebar_channels();
         let reconciled = self.reconcile_shared_views();
-        Task::batch([reconciled, self.enter_chosen_device_project()])
+        Task::batch([reconciled, github, self.enter_chosen_device_project()])
     }
 
     /// Enters the project just chosen on the device once its checkouts are
@@ -1635,25 +1648,27 @@ impl Cagents {
                 project_id,
                 worktree_id,
             } => {
-                let url = self
-                    .sidebar_model
-                    .project(project_id)
-                    .and_then(|project| {
-                        project
-                            .worktrees
-                            .iter()
-                            .find(|worktree| Some(worktree.id) == worktree_id)
-                    })
-                    .and_then(|row| row.pull_request())
-                    .map(|pr| pr.url.clone());
-                match url {
-                    Some(url) => self.open_clicked_link(url),
+                let Some(row) = self.sidebar_model.project(project_id).and_then(|project| {
+                    project
+                        .worktrees
+                        .iter()
+                        .find(|worktree| Some(worktree.id) == worktree_id)
+                }) else {
+                    self.status = Some(TransientNotice::warning(CHECKOUT_NOT_LOADED));
+                    return Task::none();
+                };
+                match row.pull_request() {
+                    Some(pr) => self.open_clicked_link(pr.url.clone()),
                     None => {
-                        self.status = Some(TransientNotice::warning(PULL_REQUESTS_UNAVAILABLE));
-                        Task::none()
+                        let worktree = Some(row.path.clone());
+                        self.dispatch(Message::Sidebar(SidebarAction::CreatePullRequest {
+                            project_id,
+                            worktree,
+                        }))
                     }
                 }
             }
+            SidebarRoute::GitHub { project_id, page } => self.open_device_github(project_id, page),
             SidebarRoute::OpenLink(url) => self.open_clicked_link(url),
             SidebarRoute::Unavailable(reason) => {
                 self.status = Some(TransientNotice::warning(reason));
@@ -5091,11 +5106,32 @@ mod tests {
         ] {
             assert_eq!(sidebar_route(&action), None, "{action:?}");
         }
+        // GitHub opens here at the repository the device's gh named, and the
+        // device's gh creates a pull request from this window's dialog.
+        assert_eq!(
+            sidebar_route(&command(sidebar::ProjectCommand::RepositoryUrl)),
+            Some(SidebarRoute::GitHub {
+                project_id,
+                page: super::super::device_github::Page::Repository,
+            })
+        );
+        assert_eq!(
+            sidebar_route(&SidebarAction::BrowsePullRequests { project_id }),
+            Some(SidebarRoute::GitHub {
+                project_id,
+                page: super::super::device_github::Page::PullRequests,
+            })
+        );
+        assert_eq!(
+            sidebar_route(&SidebarAction::CreatePullRequest {
+                project_id,
+                worktree: Some("/srv/demo".into()),
+            }),
+            None
+        );
         for action in [
-            command(sidebar::ProjectCommand::RepositoryUrl),
             SidebarAction::RetryWorktreeOperation(crate::model::OperationId::new()),
             command(sidebar::ProjectCommand::OpenEditor("code".into())),
-            SidebarAction::BrowsePullRequests { project_id },
         ] {
             assert!(
                 matches!(sidebar_route(&action), Some(SidebarRoute::Unavailable(reason)) if !reason.is_empty()),
