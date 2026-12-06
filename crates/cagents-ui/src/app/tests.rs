@@ -23,16 +23,15 @@ fn workspace_failure_notices_explain_when_to_retry_transport_errors() {
         ("The project was renamed.", "The project was renamed."),
     ] {
         let repository = PathBuf::from("/repo/.git");
-        app.project_ui
-            .reopening
-            .insert(ProjectId::new(), repository.clone());
-        assert!(
-            app.publish_model_edit(crate::workspace_model::ModelEdit::ReopenProject {
-                repository: repository.clone(),
-                name: "repo".into(),
-                kind: crate::model::ProjectKind::Git,
-            })
-        );
+        assert!(app.publish_picked_project(
+            repository.clone(),
+            "repo".into(),
+            crate::model::ProjectKind::Git,
+            Some(crate::workspace_model::ProjectCloseObservation {
+                registry: app.workspace_model.identity,
+                through: 0,
+            }),
+        ));
         let reopen = requests.try_recv_request().unwrap().reopen.unwrap();
         for (update, heading) in [
             (

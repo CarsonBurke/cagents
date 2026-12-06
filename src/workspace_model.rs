@@ -412,6 +412,14 @@ pub struct WorkspaceModel {
     pub browser_agents: Vec<crate::browser_agent::BrowserAgent>,
 }
 
+/// The registry and the newest observation that showed one project closed.
+/// A later sequence from an unrelated project cannot renew this evidence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectCloseObservation {
+    pub registry: Uuid,
+    pub through: u64,
+}
+
 fn deserialize_browser_agents<'de, D>(
     deserializer: D,
 ) -> Result<Vec<crate::browser_agent::BrowserAgent>, D::Error>

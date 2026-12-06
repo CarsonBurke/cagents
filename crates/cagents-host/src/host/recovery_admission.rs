@@ -124,6 +124,7 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::ChatReadExitedQueue { .. }
         | R::ChatReadRetiredQueueAttestation { .. }
         | R::ChatCommitExitedQueue { .. }
+        | R::ReopenObservedProject { .. }
         | R::ReadChatClose { .. }
         | R::AcknowledgeChatClose { .. }
         // Device links name no hosted process.

@@ -85,7 +85,7 @@ mod views;
 mod workspace_snapshot_tests;
 mod worktree_repair;
 
-const SCHEMA_VERSION: u32 = 48;
+const SCHEMA_VERSION: u32 = 49;
 #[cfg(test)]
 const COMMAND_RUNTIME_TABLES: &[&str] = &[
     "command_project_defaults",
@@ -198,6 +198,10 @@ pub(super) enum EditError {
     RevisionConflict,
     #[error("{}", Registry::PROJECT_CHANNELS_CONFLICT)]
     ProjectChannelsConflict,
+    #[error(
+        "The project was closed again or its registry changed. Open the project again to confirm."
+    )]
+    ProjectCloseChanged,
     #[error("{0}")]
     ChangeRefused(String),
     #[error("{0}")]
@@ -1186,10 +1190,63 @@ fn close_project(
         )
         .map_err(|error| error.to_string())?
         > 0;
+    if recorded {
+        // This real close advances the same registry sequence at commit.
+        // Repeating an already recorded close keeps the sequence it first had.
+        transaction
+            .execute(
+                "INSERT INTO project_close_sequences(repository, close_sequence)
+             SELECT ?1, sequence + 1 FROM metadata WHERE key=0",
+                [key],
+            )
+            .map_err(|error| error.to_string())?;
+    }
     if removed || recorded {
         automations::close_project(transaction, key, crate::chat::now_ms().unwrap_or(0))?;
     }
     Ok(removed || recorded)
+}
+
+pub(super) fn validate_project_reopen(
+    db: &Connection,
+    repository: &Path,
+    observed: crate::workspace_model::ProjectCloseObservation,
+) -> Result<(), EditError> {
+    let key = repository_key(repository)?;
+    let (registry, sequence) = db
+        .query_row(
+            "SELECT identity,sequence FROM metadata WHERE key=0",
+            [],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?)),
+        )
+        .map_err(|error| error.to_string())?;
+    if registry != observed.registry.to_string() || sequence < observed.through {
+        return Err(EditError::ProjectCloseChanged);
+    }
+    let close = db
+        .query_row(
+            "SELECT stamp.close_sequence FROM closed_projects AS closed
+         LEFT JOIN project_close_sequences AS stamp USING(repository)
+         WHERE closed.repository=?1",
+            [key],
+            |row| row.get::<_, Option<u64>>(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    let held = match close {
+        Some(sequence) => sequence.is_some_and(|sequence| sequence <= observed.through),
+        None => db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM projects WHERE repository=?1)",
+                [key],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?,
+    };
+    if !held {
+        return Err(EditError::ProjectCloseChanged);
+    }
+    Ok(())
 }
 
 fn project_rows(db: &Connection) -> Result<Vec<ModelProject>, String> {
@@ -1687,6 +1744,18 @@ fn migrate_through(
     if version < 48 && target >= 48 {
         pane_chat_starts::migrate_allocation_index(tx)?;
         schema::migration_checkpoint(48)?;
+    }
+    if version < 49 && target >= 49 {
+        tx.execute_batch(
+            "CREATE TABLE project_close_sequences(
+                 repository TEXT PRIMARY KEY REFERENCES closed_projects(repository) ON DELETE CASCADE,
+                 close_sequence INTEGER NOT NULL
+             ) STRICT;
+             INSERT INTO project_close_sequences
+                 SELECT repository,sequence FROM closed_projects JOIN metadata ON metadata.key=0;",
+        )
+        .map_err(|error| error.to_string())?;
+        schema::migration_checkpoint(49)?;
     }
     Ok(())
 }
@@ -2467,6 +2536,69 @@ mod tests {
             .unwrap();
         let reopened = registry.apply(&repeat).unwrap();
         assert_eq!(reopened.model.projects[0].kind, ProjectKind::Git);
+    }
+
+    #[test]
+    fn observed_project_reopen_cannot_lift_a_close_that_it_missed() {
+        let (mut registry, directory) = registry();
+        let repository = PathBuf::from("/project-to-reopen");
+        registry.apply(&open(repository.to_str().unwrap())).unwrap();
+        let close = ModelEdit::CloseProject {
+            repository: repository.clone(),
+        };
+        let reopen = ModelEdit::ReopenProject {
+            repository: repository.clone(),
+            name: "Restore project".into(),
+            kind: ProjectKind::Git,
+        };
+        let first = registry.apply(&close).unwrap().model;
+        let observed = crate::workspace_model::ProjectCloseObservation {
+            registry: first.identity,
+            through: first.sequence,
+        };
+        let checked = |registry: &mut Registry, observation| {
+            registry.apply_delta_guarded(&reopen, None, None, |_, db| {
+                validate_project_reopen(db, &repository, observation)
+            })
+        };
+        registry.apply(&open("/unrelated")).unwrap();
+        assert!(!registry.apply(&close).unwrap().changed);
+        assert!(checked(&mut registry, observed).unwrap().changed);
+        let later = registry.apply(&close).unwrap().model;
+        drop(registry);
+
+        let mut registry = Registry::at(&directory.path().join("model.sqlite3")).unwrap();
+        assert!(matches!(
+            checked(&mut registry, observed),
+            Err(EditError::ProjectCloseChanged)
+        ));
+        assert_eq!(registry.model().unwrap(), later);
+        let renewed = crate::workspace_model::ProjectCloseObservation {
+            through: later.sequence,
+            ..observed
+        };
+        assert!(matches!(
+            checked(
+                &mut registry,
+                crate::workspace_model::ProjectCloseObservation {
+                    registry: Uuid::new_v4(),
+                    ..renewed
+                }
+            ),
+            Err(EditError::ProjectCloseChanged)
+        ));
+        assert!(matches!(
+            checked(
+                &mut registry,
+                crate::workspace_model::ProjectCloseObservation {
+                    through: later.sequence + 1,
+                    ..renewed
+                }
+            ),
+            Err(EditError::ProjectCloseChanged)
+        ));
+        assert!(checked(&mut registry, renewed).unwrap().changed);
+        assert!(!checked(&mut registry, renewed).unwrap().changed);
     }
 
     #[test]

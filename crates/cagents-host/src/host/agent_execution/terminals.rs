@@ -138,6 +138,7 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::ResolveUpgradeChat { .. }
         | R::EditWorkspaceModel { .. }
         | R::ApplyWorkspaceEdit { .. }
+        | R::ReopenObservedProject { .. }
         | R::RefreshAgentActivity { .. }
         | R::ObserveReviewRequests { .. }
         | R::ObserveReviewMonitor { .. }

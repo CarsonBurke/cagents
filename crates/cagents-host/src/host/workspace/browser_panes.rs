@@ -302,7 +302,7 @@ fn open(
             origin,
             edit,
             None,
-            |seen, db| {
+            |seen, db, _| {
                 if seen {
                     return Ok(());
                 }
@@ -454,7 +454,7 @@ fn close(
             origin,
             edit,
             None,
-            |_, db| Registry::guard_browser_close(db, &closing, closer),
+            |_, db, _| Registry::guard_browser_close(db, &closing, closer),
             |_, _| Ok(()),
         ) {
             Err(error)

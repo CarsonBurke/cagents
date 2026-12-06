@@ -500,7 +500,9 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// Every reply carrying a `Member` is already refused to the candidate line's
 /// CLI, so no older client decodes it.
 /// Version 283 adds exact pane ownership to an explicit shared chat resume.
-pub const PROTOCOL_VERSION: u16 = 283;
+/// Version 285 adds guarded project reopening for window pickers.
+pub const PROTOCOL_VERSION: u16 = 285;
+pub const OBSERVED_PROJECT_REOPEN_PROTOCOL: u16 = 285;
 pub const FILE_DOWNLOAD_PROTOCOL: u16 = 281;
 pub const CANDIDATES_PROTOCOL: u16 = 272;
 /// The first protocol whose daemon moves a pane to another project's channel,
@@ -1200,6 +1202,13 @@ pub enum ClientRequest {
         origin: Box<PaneResumeOrigin>,
         source: crate::chat::Session,
         with_queue: bool,
+    },
+    /// Reopen a project only if its latest close was already observed by the picker.
+    ReopenObservedProject {
+        repository: PathBuf,
+        name: String,
+        kind: crate::model::ProjectKind,
+        observed: crate::workspace_model::ProjectCloseObservation,
     },
 }
 

@@ -1146,6 +1146,32 @@ impl ControlClient {
         }
     }
 
+    /// Lift only a project close that the window had already observed at selection.
+    pub fn reopen_observed_project(
+        &mut self,
+        repository: PathBuf,
+        name: String,
+        kind: crate::model::ProjectKind,
+        observed: crate::workspace_model::ProjectCloseObservation,
+    ) -> Result<crate::workspace_model::delta::EditReceipt, ControlError> {
+        if self.protocol() < crate::terminal::ipc::OBSERVED_PROJECT_REOPEN_PROTOCOL {
+            return Err(ControlError::Remote {
+                code: crate::terminal::ipc::ProtocolErrorCode::InvalidRequest,
+                message: "Update cagents before reopening this project.".into(),
+                retryable: false,
+            });
+        }
+        match self.request_strict(ClientRequest::ReopenObservedProject {
+            repository,
+            name,
+            kind,
+            observed,
+        })? {
+            ServerResponse::WorkspaceEdit(receipt) => Ok(receipt),
+            response => Err(unexpected_response("a workspace edit receipt", &response)),
+        }
+    }
+
     /// Commit an edit without reading or transporting unrelated model state.
     pub fn apply_workspace_edit(
         &mut self,

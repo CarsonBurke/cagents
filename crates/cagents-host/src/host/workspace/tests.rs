@@ -838,20 +838,41 @@ fn project_close_distinguishes_late_publication_from_replayed_creation() {
     assert!(closed.channels.is_empty());
     assert!(closed.closed_projects.contains(&repository));
 
-    apply(
-        1,
-        ModelEdit::ReopenProject {
-            repository: repository.clone(),
-            name: "Reopened".into(),
-            kind: crate::model::ProjectKind::Git,
+    let reopen = ClientRequest::ReopenObservedProject {
+        repository: repository.clone(),
+        name: "Reopened".into(),
+        kind: crate::model::ProjectKind::Git,
+        observed: crate::workspace_model::ProjectCloseObservation {
+            registry: closed.identity,
+            through: closed.sequence,
         },
-    )
-    .unwrap();
+    };
+    let (response, _, _) = process_request(&host, 1, reopen.clone()).unwrap();
+    assert!(matches!(response, ServerResponse::WorkspaceEdit(receipt)
+        if receipt.effects.projects.iter().any(|project| project.repository == repository)));
     apply(2, create(registered)).unwrap();
     apply(2, held_publication).unwrap();
     let reopened = snapshot(&host, None).unwrap();
     assert!(reopened.channel(registered).is_none());
     assert!(reopened.channel(unpublished).is_some());
+
+    apply(
+        2,
+        ModelEdit::CloseConfirmedProject {
+            repository: repository.clone(),
+            channels: [unpublished].into(),
+        },
+    )
+    .unwrap();
+    let refusal = process_request(&host, 1, reopen).unwrap_err();
+    assert_eq!(refusal.code, ProtocolErrorCode::InvalidRequest);
+    assert!(!refusal.retryable);
+    assert!(
+        snapshot(&host, None)
+            .unwrap()
+            .closed_projects
+            .contains(&repository)
+    );
 }
 
 #[test]

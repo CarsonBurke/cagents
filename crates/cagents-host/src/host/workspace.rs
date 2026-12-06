@@ -222,6 +222,42 @@ pub(super) fn edit_delta(
     edit_then(host, origin, edit, |_| Ok(())).map(|(applied, ())| applied.receipt)
 }
 
+pub(super) fn reopen_observed_project(
+    host: &SharedHost,
+    origin: ClientId,
+    repository: std::path::PathBuf,
+    name: String,
+    kind: crate::model::ProjectKind,
+    observed: crate::workspace_model::ProjectCloseObservation,
+) -> Result<crate::workspace_model::delta::EditReceipt, ProtocolError> {
+    let edit = ModelEdit::ReopenProject {
+        repository: repository.clone(),
+        name,
+        kind,
+    };
+    edit_then_guarded(
+        host,
+        origin,
+        edit,
+        None,
+        |_, db, edit| {
+            let ModelEdit::ReopenProject {
+                repository: canonical,
+                ..
+            } = edit
+            else {
+                unreachable!("expected a project reopen");
+            };
+            if canonical != &repository {
+                return Err(EditError::ProjectCloseChanged);
+            }
+            super::model::validate_project_reopen(db, canonical, observed)
+        },
+        |_, _| Ok(()),
+    )
+    .map(|(applied, ())| applied.receipt)
+}
+
 /// Commit and publish an edit, then run `then` before the writer is released,
 /// so it sees this edit and no later one.
 fn edit_then<T>(
@@ -235,7 +271,7 @@ fn edit_then<T>(
         origin,
         edit,
         None,
-        |_, _| Ok(()),
+        |_, _, _| Ok(()),
         |registry, _| then(registry),
     )
 }
@@ -245,7 +281,7 @@ fn edit_then_guarded<T, G>(
     origin: ClientId,
     edit: ModelEdit,
     resumed: Option<(&crate::workspace_model::views::Pane, &crate::chat::Session)>,
-    guard: impl FnOnce(bool, &rusqlite::Connection) -> Result<G, EditError>,
+    guard: impl FnOnce(bool, &rusqlite::Connection, &ModelEdit) -> Result<G, EditError>,
     then: impl FnOnce(&mut Registry, &DeltaApplied) -> Result<T, ProtocolError>,
 ) -> Result<(DeltaApplied, T), ProtocolError> {
     let edit = edit
@@ -351,7 +387,7 @@ fn edit_then_guarded<T, G>(
         })?
     } else if let Some((source, successor)) = retained_resume {
         apply_delta_guarded(&mut registry, &edit, Some(&serving), |seen, sql| {
-            let extra = guard(seen, sql)?;
+            let extra = guard(seen, sql, &edit)?;
             if seen {
                 return Ok(((extra, None), None));
             }
@@ -370,7 +406,7 @@ fn edit_then_guarded<T, G>(
         })?
     } else {
         apply_delta_guarded(&mut registry, &edit, Some(&serving), |seen, sql| {
-            guard(seen, sql).map(|guard| {
+            guard(seen, sql, &edit).map(|guard| {
                 (
                     guard,
                     resumed.map(|(_, session)| ChatSourceEdit::Resume(session)),
@@ -539,6 +575,13 @@ fn apply_delta_guarded<'edit, G>(
         .apply_chat_source_delta(edit, serving, guard)
         .map_err(|error| {
             match error {
+                EditError::ProjectCloseChanged => {
+                    return ProtocolError::new(
+                        ProtocolErrorCode::InvalidRequest,
+                        error.to_string(),
+                        false,
+                    );
+                }
                 EditError::RemovalConflict
                 | EditError::ForeignChatProof
                 | EditError::ChatPaneAlreadySaved

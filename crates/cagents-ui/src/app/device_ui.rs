@@ -485,6 +485,7 @@ pub(super) struct State {
     /// A chosen project's key and folder, entered once its checkouts load.
     entering: Option<ProjectEntry>,
     held_project_discovery: Option<HeldProjectDiscovery>,
+    project_discovery_closes: super::project_ui::ProjectCloseObservations,
     /// Repositories whose initial device read has been scheduled.
     pub(super) repositories_read: HashSet<PathBuf>,
     /// Projects whose last read lost the connection to the device. Unlike a
@@ -807,6 +808,7 @@ impl Default for State {
             choosing: false,
             entering: None,
             held_project_discovery: None,
+            project_discovery_closes: Default::default(),
             repositories_read: HashSet::new(),
             disconnected: HashSet::new(),
             probe: LostProbe::default(),
@@ -2219,6 +2221,7 @@ impl Cagents {
                     self.device_ui.directory_read = None;
                     self.device_ui.busy = false;
                     self.device_ui.held_project_discovery = None;
+                    self.device_ui.project_discovery_closes.clear();
                     // Nor does the file a link was opening.
                     self.device_ui.linked_file = None;
                     self.device_ui.linked_fragment = None;
@@ -2448,6 +2451,7 @@ impl Cagents {
                 };
                 self.device_ui.busy = false;
                 let pending = self.device_ui.pending.take();
+                let closes = std::mem::take(&mut self.device_ui.project_discovery_closes);
                 let mut read = self.device_ui.directory_read.take().unwrap_or_default();
                 let queued_browse = read.queued_browse.take();
                 if !matches!(result, Ok(Reply::Project { .. }))
@@ -2611,8 +2615,18 @@ impl Cagents {
                         });
                     }
                     Ok(Reply::Project { path, key, kind }) => {
-                        let chose = std::mem::take(&mut self.device_ui.choosing);
                         let name = project_name(&key, &path, kind);
+                        if !self.publish_picked_project(
+                            key.clone(),
+                            name,
+                            kind,
+                            closes.get(&key).copied().flatten(),
+                        ) {
+                            self.device_ui.notice =
+                                Some("Could not open the project. Try opening it again.".into());
+                            return Task::none();
+                        }
+                        let chose = std::mem::take(&mut self.device_ui.choosing);
                         if !read.path_edited && queued_browse.is_none() {
                             self.device_ui.path = path.display().to_string();
                         }
@@ -2631,12 +2645,6 @@ impl Cagents {
                         self.device_ui.output.clear();
                         self.device_ui.worktree_output.clear();
                         self.device_ui.panel = Panel::Files;
-                        let edit = crate::workspace_model::ModelEdit::ReopenProject {
-                            repository: key.clone(),
-                            name,
-                            kind,
-                        };
-                        self.publish_model_edit(edit);
                         let reload = self
                             .sidebar_model
                             .projects
@@ -2749,6 +2757,9 @@ impl Cagents {
                 | GitOperation::RecreateWorktree { .. } => self.device_ui.panel,
                 _ => Panel::Changes,
             };
+        }
+        if matches!(operation, Operation::Discover { .. }) {
+            self.device_ui.project_discovery_closes = self.project_close_observations();
         }
         self.device_ui.busy = true;
         self.device_ui.pending = Some(operation.clone());
@@ -6937,13 +6948,65 @@ mod tests {
             if !cancel {
                 let request = queued.try_recv_request().unwrap();
                 assert!(
-                    matches!(request.edit, crate::workspace_model::ModelEdit::ReopenProject { repository, .. } if repository == key)
+                    matches!(request.edit, crate::workspace_model::ModelEdit::OpenProject { repository, .. } if repository == key)
                 );
-                assert!(request.reopen.is_some());
+                assert!(request.reopen.is_none());
             }
             drop(app.resume_device_workspace_open());
             assert!(queued.try_recv().is_err());
         }
+    }
+
+    #[test]
+    fn device_discovery_keeps_the_close_seen_before_waiting_for_the_writer() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let (send, queued) = workspace_model_sync::test_model_channel();
+        app.workspace_model_tx = send;
+        let registry = uuid::Uuid::new_v4();
+        let path = PathBuf::from("/srv/project");
+        let key = path.join(".git");
+        let first = crate::workspace_model::WorkspaceModel {
+            identity: registry,
+            sequence: 3,
+            closed_projects: vec![key.clone()],
+            ..Default::default()
+        };
+        assert!(app.install_workspace_model_snapshot(first.clone()));
+        app.device_ui.open = true;
+        app.device_ui.choosing = true;
+        app.device_ui.path = path.display().to_string();
+        drop(app.update_device(Action::OpenProject));
+        let generation = app.device_ui.generation;
+        app.set_workspace_reopening(Some(shared_views::WorkspaceReopening::Unverified));
+        drop(app.update_device(Action::Loaded {
+            generation,
+            result: Ok(Reply::Project {
+                path,
+                key: key.clone(),
+                kind: ProjectKind::Git,
+            }),
+        }));
+        assert!(queued.try_recv().is_err());
+
+        assert!(
+            app.install_workspace_model_snapshot(crate::workspace_model::WorkspaceModel {
+                sequence: 10,
+                ..first
+            })
+        );
+        app.set_workspace_reopening(None);
+        drop(app.resume_device_workspace_open());
+        let request = queued.try_recv_request().unwrap();
+        assert!(
+            matches!(request.edit, crate::workspace_model::ModelEdit::ReopenProject { repository, .. } if repository == key)
+        );
+        assert_eq!(
+            request.reopen.unwrap().observed_close,
+            crate::workspace_model::ProjectCloseObservation {
+                registry,
+                through: 3
+            },
+        );
     }
 
     #[test]
