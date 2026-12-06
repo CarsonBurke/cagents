@@ -222,9 +222,9 @@ fn a_remembered_mode_is_saved_and_shared() {
     let saves = app.settings_save_generation;
     choose_mode(&mut app, card, "dontAsk");
     assert_eq!(app.settings_save_generation, saves + 1, "choosing saves");
-    // Choosing it again changes nothing to save.
+    // An explicit reselection owns the preference even while a peer edit is unseen.
     choose_mode(&mut app, card, "dontAsk");
-    assert_eq!(app.settings_save_generation, saves + 1);
+    assert_eq!(app.settings_save_generation, saves + 2);
 
     crate::settings::save(&path, &app.settings).unwrap();
     let mut restarted = crate::app::tests::context_inspector_test_app(false);
@@ -260,6 +260,7 @@ fn explicit_chat_reselection_overrides_an_unobserved_peer_save() {
         app.settings.set_chat_permission_mode(provider, "default");
         crate::settings::save(&path, &app.settings).unwrap();
         app.settings_path = Some(path.clone());
+        app.settings_write_blocked = false;
         app.settings_base = app.settings.clone();
 
         let mut peer = app.settings.clone();
@@ -280,7 +281,12 @@ fn explicit_chat_reselection_overrides_an_unobserved_peer_save() {
         let selection = app.capture_settings_save().unwrap();
         app.settings.terminal_font_size = 20.0;
         let later = app.capture_settings_save().unwrap();
-        let selected = selection.run().unwrap();
+        let (first, delayed) = if desired.is_some() {
+            (selection, later)
+        } else {
+            (later, selection)
+        };
+        let selected = first.run().unwrap();
         let committed = crate::settings::load(&path).unwrap();
         assert_eq!(
             committed.chat_model_preference(provider),
@@ -291,13 +297,13 @@ fn explicit_chat_reselection_overrides_an_unobserved_peer_save() {
             committed.chat_model_preference(Provider::Codex),
             Some(("codex-model", None))
         );
-        // The separate save still holds both intent markers until the event
-        // loop receives the first acknowledgment. Neither can replay then.
+        // The delayed save still holds both intent markers. Neither can replay
+        // after the first task writes, even while its acknowledgment is queued.
         let mut subsequent = committed.clone();
         subsequent.set_chat_model_preference(provider, Some("later-model".into()), None);
         subsequent.set_chat_permission_mode(provider, "bypassPermissions");
         crate::settings::save_merged(&path, &committed, &subsequent).unwrap();
-        let later = later.run().unwrap();
+        let later = delayed.run().unwrap();
         app.acknowledge_settings_save(later);
         app.acknowledge_settings_save(selected);
         let merged = crate::settings::load(&path).unwrap();
