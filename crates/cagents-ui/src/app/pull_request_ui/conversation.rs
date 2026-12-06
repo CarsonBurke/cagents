@@ -882,25 +882,29 @@ pub(super) fn height(
 
 /// How many lines `line` takes, in the note's type, wrapped to `width`.
 ///
-/// Shaped once per text and width, as a view asks on every frame.
+/// Shaped once per text, width and interface font, as a view asks on every
+/// frame.
 fn wrapped_lines(line: &str, width: f32) -> usize {
     use cosmic::iced::{
         Pixels, Size,
         advanced::text::{self, Paragraph as _},
     };
     thread_local! {
-        static MEASURED: std::cell::RefCell<Vec<(String, u32, usize)>> =
+        static MEASURED: std::cell::RefCell<Vec<(String, u32, cosmic::iced::Font, usize)>> =
             const { std::cell::RefCell::new(Vec::new()) };
     }
     /// A few notes, in the few inspectors on screen, at their widths.
     const KEPT: usize = 8;
     let width = width.max(1.0);
     let key = width.to_bits();
+    // The interface font follows the system's, which can change while the
+    // window is open.
+    let font = cosmic::font::default();
     if let Some(lines) = MEASURED.with_borrow(|measured| {
         measured
             .iter()
-            .find(|(text, at, _)| *at == key && text == line)
-            .map(|(_, _, lines)| *lines)
+            .find(|(text, at, measured_in, _)| *at == key && *measured_in == font && text == line)
+            .map(|(_, _, _, lines)| *lines)
     }) {
         return lines;
     }
@@ -909,7 +913,7 @@ fn wrapped_lines(line: &str, width: f32) -> usize {
         bounds: Size::new(width, f32::INFINITY),
         size: Pixels(design::TEXT_CAPTION),
         line_height: text::LineHeight::Absolute(Pixels(list::CAPTION_LINE)),
-        font: cosmic::font::default(),
+        font,
         align_x: text::Alignment::Left,
         align_y: cosmic::iced::alignment::Vertical::Top,
         shaping: text::Shaping::default(),
@@ -921,7 +925,7 @@ fn wrapped_lines(line: &str, width: f32) -> usize {
         if measured.len() == KEPT {
             measured.remove(0);
         }
-        measured.push((line.to_owned(), key, lines));
+        measured.push((line.to_owned(), key, font, lines));
     });
     lines
 }
