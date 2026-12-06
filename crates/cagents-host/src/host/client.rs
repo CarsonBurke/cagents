@@ -1482,10 +1482,10 @@ fn request_abandoned(stream: &UnixStream, cancel_on_eof: bool) -> bool {
     }
 }
 
-/// Proves a device window's terminal gone here, where its recovery lease,
-/// holder registry and process table are. The window cannot read any of them,
-/// and what they would show on its own computer says nothing about this one.
+/// Proves a terminal gone where its recovery lease, process table and
+/// authoritative roster of hosted native providers are held.
 fn close_terminal_proof(
+    host: &SharedHost,
     request: crate::close_proof::CloseProofRequest,
 ) -> Result<crate::device_service::Reply, ProtocolError> {
     let paths = crate::daemon::RuntimePaths::discover().map_err(|error| {
@@ -1494,6 +1494,8 @@ fn close_terminal_proof(
     let proc_root = std::path::PathBuf::from("/proc");
     #[cfg(debug_assertions)]
     let proc_root = super::fixture_startup_recovery::close_process_table().unwrap_or(proc_root);
+    let terminal = request.session.id;
+    let hosted_native = |pid, start| hosted_native_provider(host, terminal, pid, start);
     let reply = crate::close_proof::answer(
         request,
         crate::close_proof::Evidence {
@@ -1501,9 +1503,31 @@ fn close_terminal_proof(
             proc_root: &proc_root,
             holder: crate::close_proof::registered_holder,
             lease_wait: crate::close_proof::LEASE_WAIT,
+            hosted_native: &hosted_native,
         },
     );
     Ok(crate::device_service::Reply::TerminalCloseProof(reply))
+}
+
+fn hosted_native_provider(
+    host: &SharedHost,
+    terminal: crate::model::TerminalId,
+    pid: u32,
+    start: u64,
+) -> bool {
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    let provider = crate::daemon::holder_registry::Process { pid, start };
+    let state = host.lock().unwrap_or_else(|p| p.into_inner());
+    !state.shutting_down
+        && state.startup_state() == crate::terminal_ipc::StartupState::Ready
+        && state.chats.values().any(|record| {
+            record.session.id != terminal
+                && record.session.terminal.is_none()
+                && record.session.proof.as_ref() == Some(state.proof())
+                && record.handle.hosts_live_native_provider(&provider)
+        })
 }
 
 fn process_wire_request(
@@ -1577,7 +1601,7 @@ fn process_wire_request(
         if stream.is_some_and(|stream| request_abandoned(stream, true)) {
             return Err(WireFailure::Abandoned);
         }
-        let reply = close_terminal_proof((**proof).clone())?;
+        let reply = close_terminal_proof(host, (**proof).clone())?;
         if stream.is_some_and(|stream| request_abandoned(stream, true)) {
             return Err(WireFailure::Abandoned);
         }

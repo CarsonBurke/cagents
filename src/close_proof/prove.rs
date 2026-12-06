@@ -42,19 +42,32 @@ pub fn unadopted_refusal(pid: i32) -> String {
     )
 }
 
+/// Where a proof reads: the daemon's socket, holder registry, process table,
+/// and the exact provider processes it still hosts as native conversations.
+pub struct Evidence<'a, H> {
+    pub socket: &'a Path,
+    pub proc_root: &'a Path,
+    pub holder: H,
+    pub lease_wait: Duration,
+    pub hosted_native: &'a dyn Fn(u32, u64) -> bool,
+}
+
 /// `capture` reads the removal basis once the lease is held and the daemon
 /// admits work, before any absence is checked: a basis taken after the checks
 /// would adopt a replacement that started in between.
-#[allow(clippy::too_many_arguments)]
 pub fn prove_not_hosted_with<T>(
     session: &TerminalSession,
-    socket: &Path,
-    proc_root: &Path,
-    holder: impl FnOnce(crate::model::TerminalId) -> Result<Option<i32>, String>,
+    evidence: Evidence<'_, impl FnOnce(crate::model::TerminalId) -> Result<Option<i32>, String>>,
     leave: &[UnreadableProcess],
-    lease_wait: Duration,
     capture: impl FnOnce(&mut ControlClient) -> Result<T, KeptPane>,
 ) -> Result<(T, Option<crate::chat::Session>), KeptPane> {
+    let Evidence {
+        socket,
+        proc_root,
+        holder,
+        lease_wait,
+        hosted_native,
+    } = evidence;
     let completed = matches!(
         session.continuity,
         crate::model::TerminalContinuity::Exited { .. }
@@ -165,8 +178,22 @@ pub fn prove_not_hosted_with<T>(
     // refuses this pane while that terminal holds the conversation, so keeping
     // it too would leave stopping that terminal as the only way to close it.
     let hosted = terminals.iter().map(|hosted| hosted.session.id);
-    let survivor =
-        crate::upgrade::surviving_process_of_terminal(session, hosted, owner, proc_root, leave);
+    let witnessed = std::cell::RefCell::new(Vec::new());
+    let another_chat_hosts = |pid, start| {
+        if !hosted_native(pid, start) {
+            return false;
+        }
+        witnessed.borrow_mut().push((pid, start));
+        true
+    };
+    let survivor = crate::upgrade::surviving_process_of_terminal(
+        session,
+        hosted,
+        Some(&another_chat_hosts),
+        owner,
+        proc_root,
+        leave,
+    );
     if let Some(survivor) = survivor
         .map_err(|error| {
             tracing::warn!(%error, terminal = %session.id, "could not finish the process check for Close");
@@ -188,6 +215,13 @@ pub fn prove_not_hosted_with<T>(
     }
     if crate::daemon::replacement_owner(socket, &current).map_err(|_| UNREACHABLE)? != owner {
         return Err(UNREACHABLE.into());
+    }
+    if witnessed
+        .into_inner()
+        .into_iter()
+        .any(|(pid, start)| !hosted_native(pid, start))
+    {
+        return Err(cannot_confirm().into());
     }
     Ok((basis, agent_conversation))
 }
@@ -438,16 +472,7 @@ pub fn capture_absent_basis<'a>(
     }
 }
 
-/// Where a proof reads: the daemon's socket, with its lease beside it, the
-/// process table and the registry of holders it didn't adopt.
-pub struct Evidence<'a, H> {
-    pub socket: &'a Path,
-    pub proc_root: &'a Path,
-    pub holder: H,
-    pub lease_wait: Duration,
-}
-
-/// A device window's [`CloseProofRequest`], answered where its terminal would
+/// A window's [`CloseProofRequest`], answered where its terminal would
 /// run. Whether the daemon admits the caller is decided before this runs.
 pub fn answer(
     request: CloseProofRequest,
@@ -460,11 +485,8 @@ pub fn answer(
     } = request;
     match prove_not_hosted_with(
         &session,
-        evidence.socket,
-        evidence.proc_root,
-        evidence.holder,
+        evidence,
         &leave,
-        evidence.lease_wait,
         capture_absent_basis(&authority, &session),
     ) {
         Ok((basis, Some(conversation))) => CloseProofReply::Retained {

@@ -298,11 +298,13 @@ pub fn surviving_process(
 /// Retry, which would start one, asks [`surviving_process`] and still
 /// refuses. A writer opened from this pane in a multiplexer another terminal
 /// started names that terminal too; closing this pane leaves it running
-/// there.
+/// there. An exact native provider the daemon still owns has the same effect
+/// when the provider runs outside the daemon's process tree.
 #[cfg(any(feature = "host", feature = "ui"))]
 pub fn surviving_process_of_terminal(
     session: &TerminalSession,
     hosted: impl IntoIterator<Item = crate::model::TerminalId>,
+    hosted_native: Option<&dyn Fn(u32, u64) -> bool>,
     owner: u32,
     proc_root: &Path,
     leave: &[UnreadableProcess],
@@ -313,6 +315,7 @@ pub fn surviving_process_of_terminal(
             .filter(|id| *id != session.id)
             .map(|id| format!("CAGENTS_TERMINAL_ID={id}").into_bytes())
             .collect(),
+        hosted_native,
         ..SurvivorEvidence::new(session)
     };
     scan_with(evidence, session, owner, proc_root, leave)
@@ -320,7 +323,7 @@ pub fn surviving_process_of_terminal(
 
 #[cfg(any(feature = "host", feature = "ui"))]
 fn scan_with(
-    evidence: SurvivorEvidence,
+    evidence: SurvivorEvidence<'_>,
     session: &TerminalSession,
     owner: u32,
     proc_root: &Path,
@@ -347,17 +350,18 @@ fn scan_with(
 }
 
 #[cfg(any(feature = "host", feature = "ui"))]
-struct SurvivorEvidence {
+struct SurvivorEvidence<'a> {
     exact_identity: Option<(crate::agent::Provider, uuid::Uuid)>,
     markers: [String; 2],
     /// The marker of each other terminal the daemon hosts, whose conversation
     /// writers are that terminal's rather than this one's survivors. Only a
     /// Close fills it.
     hosted_elsewhere: Vec<Vec<u8>>,
+    hosted_native: Option<&'a dyn Fn(u32, u64) -> bool>,
 }
 
 #[cfg(any(feature = "host", feature = "ui"))]
-impl SurvivorEvidence {
+impl SurvivorEvidence<'_> {
     fn new(session: &TerminalSession) -> Self {
         Self {
             exact_identity: session
@@ -372,7 +376,12 @@ impl SurvivorEvidence {
                 ),
             ],
             hosted_elsewhere: Vec::new(),
+            hosted_native: None,
         }
+    }
+
+    fn hosted_native_process(&self, pid: u32, start: u64) -> bool {
+        self.hosted_native.is_some_and(|hosted| hosted(pid, start))
     }
 
     /// Whether a conversation writer with this environment was started in
@@ -738,7 +747,7 @@ enum Inspected {
 
 #[cfg(any(feature = "host", feature = "ui"))]
 fn scan_for_survivor(
-    evidence: SurvivorEvidence,
+    evidence: SurvivorEvidence<'_>,
     session: &TerminalSession,
     owner: u32,
     proc_root: &Path,
@@ -799,14 +808,14 @@ struct Scan<'a> {
     boot: BootId,
     #[cfg(target_os = "linux")]
     manager: Option<UserManagerSession>,
-    evidence: SurvivorEvidence,
+    evidence: SurvivorEvidence<'a>,
     unit: Option<&'a str>,
 }
 
 #[cfg(any(feature = "host", feature = "ui"))]
 impl<'a> Scan<'a> {
     fn new(
-        evidence: SurvivorEvidence,
+        evidence: SurvivorEvidence<'a>,
         session: &'a TerminalSession,
         proc_root: &'a Path,
         table: &'a ProcessTable,
@@ -850,6 +859,21 @@ impl<'a> Scan<'a> {
             && fs::read(path.join("environ")).is_ok_and(|environment| {
                 self.evidence
                     .launched_in_another_terminal(environment.split(|byte| *byte == 0))
+            })
+    }
+
+    /// A current daemon can own an adopted native provider outside its own
+    /// process tree. Check the same kernel lifetime before discounting only
+    /// its conversation match. The terminal's marker and unit still count.
+    fn hosted_native_process(&self, pid: u32, path: &Path) -> bool {
+        let Some(start) = self.table.starts.get(&pid).copied() else {
+            return false;
+        };
+        self.evidence.hosted_native_process(pid, start)
+            && fs::read_to_string(path.join("stat")).is_ok_and(|stat| {
+                stat_fields(&stat)
+                    .and_then(|fields| fields.get(stat_field::START)?.parse::<u64>().ok())
+                    == Some(start)
             })
     }
 
@@ -902,7 +926,8 @@ impl<'a> Scan<'a> {
             match fs::read_link(path.join("exe")) {
                 Ok(executable)
                     if self.evidence.owns_conversation(&executable, arguments)
-                        && !self.launched_in_another_terminal(&path) =>
+                        && !self.launched_in_another_terminal(&path)
+                        && !self.hosted_native_process(pid, &path) =>
                 {
                     return Ok(Inspected::Survivor(survivor(
                         &path,
@@ -4673,6 +4698,7 @@ mod tests {
                 link(surviving_process_of_terminal(
                     &source,
                     [another, source.id],
+                    None,
                     u32::MAX,
                     directory.path(),
                     &[],
@@ -4736,11 +4762,59 @@ mod tests {
         fs::remove_file(process.join("environ")).unwrap();
         fs::create_dir(process.join("environ")).unwrap();
         assert_eq!(
-            surviving_process_of_terminal(&source, [another], u32::MAX, directory.path(), &[])
+            surviving_process_of_terminal(
+                &source,
+                [another],
+                None,
+                u32::MAX,
+                directory.path(),
+                &[]
+            )
+            .unwrap()
+            .map(|survivor| survivor.link),
+            Some(SurvivorLink::Conversation)
+        );
+    }
+
+    #[cfg(any(feature = "host", feature = "ui"))]
+    #[test]
+    fn an_adopted_native_provider_keeps_retry_but_not_close() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut source = checkpoint(directory.path()).terminals.remove(0).source;
+        let id = "12345678-1234-4234-8234-123456789abc";
+        source.launch.program = "claude".into();
+        source.launch.arguments = vec!["--resume".into(), id.into()];
+        let pid = 4242;
+        readable_process(directory.path(), pid, "S", "PATH=/bin\0", 100);
+        let process = directory.path().join(pid.to_string());
+        symlink("/usr/bin/claude", process.join("exe")).unwrap();
+        fs::write(process.join("cmdline"), format!("claude\0--resume={id}\0")).unwrap();
+
+        let hosted = |actual, start| actual == pid && start == 100;
+        let close = |hosted| {
+            surviving_process_of_terminal(&source, [], hosted, u32::MAX, directory.path(), &[])
+                .unwrap()
+                .map(|survivor| survivor.link)
+        };
+        assert_eq!(close(Some(&hosted)), None);
+        assert_eq!(close(None), Some(SurvivorLink::Conversation));
+        assert_eq!(
+            surviving_process(&source, u32::MAX, directory.path(), &[])
                 .unwrap()
                 .map(|survivor| survivor.link),
             Some(SurvivorLink::Conversation)
         );
+        fs::write(
+            process.join("environ"),
+            format!("CAGENTS_RECOVERY_ORIGIN={}\0", source.id),
+        )
+        .unwrap();
+        assert_eq!(close(Some(&hosted)), Some(SurvivorLink::Lineage));
+        readable_process(directory.path(), pid, "S", "PATH=/bin\0", 101);
+        fs::write(process.join("cmdline"), format!("claude\0--resume={id}\0")).unwrap();
+        assert_eq!(close(Some(&hosted)), Some(SurvivorLink::Conversation));
     }
 
     /// #2365: an unreadable process can't be ruled out, but the refusal names

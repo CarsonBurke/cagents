@@ -1,11 +1,9 @@
 //! Whether Close may retire the pane of a terminal that is gone.
 //!
 //! The proof reads what only the computer running the terminal can show: the
-//! daemon's recovery lease and holder registry, and its process table. A window
-//! on that computer runs it itself. A device window, which shows another
-//! computer's workspace, sends it to that computer's daemon as
-//! [`crate::device_service::Operation::CloseTerminalProof`] and shows the
-//! answer, so the proof is always made where the terminal would be.
+//! daemon's recovery lease, hosted providers, holder registry and process
+//! table. Every window sends [`crate::device_service::Operation::CloseTerminalProof`]
+//! to the daemon that would host the terminal.
 
 use serde::{Deserialize, Serialize};
 
