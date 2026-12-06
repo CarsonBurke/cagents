@@ -156,6 +156,9 @@ class DraftStore(
     }
 }
 
+/** [sent], the draft of [session] on [computer], reached the computer. */
+data class Delivery(val computer: String, val session: String, val sent: Draft)
+
 /**
  * [DraftStore] for the app: reads and writes off the main thread, one at a
  * time in the order they were asked for, on [scope], so leaving a screen
@@ -163,9 +166,6 @@ class DraftStore(
  * written, so a screen still open for the last one can't bring its drafts
  * back after [clear]. A write that fails is [failed], not thrown.
  */
-/** [sent], the draft of [session] on [computer], reached the computer. */
-data class Delivery(val computer: String, val session: String, val sent: Draft)
-
 class Drafts(
     private val store: DraftStore,
     private val scope: CoroutineScope,
