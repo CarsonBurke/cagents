@@ -59,7 +59,7 @@ fn fixture() -> (tempfile::TempDir, SharedHost, Arc<DeliveryQueue>) {
 }
 
 #[test]
-fn watching_an_unopened_registry_reports_its_absence() {
+fn watching_distinguishes_a_missing_registry_from_a_missing_writer() {
     let mut state = HostState::new(HostSessionProof {
         host_session_id: HostSessionId::new("no-workspace-registry"),
         boot_id: BootId::new("boot"),
@@ -76,6 +76,15 @@ fn watching_an_unopened_registry_reports_its_absence() {
     assert!(!refusal.retryable);
 
     let refusal = subscriber_snapshot(&host, None).unwrap_err();
+    assert_eq!(refusal.message, WORKSPACE_WRITER_UNAVAILABLE);
+
+    let (_directory, partial, _delivery) = fixture();
+    {
+        let mut state = partial.lock().unwrap();
+        state.workspace_registry = None;
+        assert!(state.model_path().is_some());
+    }
+    let refusal = process_request(&partial, 1, ClientRequest::WatchWorkspaceModel).unwrap_err();
     assert_eq!(refusal.message, WORKSPACE_WRITER_UNAVAILABLE);
 }
 

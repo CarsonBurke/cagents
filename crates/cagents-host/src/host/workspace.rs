@@ -134,9 +134,10 @@ pub(super) fn subscriber_snapshot(
             return Err(unavailable(WORKSPACE_WRITER_UNAVAILABLE));
         }
         let writer = state.workspace_registry.clone().ok_or_else(|| {
-            // Reopening observers were handled above. A normal watch with
-            // no installed registry has no writer to wait for.
-            unavailable(if watcher.is_some() {
+            // Reopening observers were handled above. A registry can also
+            // open without a writer, so a watch only reports permanent
+            // absence if the base registry itself is missing.
+            unavailable(if watcher.is_some() && state.model_path().is_none() {
                 crate::workspace_model::REGISTRY_UNAVAILABLE
             } else {
                 WORKSPACE_WRITER_UNAVAILABLE
