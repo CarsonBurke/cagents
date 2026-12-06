@@ -72,6 +72,8 @@ pub struct Listing {
     store: Option<PathBuf>,
     checked: HashSet<PathBuf>,
     saved: bool,
+    /// Whether a full reading drops from the cache what it didn't find.
+    prune: bool,
 }
 
 impl Listing {
@@ -99,8 +101,16 @@ impl Listing {
             store,
             checked,
             saved: false,
+            prune: true,
         };
         (listing, missing)
+    }
+
+    /// Keeps in the cache what it didn't find, for a cache other listings,
+    /// of other accounts' histories, share.
+    pub fn shared(mut self) -> Self {
+        self.prune = false;
+        self
     }
 
     /// How many transcripts it holds.
@@ -145,7 +155,12 @@ impl Listing {
                 found.named = true;
             }
             if let Some(budget) = budget {
-                spent += serde_json::to_vec(&found).map_or(0, |bytes| bytes.len());
+                // One that can't be sent, such as one in a directory whose
+                // name isn't UTF-8, is left out rather than failing the page.
+                let Ok(bytes) = serde_json::to_vec(&found) else {
+                    continue;
+                };
+                spent += bytes.len();
                 // Always one, so a listing moves on whatever the budget.
                 if spent > budget && !conversations.is_empty() {
                     read = from + index;
@@ -180,12 +195,13 @@ impl Listing {
             return;
         };
         self.saved = true;
-        let live = self
-            .candidates
-            .iter()
-            .map(|candidate| candidate.path.as_path())
-            .collect::<HashSet<_>>();
-        if let Err(error) = self.cache.save(store, Some(&live)) {
+        let live = self.prune.then(|| {
+            self.candidates
+                .iter()
+                .map(|candidate| candidate.path.as_path())
+                .collect::<HashSet<_>>()
+        });
+        if let Err(error) = self.cache.save(store, live.as_ref()) {
             tracing::warn!(%error, path = %store.display(), "Could not save the conversation catalog");
         }
     }

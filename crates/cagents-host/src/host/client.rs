@@ -2074,20 +2074,22 @@ fn process_admitted_request(
                         Operation::Repository(request) => {
                             cagents_source_control::device::execute(request)
                         }
-                        // A page reads up to hundreds of transcripts, and an
-                        // agent's listing starts the agent, which must not
-                        // hold back shutdown or an upgrade.
+                        // A page reads up to hundreds of transcripts, which
+                        // must not hold back shutdown or an upgrade, so
+                        // reading lets the gate go. Asking an agent starts
+                        // it in its account home, so that keeps the gate an
+                        // account operation waits for, as a probe does.
                         Operation::ConversationHistory(request) => {
                             cagents_conversation_history::device::execute(&request, |account| {
-                                if let Some(account) = account {
-                                    super::account_lifecycle::ensure_paths(
-                                        host,
-                                        account.resolved_home(),
-                                    )
-                                    .map_err(|error| error.message)?;
-                                }
-                                drop(_shared);
-                                Ok(())
+                                let Some(account) = account else {
+                                    return Ok(None);
+                                };
+                                super::account_lifecycle::ensure_paths(
+                                    host,
+                                    account.resolved_home(),
+                                )
+                                .map_err(|error| error.message)?;
+                                Ok(Some(_shared))
                             })
                             .map(device_service::Reply::ConversationHistory)
                         }

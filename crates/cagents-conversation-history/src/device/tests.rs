@@ -167,10 +167,10 @@ fn a_refused_or_unreadable_request_reads_nothing() {
     })
     .unwrap();
     assert_eq!(
-        execute(&request, |_| Err("refused".into())).unwrap_err(),
+        execute(&request, |_| Err::<(), _>("refused".into())).unwrap_err(),
         "refused"
     );
-    assert!(execute("{", |_| panic!("admitted")).is_err());
+    assert!(execute("{", |_| -> Result<(), String> { panic!("admitted") }).is_err());
     // A newer window's field this daemon doesn't know is no error.
     let newer = json!({"Open": {"seeds": [], "check": [], "resolve": [], "later": 1}});
     let _serial = serial();
@@ -185,4 +185,66 @@ fn the_daemon_keeps_only_a_few_listings() {
         .collect::<Vec<_>>();
     assert!(read(&ids[LISTINGS], 0, 1).is_ok());
     assert_eq!(read(&ids[0], 0, 1).unwrap_err(), wire::EXPIRED);
+}
+
+#[test]
+fn an_agent_not_asked_again_still_says_which_folders_are_gone() {
+    let root = tempfile::tempdir().unwrap();
+    let gone = root.path().join("gone");
+    let account = crate::account::Account::system(Provider::Antigravity);
+    let request = Request::Agent {
+        account: account.clone(),
+        home: None,
+        list: false,
+        known: vec![
+            ("kept".into(), root.path().to_owned()),
+            ("lost".into(), gone.clone()),
+        ],
+    };
+    let mut admitted = None;
+    let reply = execute(&serde_json::to_string(&request).unwrap(), |asked| {
+        admitted = asked.cloned();
+        Ok(())
+    })
+    .unwrap();
+    // The account is admitted, as an account operation waits for.
+    assert_eq!(admitted.map(|it| it.id()), Some(account.id()));
+    match serde_json::from_str(&reply).unwrap() {
+        Reply::Agent {
+            listed, missing, ..
+        } => {
+            assert!(listed.is_none());
+            assert_eq!(missing, vec![gone]);
+        }
+        reply => panic!("not an agent's answer: {reply:?}"),
+    }
+}
+
+#[test]
+fn a_transcript_whose_path_cannot_be_sent_is_left_out_of_its_page() {
+    use std::os::unix::ffi::OsStrExt;
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let seed = claude(root.path(), &project, 2, "Fix the build");
+    let projects = Provider::Claude
+        .session_root(&seed.recipe)
+        .unwrap()
+        .join("projects");
+    let unspelled = projects.join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+    std::fs::create_dir_all(&unspelled).unwrap();
+    let id = uuid::Uuid::new_v4();
+    let record = json!({
+        "type": "user",
+        "sessionId": id,
+        "cwd": project,
+        "message": {"content": "Kept in a folder this can't spell"},
+    });
+    std::fs::write(unspelled.join(format!("{id}.jsonl")), format!("{record}\n")).unwrap();
+    let cancel = AtomicBool::new(false);
+    let (mut listing, _) = Listing::open(vec![seed], Default::default(), None, &[], &cancel);
+    assert_eq!(listing.total(), 3);
+    let page = listing.read(0, 3, Some(wire::PAGE_BYTES), &cancel);
+    assert_eq!((page.conversations.len(), page.read), (2, 3));
+    assert!(serde_json::to_string(&Reply::Read(page)).is_ok());
 }

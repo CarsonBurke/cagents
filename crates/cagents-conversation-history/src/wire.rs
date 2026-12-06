@@ -36,11 +36,17 @@ pub enum Request {
     },
     /// The window no longer needs the listing.
     Close { listing: String },
-    /// Ask `account`'s agent for the conversations it keeps, and which of
-    /// them something holds by their locks under `home`.
+    /// Ask `account`'s agent for the conversations it keeps, unless `list`
+    /// is false, and which of them something holds by their locks under
+    /// `home` and which directories they ran in are gone: those it lists,
+    /// or else `known`, what it listed before.
     Agent {
         account: Account,
         home: Option<PathBuf>,
+        #[serde(default = "yes")]
+        list: bool,
+        #[serde(default)]
+        known: Vec<(String, PathBuf)>,
     },
 }
 
@@ -56,10 +62,15 @@ pub enum Reply {
     Read(crate::Page),
     Closed,
     Agent {
-        listed: Result<Option<Vec<Listed>>, Unlisted>,
+        /// `None` when it was not asked to list them.
+        listed: Option<Result<Option<Vec<Listed>>, Unlisted>>,
         held: Vec<String>,
         missing: Vec<PathBuf>,
     },
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// What the daemon says of a listing it no longer has: one it dropped as

@@ -5508,9 +5508,12 @@ mod tests {
                 .iter()
                 .any(|(_, _, message)| matches!(message, Message::ResumeConversation(_)))
         };
+        let device_only = std::path::Path::new("/srv/cagents-test-only-on-the-device");
         if std::env::var_os(CHILD).is_none() {
-            // A local window offers it everywhere.
+            // A local window offers it everywhere, and finds a folder gone
+            // by looking for it here.
             let app = super::super::tests::context_inspector_test_app(false);
+            assert!(app.directory_gone(device_only));
             assert!(resume(&app.palette_entries()));
             assert!(
                 chrome_ui::new_tab_choices()
@@ -5542,12 +5545,17 @@ mod tests {
         crate::device::select(Some("resume-test")).unwrap();
         // The device's daemon reads its histories (#688), so a device window
         // offers Resume conversation wherever a local one does.
-        let app = super::super::tests::context_inspector_test_app(false);
+        let mut app = super::super::tests::context_inspector_test_app(false);
         assert!(resume(&app.palette_entries()));
         assert!(
             chrome_ui::new_tab_choices()
                 .any(|(_, _, kind, _)| matches!(kind, chrome_ui::NewTab::Resume))
         );
+        // A device's folder exists there, not here: it is gone only once the
+        // device says so.
+        assert!(!app.directory_gone(device_only));
+        app.resume_ui.missing.insert(device_only.to_path_buf());
+        assert!(app.directory_gone(device_only));
     }
 
     #[test]

@@ -208,6 +208,9 @@ if Path('broken-' + lane).exists():
         source_control = self.origin / "crates/cagents-source-control/Cargo.toml"
         source_control.parent.mkdir(parents=True)
         source_control.write_text('[package]\nname = "cagents-source-control"\n')
+        conversation_history = self.origin / "crates/cagents-conversation-history/Cargo.toml"
+        conversation_history.parent.mkdir(parents=True)
+        conversation_history.write_text('[package]\nname = "cagents-conversation-history"\n')
         fixture_workspace = self.origin / "crates/cagents-fixture-workspace/Cargo.toml"
         fixture_workspace.parent.mkdir(parents=True)
         fixture_workspace.write_text('[package]\nname = "cagents-fixture-workspace"\n')

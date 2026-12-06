@@ -38,14 +38,19 @@ fn cache() -> Arc<Cache> {
 
 /// Answers `request`, a [`Request`] as JSON, with a [`Reply`] as JSON.
 /// `admit` is called once before anything is read, with the account whose
-/// agent would be asked, if any, and may refuse it.
-pub fn execute(
+/// agent would be asked, if any, and may refuse it; what it returns is held
+/// until the answer is ready.
+pub fn execute<Admitted>(
     request: &str,
-    admit: impl FnOnce(Option<&crate::account::Account>) -> Result<(), String>,
+    admit: impl FnOnce(Option<&crate::account::Account>) -> Result<Admitted, String>,
 ) -> Result<String, String> {
-    let request: Request = serde_json::from_str(request)
-        .map_err(|error| format!("The conversation request could not be read: {error}"))?;
-    admit(match &request {
+    let request: Request = serde_json::from_str(request).map_err(|error| {
+        tracing::warn!(%error, "a conversation history request could not be read");
+        "This computer asked for conversations in a way the device doesn't understand. Update \
+         cagents on both, then open Resume again."
+            .to_owned()
+    })?;
+    let _admitted = admit(match &request {
         Request::Agent { account, .. } => Some(account),
         _ => None,
     })?;
@@ -68,42 +73,62 @@ pub fn execute(
             close(&listing);
             Reply::Closed
         }
-        Request::Agent { account, home } => agent(account, home)?,
+        Request::Agent {
+            account,
+            home,
+            list,
+            mut known,
+        } => {
+            known.truncate(wire::MAX_PATHS);
+            agent(account, home, list, known)?
+        }
     };
-    serde_json::to_string(&reply).map_err(|error| error.to_string())
+    serde_json::to_string(&reply).map_err(|error| {
+        tracing::warn!(%error, "a conversation history reply could not be written");
+        "The device couldn't send its conversations. Open Resume again.".to_owned()
+    })
 }
 
 fn open(seeds: Vec<crate::chat::Launch>, check: &[PathBuf], resolve: &[PathBuf]) -> Reply {
     let cancel = Arc::new(AtomicBool::new(false));
     // A test keeps nothing beside the app's real caches.
     let store = (!cfg!(test)).then(crate::store_path).flatten();
-    let (listing, missing) = Listing::open(seeds, cache(), store, check, &cancel);
+    let (listing, mut missing) = Listing::open(seeds, cache(), store, check, &cancel);
+    // Windows share the cache, each reading its own accounts' histories.
+    let listing = listing.shared();
     let total = listing.total();
+    missing.retain(|path| path.to_str().is_some());
     let resolved = resolve
         .iter()
         .filter_map(|path| {
             let resolved = path.canonicalize().ok()?;
+            // A reply carries only paths it can spell.
+            resolved.to_str()?;
             (resolved != *path).then(|| (path.clone(), resolved))
         })
         .collect();
     let id = uuid::Uuid::new_v4().to_string();
-    let mut kept = kept().lock().unwrap_or_else(|poison| poison.into_inner());
-    expire(&mut kept);
-    if kept.len() >= LISTINGS
-        && let Some(oldest) = kept
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, kept)| kept.used)
-            .map(|(index, _)| index)
-    {
-        drop_listing(kept.remove(oldest));
-    }
-    kept.push(Kept {
-        id: id.clone(),
-        used: Instant::now(),
-        listing: Arc::new(Mutex::new(listing)),
-        cancel,
-    });
+    let dropped = {
+        let mut kept = kept().lock().unwrap_or_else(|poison| poison.into_inner());
+        let mut dropped = expire(&mut kept);
+        if kept.len() >= LISTINGS
+            && let Some(oldest) = kept
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, kept)| kept.used)
+                .map(|(index, _)| index)
+        {
+            dropped.push(kept.remove(oldest));
+        }
+        kept.push(Kept {
+            id: id.clone(),
+            used: Instant::now(),
+            listing: Arc::new(Mutex::new(listing)),
+            cancel,
+        });
+        dropped
+    };
+    dropped.into_iter().for_each(drop_listing);
     Reply::Opened {
         listing: id,
         total,
@@ -113,62 +138,94 @@ fn open(seeds: Vec<crate::chat::Launch>, check: &[PathBuf], resolve: &[PathBuf])
 }
 
 fn read(id: &str, from: usize, limit: usize) -> Result<Reply, String> {
-    let (listing, cancel) = {
+    let (found, dropped) = {
         let mut kept = kept().lock().unwrap_or_else(|poison| poison.into_inner());
-        expire(&mut kept);
-        let found = kept
-            .iter_mut()
-            .find(|kept| kept.id == id)
-            .ok_or(wire::EXPIRED)?;
-        found.used = Instant::now();
-        (found.listing.clone(), found.cancel.clone())
+        let dropped = expire(&mut kept);
+        let found = kept.iter_mut().find(|kept| kept.id == id).map(|found| {
+            found.used = Instant::now();
+            (found.listing.clone(), found.cancel.clone())
+        });
+        (found, dropped)
     };
+    dropped.into_iter().for_each(drop_listing);
+    let (listing, cancel) = found.ok_or(wire::EXPIRED)?;
     let mut listing = listing.lock().unwrap_or_else(|poison| poison.into_inner());
     let page = listing.read(from, limit, Some(wire::PAGE_BYTES), &cancel);
     Ok(Reply::Read(page))
 }
 
 fn close(id: &str) {
-    let mut kept = kept().lock().unwrap_or_else(|poison| poison.into_inner());
-    if let Some(index) = kept.iter().position(|kept| kept.id == id) {
-        drop_listing(kept.remove(index));
-    }
+    let closed = {
+        let mut kept = kept().lock().unwrap_or_else(|poison| poison.into_inner());
+        kept.iter()
+            .position(|kept| kept.id == id)
+            .map(|index| kept.remove(index))
+    };
+    closed.into_iter().for_each(drop_listing);
 }
 
-fn expire(kept: &mut Vec<Kept>) {
+/// Takes out the listings idle too long, for [`drop_listing`] once the
+/// registry is free again: finishing one writes to disk.
+#[must_use]
+fn expire(kept: &mut Vec<Kept>) -> Vec<Kept> {
     let (stale, fresh) = std::mem::take(kept)
         .into_iter()
         .partition::<Vec<_>, _>(|kept| kept.used.elapsed() > IDLE);
     *kept = fresh;
-    stale.into_iter().for_each(drop_listing);
+    stale
 }
 
-/// Stops a page being read from it, and keeps what it read for the next run
-/// once nothing reads it.
+/// Stops a page being read from it, then keeps what it read for the next
+/// run. Called without the registry held: the page it stops ends soon, but
+/// saving reads and writes the store.
 fn drop_listing(kept: Kept) {
     kept.cancel
         .store(true, std::sync::atomic::Ordering::Relaxed);
-    if let Ok(mut listing) = kept.listing.try_lock() {
-        listing.finish();
-    }
+    kept.listing
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .finish();
 }
 
-fn agent(account: crate::account::Account, home: Option<PathBuf>) -> Result<Reply, String> {
+fn agent(
+    account: crate::account::Account,
+    home: Option<PathBuf>,
+    list: bool,
+    known: Vec<(String, PathBuf)>,
+) -> Result<Reply, String> {
     use crate::account::probe::{self, conversations};
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| error.to_string())?;
-    let listed = runtime.block_on(async {
-        let search_path = probe::search_path().await;
-        conversations::list(&account, search_path.as_deref()).await
-    });
+    let mut listed = if list {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| {
+                tracing::warn!(%error, "no runtime to ask an agent for its conversations");
+                "The device couldn't ask its agent for its conversations. Open Resume again."
+                    .to_owned()
+            })?;
+        Some(runtime.block_on(async {
+            let search_path = probe::search_path().await;
+            conversations::list(&account, search_path.as_deref()).await
+        }))
+    } else {
+        None
+    };
+    // What it listed now, or else what it listed before, which still
+    // needs saying which are held and gone now.
+    // A reply carries only paths it can spell.
+    if let Some(Ok(Some(listed))) = &mut listed {
+        listed.retain(|it| it.directory.to_str().is_some());
+    }
     let listing = match &listed {
-        Ok(Some(listed)) => listed
+        Some(Ok(Some(listed))) => listed
             .iter()
             .map(|it| (it.id.as_str(), it.directory.as_path()))
             .collect(),
-        _ => Vec::new(),
+        Some(Ok(None)) => Vec::new(),
+        None | Some(Err(_)) => known
+            .iter()
+            .map(|(id, directory)| (id.as_str(), directory.as_path()))
+            .collect::<Vec<_>>(),
     };
     let held = home.map_or_else(Vec::new, |root| {
         conversations::held(account.provider, &root, listing.iter().map(|(id, _)| *id))
@@ -176,7 +233,10 @@ fn agent(account: crate::account::Account, home: Option<PathBuf>) -> Result<Repl
             .collect()
     });
     let missing = crate::missing_directories(
-        listing.iter().map(|(_, directory)| *directory),
+        listing
+            .iter()
+            .map(|(_, directory)| *directory)
+            .filter(|directory| directory.to_str().is_some()),
         &mut Default::default(),
     );
     Ok(Reply::Agent {

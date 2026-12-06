@@ -2950,15 +2950,18 @@ pub fn request_read(operation: Operation) -> Result<Reply, ReadFailure> {
 
 /// A connection that sends several reads in turn, as a listing read page by
 /// page does, to a daemon that answers operations appended at protocol
-/// `since`. An older device is refused before anything is sent, in the
-/// words `outdated` gives it for the device's name, since it could not
-/// decode the operation.
+/// `since`. An older daemon is refused before anything is sent, in the
+/// words `outdated` gives it for the device's name, or for none when it is
+/// this computer's, since it could not decode the operation.
 #[cfg(feature = "ui")]
 pub struct ReadConnection(crate::control::ControlClient);
 
 #[cfg(feature = "ui")]
 impl ReadConnection {
-    pub fn open(since: u16, outdated: impl FnOnce(&str) -> String) -> Result<Self, ReadFailure> {
+    pub fn open(
+        since: u16,
+        outdated: impl FnOnce(Option<&str>) -> String,
+    ) -> Result<Self, ReadFailure> {
         let client = connect_described(
             crate::agent_execution::Authority::from_environment(),
             crate::control::daemon_autostart_disabled(),
@@ -2967,8 +2970,7 @@ impl ReadConnection {
             read_failure,
         )?;
         if client.protocol() < since {
-            let device = crate::device::selected()
-                .map_or("This computer's daemon", |device| device.name.as_str());
+            let device = crate::device::selected().map(|device| device.name.as_str());
             return Err(ReadFailure::Failed(outdated(device)));
         }
         Ok(Self(client))

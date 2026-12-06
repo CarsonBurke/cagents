@@ -8,12 +8,18 @@ use crate::device_service::{Operation, ReadConnection, ReadFailure, Reply as Dev
 use crate::wire::{Reply, Request};
 use std::path::PathBuf;
 
-/// What a device too old to list its conversations is told to do.
-fn outdated(device: &str) -> String {
-    format!(
-        "{device} runs an older cagents that can't list the conversations kept there. Run \
-         `cagents device update {device}`, then open Resume again."
-    )
+/// What a device too old to list its conversations is told to do. Without
+/// one, the daemon is this computer's, older than this window.
+fn outdated(device: Option<&str>) -> String {
+    match device {
+        Some(device) => format!(
+            "{device} runs an older cagents that can't list the conversations kept there. Run \
+             `cagents device update {device}`, then open Resume again."
+        ),
+        None => "This computer's cagents service is older than this window. Restart cagents, \
+                 then open Resume again."
+            .to_owned(),
+    }
 }
 
 /// Why a request got no answer, in a sentence for the person.
@@ -36,20 +42,38 @@ fn connect() -> Result<ReadConnection, String> {
 }
 
 fn ask(connection: &mut ReadConnection, request: &Request) -> Result<Reply, String> {
-    let request = serde_json::to_string(request).map_err(|error| error.to_string())?;
+    // The window's own launch settings; only a setting that isn't UTF-8
+    // fails, which no device would read the same either.
+    let request = serde_json::to_string(request).map_err(|error| {
+        tracing::warn!(%error, "a conversation history request could not be written");
+        "A launch setting couldn't be sent to the device. Check the account's settings, then \
+         open Resume again."
+            .to_owned()
+    })?;
     match connection
         .request(Operation::ConversationHistory(request))
         .map_err(failure)?
     {
         DeviceReply::ConversationHistory(reply) => serde_json::from_str(&reply).map_err(|error| {
-            format!("The device's list of conversations could not be read: {error}")
+            tracing::warn!(%error, "the device's conversation reply could not be read");
+            "The device answered in a way this cagents doesn't understand. Update cagents on \
+             both computers, then open Resume again."
+                .to_owned()
         }),
-        _ => Err("The device answered with something other than its conversations.".into()),
+        _ => Err(unexpected()),
     }
 }
 
+/// Only paths a request can spell: one that isn't UTF-8 can't be asked about.
+fn spelled(paths: &mut Vec<PathBuf>) {
+    paths.retain(|path| path.to_str().is_some());
+    paths.truncate(crate::wire::MAX_PATHS);
+}
+
 fn unexpected() -> String {
-    "The device answered with something other than what was asked.".into()
+    "The device answered with something other than what was asked. Update cagents on both \
+     computers, then open Resume again."
+        .into()
 }
 
 /// A listing of the device's transcripts, read page by page on one
@@ -76,8 +100,8 @@ impl Listing {
         mut check: Vec<PathBuf>,
         mut resolve: Vec<PathBuf>,
     ) -> Result<Opened, String> {
-        check.truncate(crate::wire::MAX_PATHS);
-        resolve.truncate(crate::wire::MAX_PATHS);
+        spelled(&mut check);
+        spelled(&mut resolve);
         let mut connection = connect()?;
         match ask(
             &mut connection,
@@ -134,19 +158,35 @@ impl Listing {
     }
 }
 
-/// What a device's agent listed of its conversations, which of them
-/// something holds, and the directories they ran in that are gone.
+/// What a device's agent listed of its conversations, if it was asked to,
+/// which of them something holds, and the directories they ran in that are
+/// gone.
 pub struct Agent {
-    pub listed: Result<Option<Vec<Listed>>, Unlisted>,
+    pub listed: Option<Result<Option<Vec<Listed>>, Unlisted>>,
     pub held: Vec<String>,
     pub missing: Vec<PathBuf>,
 }
 
-/// Asks `account`'s agent on the device for its conversations. A failure to
-/// ask is its own error, apart from the agent's.
-pub fn agent(account: Account, home: Option<PathBuf>) -> Result<Agent, String> {
+/// Asks the device which of `account`'s conversations something holds and
+/// which ran in directories that are gone, listing them afresh from its
+/// agent when `list`, or else going by `known`. A failure to ask the device
+/// is its own error, apart from the agent's.
+pub fn agent(
+    account: Account,
+    home: Option<PathBuf>,
+    list: bool,
+    mut known: Vec<(String, PathBuf)>,
+) -> Result<Agent, String> {
+    known.retain(|(_, directory)| directory.to_str().is_some());
+    known.truncate(crate::wire::MAX_PATHS);
     let mut connection = connect()?;
-    match ask(&mut connection, &Request::Agent { account, home })? {
+    let request = Request::Agent {
+        account,
+        home,
+        list,
+        known,
+    };
+    match ask(&mut connection, &request)? {
         Reply::Agent {
             listed,
             held,

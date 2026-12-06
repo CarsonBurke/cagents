@@ -46,7 +46,7 @@ pub(super) struct State {
     /// Where the picker was opened from, and how far beyond it it lists.
     pub(super) scope: Option<Scope>,
     /// Directories conversations ran in that no longer exist.
-    missing: HashSet<PathBuf>,
+    pub(super) missing: HashSet<PathBuf>,
     /// The untouched draft `/resume` was asked from, which the resumed
     /// conversation takes the place of.
     pub(super) replace: Option<CardId>,
@@ -146,6 +146,9 @@ struct Listing {
     missing: Arc<[PathBuf]>,
     /// Why the agent could not be asked last time.
     error: Option<Unlisted>,
+    /// Why the device it runs on could not be asked last time, in a
+    /// sentence for the reader.
+    unreached: Option<String>,
 }
 
 /// What asking an agent for its conversations answered.
@@ -156,6 +159,9 @@ pub struct Listened {
     listed: Option<Result<Option<Vec<Listed>>, Unlisted>>,
     held: HashSet<String>,
     missing: Vec<PathBuf>,
+    /// Why the device the agent runs on could not be asked, when it
+    /// could not; what was listed before stays listed.
+    unreached: Option<String>,
 }
 
 /// A pane put in place for a saved conversation before the service has
@@ -1037,6 +1043,19 @@ impl iced::advanced::widget::Operation<Message> for RevealSelection {
 }
 
 impl Cagents {
+    /// Whether `directory` is gone where conversations run. A device's
+    /// folders exist only there, so a device window goes by what the
+    /// device reported missing, and the device refuses a start in one it
+    /// lost since; looking here would refuse every folder this computer
+    /// lacks.
+    pub(super) fn directory_gone(&self, directory: &Path) -> bool {
+        if crate::device::is_remote() {
+            self.resume_ui.missing.contains(directory)
+        } else {
+            !directory.is_dir()
+        }
+    }
+
     pub(super) fn resume_key_event(&mut self, event: &keyboard::Event) -> Option<Task<Message>> {
         if !self.resume_ui.open {
             return None;
@@ -1806,38 +1825,44 @@ impl Cagents {
             }
             let known = cached.conversations;
             if remote {
+                // The device says which are held and gone every time, as a
+                // local listing does; it asks its agent only when stale.
+                let known = known
+                    .iter()
+                    .map(|it| (it.id.clone(), it.directory.clone()))
+                    .collect();
                 let (known_held, known_missing) = (cached.held, cached.missing);
                 tasks.push(cosmic::task::future(async move {
-                    let asked = (!fresh).then(|| {
-                        let account = account.clone();
-                        tokio::task::spawn_blocking(move || {
-                            history::remote::agent(account, home)
-                        })
+                    let answer = tokio::task::spawn_blocking(move || {
+                        history::remote::agent(account, home, !fresh, known)
+                    })
+                    .await
+                    .unwrap_or_else(|error| {
+                        tracing::warn!(%error, "asking the device's agent stopped");
+                        Err(
+                            "The device's agents weren't asked for their conversations. Open \
+                             Resume again."
+                                .to_owned(),
+                        )
                     });
-                    let answer = match asked {
-                        Some(asked) => Some(asked.await.unwrap_or_else(|error| Err(error.to_string()))),
-                        None => None,
-                    };
                     let listened = match answer {
-                        Some(Ok(agent)) => Listened {
+                        Ok(agent) => Listened {
                             account: id,
-                            listed: Some(agent.listed),
+                            listed: agent.listed,
                             held: agent.held.into_iter().collect(),
                             missing: agent.missing,
+                            unreached: None,
                         },
                         // The device could not be asked: what it listed
-                        // before stays listed, said to be out of date.
-                        failed => {
-                            if let Some(Err(error)) = &failed {
-                                tracing::warn!(%error, "the device's agent could not be asked for its conversations");
-                            }
-                            Listened {
-                                account: id,
-                                listed: failed.map(|_| Err(Unlisted::Failed)),
-                                held: (*known_held).clone(),
-                                missing: known_missing.to_vec(),
-                            }
-                        }
+                        // before stays listed, and the reader is told why
+                        // it may be out of date.
+                        Err(error) => Listened {
+                            account: id,
+                            listed: None,
+                            held: (*known_held).clone(),
+                            missing: known_missing.to_vec(),
+                            unreached: Some(error),
+                        },
                     };
                     Message::ResumeConversation(Action::Listed(Box::new(listened)))
                 }));
@@ -1889,6 +1914,7 @@ impl Cagents {
                     listed,
                     held,
                     missing,
+                    unreached: None,
                 })))
             }));
         }
@@ -1903,9 +1929,10 @@ impl Cagents {
             listed,
             held,
             missing,
+            unreached,
         } = listened;
         let state = &mut self.resume_ui;
-        if listed.is_some() {
+        if listed.is_some() || unreached.is_some() {
             state.in_flight.remove(&account);
         }
         let seed = state
@@ -1928,6 +1955,7 @@ impl Cagents {
         }
         listing.held = Arc::new(held);
         listing.missing = missing.into();
+        listing.unreached = unreached;
         let listing = listing.clone();
         let Some(seed) = seed.filter(|_| state.open) else {
             return Task::none();
@@ -2045,6 +2073,9 @@ impl Cagents {
             .iter()
             .filter_map(|(account, _)| {
                 let listing = state.listings.get(&account.id())?;
+                if let Some(unreached) = &listing.unreached {
+                    return Some(unreached.clone());
+                }
                 let agent = account.provider.label();
                 Some(match listing.error? {
                     Unlisted::SignedOut => {
@@ -2058,7 +2089,13 @@ impl Cagents {
                     ),
                 })
             })
-            .collect()
+            .fold(Vec::new(), |mut lines, line| {
+                // An unreachable device is said once, not once per agent.
+                if !lines.contains(&line) {
+                    lines.push(line);
+                }
+                lines
+            })
     }
 
     /// Lists the rows the query and scope admit, from the first.
@@ -2175,7 +2212,11 @@ impl Cagents {
     }
 
     fn recover_kept_chat_in_active_workspace(&mut self, entry: SavedConversation) -> Task<Message> {
-        let Some(destination) = self.active_workspace.clone().filter(|path| path.is_dir()) else {
+        let Some(destination) = self
+            .active_workspace
+            .clone()
+            .filter(|path| !self.directory_gone(path))
+        else {
             self.status = Some(TransientNotice::warning(
                 "The chat’s folder is gone. Open a workspace, then use Reopen closed pane to recover its unsent work there.",
             ));
@@ -2274,7 +2315,7 @@ impl Cagents {
         }
         self.resume_ui.error = None;
         if self.recoverable_queued_draft(&entry).is_some() {
-            if !entry.session.launch.recipe.working_directory.is_dir() {
+            if self.directory_gone(&entry.session.launch.recipe.working_directory) {
                 return self.recover_kept_chat_in_active_workspace(entry);
             }
             // Explicitly choosing the closed queue can recover its text even
@@ -2329,7 +2370,7 @@ impl Cagents {
             return task;
         }
         let session = &entry.session;
-        if !session.launch.recipe.working_directory.is_dir()
+        if self.directory_gone(&session.launch.recipe.working_directory)
             && !session.launch.needs_read_only_history()
         {
             if self.kept_chat_entry(entry.card).is_some() {
@@ -2879,7 +2920,7 @@ impl Cagents {
         if let Some(reason) = self.deleting_card_reason(card) {
             return self.fail_reopening(card, reason);
         }
-        if !session.launch.recipe.working_directory.is_dir()
+        if self.directory_gone(&session.launch.recipe.working_directory)
             && !session.launch.needs_read_only_history()
         {
             let error = missing_directory(&session);
@@ -5876,6 +5917,7 @@ mod tests {
             listed,
             held: held.iter().map(|id| (*id).to_owned()).collect(),
             missing: Vec::new(),
+            unreached: None,
         })));
     }
 
@@ -6265,6 +6307,21 @@ mod tests {
             app.resume_unlisted(),
             ["Sign in to Antigravity to list its conversations here."]
         );
+        // A device that could not be asked is not the agent's failure: it
+        // says so, keeps the rows and is asked again next time.
+        let unreached = "Lost the connection to build-server while listing its conversations.";
+        let account = crate::account::Account::system(Provider::Antigravity).id();
+        app.resume_ui.in_flight.insert(account.clone());
+        let _ = app.update_resume(Action::Listed(Box::new(Listened {
+            account: account.clone(),
+            listed: None,
+            held: HashSet::new(),
+            missing: Vec::new(),
+            unreached: Some(unreached.into()),
+        })));
+        assert_eq!(app.resume_ui.rows.len(), 1);
+        assert_eq!(app.resume_unlisted(), [unreached]);
+        assert!(!app.resume_ui.in_flight.contains(&account));
     }
 
     fn found(directory: &Path, title: &str, updated_at_unix_ms: i64) -> catalog::Found {
