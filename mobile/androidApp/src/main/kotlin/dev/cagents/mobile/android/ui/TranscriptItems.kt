@@ -82,6 +82,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import dev.cagents.mobile.client.diffHint
 import dev.cagents.mobile.client.fullOutputHint
+import dev.cagents.mobile.client.imageHint
 import dev.cagents.mobile.client.isBlankThinking
 import dev.cagents.mobile.protocol.CommandAction
 import dev.cagents.mobile.protocol.DetailKind
@@ -212,11 +213,11 @@ internal fun TranscriptItem(
             title = body.description.ifBlank { "Image" },
             status = null,
             trailing = if (body.available && onDetail != null) "View" else "on the computer",
-            expandable = false,
+            expandable = hint != null,
             onClick = if (body.available && onDetail != null) {
                 { onDetail(TranscriptDetail(item.id, DetailKind.Image, body.description.ifBlank { "Image" })) }
             } else null,
-        ) {}
+        ) { hint?.let { UpdateHint(it) } }
         is ItemBody.Delivery -> Delivery(item.id, body)
         is ItemBody.Unknown -> SystemLine("Something this app can't show yet (${body.kind.ifBlank { "unknown" }})")
     }
@@ -228,7 +229,9 @@ internal fun TranscriptItem(
  */
 internal fun updateHint(body: ItemBody, computer: String): String? = when (body) {
     is ItemBody.Command -> if (body.clipped) fullOutputHint(computer) else null
-    is ItemBody.Tool -> if (body.outputClipped) fullOutputHint(computer) else null
+    // An older computer marks clipped tool output with `clipped` alone.
+    is ItemBody.Tool -> if (body.outputClipped || body.clipped) fullOutputHint(computer) else null
+    is ItemBody.Image -> imageHint(computer)
     is ItemBody.Changes -> if (body.files.isNotEmpty()) diffHint(computer) else null
     else -> null
 }

@@ -16,6 +16,7 @@ import androidx.navigation3.runtime.rememberSaveableStateHolderNavEntryDecorator
 import androidx.lifecycle.viewmodel.navigation3.rememberViewModelStoreNavEntryDecorator
 import dev.cagents.mobile.android.lock.AppLock
 import dev.cagents.mobile.android.lock.LockGate
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -43,7 +44,8 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel()) {
     val snackbar = remember { SnackbarHostState() }
 
     LaunchedEffect(vm) {
-        vm.messages.collect { snackbar.showSnackbar(it) }
+        // A new message replaces the one showing rather than queueing behind it.
+        vm.messages.collectLatest { snackbar.showSnackbar(it) }
     }
 
     val pairingOffer by vm.pairingOffer.collectAsStateWithLifecycle()

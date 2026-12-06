@@ -9,6 +9,9 @@ fun fullOutputHint(computer: String): String = "Full output needs a newer cagent
 /** Where an edited file would open its diff. */
 fun diffHint(computer: String): String = "Diffs need a newer cagents on ${named(computer)}"
 
+/** Where a transcript image would open. */
+fun imageHint(computer: String): String = "Images need a newer cagents on ${named(computer)}"
+
 /** For attaching a photo. */
 fun photoHint(computer: String): String = "Update cagents on ${named(computer)} to send photos."
 
@@ -16,3 +19,10 @@ fun photoHint(computer: String): String = "Update cagents on ${named(computer)} 
 fun unknownOpHint(computer: String): String = "Update cagents on ${named(computer)} to do this."
 
 private fun named(computer: String) = computer.ifBlank { "this computer" }
+
+/**
+ * What to call the computer: the name the person paired it under, else the
+ * name it gives itself, else the address the phone reaches it at.
+ */
+fun computerName(name: String, reported: String?, address: String): String =
+    name.ifBlank { reported?.takeIf { it.isNotBlank() } ?: address }

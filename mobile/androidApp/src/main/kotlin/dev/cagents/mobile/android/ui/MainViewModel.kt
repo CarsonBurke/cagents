@@ -11,6 +11,7 @@ import dev.cagents.mobile.client.ConnectFailure
 import dev.cagents.mobile.client.ConnectionLost
 import dev.cagents.mobile.client.RemoteState
 import dev.cagents.mobile.client.RequestFailed
+import dev.cagents.mobile.client.computerName
 import dev.cagents.mobile.client.unknownOpHint
 import dev.cagents.mobile.protocol.Call
 import dev.cagents.mobile.protocol.ErrorCode
@@ -90,9 +91,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (_pairingOffer.value == offer) _pairingOffer.value = null
         return offeredLinks.remove(offer)
     }
-
-    /** What to call the computer: the name the person gave it, or the one it gives. */
-    val computer: String get() = settings.value.label.ifBlank { remote.value.welcome?.host.orEmpty() }
 
     /** Shows [message] briefly, as for a control the computer can't serve yet. */
     fun tell(message: String) {
@@ -221,7 +219,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             null
         } catch (e: RequestFailed) {
             if (e.code == ErrorCode.UnknownOp) {
-                unknownOpHint(computer)
+                unknownOpHint(settings.value.let { computerName(it.name, remote.value.welcome?.host, it.host) })
             } else {
                 e.message ?: "The computer refused."
             }

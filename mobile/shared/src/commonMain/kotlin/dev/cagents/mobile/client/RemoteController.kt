@@ -105,6 +105,12 @@ data class RemoteState(
      * said. False before any has, so a control appears only once it would work.
      */
     fun supports(feature: Feature): Boolean = welcome?.supports(feature) == true
+
+    /**
+     * Whether the computer answered without [feature], so its cagents needs
+     * updating for it. False before any has answered: nothing is known missing.
+     */
+    fun lacks(feature: Feature): Boolean = welcome?.supports(feature) == false
 }
 
 data class ControllerConfig(

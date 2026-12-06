@@ -25,6 +25,13 @@ class FeaturesTest {
     }
 
     @Test
+    fun onlyAComputerThatAnsweredLacksAFeature() {
+        assertFalse(RemoteState().lacks(Feature.ConversationDetails))
+        assertTrue(RemoteState(welcome = welcome()).lacks(Feature.ConversationDetails))
+        assertFalse(RemoteState(welcome = welcome(details = true)).lacks(Feature.ConversationDetails))
+    }
+
+    @Test
     fun aComputerFromBeforeFeaturesStillServesDetails() {
         assertTrue(RemoteState(welcome = welcome(details = true)).supports(Feature.ConversationDetails))
     }
