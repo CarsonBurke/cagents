@@ -966,14 +966,18 @@ private fun Actions(
                         sending = sending == primary.id,
                     ) { send(primary, answered, "") }
                 }
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                // At either end, or each on its own line in a narrow column.
+                FlowRow(
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    itemVerticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
                     decision.refusals.forEach { refusal ->
                         TextButton(onClick = { send(refusal, emptyList(), "") }, enabled = live, modifier = Modifier.heightIn(min = 48.dp)) {
                             Progress(sending == refusal.id)
                             Text(refusal.label.ifBlank { refusal.id })
                         }
                     }
-                    Spacer(Modifier.weight(1f))
                     onReply?.let { ReplyButton(it) }
                 }
             }
