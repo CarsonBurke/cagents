@@ -1,4 +1,4 @@
-use super::{Adapter, EmbeddedFrame, ExecutionCapture, ProcessSpec, Step};
+use super::{Adapter, EmbeddedFrame, ExecutionCapture, ProcessSpec, PromptAcknowledgement, Step};
 use crate::agent_execution::{CompactionOutcome, MAX_DIAGNOSTIC_BYTES};
 use crate::chat::activity::{ActivityStamp, ParentActivity, RunActivity, TurnBoundary};
 use crate::chat::{
@@ -696,6 +696,20 @@ impl Omp {
         self.interactive_prompts.remove(index)
     }
 
+    fn acknowledge_interactive_prompt(&mut self, request: &str, step: &mut Step) {
+        if let Some(prompt) = self
+            .interactive_prompts
+            .iter_mut()
+            .find(|prompt| prompt.id == request && !prompt.acknowledged)
+        {
+            prompt.acknowledged = true;
+            step.prompt_acknowledgement = Some(PromptAcknowledgement::Settled {
+                request: request.into(),
+                result: Ok(()),
+            });
+        }
+    }
+
     fn report_prompt_failure(&mut self, request: &str, reason: &str, step: &mut Step) {
         let direct = self.observe_direct_prompt(DirectEvidence::Resolved(request));
         let interactive = self.take_interactive_prompt(request);
@@ -703,12 +717,24 @@ impl Omp {
         if !direct && interactive.is_none() && execution.is_none() {
             return;
         }
+        let refused = interactive.is_some_and(|prompt| !prompt.acknowledged);
+        if refused {
+            let message = crate::chat::failure::OMP_PROMPT_REFUSED;
+            let reason = reason[..reason.floor_char_boundary(MAX_DIAGNOSTIC_BYTES)].trim();
+            step.prompt_acknowledgement = Some(PromptAcknowledgement::Settled {
+                request: request.into(),
+                result: Err(if reason.is_empty() {
+                    message.into()
+                } else {
+                    format!("{message} {reason}")
+                }),
+            });
+        }
 
         // Judge the activity after releasing the refused prompt's local reservation.
         let busy = self.activity.is_busy();
         if busy && execution.is_none() {
             step.suppress_current_notification = true;
-            let refused = interactive.is_some_and(|prompt| !prompt.acknowledged);
             step.events
                 .push(Event::Item(prompt_failure_notice(reason, refused)));
             return;
@@ -1901,8 +1927,9 @@ impl Adapter for Omp {
                 request["message"]=message.into(); if !images.is_empty(){request["images"]=images.into();}
                 for attachment in &attachments { crate::chat::attachment_assets::retain(attachment)?; }
                 if mode == PromptMode::Send {
+                    let id = text(&request, "id").to_owned();
                     self.direct_prompt = Some(DirectPrompt {
-                        id: text(&request, "id").into(),
+                        id: id.clone(),
                         session: self.session_id.clone(),
                         start: DirectStart::Submitted,
                         abort_request: None,
@@ -1910,6 +1937,7 @@ impl Adapter for Omp {
                     self.activity.set_reserved(true);
                     step.events.push(self.activity_status());
                     self.track_interactive_prompt(&request);
+                    step.prompt_acknowledgement = Some(PromptAcknowledgement::Pending(id));
                 }
                 step.writes.push(request);
             }
@@ -2113,16 +2141,10 @@ impl Adapter for Omp {
                 if command == "prompt" {
                     let request = text(&frame, "id");
                     match success {
-                        Some(true) if frame["data"]["agentInvoked"] == false => {
-                            self.take_interactive_prompt(request);
-                        }
                         Some(true) => {
-                            if let Some(prompt) = self
-                                .interactive_prompts
-                                .iter_mut()
-                                .find(|prompt| prompt.id == request)
-                            {
-                                prompt.acknowledged = true;
+                            self.acknowledge_interactive_prompt(request, &mut step);
+                            if frame["data"]["agentInvoked"] == false {
+                                self.take_interactive_prompt(request);
                             }
                         }
                         Some(false) => {
@@ -2842,6 +2864,7 @@ impl Adapter for Omp {
                             &mut step,
                         );
                     } else {
+                        self.acknowledge_interactive_prompt(request, &mut step);
                         self.take_interactive_prompt(request);
                         if self.observe_direct_prompt(DirectEvidence::Resolved(request)) {
                             step.events.push(self.activity_status());
@@ -6178,6 +6201,69 @@ mod tests {
     }
 
     #[test]
+    fn only_an_exact_unaccepted_prompt_can_report_a_refusal_for_recovery() {
+        let mut adapter = Omp {
+            ready: true,
+            started: true,
+            ..Omp::default()
+        };
+        let prompt = || Command::Prompt {
+            text: "The person's request".into(),
+            attachments: vec![],
+            mode: PromptMode::Send,
+        };
+        let sent = adapter.command(prompt()).unwrap();
+        let id = sent.writes[0]["id"].as_str().unwrap();
+        assert!(
+            matches!(sent.prompt_acknowledgement, Some(PromptAcknowledgement::Pending(ref request)) if request == id)
+        );
+        for frame in [
+            json!({"type":"agent_start"}),
+            json!({"type":"response","command":"prompt","id":"earlier","success":false}),
+        ] {
+            assert!(
+                adapter
+                    .receive(frame)
+                    .unwrap()
+                    .prompt_acknowledgement
+                    .is_none()
+            );
+        }
+        let refusal = json!({"type":"response","command":"prompt","id":id,"success":false,"error":"Another turn is running."});
+        let refused = adapter.receive(refusal.clone()).unwrap();
+        assert!(
+            matches!(refused.prompt_acknowledgement, Some(PromptAcknowledgement::Settled { request, result: Err(error) })
+            if request == id && error == "Oh My Pi refused the prompt. Another turn is running.")
+        );
+        assert!(adapter.activity.is_busy(), "the other turn is still active");
+
+        adapter.receive(json!({"type":"agent_end"})).unwrap();
+        let sent = adapter.command(prompt()).unwrap();
+        let next = sent.writes[0]["id"].as_str().unwrap();
+        assert!(
+            adapter
+                .receive(refusal)
+                .unwrap()
+                .prompt_acknowledgement
+                .is_none()
+        );
+        let accepted = adapter
+            .receive(json!({"type":"response","command":"prompt","id":next,"success":true}))
+            .unwrap();
+        assert!(
+            matches!(accepted.prompt_acknowledgement, Some(PromptAcknowledgement::Settled { request, result: Ok(()) }) if request == next)
+        );
+        let failed_turn = json!({"type":"prompt_result","id":next,"agentInvoked":false,"status":"error","error":{"message":"Later failure"}});
+        assert!(
+            adapter
+                .receive(failed_turn)
+                .unwrap()
+                .prompt_acknowledgement
+                .is_none()
+        );
+    }
+
+    #[test]
     fn exact_acceptance_cannot_reuse_an_unscoped_start_that_has_already_ended() {
         let prompt = || Command::Prompt {
             text: "One message".into(),
@@ -6836,21 +6922,26 @@ mod tests {
         prompt: Step,
         decoded: impl IntoIterator<Item = Step>,
     ) -> ManagedReplay {
-        replay_prompt_steps(Command::Refresh, prompt, decoded)
+        let (replay, outcome) = replay_prompt_steps(Command::Refresh, prompt, decoded);
+        outcome.unwrap();
+        replay
     }
 
     fn replay_prompt_steps(
         send_prompt: Command,
         prompt: Step,
         decoded: impl IntoIterator<Item = Step>,
-    ) -> ManagedReplay {
+    ) -> (ManagedReplay, Result<(), crate::chat::runtime::Rejection>) {
         use crate::{
             agent_execution::Update as RunUpdate,
             chat::runtime::{Handle, Update, preflight},
             model::LaunchRecipe,
         };
 
-        struct Replay(VecDeque<Step>);
+        struct Replay {
+            steps: VecDeque<Step>,
+            started: Option<crossbeam_channel::Sender<()>>,
+        }
         impl Adapter for Replay {
             fn initialize(&mut self) -> Result<Step, String> {
                 Ok(Step {
@@ -6862,9 +6953,14 @@ mod tests {
             fn command(&mut self, command: Command) -> Result<Step, String> {
                 match command {
                     Command::Refresh | Command::Prompt { .. } => {
-                        self.0.pop_front().ok_or("fixture steps exhausted".into())
+                        if let Some(started) = self.started.take() {
+                            started.send(()).unwrap();
+                        }
+                        self.steps
+                            .pop_front()
+                            .ok_or("fixture steps exhausted".into())
                     }
-                    Command::Interrupt if self.0.is_empty() => Ok(Step {
+                    Command::Interrupt if self.steps.is_empty() => Ok(Step {
                         events: vec![Event::Status {
                             busy: false,
                             detail: "Fixture stopped".into(),
@@ -6893,7 +6989,11 @@ mod tests {
             environment: Default::default(),
             unset_environment: Default::default(),
         });
-        let mut replay = Replay(steps);
+        let (started, first_command) = crossbeam_channel::bounded(1);
+        let mut replay = Replay {
+            steps,
+            started: Some(started),
+        };
         let mut initial = replay.initialize().unwrap();
         let store = preflight(&spec, &mut initial).unwrap();
         let (send, receive) = crossbeam_channel::unbounded();
@@ -6922,18 +7022,29 @@ mod tests {
         )
         .unwrap();
         handle.check_update_readiness().unwrap();
-        handle.command(send_prompt).unwrap();
-        for _ in 1..count {
-            handle.command(Command::Refresh).unwrap();
-        }
+        let outcome = std::thread::scope(|scope| {
+            let prompt = scope.spawn(|| handle.try_command(send_prompt));
+            first_command
+                .recv_timeout(crate::test_timing::EVENTUALLY)
+                .unwrap();
+            // An interactive send waits for its receipt while the actor
+            // processes the provider frames represented by Refresh here.
+            for _ in 1..count {
+                handle.command(Command::Refresh).unwrap();
+            }
+            prompt.join().unwrap()
+        });
         let snapshot = handle.snapshot(None).unwrap();
         handle.close().unwrap();
 
-        ManagedReplay {
-            snapshot,
-            runs: receive.try_iter().collect(),
-            notices: receive_notices.try_iter().collect(),
-        }
+        (
+            ManagedReplay {
+                snapshot,
+                runs: receive.try_iter().collect(),
+                notices: receive_notices.try_iter().collect(),
+            },
+            outcome,
+        )
     }
 
     fn start_extension_run() -> (Omp, RunId, Step) {
@@ -7963,10 +8074,14 @@ mod tests {
                     "error":{"message":reason}}),
                 refusal,
             ];
-            let replay = replay_prompt_steps(
+            let (replay, outcome) = replay_prompt_steps(
                 send,
                 prompt,
                 frames.map(|frame| adapter.receive(frame).unwrap()),
+            );
+            assert!(
+                matches!(outcome, Err(crate::chat::runtime::Rejection::Refused(error))
+                if error.starts_with(crate::chat::failure::OMP_PROMPT_REFUSED))
             );
             assert!(replay.runs.is_empty());
             assert!(replay.notices.is_empty());

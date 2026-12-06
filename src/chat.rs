@@ -3311,6 +3311,18 @@ pub struct TextCopySources {
 }
 
 impl Command {
+    /// A direct Oh My Pi submission waits for the provider's exact reply.
+    pub fn awaits_prompt_receipt(&self, provider: crate::agent::Provider) -> bool {
+        provider == crate::agent::Provider::Omp
+            && matches!(
+                self,
+                Self::Prompt {
+                    mode: PromptMode::Send,
+                    ..
+                }
+            )
+    }
+
     /// Whether the command gives the provider work: a turn, a reply to its
     /// question, or a queued or provider command it runs.
     ///
