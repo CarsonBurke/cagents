@@ -13943,8 +13943,9 @@ fn the_list_mode_toggle_follows_the_view_it_arranges() {
                     _ => None,
                 })
                 .collect();
+        // Changed files list flat until someone picks the tree.
         let expected = if tab == ChangesTab::Changes {
-            vec![FileListMode::Flat]
+            vec![FileListMode::Tree]
         } else {
             Vec::new()
         };
@@ -13953,12 +13954,12 @@ fn the_list_mode_toggle_follows_the_view_it_arranges() {
     state.changes_tab = ChangesTab::Changes;
     state.apply(&SidebarAction::SetChangeListMode {
         key: main_key(),
-        mode: FileListMode::Flat,
+        mode: FileListMode::Tree,
     });
     let names = accessible_names(&renderer, git_panel(&model, &state, 380.0, false));
-    assert!(names.iter().any(|name| name == "View as tree"), "{names:?}");
+    assert!(names.iter().any(|name| name == "View as list"), "{names:?}");
     assert!(
-        !names.iter().any(|name| name == "View as list"),
+        !names.iter().any(|name| name == "View as tree"),
         "{names:?}"
     );
 }
@@ -14058,7 +14059,7 @@ fn uploads_do_not_require_a_commit_subject_and_keep_their_guards() {
         let control = |source: &SourceControlModel, modal_open| {
             frame_enter_presses_at_width(
                 &renderer,
-                upload_control(source, modal_open).expect("a push or publish control"),
+                upload_control(source, modal_open, false).expect("a push or publish control"),
                 width,
             )
         };
@@ -14094,7 +14095,7 @@ fn an_up_to_date_branch_offers_no_push() {
     };
     let source = SourceControlModel::ready(main_key(), &snapshot);
     assert!(source.upstream.is_some());
-    assert!(upload_control(&source, false).is_none());
+    assert!(upload_control(&source, false, false).is_none());
 }
 
 /// A worktree opens on Branch when it has nothing uncommitted, since an
@@ -14283,7 +14284,7 @@ fn an_unpushable_branch_says_why() {
     );
     source.detached = true;
     assert_eq!(source.unpushable_reason(), None);
-    assert!(upload_control(&source, false).is_none());
+    assert!(upload_control(&source, false, false).is_none());
 
     let mut unnamed = source_control();
     unnamed.upstream = None;
@@ -14293,14 +14294,14 @@ fn an_unpushable_branch_says_why() {
             .unpushable_reason()
             .is_some_and(|reason| reason.contains("upstream"))
     );
-    assert!(upload_control(&unnamed, false).is_none());
+    assert!(upload_control(&unnamed, false, false).is_none());
 
     // With no remote there is nowhere to publish, and nothing to explain.
     let mut local = source_control();
     local.upstream = None;
     local.tracking = TrackingState::NoUpstream;
     local.remotes.clear();
-    assert!(upload_control(&local, false).is_none());
+    assert!(upload_control(&local, false, false).is_none());
     assert_eq!(local.unpushable_reason(), None);
 }
 
@@ -15531,4 +15532,227 @@ fn a_channel_describes_the_members_its_badge_counts() {
             "release/long-branch-name · Main checkout\n2 Terminals; 2 other chats"
         );
     }
+}
+
+/// How many scrollables an element mounts, and the height it lays out at
+/// when offered far more than it needs.
+fn scrollables_and_height(
+    renderer: &cosmic::Renderer,
+    mut element: Element<'_, SidebarAction>,
+) -> (usize, f32) {
+    use cosmic::iced::{
+        Rectangle, Vector,
+        advanced::widget::{Operation, operation},
+    };
+
+    #[derive(Default)]
+    struct Count(usize);
+    impl Operation for Count {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+
+        fn scrollable(
+            &mut self,
+            _id: Option<&Id>,
+            _bounds: Rectangle,
+            _content_bounds: Rectangle,
+            _translation: Vector,
+            _state: &mut dyn operation::Scrollable,
+        ) {
+            self.0 += 1;
+        }
+    }
+
+    let mut tree = Tree::new(element.as_widget());
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        renderer,
+        &layout::Limits::new(Size::ZERO, Size::new(380.0, 100_000.0)),
+    );
+    let mut count = Count::default();
+    element
+        .as_widget_mut()
+        .operate(&mut tree, Layout::new(&node), renderer, &mut count);
+    (count.0, node.size().height)
+}
+
+/// The inspector's card scrolls as one region, so its sections lay out at
+/// their natural height with no scrollable of their own, in every view.
+#[test]
+fn inspector_panels_are_as_tall_as_their_content_and_never_scroll_themselves() {
+    let renderer = headless_renderer();
+    let model = panel_model();
+    let mut state = panel_state(&model);
+    for tab in ChangesTab::ALL {
+        state.changes_tab = tab;
+        let panel = git_inspector_panel(&model, &state, false);
+        let (scrollables, height) = scrollables_and_height(&renderer, panel.body);
+        assert_eq!(scrollables, 0, "{tab:?}");
+        assert!(height > 0.0 && height < 2_000.0, "{tab:?} is {height} tall");
+    }
+    let (scrollables, height) =
+        scrollables_and_height(&renderer, files_inspector_panel(&model, &state, false).body);
+    assert_eq!(scrollables, 0);
+    assert!(height > 0.0 && height < 2_000.0, "Files is {height} tall");
+    // The full-height panels keep scrolling their rows themselves.
+    state.changes_tab = ChangesTab::Changes;
+    let (scrollables, _) =
+        scrollables_and_height(&renderer, git_panel(&model, &state, 380.0, false));
+    assert_eq!(scrollables, 1);
+}
+
+/// The section is headed by the branch, with its controls compact at the end
+/// of the row; the files filter belongs to Files, the tree/flat switch to a
+/// list of changed files.
+#[test]
+fn inspector_panels_split_out_their_title_and_controls() {
+    let renderer = headless_renderer();
+    let model = panel_model();
+    let mut state = panel_state(&model);
+    state.changes_tab = ChangesTab::Changes;
+    let git = git_inspector_panel(&model, &state, false);
+    assert_eq!(
+        git.title.as_ref().map(|(title, _)| title.as_str()),
+        Some("main")
+    );
+    assert_eq!(git.busy, None);
+    let names = accessible_names(&renderer, widget::row::with_children(git.controls).into());
+    assert!(
+        names.iter().any(|name| name.starts_with("Push main")),
+        "{names:?}"
+    );
+    assert!(
+        names.iter().any(|name| name == "Copy branch main"),
+        "{names:?}"
+    );
+    assert!(names.iter().any(|name| name == "View as tree"), "{names:?}");
+    assert!(
+        !names.iter().any(|name| name == "Filter files"),
+        "{names:?}"
+    );
+
+    let files = files_inspector_panel(&model, &state, false);
+    let names = accessible_names(&renderer, widget::row::with_children(files.controls).into());
+    assert!(names.iter().any(|name| name == "Filter files"), "{names:?}");
+    assert!(
+        !names.iter().any(|name| name.starts_with("View as")),
+        "{names:?}"
+    );
+    assert!(
+        !names.iter().any(|name| name.starts_with("Push")),
+        "{names:?}"
+    );
+    assert!(files.footer.is_none());
+
+    // Before the worktree is read there is no title, only the spinner.
+    let unbound_state = SidebarState::default();
+    let unbound = git_inspector_panel(&model, &unbound_state, false);
+    assert!(unbound.title.is_none());
+    assert!(unbound.footer.is_none());
+}
+
+/// The commit box comes with the Uncommitted view while there is something
+/// to commit, and with nothing else.
+#[test]
+fn the_inspector_commit_box_shows_only_while_there_is_something_to_commit() {
+    let model = panel_model();
+    let mut state = panel_state(&model);
+    for tab in ChangesTab::ALL {
+        state.changes_tab = tab;
+        assert_eq!(
+            git_inspector_panel(&model, &state, false).footer.is_some(),
+            tab == ChangesTab::Changes,
+            "{tab:?}"
+        );
+    }
+    let mut clean_model = panel_model();
+    let mut clean = snapshot();
+    clean.status.entries.clear();
+    clean_model.source_control = Some(SourceControlModel::ready(main_key(), &clean));
+    state.changes_tab = ChangesTab::Changes;
+    assert!(
+        git_inspector_panel(&clean_model, &state, false)
+            .footer
+            .is_none()
+    );
+}
+
+/// The Git views are pills named for what they hold, the working tree's
+/// among them as Uncommitted with its count; the one on screen raises
+/// nothing, the others switch to themselves.
+#[test]
+fn the_inspector_git_views_are_named_pills() {
+    let renderer = headless_renderer();
+    let model = panel_model();
+    let mut state = panel_state(&model);
+    state.changes_tab = ChangesTab::Changes;
+    assert_eq!(ChangesTab::Changes.label(), "Uncommitted");
+    let names = accessible_names(&renderer, git_inspector_panel(&model, &state, false).body);
+    assert!(
+        names
+            .iter()
+            .any(|name| name == "Uncommitted changes in this worktree: 4"),
+        "{names:?}"
+    );
+    for tab in [ChangesTab::Branch, ChangesTab::History] {
+        assert!(
+            names.iter().any(|name| name.starts_with(tab.description())),
+            "{tab:?} is missing from {names:?}"
+        );
+    }
+    let tabs: Vec<ChangesTab> =
+        frame_enter_presses(&renderer, git_inspector_panel(&model, &state, false).body)
+            .into_iter()
+            .filter_map(|action| match action {
+                SidebarAction::SetChangesTab { tab, .. } => Some(tab),
+                _ => None,
+            })
+            .collect();
+    assert_eq!(tabs, vec![ChangesTab::Branch, ChangesTab::History]);
+}
+
+/// Changed files list flat until someone picks the tree, and a saved pick
+/// survives a restart; a view saved before the pick was recorded wrote the
+/// old tree default whether or not anyone chose it.
+#[test]
+fn changed_files_list_flat_until_the_tree_is_chosen() {
+    let model = panel_model();
+    let mut state = panel_state(&model);
+    assert_eq!(state.change_list_mode(), FileListMode::Flat);
+    state.apply(&SidebarAction::SetChangeListMode {
+        key: main_key(),
+        mode: FileListMode::Tree,
+    });
+    assert_eq!(state.change_list_mode(), FileListMode::Tree);
+    let mut restored = panel_state(&model);
+    restored.restore_view(state.saved_view());
+    assert_eq!(restored.change_list_mode(), FileListMode::Tree);
+
+    // An untouched default stays a default across a restart, so a later
+    // change of default still reaches it.
+    let mut untouched = panel_state(&model);
+    untouched.restore_view(panel_state(&model).saved_view());
+    assert_eq!(untouched.change_list_mode(), FileListMode::Flat);
+    assert!(!untouched.change_list_mode_chosen);
+    // A legacy view that recorded flat had it chosen.
+    let mut legacy = serde_json::to_value(SidebarState::default().saved_view()).unwrap();
+    legacy["change_list_mode"] = serde_json::json!("Flat");
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("change_list_mode_chosen");
+    let mut restored = panel_state(&model);
+    restored.restore_view(serde_json::from_value(legacy).unwrap());
+    assert!(restored.change_list_mode_chosen);
+
+    let mut legacy = serde_json::to_value(SidebarState::default().saved_view()).unwrap();
+    legacy["change_list_mode"] = serde_json::json!("Tree");
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("change_list_mode_chosen");
+    let mut restored = panel_state(&model);
+    restored.restore_view(serde_json::from_value(legacy).unwrap());
+    assert_eq!(restored.change_list_mode(), FileListMode::Flat);
 }

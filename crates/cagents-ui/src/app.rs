@@ -40,6 +40,7 @@ mod dispatch_tests;
 mod ingress;
 mod inspector_activity;
 mod inspector_rail;
+mod inspector_toolbar;
 mod phone_ui;
 use crate::editor_assistance::{self, DocumentUpdate, OpenDocument, RoutedEvent};
 use crate::file_manager;
@@ -3496,6 +3497,7 @@ fn user_workspace_message_blocked_while_modal(message: &Message) -> bool {
         | Message::ReviewFilePanelResizeFinished
         | Message::ContextSection(_)
         | Message::ContextInspector(_)
+        | Message::InspectorToolbar(_)
         // The settings pane sits under a dialog like any other card, so a
         // keystroke aimed at the dialog must not edit a setting behind it.
         | Message::SelectSettingsCategory(_)
@@ -3706,6 +3708,7 @@ fn workspace_navigation_blocked_during_save(message: &Message) -> bool {
     matches!(
         message,
         Message::NewTerminal
+            | Message::InspectorToolbar(inspector_toolbar::Action::NewTerminal(_))
             | Message::NewBrowser
             | Message::OpenBrowserFromPage(_)
             | Message::OpenLink(..)
@@ -4368,9 +4371,9 @@ pub enum Message {
     /// Collapses this pane's inspector from over its content.
     ClosePaneInspector(CardId),
     ContextSection(context_sections::Action),
-    /// The inspector sections were laid out at this height.
-    ContextSectionsMeasured(f32),
     ContextInspector(InspectorAction),
+    /// A quick action from the top of a pane's inspector.
+    InspectorToolbar(inspector_toolbar::Action),
     SelectSettingsCategory(SettingsCategory),
     SettingsSearchChanged(String),
     SelectConflictLayout(cagents_ui_settings::ConflictLayout),
@@ -5190,8 +5193,6 @@ pub struct Cagents {
     /// it has been mapped. The native Opened and Resized events replace it.
     window_width: f32,
     window_height: f32,
-    /// The inspector sections' laid-out height, once they have been shown.
-    context_sections_height: Option<f32>,
     /// Whether the main window is maximized or fullscreen, so the shell offers
     /// no resize border. Tracked here rather than read from `core`, which only
     /// learns it from Wayland window states.
@@ -12280,8 +12281,7 @@ impl Cagents {
         // no toggle either.
         let inspector = card.is_some() && self.pane_has_inspector(id);
         let inspector_closed = inspector && self.pane_shows_inspector_toggle(id);
-        let toolbar_toggle =
-            || inspector_closed.then(|| self.pane_inspector_toggle(id, false, false));
+        let toolbar_toggle = || inspector_closed.then(|| self.pane_inspector_toggle(id, false));
         let toolbar_hosts_toggle = browser_session.is_some()
             || matches!(
                 self.cards.get(&id),
@@ -14520,6 +14520,9 @@ impl Cagents {
             .is_some_and(|source| source.key == *key)
     }
 
+    /// Returns the editor panel's files list to its top. The inspector
+    /// card scrolls its files with its other sections, so a new filter or
+    /// page there keeps the filter field and pager where the reader is.
     fn reset_files_scroll(key: &ActiveWorktreeKey) -> Task<Message> {
         iced::widget::scrollable::scroll_to(
             sidebar::files_scroll_id(key),
@@ -17367,7 +17370,6 @@ impl Application for Cagents {
             window_scale_factor,
             window_width: 1_600.0,
             window_height: 900.0,
-            context_sections_height: None,
             window_filled: false,
             window_state_observed: false,
             right_edge_tiled: false,
@@ -20761,16 +20763,7 @@ impl Cagents {
             Message::ClosePaneInspector(card) => self.close_pane_inspector_overlay(card),
             Message::ContextSection(_) if self.modal_is_open() => Task::none(),
             Message::ContextSection(action) => self.handle_context_section(action),
-            // Reported on the first layout and whenever the size changes,
-            // including the width while the inspector slides open.
-            Message::ContextSectionsMeasured(height) => {
-                // Only the inspector's view reads the height.
-                if !self.update_tail_may_close_or_commit() {
-                    projection = Projection::Unchanged;
-                }
-                self.context_sections_height = Some(height);
-                Task::none()
-            }
+            Message::InspectorToolbar(action) => self.handle_inspector_toolbar(action),
             Message::ContextInspector(_) if self.modal_is_open() => Task::none(),
             Message::ContextInspector(action) => {
                 // A splitter drag reports every pointer move, most of which

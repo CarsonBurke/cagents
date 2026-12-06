@@ -2137,8 +2137,10 @@ pub struct AppSettings {
     /// that pane's. On: the inspector shows what the agent does and where.
     #[serde(default = "default_inspector_open_by_default")]
     pub inspector_open_by_default: bool,
-    /// Whether a chat or terminal inspector leads with what its agent is
-    /// doing and where.
+    /// Legacy preference retained for settings-file compatibility, and read
+    /// by nothing: an inspector no longer leads with an activity block that
+    /// it could hide. What its agent is doing shows on the pane's tab, its
+    /// Projects row and the inspector's collapsed rail.
     #[serde(default = "default_inspector_show_activity")]
     pub inspector_show_activity: bool,
     /// Whether a chat's inspector lists the pull requests and worktrees its

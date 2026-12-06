@@ -750,6 +750,48 @@ mod tests {
         assert_eq!(turn, None, "the hidden arc advanced anyway");
     }
 
+    /// A spinner left in view beneath a covering front, such as a running
+    /// agent's beneath an inspector over a narrow pane, keeps turning though
+    /// nothing beneath answers input.
+    #[test]
+    fn a_spinner_beneath_a_covering_layer_keeps_turning() {
+        use cosmic::iced::advanced::{Shell, clipboard, layout, mouse};
+        use cosmic::iced::{Event, Length, Point, Rectangle, Size, window};
+
+        animate_activity(true);
+        let mut element: Element<'_, ()> = crate::interaction::covering_layer(
+            activity_spinner(24.0, crate::design::accent_color),
+            cosmic::iced::widget::Space::new()
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+        );
+        let mut tree = cosmic::iced::advanced::widget::Tree::new(element.as_widget());
+        let renderer = headless_renderer();
+        let viewport = Rectangle::new(Point::ORIGIN, Size::new(400.0, 300.0));
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        let mut messages = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+        element.as_widget_mut().update(
+            &mut tree,
+            &Event::Window(window::Event::RedrawRequested(half_turn())),
+            cosmic::iced::advanced::Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut shell,
+            &viewport,
+        );
+        assert_eq!(
+            shell.animation_request(),
+            window::AnimationRequest::EveryFrame
+        );
+    }
+
     /// An unfocused window may still be in view, so its spinners keep moving,
     /// but slowly: one frame every background cadence, each advancing the arc
     /// by one background step. That holds whether a spinner was turning when

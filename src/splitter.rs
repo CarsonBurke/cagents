@@ -41,6 +41,8 @@ pub struct Splitter<'a, Message> {
     max: f32,
     edge: Edge,
     modal_open: bool,
+    /// Whether it draws its rule while nothing hovers, focuses or drags it.
+    rule_at_rest: bool,
     id: Id,
     label: &'a str,
     on_resize: Box<dyn Fn(f32) -> Message + 'a>,
@@ -68,11 +70,20 @@ impl<'a, Message: 'a> Splitter<'a, Message> {
             max,
             edge,
             modal_open,
+            rule_at_rest: true,
             id,
             label,
             on_resize: Box::new(on_resize),
             on_finish: Box::new(on_finish),
         }
+    }
+
+    /// Draws nothing at rest, for an edge the surfaces either side already
+    /// tell apart by their fills. Hovering, focusing or dragging it still
+    /// shows where it is.
+    pub fn quiet(mut self) -> Self {
+        self.rule_at_rest = false;
+        self
     }
 
     pub fn default_width(mut self, width: f32) -> Self {
@@ -423,8 +434,10 @@ impl<'view, Message: 'view> Widget<Message, Theme, Renderer> for Splitter<'view,
                 || (state.hover_shown && cursor.is_over(Self::hit_bounds(layout.bounds()))));
         let color: Color = if active || state.is_focused {
             crate::design::accent_color(theme)
-        } else {
+        } else if self.rule_at_rest {
             crate::design::rule(theme)
+        } else {
+            return;
         };
         if active {
             bounds.x -= 1.0;

@@ -1265,6 +1265,7 @@ pub fn layer<'a, Message: 'a>(
     Element::new(Layers {
         children: [base, front],
         front_exclusive: false,
+        base_shows: true,
     })
 }
 
@@ -1283,12 +1284,31 @@ pub fn exclusive_layer<'a, Message: 'a>(
             front.unwrap_or_else(|| cosmic::iced::widget::Space::new().into()),
         ],
         front_exclusive,
+        base_shows: !front_exclusive,
+    })
+}
+
+/// `front` over `base` as a modal over its region: `front` owns input,
+/// focus and accessibility as with [`exclusive_layer`], while `base` stays
+/// drawn beneath it, inert, so a front that covers only part of the region
+/// leaves what it is over in view rather than blanking it.
+pub fn covering_layer<'a, Message: 'a>(
+    base: Element<'a, Message>,
+    front: Element<'a, Message>,
+) -> Element<'a, Message> {
+    Element::new(Layers {
+        children: [base, front],
+        front_exclusive: true,
+        base_shows: true,
     })
 }
 
 struct Layers<'a, Message> {
     children: [Element<'a, Message>; 2],
     front_exclusive: bool,
+    /// Whether `draw` paints the base; an exclusive front without it
+    /// hides the base entirely.
+    base_shows: bool,
 }
 
 impl<Message> Widget<Message, Theme, Renderer> for Layers<'_, Message> {
@@ -1390,6 +1410,35 @@ impl<Message> Widget<Message, Theme, Renderer> for Layers<'_, Message> {
                 viewport,
             );
         }
+        if self.front_exclusive
+            && self.base_shows
+            && matches!(
+                event,
+                Event::Window(cosmic::iced::window::Event::RedrawRequested(_))
+            )
+        {
+            // A base drawn beneath the front keeps animating, such as an
+            // activity spinner, though it answers nothing: only the frames
+            // it asks for leave its scratch shell.
+            let mut ignored = Vec::new();
+            let mut scratch = Shell::new(&mut ignored);
+            self.children[0].as_widget_mut().update(
+                &mut tree.children[0],
+                event,
+                layout
+                    .children()
+                    .next()
+                    .expect("layer base")
+                    .with_virtual_offset(layout.virtual_offset()),
+                mouse::Cursor::Unavailable,
+                renderer,
+                clipboard,
+                &mut scratch,
+                viewport,
+            );
+            shell.request_redraw_at(scratch.redraw_request());
+            shell.request_animation(scratch.animation_request());
+        }
         let over = cursor.is_over(layout.bounds());
         let exclusive_viewport = layout.bounds().intersection(viewport).unwrap_or_default();
         if self.front_exclusive && !over {
@@ -1474,7 +1523,18 @@ impl<Message> Widget<Message, Theme, Renderer> for Layers<'_, Message> {
             .map(|child| child.with_virtual_offset(layout.virtual_offset()));
         let base = layouts.next().expect("base layer");
         let front = layouts.next().expect("front layer");
-        if !self.front_exclusive {
+        if self.front_exclusive && self.base_shows {
+            // Inert beneath the front: nothing in it shows a hover.
+            self.children[0].as_widget().draw(
+                &tree.children[0],
+                renderer,
+                theme,
+                style,
+                base,
+                mouse::Cursor::Unavailable,
+                viewport,
+            );
+        } else if !self.front_exclusive {
             let front_active = self.children[1].as_widget().mouse_interaction(
                 &tree.children[1],
                 front,
