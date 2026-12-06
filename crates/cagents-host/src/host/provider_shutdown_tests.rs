@@ -27,22 +27,19 @@ use uuid::Uuid;
 
 const TEST: &str =
     "host::provider_shutdown_tests::cleanup_refusal_is_reported_and_healthy_owners_still_stop";
+const SCRATCH: &str = "CAGENTS_PROVIDER_SHUTDOWN_TEST_SCRATCH";
 const ROOT: &str = "CAGENTS_PROVIDER_SHUTDOWN_TEST_ROOT";
 const INHERITED_SCOPE: &str = "CAGENTS_PROVIDER_SHUTDOWN_AUTHORITY_PRESENCE";
 const RETAINED_HELPER: &str = "CAGENTS_TEST_RETAINED_ACTOR_HELPER";
 
-/// Keep the ORIGINAL runtime on success and failure until the external strict
-/// command guardian settles the full family. Child exit alone is not that proof.
-struct EvidenceDirectory(Option<tempfile::TempDir>);
-impl Drop for EvidenceDirectory {
-    fn drop(&mut self) {
-        if let Some(directory) = self.0.take() {
-            let _retained = directory.keep();
-        }
-    }
-}
-
 fn private_runtime(test: &str, retained_actor: bool) -> Option<PathBuf> {
+    if crate::retained_fixture::run_isolated_with_scratch(
+        Path::new("/var/tmp"),
+        SCRATCH,
+        "cagents-shutdown-",
+    ) {
+        return None;
+    }
     if let Some(root) = std::env::var_os(ROOT) {
         let expected = match std::env::var(INHERITED_SCOPE).as_deref() {
             Ok("present") => true,
@@ -58,9 +55,9 @@ fn private_runtime(test: &str, retained_actor: bool) -> Option<PathBuf> {
         return Some(PathBuf::from(root).canonicalize().unwrap());
     }
     use crate::process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor};
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path().canonicalize().unwrap();
-    let _evidence = EvidenceDirectory(Some(directory));
+    let scratch = std::env::var_os(SCRATCH)
+        .expect("provider shutdown fixture needs its supervisor's scratch directory");
+    let root = PathBuf::from(scratch).canonicalize().unwrap();
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
     for name in ["home", "run", "data", "config", "cache", "tmp"] {
         fs::create_dir(root.join(name)).unwrap();
@@ -697,9 +694,6 @@ fn cleanup_refusal_is_reported_and_healthy_owners_still_stop() {
     ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
 )]
 fn ordinary_shutdown_commits_final_outcomes_and_retires_completed_retained_actor() {
-    if crate::retained_fixture::run_isolated() {
-        return;
-    }
     ordinary_retained_shutdown(
         "host::provider_shutdown_tests::ordinary_shutdown_commits_final_outcomes_and_retires_completed_retained_actor",
         FinalCommit::Healthy,
@@ -712,9 +706,6 @@ fn ordinary_shutdown_commits_final_outcomes_and_retires_completed_retained_actor
     ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
 )]
 fn ordinary_shutdown_retains_uncommitted_actor_and_still_closes_healthy_owners() {
-    if crate::retained_fixture::run_isolated() {
-        return;
-    }
     ordinary_retained_shutdown(
         "host::provider_shutdown_tests::ordinary_shutdown_retains_uncommitted_actor_and_still_closes_healthy_owners",
         FinalCommit::RetriedInPlace,
@@ -731,9 +722,6 @@ fn ordinary_shutdown_retains_uncommitted_actor_and_still_closes_healthy_owners()
     ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
 )]
 fn next_daemon_finishes_an_exit_interrupted_between_close_and_retirement() {
-    if crate::retained_fixture::run_isolated() {
-        return;
-    }
     ordinary_retained_shutdown(
         "host::provider_shutdown_tests::next_daemon_finishes_an_exit_interrupted_between_close_and_retirement",
         FinalCommit::LeftToNextDaemon,

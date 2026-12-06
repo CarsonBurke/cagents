@@ -23,3 +23,34 @@ pub fn run_isolated_with_worker_environment(
         command.env_clear().envs(environment);
     })
 }
+
+/// Let the supervisor own the worker's scratch directory. Keep it if the
+/// test fails or if the supervisor cannot prove the family has been reaped.
+#[cfg(all(feature = "host", target_os = "linux"))]
+pub fn run_isolated_with_scratch(parent: &std::path::Path, variable: &str, prefix: &str) -> bool {
+    let mut scratch = None;
+    let isolated = supervisor::run_isolated_with_worker(supervisor::DEFAULT_TIMEOUT, |command| {
+        let directory = tempfile::Builder::new()
+            .prefix(prefix)
+            .tempdir_in(parent)
+            .expect("create private fixture scratch directory")
+            .keep();
+        eprintln!(
+            "retained fixture scratch directory: {}",
+            directory.display()
+        );
+        command.env(variable, &directory);
+        scratch = Some(directory);
+    });
+    if let Some(directory) = scratch {
+        // Only the supervisor configured the worker. A successful return
+        // here follows both the worker's pass and Family::finish's cleanup.
+        std::fs::remove_dir_all(&directory).unwrap_or_else(|error| {
+            panic!(
+                "could not remove settled fixture {}: {error}",
+                directory.display()
+            )
+        });
+    }
+    isolated
+}
