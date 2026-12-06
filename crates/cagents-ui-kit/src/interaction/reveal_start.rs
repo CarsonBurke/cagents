@@ -3,8 +3,8 @@
 use cosmic::iced::advanced::widget::{Id, Operation, operation};
 use cosmic::iced::{Rectangle, Task, Vector};
 
-/// Scrolls the innermost scrollable around each widget with `target`'s ID
-/// so that widget's top edge shows, only when it is above or below the
+/// Scrolls the innermost vertically scrolling scrollable around each widget
+/// with `target`'s ID so that widget's top edge shows, only when it is above or below the
 /// view; a start already in view keeps the reader's place. For a region
 /// whose content changes wholesale, such as a list turning to its next
 /// page, whose rows would otherwise open at the old offset.
@@ -16,13 +16,14 @@ pub fn reveal_start<Message: Send + 'static>(target: Id) -> Task<Message> {
     cosmic::iced::advanced::widget::operate(Find {
         target,
         scrollables: Vec::new(),
-        targets: Vec::new(),
+        ancestors: Vec::new(),
+        opened: false,
+        offsets: Vec::new(),
     })
 }
 
 /// A scrollable seen on the way down: its ID, its viewport, its content
 /// and how far it is scrolled.
-#[derive(Clone)]
 struct Seen {
     id: Option<Id>,
     bounds: Rectangle,
@@ -33,39 +34,38 @@ struct Seen {
 struct Find {
     target: Id,
     scrollables: Vec<Seen>,
-    /// Each target's bounds, with how many scrollables had been seen when
-    /// it was: its ancestors are among those, as a scrollable is visited
-    /// before what it holds.
-    targets: Vec<(Rectangle, usize)>,
+    /// The scrollables the walk is inside, outermost first, by index into
+    /// `scrollables`.
+    ancestors: Vec<usize>,
+    /// Whether the last widget reported was a scrollable, whose `traverse`
+    /// comes next: a scrollable reports itself, then walks what it holds.
+    opened: bool,
+    /// The offset to scroll each scrollable to, by ID.
+    offsets: Vec<(Id, f32)>,
 }
 
 impl Find {
-    /// The offset to scroll each scrollable to, by ID: for each target,
-    /// the innermost scrollable whose content holds its start, if that
-    /// start is out of its view. The innermost is the last one visited
-    /// before the target whose content holds it, not the smallest: a pane
-    /// strip's horizontal scrollable is shorter than a long card's.
-    fn offsets(&self) -> Vec<(Id, f32)> {
-        let mut offsets: Vec<(Id, f32)> = Vec::new();
-        for (target, seen_before) in &self.targets {
-            let Some(holder) = self.scrollables[..*seen_before].iter().rev().find(|seen| {
-                seen.content.y <= target.y
-                    && target.y < seen.content.y + seen.content.height.max(1.0)
-                    && seen.content.x <= target.x
-                    && target.x < seen.content.x + seen.content.width.max(1.0)
-            }) else {
-                continue;
-            };
-            let Some(id) = holder.id.clone() else {
-                continue;
-            };
-            if let Some(offset) = start_offset(holder, *target)
-                && !offsets.iter().any(|(seen, _)| *seen == id)
-            {
-                offsets.push((id, offset));
-            }
+    /// Scrolls the innermost scrollable around `target` that can scroll
+    /// vertically, if `target`'s start is out of its view. A pane strip
+    /// around a card scrolls only sideways, so it is passed over.
+    fn reveal(&mut self, target: Rectangle) {
+        let Some(holder) = self
+            .ancestors
+            .iter()
+            .rev()
+            .map(|index| &self.scrollables[*index])
+            .find(|seen| seen.content.height > seen.bounds.height)
+        else {
+            return;
+        };
+        let Some(id) = holder.id.clone() else {
+            return;
+        };
+        if let Some(offset) = start_offset(holder, target)
+            && !self.offsets.iter().any(|(seen, _)| *seen == id)
+        {
+            self.offsets.push((id, offset));
         }
-        offsets
     }
 }
 
@@ -79,12 +79,20 @@ fn start_offset(seen: &Seen, target: Rectangle) -> Option<f32> {
 
 impl<T: 'static> Operation<T> for Find {
     fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<T>)) {
+        let opened = std::mem::take(&mut self.opened);
+        if opened {
+            self.ancestors.push(self.scrollables.len() - 1);
+        }
         operate(self);
+        if opened {
+            self.ancestors.pop();
+        }
     }
 
     fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
+        self.opened = false;
         if id == Some(&self.target) {
-            self.targets.push((bounds, self.scrollables.len()));
+            self.reveal(bounds);
         }
     }
 
@@ -102,14 +110,16 @@ impl<T: 'static> Operation<T> for Find {
             content,
             translation,
         });
+        self.opened = true;
     }
 
     fn finish(&self) -> operation::Outcome<T> {
-        let offsets = self.offsets();
-        if offsets.is_empty() {
+        if self.offsets.is_empty() {
             operation::Outcome::None
         } else {
-            operation::Outcome::Chain(Box::new(ScrollTo { offsets }))
+            operation::Outcome::Chain(Box::new(ScrollTo {
+                offsets: self.offsets.clone(),
+            }))
         }
     }
 }
@@ -154,18 +164,25 @@ mod tests {
     }
 
     /// A pane strip, scrolling sideways, holding a card whose sections
-    /// scroll as one: 10 rows, then the target region of 30 rows. The
-    /// strip is shorter than the card's content, so the card is the
-    /// innermost scrollable but not the smallest.
+    /// scroll as one: a capped list of notices, 10 rows, then the target
+    /// region of 30 rows. The strip is shorter than the card's content,
+    /// and the notices' content runs on past their viewport over the
+    /// region's start; only the card holds the region.
     fn view() -> Element<'static, ()> {
         let row = |index: usize| -> Element<'static, ()> {
             widget::text(format!("Row {index}")).height(30).into()
         };
+        let notices = widget::scrollable(widget::column::with_children(
+            (0..20).map(row).collect::<Vec<_>>(),
+        ))
+        .id(id("notices"))
+        .height(60);
         let region = widget::container(widget::column::with_children(
             (10..40).map(row).collect::<Vec<_>>(),
         ))
         .id(id("region"));
-        let mut rows: Vec<Element<'static, ()>> = (0..10).map(row).collect();
+        let mut rows: Vec<Element<'static, ()>> = vec![notices.into()];
+        rows.extend((0..10).map(row));
         rows.push(region.into());
         let card = widget::scrollable(widget::column::with_children(rows))
             .id(id("card"))
@@ -231,8 +248,8 @@ mod tests {
             )));
         }
 
-        /// The card's offset and the strip's.
-        fn offsets(&mut self) -> (f32, f32) {
+        /// The card's offset, the strip's and the notices'.
+        fn offsets(&mut self) -> (f32, f32, f32) {
             struct Offsets(Vec<(Id, f32)>);
             impl Operation<()> for Offsets {
                 fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) {
@@ -266,25 +283,27 @@ mod tests {
                     .map(|(_, y)| *y)
                     .expect("a scrollable")
             };
-            (of("card"), of("strip"))
+            (of("card"), of("strip"), of("notices"))
         }
 
         fn reveal(&mut self) {
             self.run(Box::new(Find {
                 target: id("region"),
                 scrollables: Vec::new(),
-                targets: Vec::new(),
+                ancestors: Vec::new(),
+                opened: false,
+                offsets: Vec::new(),
             }));
         }
     }
 
     #[test]
-    fn the_card_not_the_strip_scrolls_back_to_a_region_scrolled_past() {
+    fn the_card_not_the_strip_or_the_notices_scrolls_back_to_a_region_scrolled_past() {
         let mut harness = Harness::new();
         harness.scroll_card_to(800.0);
         assert_eq!(harness.offsets().0, 800.0);
         harness.reveal();
-        assert_eq!(harness.offsets(), (300.0, 0.0));
+        assert_eq!(harness.offsets(), (360.0, 0.0, 0.0));
     }
 
     #[test]
@@ -292,7 +311,7 @@ mod tests {
         let mut harness = Harness::new();
         harness.scroll_card_to(250.0);
         harness.reveal();
-        assert_eq!(harness.offsets().0, 250.0);
+        assert_eq!(harness.offsets(), (250.0, 0.0, 0.0));
     }
 
     fn seen(top: f32) -> Seen {

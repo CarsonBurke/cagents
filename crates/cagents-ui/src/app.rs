@@ -14528,9 +14528,6 @@ impl Cagents {
             .is_some_and(|source| source.key == *key)
     }
 
-    /// Returns the editor panel's files list to its top. The inspector
-    /// card scrolls its files with its other sections, so a new filter or
-    /// page there keeps the filter field and pager where the reader is.
     /// A new page or filter of `key`'s files opens at its start: the
     /// Projects panel's list scrolls back to its top, and an inspector's
     /// card, which scrolls its sections as one, brings the Files view's

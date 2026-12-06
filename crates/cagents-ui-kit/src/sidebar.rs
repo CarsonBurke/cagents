@@ -7339,7 +7339,7 @@ pub fn files_scroll_id(key: &ActiveWorktreeKey) -> Id {
 }
 
 /// The Files view at its natural height in the inspector's card, from its
-/// filter down to its pager, which the card scrolls as a whole.
+/// filter down to its last row, which the card scrolls as a whole.
 pub fn files_block_id(key: &ActiveWorktreeKey) -> Id {
     entity_id("panel.files.block", key.worktree_id)
 }
@@ -11847,13 +11847,14 @@ pub struct InspectorPanel<'a> {
     pub controls: Vec<Element<'a, SidebarAction>>,
     /// Notices, then for Git the Uncommitted / Branch / History pills and the
     /// view's rows (and the publish form when open); for Files the filter,
-    /// the file rows and their pager. Arrow keys move between its rows; a
+    /// the file rows. Arrow keys move between its rows; a
     /// row moved to is revealed only by a scrollable inside the
     /// [`keyboard_list`](crate::interaction::keyboard_list) that moves it,
     /// so the card wraps its own scrollable in one too.
     pub body: Element<'a, SidebarAction>,
     /// The commit box, only while the Uncommitted view has something to
-    /// commit. The card pins it at its bottom edge.
+    /// commit, or the Files pager, only while there is more than one page.
+    /// The card pins it at its bottom edge.
     pub footer: Option<Element<'a, SidebarAction>>,
 }
 
@@ -11915,6 +11916,7 @@ fn inspector_panel<'a>(
     // room only when they say something. Each child stays in its slot, so
     // the rows' state survives a notice coming and going.
     let notices = parts.notices;
+    let mut footer = parts.footer;
     let mut body = widget::column::with_capacity(3).push(slot(parts.has_notices.then(|| {
         widget::container(notices)
             .padding([0.0, 0.0, space::XS, 0.0])
@@ -11928,11 +11930,17 @@ fn inspector_panel<'a>(
     }
     body = match parts.content {
         PanelContent::None => body,
-        PanelContent::Files(files) => body.push(
-            widget::container(files.natural())
-                .id(files_block_id(&source.key))
-                .width(Length::Fill),
-        ),
+        // The pager stays put below the rows the card scrolls, so turning
+        // a page leaves Previous and Next under the pointer while the new
+        // page opens at its start.
+        PanelContent::Files(mut files) => {
+            footer = files.pager.take();
+            body.push(
+                widget::container(files.natural())
+                    .id(files_block_id(&source.key))
+                    .width(Length::Fill),
+            )
+        }
         PanelContent::Git(content) => body.push(content),
     };
     InspectorPanel {
@@ -11940,7 +11948,7 @@ fn inspector_panel<'a>(
         busy: header.activity,
         controls: header.controls,
         body: crate::interaction::keyboard_list(body.width(Length::Fill), !modal_open),
-        footer: parts.footer,
+        footer,
     }
 }
 
@@ -12385,7 +12393,7 @@ fn files_section_parts<'a>(
         notice: notice.map(|notice| design::caption(notice).into()),
         list: list.into(),
         pager: if flat {
-            cosmic::iced::widget::Space::new().height(0).into()
+            None
         } else {
             file_pager(state, key, hidden, modal_open)
         },
@@ -12402,7 +12410,8 @@ struct FilesParts<'a> {
     notice: Option<Element<'a, SidebarAction>>,
     /// The rows, then what a flat filter left out.
     list: Element<'a, SidebarAction>,
-    pager: Element<'a, SidebarAction>,
+    /// Previous and Next, while the rows run to more than one page.
+    pager: Option<Element<'a, SidebarAction>>,
 }
 
 impl<'a> FilesParts<'a> {
@@ -12432,13 +12441,19 @@ impl<'a> FilesParts<'a> {
                 .height(Length::Fill),
                 design::base,
             ),
-            self.pager,
+            slot(self.pager.map(|pager| {
+                widget::container(pager)
+                    .padding(space::XS)
+                    .width(Length::Fill)
+                    .into()
+            })),
         ])
         .height(Length::Fill)
         .into()
     }
 
-    /// At its natural height, with no scrollable of its own. What is
+    /// At its natural height, with no scrollable of its own, and without
+    /// the pager, which the card pins below what it scrolls. What is
     /// absent leaves no gap; each part keeps its slot, so the rows' state
     /// survives the filter opening.
     fn natural(self) -> Element<'a, SidebarAction> {
@@ -12452,7 +12467,6 @@ impl<'a> FilesParts<'a> {
             slot(self.filter.map(spaced)),
             slot(self.notice.map(spaced)),
             self.list,
-            self.pager,
         ])
         .width(Length::Fill)
         .into()
@@ -12487,14 +12501,16 @@ fn flat_file_label<'a>(path: &'a RepoPath, faint: bool) -> Element<'a, SidebarAc
     }
 }
 
+/// Previous and Next through `total` file rows, if they run to more than
+/// one page.
 fn file_pager<'a>(
     state: &SidebarState,
     key: &ActiveWorktreeKey,
     total: usize,
     disabled: bool,
-) -> Element<'a, SidebarAction> {
+) -> Option<Element<'a, SidebarAction>> {
     if total <= MAX_VISIBLE_FILE_ROWS {
-        return cosmic::iced::widget::Space::new().height(0).into();
+        return None;
     }
     let last = total.saturating_sub(1) / MAX_VISIBLE_FILE_ROWS;
     let page = state.files_page.min(last);
@@ -12507,29 +12523,30 @@ fn file_pager<'a>(
             disabled,
         )
     };
-    widget::column::with_children(vec![
-        design::caption(format!(
-            "{}–{} of {total}",
-            page * MAX_VISIBLE_FILE_ROWS + 1,
-            ((page + 1) * MAX_VISIBLE_FILE_ROWS).min(total)
-        ))
-        .into(),
-        widget::row::with_children(vec![
-            crate::ui_controls::button::secondary("Previous")
-                .width(Length::Fill)
-                .on_press_maybe((page > 0).then(|| action(page - 1)).flatten())
-                .into(),
-            crate::ui_controls::button::secondary("Next")
-                .width(Length::Fill)
-                .on_press_maybe((page < last).then(|| action(page + 1)).flatten())
-                .into(),
+    Some(
+        widget::column::with_children(vec![
+            design::caption(format!(
+                "{}–{} of {total}",
+                page * MAX_VISIBLE_FILE_ROWS + 1,
+                ((page + 1) * MAX_VISIBLE_FILE_ROWS).min(total)
+            ))
+            .into(),
+            widget::row::with_children(vec![
+                crate::ui_controls::button::secondary("Previous")
+                    .width(Length::Fill)
+                    .on_press_maybe((page > 0).then(|| action(page - 1)).flatten())
+                    .into(),
+                crate::ui_controls::button::secondary("Next")
+                    .width(Length::Fill)
+                    .on_press_maybe((page < last).then(|| action(page + 1)).flatten())
+                    .into(),
+            ])
+            .spacing(space::XS)
+            .into(),
         ])
         .spacing(space::XS)
         .into(),
-    ])
-    .spacing(space::XS)
-    .padding(space::XS)
-    .into()
+    )
 }
 
 /// One bounded page of browsable file rows and the total visible row count.
