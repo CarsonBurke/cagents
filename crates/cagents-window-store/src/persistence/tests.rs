@@ -991,6 +991,67 @@ fn canonical_terminal_restoration_cannot_take_an_unconfirmed_owner() {
     assert_eq!(owner, alias.to_string());
 }
 
+#[test]
+fn canonical_terminal_restoration_preserves_a_stored_paired_chat() {
+    let directory = tempdir().unwrap();
+    let store =
+        StateStore::open(directory.path().join("state.sqlite3"), boot("chat-boot")).unwrap();
+    let (mut state, chat) = agent_workspace(crate::agent::Provider::Codex);
+    let alias = state.cards[0].id;
+    let mut lane = SaveLane::default();
+    lane.save(&store, &state).unwrap();
+    state.cards[0].kind = CardKind::Chat(chat.clone());
+    lane.save(&store, &state).unwrap();
+
+    // The observer saw the terminal again and its pane retire, while the
+    // last checkpoint still holds the paired chat and its terminal recipe.
+    state.cards[0].kind = CardKind::Terminal(*chat.terminal.clone().unwrap());
+    let mut canonical = state.cards[0].clone();
+    canonical.id = CardId::new();
+    state.cards[0].existence = Existence::Closed {
+        tombstone: Tombstone {
+            operation_id: None,
+            closed_at_unix_ms: 1,
+            reason: Some("pane closed in another client".into()),
+        },
+    };
+    state.cards.push(canonical.clone());
+    state.focused = Some(canonical.id);
+    let base = SnapshotBase {
+        workspace: lane.workspace,
+        cards: &lane.cards,
+    };
+    let refusal = store
+        .save_workspace_with_terminal_panes(
+            &state,
+            base,
+            &[],
+            &[TerminalPaneRestoration {
+                canonical: canonical.id,
+                terminal: chat.id,
+            }],
+        )
+        .unwrap_err();
+    assert!(matches!(refusal, StoreError::Card { card, .. } if card == canonical.id));
+    let refusal = store
+        .save_workspace_with_terminal_adoptions(
+            &state,
+            base,
+            &[TerminalPaneAdoption {
+                alias,
+                canonical: canonical.id,
+                terminal: chat.id,
+            }],
+        )
+        .unwrap_err();
+    assert!(matches!(refusal, StoreError::InvalidState(_)));
+    let original = store.load_card(alias, None).unwrap().unwrap();
+    assert!(original.existence.is_open());
+    assert_eq!(original.generation, lane.cards[&alias]);
+    assert_eq!(original.kind, CardKind::Chat(chat));
+    assert!(store.load_card(canonical.id, None).unwrap().is_none());
+}
+
 /// A terminal ownership transfer commits with its own two panes or not at
 /// all, but another pane storage refuses is set aside as in any snapshot.
 /// Refusing the window for it left every other pane unsaved, and every

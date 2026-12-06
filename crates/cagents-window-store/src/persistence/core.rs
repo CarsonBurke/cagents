@@ -534,7 +534,7 @@ fn select_terminal_adoption(
     let owner: Option<(String, String, String)> = connection
         .query_row(
             "SELECT c.card_id,c.workspace_id,c.existence_json FROM terminal_recipes t
-             JOIN cards c ON c.card_id=t.card_id WHERE t.terminal_id=?1",
+             JOIN cards c ON c.card_id=t.card_id WHERE t.terminal_id=?1 AND c.kind_tag='terminal'",
             [terminal.to_string()],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
@@ -1381,14 +1381,14 @@ impl StateStore {
             if owner.as_deref() == Some(&adoption.canonical.to_string()) {
                 continue;
             }
-            let row: Option<(String, u64)> = transaction
+            let row: Option<(String, u64, String)> = transaction
                 .query_row(
-                    "SELECT workspace_id,generation FROM cards WHERE card_id=?1",
+                    "SELECT workspace_id,generation,kind_tag FROM cards WHERE card_id=?1",
                     [adoption.alias.to_string()],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()?;
-            let Some((workspace, generation)) = row else {
+            let Some((workspace, generation, kind)) = row else {
                 if owner.is_some() {
                     return Err(invalid_state!("terminal is owned by an unrelated pane"));
                 }
@@ -1402,6 +1402,11 @@ impl StateStore {
             {
                 return Err(invalid_state!(
                     "pane adoption cannot take another pane's resource"
+                ));
+            }
+            if kind != PersistedCardKind::Terminal.as_str() {
+                return Err(invalid_state!(
+                    "pane adoption requires the saved alias to hold a terminal"
                 ));
             }
             let expected = base.cards.get(&adoption.alias).copied().unwrap_or(0);
