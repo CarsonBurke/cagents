@@ -1153,8 +1153,8 @@ where
     R: text::Renderer<Font = cosmic::iced::Font, Editor = NativeEditor>,
 {
     fn finish_layout(&mut self, highlighter: &mut impl Highlighter) {
-        // Native edits overwrite their changed-line marker. A queued small
-        // edit must not hide the full invalidation of a rebuilt document.
+        // A new buffer needs a fresh highlighter pass, including when its
+        // viewport was prepared using PlainText in place of this highlighter.
         if std::mem::take(&mut self.reset_highlighter) {
             highlighter.change_line(0);
         }
@@ -4150,27 +4150,66 @@ mod tests {
         }
     }
 
+    struct ChangedLine(Option<usize>);
+    impl Highlighter for ChangedLine {
+        type Settings = ();
+        type Highlight = ();
+        type Iterator<'a> = std::iter::Empty<(ops::Range<usize>, ())>;
+        fn new(_: &()) -> Self {
+            Self(None)
+        }
+        fn update(&mut self, _: &()) {}
+        fn change_line(&mut self, line: usize) {
+            self.0 = Some(line);
+        }
+        fn highlight_line(&mut self, _: &str) -> Self::Iterator<'_> {
+            std::iter::empty()
+        }
+        fn current_line(&self) -> usize {
+            self.0.unwrap_or(usize::MAX)
+        }
+    }
+
+    #[test]
+    fn queued_native_edits_invalidate_highlighting_from_the_earliest_line() {
+        let mut content: Content = Content::with_text(&"token\n".repeat(600));
+        let mut highlighter = ChangedLine::new(&());
+        let update = |content: &mut Content, highlighter: &mut ChangedLine| {
+            let internal = content.0.get_mut();
+            internal.editor.update(
+                Size::new(800.0, 240.0),
+                cosmic::iced::Font::MONOSPACE,
+                Pixels(16.0),
+                LineHeight::Absolute(Pixels(20.0)),
+                Wrapping::Word,
+                highlighter,
+            );
+            internal.finish_layout(highlighter);
+        };
+        update(&mut content, &mut highlighter);
+        assert_eq!(highlighter.0.take(), Some(0));
+
+        content.set_cursor(Cursor {
+            position: Position {
+                line: 100,
+                column: 0,
+            },
+            selection: None,
+        });
+        content.perform(Action::Edit(Edit::Paste(Arc::new(
+            "inserted\n".repeat(200),
+        ))));
+        assert_eq!(content.cursor().position.line, 300);
+        content.perform(Action::Edit(Edit::Insert('x')));
+
+        update(&mut content, &mut highlighter);
+        assert_eq!(highlighter.0.take(), Some(100));
+        update(&mut content, &mut highlighter);
+        assert_eq!(highlighter.0, None);
+    }
+
     #[test]
     fn construction_notifies_the_first_highlighter_from_line_zero() {
-        struct ChangedLine(Option<usize>);
-        impl Highlighter for ChangedLine {
-            type Settings = ();
-            type Highlight = ();
-            type Iterator<'a> = std::iter::Empty<(ops::Range<usize>, ())>;
-            fn new(_: &()) -> Self {
-                Self(None)
-            }
-            fn update(&mut self, _: &()) {}
-            fn change_line(&mut self, line: usize) {
-                self.0 = Some(line);
-            }
-            fn highlight_line(&mut self, _: &str) -> Self::Iterator<'_> {
-                std::iter::empty()
-            }
-            fn current_line(&self) -> usize {
-                self.0.unwrap_or(usize::MAX)
-            }
-        }
         let mut content: Content = Content::with_text(&"token\n".repeat(300));
         let mut highlighter = ChangedLine::new(&());
         // Match the constructor's font and metrics, so those transitions do
