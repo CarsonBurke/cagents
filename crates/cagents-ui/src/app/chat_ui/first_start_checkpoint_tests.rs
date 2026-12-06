@@ -377,7 +377,7 @@ fn cancelling_a_shared_first_send_waits_for_its_own_retirement() {
         view.revision += 1;
         view.panes[0].kind = CardKind::Chat(admitted.clone());
         drop(app.reconcile_shared_views());
-        while requests.try_recv().is_some() {}
+        while requests.try_recv().is_ok() {}
 
         let composer = runtime(&app, card).target;
         drop(app.handle_chat_ui(Action::CancelQueued(composer)));
@@ -395,7 +395,7 @@ fn cancelling_a_shared_first_send_waits_for_its_own_retirement() {
             app.card_state(card).unwrap().kind,
             CardKind::Chat(admitted.clone())
         );
-        assert!(requests.try_recv().is_none());
+        assert!(requests.try_recv().is_err());
         if !received_handle {
             drop(app.handle_chat_ui(Action::Ready(
                 start_target,
@@ -409,7 +409,7 @@ fn cancelling_a_shared_first_send_waits_for_its_own_retirement() {
         let stale = app.chat_ui.next_target(card);
         drop(app.handle_chat_ui(Action::Retired(stale, Ok(()))));
         assert!(app.chat_start_pending(card));
-        assert!(requests.try_recv().is_none());
+        assert!(requests.try_recv().is_err());
         drop(app.handle_chat_ui(Action::Retired(retirement, Ok(()))));
         assert!(!app.chat_start_pending(card));
         assert_eq!(
@@ -417,7 +417,7 @@ fn cancelling_a_shared_first_send_waits_for_its_own_retirement() {
             CardKind::Chat(draft.clone())
         );
         if received_handle {
-            assert!(matches!(requests.try_recv(), Some(ModelEdit::ChangeView {
+            assert!(matches!(requests.try_recv(), Ok(ModelEdit::ChangeView {
                 change: Change::Update { before, pane }, ..
             }) if before.kind == CardKind::Chat(admitted) && pane.kind == CardKind::Chat(draft)));
         }
