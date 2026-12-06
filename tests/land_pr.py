@@ -351,11 +351,18 @@ class LandTests(unittest.TestCase):
         self.assertEqual(self.run_land(), 0, self.output)
 
     def test_renaming_a_new_block_beside_a_moved_main_replacement_can_land(self):
+        self.check_moved_replacement(split_move=True)
+
+    def test_a_combined_move_and_rewrite_does_not_match_a_different_block(self):
+        self.check_moved_replacement(split_move=False)
+
+    def check_moved_replacement(self, *, split_move):
         before = self.lines({2: "staging a\nstaging b\nretired a\nretired b\n"})
         first = self.lines({2: "prod a\nprod b\nretired a\nretired b\n", 11: "retained\n"})
         moved = self.lines({2: "preview a\npreview b\nprod a\nprod b\n", 11: "retained\n"})
         renamed = moved.replace("prod ", "production ")
-        self.squash_stale("long.txt", before, first, renamed.replace("preview", "staging"), later=(moved, renamed))
+        later = (moved, renamed) if split_move else (renamed,)
+        self.squash_stale("long.txt", before, first, renamed.replace("preview", "staging"), later=later)
         self.assertEqual(self.run_land(), 0, self.output)
 
     def squash_stale(self, path, before, after, branch, *, later=()):

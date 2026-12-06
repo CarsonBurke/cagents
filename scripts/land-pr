@@ -454,7 +454,8 @@ def intervening_edits(root, path, history, blob, base_blob, cache):
             return None
         if commit not in cache:
             patch = file_patch(root, path, f"{commit}^", commit, 0)
-            cache[commit] = [(old, new) for old, new, _ in diff_edits(patch)]
+            cache[commit] = [(old, new, replacement_offsets(old, new, body))
+                             for old, new, body in diff_edits(patch)]
         patches.append(cache[commit])
         blob = changes[0][3]
     return patches if blob == base_blob else None
@@ -471,13 +472,38 @@ def line_at_base(line, patches):
 
 def line_after_edit(line, changes):
     offset = 0
-    for old, new in changes:
+    for old, new, replacements in changes:
         if line < old.start:
             break
         if line in old:
-            return new.start + line - old.start if len(old) == len(new) else None
+            position = line - old.start
+            return new.start + position if position in replacements else None
         offset = new.stop - old.stop
     return line + offset
+
+
+def replacement_offsets(old, new, body):
+    if len(old) != len(new):
+        return set()
+    if len(old) == 1:
+        return {0}
+    # Equal lengths alone can hide a move and rewrite done in one commit.
+    # Require words unique to the same line in both versions of the edit.
+    before = unique_word_positions(line[1:] for line in body if line.startswith(b"-"))
+    after = unique_word_positions(line[1:] for line in body if line.startswith(b"+"))
+    targets = collections.defaultdict(set)
+    for word, position in before.items():
+        if position is not None and after.get(word) is not None:
+            targets[position].add(after[word])
+    return {position for position, matches in targets.items() if matches == {position}}
+
+
+def unique_word_positions(lines):
+    positions = {}
+    for number, line in enumerate(lines):
+        for word in set(re.findall(rb"\w+", line)):
+            positions[word] = number if word not in positions else None
+    return positions
 
 
 def touched_lines(hunk, old, new):
