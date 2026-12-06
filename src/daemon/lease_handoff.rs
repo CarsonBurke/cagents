@@ -182,17 +182,12 @@ impl LeaseHandoff {
         Ok(Some(Self { lock }))
     }
 
-    /// Reserve a stopped runtime for recovery without waiting on an unknown
-    /// owner. A failed handoff must never turn recovery into another blocker.
+    /// Reserve a stopped runtime for recovery. An exclusive owner is
+    /// reported immediately, and a shared status probe gets a short retry.
     pub(crate) fn try_acquire(paths: &RuntimePaths) -> Result<Option<Self>, PlatformError> {
         let lock = open_lock(paths)?;
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            let error = io::Error::last_os_error();
-            return if error.kind() == io::ErrorKind::WouldBlock {
-                Ok(None)
-            } else {
-                Err(error.into())
-            };
+        if !super::try_reserve_inventory_lease(&lock, std::thread::sleep)? {
+            return Ok(None);
         }
         validate_inode(&lock, paths)?;
         Ok(Some(Self { lock }))
