@@ -758,6 +758,55 @@ fn a_late_retained_restore_settles_the_previously_waiting_pane() {
 }
 
 #[test]
+fn a_changed_pane_inventory_at_the_deadline_keeps_the_confirmed_restore() {
+    for settled in [1, 2] {
+        let (mut app, cards) = waiting(2);
+        if settled == 1 {
+            app.shared_views.attached.insert(cards[1]);
+            app.startup_gate.inspected = Some(Instant::now());
+            drop(app.verify_startup_gate());
+        }
+        drop(deliver(
+            &mut app,
+            Ok(StartupState::Restoring { awaiting: 2 }),
+        ));
+        end_terminals(&mut app, &cards[..settled]);
+        elapse(&mut app, launcher_budget(2));
+        drop(app.verify_startup_gate());
+        assert!(app.startup_gate.reported);
+        assert!(!app.startup_gate.saving);
+        assert!(app.startup_gate.daemon.is_none());
+        if settled == 1 {
+            assert_eq!(
+                app.startup_terminal_tab_status(cards[1]),
+                Some(Some(("Waiting for the shared workspace", true)))
+            );
+        } else {
+            assert!(
+                reported(&app)
+                    .unwrap()
+                    .contains("still restoring 2 saved sessions")
+            );
+        }
+        let retained = inspect_late(
+            &app,
+            fixture_proof(),
+            StartupState::Retained {
+                detail: DETAIL.into(),
+            },
+        );
+        drop(app.late_restore_inspected(retained));
+        assert!(app.startup_gate.retained);
+        if settled == 1 {
+            assert_eq!(
+                app.startup_terminal_tab_status(cards[1]),
+                Some(Some(("Reconnect unavailable", false)))
+            );
+        }
+    }
+}
+
+#[test]
 fn ready_or_a_different_daemon_retires_the_late_inspection_without_a_retained_notice() {
     let mut replacement = fixture_proof();
     replacement.host_incarnation = "replacement".into();

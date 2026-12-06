@@ -53,6 +53,9 @@ pub(super) struct State {
     /// What this window last reported, so a failed update's notice that only
     /// repeats it is not shown twice.
     reported_notice: Option<String>,
+    /// The last accepted restore state for the daemon, independent of which
+    /// panes still need verification in the launch report.
+    restoring: Option<RestoreProgress>,
     /// A daemon still restoring when the launcher received its report.
     late_restore: Option<LateRestore>,
     /// A durable current window proof awaiting the coordinator's completion.
@@ -112,6 +115,11 @@ struct LateRestore {
     last_answer: Instant,
 }
 
+struct RestoreProgress {
+    owner: LateRestore,
+    awaiting: u64,
+}
+
 #[derive(Clone, Debug)]
 pub struct LateInspection {
     restore: LateRestore,
@@ -168,6 +176,7 @@ impl State {
     fn retire_inspections(&mut self) {
         self.inspecting = None;
         self.daemon = None;
+        self.restoring = None;
         self.pending = None;
         self.settled = None;
         self.asked = None;
@@ -900,18 +909,19 @@ impl Cagents {
             gate.progressed = Some(now);
         }
         let gate = &self.startup_gate;
+        // All panes may have settled since the daemon's last answer. Its
+        // known restore still holds verification until it answers Ready.
+        if let Some(progress) = self.current_restore() {
+            return if self.startup_budget_spent(now) {
+                Settled::Report(restoring_reason(progress.awaiting))
+            } else {
+                Settled::Wait
+            };
+        }
         match gate.daemon.as_ref().map(|observed| &observed.daemon.state) {
             Some(StartupState::Ready) => Settled::Save,
-            // Its restore can still end Retained; the inventory cap bounds it.
-            Some(StartupState::Restoring { awaiting }) => {
-                if self.startup_budget_spent(now) {
-                    Settled::Report(restoring_reason(*awaiting))
-                } else {
-                    Settled::Wait
-                }
-            }
             // Retained is reported, and the gate retired, when it arrives.
-            Some(StartupState::Retained { .. }) => Settled::Wait,
+            Some(StartupState::Restoring { .. } | StartupState::Retained { .. }) => Settled::Wait,
             // An answer this phase gave was dropped when its owners changed,
             // or the daemon that answered is not these owners'. Neither is
             // silence, and a later failed inspection does not undo it, so
@@ -1141,6 +1151,17 @@ impl Cagents {
                 }
                 self.startup_gate.mismatched = false;
                 self.startup_gate.answered = true;
+                self.startup_gate.restoring = match observed.daemon.state {
+                    StartupState::Restoring { awaiting } => Some(RestoreProgress {
+                        owner: LateRestore {
+                            socket: observed.daemon.socket.clone(),
+                            proof: observed.daemon.proof.clone(),
+                            last_answer: now,
+                        },
+                        awaiting,
+                    }),
+                    StartupState::Ready | StartupState::Retained { .. } => None,
+                };
                 Some(observed)
             }
             Err(error) => {
@@ -1241,14 +1262,10 @@ impl Cagents {
     /// Answer the launcher by its deadline. The window can still learn the
     /// outcome of a restore already confirmed in progress for this owner.
     fn finish_startup_at_deadline(&mut self, report: StartupReport) -> Task<Message> {
-        let late = self.startup_gate.daemon.as_ref().and_then(|observed| {
-            matches!(observed.daemon.state, StartupState::Restoring { .. }).then(|| LateRestore {
-                socket: observed.daemon.socket.clone(),
-                proof: observed.daemon.proof.clone(),
-                last_answer: Instant::now(),
-            })
-        });
-        let Some(late) = late else {
+        let Some(late) = self
+            .current_restore()
+            .map(|progress| progress.owner.clone())
+        else {
             return self.finish_startup_with_notice(report);
         };
         let report = match report {
@@ -1267,20 +1284,28 @@ impl Cagents {
         Task::batch([self.finish_startup_with_notice(report), followup])
     }
 
+    fn current_restore(&self) -> Option<&RestoreProgress> {
+        self.startup_gate
+            .restoring
+            .as_ref()
+            .filter(|progress| self.restore_owner_current(&progress.owner))
+    }
+
+    fn restore_owner_current(&self, restore: &LateRestore) -> bool {
+        self.startup_inspection_endpoint().as_ref() == Some(&restore.socket)
+            && self
+                .startup_connected_owners()
+                .iter()
+                .all(|(_, proof)| proof == &restore.proof)
+    }
+
     pub(super) fn late_restore_inspected(&mut self, inspection: LateInspection) -> Task<Message> {
         let mut restore = inspection.restore;
         if self.startup_gate.late_restore.as_ref() != Some(&restore) {
             return Task::none();
         }
         self.startup_gate.late_restore = None;
-        if self.update_prepared
-            || self.exit.is_some()
-            || self.startup_inspection_endpoint().as_ref() != Some(&restore.socket)
-            || self
-                .startup_connected_owners()
-                .iter()
-                .any(|(_, proof)| proof != &restore.proof)
-        {
+        if self.update_prepared || self.exit.is_some() || !self.restore_owner_current(&restore) {
             return Task::none();
         }
         match inspection.outcome {
