@@ -6538,9 +6538,11 @@ mod tests {
             drop(app.resume_device_workspace_open());
             assert!(!app.device_ui.open && !app.device_ui.choosing);
             if !cancel {
+                let request = queued.try_recv_request().unwrap();
                 assert!(
-                    matches!(queued.try_recv().unwrap(), crate::workspace_model::ModelEdit::ReopenProject { repository, .. } if repository == key)
+                    matches!(request.edit, crate::workspace_model::ModelEdit::ReopenProject { repository, .. } if repository == key)
                 );
+                assert!(request.reopen.is_some());
             }
             drop(app.resume_device_workspace_open());
             assert!(queued.try_recv().is_err());

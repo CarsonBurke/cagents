@@ -110,6 +110,7 @@ pub struct State {
     pub(super) closed: HashSet<PathBuf>,
     /// A deliberate reopen outranks a cached close until its model edit lands.
     pub(super) reopening: HashMap<ProjectId, PathBuf>,
+    pub(super) published_reopens: HashMap<PathBuf, Arc<super::workspace_model_sync::ProjectReopen>>,
     /// Repositories a load has opened in this window: those whose open the
     /// window has published, or found the registry already holding.
     pub(super) opened: HashSet<PathBuf>,

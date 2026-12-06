@@ -1554,7 +1554,7 @@ fn a_source_conflict_drains_the_stale_request_without_an_applied_receipt() {
     let mut client = ControlClient::from_stream(client_stream).unwrap();
     let (tx, rx) = async_channel::unbounded();
     let mut mirror = Mirror::default();
-    send_with_mirror(&mut client, first_edit, None, &tx, &mut mirror, None).unwrap();
+    send_with_mirror(&mut client, first_edit, None, None, &tx, &mut mirror, None).unwrap();
     assert!(
         matches!(rx.try_recv().unwrap(), ModelUpdate::ScopeConflicted {
         operation, change: actual, views, ..
@@ -1564,7 +1564,7 @@ fn a_source_conflict_drains_the_stale_request_without_an_applied_receipt() {
         rx.try_recv().is_err(),
         "a refused source edit has no commit receipt"
     );
-    send_with_mirror(&mut client, next_edit, None, &tx, &mut mirror, None).unwrap();
+    send_with_mirror(&mut client, next_edit, None, None, &tx, &mut mirror, None).unwrap();
     assert!(matches!(rx.try_recv().unwrap(), ModelUpdate::Committed {
         edit: ModelEdit::ChangeView { operation, .. }, ..
     } if operation == next));
@@ -5799,14 +5799,12 @@ fn an_unchanged_explicit_open_acknowledges_the_pending_reopen() {
         ordinal: 1,
     });
     drop(app.apply_workspace_model_update(connected(model.clone())));
+    let requests = intercept_publishes(&mut app);
     app.project_ui.reopening.insert(project, repository.clone());
-    let edit = ModelEdit::ReopenProject {
-        repository: repository.clone(),
-        name: "repo".into(),
-        kind: ProjectKind::Git,
-    };
+    app.publish_project_opened(project);
+    let request = requests.try_recv_request().unwrap();
     drop(app.apply_workspace_model_update(published(
-        edit.into(),
+        request,
         EditReceipt {
             identity: model.identity,
             sequence: model.sequence,
@@ -5819,6 +5817,100 @@ fn an_unchanged_explicit_open_acknowledges_the_pending_reopen() {
     )));
     assert!(!app.project_ui.is_reopening(&repository));
     assert!(app.sidebar_model.project(project).is_some());
+}
+
+#[test]
+fn a_project_reopen_reply_from_the_previous_registry_cannot_settle_a_new_open() {
+    let (mut app, project, repository) = app_with_project();
+    let mut old = registry(Vec::new());
+    old.projects.push(held_project(&repository));
+    drop(app.apply_workspace_model_update(connected(old.clone())));
+    let requests = intercept_publishes(&mut app);
+    app.project_ui.reopening.insert(project, repository.clone());
+    app.publish_project_opened(project);
+    let previous = requests.try_recv_request().unwrap();
+    let previous_reopen = Arc::clone(previous.reopen.as_ref().unwrap());
+
+    let mut current = registry(Vec::new());
+    current.projects.push(held_project(&repository));
+    drop(app.apply_workspace_model_update(connected(current.clone())));
+    assert!(previous_reopen.cancelled.is_cancelled());
+    assert!(!app.project_ui.is_reopening(&repository));
+    assert!(drain(&requests).is_empty());
+
+    app.project_ui.reopening.insert(project, repository.clone());
+    app.publish_project_opened(project);
+    let requested = requests.try_recv_request().unwrap();
+    app.status = None;
+    drop(app.apply_workspace_model_update(ModelUpdate::ReopenFailed {
+        reopen: previous_reopen,
+        registry: Some(old.identity),
+        repository: repository.clone(),
+        error: "the old request was refused".into(),
+    }));
+    drop(app.apply_workspace_model_update(published(
+        previous,
+        EditReceipt {
+            identity: old.identity,
+            sequence: old.sequence,
+            effects: EditEffects::default(),
+        },
+        vec![],
+    )));
+    assert!(app.status.is_none());
+    assert_eq!(app.workspace_model.identity, current.identity);
+    assert!(app.project_ui.is_reopening(&repository));
+
+    drop(app.apply_workspace_model_update(published(
+        requested,
+        EditReceipt {
+            identity: current.identity,
+            sequence: current.sequence,
+            effects: EditEffects::default(),
+        },
+        vec![],
+    )));
+    assert!(!app.project_ui.is_reopening(&repository));
+}
+
+#[test]
+fn a_queued_reopen_waits_for_its_registry_and_cannot_outlive_cancellation() {
+    let (mut app, project, repository) = app_with_project();
+    app.workspace_model = registry(Vec::new()).into();
+    let requests = intercept_publishes(&mut app);
+    app.project_ui.reopening.insert(project, repository.clone());
+    app.publish_project_opened(project);
+    let request = requests.try_recv_request().unwrap();
+    let reopen = Arc::clone(request.reopen.as_ref().unwrap());
+    let mut pending = Some((request, std::time::SystemTime::now()));
+    let (mut client, server) = publisher_connection(|peer, _| {
+        assert!(read_frame::<ClientEnvelope>(peer).unwrap().is_none());
+    });
+    let (updates, received) = async_channel::unbounded();
+    let (requests, incoming) = async_channel::unbounded();
+    drop(requests);
+    let mut obsolete = Mirror::for_model(&registry(Vec::new()));
+    assert_eq!(
+        publish_with_mirror(
+            &updates,
+            &incoming,
+            &mut pending,
+            &mut client,
+            &mut obsolete
+        ),
+        Err("the publisher's connection predates this project reopen".into())
+    );
+    assert!(pending.is_some());
+
+    reopen.cancelled.cancel();
+    let mut current = Mirror::for_model(&app.workspace_model);
+    assert!(
+        publish_with_mirror(&updates, &incoming, &mut pending, &mut client, &mut current).is_err()
+    );
+    assert!(pending.is_none());
+    assert!(received.try_recv().is_err());
+    drop(client);
+    server.join().unwrap();
 }
 
 /// Replaces the publish queue with one the test can read, which is how the
@@ -8496,9 +8588,18 @@ fn an_update_of_another_kind_meets_the_window_reconciled_after_the_edges_before_
     let (mut app, baseline, repository) = window_with_registry();
     let (created, mut edges) = spawn_burst(&baseline, &repository);
     let last = edges.pop().unwrap();
+    let requests = intercept_publishes(&mut app);
+    assert!(app.publish_model_edit(ModelEdit::ReopenProject {
+        repository: repository.clone(),
+        name: "repo".into(),
+        kind: ProjectKind::Git,
+    }));
+    let reopen = requests.try_recv_request().unwrap().reopen.unwrap();
     // A failed reopen reconciles nothing itself; one at a time, it would
     // follow the edges' own reconciliation.
     edges.push(ModelUpdate::ReopenFailed {
+        reopen,
+        registry: Some(baseline.identity),
         repository: repository.clone(),
         error: "refused".into(),
     });
@@ -9899,6 +10000,7 @@ fn source_bound_closes_settle_on_replacement_or_retry_exhaustion() {
         send_with_mirror(
             &mut client,
             edit,
+            None,
             None,
             &updates,
             &mut mirror,
