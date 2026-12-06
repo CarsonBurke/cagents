@@ -598,7 +598,8 @@ mod tests {
         }
     }
     #[test]
-    fn the_system_app_gesture_copies_a_device_file_here_and_opens_a_device_folder_in_device_files() {
+    fn the_system_app_gesture_copies_a_device_file_here_and_opens_a_device_folder_in_device_files()
+    {
         let file = Path::new("/var/tmp/report.pdf");
         assert_eq!(system_open(false, file), SystemOpen::Here);
         assert_eq!(system_open(false, Path::new("/var/tmp/")), SystemOpen::Here);

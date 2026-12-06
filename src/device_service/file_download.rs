@@ -243,14 +243,16 @@ mod serve {
         // As an image is read: kernel symlink and `..` rules, no searching.
         let path = request.root.join(&request.path);
         let reader =
-            crate::file_read::Reader::open_nonblocking(&path).map_err(|error| match error.kind() {
-                std::io::ErrorKind::NotFound => format!(
-                    "{name} isn't on the device any more. It may have been moved or removed."
-                ),
-                std::io::ErrorKind::PermissionDenied => {
-                    format!("The device doesn't let cagents read {name}.")
+            crate::file_read::Reader::open_nonblocking(&path).map_err(|error| {
+                match error.kind() {
+                    std::io::ErrorKind::NotFound => format!(
+                        "{name} isn't on the device any more. It may have been moved or removed."
+                    ),
+                    std::io::ErrorKind::PermissionDenied => {
+                        format!("The device doesn't let cagents read {name}.")
+                    }
+                    _ => format!("Couldn't open {name} on the device: {error}"),
                 }
-                _ => format!("Couldn't open {name} on the device: {error}"),
             })?;
         if reader.info.directory {
             return Err(format!(
@@ -371,8 +373,15 @@ mod serve {
     pub fn forget_connection(connection: u64) {
         with_snapshots(|snapshots| {
             snapshots.held.retain(|(owner, _), _| *owner != connection);
-            let Snapshots { taking, abandoned, .. } = snapshots;
-            abandoned.extend(taking.keys().filter(|(owner, _)| *owner == connection).copied());
+            let Snapshots {
+                taking, abandoned, ..
+            } = snapshots;
+            abandoned.extend(
+                taking
+                    .keys()
+                    .filter(|(owner, _)| *owner == connection)
+                    .copied(),
+            );
         });
     }
 
@@ -692,7 +701,10 @@ mod tests {
         with_folders(|_, _| {
             let source = tempfile::tempdir().unwrap();
             let error = serve(7_003, request(uuid::Uuid::new_v4(), source.path(), 0)).unwrap_err();
-            assert!(error.contains("is a folder. Open it in Device files"), "{error}");
+            assert!(
+                error.contains("is a folder. Open it in Device files"),
+                "{error}"
+            );
 
             let gone = source.path().join("report.pdf");
             let error = serve(7_003, request(uuid::Uuid::new_v4(), &gone, 0)).unwrap_err();
@@ -792,7 +804,10 @@ mod tests {
             let key = (7_300, uuid::Uuid::new_v4());
             mark_taking(key);
             forget_connection(key.0);
-            assert!(finish_taking(key), "its connection ended while it was taken");
+            assert!(
+                finish_taking(key),
+                "its connection ended while it was taken"
+            );
             mark_taking(key);
             assert!(!finish_taking(key), "a live connection's is kept");
         });

@@ -3175,7 +3175,10 @@ fn a_device_file_open_in_progress_waits_for_its_outcome() {
     let now = Instant::now();
     let key = NoticeKey::DeviceFileOpen(uuid::Uuid::new_v4());
     let mut log = NoticeLog::default();
-    log.record_at(TransientNotice::success("Opening report.pdf from fw16… 10%").with_key(key.clone()), now);
+    log.record_at(
+        TransientNotice::success("Opening report.pdf from fw16… 10%").with_key(key.clone()),
+        now,
+    );
     log.record_at(TransientNotice::success("Copied."), now);
     log.expire(now + NOTICE_SUCCESS_LIFETIME * 10);
     let remaining = log
