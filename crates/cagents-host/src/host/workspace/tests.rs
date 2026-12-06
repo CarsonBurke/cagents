@@ -58,6 +58,27 @@ fn fixture() -> (tempfile::TempDir, SharedHost, Arc<DeliveryQueue>) {
     (directory, Arc::new(HostLock::new(state)), delivery)
 }
 
+#[test]
+fn watching_an_unopened_registry_reports_its_absence() {
+    let mut state = HostState::new(HostSessionProof {
+        host_session_id: HostSessionId::new("no-workspace-registry"),
+        boot_id: BootId::new("boot"),
+        host_incarnation: HostIncarnation::new("incarnation"),
+    });
+    state.register_client(1);
+    let host = Arc::new(HostLock::new(state));
+
+    let refusal = process_request(&host, 1, ClientRequest::WatchWorkspaceModel).unwrap_err();
+    assert_eq!(
+        refusal.message,
+        crate::workspace_model::REGISTRY_UNAVAILABLE
+    );
+    assert!(!refusal.retryable);
+
+    let refusal = subscriber_snapshot(&host, None).unwrap_err();
+    assert_eq!(refusal.message, WORKSPACE_WRITER_UNAVAILABLE);
+}
+
 struct Terminal(TerminalHandle);
 impl Drop for Terminal {
     fn drop(&mut self) {
