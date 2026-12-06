@@ -5385,6 +5385,7 @@ fn automatic_draft_routing_keeps_launch_choices_or_leaves_the_draft_unsent() {
     for (provider, mode, bindable) in [
         (Provider::Antigravity, "plan", true),
         (Provider::Claude, "plan", true),
+        (Provider::Claude, "bypassPermissions", true),
         (Provider::Codex, "readOnly", true),
         (Provider::Antigravity, ANTIGRAVITY_ASK, true),
         (Provider::Antigravity, "plan", false),
@@ -5393,6 +5394,7 @@ fn automatic_draft_routing_keeps_launch_choices_or_leaves_the_draft_unsent() {
         let directory = tempfile::tempdir().unwrap();
         open_session(&mut app, directory.path());
         let inherited_antigravity = provider == Provider::Antigravity && mode == ANTIGRAVITY_ASK;
+        let inherited_claude = provider == Provider::Claude && mode == "bypassPermissions";
         if inherited_antigravity {
             app.account_ui
                 .use_homes(account::home::Homes::at(directory.path().join("accounts")));
@@ -5402,7 +5404,28 @@ fn automatic_draft_routing_keeps_launch_choices_or_leaves_the_draft_unsent() {
             app.account_ui
                 .use_homes(account::home::Homes::at("relative-accounts"));
         }
-        let alternate = app.account_ui.add_managed_fixture(provider, 105);
+        let alternate = if inherited_claude {
+            let path = directory.path().canonicalize().unwrap().join("linked");
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(
+                path.join("settings.json"),
+                r#"{"permissions":{"defaultMode":"acceptEdits","disableBypassPermissionsMode":"disable"}}"#,
+            )
+            .unwrap();
+            let mut registry = account::registry::Registry::default();
+            let key = registry
+                .link(provider, uuid::Uuid::new_v4(), path.clone(), None, None, 1)
+                .unwrap();
+            app.account_ui.set_registry(registry);
+            app.settings.set_chat_permission_mode(provider, mode);
+            Account {
+                provider,
+                home: account::AccountHome::Linked { key, path },
+            }
+            .id()
+        } else {
+            app.account_ui.add_managed_fixture(provider, 105)
+        };
         if inherited_antigravity {
             let home = app
                 .known_account(&alternate)
@@ -5455,7 +5478,7 @@ fn automatic_draft_routing_keeps_launch_choices_or_leaves_the_draft_unsent() {
         snapshot.reasoning.clone_from(&model.1);
         snapshot.permission_mode = Some(mode.to_owned());
         let recipe = &mut runtime.session.launch.recipe;
-        if !inherited_antigravity {
+        if !inherited_antigravity && !inherited_claude {
             set_draft_permission_mode(recipe, provider, mode);
         }
         let setting = format!("{} fixture", provider.label());
@@ -5485,7 +5508,19 @@ fn automatic_draft_routing_keeps_launch_choices_or_leaves_the_draft_unsent() {
             );
             assert_eq!(
                 draft_permission_mode(&checkpoint.candidate.launch.recipe, provider).as_deref(),
-                Some(mode),
+                Some(if inherited_claude {
+                    "acceptEdits"
+                } else {
+                    mode
+                }),
+            );
+            assert!(
+                !checkpoint
+                    .candidate
+                    .launch
+                    .recipe
+                    .environment
+                    .contains_key(REMEMBERED_DRAFT_PERMISSION)
             );
             if inherited_antigravity {
                 assert!(chat::antigravity_names_permissions(

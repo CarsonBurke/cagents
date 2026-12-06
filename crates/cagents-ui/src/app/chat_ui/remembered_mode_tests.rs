@@ -221,6 +221,53 @@ fn a_blocked_remembered_mode_leaves_the_selected_accounts_default() {
     assert_eq!(draft_mode(&app, blocked), both("acceptEdits"));
 }
 
+#[test]
+fn moving_a_claude_draft_rechecks_only_its_inherited_mode() {
+    use crate::account::{AccountHome, registry::Registry};
+    use std::fs;
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let directory = tempfile::tempdir().unwrap();
+    let provider = Provider::Claude;
+    let mut registry = Registry::default();
+    let mut account = |label, settings| {
+        let path = directory.path().join(label);
+        fs::create_dir(&path).unwrap();
+        let path = path.canonicalize().unwrap();
+        fs::write(path.join("settings.json"), settings).unwrap();
+        let key = registry
+            .link(provider, uuid::Uuid::new_v4(), path.clone(), None, None, 1)
+            .unwrap();
+        Account {
+            provider,
+            home: AccountHome::Linked { key, path },
+        }
+    };
+    let available = account("available", "{}");
+    let restricted = account(
+        "restricted",
+        r#"{"permissions":{"defaultMode":"acceptEdits","disableBypassPermissionsMode":"disable"}}"#,
+    );
+    registry.set_default(&available);
+    app.account_ui.set_registry(registry);
+    app.settings
+        .set_chat_permission_mode(provider, "bypassPermissions");
+
+    let inherited = draft_chat_for_provider(&mut app, provider);
+    assert_eq!(draft_mode(&app, inherited), both("bypassPermissions"));
+    let target = chat_runtime(&app, inherited).target;
+    drop(app.choose_chat_account(target, restricted.id()));
+    assert_eq!(draft_mode(&app, inherited), both("acceptEdits"));
+    drop(app.choose_chat_account(target, available.id()));
+    assert_eq!(draft_mode(&app, inherited), both("bypassPermissions"));
+
+    let explicit = draft_chat_for_provider(&mut app, provider);
+    choose_mode(&mut app, explicit, "bypassPermissions");
+    let target = chat_runtime(&app, explicit).target;
+    drop(app.choose_chat_account(target, restricted.id()));
+    assert_eq!(draft_mode(&app, explicit), both("bypassPermissions"));
+}
+
 /// A draft that already names its mode keeps it: one reopened from what
 /// was saved, or moved off to another provider and given that provider's.
 #[test]

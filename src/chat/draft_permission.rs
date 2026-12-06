@@ -6,74 +6,155 @@
 //! device window is the device's daemon.
 use crate::agent::Provider;
 use crate::model::LaunchRecipe;
+use serde_json::Value;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+
+const CODEX_REQUIREMENTS: &str = "/etc/codex/requirements.toml";
+
+fn claude_managed_directory() -> &'static Path {
+    if cfg!(target_os = "macos") {
+        Path::new("/Library/Application Support/ClaudeCode")
+    } else {
+        Path::new("/etc/claude-code")
+    }
+}
 
 /// Whether the provider's on-disk policy forbids a mode in a new draft.
 /// The provider still checks the actual launch, including organization policy
 /// it can only obtain after signing in.
 pub fn forbids_mode(recipe: &LaunchRecipe, provider: Provider, mode: &str) -> bool {
     match provider {
-        Provider::Claude => {
-            let managed = if cfg!(target_os = "macos") {
-                Path::new("/Library/Application Support/ClaudeCode")
-            } else {
-                Path::new("/etc/claude-code")
-            };
-            claude_forbids_mode(recipe, managed, mode)
+        Provider::Claude if matches!(mode, "auto" | "bypassPermissions") => {
+            ClaudeManagedPermissions::read(claude_managed_directory()).forbids(recipe, mode)
         }
-        Provider::Codex => codex_forbids_mode(Path::new("/etc/codex/requirements.toml"), mode),
-        Provider::Antigravity | Provider::Muse | Provider::Omp => false,
+        Provider::Codex => codex_forbids_mode(Path::new(CODEX_REQUIREMENTS), mode),
+        Provider::Claude | Provider::Antigravity | Provider::Muse | Provider::Omp => false,
     }
 }
 
-fn claude_forbids_mode(recipe: &LaunchRecipe, managed: &Path, mode: &str) -> bool {
-    let setting = match mode {
-        "auto" => "disableAutoMode",
-        "bypassPermissions" => "disableBypassPermissionsMode",
-        _ => return false,
-    };
-    let disables = |path: &Path, managed: bool| {
-        let Some(settings) = read_policy(path)
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        else {
+#[derive(Default)]
+struct ClaudeManagedPermissions {
+    default_mode: Option<String>,
+    disable_auto: bool,
+    permissions_disable_auto: bool,
+    disable_bypass: bool,
+}
+
+impl ClaudeManagedPermissions {
+    fn read(directory: &Path) -> Self {
+        let mut drop_ins = std::fs::read_dir(directory.join("managed-settings.d"))
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .filter(|entry| !entry.file_name().as_encoded_bytes().starts_with(b"."))
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "json")
+            })
+            .collect::<Vec<_>>();
+        drop_ins.sort_unstable();
+        let mut managed = Self::default();
+        for path in std::iter::once(directory.join("managed-settings.json")).chain(drop_ins) {
+            let Some(settings) = claude_policy_file(&path) else {
+                continue;
+            };
+            if let Some(lock) = settings.get("disableAutoMode") {
+                managed.disable_auto = !lock.is_null();
+            }
+            let Some(permissions) = settings.get("permissions") else {
+                continue;
+            };
+            if permissions.is_null() {
+                managed.default_mode = None;
+                managed.permissions_disable_auto = false;
+                managed.disable_bypass = false;
+                continue;
+            }
+            if let Some(mode) = permissions.get("defaultMode") {
+                managed.default_mode = (!mode.is_null()).then(|| {
+                    mode.as_str()
+                        .filter(|mode| {
+                            matches!(
+                                *mode,
+                                "manual"
+                                    | "auto"
+                                    | "acceptEdits"
+                                    | "plan"
+                                    | "dontAsk"
+                                    | "bypassPermissions"
+                            )
+                        })
+                        .unwrap_or("manual")
+                        .to_owned()
+                });
+            }
+            // Managed locks fail closed on invalid non-null values.
+            if let Some(lock) = permissions.get("disableAutoMode") {
+                managed.permissions_disable_auto = !lock.is_null();
+            }
+            if let Some(lock) = permissions.get("disableBypassPermissionsMode") {
+                managed.disable_bypass = !lock.is_null();
+            }
+        }
+        managed
+    }
+
+    fn forbids(&self, recipe: &LaunchRecipe, mode: &str) -> bool {
+        let setting = match mode {
+            "auto" if self.disable_auto || self.permissions_disable_auto => return true,
+            "bypassPermissions" if self.disable_bypass => return true,
+            "auto" => "disableAutoMode",
+            "bypassPermissions" => "disableBypassPermissionsMode",
+            _ => return false,
+        };
+        let disables = |path: &Path| {
+            claude_policy_file(path).is_some_and(|settings| {
+                settings
+                    .get("permissions")
+                    .and_then(|permissions| permissions.get(setting))
+                    .and_then(Value::as_str)
+                    == Some("disable")
+                    || (mode == "auto"
+                        && settings.get(setting).and_then(Value::as_str) == Some("disable"))
+            })
+        };
+        let Some((user_home, root)) = super::claude_launch_homes(recipe) else {
             return false;
         };
-        let disabled = |value: &serde_json::Value| value.as_str() == Some("disable");
-        settings
-            .get("permissions")
-            .and_then(|permissions| permissions.get(setting))
-            .is_some_and(disabled)
-            || (mode == "auto"
-                && settings
-                    .get(setting)
-                    .is_some_and(|value| managed || disabled(value)))
-    };
-    if disables(&managed.join("managed-settings.json"), true)
-        || std::fs::read_dir(managed.join("managed-settings.d")).is_ok_and(|entries| {
-            entries.filter_map(Result::ok).any(|entry| {
-                let path = entry.path();
-                !entry.file_name().as_encoded_bytes().starts_with(b".")
-                    && path
-                        .extension()
-                        .is_some_and(|extension| extension == "json")
-                    && disables(&path, true)
-            })
-        })
-    {
-        return true;
+        disables(&root.join("settings.json"))
+            || super::claude_project_setting(
+                recipe,
+                user_home.as_deref(),
+                &root,
+                &["settings.local.json", "settings.json"],
+                disables,
+            )
     }
-    let Some((user_home, root)) = super::claude_launch_homes(recipe) else {
-        return false;
-    };
-    disables(&root.join("settings.json"), false)
-        || super::claude_project_setting(
-            recipe,
-            user_home.as_deref(),
-            &root,
-            &["settings.local.json", "settings.json"],
-            |path| disables(path, false),
-        )
+
+    fn configured(
+        &self,
+        recipe: &LaunchRecipe,
+        fallback: impl FnOnce() -> Option<String>,
+    ) -> Option<String> {
+        let mode = self.default_mode.clone().or_else(fallback)?;
+        if self.forbids(recipe, &mode) {
+            return Some("manual".into());
+        }
+        Some(mode)
+    }
+}
+
+fn claude_policy_file(path: &Path) -> Option<Value> {
+    read_policy(path).and_then(|bytes| serde_json::from_slice(&bytes).ok())
+}
+
+pub(super) fn claude_configured_mode(
+    recipe: &LaunchRecipe,
+    fallback: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    ClaudeManagedPermissions::read(claude_managed_directory()).configured(recipe, fallback)
 }
 
 fn codex_forbids_mode(requirements: &Path, mode: &str) -> bool {
@@ -83,24 +164,30 @@ fn codex_forbids_mode(requirements: &Path, mode: &str) -> bool {
         "readOnly" => ("on-request", "read-only"),
         _ => return false,
     };
-    let Some(requirements) = read_policy(requirements)
-        .and_then(|bytes| str::from_utf8(&bytes).ok()?.parse::<toml::Table>().ok())
-    else {
+    let Some(requirements) = codex_requirements(requirements) else {
         return false;
     };
     let excludes = |key, requested| {
-        requirements
-            .get(key)
-            .and_then(toml::Value::as_array)
-            .is_some_and(|allowed| {
-                !allowed.is_empty()
-                    && allowed.iter().all(toml::Value::is_str)
-                    && !allowed
-                        .iter()
-                        .any(|value| value.as_str() == Some(requested))
-            })
+        codex_allowlist(&requirements, key).is_some_and(|allowed| {
+            !allowed
+                .iter()
+                .any(|value| value.as_str() == Some(requested))
+        })
     };
     excludes("allowed_approval_policies", approval) || excludes("allowed_sandbox_modes", sandbox)
+}
+
+fn codex_requirements(path: &Path) -> Option<toml::Table> {
+    let bytes = read_policy(path)?;
+    str::from_utf8(&bytes).ok()?.parse::<toml::Table>().ok()
+}
+
+fn codex_allowlist<'a>(requirements: &'a toml::Table, key: &str) -> Option<&'a [toml::Value]> {
+    requirements
+        .get(key)
+        .and_then(toml::Value::as_array)
+        .filter(|values| !values.is_empty() && values.iter().all(toml::Value::is_str))
+        .map(Vec::as_slice)
 }
 
 fn read_policy(path: &Path) -> Option<Vec<u8>> {
@@ -127,9 +214,7 @@ pub fn configured(recipe: &LaunchRecipe, provider: Provider) -> Option<String> {
         Provider::Claude => {
             super::claude_configured_default_mode(recipe).or_else(|| Some("manual".into()))
         }
-        Provider::Codex => {
-            codex_draft_permission_mode(recipe).filter(|mode| !forbids_mode(recipe, provider, mode))
-        }
+        Provider::Codex => codex_draft_permission_mode(recipe, Path::new(CODEX_REQUIREMENTS)),
         Provider::Antigravity | Provider::Muse | Provider::Omp => None,
     }
 }
@@ -287,7 +372,7 @@ fn codex_mode(approval: Option<&str>, sandbox: Option<&str>) -> Option<&'static 
 
 /// Preview the launch policy without changing the CLI's configuration. Once
 /// connected, the thread's own reported policy replaces this preview.
-fn codex_draft_permission_mode(recipe: &LaunchRecipe) -> Option<String> {
+fn codex_draft_permission_mode(recipe: &LaunchRecipe, requirements_file: &Path) -> Option<String> {
     let (explicit_approval, explicit_sandbox) = match codex_recipe_policy(recipe) {
         CodexRecipePolicy::Known(mode) => return mode.map(str::to_owned),
         CodexRecipePolicy::Config { approval, sandbox } => (approval, sandbox),
@@ -355,11 +440,39 @@ fn codex_draft_permission_mode(recipe: &LaunchRecipe) -> Option<String> {
             }
         }
     }
-    let approval =
-        explicit_approval.or_else(|| config.get("approval_policy").and_then(toml::Value::as_str));
-    let sandbox =
-        explicit_sandbox.or_else(|| config.get("sandbox_mode").and_then(toml::Value::as_str));
+    let requirements = codex_requirements(requirements_file).unwrap_or_default();
+    let approval = codex_configured_policy(
+        explicit_approval,
+        config.get("approval_policy").and_then(toml::Value::as_str),
+        codex_allowlist(&requirements, "allowed_approval_policies"),
+    );
+    let sandbox = codex_configured_policy(
+        explicit_sandbox,
+        config.get("sandbox_mode").and_then(toml::Value::as_str),
+        codex_allowlist(&requirements, "allowed_sandbox_modes"),
+    );
     codex_mode(approval, sandbox).map(str::to_owned)
+}
+
+fn codex_configured_policy<'a>(
+    explicit: Option<&'a str>,
+    configured: Option<&'a str>,
+    allowed: Option<&'a [toml::Value]>,
+) -> Option<&'a str> {
+    let mode = explicit.or(configured);
+    let Some(allowed) = allowed else {
+        return mode;
+    };
+    if mode.is_some() && allowed.iter().any(|value| value.as_str() == mode) {
+        return mode;
+    }
+    // A singleton requirement fixes the fallback of a provider default.
+    // An explicit flag still belongs to the user, and a larger allowlist
+    // leaves Codex to choose among those modes when it starts.
+    match (explicit, allowed) {
+        (None, [only]) => only.as_str(),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -377,6 +490,7 @@ mod tests {
         for directory in [&project, &account, &other, &managed] {
             fs::create_dir(directory).unwrap();
         }
+        let forbids = |recipe, mode| ClaudeManagedPermissions::read(&managed).forbids(recipe, mode);
         let mut recipe = LaunchRecipe {
             program: "claude".into(),
             arguments: Vec::new(),
@@ -389,12 +503,12 @@ mod tests {
             r#"{"permissions":{"disableBypassPermissionsMode":"disable"}}"#,
         )
         .unwrap();
-        assert!(claude_forbids_mode(&recipe, &managed, "bypassPermissions"));
-        assert!(!claude_forbids_mode(&recipe, &managed, "auto"));
+        assert!(forbids(&recipe, "bypassPermissions"));
+        assert!(!forbids(&recipe, "auto"));
         recipe
             .environment
             .insert("CLAUDE_CONFIG_DIR".into(), other.display().to_string());
-        assert!(!claude_forbids_mode(&recipe, &managed, "bypassPermissions"));
+        assert!(!forbids(&recipe, "bypassPermissions"));
 
         fs::create_dir(project.join(".claude")).unwrap();
         fs::write(
@@ -402,9 +516,9 @@ mod tests {
             r#"{"permissions":{"disableAutoMode":"disable"}}"#,
         )
         .unwrap();
-        assert!(claude_forbids_mode(&recipe, &managed, "auto"));
+        assert!(forbids(&recipe, "auto"));
         fs::remove_file(project.join(".claude/settings.local.json")).unwrap();
-        assert!(!claude_forbids_mode(&recipe, &managed, "auto"));
+        assert!(!forbids(&recipe, "auto"));
 
         let drop_ins = managed.join("managed-settings.d");
         fs::create_dir(&drop_ins).unwrap();
@@ -413,8 +527,55 @@ mod tests {
             r#"{"disableAutoMode":"disable"}"#,
         )
         .unwrap();
-        assert!(claude_forbids_mode(&recipe, &managed, "auto"));
-        assert!(!claude_forbids_mode(&recipe, &managed, "acceptEdits"));
+        assert!(forbids(&recipe, "auto"));
+        assert!(!forbids(&recipe, "acceptEdits"));
+    }
+
+    #[test]
+    fn claude_managed_defaults_and_locks_follow_drop_in_order() {
+        let fixture = tempfile::tempdir().unwrap();
+        let managed = fixture.path().join("managed");
+        let drop_ins = managed.join("managed-settings.d");
+        fs::create_dir_all(&drop_ins).unwrap();
+        fs::write(
+            managed.join("managed-settings.json"),
+            r#"{"disableAutoMode":"disable","permissions":{"defaultMode":"acceptEdits","disableBypassPermissionsMode":true}}"#,
+        )
+        .unwrap();
+        fs::write(
+            drop_ins.join("20-local.json"),
+            r#"{"disableAutoMode":null}"#,
+        )
+        .unwrap();
+        let recipe = LaunchRecipe {
+            program: "claude".into(),
+            arguments: Vec::new(),
+            working_directory: fixture.path().into(),
+            environment: [(
+                "CLAUDE_CONFIG_DIR".into(),
+                fixture.path().join("account").display().to_string(),
+            )]
+            .into(),
+            unset_environment: Default::default(),
+        };
+        let policy = ClaudeManagedPermissions::read(&managed);
+        assert!(!policy.forbids(&recipe, "auto"));
+        assert!(policy.forbids(&recipe, "bypassPermissions"));
+        assert_eq!(
+            policy.configured(&recipe, || Some("bypassPermissions".into())),
+            Some("acceptEdits".into())
+        );
+
+        fs::write(
+            drop_ins.join("30-tighten.json"),
+            r#"{"permissions":{"defaultMode":"bypassPermissions"}}"#,
+        )
+        .unwrap();
+        let policy = ClaudeManagedPermissions::read(&managed);
+        assert_eq!(
+            policy.configured(&recipe, || Some("acceptEdits".into())),
+            Some("manual".into())
+        );
     }
 
     #[test]
@@ -435,5 +596,38 @@ mod tests {
         assert!(codex_forbids_mode(&requirements, "yolo"));
         assert!(codex_forbids_mode(&requirements, "workspaceWrite"));
         assert!(!codex_forbids_mode(&requirements, "readOnly"));
+    }
+
+    #[test]
+    fn codex_previews_the_default_pair_required_by_policy() {
+        let fixture = tempfile::tempdir().unwrap();
+        let home = fixture.path().join("account");
+        let project = fixture.path().join("project");
+        fs::create_dir(&home).unwrap();
+        fs::create_dir(&project).unwrap();
+        fs::write(
+            home.join("config.toml"),
+            "approval_policy = 'never'\nsandbox_mode = 'danger-full-access'",
+        )
+        .unwrap();
+        let requirements = fixture.path().join("requirements.toml");
+        fs::write(
+            &requirements,
+            "allowed_approval_policies = ['on-request']\nallowed_sandbox_modes = ['workspace-write']",
+        )
+        .unwrap();
+        let mut recipe = LaunchRecipe {
+            program: "codex".into(),
+            arguments: Vec::new(),
+            working_directory: project,
+            environment: [("CODEX_HOME".into(), home.display().to_string())].into(),
+            unset_environment: Default::default(),
+        };
+        assert_eq!(
+            codex_draft_permission_mode(&recipe, &requirements).as_deref(),
+            Some("workspaceWrite")
+        );
+        recipe.arguments = vec!["--sandbox".into(), "danger-full-access".into()];
+        assert_eq!(codex_draft_permission_mode(&recipe, &requirements), None);
     }
 }
