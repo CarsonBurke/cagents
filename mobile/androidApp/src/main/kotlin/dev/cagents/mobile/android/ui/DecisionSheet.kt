@@ -968,7 +968,7 @@ private fun Actions(
                 }
                 // At either end, or each on its own line in a narrow column.
                 FlowRow(
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = if (decision.refusals.isEmpty()) Arrangement.End else Arrangement.SpaceBetween,
                     itemVerticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
