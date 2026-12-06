@@ -156,11 +156,9 @@ fn orderly_close_saves_pending_navigation_when_settings_cannot_be_read() {
     let settings_file = directory.path().join("settings.toml");
     let unreadable = b"[unclosed";
     std::fs::write(&settings_file, unreadable).unwrap();
-    let (session, _) = SessionRuntime::open(
-        directory.path().join("window.sqlite3"),
-        crate::model::BootId::new("window-view-close"),
-    )
-    .unwrap();
+    let database = directory.path().join("window.sqlite3");
+    let boot = crate::model::BootId::new("window-view-close");
+    let (session, _) = SessionRuntime::open(database.clone(), boot.clone()).unwrap();
     let store = session.operation_store();
     let mut app = context_inspector_test_app(true);
     app.session = Some(session);
@@ -181,8 +179,9 @@ fn orderly_close_saves_pending_navigation_when_settings_cannot_be_read() {
     assert!(app.exit.is_some());
     drop(app);
 
-    let view = serde_json::from_str::<WindowView>(&store.load_window_view().unwrap().unwrap())
-        .unwrap();
+    let (reopened, _) = SessionRuntime::open(database, boot).unwrap();
+    let saved = reopened.operation_store().load_window_view().unwrap().unwrap();
+    let view = serde_json::from_str::<WindowView>(&saved).unwrap();
     let sidebar = serde_json::to_value(view.sidebar).unwrap();
     assert_eq!(sidebar["query"], "query before close");
     assert_eq!(sidebar["collapsed_projects"], serde_json::json!([project]));
