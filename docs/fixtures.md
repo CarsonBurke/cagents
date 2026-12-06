@@ -146,8 +146,10 @@ scripts/native-evidence env python3 "$PWD/tests/fixtures/conversation-work.py"
 
 For a chat in a window on [the fixture device](#a-device), add
 `--device fixture-device`: the project is then `devices/fixture-device/home/project`,
-made if missing, and the provider's frames go in the device's home. Open that
-project on the device before starting the chat there.
+made if missing, and the provider's frames go in the device's home. The forge
+is the fixture's one, so its pull requests then head the device project's
+commits rather than this computer's. Open that project on the device before
+starting the chat there.
 
 It adds four worktrees of the fixture project under `.worktrees/`, gives the
 project the remote `https://github.com/octo-org/fixture-app`, turns the

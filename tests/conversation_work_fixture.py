@@ -204,9 +204,10 @@ class ConversationWork(unittest.TestCase):
         # The one forge answers for the device's project too.
         self.assertTrue((self.fixture / "home" / ".config" / "fixture-forge").exists())
         self.assertEqual(self.git(project, "remote", "get-url", "origin"), "https://github.com/octo-org/fixture-app")
-        refused = self.helper(check=False, arguments=("--device", "../elsewhere"))
-        self.assertEqual(refused.returncode, 2)
-        self.assertIn("takes only --device NAME", refused.stderr)
+        for name in ("../elsewhere", "..", "."):
+            refused = self.helper(check=False, arguments=("--device", name))
+            self.assertEqual(refused.returncode, 2, name)
+            self.assertIn("takes only --device NAME", refused.stderr)
 
     def test_running_it_again_keeps_the_worktrees(self):
         self.helper()

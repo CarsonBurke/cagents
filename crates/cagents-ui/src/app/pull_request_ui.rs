@@ -34,7 +34,8 @@ pub enum Action {
     ShowChanges { card: CardId, key: WorkKey },
     /// Put a row's link, branch or path on the clipboard.
     Copy { text: String, notice: String },
-    /// Open a row's worktree in the file manager.
+    /// Open a row's worktree in the file manager, or in a device window,
+    /// in the device's files.
     OpenFolder(PathBuf),
     /// Open the page of the candidate filed from a row's worktree.
     OpenCandidate(crate::candidates::CandidateId),

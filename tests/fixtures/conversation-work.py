@@ -25,7 +25,8 @@ the fixture replays the same frames until fixture-frames.jsonl is removed.
 With --device NAME it prepares the fixture device NAME instead: the project
 is devices/NAME/home/project, made if missing, and the frames go in that
 device's home, so a Claude chat in a window on the device has this work
-there. The forge is the fixture's one, which answers the device too.
+there. The forge is the fixture's one, which answers the device too; its
+pull requests then head the device project's commits, not this computer's.
 Running it again rewrites the forge seeds and frames and keeps the worktrees.
 Nothing here reaches the network or a real provider home.
 """
@@ -42,6 +43,7 @@ from fixture_home import require_fixture_home
 
 import json
 import os
+import re
 import subprocess
 
 HERE = Path(__file__).resolve().parent
@@ -233,7 +235,8 @@ def main():
     require_fixture_home("HOME")
     arguments = sys.argv[1:]
     device = None
-    if len(arguments) == 2 and arguments[0] == "--device" and arguments[1] and "/" not in arguments[1]:
+    # A name fixture-ssh.sh resolves, so never `..` or a path.
+    if len(arguments) == 2 and arguments[0] == "--device" and re.fullmatch(r"[A-Za-z0-9_-]+", arguments[1]):
         device = arguments[1]
     elif arguments:
         fail(f"takes only --device NAME; run it as: scripts/native-evidence env python3 {sys.argv[0]}")
