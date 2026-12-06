@@ -37,6 +37,7 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 
 private const val S = "8d4f2a8e-3c55-4b8e-9d2a-1f0c6b7e5a10"
@@ -372,7 +373,7 @@ class RemoteControllerTest {
         old.next()
         old.send("""{"type":"error","error":{"code":"unsupported_api","message":"Update cagents."}}""")
         controller.await { it.connection is ConnectionState.NeedsAction }
-        runCurrent()
+        advanceTimeBy(10.minutes)
         assertEquals(1, bridge.opens)
     }
 

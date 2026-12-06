@@ -39,6 +39,7 @@ import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.security.PrivateKey
 import java.security.PublicKey
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
@@ -352,7 +353,7 @@ private class CheckingVerifier(private val hostKeys: HostKeyCheck) : HostKeyVeri
  */
 private class SshLineChannel(
     private val client: SSHClient,
-    command: Session.Command,
+    private val command: Session.Command,
 ) : LineChannel {
     @Volatile
     override var lastActivity: TimeMark? = null
@@ -402,9 +403,12 @@ private class SshLineChannel(
     private suspend fun refusal(): ConnectFailure? = withContext(Dispatchers.IO) {
         stderrReader.join(1_000)
         val text = synchronized(stderr) { stderr.toString().trim() }
-        // Why it exited before speaking, such as cagents not running there
-        // yet, which may well have changed by the next attempt.
-        text.takeIf { it.isNotEmpty() }?.let { ConnectFailure.Refused(it, passing = true) }
+        if (text.isEmpty()) return@withContext null
+        // Why it exited before speaking. Such as cagents not running there
+        // yet, it may well have changed by the next attempt; but not a
+        // command that can't run or was given wrongly, which needs Settings.
+        runCatching { command.join(1, TimeUnit.SECONDS) }
+        ConnectFailure.Refused(text, passing = command.exitStatus !in LASTING_EXITS)
     }
 
     override suspend fun writeLine(line: String) = writeLock.withLock {
@@ -429,3 +433,6 @@ private class SshLineChannel(
         client.disconnectQuietly()
     }
 }
+
+/** Exit statuses that say the bridge's command itself is wrong: a usage error, not runnable, not found. */
+private val LASTING_EXITS = setOf(2, 126, 127)
