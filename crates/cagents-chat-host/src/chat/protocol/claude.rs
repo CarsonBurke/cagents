@@ -1142,8 +1142,8 @@ struct Claude {
     turn_start: TurnStart,
     /// The command that owns this result, even after the start is confirmed.
     turn_prompt: Option<String>,
-    /// A lifecycle receipt identified the current prompt, even if it was
-    /// sent without async input and has no queue entry.
+    /// Claude reported this exact prompt, even if it has no async queue entry
+    /// or confirmed model turn yet.
     turn_prompt_received: bool,
     /// An idle report may arrive before the person presses Stop, before its
     /// acknowledgement, or before the turn's result.
@@ -2051,6 +2051,10 @@ impl Claude {
         }
     }
 
+    fn is_turn_prompt(&self, id: Option<&str>) -> bool {
+        id.is_some_and(|id| self.turn_prompt.as_deref() == Some(id))
+    }
+
     fn matches_turn_command(&self, frame: &Value) -> bool {
         frame["command_uuid"]
             .as_str()
@@ -2156,6 +2160,7 @@ impl Claude {
             return;
         }
         if frame["status"].is_string() && self.matches_turn_command(frame) {
+            self.turn_prompt_received |= self.is_turn_prompt(frame["command_uuid"].as_str());
             self.idle_result = None;
         }
         match frame["status"].as_str() {
@@ -6521,7 +6526,9 @@ impl Claude {
                                 // which a note of a compaction that failed
                                 // before the Stop no longer is.
                                 let stopping = self.stopping();
-                                self.clear_stop();
+                                // A refusal leaves any earlier idle available
+                                // for a later Stop that succeeds.
+                                self.interruption = None;
                                 if stopping {
                                     self.compaction_failed = false;
                                     step.events.push(self.turn_status());
@@ -6767,9 +6774,11 @@ impl Claude {
                             .as_str()
                             .is_none_or(str::is_empty)
                         && let Some(id) = frame["uuid"].as_str()
-                        && !self.submissions.contains_key(id)
                     {
-                        self.accept_user_prompt(id, &mut step);
+                        self.turn_prompt_received |= self.is_turn_prompt(Some(id));
+                        if !self.submissions.contains_key(id) {
+                            self.accept_user_prompt(id, &mut step);
+                        }
                     }
                     self.message(&frame, &mut step)?;
                     if string(&frame, "parent_tool_use_id").is_empty()
@@ -9853,6 +9862,10 @@ impl Claude {
                 {
                     return Ok(());
                 }
+                let exact_command = self.is_turn_prompt(frame["command_uuid"].as_str());
+                if state != "idle" {
+                    self.turn_prompt_received |= exact_command;
+                }
                 if state == "idle"
                     && (self.turn_start.needs_result()
                         || self.turn_prompt.is_some()
@@ -9863,9 +9876,6 @@ impl Claude {
                 {
                     // An untagged idle can trail the previous result while
                     // this prompt is still crossing the transport.
-                    let exact_command = frame["command_uuid"]
-                        .as_str()
-                        .is_some_and(|id| self.turn_prompt.as_deref() == Some(id));
                     if self.can_recover_idle_prompt() {
                         if exact_command
                             || self.turn_start.is_confirmed()

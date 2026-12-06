@@ -16310,8 +16310,20 @@ fn idle_and_an_old_stop_reply_cannot_settle_the_next_claude_prompt() {
                 }
             }))
             .unwrap();
-        assert!(adapter.idle_result.is_none());
+        assert_eq!(adapter.outcome_deadline(), None);
         assert!(adapter.activity.is_busy());
+
+        let retry = adapter.command(Command::Interrupt).unwrap();
+        adapter
+            .receive(reply(
+                retry.writes[0]["request_id"].as_str().unwrap(),
+                json!({"still_queued":[]}),
+            ))
+            .unwrap();
+        let recovered = adapter
+            .expire_outcome(adapter.outcome_deadline().unwrap())
+            .unwrap();
+        assert!(recovered.events.contains(&Event::TurnSettled));
     }
 }
 
@@ -16352,6 +16364,38 @@ fn exact_receipts_allow_idle_recovery_without_async_input() {
                 .send_prompt("Next".into(), Vec::new(), PromptMode::Send)
                 .is_ok()
         );
+    }
+}
+
+#[test]
+fn exact_activity_allows_idle_recovery_before_claude_confirms_start() {
+    for evidence in ["running", "requesting", "echo"] {
+        let mut adapter = Claude {
+            ready: true,
+            async_input: true,
+            ..Default::default()
+        };
+        let sent = adapter
+            .send_prompt("Check the report".into(), Vec::new(), PromptMode::Send)
+            .unwrap();
+        let id = &sent.writes[0]["uuid"];
+        let frame = match evidence {
+            "running" => json!({"type":"system","subtype":"session_state_changed",
+                "state":"running","command_uuid":id}),
+            "requesting" => json!({"type":"system","subtype":"status",
+                "status":"requesting","command_uuid":id}),
+            _ => sent.writes[0].clone(),
+        };
+        adapter.receive(frame).unwrap();
+        assert!(!adapter.turn_start.is_confirmed());
+
+        let idle = json!({"type":"system","subtype":"session_state_changed","state":"idle"});
+        adapter.receive(idle).unwrap();
+        let recovered = adapter
+            .expire_outcome(adapter.outcome_deadline().unwrap())
+            .unwrap();
+        assert!(recovered.events.contains(&Event::TurnSettled));
+        assert_eq!(last_status(&recovered), Some((false, "Claude is idle")));
     }
 }
 
