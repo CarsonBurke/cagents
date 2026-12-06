@@ -1903,6 +1903,7 @@ pub(super) struct State {
     abandoned: HashMap<Target, chat::Session>,
     /// Conversations being given up in the background after their card left.
     retiring: HashSet<Target>,
+    first_send_rollbacks: HashMap<CardId, FirstSendRollback>,
     /// Conversations the reader closed, still stopping after their pane left.
     background_closes: HashMap<Target, background_close::Closing>,
     chat_close_acknowledgements_pending: bool,
@@ -2035,6 +2036,7 @@ impl Default for State {
             explicit_starts: HashMap::new(),
             abandoned: HashMap::new(),
             retiring: HashSet::new(),
+            first_send_rollbacks: HashMap::new(),
             background_closes: HashMap::new(),
             chat_close_acknowledgements_pending: false,
             close_refused: HashSet::new(),
@@ -3705,6 +3707,15 @@ struct Queued {
     /// The start a first message waits to make until its channel or project
     /// has loaded into the shared workspace (see [`held_first_send`]).
     admission: Option<held_first_send::Hold>,
+}
+
+/// The restored composer waits to publish its draft until this start's
+/// actor has been proved stopped.
+struct FirstSendRollback {
+    target: Target,
+    composer: Target,
+    draft: chat::Session,
+    shared_source: CardKind,
 }
 impl Queued {
     fn submission_text<'a>(&'a self, snapshot: &Snapshot) -> &'a str {
@@ -11745,6 +11756,11 @@ impl Cagents {
     }
 
     pub(super) fn shared_first_send_source(&self, card: &CardState) -> Option<&CardKind> {
+        if let Some(rollback) = self.chat_ui.first_send_rollbacks.get(&card.id)
+            && matches!(&card.kind, CardKind::Chat(session) if session.id == rollback.draft.id)
+        {
+            return Some(&rollback.shared_source);
+        }
         let (CardKind::Chat(saved), Some(CardRuntime::Chat(runtime))) =
             (&card.kind, self.cards.get(&card.id))
         else {
@@ -11755,6 +11771,14 @@ impl Cagents {
             .as_ref()
             .filter(|queued| saved == &queued.draft)?;
         queued.shared_source.as_ref()
+    }
+
+    pub(super) fn first_send_rollback_covers(&self, card: CardId, session: &chat::Session) -> bool {
+        self.chat_ui.first_send_rollbacks.get(&card).is_some_and(|rollback| {
+            session.id == rollback.draft.id
+                || (session.is_unstarted()
+                    && matches!(&rollback.shared_source, CardKind::Chat(source) if source.id == session.id))
+        })
     }
 
     pub(in crate::app) fn chat_is_draft(&self, card: CardId) -> bool {
@@ -13441,6 +13465,7 @@ impl Cagents {
 
     pub(super) fn chat_forget(&mut self, card: CardId) {
         self.chat_ui.fresh_starts.remove(&card);
+        self.chat_ui.first_send_rollbacks.remove(&card);
         self.chat_ui.completed_queues.remove(&card);
         self.forget_settled_reopening_checkpoint(card);
         self.dictation_forget(card);
@@ -13664,6 +13689,7 @@ impl Cagents {
         self.chat_start_in_flight(card)
             || self.first_send_held(card)
             || self.chat_ui.fresh_starts.contains_key(&card)
+            || self.chat_ui.first_send_rollbacks.contains_key(&card)
     }
     /// Whether `card` has a start under way that removing it must wait out.
     /// A reopened conversation still being prepared starts once that ends.
@@ -14622,6 +14648,16 @@ impl Cagents {
         end: fn(Option<Arc<ClientHandle>>, Option<chat::Session>) -> Result<(), String>,
     ) -> Task<Message> {
         let target = self.chat_ui.next_target(card);
+        self.end_chat_at(target, handle, session, end)
+    }
+
+    fn end_chat_at(
+        &mut self,
+        target: Target,
+        handle: Option<Arc<ClientHandle>>,
+        session: Option<chat::Session>,
+        end: fn(Option<Arc<ClientHandle>>, Option<chat::Session>) -> Result<(), String>,
+    ) -> Task<Message> {
         self.chat_ui.retiring.insert(target);
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || end(handle, session))
@@ -16484,9 +16520,12 @@ impl Cagents {
         let Some(runtime) = self.chat_card_runtime_mut(target) else {
             return Task::none();
         };
-        let Some(mut chosen) = runtime.queued.as_ref().map(|queued| queued.chosen.clone()) else {
+        let Some(queued) = runtime.queued.as_ref() else {
             return Task::none();
         };
+        let mut chosen = queued.chosen.clone();
+        let shared_source = queued.shared_source.clone();
+        let started = runtime.session.clone();
         if provider.speaks_acp()
             && let (Some(model), Some(effort), Some(handle)) =
                 (&chosen.0, &chosen.1, runtime.handle())
@@ -16525,12 +16564,29 @@ impl Cagents {
         runtime.set_disconnected(false);
         runtime.error = error;
         runtime.refresh();
-        self.replace_chat_conversation(target.card, draft.clone());
         self.observe_agent_activity_for_card(target.card, None);
-        Task::batch([
-            self.retire_chat(target.card, handle, Some(draft)),
-            self.load_draft_details(target),
-        ])
+        let Some(shared_source) = shared_source else {
+            self.replace_chat_conversation(target.card, draft);
+            return Task::batch([
+                self.retire_chat(target.card, handle, Some(started)),
+                self.load_draft_details(target),
+            ]);
+        };
+        let retirement = self.chat_ui.next_target(target.card);
+        self.chat_ui.first_send_rollbacks.insert(
+            target.card,
+            FirstSendRollback {
+                target: retirement,
+                composer: target,
+                draft,
+                shared_source,
+            },
+        );
+        // Save the restored composer under the existing allocation. The
+        // running descriptor stays in the shared view until teardown proves
+        // the writer can accept the draft again.
+        self.persist();
+        self.end_chat_at(retirement, handle, Some(started), retire_conversation)
     }
 
     /// Takes back a first message its conversation does not have yet.
@@ -16543,16 +16599,19 @@ impl Cagents {
         let Some(runtime) = self.chat_card_runtime_mut(target) else {
             return Task::none();
         };
-        if runtime.queued.is_none()
-            || runtime
-                .commands
-                .iter()
-                .any(|pending| pending.queued == Some(QueuedStep::Prompt))
+        let Some(queued) = &runtime.queued else {
+            return Task::none();
+        };
+        if runtime
+            .commands
+            .iter()
+            .any(|pending| pending.queued == Some(QueuedStep::Prompt))
         {
             return Task::none();
         }
         if runtime.is_draft() {
-            runtime.unqueue();
+            let shared_source = queued.shared_source.clone();
+            let draft = runtime.unqueue().expect("cancel has a queued draft");
             self.chat_ui.admission_holds.remove(&target.card);
             if let Some(Phase::Starting(attempt)) = self.chat_ui.phases.remove(&target.card)
                 && attempt.reopening_admission.is_none()
@@ -16560,6 +16619,19 @@ impl Cagents {
                 self.chat_ui
                     .abandoned
                     .insert(attempt.target, attempt.session);
+                if let Some(shared_source) = shared_source {
+                    self.chat_ui.first_send_rollbacks.insert(
+                        target.card,
+                        FirstSendRollback {
+                            target: attempt.target,
+                            composer: target,
+                            draft,
+                            shared_source,
+                        },
+                    );
+                    self.persist();
+                    return Task::none();
+                }
             }
             return self.adopt_stored_draft_session(target.card);
         }
@@ -18191,6 +18263,19 @@ impl Cagents {
                     // Whatever the start produced is given up now; a failed
                     // start is still checked against the inventory, because a
                     // lost reply is not proof the daemon started nothing.
+                    if self
+                        .chat_ui
+                        .first_send_rollbacks
+                        .get(&target.card)
+                        .is_some_and(|rollback| rollback.target == target)
+                    {
+                        return self.end_chat_at(
+                            target,
+                            result.ok(),
+                            Some(session),
+                            retire_conversation,
+                        );
+                    }
                     return self.retire_chat(target.card, result.ok(), Some(session));
                 }
                 // Drain replica-only debt while the current start phase still
@@ -19225,14 +19310,37 @@ impl Cagents {
                 if self.chat_ui.background_closes.contains_key(&target) {
                     return self.background_close_finished(target, result);
                 }
-                // Nothing is on screen for this conversation, so only a
-                // failure to end it is worth saying anything about.
-                if self.chat_ui.retiring.remove(&target)
-                    && let Err(error) = result
+                if !self.chat_ui.retiring.remove(&target) {
+                    return Task::none();
+                }
+                let returning = if self
+                    .chat_ui
+                    .first_send_rollbacks
+                    .get(&target.card)
+                    .is_some_and(|rollback| rollback.target == target)
                 {
+                    self.chat_ui.first_send_rollbacks.remove(&target.card)
+                } else {
+                    None
+                };
+                if let Err(error) = result {
                     self.status = Some(TransientNotice::error(format!(
                         "A conversation this app gave up could not be confirmed stopped: {error}"
                     )));
+                    if returning.is_some() {
+                        return self.reconcile_shared_views();
+                    }
+                } else if let Some(rollback) = returning
+                    && self.card_state(target.card).is_some_and(|state| state.existence.is_open()
+                        && matches!(&state.kind, CardKind::Chat(session) if session.id == rollback.draft.id))
+                    && let Some(CardRuntime::Chat(runtime)) = self.cards.get(&target.card)
+                    && runtime.is_draft()
+                    && runtime.target == rollback.composer
+                    && runtime.session == rollback.draft
+                {
+                    let draft_target = runtime.target;
+                    self.replace_chat_conversation(target.card, rollback.draft);
+                    return self.load_draft_details(draft_target);
                 }
             }
             Action::ReturnedLocally(target, result) => {

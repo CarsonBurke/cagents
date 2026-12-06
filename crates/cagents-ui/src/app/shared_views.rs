@@ -5666,7 +5666,10 @@ impl Cagents {
                     // A resume can be published before its reply. A first send
                     // can still see its original draft before admission. Both
                     // keep the runtime and local checkpoint that own the start.
-                    let keeps_chat_start = matches!(&pane.kind, CardKind::Chat(session)
+                    let rolling_back = matches!(&pane.kind, CardKind::Chat(session)
+                        if self.first_send_rollback_covers(pane.id, session));
+                    let keeps_chat_start = rolling_back
+                        || matches!(&pane.kind, CardKind::Chat(session)
                         if self.chat_resume_in_flight(pane.id, session)
                             || (session.is_unstarted()
                                 && matches!(self.card_state(pane.id).and_then(|card| self.shared_first_send_source(card)),
@@ -5683,7 +5686,8 @@ impl Cagents {
                     // a window still showing the stopped conversation it
                     // replaced would otherwise keep showing it, with actions
                     // that no longer apply to what the pane holds.
-                    let replaced = matches!(&pane.kind, CardKind::Chat(canonical)
+                    let replaced = !rolling_back
+                        && matches!(&pane.kind, CardKind::Chat(canonical)
                         if self.chat_shows_replaced_conversation(pane.id, canonical));
                     if replaced {
                         self.release_replaced_conversation(pane.id);

@@ -324,6 +324,107 @@ fn first_start_waits_for_real_identity_and_prompt_checkpoint_before_publishing_o
 }
 
 #[test]
+fn cancelling_a_shared_first_send_waits_for_its_own_retirement() {
+    use crate::workspace_model::views::{Change, Scope};
+    for received_handle in [false, true] {
+        let (mut app, _directory, card, target) = fixture_for_provider(Provider::Claude);
+        let channel = crate::model::ChannelId::new();
+        Arc::make_mut(&mut app.durable)
+            .channels
+            .push(crate::model::ProjectChannel {
+                id: channel,
+                project_id: ProjectId::new(),
+                title: "First send".into(),
+                title_source: Default::default(),
+                ordinal: 1,
+                shared: false,
+                cards: vec![card],
+                focused: Some(card),
+                checkout: None,
+            });
+        app.workspace_model.identity = uuid::Uuid::new_v4();
+        let requests = shared_channel(&mut app, channel, card);
+        let (target, attempt, result) = checkpoint(app.start_chat_draft(target));
+        drop(app.draft_start_checkpointed(target, attempt, result));
+        let started = app.chat_ui.attempt(card).unwrap();
+        let start_target = started.target;
+        let draft = started.session.clone();
+        let view = app
+            .workspace_model
+            .views
+            .iter_mut()
+            .find(|view| view.scope == Scope::Channel(channel))
+            .unwrap();
+        view.panes[0].kind = CardKind::Chat(draft.clone());
+        let admitted = if received_handle {
+            let handle = super::tests::fixture_handle(&app, card, None);
+            handle.replace_snapshot_for_test(Snapshot::default());
+            let hosted = handle.session();
+            drop(app.handle_chat_ui(Action::Ready(
+                start_target,
+                Ready(Arc::new(Mutex::new(Some(Ok(handle))))),
+            )));
+            hosted
+        } else {
+            draft.clone()
+        };
+        let view = app
+            .workspace_model
+            .views
+            .iter_mut()
+            .find(|view| view.scope == Scope::Channel(channel))
+            .unwrap();
+        view.revision += 1;
+        view.panes[0].kind = CardKind::Chat(admitted.clone());
+        drop(app.reconcile_shared_views());
+        while requests.try_recv().is_some() {}
+
+        let composer = runtime(&app, card).target;
+        drop(app.handle_chat_ui(Action::CancelQueued(composer)));
+        assert!(app.chat_start_pending(card));
+        assert_eq!(
+            runtime(&app, card).composer.text(),
+            "First prompt remains local"
+        );
+        assert_eq!(
+            app.persistent_workspace().chat_drafts[&card],
+            "First prompt remains local"
+        );
+        drop(app.reconcile_shared_views());
+        assert_eq!(
+            app.card_state(card).unwrap().kind,
+            CardKind::Chat(admitted.clone())
+        );
+        assert!(requests.try_recv().is_none());
+        if !received_handle {
+            drop(app.handle_chat_ui(Action::Ready(
+                start_target,
+                Ready(Arc::new(Mutex::new(Some(Err(chat::StartFailure::retry(
+                    "lost reply",
+                )))))),
+            )));
+        }
+        let retirement = app.chat_ui.first_send_rollbacks[&card].target;
+        assert!(app.chat_ui.retiring.contains(&retirement));
+        let stale = app.chat_ui.next_target(card);
+        drop(app.handle_chat_ui(Action::Retired(stale, Ok(()))));
+        assert!(app.chat_start_pending(card));
+        assert!(requests.try_recv().is_none());
+        drop(app.handle_chat_ui(Action::Retired(retirement, Ok(()))));
+        assert!(!app.chat_start_pending(card));
+        assert_eq!(
+            app.card_state(card).unwrap().kind,
+            CardKind::Chat(draft.clone())
+        );
+        if received_handle {
+            assert!(matches!(requests.try_recv(), Some(ModelEdit::ChangeView {
+                change: Change::Update { before, pane }, ..
+            }) if before.kind == CardKind::Chat(admitted) && pane.kind == CardKind::Chat(draft)));
+        }
+    }
+}
+
+#[test]
 fn refused_or_unavailable_first_start_checkpoint_preserves_draft_and_never_starts() {
     for unavailable in [false, true] {
         let (mut app, _directory, card, target) = fixture();
