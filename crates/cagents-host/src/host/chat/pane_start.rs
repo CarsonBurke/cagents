@@ -1,4 +1,6 @@
 //! First-send ownership belongs to a pane, not its speculative conversation ID.
+mod holder_checks;
+
 use super::*;
 use crate::{
     host::model::{EditError, Registry},
@@ -112,13 +114,8 @@ fn binding_owns_work(
     use crate::daemon::holder_registry::{self as holders, Kind};
     for kind in [Kind::Native, Kind::Terminal] {
         let directory = holders::directory(kind).map_err(unavailable)?;
-        for allocation in &allocations {
-            if holders::recovery_candidate(&holders::socket(&directory, *allocation), kind)
-                .map_err(unavailable)?
-                .is_some()
-            {
-                return Ok(true);
-            }
+        if holder_checks::any_retained(&directory, kind, &allocations).map_err(unavailable)? {
+            return Ok(true);
         }
     }
     Ok(false)
