@@ -7071,6 +7071,12 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         &self.executor
     }
 
+    /// A GitHub CLI service whose commands run under this service's
+    /// executor, and so under its limits.
+    pub fn github(&self, gh: impl Into<PathBuf>) -> crate::github::GitHubService<E> {
+        crate::github::GitHubService::new(gh, Arc::clone(&self.executor))
+    }
+
     /// Runs one Git command, recording a failure to *launch* it. The exit code
     /// is left to the caller, because several Git commands answer a question
     /// with a non-zero exit rather than by failing.

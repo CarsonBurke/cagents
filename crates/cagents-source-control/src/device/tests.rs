@@ -222,8 +222,9 @@ fn source_control_requests_are_answered_by_the_devices_git() {
 #[test]
 fn an_expired_device_push_does_not_start_another_git_command() {
     use cagents::process::{CancellationToken, CommandSpec, ProcessExecutor, ProcessFailureKind};
-    let executor = DevicePushExecutor {
+    let executor = DeadlineExecutor {
         deadline: std::time::Instant::now(),
+        per_command: std::time::Duration::from_secs(30),
     };
     let failure = executor
         .execute(&CommandSpec::new("git"), &CancellationToken::new())
@@ -288,4 +289,111 @@ fn an_unknown_request_says_the_device_predates_it() {
     let error = execute(r#"{"Later":{"worktree":"/srv"}}"#.into()).unwrap_err();
     assert!(crate::predates_request(&error), "{error}");
     assert!(!crate::predates_request("gh: connection refused"));
+}
+
+/// gh's GitHub reads and pull request creation run under a deadline within
+/// the window's two-minute wait, each command under one shorter still, so a
+/// hung gh can't outlive the window's request and pile up behind the next.
+#[test]
+fn a_device_github_request_runs_under_a_deadline() {
+    use cagents::process::{CancellationToken, CommandSpec, ProcessExecutor, ProcessFailureKind};
+    use cagents::repository::RepositoryRequest;
+    use std::time::Duration;
+
+    let github = RepositoryRequest::GitHub {
+        worktree: "/srv".into(),
+        revalidate: true,
+        branches: Vec::new(),
+    };
+    let executor = DeadlineExecutor::for_request(&github).unwrap();
+    let budget = executor
+        .deadline
+        .saturating_duration_since(std::time::Instant::now());
+    assert!(budget < Duration::from_secs(120), "{budget:?}");
+    assert!(executor.per_command < budget);
+    let create = RepositoryRequest::CreatePullRequest {
+        worktree: "/srv".into(),
+        request: cagents::github::CreatePullRequestRequest {
+            repository: cagents::github::GitHubRepoKey::new("github.com", None, "o", "r").unwrap(),
+            base: "main".into(),
+            head: "feat".into(),
+            title: "Feat".into(),
+            body: String::new(),
+            draft: false,
+            labels: Vec::new(),
+            reviewers: Vec::new(),
+        },
+    };
+    assert!(DeadlineExecutor::for_request(&create).is_some());
+
+    let executor = DeadlineExecutor {
+        deadline: std::time::Instant::now() + Duration::from_secs(60),
+        per_command: Duration::from_millis(200),
+    };
+    let started = std::time::Instant::now();
+    let failure = executor
+        .execute(
+            &CommandSpec::new("sleep").arg("30"),
+            &CancellationToken::new(),
+        )
+        .unwrap_err();
+    assert_eq!(failure.kind, ProcessFailureKind::TimedOut);
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+/// The device's gh runs through the request's executor, and so under its
+/// deadline, rather than one of its own.
+#[test]
+fn a_device_github_read_runs_gh_through_the_requests_executor() {
+    use cagents::process::{
+        CancellationToken, CommandSpec, ProcessExecutor, ProcessFailure, ProcessFailureKind,
+        ProcessOutput, SystemProcessExecutor, process_failure,
+    };
+    use cagents::repository::{RepositoryReply, RepositoryRequest, RepositoryService};
+
+    #[derive(Default)]
+    struct Refusing(std::sync::Mutex<Vec<std::path::PathBuf>>);
+    impl ProcessExecutor for Refusing {
+        fn execute(
+            &self,
+            command: &CommandSpec,
+            cancellation: &CancellationToken,
+        ) -> Result<ProcessOutput, ProcessFailure> {
+            if command.program.ends_with("gh") {
+                self.0.lock().unwrap().push(command.program.clone());
+                return Err(process_failure(
+                    command,
+                    ProcessFailureKind::TimedOut,
+                    "refused",
+                    false,
+                ));
+            }
+            SystemProcessExecutor.execute(command, cancellation)
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(directory.path()).unwrap();
+    git_output(&root, &["init", "-q", "--template=", "-b", "main"]);
+    git_output(
+        &root,
+        &["remote", "add", "origin", "https://github.com/o/r"],
+    );
+    let executor = std::sync::Arc::new(Refusing::default());
+    let service = RepositoryService::new("git", executor.clone());
+    let reply = crate::run(
+        RepositoryRequest::GitHub {
+            worktree: root,
+            revalidate: false,
+            branches: Vec::new(),
+        },
+        &service,
+        None,
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    let RepositoryReply::GitHub(read) = reply else {
+        panic!("a GitHub read has a GitHub reply");
+    };
+    assert!(!executor.0.lock().unwrap().is_empty(), "{read:?}");
 }

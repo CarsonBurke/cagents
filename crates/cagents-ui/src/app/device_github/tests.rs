@@ -270,3 +270,99 @@ fn a_checkout_without_a_pull_request_opens_the_create_dialog() {
     assert_eq!(dialog.worktree.as_deref(), Some(device.linked.as_path()));
     assert_eq!(dialog.head, "feat/reporting");
 }
+
+impl Device {
+    /// Whether the last read asked the device's gh only for what changed.
+    fn revalidated(&self) -> bool {
+        match &self.app.device_github.projects[&self.project_id].sent {
+            Some(RepositoryRequest::GitHub { revalidate, .. }) => *revalidate,
+            other => panic!("no GitHub read was sent: {other:?}"),
+        }
+    }
+
+    fn refresh(&mut self, generation: u64) {
+        self.app
+            .sidebar_model
+            .projects
+            .iter_mut()
+            .for_each(|project| project.reloading = true);
+        self.load(generation);
+    }
+}
+
+/// A reload asks the device's gh only whether anything changed, whatever
+/// GitHub last said, so a project GitHub failed for doesn't cost a full
+/// listing every minute; a refresh someone asked for reads it all.
+#[test]
+fn a_device_reload_asks_only_what_changed_whatever_github_said() {
+    let mut device = Device::new();
+    assert!(device.revalidated(), "not yet read");
+    device.read(Err("gh: connection refused".into()));
+    device.load(2);
+    assert!(device.revalidated(), "after a failure");
+    device.read(Ok(GitHubRead {
+        availability: GitHubAvailability::Unauthenticated,
+        head_repositories: Vec::new(),
+    }));
+    device.load(3);
+    assert!(device.revalidated(), "signed out");
+    device.read(ready(Vec::new()));
+    device.refresh(4);
+    assert!(!device.revalidated(), "a refresh reads everything");
+}
+
+/// A device GitHub has rate limited isn't asked again until the limit
+/// resets.
+#[test]
+fn a_rate_limited_device_is_asked_again_only_after_the_reset() {
+    let limited = |retry_at| {
+        Ok(GitHubRead {
+            availability: GitHubAvailability::RateLimited {
+                limit: crate::github::polling::RateLimit::secondary(retry_at),
+            },
+            head_repositories: Vec::new(),
+        })
+    };
+    let now = crate::github::polling::now();
+    let mut device = Device::new();
+    device.read(limited(now + 120));
+    device.load(2);
+    assert!(!device.reading(), "limited");
+    device.refresh(3);
+    assert!(!device.reading(), "not even when refreshed");
+
+    device.read(limited(now.saturating_sub(1)));
+    device.load(4);
+    assert!(device.reading(), "reset");
+}
+
+/// The device's gh creates a pull request in the dialog's checkout, or the
+/// project's main one, and a project that left the window says so rather
+/// than asking the device about no checkout at all.
+#[test]
+fn a_device_pull_request_is_created_in_a_checkout_of_an_open_project() {
+    let mut device = Device::new();
+    let app = &device.app;
+    assert_eq!(
+        app.device_pull_request_worktree(device.project_id, Some(&device.linked)),
+        Ok(device.linked.clone())
+    );
+    assert_eq!(
+        app.device_pull_request_worktree(device.project_id, None),
+        Ok(device.main.clone())
+    );
+    assert_eq!(
+        app.device_pull_request_worktree(ProjectId::new(), None),
+        Err(PROJECT_CLOSED)
+    );
+
+    // Closing the project forgets what its device read.
+    device.app.device_github.forget(device.project_id);
+    assert!(
+        !device
+            .app
+            .device_github
+            .projects
+            .contains_key(&device.project_id)
+    );
+}

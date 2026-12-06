@@ -131,7 +131,7 @@ fn run<E: ProcessExecutor>(
             branches,
         } => RepositoryReply::GitHub(read_github(
             service,
-            &GitHubService::system("gh"),
+            &service.github("gh"),
             &worktree,
             revalidate,
             &branches,
@@ -139,7 +139,8 @@ fn run<E: ProcessExecutor>(
         )),
         RepositoryRequest::CreatePullRequest { request, .. } => {
             RepositoryReply::PullRequestCreated(
-                GitHubService::system("gh")
+                service
+                    .github("gh")
                     .create(&request, cancellation)
                     .map_err(|error| error.to_string()),
             )

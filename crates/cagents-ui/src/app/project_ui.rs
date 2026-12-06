@@ -1314,6 +1314,7 @@ impl Cagents {
             cancellation.cancel();
         }
         self.github_availability.remove(&id);
+        self.device_github.forget(id);
         self.review_repositories.remove(&id);
         self.review_watches.remove(&id);
         self.project_ui.release_project_avatar(id);

@@ -24,6 +24,9 @@ struct Project {
     /// Why this device can't read GitHub for the window, when it predates
     /// asking it to, and when it said so.
     outdated: Option<(String, Instant)>,
+    /// The last request sent, for tests to see what was asked.
+    #[cfg(test)]
+    sent: Option<RepositoryRequest>,
 }
 
 /// How long a device too old to read GitHub isn't asked again, unless
@@ -48,7 +51,16 @@ pub(super) enum Page {
     PullRequests,
 }
 
+/// Why a device window's Create pull request can't go ahead once its
+/// project has left the window.
+pub(super) const PROJECT_CLOSED: &str = "This project is no longer open in this window, so its pull request can't be created. Open the project again, then create it.";
+
 impl State {
+    /// Drops what a project that left the window was read to have.
+    pub(super) fn forget(&mut self, project_id: ProjectId) {
+        self.projects.remove(&project_id);
+    }
+
     /// Asks every project's device again, as once it has been updated.
     pub(super) fn device_updated(&mut self) {
         for project in self.projects.values_mut() {
@@ -74,12 +86,10 @@ impl Cagents {
             state.outdated = None;
         }
         self.show_device_github(project_id);
-        let revalidate = !asked
-            && self
-                .github_availability
-                .get(&project_id)
-                .is_some_and(|availability| availability.repository_key().is_some());
-        self.read_device_github(project_id, revalidate)
+        // Only a read someone asked for reads the listing regardless; any
+        // other, whatever GitHub last said, costs one conditional request
+        // when nothing changed.
+        self.read_device_github(project_id, !asked)
     }
 
     /// Asks the device's gh for a project's GitHub state, unless it is being
@@ -104,6 +114,12 @@ impl Cagents {
         {
             return Task::none();
         }
+        if let Some(GitHubAvailability::RateLimited { limit }) =
+            self.github_availability.get(&project_id)
+            && crate::github::polling::now() < limit.retry_at
+        {
+            return Task::none();
+        }
         if state.reading {
             state.again |= !revalidate;
             return Task::none();
@@ -123,6 +139,10 @@ impl Cagents {
             revalidate,
             branches,
         };
+        #[cfg(test)]
+        {
+            state.sent = Some(request.clone());
+        }
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
                 cagents_source_control::answer_repository(request, &CancellationToken::default())?
@@ -228,6 +248,7 @@ impl Cagents {
             worktree.head_repository = state.heads.get(&worktree.path).cloned();
         }
         apply_attached_worktree_prs(row, &state.records, &[]);
+        row.show_newest_pull_requests(&self.pull_request_observations);
     }
 
     /// Opens a device project's repository, or its pull requests, on GitHub,
@@ -265,6 +286,23 @@ impl Cagents {
                 Task::none()
             }
         }
+    }
+
+    /// The device checkout whose gh creates a device window's pull request:
+    /// the dialog's own, or else its project's main checkout. A project that
+    /// left the window has neither, and the dialog stays open to say so.
+    pub(super) fn device_pull_request_worktree(
+        &self,
+        project_id: ProjectId,
+        worktree: Option<&Path>,
+    ) -> Result<PathBuf, &'static str> {
+        if let Some(worktree) = worktree {
+            return Ok(worktree.to_path_buf());
+        }
+        self.sidebar_model
+            .project(project_id)
+            .map(|project| project.primary_worktree().to_path_buf())
+            .ok_or(PROJECT_CLOSED)
     }
 
     /// Why a device project has no GitHub repository to act on.

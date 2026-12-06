@@ -20519,14 +20519,20 @@ impl Cagents {
                 let generation = self.pull_request_dialog_generation;
                 // A device window's checkouts are on the device, whose gh
                 // creates it.
-                let device_worktree = crate::device::is_remote().then(|| {
-                    dialog.worktree.clone().unwrap_or_else(|| {
-                        self.sidebar_model
-                            .project(dialog.project_id)
-                            .map(|project| project.primary_worktree().to_path_buf())
-                            .unwrap_or_default()
-                    })
-                });
+                let device_worktree = if crate::device::is_remote() {
+                    match self
+                        .device_pull_request_worktree(dialog.project_id, dialog.worktree.as_deref())
+                    {
+                        Ok(worktree) => Some(worktree),
+                        Err(reason) => {
+                            self.status = Some(TransientNotice::error(reason.to_owned()));
+                            self.pull_request_dialog = Some(dialog);
+                            return Task::none();
+                        }
+                    }
+                } else {
+                    None
+                };
                 cosmic::task::future(async move {
                     let mut dialog = dialog;
                     let result = tokio::task::spawn_blocking(move || match device_worktree {
