@@ -32,6 +32,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.hours
@@ -338,6 +339,41 @@ class RemoteControllerTest {
             ConnectionState.Connecting("The computer's cagents daemon is stopping."),
             controller.state.value.connection,
         )
+    }
+
+    @Test
+    fun aBridgeThatCantStartYetIsTriedAgainUntilItCan() = runTest {
+        val controller = controller()
+        // As when the computer's cagents is restarting: the bridge exits saying why.
+        bridge.refusals += ConnectFailure.Refused("cagents isn't running on this computer.", passing = true)
+        controller.start()
+        val waiting = controller.await { it.connection is ConnectionState.Retrying }.connection as ConnectionState.Retrying
+        assertEquals("cagents isn't running on this computer.", waiting.message)
+
+        // Back, it answers the hello with a refusal that may pass too, then for real.
+        val busy = bridge.accept()
+        assertEquals("hello", busy.next()["type"]!!.jsonPrimitive.content)
+        busy.send("""{"type":"error","error":{"code":"unavailable","message":"The daemon is starting."}}""")
+        controller.await { (it.connection as? ConnectionState.Retrying)?.message == "The daemon is starting." }
+
+        val connection = bridge.acceptWelcomed()
+        connection.ok(connection.expect("sessions.watch"))
+        connection.ok(connection.expect("notifications.watch"))
+        connection.send(sessionsEvent("working"))
+        val live = controller.await { it.live }
+        assertEquals(ConnectionState.Connected, live.connection)
+    }
+
+    @Test
+    fun anIncompatibleBridgeWaitsForThePerson() = runTest {
+        val controller = controller()
+        controller.start()
+        val old = bridge.accept()
+        old.next()
+        old.send("""{"type":"error","error":{"code":"unsupported_api","message":"Update cagents."}}""")
+        controller.await { it.connection is ConnectionState.NeedsAction }
+        runCurrent()
+        assertEquals(1, bridge.opens)
     }
 
     @Test
@@ -1298,7 +1334,7 @@ class RemoteControllerTest {
             assertEquals(ConnectionState.Connected, controller.state.value.connection)
         }
         busy()
-        assertTrue(controller.state.value.connection != ConnectionState.Connected)
+        assertNotEquals<ConnectionState>(ConnectionState.Connected, controller.state.value.connection)
         bridge.acceptWelcomed()
     }
 }

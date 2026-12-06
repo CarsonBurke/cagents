@@ -139,11 +139,13 @@ private fun StateBanner(connection: ConnectionState, onRetry: () -> Unit, onSett
                 Banner(Icons.Outlined.Key, failure.message.orEmpty(), actions = listOf("Review" to onReviewHostKey))
             is ConnectFailure.Unauthorized ->
                 Banner(Icons.Outlined.Key, failure.message.orEmpty(), actions = listOf("Settings" to onSettings))
+            // Such as a cagents too old for this app: worth trying again once it's updated.
             else ->
                 Banner(
                     Icons.Outlined.Error,
                     failure.message.orEmpty(),
-                    actions = listOf("Settings" to onSettings),
+                    actions = listOf("Try again" to onRetry, "Settings" to onSettings),
+                    actionsBelow = true,
                     error = true,
                 )
         }

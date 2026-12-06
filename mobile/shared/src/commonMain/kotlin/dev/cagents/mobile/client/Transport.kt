@@ -67,8 +67,13 @@ sealed class ConnectFailure(message: String, cause: Throwable? = null) : Excepti
         override val retry get() = false
     }
 
-    /** The bridge refused to start or speak with this app. */
-    class Refused(message: String) : ConnectFailure(message) {
-        override val retry get() = false
+    /**
+     * The bridge refused to start or speak with this app. A [passing] one
+     * may not refuse next time, as when cagents isn't running on the
+     * computer yet: it is tried again, as a dropped connection is, rather
+     * than waiting for the person.
+     */
+    class Refused(message: String, private val passing: Boolean = false) : ConnectFailure(message) {
+        override val retry get() = passing
     }
 }

@@ -402,7 +402,9 @@ private class SshLineChannel(
     private suspend fun refusal(): ConnectFailure? = withContext(Dispatchers.IO) {
         stderrReader.join(1_000)
         val text = synchronized(stderr) { stderr.toString().trim() }
-        text.takeIf { it.isNotEmpty() }?.let { ConnectFailure.Refused(it) }
+        // Why it exited before speaking, such as cagents not running there
+        // yet, which may well have changed by the next attempt.
+        text.takeIf { it.isNotEmpty() }?.let { ConnectFailure.Refused(it, passing = true) }
     }
 
     override suspend fun writeLine(line: String) = writeLock.withLock {

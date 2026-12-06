@@ -65,7 +65,10 @@ class BridgeSession(
             if (line.isBlank()) continue
             return when (val decoded = decode(line)) {
                 is ServerLine.WelcomeLine -> decoded.welcome
-                is ServerLine.Error -> throw ConnectFailure.Refused(decoded.error.message)
+                is ServerLine.Error -> throw ConnectFailure.Refused(
+                    decoded.error.message,
+                    passing = decoded.error.code == ErrorCode.Unavailable || decoded.error.code == ErrorCode.Internal,
+                )
                 else -> throw ConnectFailure.Refused("cagents answered unexpectedly; update cagents or the app.")
             }
         }
