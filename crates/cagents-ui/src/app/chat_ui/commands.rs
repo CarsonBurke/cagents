@@ -1251,8 +1251,8 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::super::tests::{
-        KNOWN_THREAD, chat_runtime, composer_key_messages, live_chat, permission_key, settle,
-        visible_text,
+        KNOWN_THREAD, chat_runtime, composer_key_messages, live_chat, live_chat_for_provider,
+        permission_key, settle, visible_text,
     };
     use super::*;
 
@@ -1284,6 +1284,65 @@ mod tests {
 
     mod history_ack {
         use super::*;
+
+        #[test]
+        fn a_confirmed_omp_refusal_keeps_its_attachments_and_the_newer_draft() {
+            chat::attachment_assets::with_test_image(|image| {
+                for has_newer_draft in [false, true] {
+                    let mut app = crate::app::tests::context_inspector_test_app(false);
+                    let card = live_chat_for_provider(
+                        &mut app,
+                        crate::agent::Provider::Omp,
+                        Some(KNOWN_THREAD),
+                    );
+                    let target = chat_runtime(&app, card).target;
+                    app.chat_runtime_mut(target)
+                        .unwrap()
+                        .replace_attachments(vec![image.clone()]);
+                    sending(&mut app, card, "keep this refused message");
+                    let id = chat_runtime(&app, card).commands.in_flight().unwrap().id;
+                    let runtime = app.chat_runtime_mut(target).unwrap();
+                    if has_newer_draft {
+                        runtime.replace_draft(text_editor::Content::with_text("newer draft"));
+                    }
+                    let mut snapshot = (*runtime.snapshot).clone();
+                    snapshot.generation += 1;
+                    snapshot.busy = true;
+                    snapshot
+                        .items
+                        .push(user_text("extension", "Run the extension's check."));
+                    show_chat_snapshot_for_test(&mut app, card, snapshot);
+                    let error = format!(
+                        "{} Another turn is running.",
+                        chat::failure::OMP_PROMPT_REFUSED
+                    );
+                    settle(&mut app, card, Err(error.clone()));
+                    drop(app.update(Message::ChatUi(Action::CommandFinished(
+                        target,
+                        id,
+                        Err(error),
+                    ))));
+
+                    if has_newer_draft {
+                        let runtime = app.chat_runtime_mut(target).unwrap();
+                        assert_eq!(runtime.unsent_text(), "newer draft");
+                        runtime.history.release_if_idle();
+                        drop(app.update(Message::ChatUi(Action::HistoryOlder(target))));
+                    }
+                    let runtime = chat_runtime(&app, card);
+                    assert!(runtime.snapshot.busy, "the extension turn remains active");
+                    assert_eq!(runtime.composer.text(), "keep this refused message");
+                    assert_eq!(runtime.attachments, [image.clone()]);
+                    if has_newer_draft {
+                        drop(app.update(Message::ChatUi(Action::HistoryNewer(target))));
+                        let runtime = chat_runtime(&app, card);
+                        assert_eq!(runtime.composer.text(), "newer draft");
+                        assert!(runtime.attachments.is_empty());
+                    }
+                    assert!(chat_runtime(&app, card).commands.in_flight().is_none());
+                }
+            });
+        }
 
         #[test]
         fn accepted_prompt_keeps_the_newer_draft_while_browsing_history() {

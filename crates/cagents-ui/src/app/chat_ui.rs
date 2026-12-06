@@ -5353,6 +5353,21 @@ impl Runtime {
         self.resend = Some(queued);
     }
 
+    fn restore_refused_omp_prompt(&mut self, prompt: prompt::LocalPrompt, error: String) {
+        let text = prompt.text().to_owned();
+        let attachments = prompt.attachments;
+        if self.has_unsent_words_or_attachments() || self.history.is_browsing() {
+            self.history.remember_recoverable(text, attachments);
+            self.note(format!(
+                "{error} Use Up at the start of the composer to recall this prompt."
+            ));
+        } else {
+            self.prepend_to_draft(&text, attachments);
+            self.note(error);
+        }
+        self.prepare_local_prompt();
+    }
+
     /// Puts `text` in the composer ahead of whatever is typed there, with the
     /// caret at its end, and adds `attachments` before the draft's own.
     fn prepend_to_draft(&mut self, text: &str, attachments: Vec<Attachment>) {
@@ -16626,13 +16641,27 @@ impl Cagents {
                 None
             }
             (QueuedStep::Prompt, Ok(())) => Some(None),
+            (QueuedStep::Prompt, Err(error))
+                if provider == Provider::Omp
+                    && error.starts_with(chat::failure::OMP_PROMPT_REFUSED) =>
+            {
+                let queued = runtime.queued.take().expect("first prompt still pending");
+                runtime.restore_refused_omp_prompt(queued.prompt, error);
+                let _ = runtime.present();
+                self.persist();
+                return Task::none();
+            }
             (QueuedStep::Prompt, Err(error)) => {
                 // The conversation is new, so a message of the reader's in
                 // it can only be this one.
                 let arrived = runtime
                     .handle()
                     .is_some_and(|handle| handle.has_accepted_user_input());
-                if !arrived {
+                if !arrived
+                    && !(provider == Provider::Omp
+                        && chat::failure::DeliveryOutcome::parse(&error)
+                            .is_some_and(|outcome| outcome.unknown))
+                {
                     return self.revert_chat_draft(target, Some(error));
                 }
                 Some(Some(error))
@@ -16649,20 +16678,32 @@ impl Cagents {
             .take()
             .map(|queued| (queued.prompt.text().to_owned(), queued.prompt.attachments));
         let _ = runtime.present();
+        let unconfirmed = provider == Provider::Omp
+            && error.as_deref().is_some_and(|error| {
+                chat::failure::DeliveryOutcome::parse(error).is_some_and(|outcome| outcome.unknown)
+            });
         // A delivery report about a message that arrived anyway says
         // nothing more the reader can act on.
-        if let Some(error) = error
-            && chat::failure::DeliveryOutcome::parse(&error).is_none()
-        {
-            runtime.note(format!(
-                "The first message arrived, but its sending reported: {error}"
-            ));
+        if let Some(error) = error {
+            match chat::failure::DeliveryOutcome::parse(&error) {
+                Some(outcome) if outcome.unknown && provider == Provider::Omp => {
+                    runtime.note(error)
+                }
+                None => runtime.note(format!(
+                    "The first message arrived, but its sending reported: {error}"
+                )),
+                Some(_) => {}
+            }
         }
         if let Some((text, attachments)) = text {
-            runtime.remember_with_attachments(text, attachments);
+            if unconfirmed {
+                runtime.history.remember_recoverable(text, attachments);
+            } else {
+                runtime.remember_with_attachments(text, attachments);
+            }
         }
         runtime.refresh();
-        if let Some(prompt) = first_prompt {
+        if !unconfirmed && let Some(prompt) = first_prompt {
             self.name_channel_from_prompt(target, &prompt);
         }
         Task::none()
@@ -21566,6 +21607,20 @@ impl Cagents {
                             let note = recall.refused(label, listed, Some(&error));
                             runtime.note_attempt(note);
                         }
+                        None
+                    }
+                    (Err(error), None)
+                        if provider == Provider::Omp
+                            && error.starts_with(chat::failure::OMP_PROMPT_REFUSED) =>
+                    {
+                        let later = runtime.commands.withdraw_messages();
+                        runtime.take_back_lined_up(later);
+                        if let Some(outgoing) = pending.outgoing.take() {
+                            runtime.restore_refused_omp_prompt(outgoing.prompt, error);
+                        } else {
+                            runtime.note(error);
+                        }
+                        self.persist();
                         None
                     }
                     (Err(error), None) => {

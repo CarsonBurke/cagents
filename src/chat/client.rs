@@ -403,7 +403,18 @@ struct Wire {
 }
 struct PendingCommand {
     prompt: bool,
+    awaits_prompt_receipt: bool,
     reply: crossbeam_channel::Sender<Result<Option<crate::model::TerminalSession>, StartFailure>>,
+}
+impl PendingCommand {
+    fn disconnected(self, detail: &str) {
+        let error = if self.awaits_prompt_receipt {
+            super::failure::delivery::LOST_DELIVERY_OUTCOME
+        } else {
+            detail
+        };
+        let _ = self.reply.try_send(Err(error.into()));
+    }
 }
 type Pending = Arc<Mutex<BTreeMap<u64, PendingCommand>>>;
 type FilePending =
@@ -3724,7 +3735,11 @@ impl ClientHandle {
                     let _=reader_stream.shutdown(Shutdown::Both);
                     let replies=std::mem::take(&mut *pending.lock().unwrap_or_else(|p|p.into_inner()));
                     for (request,reply) in replies {
-                        let _=reply.reply.try_send(if Some(request)==envelope.request_id { Ok(terminal.clone()) } else { Err("Chat was explicitly closed".into()) });
+                        if Some(request) == envelope.request_id {
+                            let _ = reply.reply.try_send(Ok(terminal.clone()));
+                        } else {
+                            reply.disconnected("Chat was explicitly closed");
+                        }
                     }
                     for (_,reply) in std::mem::take(&mut *file_pending.lock().unwrap_or_else(|p|p.into_inner())) {let _=reply.try_send(Err("Chat was explicitly closed".into()));}
                     for (_,reply) in std::mem::take(&mut *text_copy_pending.lock().unwrap_or_else(|p|p.into_inner())) {let _=reply.try_send(Err("Chat was explicitly closed".into()));}
@@ -3962,7 +3977,7 @@ impl ClientHandle {
             }
             let _=visibility_stop.try_send(());
             for (_, reply) in std::mem::take(&mut *pending.lock().unwrap_or_else(|p| p.into_inner())) {
-                let _ = reply.reply.try_send(Err(failure.clone().into()));
+                reply.disconnected(&failure);
             }
             for (_,reply) in std::mem::take(&mut *file_pending.lock().unwrap_or_else(|p|p.into_inner())) {
                 let _=reply.try_send(Err(failure.clone()));
@@ -4149,6 +4164,13 @@ impl ClientHandle {
         if !self.is_connected() {
             return Err(disconnected.into());
         }
+        let awaits_prompt_receipt = match &request {
+            ClientRequest::ChatCommand { command, .. }
+            | ClientRequest::ChatDeliver { command, .. } => {
+                command.awaits_prompt_receipt(self.inner.session.launch.provider)
+            }
+            _ => false,
+        };
         let id = self.inner.next.fetch_add(1, Ordering::Relaxed);
         let (reply, response) = crossbeam_channel::bounded(1);
         {
@@ -4159,6 +4181,7 @@ impl ClientHandle {
             pending.insert(
                 id,
                 PendingCommand {
+                    awaits_prompt_receipt,
                     prompt: matches!(
                         &request,
                         ClientRequest::ChatCommand {
@@ -4174,12 +4197,22 @@ impl ClientHandle {
             );
         }
         let result = transmit(&self.inner.wire, &self.inner.proof, id, request)
-            .map_err(StartFailure::from)
+            .map_err(|error| {
+                if awaits_prompt_receipt {
+                    super::failure::delivery::LOST_DELIVERY_OUTCOME.into()
+                } else {
+                    StartFailure::from(error)
+                }
+            })
             .and_then(|()| {
                 response
                     .recv_timeout(Duration::from_secs(40))
                     .map_err(|_| {
-                        "Chat request acknowledgement timed out; do not retry blindly".to_string()
+                        if awaits_prompt_receipt {
+                            super::failure::delivery::LOST_DELIVERY_OUTCOME
+                        } else {
+                            "Chat request acknowledgement timed out; do not retry blindly"
+                        }
                     })?
             });
         self.inner

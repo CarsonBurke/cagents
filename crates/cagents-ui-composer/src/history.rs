@@ -5,9 +5,10 @@ use cagents::{
     chat::{self, Attachment, ItemContent},
 };
 
-/// Sent prompts and the one unsent draft set aside during recall.
+/// Sent prompts, recoverable submissions, and the draft set aside during recall.
 pub struct History<Editor> {
     entries: Vec<Prompt>,
+    recoverable: Vec<Prompt>,
     browse: Option<Browse<Editor>>,
 }
 
@@ -41,6 +42,7 @@ impl<Editor> Default for History<Editor> {
     fn default() -> Self {
         Self {
             entries: Vec::new(),
+            recoverable: Vec::new(),
             browse: None,
         }
     }
@@ -60,7 +62,8 @@ impl<Editor> History<Editor> {
     pub fn navigation(&self, on_first_line: bool) -> (bool, bool) {
         let browsing = self.is_browsing();
         (
-            !self.entries.is_empty() && (browsing || on_first_line),
+            (!self.entries.is_empty() || !self.recoverable.is_empty())
+                && (browsing || on_first_line),
             browsing,
         )
     }
@@ -80,15 +83,37 @@ impl<Editor> History<Editor> {
     /// Consecutive sends of the same text and files form one history entry.
     pub fn remember(&mut self, text: String, attachments: Vec<Attachment>) {
         let prompt = Prompt { text, attachments };
+        if !self.is_browsing() {
+            self.recoverable.retain(|recovered| recovered != &prompt);
+        }
         if self.entries.last() != Some(&prompt) {
+            if let Some(browse) = &mut self.browse
+                && browse.index >= self.entries.len()
+            {
+                browse.index += 1;
+            }
             self.entries.push(prompt);
+        }
+    }
+
+    /// Keeps an unsent submission separate from both the live draft and the
+    /// accepted prompts that a transcript refresh can reconstruct.
+    pub fn remember_recoverable(&mut self, text: String, attachments: Vec<Attachment>) {
+        let prompt = Prompt { text, attachments };
+        if !self.recoverable.contains(&prompt) {
+            self.recoverable.push(prompt);
         }
     }
 
     /// Files submitted with a recalled prompt are consumed from the draft.
     /// Its inline images still belong to its own text.
     pub fn finish_send(&mut self, sent: &[Attachment]) -> Option<Draft<Editor>> {
-        let mut draft = self.take_draft()?;
+        let Browse { index, mut draft } = self.browse.take()?;
+        if index >= self.entries.len() {
+            // A recovered submission keeps its own files. Its send has no
+            // claim on the unrelated draft that is waiting to be restored.
+            return Some(draft);
+        }
         draft.attachments.retain(|attachment| {
             attachment.reference.is_some()
                 || !sent
@@ -105,9 +130,10 @@ impl<Editor> History<Editor> {
         older: bool,
         capture: impl FnOnce() -> Draft<Editor>,
     ) -> Step<'_, Editor> {
+        let available = self.entries.len() + self.recoverable.len();
         match (&mut self.browse, older) {
             (None, true) => {
-                let Some(index) = self.entries.len().checked_sub(1) else {
+                let Some(index) = available.checked_sub(1) else {
                     return Step::Unchanged;
                 };
                 self.browse = Some(Browse {
@@ -118,13 +144,19 @@ impl<Editor> History<Editor> {
             (None, false) => return Step::Unchanged,
             (Some(browse), true) if browse.index > 0 => browse.index -= 1,
             (Some(_), true) => return Step::Unchanged,
-            (Some(browse), false) if browse.index + 1 < self.entries.len() => browse.index += 1,
+            (Some(browse), false) if browse.index + 1 < available => browse.index += 1,
             (Some(_), false) => {
                 return Step::Restore(self.take_draft().expect("active history walk"));
             }
         }
         let browse = self.browse.as_ref().expect("active history walk");
-        let prompt = &self.entries[browse.index];
+        let Some(prompt) = self.entries.get(browse.index) else {
+            let recovered = &self.recoverable[browse.index - self.entries.len()];
+            return Step::Recall {
+                text: &recovered.text,
+                attachments: recovered.attachments.clone(),
+            };
+        };
         Step::Recall {
             text: prompt.text.trim_end_matches('\n'),
             attachments: browse
