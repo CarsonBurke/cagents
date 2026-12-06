@@ -168,6 +168,29 @@ sealed class Call(val op: String) {
         override fun params() = buildJsonObject { put("id", id) }
     }
 
+    /**
+     * Asks the computer to wake this phone at [endpoint], encrypting each
+     * wake to [p256dh] and [auth]. [fingerprint] is the phone's SSH key, as
+     * the computer's authorized_keys shows it, which the registration belongs to.
+     */
+    data class RegisterPush(val fingerprint: String, val endpoint: String, val p256dh: String, val auth: String) :
+        Call("notifications.register") {
+        override fun params() = buildJsonObject {
+            put("fingerprint", fingerprint)
+            put("endpoint", endpoint)
+            put("p256dh", p256dh)
+            put("auth", auth)
+        }
+
+        // The endpoint and keys address this phone; they stay out of logs.
+        override fun toString() = "RegisterPush($fingerprint)"
+    }
+
+    /** Asks the computer to stop waking the phone whose SSH key is [fingerprint]. */
+    data class UnregisterPush(val fingerprint: String) : Call("notifications.unregister") {
+        override fun params() = buildJsonObject { put("fingerprint", fingerprint) }
+    }
+
     sealed class OnSession(op: String) : Call(op) {
         abstract val session: String
         override fun params(): JsonObject = buildJsonObject { put("session", session) }

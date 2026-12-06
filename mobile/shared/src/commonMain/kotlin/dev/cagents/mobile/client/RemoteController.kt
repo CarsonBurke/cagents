@@ -446,6 +446,12 @@ class RemoteController(
         _state.update { state -> state.copy(notices = state.notices.filterNot { it.id == notice }) }
     }
 
+    /** Asks the computer to wake this phone; see [Call.RegisterPush]. */
+    suspend fun registerPush(request: Call.RegisterPush) = call(request)
+
+    /** Asks the computer to stop waking the phone whose key is [fingerprint]. */
+    suspend fun unregisterPush(fingerprint: String) = call(Call.UnregisterPush(fingerprint))
+
     private suspend fun call(call: Call) {
         val bridge = current ?: throw ConnectionLost("Not connected to the computer.")
         if (call !is Call.OnSession) {

@@ -19,6 +19,8 @@ data class Welcome(
     @SerialName("conversation_details") val conversationDetails: Boolean = false,
     /** The optional capabilities the computer serves, including ones this app doesn't know. */
     val features: Set<String> = emptySet(),
+    /** How the computer signs its push wakes, when it serves [Feature.PushWake]. */
+    val push: PushOffer? = null,
 ) {
     /** Whether the computer serves [feature]; a computer from before `features` names none but details. */
     fun supports(feature: Feature): Boolean =
@@ -53,7 +55,17 @@ enum class Feature(override val wire: String) : WireEnum {
 
     /** Running the provider's slash commands and naming its skills. */
     SlashCommands("slash_commands"),
+
+    /** Waking the phone through a push service when an agent needs the person; see [PushOffer]. */
+    PushWake("push_wake"),
 }
+
+/**
+ * What the phone registers with its push service: [vapid] is the computer's
+ * P-256 public key, base64url, which signs every wake it sends.
+ */
+@Serializable
+data class PushOffer(val vapid: String)
 
 @Serializable
 data class RemoteError(
@@ -185,7 +197,26 @@ enum class WaitingFor(override val wire: String) : WireEnum {
 data class RequestSummary(
     val kind: RequestKind = RequestKind.Unknown,
     val summary: String = "",
+    /** Which request this is, the same until it is answered. */
+    val id: String? = null,
+    /** Answers this request, and no later one, from outside a watched conversation. */
+    val token: String? = null,
+    /** Answers that need nothing typed, such as allowing once. */
+    val quick: List<QuickAnswer> = emptyList(),
 )
+
+/** One of a request's [RequestSummary.quick] answers: an action and the field answers it sends. */
+@Serializable
+data class QuickAnswer(
+    val label: String = "",
+    val action: String = "",
+    val answers: List<QuickFieldAnswer> = emptyList(),
+    /** Whether it turns the request down. */
+    val declines: Boolean = false,
+)
+
+@Serializable
+data class QuickFieldAnswer(val field: String, val values: List<String> = emptyList())
 
 @Serializable
 data class Agent(
