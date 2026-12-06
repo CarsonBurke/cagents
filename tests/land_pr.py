@@ -414,6 +414,21 @@ class LandTests(unittest.TestCase):
         self.squash_stale("long.txt", self.lines() + tail + "last line\n", after, branch + new_block)
         self.assertEqual(self.run_land(), 0, self.output)
 
+    def test_an_adjacent_new_block_can_reuse_old_text(self):
+        block = "shared a\nshared b\nshared c\nold\nshared d\nshared e\nshared f\n"
+        before = "heading\noriginal block\n" + block + "end of block\n" + self.lines()
+        after = before.replace("old\n", "current\n", 1).replace("line 5\n", "retained\n")
+        branch = after.replace("original block\n", "new block\n" + block + "end of new block\noriginal block\n")
+        self.squash_stale("long.txt", before, after, branch)
+        self.assertEqual(self.run_land(), 0, self.output)
+
+    def test_moving_the_stale_copy_of_a_replacement_is_refused(self):
+        other = "".join(f"other line {n}\n" for n in range(30))
+        self.squash_stale("long.txt", self.lines() + other,
+                          self.lines({5: "main's line 5\n"}) + other, other + self.lines())
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertIn("long.txt lacks", self.output)
+
     def test_a_dropped_addition_repeated_elsewhere_in_the_file_is_still_refused(self):
         # `two` already logs as main's change makes `one` do, so the added line
         # with its context still appears in the stale copy, inside `two`.

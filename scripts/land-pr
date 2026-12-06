@@ -339,14 +339,21 @@ def lacks_change(root, base, head, path, history):
             return subprocess.run(["git", "apply", "--check", "-"], cwd=trees[tree],
                                   input=patch, capture_output=True, env=outside).returncode == 0
 
-        pr_patch = deleted = restored = None
+        pr_patch = deleted = pr_edits = None
         for commit, subject, changes in history:
             if len(changes) != 1 or changes[0][4] != "M":
                 continue
             parent = f"{commit}^"
             patch = file_patch(root, path, parent, commit, 3)
-            header, *hunks = re.split(rb"(?m)^(?=@@ )", patch)
-            parent_to_head = None
+            header, *hunks = HUNK_START.split(patch)
+            if any(re.search(rb"(?m)^-", hunk) for hunk in hunks):
+                # Preserve whole-patch detection when old text moves within
+                # the file, where the edits no longer have a shared location.
+                if applies("head", patch) and not applies("base", patch):
+                    return commit, subject
+                if len(hunks) == 1:
+                    continue
+            parent_to_base = None
             for hunk in hunks:
                 single = header + hunk
                 if not applies("head", single) or applies("base", single):
@@ -356,17 +363,15 @@ def lacks_change(root, base, head, path, history):
                 old, new = hunk_ranges(hunk)
                 removed, added = touched_lines(hunk, old.start, new.start)
                 if removed:
-                    # Check that the old hunk survives at its original site,
-                    # and the PR put its removed lines back there. This also
-                    # covers replacements main has since edited again.
-                    if parent_to_head is None:
-                        parent_to_head = changed_ranges(file_patch(root, path, parent, head, 0))
-                    offset = unchanged_offset(old, parent_to_head)
-                    if offset is None:
-                        continue
-                    if restored is None:
-                        restored = {line for _, after in changed_ranges(pr_patch) for line in after}
-                    if any(line + offset not in restored for line in removed):
+                    # Locate the old text's site on main before comparing
+                    # the PR. A new copy elsewhere can fool Git's apply check.
+                    if parent_to_base is None:
+                        parent_to_base = changed_ranges(file_patch(root, path, parent, base, 0))
+                    if pr_edits is None:
+                        pr_edits = [(hunk_ranges(edit)[0], [line[1:] for line in edit.split(b"\n")
+                                                          if line.startswith(b"+")])
+                                    for edit in HUNK_START.split(pr_patch)[1:]]
+                    if not restores_lines(removed, parent_to_base, pr_edits):
                         continue
                 else:
                     # Repeated context can make a retained addition apply
@@ -379,6 +384,7 @@ def lacks_change(root, base, head, path, history):
     return None
 
 
+HUNK_START = re.compile(rb"(?m)^(?=@@ )")
 HUNK_RANGE = re.compile(rb"(?m)^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
@@ -405,23 +411,37 @@ def changed_ranges(patch):
             for old, old_count, new, new_count in HUNK_RANGE.findall(patch)]
 
 
-def unchanged_offset(lines, changes):
-    """Where an unchanged span of old lines moved to, relative to its old start."""
-    offset = 0
-    for old, new in changes:
-        if old.start >= lines.stop:
-            break
-        if old.stop > lines.start:
-            return None
-        offset = new.stop - old.stop
-    return offset
+def same_site(main, pr):
+    if not main:
+        # A main deletion leaves a gap. The PR may insert there or replace
+        # surrounding lines as part of restoring the deleted text.
+        return main.start in pr if pr else main.start == pr.start
+    return bool(pr) and main.start < pr.stop and pr.start < main.stop
+
+
+def restores_lines(removed, main_changes, pr_edits):
+    """Whether the PR reintroduces the old text where main removed it."""
+    pending = removed.copy()
+    for old, base in main_changes:
+        lines = [line for line in pending if line in old]
+        if not lines:
+            continue
+        written = collections.Counter(text for site, added in pr_edits if same_site(base, site) for text in added)
+        for line in lines:
+            text = pending[line]
+            if written[text]:
+                written[text] -= 1
+                del pending[line]
+        if not pending:
+            return True
+    return False
 
 
 def touched_lines(hunk, old, new):
-    removed, added = set(), set()
+    removed, added = {}, set()
     for line in hunk.split(b"\n")[1:]:
         if line.startswith(b"-"):
-            removed.add(old)
+            removed[old] = line[1:]
         elif line.startswith(b"+"):
             added.add(new)
         if line.startswith((b"-", b" ")):
