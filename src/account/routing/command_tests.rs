@@ -319,6 +319,38 @@ fn keeps_weekly_evidence_when_the_session_window_has_reset() {
 }
 
 #[test]
+fn a_sparse_codex_denial_does_not_refresh_the_weekly_evidence() {
+    use serde_json::json;
+
+    let id = Account::system(Provider::Codex).id();
+    let variants = [variant(Provider::Codex)];
+    let weekly = json!({"usedPercent": 20, "resetsAt": NOW / 1_000 + DAY});
+    let mut usage = codex::parse_rate_limits(
+        &json!({"rateLimits": {"secondary": weekly.clone()}}),
+        NOW - schedule::DISPLAY_STALE_AFTER - 1,
+    );
+    let denial = codex::parse_update(&json!({"rateLimits": {
+        "rateLimitReachedType": "primary",
+        "primary": {"usedPercent": 100, "resetsAt": NOW / 1_000},
+    }}))
+    .unwrap();
+    assert!(codex::merge_update(&mut usage, denial, NOW - 1_000, NOW));
+    assert_eq!(usage.ordinary_usage_allowed, Some(false));
+    let accounts = [account(&id, Provider::Codex, Some(&usage))];
+    let result = route_command(&variants, &accounts, None, NOW);
+    assert_eq!(
+        result.chosen().unwrap().outcome,
+        Ok(RoutingBasis::Unmeasured(UsageGap::Stale))
+    );
+
+    let refresh = codex::parse_update(&json!({"rateLimits": {"secondary": weekly}})).unwrap();
+    assert!(codex::merge_update(&mut usage, refresh, NOW, NOW));
+    let accounts = [account(&id, Provider::Codex, Some(&usage))];
+    let result = route_command(&variants, &accounts, None, NOW);
+    assert_eq!(pace(&result).remaining_basis_points, 8_000);
+}
+
+#[test]
 fn a_model_is_bound_by_matching_windows_only() {
     let claude = Account::system(Provider::Claude).id();
     let codex = Account::system(Provider::Codex).id();
@@ -864,8 +896,11 @@ fn a_scoped_or_earlier_reset_does_not_clear_a_codex_account_denial() {
     }];
     let mut scoped = window(WindowKind::Scoped, 1.0, Some(0));
     scoped.key = "spark:primary".into();
+    let mut earlier = window(WindowKind::Session, 1.0, Some(0));
+    earlier.resets_at = Some((NOW / 1_000 - 1) as i64);
     for (observed_at, spent) in [
         (NOW, window(WindowKind::Session, 1.0, Some(0))),
+        (NOW, earlier),
         (NOW - 1, scoped),
     ] {
         let snapshot = UsageSnapshot {

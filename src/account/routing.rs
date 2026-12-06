@@ -323,10 +323,11 @@ fn command_basis(
             continue;
         };
         let reset_ms = window.reset_ms();
-        if reset_ms.is_some_and(|reset| reset <= now) {
+        let expired = reset_ms.is_some_and(|reset| reset <= now);
+        if expired || !window_is_current(snapshot, window, now) {
             stale = true;
             expired_limit |=
-                (antigravity || window.kind != WindowKind::Scoped) && window.used >= 1.0;
+                expired && (antigravity || window.kind != WindowKind::Scoped) && window.used >= 1.0;
             continue;
         }
         if !window.used.is_finite() || window.used < 0.0 {
