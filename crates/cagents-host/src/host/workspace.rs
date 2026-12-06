@@ -423,6 +423,7 @@ pub(super) fn edit(
     .map(|(_, model)| model)
 }
 
+#[cfg(test)]
 pub(super) fn apply_delta(
     registry: &mut Registry,
     edit: &ModelEdit,

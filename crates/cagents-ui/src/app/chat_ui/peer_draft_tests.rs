@@ -1771,7 +1771,7 @@ fn a_refused_first_start_catches_up_after_the_winner_is_proven() {
             peer.card,
             CardKind::Chat(winner.clone()),
         ));
-        assert_eq!(draft_runtime(&peer.app, peer.card).session, rejected);
+        assert_eq!(draft_runtime(&peer.app, peer.card).session, winner);
         assert_eq!(attempt_target(&peer), rejected_target);
 
         let accepted = started(&winner);
@@ -1782,7 +1782,7 @@ fn a_refused_first_start_catches_up_after_the_winner_is_proven() {
             CardKind::Chat(accepted.clone()),
         ));
         assert!(peer.app.chat_is_draft(peer.card));
-        assert_eq!(draft_runtime(&peer.app, peer.card).session.id, rejected.id);
+        assert_eq!(draft_runtime(&peer.app, peer.card).session.id, winner.id);
         assert_eq!(attempt_target(&peer), rejected_target);
         assert!(matches!(&peer.app.card_state(peer.card).unwrap().kind,
             CardKind::Chat(session) if session == &accepted));

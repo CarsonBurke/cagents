@@ -5663,11 +5663,14 @@ impl Cagents {
             }
             match existing {
                 Some((true, saved)) => {
-                    // The daemon can publish the conversation a resume in this
-                    // window started before that start replies. The start owns
-                    // the card's runtime, with its transcript and draft, and
-                    // puts the conversation in the card itself once it is saved.
-                    let resuming = matches!(&pane.kind, CardKind::Chat(session) if self.chat_resume_in_flight(pane.id, session));
+                    // A resume can be published before its reply. A first send
+                    // can still see its original draft before admission. Both
+                    // keep the runtime and local checkpoint that own the start.
+                    let keeps_chat_start = matches!(&pane.kind, CardKind::Chat(session)
+                        if self.chat_resume_in_flight(pane.id, session)
+                            || (session.is_unstarted()
+                                && matches!(self.card_state(pane.id).and_then(|card| self.shared_first_send_source(card)),
+                                    Some(CardKind::Chat(source)) if source.id == session.id)));
                     if *saved != pane.kind
                         && matches!(self.cards.get(&pane.id), Some(CardRuntime::Repository(runtime)) if runtime.is_dirty() || runtime.is_saving())
                     {
@@ -5685,7 +5688,7 @@ impl Cagents {
                     if replaced {
                         self.release_replaced_conversation(pane.id);
                     }
-                    if (*saved != pane.kind || replaced) && !resuming {
+                    if (*saved != pane.kind || replaced) && !keeps_chat_start {
                         // Runtime metadata can change, but an exact live actor
                         // remains attached unless the session identity changes.
                         let same_session = !replaced
@@ -5754,7 +5757,7 @@ impl Cagents {
                     let changed = self.card_state(pane.id).is_some_and(|current| {
                         (!reported && !keep_live && current.title != pane.title)
                             || !keep_live && current.width_fraction != pane.width_fraction
-                            || (!resuming && current.kind != *kind)
+                            || (!keeps_chat_start && current.kind != *kind)
                     });
                     if changed && let Some(current) = self.card_state_mut(pane.id) {
                         if !reported && !keep_live {
@@ -5763,7 +5766,7 @@ impl Cagents {
                         if !keep_live {
                             current.width_fraction = pane.width_fraction;
                         }
-                        if !resuming {
+                        if !keeps_chat_start {
                             current.kind = kind.into_owned();
                         }
                     }
@@ -5773,7 +5776,7 @@ impl Cagents {
                     // replacing it would discard the first start's reply.
                     // A different canonical descriptor still needs attachment.
                     let starting = matches!(&pane.kind, CardKind::Chat(session) if self.chat_start_matches(pane.id, session));
-                    if resuming || self.holds_reopen(pane.id) {
+                    if keeps_chat_start || self.holds_reopen(pane.id) {
                         // Its start attaches the card, or the close it waits
                         // behind does once it has stopped its conversation.
                     } else if !self.cards.contains_key(&pane.id) && !starting {
