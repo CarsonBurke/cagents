@@ -569,6 +569,15 @@ impl Cagents {
             || self.queued_card_closes.contains(card)
     }
 
+    /// Whether a pane's Close control takes a press. One waiting its turn
+    /// behind another pane's close still does: pressed again, it says what it
+    /// waits for, or stops waiting on a removal nothing will finish, as its
+    /// notice promises. Every Close control the pane shows uses this, so the
+    /// tab's and the pane's own never disagree.
+    pub(super) fn close_control_enabled(&self, card: CardId) -> bool {
+        !self.terminal_close_in_progress(card) || self.close_waiting_its_turn(card)
+    }
+
     pub(super) fn terminal_close_dialog_visible(&self) -> bool {
         self.terminal_close
             .as_ref()
@@ -4073,8 +4082,11 @@ pub(in crate::app) mod tests {
         assert!(app.card_state(settings).unwrap().existence.is_open());
         let notice = waiting_notice(&app, settings).expect("the wait is reported");
         assert!(notice.contains("again to close it now"), "{notice}");
-        // The tab's Close stays pressable, so the advice can be followed.
+        // Every Close control the pane shows stays pressable, its tab's and an
+        // unavailable pane's own button alike, so the advice can be followed.
         assert!(app.close_waiting_its_turn(settings));
+        assert!(app.terminal_close_in_progress(settings));
+        assert!(app.close_control_enabled(settings));
         assert!(!app.close_waiting_its_turn(first));
 
         drop(app.update(Message::CloseCard(settings)));

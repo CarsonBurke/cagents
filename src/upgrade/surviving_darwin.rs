@@ -6,13 +6,14 @@ use crate::process::{inspect, table};
 use std::{collections::BTreeMap, ffi::OsStr, io, os::unix::ffi::OsStrExt, path::Path};
 
 pub(super) fn scan(
+    evidence: SurvivorEvidence,
     session: &TerminalSession,
     owner: u32,
     leave: &[UnreadableProcess],
 ) -> Result<Option<SurvivingProcess>, ScanError> {
     let uid = crate::daemon::current_uid();
     let pids = table::list(uid).map_err(|error| ScanError::Incomplete(process_error(error)))?;
-    scan_pids(session, owner, leave, uid, pids, || {
+    scan_pids(evidence, session, owner, leave, uid, pids, || {
         crate::lineage_birth::instance_birth(session)
     })
 }
@@ -21,6 +22,7 @@ pub(super) fn scan(
 /// A reused or changing PID cannot turn an unreadable scan into proof of
 /// absence. The caller keeps its existing admission fence around the scan.
 fn scan_pids(
+    evidence: SurvivorEvidence,
     session: &TerminalSession,
     owner: u32,
     leave: &[UnreadableProcess],
@@ -30,7 +32,6 @@ fn scan_pids(
 ) -> Result<Option<SurvivingProcess>, ScanError> {
     let boot = crate::daemon::read_boot_id()
         .map_err(|error| ScanError::Incomplete(process_error(error)))?;
-    let evidence = SurvivorEvidence::new(session);
     let mut incomplete = None;
     let mut records = BTreeMap::new();
     for pid in pids {
@@ -152,7 +153,9 @@ fn read_invocation(record: &[u8], evidence: &SurvivorEvidence) -> Option<Invocat
     };
     Some(Invocation {
         conversation: evidence
-            .owns_conversation(executable, arguments.arguments.iter().map(Vec::as_slice)),
+            .owns_conversation(executable, arguments.arguments.iter().map(Vec::as_slice))
+            && !evidence
+                .launched_in_another_terminal(arguments.environment.iter().map(Vec::as_slice)),
         marked,
         environment_visible: !arguments.environment.is_empty(),
     })
@@ -339,6 +342,7 @@ mod tests {
         birth: Option<LineageBirth>,
     ) -> Result<Option<SurvivingProcess>, ScanError> {
         scan_pids(
+            SurvivorEvidence::new(source),
             source,
             u32::MAX,
             leave,
