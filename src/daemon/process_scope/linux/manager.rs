@@ -121,6 +121,8 @@ pub(super) struct Scope {
     /// When the unit last became active, in CLOCK_MONOTONIC microseconds.
     pub(super) active_since: u64,
     pub(super) control_group: String,
+    /// The scope's result at observation time, independent of its start job.
+    result: String,
 }
 
 fn scope(path: &str, deadline: Instant) -> io::Result<Scope> {
@@ -143,10 +145,14 @@ fn scope(path: &str, deadline: Instant) -> io::Result<Scope> {
             path,
             "org.freedesktop.systemd1.Scope",
             "ControlGroup",
+            "Result",
         ],
         deadline,
     )?;
     let [active_state, job, active_since] = unit.as_slice() else {
+        return Err(malformed());
+    };
+    let [control_group, result] = scope.as_slice() else {
         return Err(malformed());
     };
     Ok(Scope {
@@ -156,11 +162,11 @@ fn scope(path: &str, deadline: Instant) -> io::Result<Scope> {
             .to_owned(),
         job: job["data"][0].as_u64().ok_or_else(malformed)?,
         active_since: active_since["data"].as_u64().ok_or_else(malformed)?,
-        control_group: scope
-            .first()
-            .and_then(|group| group["data"].as_str())
+        control_group: control_group["data"]
+            .as_str()
             .ok_or_else(malformed)?
             .to_owned(),
+        result: result["data"].as_str().ok_or_else(malformed)?.to_owned(),
     })
 }
 
@@ -204,6 +210,31 @@ pub(super) fn settle(
     })
 }
 
+/// What the manager reported before a timed-out enrollment was withdrawn.
+#[derive(Default)]
+pub(super) struct WithdrawalObservation {
+    last_scope: Option<Scope>,
+    cancelled_job: Option<u64>,
+}
+
+impl std::fmt::Display for WithdrawalObservation {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(scope) = &self.last_scope {
+            write!(
+                formatter,
+                "Last systemd scope state was {:?}, with scope result {:?}, job {}, and cgroup {:?}.",
+                scope.active_state, scope.result, scope.job, scope.control_group
+            )?;
+        } else {
+            write!(formatter, "No systemd scope state was available.")?;
+        }
+        if let Some(job) = self.cancelled_job {
+            write!(formatter, " Systemd accepted cancellation of job {job}.")?;
+        }
+        Ok(())
+    }
+}
+
 /// Settle a scope request given up on before its membership was confirmed,
 /// which systemd may still have queued. Returns the membership when systemd
 /// placed the process after all.
@@ -215,6 +246,7 @@ pub(super) fn settle(
 pub(super) fn withdraw(
     unit: &str,
     membership: impl Fn() -> io::Result<String>,
+    observation: &mut WithdrawalObservation,
 ) -> io::Result<Option<String>> {
     let deadline = Instant::now() + CALL_TIMEOUT;
     while Instant::now() < deadline {
@@ -229,12 +261,13 @@ pub(super) fn withdraw(
         {
             return Ok(Some(membership));
         }
-        match settle(&current, || populated(&current.control_group))? {
+        let decision = settle(&current, || populated(&current.control_group));
+        observation.last_scope = Some(current);
+        match decision? {
             Settle::Cancel(job) => {
                 // A job that has just run can't be cancelled; look again.
-                let job = job.to_string();
-                match manager("CancelJob", "u", &[&job], deadline) {
-                    Ok(_) => {}
+                match manager("CancelJob", "u", &[&job.to_string()], deadline) {
+                    Ok(_) => observation.cancelled_job = Some(job),
                     Err(error) if refused(&error) => {}
                     Err(error) => return Err(error),
                 }
@@ -325,6 +358,7 @@ mod tests {
             job,
             active_since: 0,
             control_group: "/app.slice/cagents-session-x.scope".into(),
+            result: "success".into(),
         }
     }
 
@@ -365,5 +399,25 @@ mod tests {
         assert!(!running_for(&started, minute, Duration::from_secs(69)));
         assert!(running_for(&started, minute, Duration::from_secs(70)));
         assert!(!running_for(&started, minute, Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn withdrawal_reports_manager_observations_without_claiming_a_job_outcome() {
+        let unavailable = WithdrawalObservation::default();
+        assert_eq!(
+            unavailable.to_string(),
+            "No systemd scope state was available."
+        );
+
+        let mut failed = scope("failed", 0);
+        failed.result = "resources".into();
+        let observed = WithdrawalObservation {
+            last_scope: Some(failed),
+            cancelled_job: Some(37),
+        }
+        .to_string();
+        assert!(observed.contains(r#"state was "failed", with scope result "resources", job 0"#));
+        assert!(observed.contains("/app.slice/cagents-session-x.scope"));
+        assert!(observed.contains("Systemd accepted cancellation of job 37."));
     }
 }
