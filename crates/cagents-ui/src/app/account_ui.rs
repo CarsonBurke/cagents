@@ -1127,7 +1127,17 @@ struct AccountState {
     reset: resets::State,
 }
 
+enum QueuedProbes {
+    Provider(Provider),
+    Forced(Option<Provider>),
+}
+
 impl AccountState {
+    fn queued_forced_check(&self) -> Option<Trigger> {
+        self.queued
+            .filter(|trigger| matches!(trigger, Trigger::Manual | Trigger::Limit))
+    }
+
     fn begin_sign_in(&mut self, now: Millis) {
         // A result from before this login cannot confirm the new login intent.
         // Abandon that scheduling slot so a fresh verification can start.
@@ -3685,8 +3695,8 @@ impl Cagents {
                 };
                 // A row can disappear before its completion drains this queue.
                 // Keep waiting explicit checks independent of automatic refreshes.
-                let trigger = match account.queued {
-                    Some(trigger @ (Trigger::Manual | Trigger::Limit)) => trigger,
+                let trigger = match account.queued_forced_check() {
+                    Some(trigger) => trigger,
                     _ if visible => trigger,
                     _ => return None,
                 };
@@ -3823,10 +3833,10 @@ impl Cagents {
     ) -> Option<Task<Message>> {
         let state = self.account_ui.account(id)?;
         let provider = state.account.provider;
-        let trigger = if state.queued == Some(Trigger::Limit) && trigger != Trigger::Manual {
-            Trigger::Limit
-        } else {
+        let trigger = if trigger == Trigger::Manual {
             trigger
+        } else {
+            state.queued_forced_check().unwrap_or(trigger)
         };
         // A rejection or its delayed retry can reach this entry point
         // without passing through the periodic visibility check.
@@ -4190,15 +4200,30 @@ impl Cagents {
     /// Attempt every waiting account: the provider gate admits at most one,
     /// while a throttled or unavailable first row cannot strand its neighbors.
     fn probe_queued(&mut self, provider: Provider) -> Task<Message> {
+        self.drain_queued_probes(QueuedProbes::Provider(provider))
+    }
+
+    fn drain_queued_probes(&mut self, scope: QueuedProbes) -> Task<Message> {
         let now = now_ms();
         let queued = self
             .account_ui
-            .of(provider)
-            .filter_map(|account| Some((account.id.clone(), account.queued?)))
+            .accounts
+            .iter()
+            .filter_map(|account| {
+                let provider = account.account.provider;
+                let trigger = match scope {
+                    QueuedProbes::Provider(expected) if provider == expected => account.queued,
+                    QueuedProbes::Forced(expected) if expected.is_none_or(|p| provider == p) => {
+                        account.queued_forced_check()
+                    }
+                    _ => None,
+                };
+                Some((account.id.clone(), trigger?))
+            })
             .collect::<Vec<_>>();
         let mut tasks = Vec::new();
         for (id, trigger) in queued {
-            if trigger != Trigger::Limit
+            if matches!(trigger, Trigger::Focus | Trigger::Tick)
                 && let Some(state) = self.account_ui.account_mut(&id)
             {
                 state.queued = None;
@@ -4218,12 +4243,16 @@ impl Cagents {
         }
         let now = now_ms();
         self.account_ui.now_ms = now;
-        Task::batch(manual.into_iter().filter_map(|(id, owner)| {
+        let requested = Task::batch(manual.into_iter().filter_map(|(id, owner)| {
             if self.account_ui.account(&id)?.owner != owner {
                 return None;
             }
             self.probe_account(&id, Trigger::Manual, now)
-        }))
+        }));
+        Task::batch([
+            requested,
+            self.drain_queued_probes(QueuedProbes::Forced(None)),
+        ])
     }
 
     pub(super) fn update_account_ui(&mut self, action: Action) -> Task<Message> {
@@ -5116,11 +5145,10 @@ impl Cagents {
             }
             Action::Removed { id, result } => {
                 self.account_ui.removing.remove(&id);
-                let name = self
-                    .account_ui
-                    .account(&id)
-                    .map(|state| self.account_ui.display_name(state));
-                let key = NoticeKey::AccountRemove(id);
+                let account = self.account_ui.account(&id);
+                let name = account.map(|state| self.account_ui.display_name(state));
+                let provider = account.map(|state| state.account.provider);
+                let key = NoticeKey::AccountRemove(id.clone());
                 let notice = match result {
                     Ok((registry, left_behind)) => {
                         self.account_ui.set_registry(registry);
@@ -5151,7 +5179,13 @@ impl Cagents {
                     Some(notice) => self.status = Some(notice.with_key(key).answering_request()),
                     None => self.resolve_notice(key),
                 }
-                Task::none()
+                // A reply kept by the forgotten row can no longer release
+                // the provider's next check, even if it arrives later.
+                provider
+                    .filter(|_| self.account_ui.account(&id).is_none())
+                    .map_or_else(Task::none, |provider| {
+                        self.drain_queued_probes(QueuedProbes::Forced(Some(provider)))
+                    })
             }
             Action::Menu(id) => {
                 let id = id.filter(|id| self.account_ui.table.menu.as_ref() != Some(id));
@@ -16519,7 +16553,13 @@ mod app_tests {
         let running = Account::linked(provider, key, directory.path().to_path_buf()).id();
         let requested = Account::system(provider).id();
 
-        for visible in [true, false] {
+        for (visible, forgotten_here, another_refresh) in [
+            (true, false, false),
+            (false, false, false),
+            (true, true, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
             let mut app = context_inspector_test_app(false);
             app.settings.show_status_bar = true;
             app.refresh_ui.focused = true;
@@ -16541,7 +16581,7 @@ mod app_tests {
                 .unwrap()
                 .schedule_for_test()
                 .observe(now);
-            let installed = BTreeMap::from([(provider, true)]);
+            let installed = BTreeMap::from([(provider, true), (Provider::Claude, true)]);
             let task = app.probe_account(&running, Trigger::Manual, now).unwrap();
             drop(task);
             let old = app.account_ui.pending_probe_for_test(&running).unwrap();
@@ -16555,9 +16595,21 @@ mod app_tests {
             app.settings.show_status_bar = visible;
             assert_eq!(app.accounts_surface_visible(), visible);
             registry.unregister(key).unwrap();
-            drop(app.update(Message::AccountUi(Action::RegistryLoaded(Ok(registry)))));
+            if forgotten_here {
+                drop(app.update(Message::AccountUi(Action::Removed {
+                    id: running.clone(),
+                    result: Ok((registry, None)),
+                })));
+            } else {
+                drop(app.update(Message::AccountUi(Action::RegistryLoaded(Ok(registry)))));
+                if another_refresh {
+                    let claude = Account::system(Provider::Claude).id();
+                    drop(app.update(Message::AccountUi(Action::Refresh(claude.clone()))));
+                    assert!(app.account_ui.discovery_manual.contains_key(&claude));
+                }
+                finish_discovery(&mut app, installed);
+            }
             assert!(app.account_ui.account(&running).is_none());
-            finish_discovery(&mut app, installed);
             let state = app.account_ui.account(&requested).unwrap();
             let check = state
                 .probe
@@ -16577,6 +16629,47 @@ mod app_tests {
                     .same(&check)
             );
         }
+    }
+
+    #[test]
+    fn forgetting_a_running_account_does_not_start_a_hidden_automatic_check() {
+        let directory = tempfile::tempdir().unwrap();
+        let provider = Provider::Codex;
+        let key = uuid::Uuid::from_u128(6869);
+        let running = Account::linked(provider, key, directory.path().to_path_buf()).id();
+        let waiting = Account::system(provider).id();
+        let mut app = context_inspector_test_app(false);
+        app.settings.show_status_bar = true;
+        app.refresh_ui.focused = true;
+        app.account_ui.set_cli_for_test(provider, true);
+        let mut registry = app.account_ui.registry.clone();
+        registry.set_default(&Account::system(provider));
+        registry
+            .link(provider, key, directory.path().to_path_buf(), None, None, 0)
+            .unwrap();
+        app.account_ui.set_registry(registry.clone());
+        let now = now_ms();
+        drop(app.probe_account(&running, Trigger::Manual, now).unwrap());
+        assert!(app.probe_account(&waiting, Trigger::Focus, now).is_none());
+        assert_eq!(
+            app.account_ui.account(&waiting).unwrap().queued,
+            Some(Trigger::Focus)
+        );
+
+        app.settings.show_status_bar = false;
+        assert!(!app.accounts_surface_visible());
+        registry.unregister(key).unwrap();
+        drop(app.update(Message::AccountUi(Action::Removed {
+            id: running.clone(),
+            result: Ok((registry, None)),
+        })));
+
+        assert!(app.account_ui.account(&running).is_none());
+        assert!(app.account_ui.pending_probe_for_test(&waiting).is_none());
+        assert_eq!(
+            app.account_ui.account(&waiting).unwrap().queued,
+            Some(Trigger::Focus)
+        );
     }
 
     #[test]
