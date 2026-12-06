@@ -476,7 +476,9 @@ class Scenario:
         if method is None:
             return True  # Correlated responses are never cancelled.
         params = notification.get("params", {})
-        thread = params.get("threadId")
+        # Account notifications have no thread ID. This fixture emits them
+        # during the parent turn, so they use its playback fence.
+        thread = self.thread if method == "account/rateLimits/updated" else params.get("threadId")
         if thread not in self._threads():
             return False
         if generations is not None and generations.get(thread) != self._generations.get(thread):
