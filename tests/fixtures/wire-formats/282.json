@@ -2500,6 +2500,14 @@
               "Container": "cagents::agent_execution::directory::ContextUsage"
             }
           }
+        ],
+        [
+          "request",
+          {
+            "Option": {
+              "Container": "cagents::chat::request_summary::RequestSummary"
+            }
+          }
         ]
       ]
     },
@@ -8163,6 +8171,20 @@
         [
           "partial",
           "Bool"
+        ]
+      ]
+    },
+    "cagents::chat::request_summary::RequestSummary": {
+      "Struct": [
+        [
+          "kind",
+          {
+            "Container": "cagents::chat::RequestKind"
+          }
+        ],
+        [
+          "summary",
+          "Str"
         ]
       ]
     },

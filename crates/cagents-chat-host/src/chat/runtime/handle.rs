@@ -1078,6 +1078,25 @@ impl Handle {
             Owner::Remote(_) => None,
         }
     }
+    /// What the first pending request asks, in a line, read in place rather
+    /// than copying the requests: a directory listing asks this of every
+    /// session whenever one changes.
+    pub fn request_summary(
+        &self,
+        directory: Option<&std::path::Path>,
+    ) -> Option<chat::RequestSummary> {
+        match &self.0 {
+            Owner::Local(local) => local
+                .0
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .requests
+                .first()?
+                .summary(directory),
+            Owner::Remote(remote) => remote.state().requests.first()?.summary(directory),
+        }
+    }
     pub fn requests(&self) -> Vec<chat::Request> {
         match &self.0 {
             Owner::Local(local) => local.requests(),

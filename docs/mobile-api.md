@@ -164,6 +164,7 @@ Decide by features, never by comparing `server_version`.
 | `sidebar` | The `sessions` event's `projects`, and each session's `project_id`, `channel`, `worktree` and `waiting_for`. See [Sessions](#sessions). |
 | `typed_answers` | A request field's `choices_only`, which says whether a field with choices also takes a typed answer. |
 | `action_notes` | A request action's `note`, and `conversation.answer`'s `note`: a note to the agent sent with that action, such as why an approval is denied. |
+| `request_summaries` | Each waiting session's `request`: what it asks, in a line. See [Sessions](#sessions). |
 
 - An absent `features` means the computer predates the list and has no
   feature beyond what `conversation_details` says.
@@ -313,6 +314,16 @@ it works in, by branch, or by directory name when no branch is checked out
 there (absent in the project's main checkout). A `waiting` session whose
 provider says what it waits for has `waiting_for`: `approval`, `question`
 or `plan`.
+
+On a computer with the `request_summaries` feature, a `waiting` chat
+session whose request the computer can put in a line has `request`, with
+its `kind` (`approval`, `question` or `consent`, as for a pending request)
+and `summary`: plain text without line breaks, at most 160 characters, cut
+with an ellipsis. It is the question asked, with `(+N more)` when there are
+others, the tool and what it acts on (`Bash: cargo test`,
+`Edit src/invoice.rs`), or a plan's first line. Show it where the person
+decides what to open first; the conversation's `requests` carry the whole
+request. A terminal agent has none.
 
 The event's `projects` lists the computer's open projects in the order its
 desktop sidebar does, each with an `id` (what sessions name in

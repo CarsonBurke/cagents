@@ -4829,6 +4829,7 @@ mod tests {
             account: None,
             cache: None,
             context: None,
+            request: None,
         };
         let listed = member(TerminalId::new(), crate::agent::ActivityState::Idle);
         // Listed as idle, though it was steered: the receipt keeps the

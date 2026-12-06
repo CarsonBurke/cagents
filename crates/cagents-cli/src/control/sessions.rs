@@ -1171,6 +1171,7 @@ pub(super) mod tests {
             account: None,
             cache: None,
             context: None,
+            request: None,
         }
     }
 
@@ -1621,6 +1622,7 @@ pub(super) mod tests {
             account: None,
             cache: None,
             context: None,
+            request: None,
         };
         let mut members = Members {
             channel,

@@ -1,0 +1,316 @@
+use std::path::Path;
+
+use super::*;
+use crate::chat::Field;
+
+fn request(kind: RequestKind, title: &str, description: &str) -> Request {
+    Request {
+        kind,
+        id: "request".into(),
+        title: title.into(),
+        description: description.into(),
+        fields: Vec::new(),
+        actions: Vec::new(),
+    }
+}
+
+fn field(label: &str, description: &str) -> Field {
+    Field {
+        id: label.into(),
+        label: label.into(),
+        description: description.into(),
+        choices: Vec::new(),
+        multiple: false,
+        secret: false,
+        initial: String::new(),
+        choices_only: false,
+    }
+}
+
+fn summary(request: &Request) -> Option<String> {
+    request
+        .summary(Some(Path::new("/work/shop")))
+        .map(|summary| summary.summary)
+}
+
+#[test]
+fn a_claude_command_reads_as_the_tool_and_its_command() {
+    let bash = request(
+        RequestKind::Approval,
+        "Claude: Bash",
+        "Clear the snapshots and test\n\n```sh\nrm -rf target/snapshots &&\n  cargo test\n```",
+    );
+    assert_eq!(
+        bash.summary(None),
+        Some(RequestSummary {
+            kind: RequestKind::Approval,
+            summary: "Bash: rm -rf target/snapshots && cargo test".into(),
+        })
+    );
+}
+
+#[test]
+fn a_claude_edit_names_its_file_inside_the_session_directory() {
+    let edit = request(
+        RequestKind::Approval,
+        "Claude: Edit",
+        "/work/shop/src/invoice.rs\n\n```diff\n@@ -1 +1 @@\n-old\n+new\n```",
+    );
+    assert_eq!(summary(&edit).as_deref(), Some("Edit src/invoice.rs"));
+
+    let several = request(
+        RequestKind::Approval,
+        "Claude: MultiEdit",
+        "Claude wants to change two files\n/work/shop/a.rs\n/elsewhere/b.rs\n\n```diff\n@@ -1 +1 @@\n```",
+    );
+    assert_eq!(
+        summary(&several).as_deref(),
+        Some("MultiEdit a.rs (+1 more)")
+    );
+}
+
+#[test]
+fn other_arguments_read_as_the_one_that_names_the_target() {
+    // Claude's arguments arrive in alphabetical order.
+    let fetch = request(
+        RequestKind::Approval,
+        "Claude: WebFetch",
+        "```text\nprompt: Summarize the docs\nurl: https://example.com/docs\n```",
+    );
+    assert_eq!(
+        summary(&fetch).as_deref(),
+        Some("WebFetch: https://example.com/docs")
+    );
+    let glob = request(
+        RequestKind::Approval,
+        "Claude: Glob",
+        "```text\npath: /work/shop\npattern: **/*.rs\n```",
+    );
+    assert_eq!(summary(&glob).as_deref(), Some("Glob: **/*.rs"));
+    let read = request(
+        RequestKind::Approval,
+        "Claude: Read",
+        "```text\nfile_path: /work/shop/README.md\nlimit: 40\n```",
+    );
+    assert_eq!(summary(&read).as_deref(), Some("Read: README.md"));
+    // A value on the lines after its key, and a secret never read.
+    let tool = request(
+        RequestKind::Approval,
+        "Claude: mcp__mail__send",
+        "```text\napi_key: sk-live-1234\nto: ops@example.com\nbody:\n  Deploy finished.\n  All green.\n```",
+    );
+    assert_eq!(
+        summary(&tool).as_deref(),
+        Some("mcp__mail__send: ops@example.com")
+    );
+    let nested = request(
+        RequestKind::Approval,
+        "Claude: Tool",
+        "```text\nauth_token: abc\noptions:\n  - verbose\n```",
+    );
+    assert_eq!(summary(&nested).as_deref(), Some("Tool: verbose"));
+}
+
+#[test]
+fn a_codex_approval_reads_as_its_command_not_its_reason() {
+    let reasoned = request(
+        RequestKind::Approval,
+        "Command approval",
+        "Need network to fetch crates\ncargo fetch\nWorking directory: /work/shop\nkind: network",
+    );
+    assert_eq!(summary(&reasoned).as_deref(), Some("Run: cargo fetch"));
+    let bare = request(
+        RequestKind::Approval,
+        "Command approval",
+        "\ncargo publish\nWorking directory: /work/shop",
+    );
+    assert_eq!(summary(&bare).as_deref(), Some("Run: cargo publish"));
+    let heredoc = request(
+        RequestKind::Approval,
+        "Command approval",
+        "Check the version\npython - <<'PY'\nprint(1)\nPY\nWorking directory: /work/shop",
+    );
+    assert_eq!(summary(&heredoc).as_deref(), Some("Run: python - <<'PY' …"));
+    let child = request(
+        RequestKind::Approval,
+        "Child agent · Command approval",
+        "\ncargo fetch\nWorking directory: /work/shop",
+    );
+    assert_eq!(
+        summary(&child).as_deref(),
+        Some("Child agent · Run: cargo fetch")
+    );
+    let files = request(
+        RequestKind::Approval,
+        "File change approval",
+        "\nRequested root: (not supplied)",
+    );
+    assert_eq!(summary(&files).as_deref(), Some("File change approval"));
+    let permissions = request(
+        RequestKind::Approval,
+        "Additional permissions",
+        "Needs to reach the registry\nRequested permissions:\nnetwork: true",
+    );
+    assert_eq!(
+        summary(&permissions).as_deref(),
+        Some("Additional permissions: Needs to reach the registry")
+    );
+    let unexplained = request(
+        RequestKind::Approval,
+        "Additional permissions",
+        "\nRequested permissions:\nwrite:\n  - /work/shop/tmp",
+    );
+    assert_eq!(
+        summary(&unexplained).as_deref(),
+        Some("Additional permissions: tmp")
+    );
+}
+
+#[test]
+fn an_approval_without_a_block_reads_literally() {
+    let command = request(
+        RequestKind::Approval,
+        "Run tests",
+        "python -m pytest tests/__init__.py -k 'a*b'",
+    );
+    assert_eq!(
+        summary(&command).as_deref(),
+        Some("Run tests: python -m pytest tests/__init__.py -k 'a*b'")
+    );
+    let bare = request(RequestKind::Approval, "Claude: ExitWorktree", "");
+    assert_eq!(summary(&bare).as_deref(), Some("ExitWorktree"));
+}
+
+#[test]
+fn an_agent_title_that_names_its_target_is_not_repeated() {
+    let read = request(
+        RequestKind::Approval,
+        "Read /work/shop/src/a.rs",
+        "/work/shop/src/a.rs",
+    );
+    assert_eq!(summary(&read).as_deref(), Some("Read src/a.rs"));
+    let command = request(RequestKind::Approval, "`cargo test`", "cargo test");
+    assert_eq!(summary(&command).as_deref(), Some("cargo test"));
+    let edits = request(
+        RequestKind::Approval,
+        "Edit files",
+        "/work/shop/a.rs\n/work/shop/b.rs",
+    );
+    assert_eq!(
+        summary(&edits).as_deref(),
+        Some("Edit files: a.rs (+1 more)")
+    );
+}
+
+#[test]
+fn a_question_is_its_first_question_wherever_the_provider_puts_it() {
+    let mut claude = request(
+        RequestKind::Question,
+        "Claude questions",
+        "Claude is waiting for your answers.",
+    );
+    claude.fields = vec![
+        field("Which database should the tests use?", "Database"),
+        field("Keep the fixtures?", "Fixtures"),
+        field("Run in parallel?", "Parallel"),
+    ];
+    assert_eq!(
+        summary(&claude).as_deref(),
+        Some("Which database should the tests use? (+2 more)")
+    );
+
+    let mut codex = request(
+        RequestKind::Question,
+        "Codex questions",
+        "Codex is waiting for your answer.",
+    );
+    codex.fields = vec![field("Branch", "Which branch should I push to?")];
+    assert_eq!(
+        summary(&codex).as_deref(),
+        Some("Which branch should I push to?")
+    );
+
+    let mut omp = request(
+        RequestKind::Question,
+        "Pick a name",
+        "What should the **new crate** be called?",
+    );
+    omp.fields = vec![field("Pick a name", "Lowercase, with dashes")];
+    assert_eq!(
+        summary(&omp).as_deref(),
+        Some("What should the new crate be called?")
+    );
+
+    // A form whose fields have only titles, with no message beside it.
+    let mut form = request(RequestKind::Question, "Antigravity asks", "");
+    form.fields = vec![field("", "Which port should it listen on?")];
+    assert_eq!(
+        summary(&form).as_deref(),
+        Some("Which port should it listen on?")
+    );
+}
+
+#[test]
+fn a_plan_is_its_first_line() {
+    let plan = request(
+        RequestKind::Plan,
+        "Claude proposed a plan",
+        "\n# Move invoices to the new ledger\n\n1. Add the table\n2. Backfill",
+    );
+    assert_eq!(
+        plan.summary(None),
+        Some(RequestSummary {
+            kind: RequestKind::Plan,
+            summary: "Move invoices to the new ledger".into(),
+        })
+    );
+}
+
+#[test]
+fn consent_and_empty_requests_fall_back_to_what_they_say() {
+    let consent = request(
+        RequestKind::Consent,
+        "Sign in to GitHub",
+        "The MCP server needs a token.\nMore detail",
+    );
+    assert_eq!(
+        summary(&consent).as_deref(),
+        Some("The MCP server needs a token.")
+    );
+    let titled = request(RequestKind::Consent, "Sign in to GitHub", "");
+    assert_eq!(summary(&titled).as_deref(), Some("Sign in to GitHub"));
+    let empty = request(RequestKind::Question, "", "  \n ");
+    assert_eq!(empty.summary(None), None);
+}
+
+#[test]
+fn a_summary_is_one_bounded_line_without_controls() {
+    let command = format!(
+        "```sh\necho \u{1b}[31mred\u{1b}[0m\u{7}\r\n{}é\n```",
+        "x".repeat(400)
+    );
+    let long = request(RequestKind::Approval, "Claude: Bash", &command);
+    let text = summary(&long).unwrap();
+    assert_eq!(text.chars().count(), SUMMARY_CHARS);
+    assert!(text.starts_with("Bash: echo red x"), "{text}");
+    assert!(text.ends_with('…'));
+    assert!(!text.chars().any(char::is_control), "{text:?}");
+
+    // The count survives a cut.
+    let mut many = request(RequestKind::Question, "Claude questions", "");
+    many.fields = vec![
+        field(&format!("{}?", "why ".repeat(80)), ""),
+        field("b?", ""),
+    ];
+    let text = summary(&many).unwrap();
+    assert_eq!(text.chars().count(), SUMMARY_CHARS);
+    assert!(text.ends_with("… (+1 more)"), "{text}");
+
+    // Only the start of a huge description is read, cut on a character.
+    let huge = request(
+        RequestKind::Plan,
+        "Plan",
+        &format!("{}\n", "é".repeat(SCANNED_BYTES)),
+    );
+    assert!(summary(&huge).unwrap().ends_with('…'));
+}

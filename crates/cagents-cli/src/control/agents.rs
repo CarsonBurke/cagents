@@ -4289,6 +4289,7 @@ mod tests {
             }),
             cache: None,
             context: None,
+            request: None,
         };
         let members = [member];
         assert!(member_of(&members, AgentId::new()).is_none());

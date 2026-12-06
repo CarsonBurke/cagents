@@ -377,6 +377,7 @@ fn delegated_sessions_show_their_owners_and_own_task_titles() {
         account: None,
         cache: None,
         context: None,
+        request: None,
     };
     let translated = session(&member, &HashMap::new(), &mut unnamed);
     assert_eq!(translated.id, id.to_string());
@@ -448,6 +449,7 @@ fn a_session_names_its_place_and_what_it_waits_for() {
         account: None,
         cache: None,
         context: None,
+        request: None,
     };
     let translated = session(&member, &HashMap::new(), &mut by_directory);
     assert_eq!(
@@ -467,6 +469,34 @@ fn a_session_names_its_place_and_what_it_waits_for() {
     assert_eq!(translated.worktree, None);
     assert_eq!(translated.activity, api::Activity::Waiting);
     assert_eq!(translated.waiting_for, None);
+    assert_eq!(translated.request, None);
+
+    // A waiting session says what its request asks; a plan, as the approval
+    // the phone answers it as.
+    member.session.state = ActivityState::Plan;
+    member.request = Some(cagents::chat::RequestSummary {
+        kind: cagents::chat::RequestKind::Plan,
+        summary: "Move invoices to the new ledger".into(),
+    });
+    assert_eq!(
+        session(&member, &HashMap::new(), &mut unnamed).request,
+        Some(api::RequestSummary {
+            kind: api::RequestKind::Approval,
+            summary: "Move invoices to the new ledger".into(),
+        })
+    );
+    // Once it stops waiting, or exits, a summary left behind is not sent.
+    member.session.state = ActivityState::Working;
+    assert_eq!(
+        session(&member, &HashMap::new(), &mut unnamed).request,
+        None
+    );
+    member.session.state = ActivityState::Plan;
+    member.exited = true;
+    assert_eq!(
+        session(&member, &HashMap::new(), &mut unnamed).request,
+        None
+    );
 }
 
 #[test]

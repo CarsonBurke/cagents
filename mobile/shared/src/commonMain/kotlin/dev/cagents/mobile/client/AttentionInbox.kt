@@ -53,6 +53,9 @@ data class AttentionEntry(
 
 private val Session.waitingNow get() = activity == Activity.Waiting && !exited
 
+/** What a waiting session's request asks, in a line, when the computer says. */
+private val Session.asking: String? get() = request?.summary?.takeIf { waitingNow && it.isNotBlank() }
+
 /**
  * Everything that needs the person, first what waits on them (approvals,
  * questions, plans, replies), then failures, then what finished since they
@@ -103,18 +106,23 @@ data class AttentionInbox(
         fun of(overview: SessionOverview, sessions: List<Session>, dismissed: Set<String> = emptySet()): AttentionInbox {
             val needsYou = overview.attention.map { item ->
                 when (item) {
-                    is AttentionItem.FromNotice -> AttentionEntry(
-                        key = item.key,
-                        ask = askOf(item.notice, item.session),
-                        session = item.session,
-                        detail = item.notice.preview?.takeIf { it.isNotBlank() },
-                        notices = item.covers,
-                    )
+                    is AttentionItem.FromNotice -> {
+                        // What the session waits on now outranks what its notice
+                        // said then, which may have been an earlier request.
+                        val current = item.session?.takeIf { item.notice.kind == NoticeKind.Waiting && it.asking != null }
+                        AttentionEntry(
+                            key = item.key,
+                            ask = current?.let(::askOf) ?: askOf(item.notice, item.session),
+                            session = item.session,
+                            detail = current?.asking ?: item.notice.preview?.takeIf { it.isNotBlank() },
+                            notices = item.covers,
+                        )
+                    }
                     is AttentionItem.Waiting -> AttentionEntry(
                         key = item.key,
-                        ask = askOf(item.entry.session.waitingFor),
+                        ask = askOf(item.entry.session),
                         session = item.entry.session,
-                        detail = null,
+                        detail = item.entry.session.asking,
                     )
                 }
             }
@@ -171,6 +179,17 @@ data class AttentionInbox(
             NoticeKind.MessageReceived -> Ask.Messages
             NoticeKind.AutomationPaused, NoticeKind.AutomationBlocked -> Ask.Automation
             else -> askOf(session?.waitingFor)
+        }
+
+        /** What its provider says it waits for, or else what its request is. */
+        private fun askOf(session: Session): Ask = when (session.waitingFor) {
+            null, WaitingFor.Unknown -> when (session.request?.kind) {
+                RequestKind.Approval -> Ask.Approval
+                RequestKind.Question -> Ask.Question
+                RequestKind.Consent -> Ask.Consent
+                else -> Ask.Reply
+            }
+            else -> askOf(session.waitingFor)
         }
 
         private fun askOf(waitingFor: WaitingFor?): Ask = when (waitingFor) {

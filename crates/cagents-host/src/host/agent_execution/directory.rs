@@ -398,6 +398,11 @@ pub(super) fn list(
             placement.remove(&live.id);
             continue;
         }
+        let request = live
+            .chat
+            .as_ref()
+            .filter(|_| !live.exited)
+            .and_then(|chat| chat.request_summary(Some(&live.directory)));
         let entry = Entry {
             id: live.id,
             surface: live.surface,
@@ -481,6 +486,7 @@ pub(super) fn list(
                 .as_ref()
                 .filter(|_| standing)
                 .and_then(|chat| ContextUsage::from_usage(&chat.usage())),
+            request,
             failure: live.failure.map(|failure| {
                 let mut failure = match live.provider {
                     Some(provider) => {

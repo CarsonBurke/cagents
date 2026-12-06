@@ -145,6 +145,20 @@ class RecordedMessagesTest {
     }
 
     @Test
+    fun waitingSessionsSayWhatTheyAsk() {
+        assertTrue(
+            assertIs<ServerLine.WelcomeLine>(server("welcome request summaries")).welcome.supports(Feature.RequestSummaries),
+        )
+        assertFalse(assertIs<ServerLine.WelcomeLine>(server("welcome sidebar")).welcome.supports(Feature.RequestSummaries))
+        assertNull(event<Event.Sessions>("event sessions in channels").sessions.single().request)
+        val (approval, question) = event<Event.Sessions>("event sessions with request summaries").sessions
+        assertEquals(RequestKind.Approval, approval.request?.kind)
+        assertEquals("Bash: rm -rf target/snapshots && cargo test", approval.request?.summary)
+        assertEquals(RequestKind.Question, question.request?.kind)
+        assertEquals("Which registry should I publish to? (+1 more)", question.request?.summary)
+    }
+
+    @Test
     fun terminalWatchesHaveTheirOwnCapabilityAndEvents() {
         val terminal = event<Event.Sessions>("event terminal session").sessions.single()
         assertEquals(Surface.Terminal, terminal.surface)
