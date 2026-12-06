@@ -1052,7 +1052,7 @@ private fun Actions(
 ) {
     val noting = state.notingFor(request.id)?.let { id -> decision.refusals.firstOrNull { it.id == id } }
     Column(
-        Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = if (compact && noting != null) 8.dp else 12.dp),
+        Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = if (noting != null) 8.dp else 12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         if (noting != null) {
