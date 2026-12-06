@@ -22,7 +22,7 @@
 #   tests/fixtures/website-scene.sh terminal-agents # then this, once per terminal
 #
 # `prepare` seeds the website profile, writes the provider homes, saves the
-# device build-server and switches the offline forge on, so the app finds
+# device build-server with projects and histories of its own and switches the offline forge on, so the app finds
 # avatars as it starts, then saves the seed. `live` writes the homes again, so
 # reset times count from now, dates the worktrees for the Work board
 # (website-scene.py board), links the two extra Claude Code accounts, names
@@ -78,7 +78,10 @@ prepare)
     python3 -I "$scene" homes "$fixture"
     # A second computer for the device menu, named as a real one would be:
     # the fixture's ssh resolves every host under devices/ to its own daemon.
-    mkdir -p "$fixture/devices/build-server/home" "$fixture/config/cagents-development"
+    # Its home keeps projects and agent histories of its own, which a window
+    # on it lists in Resume conversation.
+    evidence seed-device build-server --profile website --seed 5
+    mkdir -p "$fixture/config/cagents-development"
     printf '%s\n' '{"devices":[{"name":"build-server","host":"build-server"}]}' \
         >"$fixture/config/cagents-development/devices.json"
     # The same calm load on every machine, below the bar's amber at 80%, and

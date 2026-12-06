@@ -35,6 +35,7 @@ person.
 | The offer, after an update, to resume conversations whose work it stopped | [`tests/fixtures/update-resume-scene.sh`](#an-update-that-stopped-work-in-progress), which records an ended update over four offline agents and reopens the window |
 | An agent's browser pane: a terminal agent in a channel runs `cagents browser open` with its own authority, against pages that show which profile's cookies they were sent, and drives one over CDP with its own endpoint | [`tests/fixtures/agent-browser-scene.sh`](../tests/fixtures/agent-browser-scene.sh), with the app built `--cef`; its header lists its commands |
 | A device window, connected to a second daemon on the same computer | [The fixture device](#a-device), `fixture-device`, reached through the fixture's offline `ssh` |
+| A device with projects and agent histories of its own, for Resume conversation in a device window | `native-evidence seed-device fixture-device --profile website --seed 5`; see [A device](#a-device) |
 | Test a script's contract without a compositor or Cargo | The stubbed Python suites in `tests/*.py`, such as `tests/native_evidence.py` |
 
 From a terminal or chat that cagents hosts, your shell carries
@@ -428,6 +429,21 @@ Save a profile whose host is `fixture-device` and whose command is the default
 evidence env sh -c 'printf %s "{\"devices\":[{\"name\":\"fixture-device\",\"host\":\"fixture-device\"}]}" \
     >"$CAGENTS_EVIDENCE_FIXTURE/config/cagents-development/devices.json"'
 ```
+
+A device starts with an empty home. To give it projects and agent histories
+of its own, as a computer someone has worked on for a while has, generate a
+[fixture workspace](fixture-workspace.md) into it with the session stopped:
+
+```sh
+evidence seed-device fixture-device --profile website --seed 5
+```
+
+The device's `home/` then holds the profile's projects and its Claude Code
+and Codex histories, so **Resume conversation** in a window on the device
+lists them, read by the device's daemon, and none of this computer's. The
+command replaces only that device, keeps the rest of the fixture, and saves
+the seed, so both sides of a comparison start with the same histories. Use a
+seed other than the fixture's own so the two computers' conversations differ.
 
 To see a transfer's progress, slow the link: a positive whole number in
 `devices/fixture-device/link-bytes-per-second` paces what this computer sends

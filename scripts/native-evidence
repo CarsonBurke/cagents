@@ -180,6 +180,12 @@ both use the same fixture data and selected providers.
                   SIDE's executables (default after), and save it as the seed.
                   Uses SIDE's own checkout's generator, which matches its
                   executables. Replaces the fixture and any saved seed.
+  seed-device NAME --profile NAME [--seed N] [--side SIDE]
+                  Generate a workspace the same way into the fixture device
+                  NAME (devices/NAME, see docs/fixtures.md), so its home holds
+                  the projects and Claude Code and Codex histories a device
+                  window lists there. Replaces that device, keeps the rest of
+                  the fixture, and saves it as the seed.
   status          Report the session and the host's native slots.
 
 --task may also come from CAGENTS_EVIDENCE_TASK.
@@ -1861,6 +1867,44 @@ cmd_seed() {
         "$seed" "$profile" "$number" "$side" "$built_revision"
 }
 
+cmd_seed_device() {
+    local device=${1:-} side=after profile= number=1
+    [[ $device =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$ ]] ||
+        die 'seed-device needs a device name: 1-40 letters, digits, underscores or hyphens' 2
+    shift
+    while [ "$#" -gt 0 ]; do
+        case $1 in
+            --profile) profile=${2:?--profile needs a name}; shift 2 ;;
+            --seed) number=${2:?--seed needs a number}; shift 2 ;;
+            --side) side=${2:?--side needs before or after}; shift 2 ;;
+            *) die "unknown seed-device option: $1" 2 ;;
+        esac
+    done
+    [ -n "$profile" ] || die 'seed-device needs --profile NAME; scripts/fixture-workspace generate --help lists them' 2
+    [[ $number =~ ^[0-9]+$ ]] || die '--seed must be a whole number' 2
+    require_side "$side"
+    require_stopped_fixture
+    [ -d "$fixture" ] || die 'there is no fixture to add a device to yet; start a session once, or seed it'
+    mark_used
+    load_side "$side"
+    local generator=$checkout/scripts/fixture-workspace
+    [ -x "$generator" ] ||
+        die "$checkout has no scripts/fixture-workspace; seed through a side built from a checkout that has it: --side before|after"
+    # The device's home is the workspace's: the fixture's ssh starts the
+    # device with devices/NAME/home as HOME, where the profile keeps its
+    # provider homes, so its histories are the device's own. Nothing is
+    # applied: the device's daemon starts with no state of its own, as a
+    # computer newly added as a device does.
+    local root=$fixture/devices/$device
+    rm -rf -- "$root"
+    mkdir -p "$fixture/devices"
+    fixture_env "$generator" generate --profile "$profile" --seed "$number" --root "$root" 5>&- ||
+        die "generating the $profile workspace for $device failed; seed-device again"
+    save_seed
+    printf 'seeded the device %s with the %s workspace (seed %s); a device window lists its histories\n' \
+        "$device" "$profile" "$number"
+}
+
 nested_session_env() {
     local name value
     while IFS='=' read -r name value; do
@@ -2152,6 +2196,7 @@ case $command in
         printf 'saved %s\n' "$seed"
         ;;
     seed) cmd_seed "$@" ;;
+    seed-device) cmd_seed_device "$@" ;;
     status) cmd_status ;;
     __build) run_build "$@" ;;
     __session) run_session "$@" ;;

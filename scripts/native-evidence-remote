@@ -79,7 +79,7 @@ or underscores, names the task on HOST: ~/.local/state/cev/NAME there.
   clean           Remove the task's session, checkouts, refs and directory
                   from HOST; the shots here are kept.
   start, relaunch, open-window, stop, status, cli, env, drive, nested,
-  notification, save-seed, seed
+  notification, save-seed, seed, seed-device
                   As in native-evidence, run on HOST. In cli and env
                   arguments, {fixture} stands for the fixture's root there.
 
@@ -803,7 +803,7 @@ case $command in
             :
         '
         ;;
-    relaunch | open-window | stop | status | cli | env | drive | nested | notification | save-seed | seed) forward "$command" "$@" ;;
+    relaunch | open-window | stop | status | cli | env | drive | nested | notification | save-seed | seed | seed-device) forward "$command" "$@" ;;
     *) usage >&2; exit 2 ;;
 esac
 exit

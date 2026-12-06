@@ -5499,17 +5499,21 @@ mod tests {
     }
 
     #[test]
-    fn device_windows_do_not_offer_to_resume_this_computers_conversations() {
+    fn device_windows_offer_to_resume_the_devices_conversations() {
         const CHILD: &str = "CAGENTS_TEST_REMOTE_RESUME";
-        const TEST: &str = "app::device_ui::tests::device_windows_do_not_offer_to_resume_this_computers_conversations";
+        const TEST: &str =
+            "app::device_ui::tests::device_windows_offer_to_resume_the_devices_conversations";
         let resume = |entries: &[(String, String, Message)]| {
             entries
                 .iter()
                 .any(|(_, _, message)| matches!(message, Message::ResumeConversation(_)))
         };
+        let device_only = std::path::Path::new("/srv/cagents-test-only-on-the-device");
         if std::env::var_os(CHILD).is_none() {
-            // A local window offers it everywhere.
+            // A local window offers it everywhere, and finds a folder gone
+            // by looking for it here.
             let app = super::super::tests::context_inspector_test_app(false);
+            assert!(app.directory_gone(device_only));
             assert!(resume(&app.palette_entries()));
             assert!(
                 chrome_ui::new_tab_choices()
@@ -5539,35 +5543,32 @@ mod tests {
         })
         .unwrap();
         crate::device::select(Some("resume-test")).unwrap();
+        // The device's daemon reads its histories (#688), so a device window
+        // offers Resume conversation wherever a local one does.
         let mut app = super::super::tests::context_inspector_test_app(false);
-        assert!(!resume(&app.palette_entries()));
+        assert!(resume(&app.palette_entries()));
         assert!(
-            !chrome_ui::new_tab_choices()
+            chrome_ui::new_tab_choices()
                 .any(|(_, _, kind, _)| matches!(kind, chrome_ui::NewTab::Resume))
         );
-        // A shortcut or stale menu that still asks says why, by name.
-        for message in [
-            Message::ChromeUi(chrome_ui::Action::Launch(chrome_ui::NewTab::Resume)),
-            Message::ResumeConversation(resume_ui::Action::Open),
-        ] {
-            app.status = None;
-            let reported = app.notices.len();
-            drop(app.update(message));
-            assert!(!app.device_ui.open);
-            // Reported either still standing or already moved to the log.
-            let shown = app
-                .status
-                .as_ref()
-                .map(|notice| notice.message.clone())
-                .or_else(|| {
-                    (app.notices.len() > reported)
-                        .then(|| app.notices.recent().next().unwrap().notice.message.clone())
-                });
-            assert_eq!(
-                shown.as_deref(),
-                Some(resume_ui::unavailable_message().as_str())
-            );
-        }
+        // A device's folder exists there, not here: it is gone only once the
+        // device says so.
+        let mut recipe = super::super::tests::launch_recipe("/var/tmp");
+        recipe.working_directory = device_only.to_path_buf();
+        let launch = crate::chat::Launch {
+            provider: crate::agent::Provider::Claude,
+            recipe,
+            session_id: Some("a1b2c3d4-1111-4111-8111-123456789abc".into()),
+            draft_model: None,
+        };
+        // Missing here too, yet its Claude history stays live until the
+        // device reports the folder gone.
+        assert!(launch.needs_read_only_history());
+        assert!(!app.directory_gone(device_only));
+        assert!(!app.reads_history_only(&launch));
+        app.resume_ui.missing.insert(device_only.to_path_buf());
+        assert!(app.directory_gone(device_only));
+        assert!(app.reads_history_only(&launch));
     }
 
     #[test]

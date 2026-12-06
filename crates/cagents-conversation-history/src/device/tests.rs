@@ -1,0 +1,267 @@
+use super::*;
+use crate::agent::Provider;
+use crate::model::TerminalId;
+use serde_json::json;
+use std::path::Path;
+
+/// A Claude account under `root` keeping `count` conversations in
+/// `project`, each asking `prompt` and its number.
+fn claude(root: &Path, project: &Path, count: usize, prompt: &str) -> crate::chat::Launch {
+    let home = root.join("claude");
+    std::fs::create_dir_all(&home).unwrap();
+    let account = crate::account::Account {
+        provider: Provider::Claude,
+        home: crate::account::AccountHome::Linked {
+            key: uuid::Uuid::new_v4(),
+            path: home,
+        },
+    };
+    let seed = crate::chat::fresh_session(
+        Provider::Claude,
+        TerminalId::new(),
+        project.into(),
+        &account,
+    )
+    .unwrap();
+    let directory = Provider::Claude
+        .session_root(&seed.launch.recipe)
+        .unwrap()
+        .join("projects/project");
+    std::fs::create_dir_all(&directory).unwrap();
+    for number in 0..count {
+        let id = uuid::Uuid::new_v4();
+        let record = json!({
+            "type": "user",
+            "sessionId": id,
+            "cwd": project,
+            "message": {"content": format!("{prompt} {number}")},
+        });
+        std::fs::write(directory.join(format!("{id}.jsonl")), format!("{record}\n")).unwrap();
+    }
+    seed.launch
+}
+
+/// Held by a test that opens listings, which share the daemon's few.
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static SERIAL: Mutex<()> = Mutex::new(());
+    SERIAL.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+fn ask(request: &Request) -> Result<Reply, String> {
+    let reply = execute(&serde_json::to_string(request).unwrap(), None, |_| Ok(()))?;
+    Ok(serde_json::from_str(&reply).unwrap())
+}
+
+fn open(seeds: Vec<crate::chat::Launch>, check: Vec<PathBuf>) -> (String, usize, Vec<PathBuf>) {
+    match ask(&Request::Open {
+        seeds,
+        check,
+        resolve: Vec::new(),
+    })
+    .unwrap()
+    {
+        Reply::Opened {
+            listing,
+            total,
+            missing,
+            ..
+        } => (listing, total, missing),
+        reply => panic!("not opened: {reply:?}"),
+    }
+}
+
+fn read(listing: &str, from: usize, limit: usize) -> Result<crate::Page, String> {
+    match ask(&Request::Read {
+        listing: listing.into(),
+        from,
+        limit,
+    })? {
+        Reply::Read(page) => Ok(page),
+        reply => panic!("not read: {reply:?}"),
+    }
+}
+
+#[test]
+fn a_device_lists_its_conversations_page_by_page_as_a_window_would() {
+    let _serial = serial();
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let seed = claude(root.path(), &project, 5, "Fix the build");
+    let gone = root.path().join("gone");
+    let (listing, total, missing) = open(vec![seed.clone()], vec![project.clone(), gone.clone()]);
+    assert_eq!(total, 5);
+    assert_eq!(missing, vec![gone]);
+
+    let mut remote = Vec::new();
+    let mut from = 0;
+    while from < total {
+        let page = read(&listing, from, 2).unwrap();
+        assert!(page.read > from && page.read <= from + 2);
+        from = page.read;
+        remote.extend(page.conversations);
+    }
+
+    // The window reading this computer lists the same rows.
+    let cancel = AtomicBool::new(false);
+    let (mut local, _) = Listing::open(vec![seed], Default::default(), None, &[], &cancel);
+    let local = local.read(0, total, None, &cancel).conversations;
+    let rows = |found: &[crate::Found]| {
+        found
+            .iter()
+            .map(|found| {
+                (
+                    found.id().to_owned(),
+                    found.title.clone(),
+                    found.directory().to_owned(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(rows(&remote), rows(&local));
+    assert_eq!(remote.len(), 5);
+    assert!(
+        remote
+            .iter()
+            .all(|found| found.title.starts_with("Fix the build"))
+    );
+
+    assert!(matches!(
+        ask(&Request::Close {
+            listing: listing.clone()
+        }),
+        Ok(Reply::Closed)
+    ));
+    // A closed listing, or one a restarted daemon never opened, says so
+    // rather than reading as empty.
+    assert_eq!(read(&listing, 0, 2).unwrap_err(), wire::EXPIRED);
+    assert_eq!(read("unknown", 0, 2).unwrap_err(), wire::EXPIRED);
+}
+
+#[test]
+fn a_page_stays_within_its_byte_budget_yet_always_moves_on() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let long = "x".repeat(4096);
+    let seed = claude(root.path(), &project, 4, &long);
+    let cancel = AtomicBool::new(false);
+    let (mut listing, _) = Listing::open(vec![seed], Default::default(), None, &[], &cancel);
+    // Smaller than any one conversation: each page still sends one.
+    let page = listing.read(0, 4, Some(16), &cancel);
+    assert_eq!((page.conversations.len(), page.read), (1, 1));
+    let page = listing.read(1, 4, Some(usize::MAX), &cancel);
+    assert_eq!((page.conversations.len(), page.read), (3, 4));
+    // A cancelled read sends nothing and stays where it was.
+    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    let page = listing.read(0, 4, None, &cancel);
+    assert_eq!((page.conversations.len(), page.read), (0, 0));
+}
+
+#[test]
+fn a_refused_or_unreadable_request_reads_nothing() {
+    let request = serde_json::to_string(&Request::Open {
+        seeds: Vec::new(),
+        check: Vec::new(),
+        resolve: Vec::new(),
+    })
+    .unwrap();
+    assert_eq!(
+        execute(&request, None, |_| Err::<(), _>("refused".into())).unwrap_err(),
+        "refused"
+    );
+    assert!(execute("{", None, |_| -> Result<(), String> { panic!("admitted") }).is_err());
+    // A newer window's field this daemon doesn't know is no error.
+    let newer = json!({"Open": {"seeds": [], "check": [], "resolve": [], "later": 1}});
+    let _serial = serial();
+    assert!(execute(&newer.to_string(), None, |_| Ok(())).is_ok());
+}
+
+#[test]
+fn the_daemon_keeps_only_a_few_listings() {
+    let _serial = serial();
+    let ids = (0..LISTINGS + 1)
+        .map(|_| open(Vec::new(), Vec::new()).0)
+        .collect::<Vec<_>>();
+    assert!(read(&ids[LISTINGS], 0, 1).is_ok());
+    assert_eq!(read(&ids[0], 0, 1).unwrap_err(), wire::EXPIRED);
+}
+
+#[test]
+fn the_daemon_lets_the_cache_go_with_its_last_listing() {
+    let _serial = serial();
+    let ids = (0..LISTINGS)
+        .map(|_| open(Vec::new(), Vec::new()).0)
+        .collect::<Vec<_>>();
+    let shared = Arc::downgrade(&cache());
+    assert!(shared.upgrade().is_some());
+    for listing in ids {
+        assert!(matches!(
+            ask(&Request::Close { listing }),
+            Ok(Reply::Closed)
+        ));
+    }
+    assert!(shared.upgrade().is_none());
+}
+
+#[test]
+fn an_agent_not_asked_again_still_says_which_folders_are_gone() {
+    let root = tempfile::tempdir().unwrap();
+    let gone = root.path().join("gone");
+    let account = crate::account::Account::system(Provider::Antigravity);
+    let request = Request::Agent {
+        account: account.clone(),
+        home: None,
+        list: false,
+        known: vec![
+            ("kept".into(), root.path().to_owned()),
+            ("lost".into(), gone.clone()),
+        ],
+    };
+    let mut admitted = None;
+    let reply = execute(&serde_json::to_string(&request).unwrap(), None, |asked| {
+        admitted = asked.cloned();
+        Ok(())
+    })
+    .unwrap();
+    // The account is admitted, as an account operation waits for.
+    assert_eq!(admitted.map(|it| it.id()), Some(account.id()));
+    match serde_json::from_str(&reply).unwrap() {
+        Reply::Agent {
+            listed, missing, ..
+        } => {
+            assert!(listed.is_none());
+            assert_eq!(missing, vec![gone]);
+        }
+        reply => panic!("not an agent's answer: {reply:?}"),
+    }
+}
+
+#[test]
+fn a_transcript_whose_path_cannot_be_sent_is_left_out_of_its_page() {
+    use std::os::unix::ffi::OsStrExt;
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let seed = claude(root.path(), &project, 2, "Fix the build");
+    let projects = Provider::Claude
+        .session_root(&seed.recipe)
+        .unwrap()
+        .join("projects");
+    let unspelled = projects.join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+    std::fs::create_dir_all(&unspelled).unwrap();
+    let id = uuid::Uuid::new_v4();
+    let record = json!({
+        "type": "user",
+        "sessionId": id,
+        "cwd": project,
+        "message": {"content": "Kept in a folder this can't spell"},
+    });
+    std::fs::write(unspelled.join(format!("{id}.jsonl")), format!("{record}\n")).unwrap();
+    let cancel = AtomicBool::new(false);
+    let (mut listing, _) = Listing::open(vec![seed], Default::default(), None, &[], &cancel);
+    assert_eq!(listing.total(), 3);
+    let page = listing.read(0, 3, Some(wire::PAGE_BYTES), &cancel);
+    assert_eq!((page.conversations.len(), page.read), (2, 3));
+    assert!(serde_json::to_string(&Reply::Read(page)).is_ok());
+}

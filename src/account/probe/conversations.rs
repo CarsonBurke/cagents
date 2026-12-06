@@ -37,7 +37,7 @@ const MAX_TITLE_BYTES: usize = 4096;
 const MUSE_ENTRY_LIMIT: usize = 100_000;
 
 /// One conversation as the agent lists it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Listed {
     pub id: String,
     /// The directory the conversation works in.
@@ -47,7 +47,7 @@ pub struct Listed {
 }
 
 /// Why an agent's conversations could not be listed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Unlisted {
     /// It needs its sign-in first.
     SignedOut,

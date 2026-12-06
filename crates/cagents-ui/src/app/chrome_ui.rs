@@ -2625,13 +2625,10 @@ const NEW_TAB_CHOICES: [(&str, &str, NewTab, &str); 4] = [
     ),
 ];
 
-/// The new-tab menu's choices. A device window leaves out Resume
-/// conversation, which searches this computer's saved conversations (#688).
+/// The new-tab menu's choices.
 pub(super) fn new_tab_choices()
 -> impl Iterator<Item = (&'static str, &'static str, NewTab, &'static str)> {
-    NEW_TAB_CHOICES
-        .into_iter()
-        .filter(|(_, _, kind, _)| !matches!(kind, NewTab::Resume) || super::resume_ui::available())
+    NEW_TAB_CHOICES.into_iter()
 }
 
 #[derive(Debug, Clone)]

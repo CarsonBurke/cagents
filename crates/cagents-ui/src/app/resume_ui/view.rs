@@ -194,13 +194,18 @@ impl Cagents {
     /// looks, with why an agent listed nothing.
     fn resume_header(&self) -> Element<'_, Message> {
         let state = &self.resume_ui;
+        // A device window lists the device's conversations, not this
+        // computer's, and says whose they are.
+        let place = crate::device::selected()
+            .map(|device| format!(" on {}", device.name))
+            .unwrap_or_default();
         let progress = match (state.indexing, self.resume_asking()) {
-            (Some((_, 0)), _) => "Looking for conversations…".to_owned(),
-            (Some((read, total)), _) => format!("Reading {read} of {total} transcripts…"),
-            (None, Some(agents)) => format!("Asking {agents}…"),
+            (Some((_, 0)), _) => format!("Looking for conversations{place}…"),
+            (Some((read, total)), _) => format!("Reading {read} of {total} transcripts{place}…"),
+            (None, Some(agents)) => format!("Asking {agents}{place}…"),
             (None, None) => match state.visible.len() {
-                1 => "1 conversation".to_owned(),
-                count => format!("{count} conversations"),
+                1 => format!("1 conversation{place}"),
+                count => format!("{count} conversations{place}"),
             },
         };
         let chosen = state.selected_row();
@@ -488,6 +493,9 @@ impl Cagents {
             && (state.indexing.is_some() || !state.asking.is_empty())
         {
             "Looking for conversations…".to_owned()
+        } else if state.rows.is_empty() && state.error.is_some() {
+            // The footer says why; "none yet" would deny what it reports.
+            "No conversations could be listed.".to_owned()
         } else if state.rows.is_empty() {
             "No conversations yet. Conversations with your agents appear here once they have started.".to_owned()
         } else if !state.query.trim().is_empty() {

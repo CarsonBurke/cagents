@@ -1,12 +1,12 @@
 #[test]
-fn remote_resume_command_preserves_draft_without_opening_desktop_history() {
+fn a_device_window_offers_resume_in_the_composer() {
     const CHILD: &str = "CAGENTS_TEST_REMOTE_RESUME_COMMAND";
     let Some(directory) = std::env::var_os(CHILD) else {
         let directory = tempfile::tempdir().unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "app::chat_ui::tests::remote_resume_command_preserves_draft_without_opening_desktop_history",
+                "app::chat_ui::tests::a_device_window_offers_resume_in_the_composer",
                 "--nocapture",
             ])
             .env(CHILD, directory.path())
@@ -45,7 +45,6 @@ fn remote_resume_command_preserves_draft_without_opening_desktop_history() {
     drop(app.insert_chat_card(session, None, None));
     let card = app.workspace.focused().unwrap();
     let runtime = chat_runtime_mut(&mut app, card);
-    let target = runtime.target;
     let draft = "/resume private project";
     runtime.replace_draft(text_editor::Content::with_text(draft));
     let original_draft = runtime.composer.text();
@@ -59,31 +58,14 @@ fn remote_resume_command_preserves_draft_without_opening_desktop_history() {
     .unwrap();
     // Selection is configuration-only: no SSH or provider is started.
     crate::device::select(Some("fixture")).unwrap();
-    // The composer doesn't offer /resume where it would only be refused.
+    // The device's histories answer it (#688), so the composer offers it.
     let caret = text_editor::Position { line: 0, column: 5 };
     let token = super::completion::Token::at("/resu", caret, &['/'], || true).unwrap();
     assert!(
         super::completion::candidates(&chat_runtime(&app, card).snapshot, &token)
             .iter()
-            .all(|candidate| candidate.name != super::RESUME_COMMAND)
+            .any(|candidate| candidate.name == super::RESUME_COMMAND)
     );
-
-    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
-    assert!(!app.resume_ui.open);
-    assert_eq!(chat_runtime(&app, card).composer.text(), original_draft);
-    assert!(chat_runtime(&app, card).queued.is_none());
-    assert!(chat_runtime(&app, card).handle().is_none());
-    assert_eq!(
-        app.notices.recent().next().unwrap().notice.message,
-        super::super::resume_ui::unavailable_message()
-    );
-
-    // The picker entry itself also refuses callers that bypass update.
-    app.status = None;
-    drop(app.update_resume(super::super::resume_ui::Action::Open));
-    assert!(!app.resume_ui.open);
-    assert!(app.status.is_some());
-    assert!(app.open_resume_from(card, "private".into()).is_none());
     assert_eq!(chat_runtime(&app, card).composer.text(), original_draft);
 }
 
