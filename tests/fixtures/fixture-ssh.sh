@@ -117,6 +117,20 @@ exec env CAGENTS_FIXTURE_DEVICE_OF="$fixture" /usr/bin/python3 -I -c '
 import os, select, signal, subprocess, sys, time
 
 device, host, rate, down_rate = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+publish_fault = os.path.join(device, "drop-after-published-file")
+publish_path = expected_text = None
+try:
+    with open(publish_fault, "rb") as marker:
+        path, expected_text = marker.read(16385).split(b"\n", 1)
+    publish_path = os.path.realpath(os.path.join(device, os.fsdecode(path)))
+    if not expected_text or len(expected_text) > 8192 or not publish_path.startswith(device + "/"):
+        raise ValueError("expected a device-relative file path and 1 to 8192 bytes of text")
+except FileNotFoundError:
+    pass
+except ValueError as error:
+    sys.exit(f"fixture-ssh: invalid drop-after-published-file: {error}")
+
+write_seen, recent_request = False, b""
 child = subprocess.Popen(sys.argv[5:], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 to_device, from_device = child.stdin.fileno(), child.stdout.fileno()
 for fd in (0, 1, to_device, from_device):
@@ -135,6 +149,20 @@ def lost():
     sys.stderr.write(f"Connection to {host} closed by remote host.\n")
     sys.stderr.flush()
     os._exit(255)
+
+def drop_published_reply():
+    if not write_seen or not knob("drop-after-published-file"):
+        return
+    try:
+        with open(publish_path, "rb") as published:
+            if published.read(len(expected_text) + 1) != expected_text:
+                return
+        # Claim the one-shot fault before dropping the stream so a
+        # reconnect can read the file and save the latest draft.
+        os.unlink(publish_fault)
+    except FileNotFoundError:
+        return
+    lost()
 
 while True:
     if knob("drop"):
@@ -173,12 +201,18 @@ while True:
                 chunk = os.read(0, 65536)
                 outbound += chunk
                 reading = bool(chunk)
+                if expected_text is not None and not write_seen:
+                    inspected = recent_request + chunk
+                    write_seen = expected_text in inspected
+                    recent_request = inspected[-len(expected_text):]
             elif fd == to_device:
                 sent = os.write(to_device, outbound[:max(allowance, 0)])
                 del outbound[:sent]
                 paced += sent
             elif fd == from_device:
                 chunk = os.read(from_device, 65536)
+                if chunk:
+                    drop_published_reply()
                 inbound += chunk
                 answering = bool(chunk)
             elif fd == 1:

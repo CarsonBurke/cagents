@@ -48,7 +48,28 @@ pub enum Request {
         #[serde(default)]
         known: Vec<(String, PathBuf)>,
     },
+    /// The channel name the conversation `launch` resumes opens with
+    /// ([`crate::opening_name`]).
+    OpeningName { launch: chat::Launch },
+    /// Whether `session`'s saved history shows `prompt` already sent after
+    /// each of `anchors`, the messages it was held behind
+    /// ([`crate::update::held_prompt_history::delivered`]).
+    Delivered {
+        session: Box<chat::Session>,
+        anchors: Vec<crate::model::HeldPromptAnchor>,
+        prompt: String,
+    },
+    /// For each conversation and the turn an update interrupted, whether its
+    /// saved history has moved on past that turn
+    /// ([`crate::update::in_flight::ResumePoint::advanced_on_disk`]). At most
+    /// [`MAX_CHECKS`].
+    Advanced {
+        checks: Vec<(chat::Launch, crate::update::in_flight::ResumePoint)>,
+    },
 }
+
+/// Conversations one [`Request::Advanced`] asks about at most.
+pub const MAX_CHECKS: usize = 256;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Reply {
@@ -67,6 +88,10 @@ pub enum Reply {
         held: Vec<String>,
         missing: Vec<PathBuf>,
     },
+    OpeningName(Option<String>),
+    Delivered(bool),
+    /// One answer per check, in request order.
+    Advanced(Vec<bool>),
 }
 
 fn yes() -> bool {

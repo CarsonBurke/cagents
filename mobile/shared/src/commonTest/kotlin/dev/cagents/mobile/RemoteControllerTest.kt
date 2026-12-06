@@ -175,6 +175,36 @@ class RemoteControllerTest {
     }
 
     @Test
+    fun composingOpsCarryTheirParametersAndAnOlderComputersRefusalReachesTheCaller() = runTest {
+        val controller = controller()
+        controller.start()
+        val connection = bridge.acceptWelcomed()
+        controller.open(S)
+        connection.ok(connection.expect("conversation.watch"))
+        runCurrent()
+
+        val model = async { runCatching { controller.setModel(S, "opus", "high") } }
+        val request = connection.expect("conversation.set_model")
+        assertEquals("opus", request.params["model"]!!.jsonPrimitive.content)
+        assertEquals("high", request.params["reasoning"]!!.jsonPrimitive.content)
+        connection.ok(request)
+        assertTrue(model.await().isSuccess)
+
+        val compacting = async { runCatching { controller.compact(S) } }
+        val compact = connection.expect("conversation.compact")
+        // A computer from before the composer features doesn't know the op.
+        connection.error(compact, "unknown_op", "Update cagents.")
+        assertEquals(ErrorCode.UnknownOp, assertIs<RequestFailed>(compacting.await().exceptionOrNull()).code)
+
+        val removing = async { runCatching { controller.removeQueued(S, "q1") } }
+        val remove = connection.expect("conversation.remove_queued")
+        assertEquals("q1", remove.params["id"]!!.jsonPrimitive.content)
+        connection.error(remove, "not_found", "That message already left the queue.")
+        assertEquals(ErrorCode.NotFound, assertIs<RequestFailed>(removing.await().exceptionOrNull()).code)
+        assertTrue(connection.isQuiet())
+    }
+
+    @Test
     fun fetchesOnlyRequestedPagesAndNeverDropsAnAttachmentOnAnOldBridge() = runTest {
         val controller = controller()
         controller.start()

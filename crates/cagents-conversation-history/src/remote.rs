@@ -169,6 +169,54 @@ impl Listing {
     }
 }
 
+/// The channel name the device's conversation `launch` resumes opens with,
+/// read there as [`crate::opening_name`] reads it here.
+pub fn opening_name(launch: crate::chat::Launch) -> Result<Option<String>, String> {
+    match ask(&mut connect()?, &Request::OpeningName { launch })? {
+        Reply::OpeningName(name) => Ok(name),
+        _ => Err(unexpected()),
+    }
+}
+
+/// Whether the device's saved history of `session` shows `prompt` already
+/// sent after each of `anchors`, as
+/// [`crate::update::held_prompt_history::delivered`] reads it here.
+pub fn delivered(
+    session: crate::chat::Session,
+    anchors: Vec<crate::model::HeldPromptAnchor>,
+    prompt: String,
+) -> Result<bool, String> {
+    let request = Request::Delivered {
+        session: Box::new(session),
+        anchors,
+        prompt,
+    };
+    match ask(&mut connect()?, &request)? {
+        Reply::Delivered(delivered) => Ok(delivered),
+        _ => Err(unexpected()),
+    }
+}
+
+/// For each of `checks`, whether the device's saved history has moved on
+/// past the turn, in order, asked at most [`crate::wire::MAX_CHECKS`] at a
+/// time on one connection.
+pub fn advanced(
+    checks: Vec<(crate::chat::Launch, crate::update::in_flight::ResumePoint)>,
+) -> Result<Vec<bool>, String> {
+    let mut connection = connect()?;
+    let mut answers = Vec::with_capacity(checks.len());
+    for chunk in checks.chunks(crate::wire::MAX_CHECKS) {
+        let request = Request::Advanced {
+            checks: chunk.to_vec(),
+        };
+        match ask(&mut connection, &request)? {
+            Reply::Advanced(found) if found.len() == chunk.len() => answers.extend(found),
+            _ => return Err(unexpected()),
+        }
+    }
+    Ok(answers)
+}
+
 /// What a device's agent listed of its conversations, if it was asked to,
 /// which of them something holds, and the directories they ran in that are
 /// gone.

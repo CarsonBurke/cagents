@@ -267,15 +267,16 @@ impl Cagents {
     /// `card`'s inspector card: its toolbar, which ends with `toggle`, then
     /// its sections at their content's height, which scroll as one past the
     /// height the card is given, then the commit box while there is
-    /// something to commit.
+    /// something to commit or the Files pager while there are pages.
     pub(super) fn context_card_view<'a>(
         &'a self,
         card: CardId,
         toggle: Element<'a, Message>,
     ) -> Element<'a, Message> {
         let mut panes = self.context_panes(card);
-        // The commit box belongs to the card rather than to the section
-        // that offers it, so it stays in reach however far the card scrolls.
+        // The commit box and the Files pager belong to the card rather than
+        // to the section that offers them, so they stay in reach however far
+        // the card scrolls.
         let footer = panes.iter_mut().find_map(|pane| pane.footer.take());
         let mut children: Vec<Element<'_, Message>> = Vec::with_capacity(panes.len() * 3);
         let mut after_body = false;

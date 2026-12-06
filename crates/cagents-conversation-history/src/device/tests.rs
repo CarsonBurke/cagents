@@ -265,3 +265,120 @@ fn a_transcript_whose_path_cannot_be_sent_is_left_out_of_its_page() {
     assert_eq!((page.conversations.len(), page.read), (2, 3));
     assert!(serde_json::to_string(&Reply::Read(page)).is_ok());
 }
+
+/// A device window names a channel, and checks held and interrupted
+/// conversations, from the device's own histories, read as a local window
+/// reads this computer's.
+#[test]
+fn a_device_reads_a_conversations_opening_and_checks_from_its_own_history() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let mut launch = claude(root.path(), &project, 0, "");
+    let id = uuid::Uuid::new_v4().to_string();
+    launch.session_id = Some(id.clone());
+    // Where Claude Code keeps it: its project key is the working
+    // directory with every other character a dash.
+    let key: String = project
+        .canonicalize()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let directory = Provider::Claude
+        .session_root(&launch.recipe)
+        .unwrap()
+        .join("projects")
+        .join(key);
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join(format!("{id}.jsonl"));
+    let record = json!({
+        "type": "user",
+        "sessionId": id,
+        "cwd": project,
+        "message": {"content": "Chart revenue by quarter"},
+    });
+    std::fs::write(&path, format!("{record}\n")).unwrap();
+    assert_eq!(crate::agent::native_history_path(&launch), Some(path));
+
+    let named = crate::opening_name(&launch);
+    assert!(named.is_some(), "the opening names a task");
+    match ask(&Request::OpeningName {
+        launch: launch.clone(),
+    }) {
+        Ok(Reply::OpeningName(name)) => assert_eq!(name, named),
+        reply => panic!("unexpected reply {reply:?}"),
+    }
+    let mut unknown = launch.clone();
+    unknown.session_id = Some(uuid::Uuid::new_v4().to_string());
+    assert!(matches!(
+        ask(&Request::OpeningName { launch: unknown }),
+        Ok(Reply::OpeningName(None))
+    ));
+
+    // The device's history of the conversation: an opening turn, then the
+    // held message sent after it.
+    let (first, sent) = (
+        uuid::Uuid::new_v4().to_string(),
+        uuid::Uuid::new_v4().to_string(),
+    );
+    let turn = |uuid: &str, parent: Option<&str>, text: &str| {
+        json!({
+            "type": "user",
+            "sessionId": id,
+            "uuid": uuid,
+            "parentUuid": parent,
+            "cwd": project,
+            "message": {"role": "user", "content": text},
+        })
+    };
+    std::fs::write(
+        crate::agent::native_history_path(&launch).unwrap(),
+        format!(
+            "{}\n{}\n",
+            turn(&first, None, "Chart revenue by quarter"),
+            turn(&sent, Some(&first), "Use the corrected figures"),
+        ),
+    )
+    .unwrap();
+    let session = crate::chat::Session {
+        launch: launch.clone(),
+        ..crate::chat::fresh_session(
+            Provider::Claude,
+            TerminalId::new(),
+            project.clone(),
+            &crate::account::Account::system(Provider::Claude),
+        )
+        .unwrap()
+    };
+    let anchors =
+        vec![crate::model::HeldPromptAnchor::new(&session, Some(format!("{first}:0"))).unwrap()];
+    let delivered = |prompt: &str| match ask(&Request::Delivered {
+        session: Box::new(session.clone()),
+        anchors: anchors.clone(),
+        prompt: prompt.into(),
+    }) {
+        Ok(Reply::Delivered(delivered)) => delivered,
+        reply => panic!("unexpected reply {reply:?}"),
+    };
+    assert!(delivered("Use the corrected figures"));
+    assert!(!delivered("Something never sent"));
+
+    // Whether each conversation moved on past its interrupted turn, in the
+    // order asked.
+    let point = |turn: &str| -> crate::update::in_flight::ResumePoint {
+        serde_json::from_value(json!({"provider": Provider::Claude, "session": id, "turn": turn}))
+            .unwrap()
+    };
+    match ask(&Request::Advanced {
+        checks: vec![
+            (launch.clone(), point(&first)),
+            (launch.clone(), point(&sent)),
+        ],
+    }) {
+        Ok(Reply::Advanced(answers)) => assert_eq!(answers, [true, false]),
+        reply => panic!("unexpected reply {reply:?}"),
+    }
+}

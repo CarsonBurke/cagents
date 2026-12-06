@@ -32,7 +32,7 @@ mod omp;
 pub mod observe;
 
 /// The provider-owned transcript of the exact conversation this launch names.
-#[cfg(feature = "ui")]
+#[cfg(any(feature = "ui", feature = "host"))]
 pub fn native_history_path(launch: &crate::chat::Launch) -> Option<PathBuf> {
     let id = launch.session_id.as_deref()?;
     let home = launch.provider.session_root(&launch.recipe)?;

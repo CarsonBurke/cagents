@@ -16,19 +16,21 @@ use super::*;
 static READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 /// The channel name the conversation `launch` resumes opens with: the first
-/// prompt in its transcript's head that names a task. `None` for a provider
-/// whose history this cannot locate by conversation, a missing, unreadable or
-/// linked transcript, or one with no such prompt within
-/// [`resume_ui::HEAD_BYTES`].
+/// prompt in its transcript's head that names a task, read by the device's
+/// daemon in a device window. `None` for a provider whose history this cannot
+/// locate by conversation, a missing, unreadable or linked transcript, one
+/// with no such prompt within [`cagents_conversation_history::HEAD_BYTES`],
+/// or a device that can't say.
 pub(super) fn read(launch: &chat::Launch) -> Option<String> {
-    let path = crate::agent::native_history_path(launch)?;
-    super::super::resume_ui::first_prompt(
-        launch.provider,
-        &path,
-        super::super::resume_ui::HEAD_BYTES,
-        &AtomicBool::new(false),
-        crate::workspace_model::channel_title_from_prompt,
-    )
+    if crate::device::is_remote() {
+        return cagents_conversation_history::remote::opening_name(launch.clone())
+            .inspect_err(|error| {
+                tracing::debug!(%error, "the device did not name a channel from its conversation");
+            })
+            .ok()
+            .flatten();
+    }
+    cagents_conversation_history::opening_name(launch)
 }
 
 impl Cagents {
@@ -39,9 +41,7 @@ impl Cagents {
     /// reconnect or when the pane becomes primary, offers what that read found.
     /// The task is the read, when one starts.
     pub(super) fn request_opening_name(&mut self, target: Target) -> Option<Task<Message>> {
-        // The transcript is on the device, which a remote window cannot read.
         if self.workspace_write_held()
-            || crate::device::is_remote()
             || self
                 .chat_ui
                 .channel_names
@@ -232,7 +232,8 @@ mod tests {
         assert_eq!(read(&claude), None, "truncated");
 
         let filler = json!({"type":"progress","data":"x".repeat(200_000)});
-        let mut records = vec![filler; (resume_ui::HEAD_BYTES / 200_000 + 1) as usize];
+        let mut records =
+            vec![filler; (cagents_conversation_history::HEAD_BYTES / 200_000 + 1) as usize];
         records.push(claude_user(&cwd, json!("Fix the token refresh race")));
         write(&path, &records);
         assert_eq!(read(&claude), None, "beyond the head");

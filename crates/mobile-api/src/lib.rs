@@ -184,7 +184,13 @@ pub enum Call {
         #[serde(default)]
         mode: SendMode,
     },
-    /// Send the user's message to a watched conversation.
+    /// Send the user's message to a watched conversation, as the desktop
+    /// composer sends it: sent outright, a message that is one of the
+    /// conversation's [`Catalog::commands`] as a whole, or `/compact` where
+    /// [`Controls::compact`] says it can, runs it, and every skill a message
+    /// names goes out as the provider invokes it. Steered or queued, a
+    /// command is words to the running turn. [`Feature::SlashCommands`]
+    /// says the computer does this.
     #[serde(rename = "conversation.send")]
     Send {
         session: String,
@@ -195,6 +201,44 @@ pub enum Call {
     /// Stop a watched conversation's current turn.
     #[serde(rename = "conversation.interrupt")]
     Interrupt { session: String },
+    /// Take a message out of a watched conversation's queue before it is
+    /// sent, when [`Controls::remove_queued`] says the provider can. The
+    /// queue in a later update says whether it left. Under
+    /// [`Feature::QueueControl`].
+    #[serde(rename = "conversation.remove_queued")]
+    RemoveQueued { session: String, id: String },
+    /// Hand every queued message to the running turn now, rather than when
+    /// it ends, or start a turn with a queue held after a stop, when
+    /// [`Controls::send_queued_now`] says it can be asked for.
+    /// [`ConversationState::send_now`] says how it went. Under
+    /// [`Feature::QueueControl`].
+    #[serde(rename = "conversation.send_queued_now")]
+    SendQueuedNow { session: String },
+    /// Switch a watched conversation to one of its catalog's
+    /// [`Catalog::models`], with one of that model's reasoning
+    /// levels, or the provider's default level when absent. Under
+    /// [`Feature::ChatSettings`].
+    #[serde(rename = "conversation.set_model")]
+    SetModel {
+        session: String,
+        model: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning: Option<String>,
+    },
+    /// Switch a watched conversation to one of its catalog's
+    /// [`Catalog::permission_modes`]. Under
+    /// [`Feature::ChatSettings`].
+    #[serde(rename = "conversation.set_permission_mode")]
+    SetPermissionMode { session: String, mode: String },
+    /// Turn a watched conversation's [`ConversationState::fast_mode`] on or
+    /// off. Under [`Feature::ChatSettings`].
+    #[serde(rename = "conversation.set_fast_mode")]
+    SetFastMode { session: String, enabled: bool },
+    /// Summarise a watched conversation's history to free its context, when
+    /// [`Controls::compact`] says the provider can. Under
+    /// [`Feature::ChatSettings`].
+    #[serde(rename = "conversation.compact")]
+    Compact { session: String },
     /// Answer one of a watched conversation's pending [`PendingRequest`]s.
     #[serde(rename = "conversation.answer")]
     Answer {
@@ -252,6 +296,12 @@ impl Call {
         "conversation.send_image",
         "conversation.send",
         "conversation.interrupt",
+        "conversation.remove_queued",
+        "conversation.send_queued_now",
+        "conversation.set_model",
+        "conversation.set_permission_mode",
+        "conversation.set_fast_mode",
+        "conversation.compact",
         "conversation.answer",
         "list_commands",
         "run_command",
@@ -358,6 +408,21 @@ pub enum Feature {
     ActionNotes,
     /// Each waiting session's `request`: what it asks, in a line.
     RequestSummaries,
+    /// A watched conversation's [`ConversationState::controls`] and
+    /// [`ConversationState::send_now`], and the `conversation.remove_queued`
+    /// and `conversation.send_queued_now` ops.
+    QueueControl,
+    /// A watched conversation's models and permission modes in its
+    /// [`Catalog`], its reasoning level, permission mode and fast mode in
+    /// its state, and the ops that change them and
+    /// compact it: `conversation.set_model`,
+    /// `conversation.set_permission_mode`, `conversation.set_fast_mode` and
+    /// `conversation.compact`.
+    ChatSettings,
+    /// A watched conversation's provider commands and skills in its
+    /// [`Catalog`], and `conversation.send` running a message that names a
+    /// command and spelling each skill as the provider invokes it.
+    SlashCommands,
     /// A feature from a newer server.
     #[serde(other)]
     Unknown,
@@ -732,6 +797,34 @@ pub struct ConversationUpdate {
     /// Text streamed onto held text items.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub appends: Vec<TextAppend>,
+    /// What the conversation offers to switch to and run, with `reset` and
+    /// whenever it changes; a client keeps the last one a watch sent. Sent
+    /// under [`Feature::ChatSettings`] or [`Feature::SlashCommands`], with
+    /// the parts each covers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog: Option<Catalog>,
+}
+
+/// The choices a conversation offers, as [`ConversationUpdate::catalog`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Catalog {
+    /// The models the person can switch to, when the provider lets them;
+    /// [`ConversationState::model`] names the current one by
+    /// [`ModelChoice::id`]. Under [`Feature::ChatSettings`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<ModelChoice>,
+    /// The permission modes the person can switch to, in the provider's
+    /// order. Under [`Feature::ChatSettings`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub permission_modes: Vec<PermissionMode>,
+    /// The provider's slash commands, which `conversation.send` runs. Under
+    /// [`Feature::SlashCommands`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<SlashCommand>,
+    /// The skills the provider loads when a message names them by
+    /// [`Skill::invocation`]. Under [`Feature::SlashCommands`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<Skill>,
 }
 
 /// More text for a held [`ItemBody::Text`] item.
@@ -782,6 +875,127 @@ pub struct ConversationState {
     /// Agents this conversation started.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subagents: Vec<Subagent>,
+    /// What the conversation's provider lets the person do with a message
+    /// while a turn runs, and with what is queued. Sent under
+    /// [`Feature::QueueControl`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controls: Option<Controls>,
+    /// How the last `conversation.send_queued_now` stands, while it matters.
+    /// Sent under [`Feature::QueueControl`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_now: Option<SendNow>,
+    /// The current reasoning level, one of the current model's
+    /// [`ModelChoice::reasoning`] in [`ConversationUpdate::catalog`]. Sent
+    /// under [`Feature::ChatSettings`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
+    /// The current permission mode by [`PermissionMode::id`] in
+    /// [`ConversationUpdate::catalog`], when the provider has said. Sent under [`Feature::ChatSettings`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
+    /// The provider's fast mode, when it has one. Sent under
+    /// [`Feature::ChatSettings`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_mode: Option<FastMode>,
+}
+
+/// What a conversation's provider supports, as [`ConversationState::controls`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Controls {
+    /// A message sent with [`SendMode::Steer`] reaches the running turn.
+    #[serde(default)]
+    pub steer: bool,
+    /// A message sent with [`SendMode::Queue`] waits for the turn to end.
+    #[serde(default)]
+    pub queue: bool,
+    /// `conversation.remove_queued` can take a queued message back.
+    #[serde(default)]
+    pub remove_queued: bool,
+    /// `conversation.send_queued_now` can be asked for now: the provider
+    /// would take the queue into the running turn, or, holding it after a
+    /// stop, start a turn with it, and something is queued that no earlier
+    /// request is still carrying or was declined for.
+    #[serde(default)]
+    pub send_queued_now: bool,
+    /// `conversation.compact` can summarise the history.
+    #[serde(default)]
+    pub compact: bool,
+}
+
+/// What became of the last request to send the queued messages now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SendNow {
+    /// The provider hasn't yet said how the turn makes way.
+    Requested,
+    /// The running turn takes the messages in without stopping.
+    Delivering,
+    /// The turn couldn't take them in, so it stopped and they start the next.
+    Stopped,
+    /// Nothing was waiting that could go early; they go when the turn ends.
+    Declined,
+    #[serde(other)]
+    Unknown,
+}
+
+/// A model a conversation can switch to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelChoice {
+    /// What `conversation.set_model` names.
+    pub id: String,
+    pub label: String,
+    /// The reasoning levels it offers, lowest first; empty when it offers no
+    /// choice of level.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning: Vec<String>,
+}
+
+/// A permission mode, named and described as the desktop names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionMode {
+    /// What `conversation.set_permission_mode` names.
+    pub id: String,
+    pub label: String,
+    /// What the agent may do in it, in a line.
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FastMode {
+    pub state: FastModeState,
+    /// Why it can't be turned on, in words for the person, when only the
+    /// provider can change that. Turning it off is always possible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FastModeState {
+    Off,
+    On,
+    /// On, but resting after heavy use; it resumes by itself.
+    Cooldown,
+    #[serde(other)]
+    Unknown,
+}
+
+/// A provider command, run by sending `/` and its name with `conversation.send`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlashCommand {
+    /// Without the leading `/`.
+    pub name: String,
+    pub description: String,
+}
+
+/// A skill the provider loads when a message names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Skill {
+    pub name: String,
+    pub description: String,
+    /// How a message names it, such as `/review` or `$review`. A message
+    /// that starts with it loads it with every provider.
+    pub invocation: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

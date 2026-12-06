@@ -338,12 +338,17 @@ impl Handle {
             _ => Err("This actor has no retained source authority".into()),
         }
     }
-    #[cfg(any(test, feature = "test-support"))]
     pub fn provider_process(&self) -> Option<crate::daemon::holder_registry::Process> {
         match &self.0 {
             Owner::Local(local) => local.provider_process(),
             Owner::Remote(remote) => remote.state().provider_process.clone(),
         }
+    }
+    pub fn hosts_live_native_provider(
+        &self,
+        provider: &crate::daemon::holder_registry::Process,
+    ) -> bool {
+        matches!(&self.0, Owner::Remote(remote) if remote.hosts_live_provider(provider))
     }
     pub fn actor_identity(&self) -> Option<ActorIdentity> {
         match &self.0 {

@@ -97,6 +97,23 @@ pub fn execute<Admitted>(
             known.truncate(wire::MAX_PATHS);
             agent(account, home, list, known)?
         }
+        Request::OpeningName { launch } => Reply::OpeningName(crate::opening_name(&launch)),
+        Request::Delivered {
+            session,
+            anchors,
+            prompt,
+        } => Reply::Delivered(crate::update::held_prompt_history::delivered(
+            &session, &anchors, &prompt,
+        )),
+        Request::Advanced { mut checks } => {
+            checks.truncate(wire::MAX_CHECKS);
+            Reply::Advanced(
+                checks
+                    .iter()
+                    .map(|(launch, point)| point.advanced_on_disk(launch))
+                    .collect(),
+            )
+        }
     };
     serde_json::to_string(&reply).map_err(|error| {
         tracing::warn!(%error, "a conversation history reply could not be written");

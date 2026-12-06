@@ -4,11 +4,13 @@ use crate::agent::{ActivityState, Provider};
 use crate::model::LaunchRecipe;
 use serde::{Deserialize, Serialize};
 pub mod acp_levels;
+pub mod compose;
 #[cfg(any(test, feature = "ui", feature = "test-support"))]
 pub mod coordination;
 pub mod failure;
 pub mod fresh;
 pub mod notification;
+pub mod permission_mode;
 #[cfg(any(test, feature = "ui", feature = "host", feature = "test-support"))]
 pub mod plan;
 pub mod presentation;
@@ -3098,6 +3100,25 @@ impl Snapshot {
     pub fn stopping(&self) -> bool {
         self.busy && self.detail == TURN_STOPPING
     }
+    /// Whether the provider would take what is queued ahead of its turn:
+    /// into the running turn, or, held after a stop or a refusal, with no
+    /// turn under way to carry it.
+    pub fn queue_can_go_early(&self) -> bool {
+        let capabilities = &self.capabilities;
+        (capabilities.send_queued_now && self.busy) || (capabilities.queue_holds && !self.busy)
+    }
+    /// Whether Send now can be asked for this moment: one already on its way
+    /// is not asked for twice, one the provider declined is not asked again
+    /// until the queue changes, and a turn being stopped takes nothing until
+    /// it has.
+    pub fn send_now_askable(&self) -> bool {
+        self.queue_can_go_early()
+            && !self.queued_messages.is_empty()
+            && self.send_now.is_none()
+            && !self.stopping()
+            && !self.exited
+            && self.read_only_reason.is_none()
+    }
     /// Parent prompt controls use `busy`; card activity includes delegated
     /// work. A subagent waiting on its own background work, such as a test
     /// run or a server it started, is still at work: it reports back when
@@ -4872,6 +4893,17 @@ pub struct SlashCommand {
     pub name: String,
     pub description: String,
 }
+
+impl SlashCommand {
+    /// Whether `name` names this command. Case and a leading `/` don't
+    /// matter, because some providers prefix their own names with one and a
+    /// person typing from memory may write either.
+    pub fn named(&self, name: &str) -> bool {
+        self.name
+            .trim_start_matches('/')
+            .eq_ignore_ascii_case(name.trim_start_matches('/'))
+    }
+}
 /// Something the provider will do on request that is not one of its own
 /// commands: a repository skill, a saved prompt, a workflow.
 ///
@@ -4972,11 +5004,31 @@ impl FastMode {
         matches!(self.state, FastModeState::On | FastModeState::Cooldown)
     }
     pub fn changeable(&self) -> bool {
-        self.enabled()
-            || self
-                .disabled_reason
-                .as_deref()
-                .is_none_or(|reason| matches!(reason, "preference" | "sdk_opt_in_required"))
+        self.enabled() || self.disabled_reason.as_deref().is_none_or(Self::opt_in)
+    }
+    /// Why the provider keeps fast mode off, said for the person, or `None`
+    /// when nothing does or the person has only to turn it on.
+    pub fn unavailable_reason(&self) -> Option<String> {
+        let reason = self
+            .disabled_reason
+            .as_deref()
+            .filter(|reason| !Self::opt_in(reason))?;
+        Some(match reason {
+            "model" | "unsupported_model" => {
+                "Fast mode is unavailable for the selected model.".into()
+            }
+            "organization" | "org_disabled" => "Fast mode is disabled by the organization.".into(),
+            "subscription" | "subscription_required" => {
+                "Fast mode is unavailable on this account's plan.".into()
+            }
+            // A provider that explains itself is quoted.
+            reason if reason.contains(' ') => reason.to_owned(),
+            _ => "The provider has disabled fast mode for this chat.".into(),
+        })
+    }
+    /// A reason that only means the person hasn't asked for fast mode yet.
+    fn opt_in(reason: &str) -> bool {
+        matches!(reason, "preference" | "sdk_opt_in_required")
     }
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -5688,6 +5740,42 @@ mod retained_native_pair_tests {
 
 #[cfg(test)]
 mod tests {
+    /// Only a reason the person can't act on keeps fast mode from being
+    /// turned on, and each says why in words rather than the provider's code.
+    #[test]
+    fn fast_mode_explains_only_what_keeps_it_off() {
+        let mode = |reason: Option<&str>| FastMode {
+            state: FastModeState::Off,
+            disabled_reason: reason.map(Into::into),
+        };
+        for opt_in in [None, Some("preference"), Some("sdk_opt_in_required")] {
+            assert!(mode(opt_in).changeable(), "{opt_in:?}");
+            assert_eq!(mode(opt_in).unavailable_reason(), None, "{opt_in:?}");
+        }
+        for (reason, said) in [
+            (
+                "unsupported_model",
+                "Fast mode is unavailable for the selected model.",
+            ),
+            ("org_disabled", "Fast mode is disabled by the organization."),
+            (
+                "subscription",
+                "Fast mode is unavailable on this account's plan.",
+            ),
+            ("Rate limited until noon", "Rate limited until noon"),
+            (
+                "other",
+                "The provider has disabled fast mode for this chat.",
+            ),
+        ] {
+            assert!(!mode(Some(reason)).changeable(), "{reason}");
+            assert_eq!(
+                mode(Some(reason)).unavailable_reason().as_deref(),
+                Some(said)
+            );
+        }
+    }
+
     /// A conversation is never named by the prompt cagents sent to carry
     /// on after an update, even while only a provisional name stands.
     #[cfg(feature = "host")]

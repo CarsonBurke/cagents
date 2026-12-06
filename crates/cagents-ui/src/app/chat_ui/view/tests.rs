@@ -13617,25 +13617,6 @@ fn draft_label_names_only_a_reasoning_level_the_chosen_model_offers() {
     );
 }
 
-/// Muse's modes mean what Claude's of the same names do only roughly: they
-/// keep Muse's own words rather than Claude's (#3380).
-#[test]
-fn muse_modes_keep_their_own_names() {
-    for (mode, muse, claude) in [
-        ("manual", "Ask before unmatched", "Ask before edits"),
-        ("auto", "Ask on request", "Auto"),
-        ("dontAsk", "Deny unmatched", "Don't ask"),
-        ("bypassPermissions", "Allow all", "YOLO"),
-    ] {
-        assert_eq!(permission_mode_label(Provider::Muse, mode), muse);
-        assert_eq!(permission_mode_label(Provider::Claude, mode), claude);
-    }
-    assert_eq!(
-        permission_mode_label(Provider::Antigravity, "acceptEdits"),
-        "Auto-accept edits"
-    );
-}
-
 #[test]
 fn a_spend_below_one_cent_never_reads_as_free() {
     assert_eq!(dollars(0), "$0.00");

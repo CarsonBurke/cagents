@@ -26,7 +26,7 @@ mod floor;
 mod floor_display;
 mod floor_prediction;
 mod handoff;
-#[cfg(feature = "ui")]
+#[cfg(any(feature = "ui", feature = "host"))]
 pub mod held_prompt_history;
 pub mod in_flight;
 mod installed;

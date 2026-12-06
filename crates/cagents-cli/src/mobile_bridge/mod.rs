@@ -168,6 +168,9 @@ const FEATURES: &[api::Feature] = &[
     api::Feature::TypedAnswers,
     api::Feature::ActionNotes,
     api::Feature::RequestSummaries,
+    api::Feature::QueueControl,
+    api::Feature::ChatSettings,
+    api::Feature::SlashCommands,
 ];
 
 /// The command a phone's `conversation.answer` sends. The host reads a note
@@ -203,6 +206,18 @@ fn answer_command(
             }))
             .collect(),
     })
+}
+
+/// How the daemon sends a message the phone sent with `mode`.
+fn prompt_mode(mode: api::SendMode) -> Result<chat::PromptMode, Failure> {
+    match mode {
+        api::SendMode::Send => Ok(chat::PromptMode::Send),
+        api::SendMode::Steer => Ok(chat::PromptMode::Steer),
+        api::SendMode::Queue => Ok(chat::PromptMode::Queue),
+        api::SendMode::Unknown => Err(Failure::Refused(bad_request(
+            "This computer's cagents doesn't know that way of sending; update it.",
+        ))),
+    }
 }
 
 fn welcome(api_version: u32) -> api::Welcome {
@@ -661,28 +676,39 @@ impl Bridge {
                 if text.trim().is_empty() {
                     return Err(Failure::Refused(bad_request("The message is empty.")));
                 }
+                let mode = prompt_mode(mode)?;
                 self.command(
                     id,
                     &session,
                     chat::Command::Prompt {
                         text,
                         attachments: Vec::new(),
-                        mode: match mode {
-                            api::SendMode::Send => chat::PromptMode::Send,
-                            api::SendMode::Steer => chat::PromptMode::Steer,
-                            api::SendMode::Queue => chat::PromptMode::Queue,
-                            api::SendMode::Unknown => {
-                                return Err(Failure::Refused(bad_request(
-                                    "This computer's cagents doesn't know that way of sending; update it.",
-                                )));
-                            }
-                        },
+                        mode,
                     },
                 )
             }
             api::Call::Interrupt { session } => {
                 self.command(id, &session, chat::Command::Interrupt)
             }
+            api::Call::RemoveQueued {
+                session,
+                id: queued,
+            } => self.command(id, &session, chat::Command::RemoveQueued { id: queued }),
+            api::Call::SendQueuedNow { session } => {
+                self.command(id, &session, chat::Command::SendQueuedNow)
+            }
+            api::Call::SetModel {
+                session,
+                model,
+                reasoning,
+            } => self.command(id, &session, chat::Command::SetModel { model, reasoning }),
+            api::Call::SetPermissionMode { session, mode } => {
+                self.command(id, &session, chat::Command::SetPermissionMode { mode })
+            }
+            api::Call::SetFastMode { session, enabled } => {
+                self.command(id, &session, chat::Command::SetFastMode { enabled })
+            }
+            api::Call::Compact { session } => self.command(id, &session, chat::Command::Compact),
             api::Call::Answer {
                 session,
                 request,

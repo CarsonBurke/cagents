@@ -29,6 +29,8 @@ mod list_navigation;
 pub use list_navigation::{UniformRows, reveal_list_selection, selection_offset};
 mod reveal_focus;
 pub use reveal_focus::{focus_group, reveal_focus};
+mod reveal_start;
+pub use reveal_start::reveal_start;
 mod keycap;
 pub use keycap::{CHORD_GAP, KeyChord, chords_caps, key_caps, key_hints};
 mod rich_tip;

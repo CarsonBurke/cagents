@@ -58,6 +58,24 @@ pub struct Resume {
     advanced: bool,
 }
 
+/// For each conversation, whether its saved history has moved on past the
+/// turn an update interrupted: read here, or by the device's daemon in a
+/// device window. One a device couldn't answer for counts as not moved on,
+/// so its resume is still offered and sent.
+fn advanced(checks: Vec<(crate::chat::Launch, ResumePoint)>) -> Vec<bool> {
+    if crate::device::is_remote() {
+        let count = checks.len();
+        return cagents_conversation_history::remote::advanced(checks).unwrap_or_else(|error| {
+            tracing::warn!(%error, "the device couldn't say whether interrupted conversations moved on");
+            vec![false; count]
+        });
+    }
+    checks
+        .iter()
+        .map(|(launch, point)| point.advanced_on_disk(launch))
+        .collect()
+}
+
 pub(super) fn check_resume_dispatch(
     target: super::chat_ui::Target,
     turn: u64,
@@ -67,10 +85,12 @@ pub(super) fn check_resume_dispatch(
     let ids = checks.iter().map(|(id, _)| *id).collect::<Vec<_>>();
     cosmic::task::future(async move {
         let checked = tokio::task::spawn_blocking(move || {
-            checks
+            let (ids, points): (Vec<_>, Vec<_>) = checks.into_iter().unzip();
+            let checks = points
                 .into_iter()
-                .map(|(id, point)| (id, point.advanced_on_disk(&launch)))
-                .collect()
+                .map(|point| (launch.clone(), point))
+                .collect();
+            ids.into_iter().zip(advanced(checks)).collect()
         })
         .await
         .unwrap_or_else(|_| ids.into_iter().map(|id| (id, false)).collect());
@@ -356,9 +376,6 @@ impl Cagents {
     /// Check exact provider history away from the window thread. A card may
     /// appear after the job, so its first attachment also asks for this read.
     pub(super) fn check_update_resume_history(&mut self) -> Task<Message> {
-        if crate::device::is_remote() {
-            return Task::none();
-        }
         let state = &self.update_resume;
         let Some(job) = state.job.as_ref().map(|job| job.id.clone()) else {
             return Task::none();
@@ -386,10 +403,11 @@ impl Cagents {
         let ids = checks.iter().map(|(id, _, _)| *id).collect::<Vec<_>>();
         cosmic::task::future(async move {
             let checked = tokio::task::spawn_blocking(move || {
-                checks
+                let (ids, checks): (Vec<_>, Vec<_>) = checks
                     .into_iter()
-                    .map(|(id, point, launch)| (id, point.advanced_on_disk(&launch)))
-                    .collect()
+                    .map(|(id, point, launch)| (id, (launch, point)))
+                    .unzip();
+                ids.into_iter().zip(advanced(checks)).collect()
             })
             .await
             .unwrap_or_else(|_| ids.into_iter().map(|id| (id, false)).collect());
@@ -450,8 +468,7 @@ impl Cagents {
         // Off the offer at once; sent once the shared record answers, unless
         // the reader writes to the conversation first.
         self.update_resume.taking.extend(ids.iter().copied());
-        if self.update_resume.store.is_none()
-            && (crate::device::is_remote() || resumes.iter().all(|resume| resume.point.is_none()))
+        if self.update_resume.store.is_none() && resumes.iter().all(|resume| resume.point.is_none())
         {
             let first = ids;
             return self.update_resume_taken(
@@ -476,19 +493,15 @@ impl Cagents {
         if ids.is_empty() || (store.is_none() && resumes.is_empty()) {
             return Task::none();
         }
-        let checks: Vec<_> = if crate::device::is_remote() {
-            Vec::new()
-        } else {
-            resumes
-                .iter()
-                .enumerate()
-                .filter(|(_, resume)| resume.point.is_some())
-                .filter_map(|(index, resume)| {
-                    let (card, _) = self.session_card(resume.id)?;
-                    Some((index, self.update_resume_launch(card)?.clone()))
-                })
-                .collect()
-        };
+        let checks: Vec<_> = resumes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, resume)| {
+                let point = resume.point.clone()?;
+                let (card, _) = self.session_card(resume.id)?;
+                Some((index, (self.update_resume_launch(card)?.clone(), point)))
+            })
+            .collect();
         cosmic::task::future(async move {
             let taking = job.clone();
             let mut checked = resumes.clone();
@@ -500,12 +513,9 @@ impl Cagents {
                         handled: Vec::new(),
                     }),
                 };
-                for (index, launch) in checks {
-                    let resume = &mut checked[index];
-                    resume.advanced = resume
-                        .point
-                        .as_ref()
-                        .is_some_and(|point| point.advanced_on_disk(&launch));
+                let (indices, checks): (Vec<_>, Vec<_>) = checks.into_iter().unzip();
+                for (index, advanced) in indices.into_iter().zip(advanced(checks)) {
+                    checked[index].advanced = advanced;
                 }
                 (checked, result)
             })

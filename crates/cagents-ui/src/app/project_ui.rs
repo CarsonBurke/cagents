@@ -2255,7 +2255,7 @@ impl Cagents {
                         self.cards.remove(&id);
                         self.lifecycle.remove(id);
                         if let Some(card) = self.card_state_mut(id) {
-                            card.existence = removed_existence("worktree removed");
+                            card.existence = removed_existence(WORKTREE_REMOVED);
                         }
                     }
                     // A card filed under the worktree without running in it -
@@ -2304,7 +2304,7 @@ impl Cagents {
                             generation: 0,
                             path: target.path.clone(),
                             branch: removed.and_then(|worktree| worktree.branch),
-                            existence: removed_existence("worktree removed"),
+                            existence: removed_existence(WORKTREE_REMOVED),
                         }]);
                     }
                     self.forget_worktree_creation(&target.path);
@@ -3057,6 +3057,8 @@ pub(super) fn launch_task(executable: PathBuf, path: PathBuf, editor: bool) -> T
         Message::ProjectUi(Action::Finished(result))
     })
 }
+
+pub(super) const WORKTREE_REMOVED: &str = "worktree removed";
 
 /// The tombstone a card gets when the container it lived in is deleted
 /// outright, rather than the card itself being closed.

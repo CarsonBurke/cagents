@@ -165,6 +165,9 @@ Decide by features, never by comparing `server_version`.
 | `typed_answers` | A request field's `choices_only`, which says whether a field with choices also takes a typed answer. |
 | `action_notes` | A request action's `note`, and `conversation.answer`'s `note`: a note to the agent sent with that action, such as why an approval is denied. |
 | `request_summaries` | Each waiting session's `request`: what it asks, in a line. See [Sessions](#sessions). |
+| `queue_control` | A conversation state's `controls` and `send_now`, and `conversation.remove_queued` and `conversation.send_queued_now`. See [Composing](#composing). |
+| `chat_settings` | The catalog's `models` and `permission_modes`, the state's `reasoning`, `permission_mode` and `fast_mode`, and `conversation.set_model`, `conversation.set_permission_mode`, `conversation.set_fast_mode` and `conversation.compact`. See [Composing](#composing). |
+| `slash_commands` | The catalog's `commands` and `skills`, and `conversation.send` running a message that names a command, as the desktop does. See [Composing](#composing). |
 
 - An absent `features` means the computer predates the list and has no
   feature beyond what `conversation_details` says.
@@ -245,10 +248,17 @@ Detail requests return one page in the request's `ok` reply.
 | `conversation.image` | `session`, `item`, `cursor` | Reads a stored image when the item has `available` set. |
 | `conversation.send_image` | `session`, `text`, `mode`, `name`, `png_base64` | Sends one PNG with a message when the conversation has `can_attach_image` set. |
 | `conversation.interrupt` | `session` | Stops the running turn. |
+| `conversation.remove_queued` | `session`, `id` | Takes a queued message back before it is sent. |
+| `conversation.send_queued_now` | `session` | Hands every queued message to the running turn now, or starts a turn with a queue held after a stop. |
+| `conversation.set_model` | `session`, `model`, `reasoning` | Switches to a catalog model, with one of its reasoning levels or, without `reasoning`, the provider's default. |
+| `conversation.set_permission_mode` | `session`, `mode` | Switches to a catalog permission mode. |
+| `conversation.set_fast_mode` | `session`, `enabled` | Turns fast mode on or off. |
+| `conversation.compact` | `session` | Summarises the history to free context. |
 | `conversation.answer` | `session`, `request`, `action`, `answers`, `note` | Answers a pending request. |
 
-The `conversation.load_earlier`, `send`, `interrupt` and `answer` ops need the
-conversation to be watched. Several conversations can be watched at once.
+The `conversation.load_earlier`, `send`, `interrupt` and `answer` ops, and
+the composing ops after `interrupt`, need the conversation to be watched.
+Several conversations can be watched at once.
 A watched conversation counts as being looked at, so the computer keeps its
 history current; unwatch it when the app goes to the background.
 
@@ -386,6 +396,75 @@ With `typed_answers`, a field whose `choices_only` is false also takes an
 answer the person types: one value in place of a choice, or one more value
 beside those chosen when `multiple` is set. Without the feature, offer only
 the choices. A field without choices takes typed text.
+
+### Composing
+
+With `queue_control`, a conversation's `state.controls` says what its
+provider does with what the person writes while a turn runs:
+
+| Field | Meaning |
+| --- | --- |
+| `steer` | A message sent with mode `steer` reaches the running turn. |
+| `queue` | A message sent with mode `queue` waits for the turn to end. |
+| `remove_queued` | `conversation.remove_queued` can take back a message in `state.queued`. |
+| `send_queued_now` | `conversation.send_queued_now` can be asked for now: something is queued, and the provider takes it into the running turn or, holding it after a stop, starts the next one with it. It is false while an earlier request is under way or was declined, and while a stop settles. |
+| `compact` | `conversation.compact` can summarise the history between turns. |
+
+Offer only what the conversation's controls allow. `send_queued_now` sends
+every queued message, not one, so label it that way. `state.send_now` then says
+how it went: `requested`, `delivering` (the turn takes them in without
+stopping), `stopped` (the turn couldn't, so it stopped and they start the next
+one) or `declined` (nothing could go early; they go when the turn ends).
+
+A conversation update carries a `catalog` with a reset and whenever the
+catalog changes. Keep the last one a watch sent:
+
+```json
+"catalog":{
+  "models":[{"id":"opus","label":"Opus","reasoning":["low","high"]}],
+  "permission_modes":[{"id":"default","label":"Ask before edits","description":"Review tool requests before allowing them"}],
+  "commands":[{"name":"review","description":"Review the diff"}],
+  "skills":[{"name":"release","description":"Cut a release","invocation":"/release"}]}
+```
+
+- With `chat_settings`, `models` lists the models the person can switch to,
+  and is empty when the provider doesn't let them. `state.model` names the
+  current one. `reasoning` lists each model's own levels, and
+  `state.reasoning` is the current level. `conversation.set_model` without
+  `reasoning` returns to the provider's default level, so when switching
+  models keep the current level by sending it, if the new model offers it.
+- `permission_modes` lists the modes in the provider's order, named and
+  described as the desktop names them. `state.permission_mode` is the
+  current one, when the provider has said.
+- `state.fast_mode` is present when the provider has a fast mode. Its `state`
+  is `off`, `on` or `cooldown`, which means on but resting after heavy use.
+  While `disabled_reason` is present, it can only be turned off; the reason
+  is written for the person, such as "Fast mode is disabled by the
+  organization."
+- Codex takes a permission mode only between turns, so it refuses one chosen
+  during a turn.
+- With `slash_commands`, `commands` are the provider's own, named without
+  their `/`, and `conversation.send` resolves a message as the desktop
+  composer resolves a draft. Sent with mode `send`, a message that is `/`, a
+  command's name in any case, and any arguments runs that command, spelled as
+  the provider lists it; `/compact` compacts where `controls.compact` is set
+  even when the provider lists no such command. With mode `steer` or `queue`,
+  a command is words to the running turn. A command sent outright with a
+  photo is refused. Where the conversation has permission modes, `/permissions` is
+  refused: use them instead.
+- A skill is named inside a message. The computer rewrites each `/name` that
+  names a skill to the skill's `invocation`, the way the provider loads it,
+  so a phone can offer every skill as `/name`. Insert `invocation` itself
+  where it differs.
+
+The computer checks each composing op, and each message, against the
+conversation as it stands, and says why it refuses in words for the person:
+
+| Code | When |
+| --- | --- |
+| `not_allowed` | The provider lacks the control; the conversation is read-only or has ended; the queue can't be sent now; fast mode can't be turned on; Codex is mid-turn for a permission change; a command or compaction is sent during a turn. |
+| `bad_request` | A model, level or permission mode outside the catalog; `/permissions`; a command with a photo. |
+| `not_found` | A queued message that already left the queue; nothing is queued. |
 
 ### Transcript details and images
 
