@@ -3,7 +3,8 @@
 Follow and steer your computer's agents from your phone. The app connects to
 the computer over SSH and runs `cagents daemon bridge --mobile` there, which
 speaks the [mobile API](../docs/mobile-api.md). Nothing passes through a
-server.
+server, except the wake-ups of [notifications](#notifications), if you turn
+them on, which say nothing about your agents.
 
 What it does:
 
@@ -27,6 +28,9 @@ What it does:
   Settings, Security, which asks first. On a phone without a screen lock,
   the app explains that it can't ask and lets you in. From Android 13,
   Recents shows no picture of the app while the lock is on.
+- **Notifications.** On a computer that can wake the phone, Settings,
+  Notifications tells you when an agent waits for your answer or a run
+  fails, while the app is closed. Tapping one opens that conversation.
 - **Reconnection.** The app stops watching in the background and keeps an
   existing connection for up to 30 seconds if Android allows it. When you
   return, the app checks the connection or reconnects, then resumes watching
@@ -171,6 +175,61 @@ they also replace what was installed from here before.
 ```sh
 adb shell run-as dev.cagents.mobile.debug cat files/cagents-phone.pub
 ```
+
+### Notifications
+
+A computer whose welcome lists the `push_wake` feature gives its VAPID key,
+and Settings then shows Notifications, off until the person turns it on.
+Turning it on asks for Android's notification permission (Android 13 and
+later), then:
+
+1. The app subscribes with a UnifiedPush distributor, one instance per paired
+   computer, named by a hash of the computer. It prefers the distributor
+   built into the app, which delivers through Google's push service (FCM) and
+   needs Google Play services, but uses the person's chosen or only other
+   distributor, such as ntfy, when there is one and Play services isn't.
+2. Once the distributor gives an endpoint and keys, the app sends them with
+   `notifications.register` the next time it is connected, naming the phone by
+   its SSH key's fingerprint. It sends them again when the endpoint, the
+   computer, the computer's key or the phone's key changes.
+3. For each event, the computer sends an encrypted Web Push whose plaintext
+   is only `n:`, `d:` or `c:` and random bytes: someone is needed, something
+   finished, something was dealt with.
+4. `WakePushService` counts the wake and enqueues `WakeWorker` as expedited,
+   unique work, or delayed, to keep 10 seconds between checks. The worker
+   connects on its own short SSH connection, reads the session list and
+   notices with `sessions.watch` and `notifications.watch`, hangs up, and
+   posts one notification for each session that needs the person and each
+   failed run, taking down those no longer pending. Wakes that arrive during
+   a check get another, up to three; any after that run again later. While
+   the app is open it doesn't check, since the app shows the computer live.
+5. If the check fails after a wake that said someone is needed, one
+   notification says an agent needs you, without naming which.
+
+Turning it off, pairing with another computer, or blocking the app's
+notifications or the "Agents need you" channel unsubscribes, and tells the
+computer with `notifications.unregister` when next connected. The app checks
+whether notifications are blocked each time it comes to the foreground.
+
+The notifications show only "An agent needs you" on a locked screen. Opening
+a conversation takes down its notification, and a notification about a
+computer the phone is no longer paired with opens nothing.
+
+To test the wake path, run the app on an emulator image with Google APIs, so
+the built-in distributor works, or install a UnifiedPush distributor on it.
+Pair it with a computer whose cagents serves `push_wake`, turn on
+Notifications, leave the app, and make an agent wait for an answer, as
+`tests/fixtures/mobile-scene.sh decisions` does. Follow it with:
+
+```sh
+adb logcat -s cagents-push WM-WorkerWrapper
+adb shell dumpsys notification --noredact | grep -A3 dev.cagents.mobile
+```
+
+The unit tests cover what is posted and taken down (`AgentAlertsTest`), how
+wakes are counted and spaced and the check against a fake bridge
+(`WakeCheckTest`), and when the phone subscribes and tells the computer
+(`PushPlanTest`).
 
 ### Test pairing end to end
 

@@ -1,6 +1,14 @@
 package dev.cagents.mobile.android.ui
 
+import android.Manifest
 import android.content.ClipData
+import android.content.pm.PackageManager
+import android.os.Build
+import android.provider.Settings as AndroidSettings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import dev.cagents.mobile.android.push.PushRegistrar
+import dev.cagents.mobile.android.push.PushStatus
 import android.content.Intent
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.relocation.BringIntoViewRequester
@@ -297,6 +305,12 @@ fun SettingsScreen(
                 }
             }
 
+            val offered by vm.push.offered.collectAsStateWithLifecycle()
+            if (!firstRun && offered) {
+                HorizontalDivider(Modifier.padding(vertical = 8.dp))
+                NotificationsSection(vm.push)
+            }
+
             if (!firstRun) {
                 HorizontalDivider(Modifier.padding(vertical = 8.dp))
                 AppLockSection(lock, snackbar)
@@ -530,6 +544,67 @@ private fun AppLockSection(lock: AppLock, snackbar: SnackbarHostState) {
     }
     if (enabled && !secure) {
         OutlinedButton(onClick = { context.openScreenLockSettings() }) { Text("Set a screen lock") }
+    }
+}
+
+/**
+ * Whether the computer may wake the phone when an agent needs the person.
+ * Turning it on asks for the system's permission first, where there is one.
+ */
+@Composable
+private fun NotificationsSection(push: PushRegistrar) {
+    val context = LocalContext.current
+    val status by push.status.collectAsStateWithLifecycle()
+    // Turned on whatever the answer: a refusal shows as blocked, with the way to allow it.
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { push.setEnabled(true) }
+    val enabled = status != PushStatus.Off
+    val change = { on: Boolean ->
+        val permitted = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        if (on && !permitted) ask.launch(Manifest.permission.POST_NOTIFICATIONS) else push.setEnabled(on)
+    }
+
+    SectionTitle("Notifications")
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .toggleable(value = enabled, role = Role.Switch, onValueChange = change)
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text("When an agent needs you", style = MaterialTheme.typography.titleMedium)
+            Text(
+                when (status) {
+                    PushStatus.Off -> "Off"
+                    PushStatus.TurningOn -> "Turning on…"
+                    PushStatus.On -> "On"
+                    PushStatus.Unavailable -> "Needs Google Play services or a UnifiedPush distributor"
+                    PushStatus.Blocked -> "Notifications are blocked in system settings"
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = when (status) {
+                    PushStatus.Unavailable, PushStatus.Blocked -> MaterialTheme.colorScheme.error
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                },
+            )
+        }
+        Spacer(Modifier.width(16.dp))
+        // The row toggles; the switch only shows it.
+        Switch(checked = enabled, onCheckedChange = null)
+    }
+    Text(
+        "Your computer wakes this phone when an agent waits for your answer or a run fails, and the phone then asks it what happened. " +
+            "The wake-up goes through Google's push service or your UnifiedPush distributor, encrypted, and says nothing about your agents.",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    if (status == PushStatus.Blocked) {
+        OutlinedButton(onClick = {
+            context.startActivity(
+                Intent(AndroidSettings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(AndroidSettings.EXTRA_APP_PACKAGE, context.packageName),
+            )
+        }) { Text("Allow notifications") }
     }
 }
 

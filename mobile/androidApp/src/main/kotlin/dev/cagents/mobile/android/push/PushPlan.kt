@@ -1,0 +1,108 @@
+package dev.cagents.mobile.android.push
+
+/**
+ * This phone's subscription with its push distributor for one computer:
+ * [instance] is the computer's [dev.cagents.mobile.android.data.ConnectionSettings.computerId],
+ * [vapid] the key it was made for. The endpoint and keys arrive once the
+ * distributor has made it.
+ */
+data class Subscription(
+    val instance: String,
+    val vapid: String,
+    val endpoint: String? = null,
+    val p256dh: String? = null,
+    val auth: String? = null,
+) {
+    val ready: Boolean get() = endpoint != null && p256dh != null && auth != null
+
+    /** What the computer acknowledges for the phone whose key is [fingerprint]. */
+    fun receipt(fingerprint: String) = Receipt(instance, fingerprint, endpoint.orEmpty())
+
+    // The endpoint addresses this phone; it stays out of logs.
+    override fun toString() = "Subscription($instance, ready=$ready)"
+}
+
+/** That the computer [instance] took the registration of [endpoint] for the phone whose key is [fingerprint]. */
+data class Receipt(val instance: String, val fingerprint: String, val endpoint: String) {
+    override fun toString() = "Receipt($instance, $fingerprint)"
+}
+
+/** What decides the next step; see [PushPlan.next]. */
+data class PushFacts(
+    /** The person's switch. */
+    val enabled: Boolean,
+    /** Whether the system lets the app post to its channel. */
+    val allowed: Boolean,
+    /** The paired computer's ID; null with none. */
+    val instance: String?,
+    /** The key the paired computer wakes the phone with, as it last said; null when it doesn't. */
+    val vapid: String?,
+    val subscription: Subscription?,
+    /** Whether the distributor turned the phone down, as without Google Play services. */
+    val unavailable: Boolean,
+    /** Whether the app is connected to the paired computer now. */
+    val connected: Boolean,
+    /** The phone's key; null until it has loaded. */
+    val fingerprint: String?,
+    val receipt: Receipt?,
+)
+
+sealed interface PushStep {
+    /** Ask the distributor for an endpoint for [instance], signed with [vapid]. */
+    data class Subscribe(val instance: String, val vapid: String) : PushStep
+
+    /** Give up the distributor's endpoint for [instance]. */
+    data class Unsubscribe(val instance: String) : PushStep
+
+    /** Ask the computer to wake the phone at [subscription]'s endpoint. */
+    data class Register(val subscription: Subscription, val fingerprint: String) : PushStep
+
+    /** Ask the computer to stop waking the phone whose key is [fingerprint]. */
+    data class Unregister(val fingerprint: String) : PushStep
+}
+
+/** What Settings says of notifications. */
+enum class PushStatus {
+    Off,
+    Blocked,
+    Unavailable,
+    TurningOn,
+    On,
+}
+
+object PushPlan {
+    /** Whether the phone should be woken: switched on, allowed, and paired with a computer that wakes phones. */
+    fun wanted(facts: PushFacts): Boolean =
+        facts.enabled && facts.allowed && facts.instance != null && facts.vapid != null && !facts.unavailable
+
+    /**
+     * The next step toward what [facts] call for, or null once there. The
+     * distributor comes first, then the computer, which hears only while
+     * connected.
+     */
+    fun next(facts: PushFacts): PushStep? {
+        val wanted = wanted(facts)
+        val subscription = facts.subscription
+        val current = subscription != null && subscription.instance == facts.instance && subscription.vapid == facts.vapid
+        if (subscription != null && (!wanted || !current)) return PushStep.Unsubscribe(subscription.instance)
+        if (wanted && subscription == null) return PushStep.Subscribe(facts.instance!!, facts.vapid!!)
+        if (!facts.connected) return null
+        val receipt = facts.receipt?.takeIf { it.instance == facts.instance }
+        if (wanted) {
+            val fingerprint = facts.fingerprint ?: return null
+            if (subscription != null && subscription.ready && receipt != subscription.receipt(fingerprint)) {
+                return PushStep.Register(subscription, fingerprint)
+            }
+            return null
+        }
+        return receipt?.let { PushStep.Unregister(it.fingerprint) }
+    }
+
+    fun status(facts: PushFacts): PushStatus = when {
+        !facts.enabled -> PushStatus.Off
+        !facts.allowed -> PushStatus.Blocked
+        facts.unavailable -> PushStatus.Unavailable
+        facts.subscription?.let { it.ready && it.instance == facts.instance && it.vapid == facts.vapid } == true -> PushStatus.On
+        else -> PushStatus.TurningOn
+    }
+}

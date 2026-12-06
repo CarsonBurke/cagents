@@ -1,0 +1,102 @@
+package dev.cagents.mobile.android
+
+import dev.cagents.mobile.android.push.PushFacts
+import dev.cagents.mobile.android.push.PushPlan
+import dev.cagents.mobile.android.push.PushStatus
+import dev.cagents.mobile.android.push.PushStep
+import dev.cagents.mobile.android.push.Receipt
+import dev.cagents.mobile.android.push.Subscription
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertNull
+
+class PushPlanTest {
+    private val ready = Subscription("pc", "key", "https://push.example/1", "p256dh", "auth")
+
+    private val on = PushFacts(
+        enabled = true,
+        allowed = true,
+        instance = "pc",
+        vapid = "key",
+        subscription = null,
+        unavailable = false,
+        connected = true,
+        fingerprint = "SHA256:phone",
+        receipt = null,
+    )
+
+    @Test
+    fun turningOnSubscribesForTheComputersKey() {
+        assertEquals(PushStep.Subscribe("pc", "key"), PushPlan.next(on))
+        assertEquals(PushStatus.TurningOn, PushPlan.status(on))
+    }
+
+    @Test
+    fun theComputerHearsOfTheEndpointOnceItIsReady() {
+        assertNull(PushPlan.next(on.copy(subscription = Subscription("pc", "key"))))
+        assertEquals(PushStep.Register(ready, "SHA256:phone"), PushPlan.next(on.copy(subscription = ready)))
+        assertEquals(PushStatus.On, PushPlan.status(on.copy(subscription = ready)))
+    }
+
+    @Test
+    fun theComputerHearsOnlyWhileConnectedAndOnlyOnce() {
+        assertNull(PushPlan.next(on.copy(subscription = ready, connected = false)))
+        assertNull(PushPlan.next(on.copy(subscription = ready, receipt = ready.receipt("SHA256:phone"))))
+        // A new endpoint, or a new phone key, is news to it.
+        assertEquals(
+            PushStep.Register(ready, "SHA256:phone"),
+            PushPlan.next(on.copy(subscription = ready, receipt = Receipt("pc", "SHA256:phone", "https://push.example/0"))),
+        )
+        assertEquals(
+            PushStep.Register(ready, "SHA256:phone"),
+            PushPlan.next(on.copy(subscription = ready, receipt = Receipt("pc", "SHA256:old", ready.endpoint!!))),
+        )
+    }
+
+    @Test
+    fun aNewKeyOrComputerStartsOver() {
+        assertEquals(PushStep.Unsubscribe("pc"), PushPlan.next(on.copy(subscription = ready, vapid = "rotated")))
+        assertEquals(PushStep.Unsubscribe("pc"), PushPlan.next(on.copy(subscription = ready, instance = "laptop")))
+        assertEquals(PushStep.Subscribe("laptop", "key"), PushPlan.next(on.copy(instance = "laptop")))
+    }
+
+    @Test
+    fun turningOffUndoesBothAndTellsTheComputerWhenItCan() {
+        val off = on.copy(enabled = false, subscription = ready, receipt = ready.receipt("SHA256:phone"))
+        assertEquals(PushStep.Unsubscribe("pc"), PushPlan.next(off))
+        assertEquals(PushStep.Unregister("SHA256:phone"), PushPlan.next(off.copy(subscription = null)))
+        assertNull(PushPlan.next(off.copy(subscription = null, connected = false)))
+        assertNull(PushPlan.next(off.copy(subscription = null, receipt = null)))
+        assertEquals(PushStatus.Off, PushPlan.status(off))
+    }
+
+    @Test
+    fun blockedNotificationsNeverRegister() {
+        val blocked = on.copy(allowed = false)
+        assertNull(PushPlan.next(blocked))
+        assertEquals(PushStatus.Blocked, PushPlan.status(blocked))
+        // Blocked after registering: undone, and the computer told.
+        val since = blocked.copy(subscription = ready, receipt = ready.receipt("SHA256:phone"))
+        assertEquals(PushStep.Unsubscribe("pc"), PushPlan.next(since))
+        assertEquals(PushStep.Unregister("SHA256:phone"), PushPlan.next(since.copy(subscription = null)))
+    }
+
+    @Test
+    fun aComputerThatStoppedWakingPhonesIsLetGo() {
+        val stopped = on.copy(vapid = null, subscription = ready, receipt = ready.receipt("SHA256:phone"))
+        assertEquals(PushStep.Unsubscribe("pc"), PushPlan.next(stopped))
+    }
+
+    @Test
+    fun withoutADistributorItSaysWhatItNeeds() {
+        val unavailable = on.copy(unavailable = true)
+        assertNull(PushPlan.next(unavailable))
+        assertEquals(PushStatus.Unavailable, PushPlan.status(unavailable))
+    }
+
+    @Test
+    fun anotherComputersReceiptIsNotThisOnes() {
+        val off = on.copy(enabled = false, receipt = Receipt("laptop", "SHA256:phone", "https://push.example/1"))
+        assertNull(PushPlan.next(off))
+    }
+}
