@@ -57,6 +57,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.key
@@ -94,6 +95,7 @@ import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.TimeMark
 
 /** How far from the newest item still counts as at the end. */
 private const val END_SLOP_PX = 48
@@ -141,6 +143,10 @@ fun ConversationScreen(
     // Whether the transcript keeps to the newest item as items arrive. Only
     // the person scrolling changes it, and sending a message turns it back on.
     var follow by rememberSaveable(session) { mutableStateOf(true) }
+    // What it shows is current, and an answer, message or stop reaches the
+    // computer: not while the connection is gone, or since it came back but
+    // before the conversation was sent afresh.
+    val live = view.live && conversation?.stale == false
 
     Scaffold(
         snackbarHost = { SnackbarHost(snackbar) },
@@ -155,7 +161,9 @@ fun ConversationScreen(
                             Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             if (conversation?.loaded == true) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                    ActivityMark(state.activity, state.exited, Modifier.size(14.dp))
+                                    CompositionLocalProvider(LocalLive provides live) {
+                                        ActivityMark(state.activity, state.exited, Modifier.size(14.dp))
+                                    }
                                     Spacer(Modifier.width(6.dp))
                                     Text(
                                         listOfNotNull(
@@ -176,6 +184,9 @@ fun ConversationScreen(
                 ConnectionBanner(
                     connection = view.connection,
                     hasData = conversation?.loaded == true,
+                    live = live,
+                    lastHeard = view.lastHeard,
+                    computer = view.computer,
                     onRetry = vm::retryNow,
                     onSettings = onSettings,
                     onReviewHostKey = vm::reviewHostKey,
@@ -186,7 +197,7 @@ fun ConversationScreen(
         bottomBar = {
             Column(Modifier.imePadding().navigationBarsPadding()) {
                 if (conversation != null) {
-                    BottomPanel(vm, session, conversation, view.connection == ConnectionState.Connected, view.details, watch) { follow = true }
+                    BottomPanel(vm, session, conversation, live, view.details, watch) { follow = true }
                 }
             }
         },
@@ -213,6 +224,9 @@ private data class ConversationView(
     val providerLabel: String?,
     val connection: ConnectionState,
     val details: Boolean,
+    val live: Boolean,
+    val lastHeard: TimeMark?,
+    val computer: String,
 ) {
     companion object {
         fun of(remote: RemoteState, session: String): ConversationView {
@@ -220,6 +234,7 @@ private data class ConversationView(
             return ConversationView(
                 remote.conversations[session], listed?.let(::sessionTitle), listed?.providerLabel,
                 remote.connection, remote.welcome?.conversationDetails == true,
+                remote.live, remote.lastHeard, remote.welcome?.host.orEmpty(),
             )
         }
     }
@@ -403,7 +418,7 @@ private fun BottomPanel(
                 Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()).padding(top = 8.dp)) {
                     state.requests.forEachIndexed { index, request ->
                         key(request.id) {
-                            RequestCard(request, index) { action, answers, done ->
+                            RequestCard(request, index, enabled = connected) { action, answers, done ->
                                 vm.answer(session, request.id, action, answers, done)
                             }
                         }

@@ -22,6 +22,10 @@ What it does:
   existing connection for up to 30 seconds if Android allows it. When you
   return, the app checks the connection or reconnects, then resumes watching
   what you had open. Repeated failures while you are using the app back off.
+  The app checks every 10 seconds, and when the phone's network changes,
+  that the computer still answers. While it doesn't, or the connection is
+  being made again, each screen says when it was last updated, and answers,
+  messages and Stop wait until the app has caught up.
 
 The app lists terminal agents. The API supports a read-only terminal view
 that the app does not yet display.

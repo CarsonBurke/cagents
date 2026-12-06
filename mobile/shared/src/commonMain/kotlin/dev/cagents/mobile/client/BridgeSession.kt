@@ -23,6 +23,8 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.SerializationException
+import kotlin.time.TimeMark
+import kotlin.time.TimeSource
 
 /** The bridge answered a request with an `error`. */
 class RequestFailed(val error: RemoteError) : Exception(error.message) {
@@ -41,7 +43,13 @@ class BridgeSession(
     private val channel: LineChannel,
     private val clientName: String,
     private val clientVersion: String,
+    private val timeSource: TimeSource = TimeSource.Monotonic,
 ) {
+    /** When the bridge last sent a line, of any kind. */
+    @kotlin.concurrent.Volatile
+    var lastHeard: TimeMark = timeSource.markNow()
+        private set
+
     private val lock = Mutex()
     private var nextId = 1L
     private val pending = HashMap<Long, CompletableDeferred<DetailPage?>>()
@@ -115,6 +123,7 @@ class BridgeSession(
         var closing: String? = null
         while (true) {
             val line = channel.readLine() ?: return closing ?: "The computer closed the connection."
+            lastHeard = timeSource.markNow()
             if (line.isBlank()) continue
             val decoded = try {
                 decode(line)

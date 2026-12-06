@@ -936,4 +936,139 @@ class RemoteControllerTest {
         controller.open(S)
         connection.ok(connection.expect("conversation.watch"))
     }
+
+    @Test
+    fun aSilentComputerStopsBeingLiveWithinSecondsAndIsDroppedAtTheDeadline() = runTest {
+        val controller = controller(ControllerConfig(pingInterval = 10.seconds, pingTimeout = 10.seconds, unresponsiveAfter = 3.seconds))
+        controller.start()
+        val connection = bridge.acceptWelcomed()
+        connection.ok(connection.expect("sessions.watch"))
+        connection.ok(connection.expect("notifications.watch"))
+        connection.send(sessionsEvent("working"))
+        controller.await { it.live }
+        val heardAt = testScheduler.currentTime
+
+        // Never answer: the computer went away without closing anything.
+        assertEquals("ping", connection.next().op)
+        val silent = controller.await { it.connection == ConnectionState.Unresponsive }
+        assertEquals(13.seconds, (testScheduler.currentTime - heardAt).milliseconds)
+        assertEquals(13.seconds, silent.lastHeard!!.elapsedNow())
+        assertTrue(!silent.live)
+
+        controller.await { it.connection is ConnectionState.Retrying }
+        assertEquals(20.seconds, (testScheduler.currentTime - heardAt).milliseconds)
+        // Still dated from the last the computer sent.
+        assertEquals(20.seconds, controller.state.value.lastHeard!!.elapsedNow())
+    }
+
+    @Test
+    fun aLateAnswerIsLiveAgainWithNothingMissed() = runTest {
+        val controller = controller(ControllerConfig(pingInterval = 10.seconds, pingTimeout = 10.seconds, unresponsiveAfter = 3.seconds))
+        controller.start()
+        val connection = bridge.acceptWelcomed()
+        connection.ok(connection.expect("sessions.watch"))
+        connection.ok(connection.expect("notifications.watch"))
+        connection.send(sessionsEvent("working"))
+        connection.loadHello(controller)
+
+        val ping = connection.next()
+        controller.await { it.connection == ConnectionState.Unresponsive }
+        connection.ok(ping)
+        val back = controller.await { it.live }
+        assertNull(back.lastHeard)
+        assertTrue(!back.conversations.getValue(S).stale)
+        assertEquals(1, bridge.opens)
+    }
+
+    @Test
+    fun anythingHeardWhileAKeepaliveWaitsShowsTheComputerIsThere() = runTest {
+        val controller = controller(ControllerConfig(pingInterval = 10.seconds, pingTimeout = 10.seconds, unresponsiveAfter = 3.seconds))
+        controller.start()
+        val connection = bridge.acceptWelcomed()
+        connection.ok(connection.expect("sessions.watch"))
+        connection.ok(connection.expect("notifications.watch"))
+        connection.send(sessionsEvent("working"))
+        controller.await { it.live }
+
+        val ping = connection.next()
+        // A slow link: the answer is behind other news, which keeps arriving.
+        repeat(4) {
+            advanceTimeBy(2.seconds)
+            connection.send(sessionsEvent("working"))
+            runCurrent()
+            assertTrue(controller.state.value.live)
+        }
+        connection.ok(ping)
+        runCurrent()
+        assertTrue(controller.state.value.live)
+    }
+
+    @Test
+    fun aDroppedConnectionHoldsActionsUntilTheNextHasCaughtUp() = runTest {
+        val controller = controller()
+        controller.start()
+        val connection = bridge.acceptWelcomed()
+        connection.ok(connection.expect("sessions.watch"))
+        connection.ok(connection.expect("notifications.watch"))
+        connection.send(sessionsEvent("working"))
+        connection.loadHello(controller)
+        assertTrue(controller.state.value.live)
+
+        advanceTimeBy(4.seconds)
+        connection.hangUp()
+        val dropped = controller.await { it.connection is ConnectionState.Retrying }
+        assertTrue(!dropped.caughtUp)
+        assertEquals(4.seconds, dropped.lastHeard!!.elapsedNow())
+        assertTrue(dropped.conversations.getValue(S).stale)
+        assertEquals("Hello", (dropped.conversations.getValue(S).items.single().body as ItemBody.Text).text)
+
+        val again = bridge.acceptWelcomed()
+        val watches = List(3) { again.nextRequest().also(again::ok).op }
+        assertEquals(setOf("sessions.watch", "notifications.watch", "conversation.watch"), watches.toSet())
+        runCurrent()
+        // Connected, but nothing shown is from this connection yet.
+        assertEquals(ConnectionState.Connected, controller.state.value.connection)
+        assertTrue(!controller.state.value.live)
+
+        again.send(sessionsEvent("working"))
+        val listed = controller.await { it.live }
+        assertNull(listed.lastHeard)
+        assertTrue(listed.conversations.getValue(S).stale)
+        again.send(conversation(reset = true, order = """["a"]""", items = "[${text("a", "Hello")}]"))
+        controller.await { it.conversations[S]?.stale == false }
+    }
+
+    @Test
+    fun aConversationLetGoInTheBackgroundIsStaleUntilWatchedAgain() = runTest {
+        val controller = controller(ControllerConfig(pingInterval = 10.hours, backgroundGrace = 30.seconds))
+        controller.start()
+        val connection = bridge.acceptWelcomed()
+        connection.loadHello(controller)
+
+        controller.setForeground(false)
+        connection.ok(connection.expect("conversation.unwatch"))
+        controller.await { it.conversations[S]?.stale == true }
+
+        controller.setForeground(true)
+        connection.ok(connection.expect("conversation.watch"))
+        connection.send(conversation(reset = true, order = """["a"]""", items = "[${text("a", "Hello")}]"))
+        controller.await { it.conversations[S]?.stale == false }
+    }
+
+    @Test
+    fun checkingTheConnectionProbesItAtOnce() = runTest {
+        val controller = controller(ControllerConfig(pingInterval = 10.hours, pingTimeout = 10.seconds))
+        controller.start()
+        val connection = bridge.acceptWelcomed()
+        connection.ok(connection.expect("sessions.watch"))
+        connection.ok(connection.expect("notifications.watch"))
+        runCurrent()
+
+        val checkedAt = testScheduler.currentTime
+        controller.checkConnection()
+        assertEquals("ping", connection.next().op)
+        controller.await { it.connection is ConnectionState.Retrying }
+        // The short deadline of a check on returning, not the keepalive's.
+        assertEquals(5.seconds, (testScheduler.currentTime - checkedAt).milliseconds)
+    }
 }
