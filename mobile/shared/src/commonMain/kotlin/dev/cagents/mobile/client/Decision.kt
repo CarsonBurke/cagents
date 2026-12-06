@@ -24,12 +24,13 @@ enum class Stake {
     /** Agreeing to this one thing. */
     Once,
 
-    /** Agreeing to everything like it for the rest of the session, or longer. */
+    /** Agreeing to everything like it for the rest of the session, or for good. */
     Session,
 }
 
 private val REFUSALS = listOf("deny", "decline", "reject", "cancel", "abort")
-private val BREADTH = listOf("session", "always", "every")
+// Codex's "Allow and remember" keeps a rule past the session.
+private val BREADTH = listOf("session", "always", "every", "remember")
 
 /** Whether the ID or the label mentions [word]: a provider can leave the meaning in either. */
 private fun Choice.mentions(word: String) = id.contains(word, ignoreCase = true) || label.contains(word, ignoreCase = true)
@@ -82,15 +83,32 @@ class Decision(val request: PendingRequest, directory: String? = null) {
         else -> DescriptionParts.of(request.description, codexCommand = title == CODEX_COMMAND)
     }
 
-    /** What the agent says about it, as Markdown. */
-    val prose: String = parts.prose
+    /**
+     * What the agent says about it, as Markdown. Providers put a reason, a
+     * file and what else they need on lines of their own, which stay apart
+     * rather than run together as one sentence. A plan is Markdown as written.
+     */
+    val prose: String = if (kind == DecisionKind.Plan) parts.prose else parts.prose.keepingLines()
+
+    /**
+     * What a question says beyond its questions, such as that the agent can
+     * carry on without an answer; nothing where it only says the agent waits,
+     * which the sheet already shows.
+     */
+    val questionNote: String? = request.description.trim().takeIf { kind == DecisionKind.Question && it.isNotEmpty() && !WAITING.matches(it) }
 
     /** The command, patch or arguments, when the request carries them. */
     val material: Material? = parts.material
 
-    /** Where a command would run: the request's own, else the session's. */
+    /** Where a command would run: the request's own, else the session's (see [directoryIsSessions]). */
     val workingDirectory: String? = (parts.directory ?: directory?.takeIf { material?.isCommand == true })
         ?.takeIf { it.isNotBlank() }
+
+    /**
+     * Whether [workingDirectory] is only the session's, the request naming
+     * none: Claude doesn't, and a command may run where an earlier one moved.
+     */
+    val directoryIsSessions: Boolean = workingDirectory != null && parts.directory.isNullOrBlank()
 
     /** The question the sheet asks, in a few words. */
     val headline: String = when (kind) {
@@ -164,9 +182,18 @@ class Decision(val request: PendingRequest, directory: String? = null) {
      */
     fun submitLabel(values: Answers): String {
         if (fields.size != 1) {
-            return if (fields.isNotEmpty() && complete(values)) "Send ${fields.size} answers" else "Send answers"
+            if (fields.isEmpty()) return "Send answers"
+            // Until every question is answered, the button says what's left.
+            val left = fields.count { values[it.id].values().isEmpty() }
+            return when {
+                kind != DecisionKind.Question || left == 0 -> "Send ${fields.size} answers"
+                left == 1 -> "Answer 1 more question"
+                else -> "Answer $left more questions"
+            }
         }
         val field = fields[0]
+        // A secret is never repeated where it can be seen or read aloud.
+        if (field.secret) return "Answer"
         val said = values[field.id].values().map { value -> field.choices.firstOrNull { it.id == value }?.label?.ifBlank { null } ?: value }
         return when {
             said.isEmpty() -> "Answer"
@@ -180,6 +207,9 @@ class Decision(val request: PendingRequest, directory: String? = null) {
         const val CHILD_PREFIX = "Child agent · "
         const val CODEX_COMMAND = "Command approval"
         const val CODEX_FILE_CHANGE = "File change approval"
+
+        /** What a question says when it only says the agent waits for the answer. */
+        val WAITING = Regex("""\S+ is waiting for your answers?\.""")
 
         /** Claude's title for a tool it asks to use, as `Claude: WebFetch`. */
         val PROVIDER_TOOL = Regex("""Claude: (\S.*)""")
@@ -245,8 +275,9 @@ internal data class DescriptionParts(val prose: String, val material: Material?,
 
         fun of(description: String, codexCommand: Boolean): DescriptionParts {
             val text = description.trim()
-            fenced(text)?.let { return it }
+            // Codex's command comes unfenced and may hold a fence of its own, as a heredoc writing Markdown.
             if (codexCommand) codex(text)?.let { return it }
+            fenced(text)?.let { return it }
             return DescriptionParts(text, null, null)
         }
 
@@ -264,7 +295,8 @@ internal data class DescriptionParts(val prose: String, val material: Material?,
 
         private fun codex(text: String): DescriptionParts? {
             val lines = text.lines()
-            val at = lines.indexOfFirst { it.startsWith(WORKING_DIRECTORY) }
+            // The last such line is Codex's own: the command may say it too.
+            val at = lines.indexOfLast { it.startsWith(WORKING_DIRECTORY) }
             // The reason is one line, possibly empty, and the command follows it.
             if (at < 2) return null
             val command = lines.subList(1, at).joinToString("\n").trim()
@@ -276,4 +308,17 @@ internal data class DescriptionParts(val prose: String, val material: Material?,
             return DescriptionParts(prose, Material(command, "sh"), directory)
         }
     }
+}
+
+/**
+ * Markdown in which each line of [this] stays a line of its own: a line
+ * followed by another, as a reason followed by the file it is about, ends in
+ * a hard break rather than reading as one sentence with the next.
+ */
+private fun String.keepingLines(): String {
+    val lines = lines()
+    return lines.mapIndexed { index, line ->
+        val next = lines.getOrNull(index + 1)
+        if (line.isNotBlank() && !next.isNullOrBlank() && !line.endsWith("  ")) "$line  " else line
+    }.joinToString("\n")
 }

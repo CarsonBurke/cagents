@@ -45,6 +45,8 @@ class DecisionTest {
         assertEquals("rm -rf target/snapshots && cargo test -p cagents-ui-kit rail::", decision.material?.text)
         assertTrue(decision.material!!.isCommand)
         assertEquals("/home/me/cagents", decision.workingDirectory)
+        // Claude doesn't say where; the session's folder is shown as that.
+        assertTrue(decision.directoryIsSessions)
     }
 
     @Test
@@ -86,11 +88,35 @@ class DecisionTest {
         assertEquals("Run this command?", decision.headline)
         assertEquals("cargo fetch", decision.material?.text)
         assertEquals("/srv/app", decision.workingDirectory)
+        assertFalse(decision.directoryIsSessions)
         assertEquals("Needs network to fetch crates", decision.prose)
         assertEquals("decision-0", decision.primary?.id)
-        // Once-stake before session-stake, each in the provider's order.
-        assertEquals(listOf("decision-2", "decision-1"), decision.alternatives.map { it.id })
+        // Remembering a rule is as broad as the session or broader, never allowing once.
+        assertEquals(listOf("decision-1", "decision-2"), decision.alternatives.map { it.id })
         assertEquals(listOf("decision-3", "decision-4"), decision.refusals.map { it.id })
+    }
+
+    @Test
+    fun aCodexCommandIsReadAsCodexSendsItWhateverItHolds() {
+        val decision = Decision(
+            PendingRequest(
+                id = "c2",
+                kind = RequestKind.Approval,
+                title = "Command approval",
+                description = "Write the notes\ncat > NOTES.md <<'EOF'\n```sh\nWorking directory: /fake\n```\nEOF\nWorking directory: /srv/app\n{\"kind\": \"network\"}\n{\"host\": \"crates.io\"}",
+                actions = listOf(choice("decision-0", "Allow once"), choice("decision-1", "Deny")),
+            ),
+        )
+        assertEquals("cat > NOTES.md <<'EOF'\n```sh\nWorking directory: /fake\n```\nEOF", decision.material?.text)
+        assertEquals("/srv/app", decision.workingDirectory)
+        // Each detail stays on a line of its own.
+        assertEquals("Write the notes\n\n{\"kind\": \"network\"}  \n{\"host\": \"crates.io\"}", decision.prose)
+    }
+
+    @Test
+    fun aClaudeReasonAndItsFileStayOnLinesOfTheirOwn() {
+        val decision = Decision(claudeBash.copy(title = "Claude: Edit", description = "Fix the rail\nsrc/rail.rs\n\n```diff\n+new\n```"))
+        assertEquals("Fix the rail  \nsrc/rail.rs", decision.prose)
     }
 
     @Test
@@ -172,6 +198,20 @@ class DecisionTest {
     }
 
     @Test
+    fun aQuestionSaysOnlyWhatIsMoreThanThatTheAgentWaits() {
+        assertNull(question(single).questionNote)
+        val optional = Decision(question(single).request.copy(description = "Optional question; Codex can continue while you answer."))
+        assertEquals("Optional question; Codex can continue while you answer.", optional.questionNote)
+    }
+
+    @Test
+    fun aSecretAnswerIsNeverRepeatedOnTheButton() {
+        val secret = RequestField(id = "token", label = "API token", secret = true)
+        val decision = question(secret)
+        assertEquals("Answer", decision.submitLabel(type(emptyMap(), secret, "hunter2")))
+    }
+
+    @Test
     fun theSendButtonNamesTheAnswer() {
         val decision = question(single)
         var answers = choose(emptyMap(), single, "Most frequent")
@@ -208,7 +248,8 @@ class DecisionTest {
         val decision = question(single, many)
         val half = choose(emptyMap(), single, "Newest")
         assertFalse(decision.complete(half))
-        assertEquals("Send answers", decision.submitLabel(half))
+        assertEquals("Answer 1 more question", decision.submitLabel(half))
+        assertEquals("Answer 2 more questions", decision.submitLabel(emptyMap()))
         val whole = choose(half, many, "iOS")
         assertTrue(decision.complete(whole))
         assertEquals("Send 2 answers", decision.submitLabel(whole))
