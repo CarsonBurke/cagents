@@ -453,12 +453,28 @@ pub(super) async fn run_worker<T: Send + 'static>(
         .acquire_owned()
         .await
         .expect("image workers remain open");
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        load()
-    })
-    .await
-    .map_err(|error| format!("Image processing failed: {error}"))
+    start_file_worker("chat-image", permit, load)
+        .map_err(|error| format!("Could not start image processing: {error}"))?
+        .await
+        .map_err(|error| format!("Image processing failed: {error}"))
+}
+
+/// A stalled filesystem may outlive its waiter. Keep the permit until the
+/// actual work is done, without making executor shutdown wait for the disk.
+pub(super) fn start_file_worker<T: Send + 'static>(
+    name: &str,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    load: impl FnOnce() -> T + Send + 'static,
+) -> std::io::Result<tokio::sync::oneshot::Receiver<T>> {
+    let (reply, received) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            let result = load();
+            drop(permit);
+            let _ = reply.send(result);
+        })?;
+    Ok(received)
 }
 
 fn items(runtime: &Runtime) -> &[Arc<chat::Item>] {
