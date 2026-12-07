@@ -5385,6 +5385,9 @@ fn automatic_draft_routing_keeps_launch_choices_or_leaves_the_draft_unsent() {
     for (provider, mode, bindable) in [
         (Provider::Antigravity, "plan", true),
         (Provider::Claude, "plan", true),
+        (Provider::Claude, "bypassPermissions", true),
+        (Provider::Claude, "acceptEdits", true),
+        (Provider::Claude, "manual", true),
         (Provider::Codex, "readOnly", true),
         (Provider::Antigravity, ANTIGRAVITY_ASK, true),
         (Provider::Antigravity, "plan", false),
@@ -5392,39 +5395,10 @@ fn automatic_draft_routing_keeps_launch_choices_or_leaves_the_draft_unsent() {
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let directory = tempfile::tempdir().unwrap();
         open_session(&mut app, directory.path());
-        let inherited_antigravity = provider == Provider::Antigravity && mode == ANTIGRAVITY_ASK;
-        if inherited_antigravity {
-            app.account_ui
-                .use_homes(account::home::Homes::at(directory.path().join("accounts")));
-        } else if !bindable {
-            // Account settings can have been saved by another client. AGY
-            // cannot use a relative home in a launch, even if usage is cached.
-            app.account_ui
-                .use_homes(account::home::Homes::at("relative-accounts"));
-        }
-        let alternate = app.account_ui.add_managed_fixture(provider, 105);
-        if inherited_antigravity {
-            let home = app
-                .known_account(&alternate)
-                .unwrap()
-                .launch_home()
-                .unwrap();
-            let settings = crate::agent::antigravity::settings_path(Some(&home), directory.path());
-            std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
-            std::fs::write(settings, r#"{"toolPermission":"always-proceed"}"#).unwrap();
-        }
-        let card = draft_chat_for_provider(&mut app, provider);
-        let target = chat_runtime(&app, card).target;
         let now = crate::chat::now_ms().unwrap();
-        for (id, status) in [
-            (
-                Account::system(provider).id(),
-                account::UsageStatus::NeedsLogin,
-            ),
-            (alternate.clone(), account::UsageStatus::Ok),
-        ] {
+        let observe_usage = |app: &mut Cagents, id: &AccountId, status| {
             let ticket = app.account_ui.begin_probe_for_test(
-                &id,
+                id,
                 crate::account::schedule::Trigger::Focus,
                 now,
             );
@@ -5442,6 +5416,103 @@ fn automatic_draft_routing_keeps_launch_choices_or_leaves_the_draft_unsent() {
                     ),
                 ))),
             );
+        };
+        let inherited_antigravity = provider == Provider::Antigravity && mode == ANTIGRAVITY_ASK;
+        let inherited_claude = provider == Provider::Claude && mode != "plan";
+        if inherited_antigravity {
+            app.account_ui
+                .use_homes(account::home::Homes::at(directory.path().join("accounts")));
+        } else if !bindable {
+            // Account settings can have been saved by another client. AGY
+            // cannot use a relative home in a launch, even if usage is cached.
+            app.account_ui
+                .use_homes(account::home::Homes::at("relative-accounts"));
+        }
+        let (initial, alternate) = if inherited_claude {
+            let root = directory.path().canonicalize().unwrap();
+            let mut registry = account::registry::Registry::default();
+            let mut linked = |name, settings| {
+                let path = root.join(name);
+                std::fs::create_dir(&path).unwrap();
+                std::fs::write(path.join("settings.json"), settings).unwrap();
+                let key = registry
+                    .link(provider, uuid::Uuid::new_v4(), path.clone(), None, None, 1)
+                    .unwrap();
+                Account {
+                    provider,
+                    home: account::AccountHome::Linked { key, path },
+                }
+            };
+            let allowed = linked("allowed", "{}");
+            let restricted = linked(
+                "restricted",
+                r#"{"permissions":{"defaultMode":"acceptEdits","disableBypassPermissionsMode":"disable"}}"#,
+            );
+            let (initial, alternate) = match mode {
+                "acceptEdits" => (restricted, allowed),
+                "manual" => (
+                    linked(
+                        "manual",
+                        r#"{"permissions":{"defaultMode":"default","disableBypassPermissionsMode":"disable"}}"#,
+                    ),
+                    restricted,
+                ),
+                _ => (allowed, restricted),
+            };
+            app.account_ui.set_registry(registry);
+            // The first draft is already on an available linked account
+            // because the system account needs to sign in.
+            observe_usage(
+                &mut app,
+                &Account::system(provider).id(),
+                account::UsageStatus::NeedsLogin,
+            );
+            observe_usage(&mut app, &initial.id(), account::UsageStatus::Ok);
+            app.settings
+                .set_chat_permission_mode(provider, "bypassPermissions");
+            (initial.id(), alternate.id())
+        } else {
+            (
+                Account::system(provider).id(),
+                app.account_ui.add_managed_fixture(provider, 105),
+            )
+        };
+        if inherited_antigravity {
+            let home = app
+                .known_account(&alternate)
+                .unwrap()
+                .launch_home()
+                .unwrap();
+            let settings = crate::agent::antigravity::settings_path(Some(&home), directory.path());
+            std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+            std::fs::write(settings, r#"{"toolPermission":"always-proceed"}"#).unwrap();
+        }
+        let card = draft_chat_for_provider(&mut app, provider);
+        let target = chat_runtime(&app, card).target;
+        if inherited_claude {
+            let runtime = chat_runtime(&app, card);
+            // Claude can leave Manual to its own configuration, which the
+            // window reads asynchronously before displaying its effective mode.
+            if let Some(read) = runtime.draft_permission.pending {
+                let mode = draft_permission_mode(&runtime.session.launch.recipe, provider);
+                drop(app.handle_chat_ui(Action::DraftPermissionResolved(target, read, mode)));
+            }
+            let runtime = chat_runtime(&app, card);
+            assert_eq!(runtime.chosen_permission_mode(), Some(mode));
+            assert_eq!(
+                draft_permission_mode(&runtime.session.launch.recipe, provider).as_deref(),
+                Some(mode)
+            );
+            assert_eq!(
+                app.chat_account(provider, &runtime.session.launch.recipe),
+                Some(initial.clone())
+            );
+        }
+        for (id, status) in [
+            (initial, account::UsageStatus::NeedsLogin),
+            (alternate.clone(), account::UsageStatus::Ok),
+        ] {
+            observe_usage(&mut app, &id, status);
         }
         let draft = "Keep the message and its launch settings";
         let attachment = Attachment::file("retained.png");
@@ -5455,7 +5526,7 @@ fn automatic_draft_routing_keeps_launch_choices_or_leaves_the_draft_unsent() {
         snapshot.reasoning.clone_from(&model.1);
         snapshot.permission_mode = Some(mode.to_owned());
         let recipe = &mut runtime.session.launch.recipe;
-        if !inherited_antigravity {
+        if !inherited_antigravity && !inherited_claude {
             set_draft_permission_mode(recipe, provider, mode);
         }
         let setting = format!("{} fixture", provider.label());
@@ -5485,7 +5556,19 @@ fn automatic_draft_routing_keeps_launch_choices_or_leaves_the_draft_unsent() {
             );
             assert_eq!(
                 draft_permission_mode(&checkpoint.candidate.launch.recipe, provider).as_deref(),
-                Some(mode),
+                Some(if inherited_claude && mode == "bypassPermissions" {
+                    "acceptEdits"
+                } else {
+                    mode
+                }),
+            );
+            assert!(
+                !checkpoint
+                    .candidate
+                    .launch
+                    .recipe
+                    .environment
+                    .contains_key(REMEMBERED_DRAFT_PERMISSION)
             );
             if inherited_antigravity {
                 assert!(chat::antigravity_names_permissions(
@@ -16987,6 +17070,140 @@ fn view_publishes(app: &mut Cagents, panes: Vec<crate::workspace_model::views::P
     view.panes = panes;
     view.revision += 1;
     drop(app.reconcile_shared_views());
+}
+
+#[test]
+fn an_omp_refusal_survives_pane_adoption_and_workspace_restart_in_its_profile() {
+    use crate::model::BootId;
+    use crate::persistence::{SnapshotBase, StateStore};
+    use crate::workspace_model::views::{ChatPaneSuccession, Scope};
+
+    chat::attachment_assets::with_test_image(|image| {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat_in(
+            &mut app,
+            Provider::Omp,
+            directory.path(),
+            Some(KNOWN_THREAD),
+        );
+        let channel = active_shared_channel(&mut app, card);
+        let mut pane = show_in_channel_view(&mut app, channel, card);
+        let refused = "Put this refusal back beside the newer draft";
+        let newer = "Continue editing the newer composer draft";
+        let target = chat_runtime(&app, card).target;
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .replace_attachments(vec![image.clone()]);
+        write(&mut app, card, refused);
+        submit(&mut app, card);
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        assert!(runtime.commands.in_flight().is_some());
+        runtime.replace_draft(text_editor::Content::with_text(newer));
+        settle(
+            &mut app,
+            card,
+            Err(format!(
+                "{} Another turn is running.",
+                chat::failure::OMP_PROMPT_REFUSED,
+            )),
+        );
+        assert_eq!(app.chat_composer_text(card).as_deref(), Some(newer));
+        assert_eq!(app.durable.recovered_chat_prompts.len(), 1);
+
+        let CardKind::Chat(successor) = &mut pane.kind else {
+            unreachable!()
+        };
+        let previous = successor.id;
+        successor.id = TerminalId::new();
+        app.workspace_model.views[0]
+            .chat_pane_successions
+            .push(ChatPaneSuccession {
+                pane: card,
+                previous,
+                current: successor.id,
+            });
+        view_publishes(&mut app, vec![pane.clone()]);
+        attach_start(&mut app, card, Some(KNOWN_THREAD));
+        let target = chat_runtime(&app, card).target;
+        drop(app.handle_chat_ui(Action::HistoryOlder(target)));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.composer.text(), refused);
+        assert_eq!(runtime.attachments, [image.clone()]);
+        assert_eq!(runtime.unsent_text(), newer);
+
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.composer_action(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+        runtime.composer_action(text_editor::Action::Edit(text_editor::Edit::Insert('!')));
+        // Save while the edited refusal is still the draft in view.
+        let saved = app.persistent_workspace();
+        assert_eq!(saved.chat_drafts[&card], newer);
+        assert!(!saved.chat_draft_attachments.contains_key(&card));
+        let recovery = &saved.recovered_chat_prompts[0].prompts[0];
+        assert_eq!(recovery.text, format!("{refused}!"));
+        assert_eq!(recovery.attachments, [image.clone()]);
+        let database = directory.path().join("window.sqlite");
+        let store = StateStore::open(&database, BootId::new("before-restart")).unwrap();
+        store
+            .save_workspace(
+                &saved,
+                SnapshotBase {
+                    workspace: 0,
+                    cards: &Default::default(),
+                },
+            )
+            .unwrap();
+        drop(store);
+        let store = StateStore::open(&database, BootId::new("after-restart")).unwrap();
+        let loaded = store.load_workspace(saved.id, None).unwrap().unwrap();
+        assert_eq!(loaded.recovered_chat_prompts, saved.recovered_chat_prompts);
+        let mut restored = crate::app::tests::context_inspector_test_app(false);
+        restored.chat_ui = State::for_workspace(&loaded);
+        restored.workspace = Cagents::rebuild_workspace(&loaded);
+        restored.durable = Arc::new(loaded);
+        restored.workspace_model = (*app.workspace_model).clone().into();
+        restored
+            .shared_views
+            .initialize(Scope::Channel(channel), vec![pane.clone()]);
+        drop(restored.initialize_runtimes());
+        drop(restored.reconcile_shared_views());
+        assert_eq!(
+            restored.persistent_workspace().recovered_chat_prompts,
+            saved.recovered_chat_prompts
+        );
+        attach_start(&mut restored, card, Some(KNOWN_THREAD));
+        let target = chat_runtime(&restored, card).target;
+        assert_eq!(restored.chat_composer_text(card).as_deref(), Some(newer));
+        drop(restored.handle_chat_ui(Action::HistoryOlder(target)));
+        let runtime = chat_runtime(&restored, card);
+        assert_eq!(runtime.composer.text(), format!("{refused}!"));
+        assert_eq!(runtime.attachments, [image]);
+        drop(restored.handle_chat_ui(Action::HistoryNewer(target)));
+
+        for arguments in [
+            vec!["--profile=other-profile".to_owned()],
+            vec![
+                "--session-dir".to_owned(),
+                "/another-session-store".to_owned(),
+            ],
+        ] {
+            let mut other_pane = pane.clone();
+            let CardKind::Chat(other) = &mut other_pane.kind else {
+                unreachable!()
+            };
+            other.id = TerminalId::new();
+            other.launch.recipe.arguments.extend(arguments);
+            view_publishes(&mut restored, vec![other_pane]);
+            attach_start(&mut restored, card, Some(KNOWN_THREAD));
+            let runtime = chat_runtime(&restored, card);
+            assert!(!runtime.history.recalling_recoverable());
+            assert!(!runtime.history.navigation(true).0);
+            assert_eq!(
+                restored.persistent_workspace().recovered_chat_prompts,
+                saved.recovered_chat_prompts
+            );
+        }
+    });
 }
 
 #[test]

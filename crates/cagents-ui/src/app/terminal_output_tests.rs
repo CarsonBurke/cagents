@@ -603,7 +603,7 @@ fn background_polls_skip_the_projection_tail() {
         drop(app.update(Message::AutomationApproval(
             automation_approval::Action::Read {
                 generation: 0,
-                result: Arc::new(Ok(Vec::new())),
+                result: Arc::new(Ok(Default::default())),
             },
         )));
         drop(app.update(Message::AccountUi(account_ui::Action::Tick)));

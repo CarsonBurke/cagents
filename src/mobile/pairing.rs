@@ -130,6 +130,54 @@ impl PublicKey {
         }
     }
 
+    /// Checks `signature`, an SSH signature blob (the algorithm and the
+    /// signature, each an SSH string) as SSH authentication sends it, over
+    /// `data` by this key. An Ed25519 signature is its 64 bytes; a P-256
+    /// one is over the SHA-256 of `data`, as `mpint r, mpint s`.
+    pub fn verify(&self, data: &[u8], signature: &[u8]) -> Result<(), SignatureError> {
+        use p256::ecdsa::signature::Verifier as _;
+
+        let mut rest = signature;
+        let algorithm = ssh_string(&mut rest).ok_or(SignatureError::Malformed)?;
+        let raw = ssh_string(&mut rest).ok_or(SignatureError::Malformed)?;
+        if !rest.is_empty() {
+            return Err(SignatureError::Malformed);
+        }
+        if algorithm != self.kind.as_bytes() || !self.is_phone_key() {
+            return Err(SignatureError::Wrong);
+        }
+        let mut payload = self.payload();
+        match self.kind.as_str() {
+            ED25519 => {
+                let key: [u8; 32] = ssh_string(&mut payload)
+                    .and_then(|key| key.try_into().ok())
+                    .ok_or(SignatureError::Wrong)?;
+                let raw: [u8; 64] = raw.try_into().map_err(|_| SignatureError::Malformed)?;
+                ed25519_dalek::VerifyingKey::from_bytes(&key)
+                    .map_err(|_| SignatureError::Wrong)?
+                    .verify_strict(data, &ed25519_dalek::Signature::from_bytes(&raw))
+                    .map_err(|_| SignatureError::Wrong)
+            }
+            ECDSA_P256 => {
+                ssh_string(&mut payload);
+                let point = ssh_string(&mut payload).ok_or(SignatureError::Wrong)?;
+                let key = p256::ecdsa::VerifyingKey::from_sec1_bytes(point)
+                    .map_err(|_| SignatureError::Wrong)?;
+                let mut raw = raw;
+                let r = ssh_scalar(&mut raw).ok_or(SignatureError::Malformed)?;
+                let s = ssh_scalar(&mut raw).ok_or(SignatureError::Malformed)?;
+                if !raw.is_empty() {
+                    return Err(SignatureError::Malformed);
+                }
+                let signature = p256::ecdsa::Signature::from_scalars(r, s)
+                    .map_err(|_| SignatureError::Wrong)?;
+                key.verify(data, &signature)
+                    .map_err(|_| SignatureError::Wrong)
+            }
+            _ => Err(SignatureError::Wrong),
+        }
+    }
+
     fn payload(&self) -> &[u8] {
         // Both constructors put the type in the first SSH string.
         &self.blob[4 + self.kind.len()..]
@@ -163,6 +211,32 @@ fn ssh_string<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
     let (value, tail) = rest.split_at_checked(u32::from_be_bytes(*length) as usize)?;
     *input = tail;
     Some(value)
+}
+
+/// An SSH `mpint` holding a P-256 scalar, as 32 big-endian bytes.
+fn ssh_scalar(input: &mut &[u8]) -> Option<[u8; 32]> {
+    let value = ssh_string(input)?;
+    // A positive mpint has a leading zero only when its top bit is set.
+    let value = match value {
+        [0, rest @ ..] if rest.first().is_some_and(|byte| byte & 0x80 != 0) => rest,
+        [first, ..] if first & 0x80 != 0 => return None,
+        [0, ..] => return None,
+        value => value,
+    };
+    let mut scalar = [0u8; 32];
+    scalar
+        .get_mut(32usize.checked_sub(value.len())?..)?
+        .copy_from_slice(value);
+    Some(scalar)
+}
+
+/// Why [`PublicKey::verify`] refused a signature.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignatureError {
+    /// The blob isn't an SSH signature.
+    Malformed,
+    /// It is, but not by this key over that data.
+    Wrong,
 }
 
 /// The computer's Ed25519 host key, which the phone pins.
@@ -742,6 +816,22 @@ impl AuthorizedKeys {
         let topic: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
         replace(&path, &format!("{generation} {topic}"), 0o600)
             .map_err(|_| "Could not save the phone's private notification topic".into())
+    }
+
+    /// The notification generation of the restricted phone pairing with this
+    /// fingerprint: `None` when no such phone is paired, or its pairing has
+    /// none. An error only when the pairings can't be read.
+    pub fn phone_generation(&self, fingerprint: &str) -> Result<Option<uuid::Uuid>, &'static str> {
+        self.check(false)
+            .map_err(|_| "Could not read phone pairings")?;
+        let current = self.read().map_err(|_| "Could not read phone pairings")?;
+        Ok(current
+            .lines()
+            .filter_map(parse_line)
+            .find(|line| {
+                line.restricted() && is_phone_line(line) && line.key.fingerprint() == fingerprint
+            })
+            .and_then(|line| line.phone_comment().1))
     }
 
     /// Resolve a live pairing at the point of use. Revoking the phone's SSH
