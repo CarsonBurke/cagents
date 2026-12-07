@@ -320,6 +320,153 @@ class GitAncestry(unittest.TestCase):
                 inner.chmod(0o700)
 
 
+class FixtureScopes(unittest.TestCase):
+    """The scope check `stop` runs after the fixture's processes have exited,
+    with the user manager, the cgroup tree and the clock stubbed."""
+
+    @staticmethod
+    def session_helper() -> dict:
+        code = SCRIPT.read_text().split("session_processes() {", 1)[1]
+        code = code.split("<<'PYTHON'\n", 1)[1].split("\naction, task, *shells", 1)[0]
+        helper = {"__name__": "native_evidence_scopes"}
+        exec(compile(code, "native-evidence session helper", "exec"), helper)
+        return helper
+
+    def setUp(self) -> None:
+        self.helper = self.session_helper()
+        self.calls: list[tuple[str, ...]] = []
+        self.loaded: set[str] = set()
+        self.unanswered: set[str] = set()
+        self.busy: set[str] = set()
+        self.survives_stop: set[str] = set()
+
+        def systemctl(*arguments):
+            self.calls.append(arguments)
+            unit = arguments[-1]
+            if arguments[0] == "show":
+                if unit in self.unanswered:
+                    raise subprocess.TimeoutExpired(["systemctl", *arguments], 20)
+                state = "loaded" if unit in self.loaded else "not-found"
+                return subprocess.CompletedProcess(arguments, 0, f"{state}\n", "")
+            if arguments[0] == "stop" and unit not in self.survives_stop:
+                self.loaded.discard(unit)
+                self.unanswered.discard(unit)
+            return subprocess.CompletedProcess(arguments, 0, "", "")
+
+        class Clock:
+            now = 0.0
+
+            @classmethod
+            def monotonic(cls):
+                return cls.now
+
+            @classmethod
+            def sleep(cls, seconds):
+                cls.now += seconds
+
+        class Manager:
+            """Only the user manager's private socket is asked about."""
+
+            def __init__(self, path):
+                self.path = path
+
+            def exists(self):
+                return self.path.endswith("/systemd/private")
+
+        self.helper.update(
+            systemctl=systemctl,
+            occupied=lambda path: path in self.busy,
+            time=Clock,
+            Path=Manager,
+        )
+
+    def settle(self, *units: str, foreign: frozenset = frozenset()) -> None:
+        scopes = {(unit, f"/cgroup/{unit}") for unit in units}
+        callers = {scope for scope in scopes if scope[0] in foreign}
+        self.helper["settle_scopes"](scopes, callers)
+
+    def commands(self, verb: str) -> list[str]:
+        return [call[-1] for call in self.calls if call[0] == verb]
+
+    def test_a_scope_systemd_collected_needs_nothing(self) -> None:
+        self.settle("run-gone.scope")
+        self.assertEqual(self.commands("stop"), [])
+
+    def test_an_empty_lingering_scope_is_stopped(self) -> None:
+        self.loaded.add("run-empty.scope")
+        self.settle("run-empty.scope")
+        self.assertEqual(self.commands("stop"), ["run-empty.scope"])
+        self.assertEqual(self.commands("reset-failed"), ["run-empty.scope"])
+
+    def test_an_empty_scope_that_survives_stop_fails(self) -> None:
+        self.loaded.add("run-stuck.scope")
+        self.survives_stop.add("run-stuck.scope")
+        with self.assertRaisesRegex(RuntimeError, "run-stuck.scope survived stop"):
+            self.settle("run-stuck.scope")
+
+    def test_a_scope_still_running_a_process_fails_without_being_stopped(self) -> None:
+        self.loaded.add("run-busy.scope")
+        self.busy.add("/cgroup/run-busy.scope")
+        with self.assertRaisesRegex(RuntimeError, "run-busy.scope still runs processes"):
+            self.settle("run-busy.scope")
+        self.assertEqual(self.commands("stop"), [])
+        self.assertEqual(self.commands("reset-failed"), [])
+
+    def test_the_callers_own_scope_is_never_touched(self) -> None:
+        self.loaded.add("session-1.scope")
+        self.busy.add("/cgroup/session-1.scope")
+        self.settle("session-1.scope", foreign=frozenset({"session-1.scope"}))
+        self.assertEqual(self.calls, [])
+
+    def test_a_process_is_placed_in_its_user_manager_scope(self) -> None:
+        helper = self.session_helper()
+        manager = f"user@{os.getuid()}.service"
+        cgroups = {
+            1: f"0::/user.slice/user-{os.getuid()}.slice/{manager}/app.slice/run-p1.scope/inner\n",
+            2: f"0::/user.slice/user-{os.getuid()}.slice/session-4.scope\n",
+        }
+
+        class Proc:
+            def __init__(self, path):
+                self.path = path
+
+            def read_text(self):
+                pid = int(self.path.split("/")[2])
+                if pid not in cgroups:
+                    raise FileNotFoundError(self.path)
+                return cgroups[pid]
+
+        helper["Path"] = Proc
+        self.assertEqual(
+            helper["user_scope"](1),
+            ("run-p1.scope",
+             f"/sys/fs/cgroup/user.slice/user-{os.getuid()}.slice/{manager}/app.slice/run-p1.scope"),
+        )
+        self.assertIsNone(helper["user_scope"](2), "a login session is no user-manager scope")
+        self.assertIsNone(helper["user_scope"](3), "a process that is gone has no scope")
+
+    def test_a_scope_is_occupied_by_a_process_anywhere_beneath_it(self) -> None:
+        occupied = self.session_helper()["occupied"]
+        with tempfile.TemporaryDirectory(prefix="fixture-scope-") as scope:
+            nested = Path(scope, "inner")
+            nested.mkdir()
+            Path(scope, "cgroup.procs").write_text("")
+            (nested / "cgroup.procs").write_text("")
+            self.assertFalse(occupied(scope))
+            (nested / "cgroup.procs").write_text("4242\n")
+            self.assertTrue(occupied(scope))
+            self.assertFalse(occupied(str(Path(scope, "absent"))))
+
+    def test_an_unanswered_query_counts_as_loaded(self) -> None:
+        self.unanswered.add("run-silent.scope")
+        self.settle("run-silent.scope")
+        self.assertEqual(self.commands("stop"), ["run-silent.scope"])
+        self.unanswered.add("run-mute.scope")
+        self.survives_stop.add("run-mute.scope")
+        with self.assertRaisesRegex(RuntimeError, "run-mute.scope survived stop"):
+            self.settle("run-mute.scope")
+
+
 class Evidence(unittest.TestCase):
     def setUp(self) -> None:
         # Keep fixture paths short even when the caller's isolated HOME is long;
