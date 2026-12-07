@@ -858,7 +858,7 @@ fn require_unmanaged_for_start(
 /// again, even if the working directory changes while the request is admitted.
 /// Opens a picker selection without any provider execution authority. If the
 /// first answer was lost, a retry may reattach only this exact saved reader.
-pub(super) fn open_saved_history(
+pub(in crate::host) fn open_saved_history(
     host: &SharedHost,
     client: ClientId,
     mut session: Session,
@@ -2950,6 +2950,58 @@ printf '{"type":"control_response","response":{"subtype":"success","request_id":
         drop(first);
         retry_server.join().unwrap();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn explicit_history_does_not_send_a_start_to_a_legacy_daemon() {
+        use crate::terminal_ipc::{
+            ClientEnvelope, PROTOCOL_VERSION, ServerEnvelope, ServerMessage, read_frame,
+            write_frame,
+        };
+        use std::{io::Read, os::unix::net::UnixStream, time::Duration};
+
+        let host = host();
+        let (_fixture, mut source, _) = history_reader(&host, true);
+        source.proof = None;
+        let proof = host.lock().unwrap().proof().clone();
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let legacy = thread::spawn(move || {
+            let hello: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
+            assert!(matches!(hello.request, ClientRequest::Connect { .. }));
+            write_frame(
+                &mut peer,
+                &ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: Some(hello.request_id),
+                    proof: proof.clone(),
+                    message: ServerMessage::Response {
+                        response: ServerResponse::Connected {
+                            proof,
+                            resumed: Vec::new(),
+                        },
+                    },
+                },
+            )
+            .unwrap();
+            let mut byte = [0];
+            assert_eq!(peer.read(&mut byte).unwrap(), 0);
+        });
+
+        let failure = chat::client::ClientHandle::fixture_connect(
+            client,
+            source,
+            chat::Intent::OpenHistory,
+            None,
+        )
+        .err()
+        .unwrap();
+        assert!(
+            failure
+                .message
+                .contains("open this saved conversation read-only")
+        );
+        legacy.join().unwrap();
     }
 
     #[test]

@@ -150,7 +150,6 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::SendTestMobileNotification
         | R::ChatStart { .. }
         | R::ChatStartInPane { .. }
-        | R::ChatOpenHistory { .. }
         | R::ChatResumeDirect { .. }
         | R::ChatRecoverAccount { .. }
         | R::ChatAttach { .. }

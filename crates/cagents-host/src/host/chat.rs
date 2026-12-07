@@ -9,6 +9,7 @@ mod account_isolation_tests;
 mod account_recovery_target_tests;
 pub(super) mod background_close;
 pub(super) mod capacity;
+pub(super) use capacity::open_saved_history;
 mod codex_owners;
 pub(super) mod codex_reconnect;
 mod console_relaunch;
@@ -6736,9 +6737,6 @@ fn process_inner(
                 super::agent_execution::follow_restart(host, &started);
             }
             Ok(response)
-        }
-        ClientRequest::ChatOpenHistory { session } => {
-            capacity::open_saved_history(host, client, session)
         }
         ClientRequest::ChatAttach { session } => {
             if let Some(response) = upgrade_resolution::attach(host, client, &session)? {
