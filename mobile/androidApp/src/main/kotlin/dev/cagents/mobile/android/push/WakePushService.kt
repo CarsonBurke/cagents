@@ -28,6 +28,7 @@ class WakePushService : PushService() {
             Log.i(TAG, "Ignored a wake this app can't read")
             return
         }
+        Log.i(TAG, "Woken: $kind")
         val ledger = graph.pushStore.update { it.woken(kind) }
         WakeWorker.enqueue(this, ledger.waitBeforeCheck(System.currentTimeMillis(), WakeCheck.GAP))
     }

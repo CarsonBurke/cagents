@@ -2,6 +2,8 @@ package dev.cagents.mobile.android.push
 
 import android.content.Context
 import android.content.pm.ServiceInfo
+import android.os.SystemClock
+import android.util.Log
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingWorkPolicy
 import androidx.work.ForegroundInfo
@@ -39,6 +41,7 @@ class WakeWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
             settings = { settings },
             hostKeys = graph.hostKeys,
         )
+        val started = SystemClock.elapsedRealtime()
         val outcome = WakeCheck(
             ledger = store,
             look = { glance(transport, CLIENT_NAME, BuildConfig.VERSION_NAME) },
@@ -47,6 +50,7 @@ class WakeWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
             inForeground = { graph.inForeground },
             now = System::currentTimeMillis,
         ).run()
+        Log.i(TAG, "Checked after a wake in ${SystemClock.elapsedRealtime() - started} ms: $outcome")
         if (outcome is WakeCheck.Outcome.Later) schedule(applicationContext, outcome.delay, after = true)
         return Result.success()
     }
@@ -60,6 +64,7 @@ class WakeWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
 
     companion object {
         private const val WORK = "wake-check"
+        private const val TAG = "cagents-push"
 
         /** Like the foreground controller's, so the computer sees the same app. */
         private val CLIENT_NAME = ControllerConfig().clientName
