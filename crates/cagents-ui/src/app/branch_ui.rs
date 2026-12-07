@@ -300,18 +300,6 @@ impl Cagents {
         basis: DiffBasis,
         opener: Option<CardId>,
     ) -> Task<Message> {
-        if crate::device::is_remote() {
-            if self.modal_is_open() || !self.source_control_is_bound(&key) {
-                return Task::none();
-            }
-            let request = crate::repository::DiffRequest {
-                worktree: key.canonical_path.clone(),
-                basis,
-                path,
-                old_path,
-            };
-            return self.open_device_diff(key, request, None);
-        }
         // A pane derives a committed comparison's rename source only from a
         // committed selection, so a rename cannot be shown beside an open
         // buffer.
@@ -350,14 +338,8 @@ impl Cagents {
                 .group(area)
                 .and_then(|group| group.rows().iter().find(|row| row.entry.path == path))
         };
-        let Some(row) = find(area) else {
+        if find(area).is_none() {
             return Task::none();
-        };
-        // A device's change has no pane to open in here; the device dialog
-        // shows it, read by the device's Git.
-        if crate::device::is_remote() {
-            let request = device_ui::working_diff_request(&key, row, area);
-            return self.open_device_diff(key, request, Some(area));
         }
         let staged = find(ChangeArea::Staged);
         let unstaged = find(ChangeArea::Unstaged)

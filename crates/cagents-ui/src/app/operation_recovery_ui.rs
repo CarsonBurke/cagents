@@ -44,7 +44,16 @@ impl Cagents {
         }
         Ok(paths.into_iter().collect())
     }
+    /// Readies a pane's save. A device pane's save is held to the file by
+    /// the device and leaves no recovery copy on this computer, so its
+    /// device paths are neither counted nor taken into custody here.
     pub(super) fn prepare_editor_save(&mut self, card: CardId) -> bool {
+        if matches!(
+            self.cards.get(&card),
+            Some(CardRuntime::Repository(runtime)) if runtime.files_on_device()
+        ) {
+            return true;
+        }
         let paths = match self.recovery_checkout_census() {
             Ok(paths) => paths,
             Err(error) => {
