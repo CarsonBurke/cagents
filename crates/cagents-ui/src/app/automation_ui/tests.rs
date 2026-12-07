@@ -180,6 +180,7 @@ fn automatic_and_manual_receipt_refreshes_preserve_unread_attention() {
 fn notice_activation_acknowledges_late_evidence_from_the_receipt_host() {
     for kind in [Kind::Waiting, Kind::Succeeded] {
         let mut app = super::super::tests::context_inspector_test_app(true);
+        app.workspace.resize_viewport(1_500.0);
         app.refresh_ui.focused = true;
         let card = app.workspace.focused().unwrap();
         let session = card_session(app.card_state(card).unwrap()).unwrap();
@@ -188,6 +189,13 @@ fn notice_activation_acknowledges_late_evidence_from_the_receipt_host() {
         let mut notice = run_notice(&mut detail, 3, kind);
 
         drop(app.update_notifications(NotificationAction::Activated(notice.event.target())));
+        for _ in 0..60 {
+            app.workspace.tick(Duration::from_millis(16));
+        }
+        assert!(
+            app.workspace
+                .is_in_viewport(app.utility_card(&CardKind::Automations).unwrap())
+        );
         reply(&mut app, 1, detail, &receipt_host);
         assert!(!app.notification_ui.acknowledged_for_test(notice.id));
 
