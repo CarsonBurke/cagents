@@ -415,7 +415,7 @@ fn serve() -> io::Result<()> {
                 // Finish writing stdout before reporting the byte count. The
                 // parent drains it up to the limit or until we exit.
                 let mut output = File::from(io::stdout().as_fd().try_clone_to_owned()?);
-                let result = (|| {
+                let result = (|| -> io::Result<_> {
                     if versioned {
                         check_opened_version(&file)?;
                     }
