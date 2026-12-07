@@ -219,6 +219,7 @@ fn spawn_unless_busy(spec: &CommandSpec, cancellation: &CancellationToken) -> io
 pub(super) fn execute(
     spec: &CommandSpec,
     cancellation: &CancellationToken,
+    output_peer: Option<&OutputHangup>,
 ) -> Result<ProcessOutput, ProcessFailure> {
     let mut child = spawn_unless_busy(spec, cancellation).map_err(|error| {
         process_failure(spec, ProcessFailureKind::Spawn, &error.to_string(), false)
@@ -376,6 +377,9 @@ pub(super) fn execute(
                 },
                 libc::POLLIN,
             ),
+            output_peer
+                .filter(|_| terminal_kind.is_none())
+                .map_or_else(|| descriptor(-1, 0), OutputHangup::descriptor),
         ];
         let next_deadline = if termination_started {
             term_deadline.or(cleanup_deadline)
@@ -392,7 +396,7 @@ pub(super) fn execute(
         } else {
             next_deadline
         };
-        // SAFETY: all five descriptors are owned throughout this call. -1
+        // SAFETY: all descriptors remain valid throughout this call. -1
         // disables completed streams; readiness uses no timer when unbounded.
         let ready = unsafe {
             libc::poll(
@@ -410,6 +414,18 @@ pub(super) fn execute(
             terminal_kind.get_or_insert(ProcessFailureKind::Io);
             child.signal(SIGKILL);
             break;
+        }
+        if let Some(peer) = output_peer
+            && watched[5].revents != 0
+        {
+            match peer.closed(watched[5].revents) {
+                Ok(true) => terminal_kind = Some(ProcessFailureKind::Cancelled),
+                Ok(false) => {}
+                Err(error) => {
+                    wait_error = Some(format!("could not check the process reply peer: {error}"));
+                    terminal_kind = Some(ProcessFailureKind::Io);
+                }
+            }
         }
         // Bound work on each stream so an always-readable stdout cannot starve
         // stderr, input, cancellation or a command's deadline.

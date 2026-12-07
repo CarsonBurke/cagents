@@ -1,4 +1,4 @@
-//! Wait for a relay's output peer to stop reading even when there is no reply.
+//! Detect when a descriptor's output peer stops reading without a write.
 #[cfg(target_os = "macos")]
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::{
@@ -8,7 +8,7 @@ use std::{
 
 const HANGUP: libc::c_short = libc::POLLHUP | libc::POLLERR | libc::POLLNVAL;
 
-pub(super) struct OutputHangup {
+pub(crate) struct OutputHangup {
     #[cfg(not(target_os = "macos"))]
     fd: libc::c_int,
     #[cfg(target_os = "macos")]
@@ -16,8 +16,8 @@ pub(super) struct OutputHangup {
 }
 
 impl OutputHangup {
-    // The relay keeps the output descriptor open for this watch's lifetime.
-    pub(super) fn new(output: BorrowedFd<'_>) -> io::Result<Self> {
+    // The caller keeps the output descriptor open for this watch's lifetime.
+    pub(crate) fn new(output: BorrowedFd<'_>) -> io::Result<Self> {
         #[cfg(not(target_os = "macos"))]
         {
             Ok(Self {
@@ -64,7 +64,7 @@ impl OutputHangup {
         }
     }
 
-    pub(super) fn descriptor(&self) -> libc::pollfd {
+    pub(crate) fn descriptor(&self) -> libc::pollfd {
         #[cfg(not(target_os = "macos"))]
         let (fd, events) = (self.fd, 0);
         #[cfg(target_os = "macos")]
@@ -76,7 +76,7 @@ impl OutputHangup {
         }
     }
 
-    pub(super) fn closed(&self, revents: libc::c_short) -> io::Result<bool> {
+    pub(crate) fn closed(&self, revents: libc::c_short) -> io::Result<bool> {
         if revents & HANGUP != 0 {
             return Ok(true);
         }
