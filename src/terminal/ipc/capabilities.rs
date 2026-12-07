@@ -160,7 +160,9 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(hello.envelope, 283);
-        assert_eq!(hello.capabilities.unwrap(), Some(Capabilities::supported()));
+        let offered =
+            Capability::WorkspaceSequence.bit() | Capability::WorkspaceSequenceNamed.bit();
+        assert_eq!(hello.capabilities.unwrap(), Some(Capabilities(offered)));
     }
 
     #[test]
