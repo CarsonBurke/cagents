@@ -1744,6 +1744,70 @@ fn a_chat_awaiting_admission_is_held() {
     assert!(!report.contains("retry"), "{report}");
 }
 
+#[test]
+fn the_warning_keeps_a_held_chat_after_another_pane_settles() {
+    let (mut app, terminals) = waiting(2);
+    let chat = connected_chat_with_history(&mut app, true);
+    let settled = terminals[1];
+    card_with_title(&mut app, terminals[0], "Reconnecting terminal");
+    card_with_title(&mut app, settled, "Settled terminal");
+    card_with_title(&mut app, chat, "Saved chat");
+    let pending = app.startup_pending().unwrap().unwrap();
+    assert_eq!(pending.panes, [terminals[0], settled, chat]);
+    let outcome = app.reconnecting_report(&pending);
+    drop(app.finish_startup_with_notice(outcome));
+
+    let CardKind::Chat(session) = app.card_state(chat).unwrap().kind.clone() else {
+        unreachable!()
+    };
+    app.await_shared_chat_admission(chat, session);
+    end_terminals(&mut app, &[settled]);
+    let scan = app.startup_scan();
+    assert!(!scan.admission);
+    assert_eq!(
+        scan.panes,
+        [terminals[0]],
+        "the launcher skips the held chat"
+    );
+
+    app.reconcile_startup_pane_notice();
+    let message = &app
+        .notices
+        .entries
+        .iter()
+        .find(|entry| entry.notice.key.as_ref() == Some(&NoticeKey::StartupPaneRecovery))
+        .expect("the remaining panes keep their warning")
+        .notice
+        .message;
+    assert!(message.contains("Reconnecting terminal"), "{message}");
+    assert!(message.contains("Saved chat"), "{message}");
+    assert!(!message.contains("Settled terminal"), "{message}");
+}
+
+#[test]
+fn a_replacement_conversation_in_the_same_tab_does_not_inherit_the_warning() {
+    let (mut app, _) = waiting(0);
+    let chat = connected_chat_with_history(&mut app, true);
+    let pending = app.startup_pending().unwrap().unwrap();
+    let outcome = app.reconnecting_report(&pending);
+    drop(app.finish_startup_with_notice(outcome));
+    assert!(app.notice_stands(NoticeKey::StartupPaneRecovery));
+
+    let CardKind::Chat(session) = &mut app.card_state_mut(chat).unwrap().kind else {
+        unreachable!()
+    };
+    // The provider conversation changed while the tab and terminal ID stayed.
+    session.launch.session_id = Some("a2345678-1234-4234-8234-123456789abc".into());
+    app.cards.insert(
+        chat,
+        CardRuntime::Failed("replacement conversation was refused".into()),
+    );
+    app.reconcile_startup_pane_notice();
+
+    assert!(!app.notice_stands(NoticeKey::StartupPaneRecovery));
+    assert!(app.startup_gate.pane_notice.is_empty());
+}
+
 /// Past its limit the launcher closes the window, so a report at its longest
 /// is cut rather than sent whole.
 #[test]

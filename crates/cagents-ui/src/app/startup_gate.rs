@@ -1,7 +1,7 @@
 //! A launched window checks its saved workspace and reports any panes that
 //! still need attention.
 use super::*;
-use crate::terminal::ipc::StartupState;
+use crate::{agent::Provider, terminal::ipc::StartupState};
 
 /// Every saved pane's own attach is bounded: a native chat's attach gives up
 /// on a reply after 70 s (two 30 s holder startup exchanges plus slack), and a
@@ -54,7 +54,7 @@ pub(super) struct State {
     /// repeats it is not shown twice.
     reported_notice: Option<String>,
     /// Panes named by this window's standing startup warning.
-    pane_notice: HashSet<CardId>,
+    pane_notice: Vec<ReportedPane>,
     /// The last accepted restore state for the daemon, independent of which
     /// panes still need verification in the launch report.
     restoring: Option<RestoreProgress>,
@@ -150,7 +150,7 @@ struct Scan {
     /// Fenced panes, whose saved session is not the one their agent runs,
     /// stay as saved: no wait settles them.
     fenced: Vec<CardId>,
-    reasons: Vec<String>,
+    reasons: Vec<(CardId, String)>,
     views_stalled: Option<&'static str>,
     registry_unavailable: bool,
 }
@@ -169,7 +169,70 @@ enum StartupReport {
 
 struct PaneNotes {
     message: String,
-    panes: HashSet<CardId>,
+    panes: Vec<ReportedPane>,
+}
+
+#[derive(Clone)]
+struct ReportedPane {
+    card: CardId,
+    source: SavedPaneSource,
+    concern: PaneConcern,
+    reason: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PaneConcern {
+    Reconnecting,
+    Refused,
+    DifferentOwner,
+    Unverified,
+}
+
+#[derive(Clone)]
+enum SavedPaneSource {
+    Terminal(TerminalId),
+    Chat {
+        terminal: TerminalId,
+        provider: Provider,
+        conversation: Option<String>,
+    },
+    Other(std::mem::Discriminant<CardKind>),
+}
+
+impl SavedPaneSource {
+    fn of(kind: &CardKind) -> Self {
+        match kind {
+            CardKind::Terminal(session) => Self::Terminal(session.id),
+            CardKind::Chat(session) => Self::Chat {
+                terminal: session.id,
+                provider: session.launch.provider,
+                conversation: session.launch.session_id.clone(),
+            },
+            kind => Self::Other(std::mem::discriminant(kind)),
+        }
+    }
+
+    fn still_names(&self, kind: &CardKind) -> bool {
+        match (self, kind) {
+            (Self::Terminal(terminal), CardKind::Terminal(session)) => *terminal == session.id,
+            (
+                Self::Chat {
+                    terminal,
+                    provider,
+                    conversation,
+                },
+                CardKind::Chat(session),
+            ) => {
+                *terminal == session.id
+                    && *provider == session.launch.provider
+                    && conversation
+                        .as_ref()
+                        .is_none_or(|id| session.launch.session_id.as_ref() == Some(id))
+            }
+            (Self::Other(original), kind) => *original == std::mem::discriminant(kind),
+            _ => false,
+        }
+    }
 }
 
 impl StartupReport {
@@ -182,14 +245,8 @@ impl StartupReport {
 }
 
 impl Scan {
-    fn unresolved_panes(&self) -> HashSet<CardId> {
-        self.panes
-            .iter()
-            .chain(&self.failures)
-            .chain(&self.out_of_step)
-            .chain(&self.fenced)
-            .copied()
-            .collect()
+    fn first_reason(&self) -> Option<&String> {
+        self.reasons.first().map(|(_, reason)| reason)
     }
 }
 
@@ -315,7 +372,7 @@ impl Cagents {
                 &scan.failures,
                 &scan.out_of_step,
                 &scan.fenced,
-                scan.reasons.first(),
+                scan.first_reason(),
             );
             return Err(
                 if scan.views_stalled.is_some() || scan.registry_unavailable {
@@ -324,10 +381,7 @@ impl Cagents {
                         instance::UI_LAUNCH_RECOVERY_INCOMPLETE_PREFIX
                     ))
                 } else {
-                    StartupReport::PaneNotes(PaneNotes {
-                        message: report,
-                        panes: scan.unresolved_panes(),
-                    })
+                    self.reported_startup_panes(report, &scan)
                 },
             );
         }
@@ -344,10 +398,6 @@ impl Cagents {
     }
 
     fn startup_scan(&self) -> Scan {
-        self.scan_startup_panes(|_| true)
-    }
-
-    fn scan_startup_panes(&self, includes: impl Fn(CardId) -> bool) -> Scan {
         // A native window opens independently of the observer/SeedView task.
         // Wait for that actual admission boundary before judging saved chats
         // or declaring a formerly shared workspace recovered.
@@ -374,7 +424,7 @@ impl Cagents {
             .durable
             .cards
             .iter()
-            .filter(|card| card.existence.is_open() && includes(card.id))
+            .filter(|card| card.existence.is_open())
         {
             if self.shared_views.quarantined.contains(&card.id) {
                 fenced.push(card.id);
@@ -388,7 +438,7 @@ impl Cagents {
                     match self.startup_attach_exhausted(card.id) {
                         Some(reason) => {
                             failures.push(card.id);
-                            reasons.push(reason.to_owned());
+                            reasons.push((card.id, reason.to_owned()));
                         }
                         None => panes.push(card.id),
                     }
@@ -405,14 +455,14 @@ impl Cagents {
                                 match self.startup_attach_exhausted(card.id) {
                                     Some(reason) => {
                                         out_of_step.push(card.id);
-                                        reasons.push(reason.to_owned());
+                                        reasons.push((card.id, reason.to_owned()));
                                     }
                                     None => panes.push(card.id),
                                 }
                             }
                             Err(Unready::Failed(reason)) => {
                                 failures.push(card.id);
-                                reasons.push(reason);
+                                reasons.push((card.id, reason));
                             }
                         }
                     }
@@ -422,7 +472,7 @@ impl Cagents {
                     Some(CardRuntime::Loading) if !self.terminal_start_in_flight(card.id) => {
                         if let Some(reason) = self.startup_attach_exhausted(card.id) {
                             failures.push(card.id);
-                            reasons.push(reason.to_owned());
+                            reasons.push((card.id, reason.to_owned()));
                         } else {
                             panes.push(card.id);
                         }
@@ -430,15 +480,15 @@ impl Cagents {
                     Some(CardRuntime::Loading) | None => panes.push(card.id),
                     Some(CardRuntime::Failed(failure)) => {
                         failures.push(card.id);
-                        reasons.push(failure.message().to_owned());
+                        reasons.push((card.id, failure.message().to_owned()));
                     }
                     Some(CardRuntime::Completed) => {
                         failures.push(card.id);
-                        reasons.push("it ended while it was reconnecting".into());
+                        reasons.push((card.id, "it ended while it was reconnecting".into()));
                     }
                     Some(_) => {
                         failures.push(card.id);
-                        reasons.push("its pane no longer holds a terminal".into());
+                        reasons.push((card.id, "its pane no longer holds a terminal".into()));
                     }
                 }
                 continue;
@@ -452,7 +502,7 @@ impl Cagents {
             if self.chat_awaiting_admission(card.id) && (views_pending || !panes.is_empty()) {
                 if let Some(hold) = views_stalled {
                     failures.push(card.id);
-                    reasons.push(hold.to_owned());
+                    reasons.push((card.id, hold.to_owned()));
                 }
                 continue;
             }
@@ -466,17 +516,17 @@ impl Cagents {
                     Ok(false) => panes.push(card.id),
                     Err(reason) => {
                         failures.push(card.id);
-                        reasons.push(reason);
+                        reasons.push((card.id, reason));
                     }
                 },
                 Some(CardRuntime::Loading) | None => panes.push(card.id),
                 Some(CardRuntime::Failed(failure)) => {
                     failures.push(card.id);
-                    reasons.push(failure.message().to_owned());
+                    reasons.push((card.id, failure.message().to_owned()));
                 }
                 Some(_) => {
                     failures.push(card.id);
-                    reasons.push("its pane no longer holds its conversation".into());
+                    reasons.push((card.id, "its pane no longer holds its conversation".into()));
                 }
             }
         }
@@ -1071,10 +1121,34 @@ impl Cagents {
                 return StartupReport::Incomplete(format!("{} {notes}", views_incomplete(hold)));
             }
         }
-        StartupReport::PaneNotes(PaneNotes {
-            message: notes,
-            panes: scan.unresolved_panes(),
+        self.reported_startup_panes(notes, scan)
+    }
+
+    fn reported_startup_panes(&self, message: String, scan: &Scan) -> StartupReport {
+        let panes = [
+            (&scan.panes, PaneConcern::Reconnecting),
+            (&scan.failures, PaneConcern::Refused),
+            (&scan.out_of_step, PaneConcern::DifferentOwner),
+            (&scan.fenced, PaneConcern::Unverified),
+        ]
+        .into_iter()
+        .flat_map(|(cards, concern)| cards.iter().map(move |card| (*card, concern)))
+        .filter_map(|(card, concern)| {
+            let source = SavedPaneSource::of(&self.card_state(card)?.kind);
+            let reason = scan
+                .reasons
+                .iter()
+                .find(|(id, _)| *id == card)
+                .map(|(_, reason)| reason.clone());
+            Some(ReportedPane {
+                card,
+                source,
+                concern,
+                reason,
+            })
         })
+        .collect();
+        StartupReport::PaneNotes(PaneNotes { message, panes })
     }
 
     fn retire_stale_observation(&mut self, pending: Option<&Pending>) {
@@ -1430,14 +1504,23 @@ impl Cagents {
     }
 
     pub(super) fn reconcile_startup_terminal_notice(&mut self, card: CardId) {
-        if self.startup_gate.pane_notice.contains(&card) {
-            self.reconcile_startup_pane_notice();
+        if self
+            .startup_gate
+            .pane_notice
+            .iter()
+            .any(|pane| pane.card == card)
+        {
+            self.reconcile_startup_pane_notice_for(Some(card));
         }
     }
 
     /// Once a pane qualifies or closes, remove it from the window's warning.
     /// The party that launched this window keeps its original verification result.
     pub(super) fn reconcile_startup_pane_notice(&mut self) {
+        self.reconcile_startup_pane_notice_for(None);
+    }
+
+    fn reconcile_startup_pane_notice_for(&mut self, card: Option<CardId>) {
         if self.startup_gate.pane_notice.is_empty() {
             return;
         }
@@ -1446,38 +1529,108 @@ impl Cagents {
             self.startup_gate.pane_notice.clear();
             return;
         }
-        let scan = self.scan_startup_panes(|id| self.startup_gate.pane_notice.contains(&id));
-        if scan.admission {
-            return;
-        }
-        let remaining = scan.unresolved_panes();
-        if remaining == self.startup_gate.pane_notice {
-            return;
-        }
+        let mut remaining = std::mem::take(&mut self.startup_gate.pane_notice);
+        let previous_count = remaining.len();
+        remaining.retain(|pane| {
+            card.is_some_and(|card| card != pane.card) || self.startup_pane_still_unsettled(pane)
+        });
         self.startup_gate.pane_notice = remaining;
-        if self.startup_gate.pane_notice.is_empty() {
-            self.resolve_notice(key);
+        let remaining_count = self.startup_gate.pane_notice.len();
+        if remaining_count == previous_count {
             return;
         }
-        let unsettled = self.startup_incomplete(
-            &scan.failures,
-            &scan.out_of_step,
-            &scan.fenced,
-            scan.reasons.first(),
-        );
-        let message = if scan.panes.is_empty() {
-            unsettled
-        } else {
-            let waiting =
-                self.startup_waiting_sentences(&scan.panes, "still need to reconnect".into());
-            if scan.failures.is_empty() && scan.out_of_step.is_empty() && scan.fenced.is_empty() {
-                waiting
-            } else {
-                format!("{waiting} {unsettled}")
-            }
-        };
         self.resolve_notice(key.clone());
-        self.report_notice(incomplete_notice(&message).with_key(key));
+        if remaining_count != 0 {
+            let message = self.remaining_startup_pane_message();
+            self.report_notice(incomplete_notice(&message).with_key(key));
+        }
+    }
+
+    fn startup_pane_still_unsettled(&self, pane: &ReportedPane) -> bool {
+        let card = pane.card;
+        let Some(saved) = self.card_state(card) else {
+            return false;
+        };
+        if !saved.existence.is_open() || !pane.source.still_names(&saved.kind) {
+            return false;
+        }
+        if self.shared_views.quarantined.contains(&card) {
+            return true;
+        }
+        // The gate inventories the whole workspace to decide when it can answer
+        // the launcher. Once it has answered, only this saved pane can settle
+        // its warning, independently of other panes or views.
+        match &saved.kind {
+            CardKind::Terminal(session) => {
+                if terminal_ended(session) || self.saved_terminal_ready(card) {
+                    return false;
+                }
+                match self.cards.get(&card) {
+                    Some(CardRuntime::Terminal(surface)) => {
+                        !matches!(terminal_surface_ready(session, surface), Ok(true))
+                    }
+                    Some(CardRuntime::Loading) | None => {
+                        self.terminal_start_in_flight(card)
+                            || !self.startup_terminal_is_absent(card, session)
+                    }
+                    _ => true,
+                }
+            }
+            CardKind::Chat(session) => {
+                !session.is_unstarted()
+                    && !self.retained_startup_draft(card)
+                    && (self.chat_awaiting_admission(card)
+                        || self.chat_start_pending(card)
+                        || !matches!(
+                            self.cards.get(&card),
+                            Some(CardRuntime::Chat(runtime))
+                                if matches!(runtime.restored_pane_ready(), Ok(true))
+                        ))
+            }
+            _ => false,
+        }
+    }
+
+    fn remaining_startup_pane_message(&self) -> String {
+        let remaining = &self.startup_gate.pane_notice;
+        let mut sentences = Vec::new();
+        let (held, attempting): (Vec<_>, Vec<_>) = remaining
+            .iter()
+            .partition(|pane| self.startup_pane_held(pane.card));
+        let held = held.into_iter().map(|pane| pane.card).collect::<Vec<_>>();
+        sentences.extend(self.startup_held_sentences(&held));
+        for (concern, description) in [
+            (PaneConcern::Reconnecting, "have yet to reconnect"),
+            (PaneConcern::Refused, "could not reconnect"),
+            (
+                PaneConcern::DifferentOwner,
+                "await confirmation from the shared workspace",
+            ),
+            (PaneConcern::Unverified, "still need verification"),
+        ] {
+            let cards = attempting
+                .iter()
+                .filter(|pane| pane.concern == concern)
+                .map(|pane| pane.card)
+                .collect::<Vec<_>>();
+            if !cards.is_empty() {
+                let description = match (concern, cards.len()) {
+                    (PaneConcern::Reconnecting, 1) => "has yet to reconnect",
+                    (PaneConcern::DifferentOwner, 1) => {
+                        "awaits confirmation from the shared workspace"
+                    }
+                    (PaneConcern::Unverified, 1) => "still needs verification",
+                    _ => description,
+                };
+                sentences.push(format!(
+                    "{} {description}: {}.",
+                    saved_panes(cards.len()),
+                    self.startup_pane_names(&cards),
+                ));
+            }
+        }
+        let detail = startup_details(remaining.iter().find_map(|pane| pane.reason.as_ref()));
+        format!("{}{detail}", sentences.join(" "))
     }
 
     /// `result` answers the launcher; `notice` is what this window shows.
