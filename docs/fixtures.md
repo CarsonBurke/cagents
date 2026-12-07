@@ -1045,6 +1045,19 @@ theme in `THEMES` (default `light dark`) relaunches the app on fresh figures
 and captures the draft, the composer's picker opened with the account
 shortcut, and the switcher.
 
+### Usage history behind the cached figures
+
+[`tests/fixtures/account-history.py`](../tests/fixtures/account-history.py)
+gives every account in an instance's usage cache ten days of invented
+history that ends at the figure the cache holds now: bursty use through
+working hours, idle nights and weekends, resets where each window's reset
+falls, and unobserved nights and evenings. Once the app has read the
+accounts, run it on the build host with the instance's cache directory,
+such as `"$tool/tests/fixtures/account-history.py"
+"$XDG_CACHE_HOME/cagents-development"` through `native-evidence env`; pass
+`--days` for a shorter history. It refuses a directory outside a fixture
+root.
+
 ## Usage reset evidence
 
 `tests/fixtures/usage-reset-scene.sh` prepares invented Claude and Codex
