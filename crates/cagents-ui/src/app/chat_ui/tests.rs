@@ -3707,7 +3707,7 @@ fn a_deferred_hold_seeks_the_readers_place_if_the_live_window_moved_past_it() {
     publish_live_history(&mut app, target, &handle);
     drop(app.chat_send(target, Command::RefreshPermissions, false));
     scroll_off_live_end(&mut app, target);
-    assert!(chat_runtime(&app, card).deferred_hold.is_some());
+    assert!(chat_runtime(&app, card).deferred_hold);
 
     // The acknowledgment refreshes the runtime from the client handle
     // before the replacement window has drawn.
@@ -3722,7 +3722,7 @@ fn a_deferred_hold_seeks_the_readers_place_if_the_live_window_moved_past_it() {
     let runtime = chat_runtime(&app, card);
     assert_eq!(runtime.snapshot.history.before, 329);
     assert!(runtime.commands.is_idle());
-    assert_eq!(runtime.deferred_hold, Some(200));
+    assert!(runtime.deferred_hold);
 
     // An observation from the old window still cannot complete the hold.
     runtime.observed_scroll.borrow_mut().insert(
@@ -3749,7 +3749,60 @@ fn a_deferred_hold_seeks_the_readers_place_if_the_live_window_moved_past_it() {
     assert_eq!(runtime.sought, Some(index));
     assert!(runtime.commands.repeats(&Command::Seek { index }));
     assert_eq!(runtime.scroll_memory.landing(), Some(index));
-    assert!(runtime.deferred_hold.is_none());
+    assert!(!runtime.deferred_hold);
+}
+
+#[test]
+fn a_wheel_during_transcript_replacement_requires_its_current_layout() {
+    for provisional in [false, true] {
+        let (mut app, card, target, handle) = history_app();
+        publish_live_history(&mut app, target, &handle);
+        drop(app.chat_send(target, Command::RefreshPermissions, false));
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.history.before = 329;
+            snapshot.items = (129..257)
+                .map(|index| presentation_text(&format!("step-{index}"), "Streaming"))
+                .collect();
+        });
+        let scroll =
+            live_history_scroll(22_500.0).with_history_start((!provisional).then_some(200));
+        if !provisional {
+            // The old tagged gesture is delivered after the command receipt.
+            settle(&mut app, card, Ok(()));
+        }
+        chat_runtime(&app, card)
+            .observed_scroll
+            .borrow_mut()
+            .insert(None, scroll);
+        drop(app.handle_chat_ui(Action::Scrolled(
+            target,
+            None,
+            scroll,
+            Some(view::Page::Earlier),
+        )));
+        if provisional {
+            // A wheel during cold restore has no proven window at all.
+            settle(&mut app, card, Ok(()));
+        }
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.deferred_hold);
+        assert!(runtime.commands.is_idle());
+        let current = view::Scroll::new(22_500.0, 35_000.0, 400.0)
+            .with_unloaded(view::Unloaded {
+                before: 31_000.0,
+                after: 0.0,
+            })
+            .with_history_start(Some(329));
+        let Some(view::Sought::Cached { index, .. }) = runtime.history_index(current) else {
+            panic!("replacement layout must put the reader in earlier history");
+        };
+        runtime.observed_scroll.borrow_mut().insert(None, current);
+        drop(app.handle_chat_ui(Action::HistoryViewportChanged(target)));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.repeats(&Command::Seek { index }));
+        assert_eq!(runtime.scroll_memory.landing(), Some(index));
+        assert!(!runtime.deferred_hold);
+    }
 }
 
 #[test]
@@ -3789,10 +3842,7 @@ fn a_deferred_hold_is_dropped_when_the_reader_returns_or_changes_panes() {
             false,
         ));
         scroll_off_live_end(&mut app, target);
-        assert!(
-            chat_runtime(&app, card).deferred_hold.is_some(),
-            "{movement}"
-        );
+        assert!(chat_runtime(&app, card).deferred_hold, "{movement}");
 
         match movement {
             "wheel" => scrolled(
@@ -3815,7 +3865,7 @@ fn a_deferred_hold_is_dropped_when_the_reader_returns_or_changes_panes() {
                 drop(app.handle_chat_ui(Action::SelectSubagent(target, Some("child".into()))));
                 let runtime = chat_runtime(&app, card);
                 assert_eq!(runtime.selected_subagent.as_deref(), Some("child"));
-                assert!(runtime.deferred_hold.is_none());
+                assert!(!runtime.deferred_hold);
                 drop(app.handle_chat_ui(Action::SelectSubagent(target, None)));
             }
             _ => unreachable!(),
@@ -3824,13 +3874,13 @@ fn a_deferred_hold_is_dropped_when_the_reader_returns_or_changes_panes() {
         // A wheel, Latest, or a subagent selection cancels the stored
         // intent at once. Passive geometry is checked at dispatch.
         assert_eq!(
-            chat_runtime(&app, card).deferred_hold.is_some(),
+            chat_runtime(&app, card).deferred_hold,
             movement == "layout",
             "{movement}"
         );
         settle(&mut app, card, Ok(()));
         let runtime = chat_runtime(&app, card);
-        assert!(runtime.deferred_hold.is_none(), "{movement}");
+        assert!(!runtime.deferred_hold, "{movement}");
         assert!(runtime.commands.is_idle(), "{movement}");
         assert!(!runtime.window_held, "{movement}");
     }
@@ -3848,7 +3898,7 @@ fn a_deferred_hold_waits_for_the_pane_to_show_its_window_again() {
 
     settle(&mut app, card, Ok(()));
     let runtime = app.chat_runtime_mut(target).unwrap();
-    assert!(runtime.deferred_hold.is_some());
+    assert!(runtime.deferred_hold);
     assert!(runtime.commands.is_idle());
     runtime.show(true);
     publish_live_history(&mut app, target, &handle);
@@ -3856,7 +3906,7 @@ fn a_deferred_hold_waits_for_the_pane_to_show_its_window_again() {
 
     let runtime = chat_runtime(&app, card);
     assert!(runtime.commands.repeats(&Command::Seek { index: 327 }));
-    assert!(runtime.deferred_hold.is_none());
+    assert!(!runtime.deferred_hold);
 }
 
 #[test]
@@ -3879,7 +3929,7 @@ fn a_hidden_pane_still_receiving_its_transcript_can_hold_it() {
     let runtime = chat_runtime(&app, card);
     assert!(!runtime.is_visible());
     assert!(runtime.commands.repeats(&Command::Seek { index: 327 }));
-    assert!(runtime.deferred_hold.is_none());
+    assert!(!runtime.deferred_hold);
 }
 
 #[test]
@@ -3888,7 +3938,7 @@ fn a_disconnection_cancels_a_deferred_hold() {
     publish_live_history(&mut app, target, &handle);
     drop(app.chat_send(target, Command::RefreshPermissions, false));
     scroll_off_live_end(&mut app, target);
-    assert!(chat_runtime(&app, card).deferred_hold.is_some());
+    assert!(chat_runtime(&app, card).deferred_hold);
 
     handle.disconnect_for_test();
     drop(app.handle_chat_ui(Action::Wake(
@@ -3898,7 +3948,7 @@ fn a_disconnection_cancels_a_deferred_hold() {
 
     let runtime = chat_runtime(&app, card);
     assert!(runtime.disconnected);
-    assert!(runtime.deferred_hold.is_none());
+    assert!(!runtime.deferred_hold);
 }
 
 #[test]
@@ -3916,7 +3966,7 @@ fn a_deferred_hold_runs_before_an_earlier_edge_fetch() {
         Some(view::Page::Earlier),
     );
     let runtime = chat_runtime(&app, card);
-    assert!(runtime.deferred_hold.is_some());
+    assert!(runtime.deferred_hold);
     assert_eq!(runtime.deferred_page, Some(HistoryNavigation::EarlierEdge));
 
     settle(&mut app, card, Ok(()));
@@ -3944,7 +3994,7 @@ fn a_hidden_panes_deferred_hold_does_not_starve_its_requested_page() {
         Some(view::Page::Earlier),
     );
     let runtime = app.chat_runtime_mut(target).unwrap();
-    assert!(runtime.deferred_hold.is_some());
+    assert!(runtime.deferred_hold);
     assert_eq!(runtime.deferred_page, Some(HistoryNavigation::EarlierEdge));
     runtime.show(false);
     assert!(runtime.followups.is_empty());
@@ -3955,7 +4005,7 @@ fn a_hidden_panes_deferred_hold_does_not_starve_its_requested_page() {
     assert!(runtime.commands.repeats(&Command::LoadEarlier));
     assert_eq!(runtime.deferred_page, None);
     assert!(
-        runtime.deferred_hold.is_none(),
+        !runtime.deferred_hold,
         "paging supersedes the deferred hold"
     );
 }
@@ -3978,7 +4028,7 @@ fn a_seek_supersedes_a_deferred_hold() {
         live_history_scroll(0.0),
         Some(view::Page::Earlier),
     );
-    assert!(chat_runtime(&app, card).deferred_hold.is_none());
+    assert!(!chat_runtime(&app, card).deferred_hold);
 
     settle(&mut app, card, Ok(()));
     assert!(
@@ -7159,8 +7209,12 @@ fn failed_app() -> (Cagents, CardId) {
     (app, card)
 }
 
-/// The reader's scroll at `target`, as the view reports it.
+/// The reader's scroll at `target` after the current window's layout settles.
 fn scrolled(app: &mut Cagents, target: Target, scroll: view::Scroll, page: Option<view::Page>) {
+    let history_start = app
+        .chat_runtime(target)
+        .map(|runtime| runtime.snapshot.history.before);
+    let scroll = scroll.with_history_start(history_start);
     drop(app.handle_chat_ui(Action::Scrolled(target, None, scroll, page)));
 }
 
