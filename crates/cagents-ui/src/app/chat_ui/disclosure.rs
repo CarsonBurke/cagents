@@ -194,7 +194,7 @@ impl Trailing {
     pub(super) fn view(self) -> (Element<'static, Message>, Option<Element<'static, Message>>) {
         let caption = |text: String| {
             design::caption(text)
-                .class(cosmic::theme::Text::Custom(design::muted_text))
+                .class(cosmic::theme::Text::Custom(design::timeline_text))
                 .wrapping(iced::widget::text::Wrapping::None)
         };
         let mut cells: Vec<Element<'static, Message>> = Vec::new();
@@ -209,7 +209,7 @@ impl Trailing {
             cells.push(
                 crate::ui_controls::FadeText::caption(detail)
                     .limit(STATUS_CHARS)
-                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .class(cosmic::theme::Text::Custom(design::timeline_text))
                     .into(),
             );
         }
@@ -257,7 +257,7 @@ impl Headline {
     fn view(self) -> Element<'static, Message> {
         let line = |text: String| {
             crate::ui_controls::FadeText::transcript(text)
-                .class(cosmic::theme::Text::Custom(design::muted_text))
+                .class(cosmic::theme::Text::Custom(design::timeline_text))
         };
         match self {
             // The fade is in the glyphs themselves, so it is right on the
@@ -470,7 +470,7 @@ pub(super) fn row_named(
                 })
                 .class(crate::ui_controls::control_style(false, None))
                 .width(Length::Fill)
-                .padding([step::GAP_XS as u16, step::GAP_S as u16])
+                .padding([step::GAP_XS as u16, step::TIMELINE_EDGE as u16])
                 .on_press(action(toggle)),
         );
         match owner {
@@ -480,7 +480,7 @@ pub(super) fn row_named(
     } else {
         widget::container(line)
             .width(Length::Fill)
-            .padding([step::GAP_XS as u16, step::GAP_S as u16])
+            .padding([step::GAP_XS as u16, step::TIMELINE_EDGE as u16])
             .into()
     }
 }
