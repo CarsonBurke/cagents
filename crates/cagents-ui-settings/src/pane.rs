@@ -1850,24 +1850,36 @@ fn keyboard_groups<'a>(
         preview
     };
     let warnings = shortcut_conflicts::warnings(&parsed, pressed_key, preview, active_layout);
-    // Filtering by a key opens a capture, and the key it catches goes to the
-    // search field, which shows and clears it, so that control is a command.
-    // The conflicts filter is a toggle: pressed again, it returns to every
-    // shortcut.
+    // These two lead the table with no label of their own, and the keyboard
+    // glyph alone already means "Record shortcut" on every row beneath, so
+    // each keeps its words beside its glyph. The conflicts filter names the
+    // view it switches to, as a toggle; it keeps the room of both names so
+    // the row does not shift when it is pressed.
     let conflicts_action = if conflicts_only {
         Action::SelectSettingsCategory(SettingsCategory::Keyboard)
     } else {
         Action::SelectConflictLayout(ConflictLayout::Active)
     };
-    let filter_controls = ui_controls::toolbar_actions(vec![
-        ui_controls::icon_button(Icon::Keyboard, "Filter by pressed key")
+    let filter_controls = widget::row::with_children(vec![
+        ui_controls::button::quiet("Filter by pressed key")
+            .icon(Icon::Keyboard.handle())
             .on_press(Action::FilterByKey)
             .into(),
-        ui_controls::icon_button(Icon::Filter, "Show only conflicts")
-            .selected(conflicts_only)
+        ui_controls::button::quiet("Show only conflicts")
+            .instead("Show all shortcuts", conflicts_only)
+            .icon(
+                if conflicts_only {
+                    Icon::List
+                } else {
+                    Icon::Filter
+                }
+                .handle(),
+            )
             .on_press(conflicts_action)
             .into(),
-    ]);
+    ])
+    .spacing(space::XS)
+    .into();
     let mut controls =
         vec![setting_field("Filter shortcuts", "", filter_controls).label_in_control()];
     // The main page and the pressed-key filter always check the active layout
@@ -2702,11 +2714,10 @@ mod keyboard_table_tests {
             .unwrap_or_else(|| panic!("no control named {name:?} in {controls:#?}"))
     }
 
-    /// The filters are icon controls named for what they do, and the
-    /// conflicts filter stays in the conflicts view, where pressing it again
-    /// returns to every shortcut.
+    /// The filters are kit buttons named for what they do, and in the
+    /// conflicts view the same control returns to every shortcut.
     #[test]
-    fn shortcut_filters_are_named_icon_controls() {
+    fn shortcut_filters_name_what_they_do() {
         for query in ["", "conflicts"] {
             let controls = announced(
                 SettingsCategory::Keyboard,
