@@ -1415,10 +1415,10 @@ impl Cagents {
             // holds its tombstone, and the view does not bring it back.
             tracing::warn!(?scope, %operation, %error, %card, "the registry kept a pane closed here");
             let title = self.closed_pane_notice_title(card, scope);
-            if let Some(close) = close_retry {
-                if self.worktree_close_retry_revision(&close).is_some() {
-                    self.report_worktree_close_retry(card, close, title.as_deref(), error);
-                }
+            if let Some(close) = close_retry
+                && self.worktree_close_retry_revision(&close).is_some()
+            {
+                self.report_worktree_close_retry(card, close, title.as_deref(), error);
             } else {
                 let notice = pane_closed_here_kept_elsewhere(title.as_deref());
                 self.notices.record(TransientNotice::warning(notice));
