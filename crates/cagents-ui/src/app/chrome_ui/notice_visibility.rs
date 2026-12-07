@@ -8,13 +8,15 @@ use cosmic::iced::advanced::{
 use cosmic::iced::{Event, Length, Rectangle, Size, Vector, mouse, window};
 use cosmic::{Element, Renderer, Theme};
 
-pub(super) fn observe(body: Element<'_, Message>, id: u64) -> Element<'_, Message> {
-    Element::new(NoticeVisibility { body, id })
+pub(super) fn observe(body: Element<'_, Message>, id: u64, enabled: bool) -> Element<'_, Message> {
+    // Preserve the child's widget tree and text selection across acknowledgment and focus changes.
+    Element::new(NoticeVisibility { body, id, enabled })
 }
 
 struct NoticeVisibility<'a> {
     body: Element<'a, Message>,
     id: u64,
+    enabled: bool,
 }
 
 #[derive(Default)]
@@ -67,7 +69,8 @@ impl Widget<Message, Theme, Renderer> for NoticeVisibility<'_> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        if matches!(event, Event::Window(window::Event::RedrawRequested(_)))
+        if self.enabled
+            && matches!(event, Event::Window(window::Event::RedrawRequested(_)))
             && layout.bounds().is_within(viewport)
         {
             let Reported(reported) = tree.state.downcast_mut::<Reported>();
@@ -214,6 +217,103 @@ mod tests {
                 self.notices.push((text.to_owned(), bounds));
             }
         }
+    }
+
+    #[test]
+    fn acknowledging_a_notice_preserves_the_selected_text() {
+        use cosmic::iced::advanced::clipboard;
+        use cosmic::iced::keyboard;
+
+        #[derive(Default)]
+        struct CopiedText(Vec<String>);
+
+        impl Clipboard for CopiedText {
+            fn read_text(&self, _: clipboard::Kind, reply: Box<dyn FnOnce(Option<String>) + Send>) {
+                reply(None);
+            }
+
+            fn write(&mut self, kind: clipboard::Kind, text: String) {
+                if matches!(kind, clipboard::Kind::Standard) {
+                    self.0.push(text);
+                }
+            }
+        }
+
+        fn command(letter: &str) -> Event {
+            let key = keyboard::Key::Character(letter.into());
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key,
+                physical_key: keyboard::key::Physical::Unidentified(
+                    keyboard::key::NativeCode::Unidentified,
+                ),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::COMMAND,
+                text: None,
+                repeat: false,
+            })
+        }
+
+        const TEXT: &str = "Changes from the merged worktree";
+        let mut app = context_inspector_test_app(false);
+        app.refresh_ui.focused = true;
+        app.chrome_ui.popup = Some(super::super::Popup::Notices);
+        let worktree = WorktreeId::new();
+        app.report_notice(TransientNotice {
+            merged_worktree_fingerprint: Some("merged-changes".into()),
+            ..TransientNotice::warning(TEXT).with_key(NoticeKey::MergedWorktree(worktree))
+        });
+        let notice = app.notices.recent().next().unwrap().id;
+
+        let size = Size::new(550.0, 480.0);
+        let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut ui = UserInterface::build(app.notices_list(), size, Cache::new(), &mut renderer);
+        let mut geometry = Geometry::default();
+        ui.operate(&renderer, &mut geometry);
+        let cursor = mouse::Cursor::Available(geometry.notices[0].1.center());
+        let mut copied = CopiedText::default();
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            &[
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                command("a"),
+                command("c"),
+                Event::Window(window::Event::RedrawRequested(std::time::Instant::now())),
+            ],
+            cursor,
+            &mut renderer,
+            &mut copied,
+            &mut messages,
+        );
+        assert_eq!(copied.0, [TEXT]);
+        let cache = ui.into_cache();
+        let visible = messages
+            .into_iter()
+            .find_map(|message| match message {
+                Message::ChromeUi(action @ Action::MergedWorktreeNoticeVisible(id))
+                    if id == notice =>
+                {
+                    Some(action)
+                }
+                _ => None,
+            })
+            .expect("the visible notice reports its acknowledgment");
+        let _ = app.update_chrome(visible);
+        assert_eq!(
+            app.project_ui.acknowledged_merged_worktree_notices[&worktree],
+            "merged-changes"
+        );
+
+        let mut ui = UserInterface::build(app.notices_list(), size, cache, &mut renderer);
+        let _ = ui.update(
+            &[command("c")],
+            cursor,
+            &mut renderer,
+            &mut copied,
+            &mut Vec::new(),
+        );
+        assert_eq!(copied.0, [TEXT, TEXT]);
     }
 
     #[test]
