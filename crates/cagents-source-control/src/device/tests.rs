@@ -619,7 +619,23 @@ fn a_device_answers_a_pull_request_reviews_git() {
     assert!(git_output(&checkout, &["for-each-ref", "refs/cagents/"]).is_empty());
 
     // A fetch from anything but one of the checkout's remotes, or of a
-    // repository its remotes don't name, is refused without running.
+    // repository its remotes don't name, is refused without running, even
+    // when a repository of that name sits in the checkout, where Git would
+    // take a bare name as a path.
+    git_output(
+        &checkout,
+        &[
+            "clone",
+            "-q",
+            "--template=",
+            upstream.to_str().unwrap(),
+            "upstream",
+        ],
+    );
+    git_output(
+        &checkout.join("upstream"),
+        &["update-ref", "refs/pull/7/head", "origin/feature"],
+    );
     for remote in ["--upload-pack=touch owned", "../upstream", "upstream"] {
         let refused = ask(ReviewOperation::FetchRange {
             remote: remote.into(),
@@ -627,7 +643,10 @@ fn a_device_answers_a_pull_request_reviews_git() {
             base_branch: ValidatedBranchName::parse("main").unwrap(),
             head: head.clone(),
         });
-        assert!(refused.is_err(), "{remote}: {refused:?}");
+        assert!(
+            matches!(&refused, Err(ReviewFailure::Refused(_))),
+            "{remote}: {refused:?}"
+        );
     }
     let elsewhere = ask(ReviewOperation::Context(
         cagents::github_identity::PullRequestKey::new(
@@ -637,7 +656,7 @@ fn a_device_answers_a_pull_request_reviews_git() {
         .unwrap(),
     ));
     assert!(
-        matches!(&elsewhere, Err(ReviewFailure::Refused(message)) if message.contains("no remote of")),
+        matches!(&elsewhere, Err(ReviewFailure::Refused(message)) if message.contains("none of the remotes of")),
         "{elsewhere:?}"
     );
     assert!(!root.join("checkout/owned").exists());

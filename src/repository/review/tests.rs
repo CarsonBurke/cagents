@@ -7,14 +7,29 @@ use std::sync::Mutex;
 const HOST: &str = "review-operation-test.invalid";
 
 /// Records every command the services build. The checkout's remotes read as
-/// one `origin` on [`HOST`]; anything else fails as cancelled, which leaves
-/// no GitHub backoff to stop the next command being built.
+/// one `origin`, on [`HOST`] unless `remote` says otherwise; gh answers what
+/// `gh` gives an answer for, and anything else fails as cancelled, which
+/// leaves no GitHub backoff to stop the next command being built.
 #[derive(Default)]
-struct Recorder(Mutex<Vec<CommandSpec>>);
+struct Recorder {
+    commands: Mutex<Vec<CommandSpec>>,
+    remote: Option<&'static str>,
+    gh: Option<fn(&[String]) -> Option<String>>,
+}
 
 impl Recorder {
     fn commands(&self) -> Vec<CommandSpec> {
-        std::mem::take(&mut self.0.lock().unwrap())
+        std::mem::take(&mut self.commands.lock().unwrap())
+    }
+}
+
+fn succeeded(stdout: String) -> ProcessOutput {
+    ProcessOutput {
+        exit_code: Some(0),
+        signal: None,
+        success: true,
+        stdout: stdout.into_bytes(),
+        stderr: Vec::new(),
     }
 }
 
@@ -24,20 +39,22 @@ impl ProcessExecutor for Recorder {
         spec: &CommandSpec,
         _: &CancellationToken,
     ) -> Result<ProcessOutput, ProcessFailure> {
-        self.0.lock().unwrap().push(spec.clone());
+        self.commands.lock().unwrap().push(spec.clone());
         if spec
             .arguments
             .iter()
             .any(|argument| argument == "--get-regexp")
         {
-            return Ok(ProcessOutput {
-                exit_code: Some(0),
-                signal: None,
-                success: true,
-                stdout: format!("remote.origin.url\nhttps://{HOST}/octo-org/demo.git\0")
-                    .into_bytes(),
-                stderr: Vec::new(),
-            });
+            let url = self.remote.map_or_else(
+                || format!("https://{HOST}/octo-org/demo.git"),
+                str::to_owned,
+            );
+            return Ok(succeeded(format!("remote.origin.url\n{url}\0")));
+        }
+        if spec.program == Path::new("gh")
+            && let Some(answer) = self.gh.and_then(|gh| gh(&arguments(spec)))
+        {
+            return Ok(succeeded(answer));
         }
         Err(crate::process::process_failure(
             spec,
@@ -72,9 +89,18 @@ fn arguments(spec: &CommandSpec) -> Vec<String> {
 
 /// Answers `operation` in a checkout at `/srv/demo` with recorded services.
 fn answer(operation: ReviewOperation) -> (Result<ReviewAnswer, ReviewFailure>, Vec<CommandSpec>) {
-    let recorder = Arc::new(Recorder::default());
+    answer_with(Recorder::default(), "/srv/demo", operation)
+}
+
+/// Answers `operation` in the checkout at `worktree` with `recorder`.
+fn answer_with(
+    recorder: Recorder,
+    worktree: &str,
+    operation: ReviewOperation,
+) -> (Result<ReviewAnswer, ReviewFailure>, Vec<CommandSpec>) {
+    let recorder = Arc::new(recorder);
     let git = RepositoryService::new("git", recorder.clone());
-    let result = operation.answer(&git, Path::new("/srv/demo"), &CancellationToken::new());
+    let result = operation.answer(&git, Path::new(worktree), &CancellationToken::new());
     (result, recorder.commands())
 }
 
@@ -131,7 +157,7 @@ fn each_operation_runs_the_services_own_commands() {
         },
         ReviewOperation::AddThread {
             repository: repository(),
-            request: thread,
+            request: thread.clone(),
         },
         ReviewOperation::UpdateComment {
             repository: repository(),
@@ -158,6 +184,56 @@ fn each_operation_runs_the_services_own_commands() {
             pull_request_id: "PR_1".into(),
             paths: vec!["src/lib.rs".into(), "-rf".into()],
             viewed: true,
+        },
+        ReviewOperation::SetFileViewed {
+            repository: repository(),
+            pull_request_id: "PR_1".into(),
+            path: "-rf".into(),
+            viewed: false,
+        },
+        ReviewOperation::ListPullRequests(ListPullRequestsRequest {
+            repository: repository(),
+            state: crate::github::PullRequestStateFilter::Open,
+            limit: crate::github::SIDEBAR_PULL_REQUEST_LIMIT,
+        }),
+        ReviewOperation::Files(key(7)),
+        ReviewOperation::MergeBase {
+            key: key(7),
+            base: oid('a').to_string(),
+            head: oid('b').to_string(),
+        },
+        ReviewOperation::AddSingleThread {
+            key: key(7),
+            commit: oid('a').to_string(),
+            request: thread.clone(),
+        },
+        ReviewOperation::Reply {
+            repository: repository(),
+            request: ReplyToThreadRequest {
+                thread_id: "T_1".into(),
+                review_id: None,
+                body: HOSTILE.into(),
+            },
+        },
+        ReviewOperation::DeleteComment {
+            repository: repository(),
+            comment_id: "C_1".into(),
+        },
+        ReviewOperation::Discard {
+            repository: repository(),
+            review_id: "PRR_1".into(),
+        },
+        ReviewOperation::PullRequestPage {
+            repository: repository(),
+            cursor: Some(HOSTILE.into()),
+        },
+        ReviewOperation::ReviewRequestPage {
+            repository: repository(),
+            cursor: Some(HOSTILE.into()),
+        },
+        ReviewOperation::ReviewRequestHistoryPage {
+            key: key(7),
+            before: Some(HOSTILE.into()),
         },
     ];
     for operation in operations {
@@ -292,14 +368,175 @@ fn values_a_review_never_sends_are_refused() {
         let Err(ReviewFailure::Refused(message)) = &result else {
             panic!("{operation:?}: {result:?}");
         };
-        assert!(message.contains("no remote of"), "{message}");
+        assert!(message.contains("none of the remotes of"), "{message}");
+        // Only gh's own reading of the checkout may run, for a remote that
+        // names the repository on another host, as an ssh alias does.
         assert!(
             commands
                 .iter()
-                .all(|command| command.program == Path::new("git")),
+                .all(|command| command.program == Path::new("git")
+                    || arguments(command)[..2] == ["repo", "view"]),
             "{commands:?}"
         );
     }
+    // A bare name Git would take as a path inside the checkout is refused
+    // unless the checkout configures that remote.
+    let (result, commands) = answer(fetch("upstream", 7));
+    assert!(
+        matches!(&result, Err(ReviewFailure::Refused(message)) if message.contains("isn't one of the checkout's remotes")),
+        "{result:?}"
+    );
+    assert!(
+        commands.iter().all(|command| arguments(command)
+            .iter()
+            .all(|argument| argument != "fetch")),
+        "{commands:?}"
+    );
+    // A list longer than the application asks for, or a batch larger than one, is refused.
+    for operation in [
+        ReviewOperation::ListPullRequests(ListPullRequestsRequest {
+            repository: repository(),
+            state: crate::github::PullRequestStateFilter::Open,
+            limit: crate::github::SIDEBAR_PULL_REQUEST_LIMIT + 1,
+        }),
+        ReviewOperation::SetFilesViewed {
+            repository: repository(),
+            pull_request_id: "PR_1".into(),
+            paths: (0..=crate::github::VIEWED_BATCH_SIZE)
+                .map(|index| format!("src/{index}.rs"))
+                .collect(),
+            viewed: true,
+        },
+    ] {
+        let (result, commands) = answer(operation.clone());
+        assert!(
+            matches!(&result, Err(ReviewFailure::Refused(_))),
+            "{operation:?}: {result:?}"
+        );
+        assert!(commands.is_empty(), "{operation:?} ran {commands:?}");
+    }
+}
+
+/// A read that pages follows GitHub's cursor with the same command against
+/// the same repository, the cursor carried as a value; a batch too large
+/// for an argument goes to gh's standard input, not its arguments.
+#[test]
+fn follow_up_commands_stay_on_the_checkouts_repository() {
+    fn pages(arguments: &[String]) -> Option<String> {
+        let query = arguments
+            .iter()
+            .find(|argument| argument.starts_with("query="))?;
+        if !query.contains("files(first:100") {
+            return None;
+        }
+        let next = !arguments
+            .iter()
+            .any(|argument| argument.starts_with("cursor="));
+        Some(
+            serde_json::json!({"data": {"repository": {"pullRequest": {"files": {
+                "nodes": [{
+                    "path": if next { "a.rs" } else { "b.rs" },
+                    "additions": 1,
+                    "deletions": 0,
+                    "changeType": "MODIFIED",
+                    "viewerViewedState": "UNVIEWED",
+                }],
+                "pageInfo": {"hasNextPage": next, "endCursor": HOSTILE},
+            }}}}})
+            .to_string(),
+        )
+    }
+    let recorder = Recorder {
+        gh: Some(pages),
+        ..Recorder::default()
+    };
+    let (result, commands) = answer_with(recorder, "/srv/demo", ReviewOperation::Files(key(7)));
+    let Ok(ReviewAnswer::Files(files)) = result else {
+        panic!("{result:?}");
+    };
+    assert_eq!(files.files.len(), 2);
+    let reads: Vec<_> = commands
+        .iter()
+        .filter(|command| command.program == Path::new("gh"))
+        .map(arguments)
+        .collect();
+    assert_eq!(reads.len(), 2, "{reads:?}");
+    for read in &reads {
+        let host = read.iter().position(|argument| argument == "--hostname");
+        assert_eq!(host.map(|index| read[index + 1].as_str()), Some(HOST));
+        assert!(read.iter().all(|argument| argument != HOSTILE), "{read:?}");
+    }
+    assert!(reads[1].contains(&format!("cursor={HOSTILE}")), "{reads:?}");
+
+    let deep = format!("{}file.rs", "directory/".repeat(150));
+    let (_, commands) = answer(ReviewOperation::SetFilesViewed {
+        repository: repository(),
+        pull_request_id: "PR_1".into(),
+        paths: (0..crate::github::VIEWED_BATCH_SIZE)
+            .map(|index| format!("{deep}{index}"))
+            .collect(),
+        viewed: true,
+    });
+    let batch = commands
+        .iter()
+        .find(|command| command.program == Path::new("gh"))
+        .expect("the batch is sent");
+    let batch_arguments = arguments(batch);
+    assert!(batch_arguments.ends_with(&["--input".into(), "-".into()]));
+    assert!(
+        batch_arguments
+            .iter()
+            .all(|argument| !argument.contains(&deep))
+    );
+    assert!(String::from_utf8_lossy(batch.stdin.as_deref().unwrap_or_default()).contains(&deep));
+}
+
+/// A checkout whose remote reaches GitHub through an ssh host alias names
+/// its alias, not GitHub's host, so gh's own reading of the checkout, as the
+/// project's key was read, decides whether it is the repository asked about.
+#[test]
+fn a_remote_through_an_ssh_alias_names_its_repository() {
+    fn resolve(arguments: &[String]) -> Option<String> {
+        (arguments[..2] == ["repo", "view"]).then(|| {
+            format!(r#"{{"nameWithOwner":"octo-org/demo","url":"https://{HOST}/octo-org/demo"}}"#)
+        })
+    }
+    let aliased = || Recorder {
+        remote: Some("git@github-work:octo-org/demo.git"),
+        gh: Some(resolve),
+        ..Recorder::default()
+    };
+    let worktree = "/srv/aliased";
+    let (result, commands) = answer_with(aliased(), worktree, ReviewOperation::Context(key(7)));
+    assert!(
+        !matches!(result, Err(ReviewFailure::Refused(_))),
+        "{result:?}"
+    );
+    let views = |commands: &[CommandSpec]| {
+        commands
+            .iter()
+            .filter(|command| arguments(command).starts_with(&["repo".into(), "view".into()]))
+            .count()
+    };
+    assert_eq!(views(&commands), 1, "{commands:?}");
+    // gh's answer is kept for the checkout's remotes.
+    let (_, commands) = answer_with(aliased(), worktree, ReviewOperation::Context(key(7)));
+    assert_eq!(views(&commands), 0, "{commands:?}");
+    // It names this repository only, not another on the same host.
+    let mut fork = repository();
+    fork.owner = "someone-else".into();
+    let (result, _) = answer_with(
+        aliased(),
+        worktree,
+        ReviewOperation::Context(PullRequestKey {
+            repository: fork,
+            number: 7,
+        }),
+    );
+    assert!(
+        matches!(result, Err(ReviewFailure::Refused(_))),
+        "{result:?}"
+    );
 }
 
 /// Only the review's typed requests cross to a device: a command line

@@ -8,8 +8,12 @@
 //! as a [`ReviewOperation`] and answered by the device's daemon with those
 //! same services, which build every command themselves. The window sends
 //! only values (a pull request number, a node id, a path, a comment's body),
-//! which the daemon checks before using, and only for a GitHub repository the
-//! checkout's own remotes name.
+//! which the daemon checks before using. An operation must name the GitHub
+//! repository the checkout's own remotes name, which confines what a review
+//! reads to that repository. A change, though, acts on GitHub's global node
+//! id (a pull request's, a thread's, a comment's), so it can reach anything
+//! the device's gh account may change, as the same change from a window on
+//! the device would.
 
 use super::*;
 use crate::github::polling::RateLimit;
@@ -282,8 +286,10 @@ pub enum ReviewFailure {
 const MAX_CURSOR_BYTES: usize = 1024;
 /// The most pull requests one request names, as retained or listed.
 const MAX_NUMBERS: usize = 10_000;
-/// The most files one viewed change marks.
-const MAX_VIEWED_PATHS: usize = 1_000;
+/// The most pull requests one list asks for: the most the application lists.
+const MAX_LISTED: u16 = crate::github::SIDEBAR_PULL_REQUEST_LIMIT;
+/// The most files one viewed change marks, as one batch does.
+const MAX_VIEWED_PATHS: usize = crate::github::VIEWED_BATCH_SIZE;
 
 fn refused(reason: impl std::fmt::Display) -> ReviewFailure {
     ReviewFailure::Refused(format!(
@@ -364,8 +370,9 @@ impl ReviewOperation {
         match self {
             Self::Remotes | Self::RangeEntries { .. } => Ok(()),
             Self::FetchRange { remote, number, .. } => {
-                // The service fetches only from a configured remote; a name
-                // is all that can be one.
+                // Only a remote's name, never a path or an option: Git takes
+                // a bare name that isn't a configured remote as a path, so
+                // `answer` also requires one the checkout configures.
                 if remote.is_empty()
                     || remote.starts_with(['-', '.', '/', '~'])
                     || remote.contains([':', '\\'])
@@ -403,7 +410,7 @@ impl ReviewOperation {
                 cursor(before.as_deref())
             }
             Self::ListPullRequests(request) => {
-                if usize::from(request.limit) > MAX_NUMBERS {
+                if request.limit > MAX_LISTED {
                     return Err(refused("it lists too many pull requests"));
                 }
                 Ok(())
@@ -486,17 +493,33 @@ impl ReviewOperation {
         cancellation: &CancellationToken,
     ) -> Result<ReviewAnswer, ReviewFailure> {
         self.validate()?;
+        let gh = git.github("gh");
         if let Some(repository) = self.repository() {
             let remotes = git.remotes(worktree, cancellation)?;
-            if crate::github::remote_for_repository(&remotes, repository).is_none() {
+            if !names_repository(&gh, worktree, &remotes, repository, cancellation) {
                 return Err(refused(format_args!(
-                    "no remote of {} is {}",
+                    "none of the remotes of {} is {}. Add a remote to that checkout \
+                     whose URL names the repository",
                     worktree.display(),
                     repository.gh_selector()
                 )));
             }
         }
-        let gh = git.github("gh");
+        if let Self::FetchRange { remote, .. } = &self {
+            let remotes = git.remotes(worktree, cancellation)?;
+            let configured = remotes.iter().any(|configured| {
+                configured.name == *remote
+                    && configured
+                        .fetch_url
+                        .as_deref()
+                        .is_some_and(|url| !url.is_empty())
+            });
+            if !configured {
+                return Err(refused(format_args!(
+                    "{remote} isn't one of the checkout's remotes"
+                )));
+            }
+        }
         let api: &dyn GitHubReviewApi = &gh;
         let c = cancellation;
         Ok(match self {
@@ -633,6 +656,66 @@ impl ReviewOperation {
             ),
         })
     }
+}
+
+/// Whether `remotes`, those of the checkout at `worktree`, name
+/// `repository`. A remote reached through an ssh host alias
+/// (`git@github-work:owner/repo.git`) names its alias, not GitHub's host, so
+/// when one names the same owner and repository on another host, gh's own
+/// reading of the checkout, which resolves the alias as the project's key
+/// was resolved, decides. That answer is kept for the checkout's remotes, so
+/// it is asked for once.
+fn names_repository<E: ProcessExecutor>(
+    gh: &crate::github::GitHubService<E>,
+    worktree: &Path,
+    remotes: &[RemoteRecord],
+    repository: &GitHubRepoKey,
+    cancellation: &CancellationToken,
+) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    if crate::github::remote_for_repository(remotes, repository).is_some() {
+        return true;
+    }
+    let aliased = remotes
+        .iter()
+        .filter_map(|remote| remote.fetch_url.as_deref())
+        .filter_map(crate::github::remote_repository_key)
+        .any(|candidate| {
+            candidate.owner.eq_ignore_ascii_case(&repository.owner)
+                && candidate.name.eq_ignore_ascii_case(&repository.name)
+        });
+    if !aliased {
+        return false;
+    }
+    static RESOLVED: OnceLock<Mutex<HashMap<(PathBuf, Vec<String>), GitHubRepoKey>>> =
+        OnceLock::new();
+    let urls = remotes
+        .iter()
+        .filter_map(|remote| remote.fetch_url.clone())
+        .collect();
+    let checkout = (worktree.to_path_buf(), urls);
+    let resolved = RESOLVED.get_or_init(Default::default);
+    let known = resolved
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .get(&checkout)
+        .cloned();
+    let key = match known {
+        Some(key) => key,
+        None => match gh.resolve_repository(worktree, remotes, cancellation) {
+            Ok(key) => {
+                resolved
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .insert(checkout, key.clone());
+                key
+            }
+            Err(_) => return false,
+        },
+    };
+    key.same_repository(repository)
 }
 
 /// A failure's process, without the output it printed, which the review
