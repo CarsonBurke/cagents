@@ -5,7 +5,9 @@ import dev.cagents.mobile.android.push.PushPlan
 import dev.cagents.mobile.android.push.PushStatus
 import dev.cagents.mobile.android.push.PushStep
 import dev.cagents.mobile.android.push.Receipt
+import dev.cagents.mobile.android.push.Refusal
 import dev.cagents.mobile.android.push.Subscription
+import dev.cagents.mobile.protocol.ErrorCode
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
@@ -43,10 +45,26 @@ class PushPlanTest {
 
     @Test
     fun aRefusedRegistrationSaysSoRatherThanOn() {
-        val refused = on.copy(subscription = ready, refused = true)
+        val refused = on.copy(subscription = ready, refusal = Refusal.NotPaired)
         assertEquals(PushStatus.Refused, PushPlan.status(refused))
         assertEquals(PushStatus.Refused, PushPlan.status(refused.copy(receipt = ready.receipt("SHA256:phone"))))
         assertEquals(PushStatus.Off, PushPlan.status(refused.copy(enabled = false)))
+    }
+
+    @Test
+    fun onlyAnUnknownPhoneOrKeyAsksToPairAgain() {
+        assertEquals(Refusal.NotPaired, PushPlan.refusal(ErrorCode.NotFound))
+        assertEquals(Refusal.NotPaired, PushPlan.refusal(ErrorCode.NotAllowed))
+        for (code in listOf(ErrorCode.Unavailable, ErrorCode.BadRequest, ErrorCode.Internal, ErrorCode.Unknown)) {
+            assertEquals(Refusal.Failed, PushPlan.refusal(code), code.name)
+        }
+        assertEquals(PushStatus.Failed, PushPlan.status(on.copy(subscription = ready, refusal = Refusal.Failed)))
+    }
+
+    @Test
+    fun aReadyEndpointWaitsForTheNextConnectionAndSaysSo() {
+        assertEquals(PushStatus.WaitingForComputer, PushPlan.status(on.copy(subscription = ready, challenge = null)))
+        assertEquals(PushStatus.TurningOn, PushPlan.status(on.copy(subscription = Subscription("pc", "key"), challenge = null)))
     }
 
     @Test

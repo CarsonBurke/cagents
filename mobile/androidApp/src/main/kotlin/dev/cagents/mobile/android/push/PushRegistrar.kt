@@ -53,8 +53,8 @@ class PushRegistrar(
     /** The challenge of the connection the computer last took the registration on. */
     private val registeredOn = MutableStateFlow<String?>(null)
 
-    /** Whether the computer refused the registration on this connection. */
-    private val registrationRefused = MutableStateFlow(false)
+    /** Why the computer refused the registration on this connection, if it did. */
+    private val registrationRefused = MutableStateFlow<Refusal?>(null)
 
     private data class Local(val enabled: Boolean, val allowed: Boolean, val unavailable: Boolean, val fingerprint: String?)
 
@@ -87,7 +87,7 @@ class PushRegistrar(
         receipt: Receipt?,
         challenge: String?,
         registeredOn: String?,
-        refused: Boolean,
+        refusal: Refusal?,
     ): PushFacts {
         val instance = settings.computerId.takeIf { settings.isComplete }
         return PushFacts(
@@ -99,7 +99,7 @@ class PushRegistrar(
             unavailable = local.unavailable,
             challenge = challenge,
             registeredOn = registeredOn,
-            refused = refused,
+            refusal = refusal,
             fingerprint = local.fingerprint,
             receipt = receipt,
         )
@@ -129,7 +129,7 @@ class PushRegistrar(
                 .collect { welcome ->
                     // Steps refused on another connection may be taken on this one.
                     synchronized(refused) { refused.clear() }
-                    registrationRefused.value = false
+                    registrationRefused.value = null
                     if (welcome == null) {
                         challenge.value = null
                         return@collect
@@ -238,7 +238,9 @@ class PushRegistrar(
                 store.setReceipt(null)
             } else {
                 synchronized(refused) { refused += step }
-                if (step is PushStep.Register) registrationRefused.value = true
+                if (step is PushStep.Register) {
+                    registrationRefused.value = PushPlan.refusal(e.code)
+                }
             }
         } catch (e: Exception) {
             // The connection dropped; the next one tries again.

@@ -1,5 +1,7 @@
 package dev.cagents.mobile.android.push
 
+import dev.cagents.mobile.protocol.ErrorCode
+
 /**
  * This phone's subscription with its push distributor for one computer:
  * [instance] is the computer's [dev.cagents.mobile.android.data.ConnectionSettings.computerId],
@@ -51,8 +53,8 @@ data class PushFacts(
      * pairs again, so the phone registers once on every connection.
      */
     val registeredOn: String?,
-    /** Whether the computer refused the registration on this connection, as when it no longer has the phone paired. */
-    val refused: Boolean = false,
+    /** Why the computer refused the registration on this connection; null when it hasn't. */
+    val refusal: Refusal? = null,
     /** The phone's key; null until it has loaded. */
     val fingerprint: String?,
     val receipt: Receipt?,
@@ -72,16 +74,32 @@ sealed interface PushStep {
     data class Unregister(val fingerprint: String, val challenge: String) : PushStep
 }
 
+/** Why the computer refused a registration. */
+enum class Refusal {
+    /** It doesn't have this phone paired, or its key: pairing again fixes it. */
+    NotPaired,
+
+    /** It couldn't take it now, as when it can't read its settings; the next connection tries again. */
+    Failed,
+}
+
 /** What Settings says of notifications. */
 enum class PushStatus {
     Off,
     Blocked,
     Unavailable,
+    /** Waiting for the push distributor's endpoint. */
     TurningOn,
+
+    /** The endpoint is ready; the computer hears of it on the next connection. */
+    WaitingForComputer,
     On,
 
     /** The computer turned the registration down; pairing again fixes it. */
     Refused,
+
+    /** The computer couldn't take the registration; the next connection tries again. */
+    Failed,
 }
 
 object PushPlan {
@@ -113,16 +131,28 @@ object PushPlan {
         return receipt?.let { PushStep.Unregister(it.fingerprint, challenge) }
     }
 
+    /**
+     * What a refused registration means: the computer doesn't know this
+     * phone or its key, which pairing again fixes, or it couldn't take it
+     * now, as when it can't read its settings or isn't offering wakes.
+     */
+    fun refusal(code: ErrorCode): Refusal = when (code) {
+        ErrorCode.NotFound, ErrorCode.NotAllowed -> Refusal.NotPaired
+        else -> Refusal.Failed
+    }
+
     fun status(facts: PushFacts): PushStatus = when {
         !facts.enabled -> PushStatus.Off
         !facts.allowed -> PushStatus.Blocked
         facts.unavailable -> PushStatus.Unavailable
-        facts.refused -> PushStatus.Refused
+        facts.refusal == Refusal.NotPaired -> PushStatus.Refused
+        facts.refusal == Refusal.Failed -> PushStatus.Failed
         // On once the computer has taken this endpoint, not just the distributor made it.
         facts.subscription?.let {
             it.ready && it.instance == facts.instance && it.vapid == facts.vapid &&
                 facts.fingerprint != null && facts.receipt == it.receipt(facts.fingerprint)
         } == true -> PushStatus.On
+        facts.subscription?.ready == true && facts.challenge == null -> PushStatus.WaitingForComputer
         else -> PushStatus.TurningOn
     }
 }
