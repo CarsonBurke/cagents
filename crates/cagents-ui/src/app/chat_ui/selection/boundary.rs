@@ -32,7 +32,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Boundary<'_> {
         tree::Tag::of::<Identity>()
     }
     fn state(&self) -> tree::State {
-        tree::State::new(Identity(NEXT.fetch_add(1, Ordering::Relaxed)))
+        tree::State::new(Identity(keyboard_owner::identity()))
     }
     fn children(&self) -> Vec<Tree> {
         vec![Tree::new(&self.content)]
