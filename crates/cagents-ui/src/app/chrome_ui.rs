@@ -1,6 +1,8 @@
 use super::*;
 use crate::interaction::tooltip;
 
+mod notice_visibility;
+
 /// What a tab spends beside its title at its natural width: its frame and
 /// mark, then room for a close control, a chat switch and an attention mark
 /// with its count, so none of them cuts into a title the tab was sized for.
@@ -4414,11 +4416,7 @@ impl Cagents {
                     .map(String::as_str)
                     != Some(fingerprint)
             {
-                let id = entry.id;
-                iced::widget::sensor(body)
-                    .key(id)
-                    .on_show(move |_| Message::ChromeUi(Action::MergedWorktreeNoticeVisible(id)))
-                    .into()
+                notice_visibility::observe(body, entry.id)
             } else {
                 body
             };
