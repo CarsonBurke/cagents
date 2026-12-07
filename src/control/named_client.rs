@@ -1,7 +1,10 @@
-use std::{io::Read, time::Instant};
+use std::{
+    io::Read,
+    time::{Duration, Instant},
+};
 
 use crate::terminal_ipc::{
-    ProtocolErrorCode, ServerMessage,
+    ProtocolErrorCode, ServerEnvelope, ServerMessage,
     client_session::{DeadlineReader, DeadlineWriter},
     named::{
         Frame, NamedEnvelope, Operation, RecoverTerminal, TerminalRecoveryAttachment, read_response,
@@ -11,15 +14,24 @@ use crate::terminal_ipc::{
 
 use super::{ControlClient, ControlError, Signer, message_name, reply_error, sign_here};
 
+struct RequestBudget {
+    max_write_time: Option<Duration>,
+    reply: Instant,
+}
+
 impl ControlClient {
     pub fn recover_terminal_on_device(
         &mut self,
         recovery: RecoverTerminal,
     ) -> Result<Option<Box<TerminalRecoveryAttachment>>, ControlError> {
-        let reply = self.request_named_until(
+        let now = Instant::now();
+        let reply = self.request_named_at(
             recovery,
             sign_here,
-            Some(Instant::now() + super::TERMINAL_SPAWN_REPLY_TIMEOUT),
+            Some(RequestBudget {
+                max_write_time: Some(super::io_timeout()),
+                reply: now + super::TERMINAL_SPAWN_REPLY_TIMEOUT,
+            }),
         );
         self.restore_request_timeouts(reply)?
             .ok_or_else(|| ControlError::Remote {
@@ -42,19 +54,36 @@ impl ControlClient {
         request: R,
         sign: Signer,
     ) -> Result<Option<R::Reply>, ControlError> {
-        self.request_named_until(request, sign, None)
+        self.request_named_at(request, sign, None)
     }
 
-    fn request_named_until<R: Operation>(
+    pub(crate) fn request_named_until<R: Operation>(
+        &mut self,
+        request: R,
+        deadline: Instant,
+    ) -> Result<Option<R::Reply>, ControlError> {
+        let result = self.request_named_at(
+            request,
+            sign_here,
+            Some(RequestBudget {
+                max_write_time: None,
+                reply: deadline,
+            }),
+        );
+        self.restore_request_timeouts(result)
+    }
+
+    fn request_named_at<R: Operation>(
         &mut self,
         request: R,
         sign: Signer,
-        deadline: Option<Instant>,
+        budget: Option<RequestBudget>,
     ) -> Result<Option<R::Reply>, ControlError> {
         let capability = R::CAPABILITY;
         if !self.supports(capability) {
             return Ok(None);
         }
+        let deadline = budget.as_ref().map(|budget| budget.reply);
         self.renew_device_peer(sign, deadline)?;
         let request_id = self.take_request_id();
         let request = NamedEnvelope::new(
@@ -67,8 +96,10 @@ impl ControlClient {
         let timeout = deadline
             .map(|deadline| deadline.saturating_duration_since(Instant::now()))
             .or_else(|| self.stream.read_timeout().ok().flatten());
-        if let Some(deadline) = deadline {
-            let write_deadline = deadline.min(Instant::now() + super::io_timeout());
+        if let Some(budget) = budget {
+            let write_deadline = budget.max_write_time.map_or(budget.reply, |timeout| {
+                budget.reply.min(Instant::now() + timeout)
+            });
             write_frame(
                 &mut DeadlineWriter::new(&mut self.stream, write_deadline),
                 &request.wire(),
@@ -77,19 +108,13 @@ impl ControlClient {
             write_frame(&mut self.stream, &request.wire())?;
         }
         loop {
-            let mut deadline_reader;
-            let stream: &mut dyn Read = match deadline {
-                Some(deadline) => {
-                    deadline_reader = DeadlineReader::new(&mut self.stream, deadline);
-                    &mut deadline_reader
-                }
-                None => &mut self.stream,
-            };
-            let mut reader = stream.take(u64::MAX);
-            let frame = read_response(&mut reader)
-                .map_err(|error| reply_error(error, timeout))?
-                .ok_or(ControlError::ConnectionClosed)?;
-            let frame_bytes = (u64::MAX - reader.limit()) as usize;
+            let (frame, frame_bytes) = if let Some(deadline) = deadline {
+                read_counted(DeadlineReader::new(&mut self.stream, deadline))
+            } else {
+                read_counted(&mut self.stream)
+            }
+            .map_err(|error| reply_error(error, timeout))?;
+            let frame = frame.ok_or(ControlError::ConnectionClosed)?;
 
             let actual = match &frame {
                 Frame::Named(reply) => {
@@ -143,6 +168,14 @@ impl ControlClient {
     }
 }
 
+fn read_counted(
+    reader: impl Read,
+) -> Result<(Option<Frame<ServerEnvelope>>, usize), crate::terminal_ipc::FrameError> {
+    let mut reader = reader.take(u64::MAX);
+    let frame = read_response(&mut reader)?;
+    Ok((frame, (u64::MAX - reader.limit()) as usize))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,7 +183,7 @@ mod tests {
         model::HostSessionProof,
         terminal_ipc::{
             ClientEnvelope, ClientRequest, FrameCodec, MAX_FRAME_BYTES, PROTOCOL_VERSION,
-            ServerEnvelope, ServerResponse,
+            ServerResponse,
             capabilities::Capabilities,
             named::{WorkspaceSequence, WorkspaceSequenceReply},
             read_frame,
@@ -158,6 +191,156 @@ mod tests {
         workspace_model::metadata,
     };
     use std::{os::unix::net::UnixStream, thread};
+
+    #[test]
+    fn named_deadlines_restore_socket_timeouts_after_success_and_refusal() {
+        use crate::terminal_ipc::{ProtocolError, ProtocolErrorCode};
+        use std::time::Duration;
+
+        let (stream, mut daemon) = UnixStream::pair().unwrap();
+        daemon
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let peer = thread::spawn(move || {
+            let proof = HostSessionProof {
+                host_session_id: "session".into(),
+                boot_id: "boot".into(),
+                host_incarnation: "incarnation".into(),
+            };
+            let connect: ClientEnvelope = read_frame(&mut daemon).unwrap().unwrap();
+            let welcome = ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: Some(connect.request_id),
+                proof: proof.clone(),
+                message: ServerMessage::Response {
+                    response: ServerResponse::Connected {
+                        proof: proof.clone(),
+                        resumed: Vec::new(),
+                    },
+                },
+            };
+            write_frame(&mut daemon, &Capabilities::supported().with_frame(welcome)).unwrap();
+
+            let mut codec = FrameCodec::new(MAX_FRAME_BYTES);
+            for success in [true, false] {
+                let Frame::Named(request) = codec
+                    .read_decoding(&mut daemon, Frame::<ClientEnvelope>::decode)
+                    .unwrap()
+                    .unwrap()
+                else {
+                    panic!("the peer negotiated the named request");
+                };
+                assert_eq!(request.capability(), Some(WorkspaceSequence::CAPABILITY));
+                if success {
+                    let reply = NamedEnvelope::new(
+                        PROTOCOL_VERSION,
+                        request.request_id,
+                        proof.clone(),
+                        WorkspaceSequence::CAPABILITY,
+                        WorkspaceSequenceReply {
+                            identity: uuid::Uuid::nil(),
+                            sequence: 19,
+                        },
+                    )
+                    .unwrap();
+                    write_frame(&mut daemon, &reply.wire()).unwrap();
+                } else {
+                    write_frame(
+                        &mut daemon,
+                        &ServerEnvelope {
+                            version: PROTOCOL_VERSION,
+                            request_id: Some(request.request_id),
+                            proof: proof.clone(),
+                            message: ServerMessage::Error(ProtocolError::new(
+                                ProtocolErrorCode::DaemonShutdownCommitted,
+                                "the daemon refused before admission",
+                                false,
+                            )),
+                        },
+                    )
+                    .unwrap();
+                }
+            }
+        });
+        let mut client = ControlClient::from_stream(stream).unwrap();
+        let timeouts = |client: &ControlClient| {
+            (
+                client.stream.read_timeout().unwrap(),
+                client.stream.write_timeout().unwrap(),
+            )
+        };
+        let initial = timeouts(&client);
+        let confirmed =
+            client.request_named_until(WorkspaceSequence, Instant::now() + Duration::from_secs(1));
+        assert_eq!(confirmed.unwrap().unwrap().sequence, 19);
+        assert_eq!(timeouts(&client), initial);
+        let refused =
+            client.request_named_until(WorkspaceSequence, Instant::now() + Duration::from_secs(1));
+        assert!(matches!(
+            refused,
+            Err(ControlError::Remote {
+                code: ProtocolErrorCode::DaemonShutdownCommitted,
+                ..
+            })
+        ));
+        assert_eq!(timeouts(&client), initial);
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn a_legacy_hello_never_receives_an_editor_write() {
+        use crate::device_service::editor::Request;
+
+        let (stream, mut daemon) = UnixStream::pair().unwrap();
+        daemon
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let peer = thread::spawn(move || {
+            let proof = HostSessionProof {
+                host_session_id: "session".into(),
+                boot_id: "boot".into(),
+                host_incarnation: "incarnation".into(),
+            };
+            let connect: ClientEnvelope = read_frame(&mut daemon).unwrap().unwrap();
+            assert_eq!(connect.version, PROTOCOL_VERSION);
+            write_frame(
+                &mut daemon,
+                &ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: Some(connect.request_id),
+                    proof: proof.clone(),
+                    message: ServerMessage::Response {
+                        response: ServerResponse::Connected {
+                            proof,
+                            resumed: Vec::new(),
+                        },
+                    },
+                },
+            )
+            .unwrap();
+            let mut byte = [0];
+            assert_eq!(daemon.read(&mut byte).unwrap(), 0);
+        });
+        let mut client = ControlClient::from_stream(stream).unwrap();
+        let revision = serde_json::from_value(serde_json::json!({
+            "device": 3, "inode": 4, "changed_seconds": 7, "changed_nanoseconds": 9,
+        }))
+        .unwrap();
+        assert!(
+            client
+                .device_editor_operation(Request::Write {
+                    root: "/project".into(),
+                    path: "note.txt".into(),
+                    expected: "A".into(),
+                    revision,
+                    content: "B".into(),
+                })
+                .unwrap()
+                .is_none()
+        );
+        drop(client);
+        peer.join().unwrap();
+    }
 
     #[test]
     fn workspace_sequence_falls_back_to_the_baseline_daemon() {

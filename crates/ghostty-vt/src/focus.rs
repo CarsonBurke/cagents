@@ -23,7 +23,9 @@ impl Event {
         };
         let mut written = 0;
         // SAFETY: `buf` is writable for its length.
-        let result = unsafe { ffi::ghostty_focus_encode(event, buf.as_mut_ptr(), buf.len(), &raw mut written) };
+        let result = unsafe {
+            ffi::ghostty_focus_encode(event, buf.as_mut_ptr(), buf.len(), &raw mut written)
+        };
         from_result_with_len(result, written)
     }
 }

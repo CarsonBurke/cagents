@@ -3267,6 +3267,13 @@ impl ControlClient {
         }
     }
 
+    pub fn device_editor_operation(
+        &mut self,
+        request: crate::device_service::editor::Request,
+    ) -> Result<Option<crate::device_service::editor::Reply>, ControlError> {
+        self.request_named_until(request, Instant::now() + DEVICE_OPERATION_DEADLINE)
+    }
+
     #[cfg(feature = "ui")]
     pub fn prepare_terminal_transcript(
         &mut self,

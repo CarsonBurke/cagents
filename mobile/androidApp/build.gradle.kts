@@ -112,6 +112,13 @@ dependencies {
     implementation(libs.biometric)
     implementation(libs.biometric.compose)
 
+    // Push wakes: UnifiedPush receives them, through Google's push service
+    // (FCM) unless the person uses another distributor, and WorkManager
+    // checks the computer when one arrives.
+    implementation(libs.unifiedpush.connector)
+    implementation(libs.unifiedpush.embedded.fcm)
+    implementation(libs.work.runtime)
+
     implementation(libs.sshj)
     implementation(libs.bouncycastle.prov)
     implementation(libs.bouncycastle.pkix)

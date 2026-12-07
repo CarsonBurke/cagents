@@ -166,6 +166,27 @@ fn successful_user(peer: &mut UnixStream) {
     );
 }
 
+#[cfg(feature = "ui")]
+#[test]
+fn a_definite_device_save_refusal_cannot_become_a_verification_candidate() {
+    use crate::control::ControlError;
+
+    for (code, unknown) in [
+        (ProtocolErrorCode::DaemonShutdownCommitted, false),
+        (ProtocolErrorCode::TerminalUnavailable, false),
+        (ProtocolErrorCode::InvalidRequest, false),
+        (ProtocolErrorCode::Internal, true),
+    ] {
+        let failure = super::editor_save_failure(ControlError::Remote {
+            code,
+            message: "the device editor refused the request".into(),
+            retryable: false,
+        });
+        assert_eq!(failure.outcome_unknown, unknown, "{code:?}");
+    }
+    assert!(super::editor_save_failure(ControlError::ConnectionClosed).outcome_unknown);
+}
+
 #[test]
 fn user_request_keeps_readiness_and_authenticates_before_one_device_operation() {
     let (_directory, socket, worker) = server(successful_user);
@@ -292,17 +313,75 @@ fn later_history_requests_use_the_deadline_of_the_same_connection() {
 }
 
 #[cfg(feature = "ui")]
+fn mention_file_request() -> String {
+    serde_json::to_string(&crate::repository::RepositoryRequest::MentionFiles {
+        worktree: PathBuf::from("/private/checkout"),
+        previous: None,
+    })
+    .unwrap()
+}
+
+#[cfg(feature = "ui")]
+#[test]
+fn a_device_mention_with_an_expired_budget_does_not_connect() {
+    use crate::control::ControlError;
+
+    let directory = tempfile::Builder::new()
+        .prefix("dv-expired-")
+        .tempdir()
+        .unwrap();
+    let socket = directory.path().join("selected.sock");
+    let listener = crate::descriptor::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    assert!(matches!(
+        super::request_read_on_socket_until(
+            &socket,
+            Authority::default(),
+            Operation::Repository(mention_file_request()),
+            Instant::now(),
+        ),
+        Err(ControlError::DeviceReadTimeout),
+    ));
+    assert!(
+        matches!(crate::descriptor::accept(&listener), Err(error) if error.kind() == io::ErrorKind::WouldBlock),
+        "an expired request must return before opening a connection",
+    );
+}
+
+#[cfg(feature = "ui")]
+#[test]
+fn an_authenticated_device_mention_does_not_send_after_its_deadline() {
+    use crate::control::ControlError;
+
+    let (_directory, socket, worker) = server(|peer| {
+        let auth = authenticate(peer, &Authority::default());
+        accepted(peer, &auth);
+        // The fixture requires EOF here, with no device operation frame.
+    });
+    let setup_deadline = Instant::now() + Duration::from_secs(3);
+    let mut client = super::connect_read_socket_until(&socket, setup_deadline).unwrap();
+    client
+        .authenticate_for_device_read(Authority::default(), setup_deadline)
+        .unwrap();
+
+    assert!(matches!(
+        client.device_read_until(
+            Operation::Repository(mention_file_request()),
+            Instant::now()
+        ),
+        Err(ControlError::DeviceReadTimeout),
+    ));
+    drop(client);
+    finished(worker);
+}
+
+#[cfg(feature = "ui")]
 #[test]
 fn a_device_mention_retires_the_connection_when_its_read_deadline_expires() {
     use crate::control::ControlError;
-    use crate::repository::RepositoryRequest;
 
-    let checkout = PathBuf::from("/private/checkout");
-    let request = serde_json::to_string(&RepositoryRequest::MentionFiles {
-        worktree: checkout,
-        previous: None,
-    })
-    .unwrap();
+    let request = mention_file_request();
     let expected = request.clone();
     let (_directory, socket, worker) = server_after_hello(move |peer, hello| {
         // Let the handshake spend part of this read's budget. The listing

@@ -184,6 +184,16 @@ impl Cagents {
         availability: &GitHubAvailability,
         binding: Option<RepositoryBinding>,
     ) {
+        self.update_review_watch(project, availability, binding);
+        self.sync_review_request_tracking();
+    }
+
+    fn update_review_watch(
+        &mut self,
+        project: ProjectId,
+        availability: &GitHubAvailability,
+        binding: Option<RepositoryBinding>,
+    ) {
         if let Some(binding) = &binding {
             if let Some(local) = &binding.local {
                 self.review_repositories.insert(project, local.clone());
@@ -243,6 +253,34 @@ impl Cagents {
                     entry.remove();
                 }
                 None => {}
+            }
+        }
+    }
+
+    /// Whether the window looks for review requests in `repository`'s
+    /// project. A device window's projects aren't watched.
+    pub(super) fn tracks_review_requests(&self, repository: &std::path::Path) -> bool {
+        self.sidebar_model.projects.iter().any(|project| {
+            project.repository == repository && self.review_watches.contains_key(&project.id)
+        })
+    }
+
+    /// Tells each pull request pane whether its review requests are looked
+    /// for, so a pane nothing watches doesn't wait on them.
+    pub(super) fn sync_review_request_tracking(&mut self) {
+        let tracked: Vec<_> = self
+            .cards
+            .iter()
+            .filter_map(|(card, runtime)| match runtime {
+                CardRuntime::PullRequests(pane) => {
+                    Some((*card, self.tracks_review_requests(&pane.repository)))
+                }
+                _ => None,
+            })
+            .collect();
+        for (card, tracked) in tracked {
+            if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) {
+                pane.review.set_review_requests_tracked(tracked);
             }
         }
     }

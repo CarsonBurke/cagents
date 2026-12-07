@@ -25,7 +25,9 @@ impl Encoder {
     /// Takes the encoding options from the terminal's current modes.
     pub fn set_options_from_terminal(&mut self, terminal: &Terminal<'_>) -> &mut Self {
         // SAFETY: both handles are live.
-        infallible(unsafe { ffi::ghostty_key_encoder_set_from_terminal(self.0.as_ptr(), terminal.as_raw()) });
+        infallible(unsafe {
+            ffi::ghostty_key_encoder_set_from_terminal(self.0.as_ptr(), terminal.as_raw())
+        });
         self
     }
 
@@ -101,7 +103,9 @@ impl Event {
     /// The physical key.
     pub fn set_key(&mut self, key: Key) -> &mut Self {
         // SAFETY: the event is live, and `Key`'s values are the library's.
-        infallible(unsafe { ffi::ghostty_key_event_set_key(self.inner.as_ptr(), key as ffi::Key::Type) });
+        infallible(unsafe {
+            ffi::ghostty_key_event_set_key(self.inner.as_ptr(), key as ffi::Key::Type)
+        });
         self
     }
 
@@ -115,7 +119,13 @@ impl Event {
     /// The text the key produced, if any.
     pub fn set_utf8<S: Into<String>>(&mut self, text: Option<S>) -> &mut Self {
         self.text = text.map(Into::into);
-        let text = self.text.as_deref().map_or(ffi::String { ptr: std::ptr::null(), len: 0 }, Into::into);
+        let text = self.text.as_deref().map_or(
+            ffi::String {
+                ptr: std::ptr::null(),
+                len: 0,
+            },
+            Into::into,
+        );
         // SAFETY: the event borrows the text, which `self.text` keeps alive
         // and unchanged until it is replaced here or the event is dropped.
         infallible(unsafe { ffi::ghostty_key_event_set_utf8(self.inner.as_ptr(), text) });

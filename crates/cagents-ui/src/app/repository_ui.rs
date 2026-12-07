@@ -237,10 +237,10 @@ impl Cagents {
                 tasks.push(self.save_snapshot_soon());
             }
             if settled {
-                self.clear_retained_editor_change(card);
                 tasks.push(self.reconcile_released_editor_placement(card));
             }
         }
+        self.refresh_retained_editor_change(card);
         // A queued refresh discards this result and advances the list
         // generation. Keep navigation parked until its replacement
         // lands, rather than opening a file without its Git status.

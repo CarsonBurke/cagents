@@ -26,7 +26,10 @@ const PREFIXES: &[(&str, &str)] = &[
     ("GhosttyOscCommandData", "GHOSTTY_OSC_DATA"),
     ("GhosttyOscCommandType", "GHOSTTY_OSC_COMMAND"),
     ("GhosttyTerminalOption", "GHOSTTY_TERMINAL_OPT"),
-    ("GhosttyTerminalScrollViewportTag", "GHOSTTY_TERMINAL_SCROLL_VIEWPORT"),
+    (
+        "GhosttyTerminalScrollViewportTag",
+        "GHOSTTY_TERMINAL_SCROLL_VIEWPORT",
+    ),
     ("GhosttyStyleColorTag", "GHOSTTY_STYLE_COLOR"),
     ("GhosttyRowSemanticPrompt", "GHOSTTY_ROW_SEMANTIC"),
     ("GhosttyCellSemanticContent", "GHOSTTY_CELL_SEMANTIC"),
@@ -35,19 +38,40 @@ const PREFIXES: &[(&str, &str)] = &[
     ("GhosttyModeReportState", "GHOSTTY_MODE_REPORT"),
     ("GhosttyFocusEvent", "GHOSTTY_FOCUS"),
     ("GhosttyResult", "GHOSTTY"),
-    ("GhosttyKittyGraphicsImageData", "GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA"),
-    ("GhosttyKittyGraphicsPlacementIteratorOption", "GHOSTTY_KITTY_GRAPHICS_PLACEMENT_ITERATOR_OPT"),
+    (
+        "GhosttyKittyGraphicsImageData",
+        "GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA",
+    ),
+    (
+        "GhosttyKittyGraphicsPlacementIteratorOption",
+        "GHOSTTY_KITTY_GRAPHICS_PLACEMENT_ITERATOR_OPT",
+    ),
     ("GhosttyOscOption", "GHOSTTY_OSC_OPT"),
-    ("GhosttyTerminalUnknownSequenceTag", "GHOSTTY_TERMINAL_UNKNOWN_SEQUENCE"),
+    (
+        "GhosttyTerminalUnknownSequenceTag",
+        "GHOSTTY_TERMINAL_UNKNOWN_SEQUENCE",
+    ),
     ("GhosttySemanticPromptKind", "GHOSTTY_SEMANTIC_PROMPT"),
-    ("GhosttySemanticPromptPromptKind", "GHOSTTY_SEMANTIC_PROMPT_PROMPT"),
-    ("GhosttyTerminalResizeWindowTag", "GHOSTTY_TERMINAL_RESIZE_WINDOW"),
+    (
+        "GhosttySemanticPromptPromptKind",
+        "GHOSTTY_SEMANTIC_PROMPT_PROMPT",
+    ),
+    (
+        "GhosttyTerminalResizeWindowTag",
+        "GHOSTTY_TERMINAL_RESIZE_WINDOW",
+    ),
     ("GhosttyFormatterOption", "GHOSTTY_FORMATTER_OPT"),
     ("GhosttyRenderStateOption", "GHOSTTY_RENDER_STATE_OPT"),
-    ("GhosttyRenderStateRowOption", "GHOSTTY_RENDER_STATE_ROW_OPT"),
+    (
+        "GhosttyRenderStateRowOption",
+        "GHOSTTY_RENDER_STATE_ROW_OPT",
+    ),
     ("GhosttySysOption", "GHOSTTY_SYS_OPT"),
     ("GhosttySearchOption", "GHOSTTY_SEARCH_OPT"),
-    ("GhosttySnapshotDecoderOption", "GHOSTTY_SNAPSHOT_DECODER_OPT"),
+    (
+        "GhosttySnapshotDecoderOption",
+        "GHOSTTY_SNAPSHOT_DECODER_OPT",
+    ),
     (
         "GhosttySelectionGestureEventOption",
         "GHOSTTY_SELECTION_GESTURE_EVENT_OPT",
@@ -106,7 +130,10 @@ impl ParseCallbacks for Names {
         let prefix = PREFIXES
             .iter()
             .find(|(name, _)| *name == enum_name)
-            .map_or_else(|| shouty_snake(enum_name), |(_, prefix)| (*prefix).to_owned());
+            .map_or_else(
+                || shouty_snake(enum_name),
+                |(_, prefix)| (*prefix).to_owned(),
+            );
         let Some(name) = variant.strip_prefix(&prefix) else {
             panic!("{variant} does not start with {prefix}; add {enum_name}'s prefix to PREFIXES");
         };
@@ -127,7 +154,8 @@ impl ParseCallbacks for Names {
             // `param[out]` is a `param`.
             match name.split('[').next().unwrap_or(name) {
                 "param" | "tparam" => {
-                    let (parameter, text) = rest.trim().split_once(' ').unwrap_or((rest.trim(), ""));
+                    let (parameter, text) =
+                        rest.trim().split_once(' ').unwrap_or((rest.trim(), ""));
                     out.push(format!("- `{parameter}`: {}", text.trim()));
                 }
                 "return" | "returns" | "retval" => out.push(format!("Returns {}", rest.trim())),
@@ -145,7 +173,8 @@ impl ParseCallbacks for Names {
     fn int_macro(&self, name: &str, _value: i64) -> Option<IntKind> {
         if name.starts_with("GHOSTTY_DA_") || name.starts_with("GHOSTTY_MODS_") {
             Some(IntKind::U16)
-        } else if name.starts_with("GHOSTTY_KITTY_KEY_") || name.starts_with("GHOSTTY_COLOR_NAMED_") {
+        } else if name.starts_with("GHOSTTY_KITTY_KEY_") || name.starts_with("GHOSTTY_COLOR_NAMED_")
+        {
             Some(IntKind::U8)
         } else {
             None

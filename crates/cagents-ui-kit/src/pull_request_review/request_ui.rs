@@ -10,9 +10,21 @@ pub struct Snapshot {
     pub error: Option<String>,
 }
 
-#[derive(Default)]
 pub(super) struct State {
     snapshot: Option<Arc<Snapshot>>,
+    /// Whether anything looks for this pane's review requests. Nothing does
+    /// for a repository the window doesn't watch, such as a device window's
+    /// project, so there is then nothing to wait for.
+    tracked: bool,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            snapshot: None,
+            tracked: true,
+        }
+    }
 }
 
 impl State {
@@ -30,6 +42,9 @@ impl State {
             .map_or(&EMPTY, |snapshot| &snapshot.requested)
     }
     pub fn status(&self) -> Option<&str> {
+        if !self.tracked && self.snapshot.is_none() {
+            return None;
+        }
         self.snapshot
             .as_ref()
             .map_or(Some("Checking review requests…"), |snapshot| {
@@ -53,6 +68,12 @@ impl State {
 }
 
 impl super::State {
+    /// Whether the window looks for review requests in this pane's
+    /// repository; without that, the pane doesn't say it is checking.
+    pub fn set_review_requests_tracked(&mut self, tracked: bool) {
+        self.requests.tracked = tracked;
+    }
+
     pub fn review_request_repository(&self) -> Option<&GitHubRepoKey> {
         self.source.as_ref().map(|source| &source.repository)
     }

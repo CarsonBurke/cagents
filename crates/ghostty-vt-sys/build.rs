@@ -71,7 +71,9 @@ fn link_system(statik: bool) {
         "libghostty-vt"
     };
     let pinned = release().version;
-    let mut parts = pinned.split('.').map(|part| part.parse::<u32>().expect("release version"));
+    let mut parts = pinned
+        .split('.')
+        .map(|part| part.parse::<u32>().expect("release version"));
     let (major, minor) = (parts.next().unwrap(), parts.next().unwrap());
     let (oldest, next_major) = (format!("{major}.{minor}"), (major + 1).to_string());
     let library = pkg_config::Config::new()
@@ -166,7 +168,9 @@ fn build_release() {
     lock.lock()
         .unwrap_or_else(|error| panic!("lock {}: {error}", builds.display()));
     if !complete(&build) {
-        zig_build(&release, &cache, &build, &out_dir, &zig, zig_target, optimize);
+        zig_build(
+            &release, &cache, &build, &out_dir, &zig, zig_target, optimize,
+        );
         prune(&builds, &key);
     }
     // Mark the build used, then copy it into OUT_DIR so a pruned cache never
@@ -182,7 +186,10 @@ fn build_release() {
     remove(&installed);
     rename(&copy.keep(), &installed);
 
-    println!("cargo:rustc-link-search=native={}", installed.join("lib").display());
+    println!(
+        "cargo:rustc-link-search=native={}",
+        installed.join("lib").display()
+    );
     println!("cargo:rustc-link-lib=static=ghostty-vt");
     emit_include(&[installed.join("include")]);
 }
@@ -210,15 +217,23 @@ fn zig_build(
             "unpack libghostty-vt",
         );
     }
-    let source = work.path().join(format!("libghostty-vt-{}", release.version));
-    let deps = work.path().join(format!("libghostty-vt-{}-deps", release.version));
+    let source = work
+        .path()
+        .join(format!("libghostty-vt-{}", release.version));
+    let deps = work
+        .path()
+        .join(format!("libghostty-vt-{}-deps", release.version));
     // The caller holds this key's lock, so a staging directory already here
     // was left by a build that was killed.
     let staging = Scratch::new(build.with_extension("staging"));
     let builds = build.parent().expect("a build directory's parent");
     let earlier = format!("{}.staging-", build.file_name().unwrap().to_string_lossy());
     for entry in read_dir(builds) {
-        if entry.file_name().to_str().is_some_and(|file| file.starts_with(&earlier)) {
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|file| file.starts_with(&earlier))
+        {
             remove(&entry.path());
         }
     }
@@ -263,12 +278,19 @@ fn zig_build(
     if jobserver.is_some() {
         command.arg(format!("-j{}", tokens.len() + 1));
     }
-    eprintln!("building libghostty-vt {} with Zig {} ({})", release.version, zig.version, zig.exe);
+    eprintln!(
+        "building libghostty-vt {} with Zig {} ({})",
+        release.version, zig.version, zig.exe
+    );
     run(&mut command, "zig build libghostty-vt");
     drop(tokens);
 
     let library = staging_path.join("lib").join("libghostty-vt.a");
-    assert!(library.is_file(), "zig build did not install {}", library.display());
+    assert!(
+        library.is_file(),
+        "zig build did not install {}",
+        library.display()
+    );
     assert!(
         staging_path.join("include/ghostty/vt.h").is_file(),
         "zig build did not install the headers"
@@ -298,7 +320,10 @@ fn archive(archives: &Path, name: &str, hash: &str) -> PathBuf {
     let path = archives.join(name);
     if archive_override().is_some() {
         // A directory someone else provides: check it, but never change it.
-        assert!(path.is_file(), "GHOSTTY_VT_ARCHIVE_DIR does not contain {name}");
+        assert!(
+            path.is_file(),
+            "GHOSTTY_VT_ARCHIVE_DIR does not contain {name}"
+        );
         let actual = sha256_file(&path);
         assert!(
             actual == hash,
@@ -316,12 +341,18 @@ fn archive(archives: &Path, name: &str, hash: &str) -> PathBuf {
     // one may still be writing its file: remove only those long untouched.
     let earlier = format!("{name}.partial-");
     for entry in read_dir(archives) {
-        let abandoned = entry.file_name().to_str().is_some_and(|file| file.starts_with(&earlier))
+        let abandoned = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|file| file.starts_with(&earlier))
             && entry
                 .metadata()
                 .and_then(|meta| meta.modified())
                 .is_ok_and(|modified| {
-                    SystemTime::now().duration_since(modified).unwrap_or_default() > ABANDONED
+                    SystemTime::now()
+                        .duration_since(modified)
+                        .unwrap_or_default()
+                        > ABANDONED
                 });
         if abandoned {
             remove(&entry.path());
@@ -334,7 +365,10 @@ fn archive(archives: &Path, name: &str, hash: &str) -> PathBuf {
         }
         // Only a verified archive is ever renamed into place, so this one was
         // altered afterwards; fetch it again rather than fail on every build.
-        eprintln!("{} has SHA-256 {actual}, not {hash}; downloading it again", path.display());
+        eprintln!(
+            "{} has SHA-256 {actual}, not {hash}; downloading it again",
+            path.display()
+        );
         remove(&path);
     }
     assert!(
@@ -348,12 +382,21 @@ fn archive(archives: &Path, name: &str, hash: &str) -> PathBuf {
     eprintln!("downloading {name}");
     run_or(
         Command::new("curl")
-            .args(["--proto", "=https", "--tlsv1.2", "--fail", "--location", "--silent"])
+            .args([
+                "--proto",
+                "=https",
+                "--tlsv1.2",
+                "--fail",
+                "--location",
+                "--silent",
+            ])
             .args(["--show-error", "--retry", "3", "--output"])
             .arg(partial.path())
             .arg(format!("{RELEASES}/{}/{name}", release.version)),
         &format!("download {name}"),
-        &format!("; download it from {RELEASES}/ into a directory and set GHOSTTY_VT_ARCHIVE_DIR to it"),
+        &format!(
+            "; download it from {RELEASES}/ into a directory and set GHOSTTY_VT_ARCHIVE_DIR to it"
+        ),
     );
     let actual = sha256_file(partial.path());
     assert!(
@@ -378,7 +421,9 @@ fn cache_dir(out_dir: &Path) -> PathBuf {
     if let Some(dir) = env::var_os("GHOSTTY_VT_CACHE_DIR").filter(|dir| !dir.is_empty()) {
         return PathBuf::from(dir);
     }
-    let home = env::var_os("HOME").filter(|home| !home.is_empty()).map(PathBuf::from);
+    let home = env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from);
     let base = if cfg!(target_os = "macos") {
         home.map(|home| home.join("Library/Caches"))
     } else {
@@ -450,7 +495,9 @@ fn complete(build: &Path) -> bool {
 fn stale(build: &Path) -> bool {
     fs::metadata(build.join("complete"))
         .and_then(|meta| meta.modified())
-        .is_ok_and(|used| SystemTime::now().duration_since(used).unwrap_or_default() > CACHE_LIFETIME)
+        .is_ok_and(|used| {
+            SystemTime::now().duration_since(used).unwrap_or_default() > CACHE_LIFETIME
+        })
 }
 
 fn optimize() -> &'static str {
@@ -478,12 +525,15 @@ struct Zig {
 
 impl Zig {
     fn locate(command: OsString) -> Self {
-        let output = Command::new(&command).arg("env").output().unwrap_or_else(|error| {
-            panic!(
-                "libghostty-vt needs Zig ({error}); run `mise run setup`, or install the Zig \
+        let output = Command::new(&command)
+            .arg("env")
+            .output()
+            .unwrap_or_else(|error| {
+                panic!(
+                    "libghostty-vt needs Zig ({error}); run `mise run setup`, or install the Zig \
                  version mise.toml pins and put it on PATH"
-            )
-        });
+                )
+            });
         assert!(
             output.status.success(),
             "zig env failed: {}",
@@ -575,7 +625,11 @@ fn copy_tree(from: &Path, to: &Path) {
             copy_tree(&entry.path(), &target);
         } else {
             fs::copy(entry.path(), &target).unwrap_or_else(|error| {
-                panic!("copy {} to {}: {error}", entry.path().display(), target.display())
+                panic!(
+                    "copy {} to {}: {error}",
+                    entry.path().display(),
+                    target.display()
+                )
             });
         }
     }
