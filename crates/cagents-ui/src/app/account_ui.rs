@@ -20,6 +20,7 @@
 //! its pending registration abandoned while its login and files stay.
 //! Other identities join the registry ([`crate::account::registry`]).
 
+use crate::account::login::is_sign_in;
 use cagents_ui_settings::DefaultChoice;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
