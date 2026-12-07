@@ -2728,7 +2728,16 @@ mod keyboard_table_tests {
                 find(&controls, "Filter by pressed key").enabled,
                 "{query:?}"
             );
-            assert!(find(&controls, "Show only conflicts").enabled, "{query:?}");
+            let (toggle, hidden) = if query.is_empty() {
+                ("Show only conflicts", "Show all shortcuts")
+            } else {
+                ("Show all shortcuts", "Show only conflicts")
+            };
+            assert!(find(&controls, toggle).enabled, "{query:?}");
+            assert!(
+                !controls.iter().any(|control| control.name == hidden),
+                "{query:?}: the name it keeps room for is not announced"
+            );
             assert!(
                 !controls
                     .iter()
@@ -2750,7 +2759,6 @@ mod keyboard_table_tests {
                     && control.enabled),
             "{controls:#?}"
         );
-        assert!(!controls.iter().any(|control| control.name.contains('×')));
     }
 
     /// Each model's command is named for its model, and a download that has

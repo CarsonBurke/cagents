@@ -5325,6 +5325,7 @@ impl Application for Editor {
                         Icon::Copy,
                         format!("Copy full diagnostic: {}", row.label),
                     )
+                    .compact()
                     .on_press(Message::Repository(RepositoryAction::CopyDiagnostic {
                         card: tab.id,
                         diagnostic: row.diagnostic.clone(),
