@@ -1030,7 +1030,85 @@ def fixture_processes(task, excluded, owned=None):
     return sorted(found)
 
 
+def user_scope(pid):
+    """The user manager's scope holding `pid`, if it is in one."""
+    try:
+        cgroup = Path(f"/proc/{pid}/cgroup").read_text()
+    except OSError:
+        return None
+    manager = f"user@{os.getuid()}.service"
+    for line in cgroup.splitlines():
+        parts = line.partition("::")[2].split("/")
+        if manager in parts:
+            start = parts.index(manager) + 1
+            for index, part in enumerate(parts[start:], start):
+                if part.endswith(".scope"):
+                    return part, "/sys/fs/cgroup" + "/".join(parts[: index + 1])
+    return None
+
+
+def occupied(directory):
+    """Whether any process is left anywhere under a cgroup directory."""
+    try:
+        return any(
+            Path(root, "cgroup.procs").read_text().strip()
+            for root, _, _ in os.walk(directory)
+        )
+    except FileNotFoundError:
+        return False
+
+
+def systemctl(*arguments):
+    import subprocess
+    return subprocess.run(
+        ["systemctl", "--user", *arguments],
+        env={"PATH": "/usr/bin:/bin", "XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}"},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+
+
+def loaded(unit):
+    try:
+        state = systemctl("show", "--property=LoadState", "--value", unit)
+    except (OSError, ValueError):
+        return False
+    return state.returncode == 0 and state.stdout.strip() not in ("", "not-found")
+
+
+def settle_scopes(scopes):
+    """Fixture processes run in transient user-manager scopes, which systemd
+    collects once they are empty. Check each scope that held one is gone, and
+    stop only those: never a unit no fixture process was seen in."""
+    if not scopes or not Path(f"/run/user/{os.getuid()}/systemd/private").exists():
+        return
+    deadline = time.monotonic() + 5
+    left = sorted(scopes)
+    while left and time.monotonic() < deadline:
+        left = [(unit, path) for unit, path in left if loaded(unit)]
+        if left:
+            time.sleep(0.2)
+    # Every fixture process has exited. A scope something else still runs in,
+    # such as the shell that started the session, isn't the fixture's.
+    left = [(unit, path) for unit, path in left if not occupied(path)]
+    for unit, _ in left:
+        print("removing leftover fixture scope:", unit, flush=True)
+        systemctl("stop", unit)
+        systemctl("reset-failed", unit)
+    left = [unit for unit, _ in left if loaded(unit)]
+    if left:
+        raise RuntimeError(f"fixture scopes survived cleanup: {', '.join(left)}")
+
+
 def settle(task, excluded):
+    scopes = set()
+    settle_processes(task, excluded, scopes)
+    settle_scopes(scopes)
+
+
+def settle_processes(task, excluded, scopes):
     owned = {}
     poller = select.poll()
     try:
@@ -1046,6 +1124,8 @@ def settle(task, excluded):
                     print("ending leftover fixture processes:", *found, flush=True)
                 for pid in found:
                     poller.register(owned[pid], select.POLLIN)
+                    if (scope := user_scope(pid)) is not None:
+                        scopes.add(scope)
                 for pid in [*pending, *found]:
                     try:
                         signal.pidfd_send_signal(owned[pid], signum)
