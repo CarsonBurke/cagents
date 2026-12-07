@@ -1073,6 +1073,16 @@ such as `"$tool/tests/fixtures/account-history.py"
 `--days` for a shorter history. It refuses a directory outside a fixture
 root.
 
+[`tests/fixtures/account-forecast-scene.sh`](../tests/fixtures/account-forecast-scene.sh)
+puts the two accounts of the usage summaries scene behind that history and
+captures what the forecasts show: the status bar's account popover, the
+Accounts pane, and the pane with the pointer over its chart where the side
+draws one. Start with `--codex tool-rows --width 1500 --height 900`; a steps
+file runs `CAGENTS_EVIDENCE_TASK=$task
+"$tool/tests/fixtures/account-forecast-scene.sh" capture`. It needs no seed,
+and for each theme in `THEMES` (default `light dark`) relaunches the app on
+fresh figures and fresh history.
+
 ## Usage reset evidence
 
 `tests/fixtures/usage-reset-scene.sh` prepares invented Claude and Codex

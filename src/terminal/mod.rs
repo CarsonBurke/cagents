@@ -1,6 +1,8 @@
 #[cfg(feature = "host")]
 pub mod holder;
 pub mod ipc;
+#[cfg(any(feature = "host", feature = "ui"))]
+pub mod recovery;
 
 /// Shared connection deadlines and handshake checks for terminal clients.
 #[doc(hidden)]

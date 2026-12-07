@@ -1257,6 +1257,7 @@ dependencies = [
  "async-channel",
  "base64 0.22.1",
  "bitflags 2.13.1",
+ "blake3",
  "cagents-mobile-api",
  "cagents-source-control",
  "clap",

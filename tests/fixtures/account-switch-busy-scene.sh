@@ -55,7 +55,7 @@ if [ "$scene" = prepare ]; then
     "$ne" cli account link codex "~/$alternate"
     "$ne" cli account default codex automatic
     # Record each login and its allowance before the seed is saved.
-    for account in $("$ne" cli account list | awk '$1 ~ /^codex\// {print $1}'); do
+    for account in $("$ne" cli --json account list | jq -r '.data.accounts[] | select(.provider == "codex") | .id'); do
         "$ne" cli account info --account "$account" --refresh
     done
     exit 0

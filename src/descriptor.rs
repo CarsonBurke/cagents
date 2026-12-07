@@ -17,6 +17,9 @@ use std::{
     time::Instant,
 };
 
+mod output_hangup;
+pub(crate) use output_hangup::OutputHangup;
+
 /// Validate an inherited number before taking ownership as a UnixStream.
 #[cfg(feature = "host")]
 pub fn validate_connected_unix_stream(fd: RawFd) -> io::Result<()> {

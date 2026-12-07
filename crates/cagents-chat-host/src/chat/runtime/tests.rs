@@ -5260,6 +5260,7 @@ fn real_unix_websocket_preserves_hidden_history_pongs_and_interrupts_before_clos
             | Update::FailureChanged
             | Update::TurnStarted { .. }
             | Update::SideAnswer(_)
+            | Update::LoginVerificationFinished { .. }
             | Update::Execution { .. } => None,
         })
         .collect();

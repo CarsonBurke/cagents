@@ -342,7 +342,7 @@ impl HandshakeClient {
         let negotiates =
             protocol == PROTOCOL_VERSION && !matches!(self.policy, HandshakePolicy::Source(_));
         let offer = if negotiates {
-            let offer = Capabilities::supported();
+            let offer = Capabilities::for_control_client();
             write_frame(&mut writer, &offer.with_frame(request))?;
             offer
         } else {

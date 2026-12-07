@@ -112,9 +112,12 @@ pub(super) struct ModelRequest {
     pub(super) edit: ModelEdit,
     pub(super) seed_attempt: Option<uuid::Uuid>,
     pub(super) reopen: Option<Arc<ProjectReopen>>,
+    pub(super) device_project_pick: Option<Arc<DeviceProjectPick>>,
     saved_checkout_attempt: Option<uuid::Uuid>,
     placement_close: Option<(uuid::Uuid, Box<crate::workspace_model::views::Pane>)>,
     close_committed_at: Option<std::time::SystemTime>,
+    may_have_been_sent: bool,
+    peer_presentation_retry: bool,
     #[cfg(feature = "development")]
     fixture_unchanged_edge: bool,
 }
@@ -126,9 +129,12 @@ impl From<ModelEdit> for ModelRequest {
             edit,
             seed_attempt,
             reopen: None,
+            device_project_pick: None,
             saved_checkout_attempt: None,
             placement_close: None,
             close_committed_at: None,
+            may_have_been_sent: false,
+            peer_presentation_retry: false,
             #[cfg(feature = "development")]
             fixture_unchanged_edge: false,
         }
@@ -143,6 +149,14 @@ pub struct ProjectReopen {
     cancelled: CancellationToken,
     name: String,
     kind: crate::model::ProjectKind,
+}
+
+/// Correlates a Device folder selection with its own publisher answer.
+#[derive(Debug)]
+pub struct DeviceProjectPick {
+    pub(super) registry: uuid::Uuid,
+    pub(super) cancelled: CancellationToken,
+    pub(super) repository: PathBuf,
 }
 
 /// Issued after checking the workspace hold for an edit or actor dispatch.
@@ -215,6 +229,12 @@ pub enum ModelUpdate {
         edit: ModelEdit,
         views: ViewChanges,
     },
+    /// A first write did not apply and a fresh read found its pane has left the source.
+    MovedPresentationNoop {
+        receipt: EditReceipt,
+        edit: ModelEdit,
+        views: ViewChanges,
+    },
     /// Refresh only the scope whose immutable source fields conflicted. A
     /// revision retry cannot make the captured intent authoritative.
     ScopeConflicted {
@@ -242,6 +262,11 @@ pub enum ModelUpdate {
         registry: Option<uuid::Uuid>,
         repository: PathBuf,
         error: String,
+    },
+    DeviceProjectPicked {
+        pick: Arc<DeviceProjectPick>,
+        registry: uuid::Uuid,
+        result: Result<(), String>,
     },
     /// An edge that changed views, or channel or agent rows beyond what its
     /// edit says, with what it changed: complete views for the scopes it
@@ -1287,16 +1312,38 @@ fn publish_with_mirror(
             });
             continue;
         }
-        if let Some(reopen) = &request.reopen {
-            if reopen.cancelled.is_cancelled() {
-                continue;
-            }
-            if mirror.identity() != Some(reopen.observed_close.registry) {
-                // The window may have queued this on a new registry before
-                // this publisher learned its old connection was superseded.
-                *pending = Some((request, first));
-                return Err("the publisher's connection predates this project reopen".into());
-            }
+        if request
+            .reopen
+            .as_ref()
+            .is_some_and(|reopen| reopen.cancelled.is_cancelled())
+            || request
+                .device_project_pick
+                .as_ref()
+                .is_some_and(|pick| pick.cancelled.is_cancelled())
+        {
+            continue;
+        }
+        let project_registry = request
+            .reopen
+            .as_ref()
+            .map(|reopen| reopen.observed_close.registry)
+            .or_else(|| {
+                request
+                    .device_project_pick
+                    .as_ref()
+                    .map(|pick| pick.registry)
+            });
+        if project_registry
+            .is_some_and(|registry| registry != NO_REGISTRY && mirror.identity() != Some(registry))
+        {
+            // The publisher must reconnect if the window already saw a new registry.
+            let reason = if request.reopen.is_some() {
+                "the publisher's connection predates this project reopen"
+            } else {
+                "the publisher's connection does not match this project selection"
+            };
+            *pending = Some((request, first));
+            return Err(reason.into());
         }
         #[cfg(feature = "development")]
         if let Some(update) = terminal_creation_fixture::update(&request, client)? {
@@ -1307,24 +1354,19 @@ fn publish_with_mirror(
         }
         // Retained until it is sent, so a daemon replaced mid-publish costs a
         // reconnection rather than the edit.
-        *pending = Some((request.clone(), first));
-        let seed_attempt = request.seed_attempt;
-        let saved_checkout_attempt = request.saved_checkout_attempt;
-        let reopen = request.reopen;
-        let placement = request
-            .placement_close
-            .as_ref()
-            .map(|(_, pane)| pane.as_ref());
-        let request = request.edit;
-        match send_with_mirror(
-            client,
-            request.clone(),
-            seed_attempt,
-            reopen.clone(),
-            updates,
-            mirror,
-            placement,
-        ) {
+        *pending = Some((
+            ModelRequest {
+                may_have_been_sent: true,
+                ..request.clone()
+            },
+            first,
+        ));
+        let publication = request;
+        let seed_attempt = publication.seed_attempt;
+        let saved_checkout_attempt = publication.saved_checkout_attempt;
+        let reopen = publication.reopen.clone();
+        let request = &publication.edit;
+        match send_with_mirror(client, &publication, updates, mirror) {
             Ok(()) => {
                 *pending = None;
                 if matches!(&request, ModelEdit::ReorderProjects { .. }) {
@@ -1470,8 +1512,17 @@ fn publish_with_mirror(
                         let _ = updates.send_blocking(ModelUpdate::ReopenFailed {
                             reopen,
                             registry: mirror.identity(),
-                            repository,
+                            repository: repository.clone(),
                             error: error.to_string(),
+                        });
+                    }
+                    if let Some(pick) = publication.device_project_pick
+                        && let Some(registry) = mirror.identity()
+                    {
+                        let _ = updates.send_blocking(ModelUpdate::DeviceProjectPicked {
+                            pick,
+                            registry,
+                            result: Err(error.to_string()),
                         });
                     }
                     // The daemon answered definitively on this connection.
@@ -1492,34 +1543,28 @@ fn send(
     seed_attempt: Option<uuid::Uuid>,
     updates: &async_channel::Sender<ModelUpdate>,
 ) -> Result<(), ControlError> {
-    send_with_mirror(
-        client,
-        edit,
+    let publication = ModelRequest {
         seed_attempt,
-        None,
-        updates,
-        &mut Mirror::default(),
-        None,
-    )
+        ..edit.into()
+    };
+    send_with_mirror(client, &publication, updates, &mut Mirror::default())
 }
 
 const VIEW_CONFLICT_RETRIES: u64 = 8;
 
 fn send_with_mirror(
     client: &mut ControlClient,
-    edit: ModelEdit,
-    seed_attempt: Option<uuid::Uuid>,
-    reopen: Option<Arc<ProjectReopen>>,
+    publication: &ModelRequest,
     updates: &async_channel::Sender<ModelUpdate>,
     mirror: &mut Mirror,
-    placement: Option<&crate::workspace_model::views::Pane>,
 ) -> Result<(), ControlError> {
     use crate::workspace_model::views::{Change, Scope};
-    let mut request = edit;
+    let mut request = publication.edit.clone();
+    let reopen = publication.reopen.as_ref();
     // A retained placement removal has no daemon-side source predicate.
     // Check the descriptor before the first write too: a cold conversion
     // of the registry can reuse a revision held in the saved workspace.
-    if let Some(before) = placement
+    if let Some((_, before)) = &publication.placement_close
         && let ModelEdit::ChangeView {
             scope,
             operation,
@@ -1545,7 +1590,7 @@ fn send_with_mirror(
     let mut conflicts = 0;
     let mut title_busy = 0;
     let receipt = loop {
-        let result = match (&request, reopen.as_deref()) {
+        let result = match (&request, reopen) {
             (
                 ModelEdit::ReopenProject {
                     repository,
@@ -1623,7 +1668,10 @@ fn send_with_mirror(
                 };
                 let original = match change {
                     Change::RemoveSource { before, .. } => Some(&*before),
-                    Change::Remove { .. } => placement,
+                    Change::Remove { .. } => publication
+                        .placement_close
+                        .as_ref()
+                        .map(|(_, pane)| pane.as_ref()),
                     _ => None,
                 };
                 let removal_changed = removal
@@ -1640,6 +1688,17 @@ fn send_with_mirror(
                         error: error.to_string(),
                     });
                     return Ok(());
+                }
+                if publication.peer_presentation_retry
+                    && let Change::Update { before, pane } = change
+                    && let Some(current) = view
+                        .as_ref()
+                        .and_then(|view| view.panes.iter().find(|current| current.id == pane.id))
+                {
+                    // Another window may have edited the destination since
+                    // its owner was read. Recheck the editable fields.
+                    *pane = super::shared_views::moved_presentation(before, pane, current);
+                    before.clone_from(current);
                 }
                 mirror.install_at(scope.clone(), view.clone(), read_sequence);
                 *expected_revision = view.as_ref().map_or(0, |view| view.revision);
@@ -1667,15 +1726,52 @@ fn send_with_mirror(
             _ => {}
         }
     }
+    let moved_presentation = match &request {
+        ModelEdit::ChangeView { scope, change, .. }
+            if !publication.may_have_been_sent && receipt.effects.views.is_empty() =>
+        {
+            super::shared_views::peer_transfer_presentation(change).map(|card| (scope, card))
+        }
+        _ => None,
+    };
+    let mut moved_noop = false;
     for scope in scopes {
         let (view, read_sequence) = client.read_workspace_view(scope.clone())?;
+        if moved_presentation.is_some_and(|(source, card)| {
+            source == &scope
+                && read_sequence == receipt.sequence
+                && view
+                    .as_ref()
+                    .is_none_or(|view| !view.panes.iter().any(|pane| pane.id == card))
+        }) {
+            // Prove the old owner lacked the pane when the write ran. A
+            // later read could instead reflect a move after a legitimate
+            // no-op. Once proved, a complete read identifies the new owner.
+            let model = client.read_workspace_model()?;
+            let _ = updates.send_blocking(ModelUpdate::Read(model));
+            moved_noop = true;
+        }
         let installed = mirror.install_at(scope, view, read_sequence);
         views.observed.extend(installed.observed);
         views.views.extend(installed.views);
         views.removed.extend(installed.removed);
         views.absent.extend(installed.absent);
     }
-    let update = if let Some(attempt) = seed_attempt {
+    let project_answer = publication.device_project_pick.as_ref().map(|pick| {
+        let opened = receipt
+            .effects
+            .projects
+            .iter()
+            .any(|row| row.repository == pick.repository);
+        ModelUpdate::DeviceProjectPicked {
+            pick: Arc::clone(pick),
+            registry: receipt.identity,
+            result: opened
+                .then_some(())
+                .ok_or_else(|| "The project closed while it was opening. Open it again.".into()),
+        }
+    });
+    let update = if let Some(attempt) = publication.seed_attempt {
         ModelUpdate::SeedCommitted {
             attempt,
             receipt,
@@ -1684,7 +1780,13 @@ fn send_with_mirror(
         }
     } else if let Some(reopen) = reopen {
         ModelUpdate::ReopenCommitted {
-            reopen,
+            reopen: Arc::clone(reopen),
+            receipt,
+            edit: request,
+            views,
+        }
+    } else if moved_noop {
+        ModelUpdate::MovedPresentationNoop {
             receipt,
             edit: request,
             views,
@@ -1697,6 +1799,9 @@ fn send_with_mirror(
         }
     };
     let _ = updates.send_blocking(update);
+    if let Some(answer) = project_answer {
+        let _ = updates.send_blocking(answer);
+    }
     Ok(())
 }
 
@@ -2321,6 +2426,22 @@ impl Cagents {
         // A registry receipt can arrive after this scope began another seed.
         // Fence it before installing rows or capturing any projection source.
         let update = match update {
+            ModelUpdate::MovedPresentationNoop {
+                receipt,
+                edit,
+                views,
+            } => {
+                if self.workspace_model.observes_registry(receipt.identity)
+                    && let ModelEdit::ChangeView { operation, .. } = &edit
+                {
+                    self.allow_peer_presentation_retry(*operation);
+                }
+                ModelUpdate::Committed {
+                    receipt,
+                    edit,
+                    views,
+                }
+            }
             ModelUpdate::ReopenCommitted {
                 reopen,
                 receipt,
@@ -2737,7 +2858,9 @@ impl Cagents {
                 };
                 Task::batch([reconcile, activation, self.sync_chrome()])
             }
-            ModelUpdate::SeedCommitted { .. } | ModelUpdate::ReopenCommitted { .. } => {
+            ModelUpdate::SeedCommitted { .. }
+            | ModelUpdate::ReopenCommitted { .. }
+            | ModelUpdate::MovedPresentationNoop { .. } => {
                 unreachable!("scoped receipts are fenced before projection")
             }
             ModelUpdate::ConnectedClosed {
@@ -3042,13 +3165,14 @@ impl Cagents {
             }
             ModelUpdate::Unavailable(error) => {
                 self.validate_reopening_chat_proof(None);
+                let device_pick = self.fail_device_project_pick(error.clone());
                 if self.shared_views.reopening.is_some() {
                     self.set_workspace_reopening(Some(
                         super::shared_views::WorkspaceReopening::Unverified,
                     ));
                     // The writer stays fenced, but the first sends waiting
                     // for this registry have received a definitive refusal.
-                    return self.refuse_first_sends_without_registry();
+                    return Task::batch([device_pick, self.refuse_first_sends_without_registry()]);
                 }
                 tracing::debug!(%error, "this daemon has no shared workspace model");
                 self.shared_views.registry_unavailable = true;
@@ -3063,6 +3187,7 @@ impl Cagents {
                     sends,
                     self.attach_next_restored_agent(),
                     default,
+                    device_pick,
                 ])
             }
             ModelUpdate::Read(model) => {
@@ -3091,6 +3216,11 @@ impl Cagents {
                 );
                 self.apply_closed_project_tombstones()
             }
+            ModelUpdate::DeviceProjectPicked {
+                pick,
+                registry,
+                result,
+            } => self.finish_device_project_pick(&pick, registry, result),
             ModelUpdate::Changed { .. } => {
                 unreachable!("a changed edge is applied with its own projection")
             }
@@ -3110,6 +3240,7 @@ impl Cagents {
         self.browser_agents.reconnected();
         let old_seed_refusals = self.join_workspace_model(model.identity);
         self.install_workspace_model_snapshot(model);
+        let device_pick = self.check_device_project_pick_registry();
         self.shared_views.closed.extend(closed);
         let opened = self.rebind_published_project_reopens();
         let closed = self.apply_closed_project_tombstones();
@@ -3131,7 +3262,7 @@ impl Cagents {
                 }
             }
         }
-        Task::batch([closed, reconciled])
+        Task::batch([closed, reconciled, device_pick])
     }
 
     /// Installs one observed change and projects it once. A publishing window
@@ -5351,7 +5482,7 @@ impl Cagents {
         self.project_ui.opened.insert(repository.clone());
         if let Some(target) = self.project_ui.reopening.get(&project_id) {
             let observed = target.observed;
-            let queued = self.publish_picked_project(repository, name, kind, observed);
+            let queued = self.publish_picked_project(repository, name, kind, observed, None);
             if !queued || observed.is_none_or(|seen| seen.registry != self.workspace_model.identity)
             {
                 self.project_ui.reopening.remove(&project_id);
@@ -5371,39 +5502,45 @@ impl Cagents {
         name: String,
         kind: crate::model::ProjectKind,
         observed: Option<crate::workspace_model::ProjectCloseObservation>,
+        device_project_pick: Option<Arc<DeviceProjectPick>>,
     ) -> bool {
         let Some(admission) = self.workspace_write_admission() else {
             return false;
         };
+        if device_project_pick.is_some() && self.shared_views.registry_unavailable {
+            return false;
+        }
         let identity = self.workspace_model.identity;
         let known_closed = self.workspace_model.closed_projects.contains(&repository);
-        let Some(observed) = observed.filter(|observed| observed.registry == identity) else {
-            if known_closed {
+        let mut request = match observed.filter(|observed| observed.registry == identity) {
+            Some(observed_close) => {
+                let mut request = ModelRequest::from(ModelEdit::ReopenProject {
+                    repository,
+                    name: name.clone(),
+                    kind,
+                });
+                request.reopen = Some(Arc::new(ProjectReopen {
+                    observed_close,
+                    cancelled: CancellationToken::new(),
+                    name,
+                    kind,
+                }));
+                request
+            }
+            None if known_closed => {
                 self.status = Some(TransientNotice::warning(
                     "The project closed while it was opening. Open it again.",
                 ));
                 return false;
             }
-            return self.publish_admitted_model_edit(
-                &admission,
-                ModelEdit::OpenProject {
-                    repository,
-                    name,
-                    kind,
-                },
-            );
+            None => ModelEdit::OpenProject {
+                repository,
+                name,
+                kind,
+            }
+            .into(),
         };
-        let mut request = ModelRequest::from(ModelEdit::ReopenProject {
-            repository,
-            name: name.clone(),
-            kind,
-        });
-        request.reopen = Some(Arc::new(ProjectReopen {
-            observed_close: observed,
-            cancelled: CancellationToken::new(),
-            name,
-            kind,
-        }));
+        request.device_project_pick = device_project_pick;
         self.publish_model_request(&admission, request)
     }
 
@@ -5457,6 +5594,17 @@ impl Cagents {
         edit: ModelEdit,
     ) -> bool {
         self.publish_model_request(admission, edit.into())
+    }
+
+    pub(super) fn publish_peer_presentation_retry(&mut self, edit: ModelEdit) -> bool {
+        let Some(admission) = self.workspace_write_admission() else {
+            return false;
+        };
+        let request = ModelRequest {
+            peer_presentation_retry: true,
+            ..edit.into()
+        };
+        self.publish_model_request(&admission, request)
     }
 
     pub(super) fn publish_pending_pane_close(
@@ -5531,7 +5679,10 @@ impl Cagents {
             let Some(reopen) = request.reopen.as_ref() else {
                 return false;
             };
-            Some((repository.clone(), Arc::clone(reopen)))
+            request
+                .device_project_pick
+                .is_none()
+                .then(|| (repository.clone(), Arc::clone(reopen)))
         } else {
             None
         };

@@ -281,6 +281,11 @@ pub struct BrowserFactoryBinding {
 #[derive(Debug, PartialEq, Eq)]
 enum TerminalStartMode {
     Attach(HostSessionProof),
+    AttachRecovered {
+        proof: HostSessionProof,
+        worker: uuid::Uuid,
+        started_here: bool,
+    },
     Spawn(LaunchRecipe),
 }
 
@@ -4548,7 +4553,7 @@ pub enum Message {
     AutomationReceived {
         sequence: u64,
         result: Arc<Result<crate::automations::Response, String>>,
-        host: Option<HostSessionProof>,
+        receipt_source: Option<(CardId, HostSessionProof)>,
     },
     WorkUi(crate::work_ui::Action),
     /// A new reading of this window's device's load.
@@ -6129,6 +6134,8 @@ impl Cagents {
         let shared = self.attaches_as_shared(card);
         let reserved = reservation.is_some();
         let shared_retry = self.pane_is_shared(card) && explicit_retry && !reserved;
+        let device_recovery =
+            crate::device::is_remote() && session.continuity.live_proof().is_some();
         let terminal = if shared_retry && session.continuity.live_proof().is_none() {
             session.predecessor.unwrap_or(session.id)
         } else {
@@ -6189,6 +6196,17 @@ impl Cagents {
                     };
                     let hosted = hosted.ok_or(SHARED_TERMINAL_DISCONNECTED)?;
                     shared_terminal_attachment(hosted.session, client.proof().clone(), socket)
+                } else if device_recovery {
+                    let requested = intent != TerminalStartIntent::Background;
+                    recover_device_terminal(
+                        session,
+                        requested.then(|| crate::terminal_ipc::named::TerminalRecoveryOpen {
+                            explicit_retry,
+                            options: config.clone().into(),
+                            capture: retry_source.clone().map(Box::new),
+                        }),
+                    )?
+                    .ok_or("The device no longer hosts this terminal. Reconnect it to continue.")?
                 } else {
                     recover_terminal(session, explicit_retry)?
                 };
@@ -18822,6 +18840,10 @@ impl Cagents {
     /// message comes to. On the way it notes the focus in the tab history
     /// and ends a workspace preview the message takes the keyboard from.
     fn hold(&mut self, message: Message) -> ControlFlow<Task<Message>, Message> {
+        // A delivered drop ends hover even when a gate refuses its payload.
+        if let Message::ChatUi(chat_ui::Action::Dropped(target, _)) = &message {
+            self.set_chat_drop_hover(*target, false);
+        }
         if crate::device::is_remote() {
             match &message {
                 Message::GitUi(_)
@@ -21332,9 +21354,14 @@ impl Cagents {
             Message::AutomationUi(action) => self.update_automation_ui(action),
             Message::Commands(action) => self.update_commands(action),
             Message::PermissionReviewer(action) => self.update_permission_reviewer(action),
-            Message::AutomationReceived { sequence, result, host } => {
-                self.apply_automation_ui(crate::automation_ui::Action::Received { sequence, result }, host)
-            }
+            Message::AutomationReceived {
+                sequence,
+                result,
+                receipt_source,
+            } => self.apply_automation_ui(
+                crate::automation_ui::Action::Received { sequence, result },
+                receipt_source,
+            ),
             Message::WorkUi(action) => self.update_work_ui(action),
             Message::WorktreesUi(action) => self.update_worktrees_ui(action),
             Message::CandidatesUi(action) => self.update_candidates_ui(action),
@@ -22270,6 +22297,8 @@ fn restored_attachment(
 ) -> Result<Option<(daemon_recovery::RecoveredTerminal, TerminalStartMode)>, String> {
     let (recovered, mode) = if shared {
         hosted_shared_terminal(connect()?, session.id)?
+    } else if crate::device::is_remote() && session.continuity.live_proof().is_some() {
+        return recover_device_terminal(session, None);
     } else {
         recover_terminal(session, false)?
     };
@@ -22314,6 +22343,72 @@ fn recover_terminal(
     Ok((recovered, mode))
 }
 
+fn recover_device_terminal(
+    source: TerminalSession,
+    open: Option<crate::terminal_ipc::named::TerminalRecoveryOpen>,
+) -> Result<Option<(daemon_recovery::RecoveredTerminal, TerminalStartMode)>, String> {
+    let daemon = if open.is_some() {
+        crate::terminal::connect_ready_daemon_for_explicit_action()
+            .map_err(|error| error.to_string())?
+    } else {
+        let socket =
+            crate::terminal::existing_daemon_socket_path().map_err(|error| error.to_string())?;
+        let client =
+            crate::control::ControlClient::connect(&socket).map_err(|error| error.to_string())?;
+        crate::terminal::ReadyDaemon { socket, client }
+    };
+    recover_device_terminal_on(daemon, source, open)
+}
+
+fn recover_device_terminal_on(
+    crate::terminal::ReadyDaemon { socket, mut client }: crate::terminal::ReadyDaemon,
+    source: TerminalSession,
+    open: Option<crate::terminal_ipc::named::TerminalRecoveryOpen>,
+) -> Result<Option<(daemon_recovery::RecoveredTerminal, TerminalStartMode)>, String> {
+    use crate::{control::ControlError, terminal_ipc::capabilities::Capability};
+
+    if !client.supports(Capability::RecoverTerminal) {
+        let update_required =
+            "Update cagents on the selected device to recover this saved terminal";
+        let proof = client.proof().clone();
+        if !source.continuity.can_resume_live(&proof) {
+            return Err(update_required.into());
+        }
+        let terminals = client.list().map_err(ControlError::reason)?;
+        let existing =
+            crate::terminal::recovery::live_on_original_host(&source, &proof, &terminals)
+                .ok_or(update_required)?;
+        return Ok(Some(shared_terminal_attachment(
+            existing.session.clone(),
+            proof,
+            socket,
+        )));
+    }
+    let recovered = client
+        .recover_terminal_on_device(crate::terminal_ipc::named::RecoverTerminal {
+            source,
+            open: open.map(Box::new),
+        })
+        .map_err(ControlError::reason)?;
+    Ok(recovered.map(|recovered| {
+        let proof = client.proof().clone();
+        (
+            daemon_recovery::RecoveredTerminal {
+                attach_completed: recovered.completed,
+                session: recovered.session,
+                expected_host: Some(proof.clone()),
+                recovery_lease: None,
+                socket: Some(socket),
+            },
+            TerminalStartMode::AttachRecovered {
+                proof,
+                worker: recovered.worker,
+                started_here: recovered.started_here,
+            },
+        )
+    }))
+}
+
 fn open_terminal(
     admission: Option<&workspace_model_sync::WorkspaceWriteAdmission>,
     card: CardId,
@@ -22333,7 +22428,14 @@ fn open_terminal(
     // launch with no proof to keep would have gone ahead on a new daemon,
     // which the pane's Retry still does.
     let socket = recovered.socket;
-    let spawned = matches!(&mode, TerminalStartMode::Spawn(_));
+    let spawned = matches!(
+        &mode,
+        TerminalStartMode::Spawn(_)
+            | TerminalStartMode::AttachRecovered {
+                started_here: true,
+                ..
+            }
+    );
     if spawned && admission.is_none() {
         return Err(chat_ui::WAITING_FOR_WORKSPACE.into());
     }
@@ -22355,6 +22457,9 @@ fn open_terminal(
     let handle = match mode {
         TerminalStartMode::Attach(proof) => {
             HostedTerminalHandle::connect_at(socket, session.id, Some(proof), wake)
+        }
+        TerminalStartMode::AttachRecovered { proof, worker, .. } => {
+            HostedTerminalHandle::connect_recovered_at(socket, session.id, proof, worker, wake)
         }
         TerminalStartMode::Spawn(recipe) => {
             if crate::device::is_remote()

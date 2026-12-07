@@ -2,8 +2,9 @@
 
 use super::*;
 use crate::terminal_ipc::named::{
-    ChatOpenHistory, ChatOpenHistoryReply, NamedEnvelope, Operation, PrepareTerminalTranscript,
-    ReopenObservedProject, ReopenObservedProjectReply, WorkspaceSequence, WorkspaceSequenceReply,
+    AttachCheckedTerminal, AttachCheckedTerminalReply, ChatOpenHistory, ChatOpenHistoryReply,
+    NamedEnvelope, Operation, PrepareTerminalTranscript, RecoverTerminal, ReopenObservedProject,
+    ReopenObservedProjectReply, WorkspaceSequence, WorkspaceSequenceReply,
 };
 
 /// One exact reservation may ask this connection’s daemon to choose its path.
@@ -54,9 +55,10 @@ pub(super) fn serve(
         );
         return false;
     }
-    let _custody_reply = if frame.capability() == Some(ChatOpenHistory::CAPABILITY)
-        && negotiated.contains(ChatOpenHistory::CAPABILITY)
-    {
+    let capability = frame.capability().filter(|&name| negotiated.contains(name));
+    let replay =
+        (capability == Some(AttachCheckedTerminal::CAPABILITY)).then(|| delivery.replay_hold());
+    let _custody_reply = if capability == Some(ChatOpenHistory::CAPABILITY) {
         match CustodyReply::new(host, client_id) {
             Ok(reply) => Some(reply),
             Err(error) => return push_error(delivery, host, frame.request_id, error).is_ok(),
@@ -70,8 +72,8 @@ pub(super) fn serve(
             client_id,
             stream,
             &frame,
-            proof,
-            negotiated,
+            &proof,
+            capability,
             pending_transcript,
         )
     }))
@@ -83,9 +85,25 @@ pub(super) fn serve(
         ))
     });
     match result {
-        Ok(reply) => delivery
-            .push(super::super::delivery::Outbound::named(reply))
-            .is_ok(),
+        Ok((reply, extras)) => {
+            let reply = super::super::delivery::Outbound::named(reply);
+            if let Some(replay) = replay {
+                replay.push(reply).is_ok()
+                    && extras.into_iter().all(|message| {
+                        replay
+                            .push(ServerEnvelope {
+                                version: PROTOCOL_VERSION,
+                                request_id: None,
+                                proof: proof.clone(),
+                                message,
+                            })
+                            .is_ok()
+                    })
+            } else {
+                debug_assert!(extras.is_empty());
+                delivery.push(reply).is_ok()
+            }
+        }
         Err(error) => push_error(delivery, host, frame.request_id, error).is_ok(),
     }
 }
@@ -95,13 +113,12 @@ fn dispatch(
     client_id: ClientId,
     stream: &UnixStream,
     frame: &NamedEnvelope,
-    proof: HostSessionProof,
-    negotiated: Capabilities,
+    proof: &HostSessionProof,
+    capability: Option<crate::terminal_ipc::capabilities::Capability>,
     pending_transcript: &mut Option<PendingTranscript>,
-) -> Result<NamedEnvelope, ProtocolError> {
-    use crate::workspace_model::metadata;
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    use crate::{device_service, workspace_model::metadata};
 
-    let capability = frame.capability().filter(|&name| negotiated.contains(name));
     match capability {
         Some(WorkspaceSequence::CAPABILITY) => {
             frame.decode_payload::<WorkspaceSequence>().map_err(|_| {
@@ -116,24 +133,21 @@ fn dispatch(
             let request = ClientRequest::ReadWorkspaceMetadata {
                 query: metadata::Query::Sequence,
             };
-            let (reply, _, _) = process_wire_request(host, client_id, request, Some(stream), None)
-                .map_err(WireFailure::reply)?;
-            match reply {
+            let (response, _, _) =
+                process_wire_request(host, client_id, request, Some(stream), None)
+                    .map_err(WireFailure::reply)?;
+            match response {
                 crate::terminal_ipc::PreparedResponse::Decoded(
                     ServerResponse::WorkspaceMetadata(metadata::Reply::Sequence {
                         identity,
                         sequence,
                     }),
-                ) => NamedEnvelope::new(
-                    frame.version,
-                    frame.request_id,
+                ) => reply::<WorkspaceSequence>(
+                    frame,
                     proof,
-                    WorkspaceSequence::CAPABILITY,
                     WorkspaceSequenceReply { identity, sequence },
-                )
-                .map_err(|error| {
-                    ProtocolError::new(ProtocolErrorCode::Internal, error.to_string(), false)
-                }),
+                    Vec::new(),
+                ),
                 _ => Err(ProtocolError::new(
                     ProtocolErrorCode::Internal,
                     "workspace sequence request returned an unexpected reply",
@@ -175,16 +189,56 @@ fn dispatch(
                     false,
                 ));
             };
-            NamedEnvelope::new(
-                frame.version,
-                frame.request_id,
+            reply::<ChatOpenHistory>(
+                frame,
                 proof,
-                ChatOpenHistory::CAPABILITY,
                 ChatOpenHistoryReply { session, snapshot },
+                Vec::new(),
             )
-            .map_err(|error| {
-                ProtocolError::new(ProtocolErrorCode::Internal, error.to_string(), false)
-            })
+        }
+        Some(RecoverTerminal::CAPABILITY) => {
+            let recovery = payload::<RecoverTerminal>(frame)?;
+            let recovered = super::terminal_recovery::answer(host, client_id, &recovery, stream)
+                .map_err(WireFailure::reply)?;
+            reply::<RecoverTerminal>(frame, proof, recovered, Vec::new())
+        }
+        Some(AttachCheckedTerminal::CAPABILITY) => {
+            let attach = payload::<AttachCheckedTerminal>(frame)?;
+            let request = ClientRequest::Attach {
+                terminal_id: attach.terminal_id,
+                after_generation: attach.after_generation,
+                after_event_sequence: attach.after_event_sequence,
+            };
+            let gate = control_gate(host);
+            let _shared = gate.shared();
+            ensure_request_open(host, &request)?;
+            ensure_startup_recovery_request(host, &request)?;
+            super::super::agent_execution::terminals::admit(host, client_id, &request)?;
+            super::super::account_lifecycle::admit(host, &request)?;
+            super::super::worktree_removal::admit(host, &request)?;
+            if request_abandoned(stream, true) {
+                return Err(WireFailure::Abandoned.reply());
+            }
+            let (response, extras, _) = attach_terminal_for_replay(
+                host,
+                client_id,
+                attach.terminal_id,
+                attach.after_generation,
+                attach.after_event_sequence,
+                Some(attach.worker),
+            )?;
+            let ServerResponse::Attached { terminal } = response else {
+                unreachable!("checked attachment uses the standard terminal replay")
+            };
+            reply::<AttachCheckedTerminal>(
+                frame,
+                proof,
+                AttachCheckedTerminalReply {
+                    terminal,
+                    worker: attach.worker,
+                },
+                extras,
+            )
         }
         Some(ReopenObservedProject::CAPABILITY) => {
             let request = frame
@@ -197,23 +251,48 @@ fn dispatch(
                     )
                 })?;
             let receipt = reopen_observed_project(host, client_id, stream, request)?;
-            let reply = ReopenObservedProjectReply::from_receipt(receipt).ok_or_else(|| {
+            let opened = ReopenObservedProjectReply::from_receipt(receipt).ok_or_else(|| {
                 ProtocolError::new(
                     ProtocolErrorCode::Internal,
                     "project reopen did not return its project row",
                     false,
                 )
             })?;
-            NamedEnvelope::new(
-                frame.version,
-                frame.request_id,
-                proof,
-                ReopenObservedProject::CAPABILITY,
-                reply,
-            )
-            .map_err(|error| {
-                ProtocolError::new(ProtocolErrorCode::Internal, error.to_string(), false)
-            })
+            reply::<ReopenObservedProject>(frame, proof, opened, Vec::new())
+        }
+        Some(device_service::editor::Request::CAPABILITY) => {
+            use device_service::editor::Request;
+            let request = frame.decode_payload::<Request>().map_err(|_| {
+                ProtocolError::new(
+                    ProtocolErrorCode::InvalidRequest,
+                    "invalid Device editor request",
+                    false,
+                )
+            })?;
+            let (root, path) = match &request {
+                Request::Read { root, path } | Request::Write { root, path, .. } => (root, path),
+            };
+            // Both editor operations use the baseline Device file admission.
+            // The versioned operation itself runs only under that admission.
+            let baseline = ClientRequest::DeviceOperation {
+                operation: device_service::Operation::Read {
+                    root: root.clone(),
+                    path: path.clone(),
+                },
+            };
+            ensure_request_open(host, &baseline)?;
+            ensure_startup_recovery_request(host, &baseline)?;
+            let gate = control_gate(host);
+            let _shared = gate.shared();
+            ensure_request_open(host, &baseline)?;
+            ensure_startup_recovery_request(host, &baseline)?;
+            super::super::agent_execution::terminals::admit(host, client_id, &baseline)?;
+            super::super::account_lifecycle::admit(host, &baseline)?;
+            super::super::worktree_removal::admit(host, &baseline)?;
+            let saved = device_service::editor::execute(request).map_err(|error| {
+                ProtocolError::new(ProtocolErrorCode::InvalidRequest, error, false)
+            })?;
+            reply::<Request>(frame, proof, saved, Vec::new())
         }
         Some(PrepareTerminalTranscript::CAPABILITY) => {
             let request = frame
@@ -242,16 +321,7 @@ fn dispatch(
                     path,
                 });
             }
-            NamedEnvelope::new(
-                frame.version,
-                frame.request_id,
-                proof,
-                PrepareTerminalTranscript::CAPABILITY,
-                path,
-            )
-            .map_err(|error| {
-                ProtocolError::new(ProtocolErrorCode::Internal, error.to_string(), false)
-            })
+            reply::<PrepareTerminalTranscript>(frame, proof, path, Vec::new())
         }
         _ => Err(ProtocolError::new(
             ProtocolErrorCode::InvalidRequest,
@@ -297,4 +367,31 @@ fn reopen_observed_project(
     )?;
     crate::daemon::wake();
     Ok(receipt)
+}
+
+fn payload<R: Operation>(frame: &NamedEnvelope) -> Result<R, ProtocolError> {
+    frame.decode_payload().map_err(|_| {
+        ProtocolError::new(
+            ProtocolErrorCode::InvalidRequest,
+            "invalid named request payload",
+            false,
+        )
+    })
+}
+
+fn reply<R: Operation>(
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+    payload: R::Reply,
+    extras: Vec<ServerMessage>,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    NamedEnvelope::new(
+        frame.version,
+        frame.request_id,
+        proof.clone(),
+        R::CAPABILITY,
+        payload,
+    )
+    .map(|reply| (reply, extras))
+    .map_err(|error| ProtocolError::new(ProtocolErrorCode::Internal, error.to_string(), false))
 }

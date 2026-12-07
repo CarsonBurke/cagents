@@ -1,6 +1,6 @@
 //! Window-wide backend selection. Remote connections use the user's SSH trust
 //! configuration, never a network listener or a copied credential store.
-use output_hangup::OutputHangup;
+use crate::descriptor::OutputHangup;
 use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
@@ -19,7 +19,6 @@ use std::{
 mod multiplex;
 #[cfg(test)]
 mod no_start_tests;
-mod output_hangup;
 pub mod placement;
 pub mod provision;
 pub mod window_retirement;

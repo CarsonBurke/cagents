@@ -195,6 +195,132 @@ fn refused_seed_is_reported_to_the_window() {
 }
 
 #[test]
+fn an_empty_presentation_receipt_reads_the_new_owner_only_if_the_source_lost_the_pane() {
+    use crate::workspace_model::views::{Change, Pane, Scope, View};
+
+    for (moved, prior_send, read_sequence) in [
+        (false, false, 2),
+        (true, false, 2),
+        (true, true, 2),
+        (true, false, 4),
+    ] {
+        let proves_move = moved && !prior_send && read_sequence == 2;
+        let app = super::super::tests::context_inspector_test_app(true);
+        let before = Pane::from_card(&app.durable.cards[0], None).unwrap();
+        let mut desired = before.clone();
+        desired.user_title = Some("New pane title".into());
+        let scope = Scope::Channel(ChannelId::new());
+        let edit = ModelEdit::ChangeView {
+            scope: scope.clone(),
+            expected_revision: 1,
+            operation: uuid::Uuid::new_v4(),
+            change: Change::Update {
+                before: before.clone(),
+                pane: desired.clone(),
+            },
+        };
+        let identity = uuid::Uuid::new_v4();
+        let expected = edit.clone();
+        let (mut client, server) = publisher_connection(move |peer, proof| {
+            let request: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+            assert_eq!(
+                request.request,
+                ClientRequest::ApplyWorkspaceEdit { edit: expected }
+            );
+            publisher_reply(
+                peer,
+                proof,
+                request.request_id,
+                ServerMessage::Response {
+                    response: ServerResponse::WorkspaceEdit(EditReceipt {
+                        identity,
+                        sequence: 2,
+                        effects: EditEffects::default(),
+                    }),
+                },
+            );
+
+            let read: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+            assert_eq!(
+                read.request,
+                ClientRequest::ReadWorkspaceView {
+                    scope: scope.clone()
+                }
+            );
+            let mut source = View::empty(scope);
+            source.revision = 2;
+            if moved {
+                source.retired.push(before.id);
+            } else {
+                source.panes.push(desired);
+            }
+            publisher_reply(
+                peer,
+                proof,
+                read.request_id,
+                ServerMessage::Response {
+                    response: ServerResponse::WorkspaceView {
+                        view: Some(source.clone()),
+                        sequence: read_sequence,
+                    },
+                },
+            );
+            if proves_move {
+                let read: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+                assert_eq!(read.request, ClientRequest::ReadWorkspaceModel);
+                let mut successor = View::empty(Scope::Channel(ChannelId::new()));
+                successor.panes.push(before);
+                publisher_reply(
+                    peer,
+                    proof,
+                    read.request_id,
+                    ServerMessage::Response {
+                        response: ServerResponse::WorkspaceModel {
+                            model: WorkspaceModel {
+                                identity,
+                                sequence: 2,
+                                views: vec![source, successor],
+                                ..WorkspaceModel::default()
+                            },
+                        },
+                    },
+                );
+            }
+        });
+        let (send_updates, updates) = async_channel::unbounded();
+        let publication = ModelRequest {
+            may_have_been_sent: prior_send,
+            ..edit.clone().into()
+        };
+        send_with_mirror(
+            &mut client,
+            &publication,
+            &send_updates,
+            &mut Mirror::default(),
+        )
+        .unwrap();
+        if proves_move {
+            assert!(matches!(
+                updates.try_recv().unwrap(),
+                ModelUpdate::Read(model) if model.identity == identity && model.views.len() == 2
+            ));
+            assert!(matches!(
+                updates.try_recv().unwrap(),
+                ModelUpdate::MovedPresentationNoop { edit: committed, .. } if committed == edit
+            ));
+        } else {
+            assert!(matches!(
+                updates.try_recv().unwrap(),
+                ModelUpdate::Committed { edit: committed, .. } if committed == edit
+            ));
+        }
+        assert!(updates.try_recv().is_err());
+        drop(client);
+        server.join().unwrap();
+    }
+}
+
+#[test]
 fn successful_seed_publishes_its_attempt_with_the_scoped_delta_receipt() {
     use crate::workspace_model::{
         delta::ViewRevision,
@@ -1554,7 +1680,7 @@ fn a_source_conflict_drains_the_stale_request_without_an_applied_receipt() {
     let mut client = ControlClient::from_stream(client_stream).unwrap();
     let (tx, rx) = async_channel::unbounded();
     let mut mirror = Mirror::default();
-    send_with_mirror(&mut client, first_edit, None, None, &tx, &mut mirror, None).unwrap();
+    send_with_mirror(&mut client, &first_edit.into(), &tx, &mut mirror).unwrap();
     assert!(
         matches!(rx.try_recv().unwrap(), ModelUpdate::ScopeConflicted {
         operation, change: actual, views, ..
@@ -1564,7 +1690,7 @@ fn a_source_conflict_drains_the_stale_request_without_an_applied_receipt() {
         rx.try_recv().is_err(),
         "a refused source edit has no commit receipt"
     );
-    send_with_mirror(&mut client, next_edit, None, None, &tx, &mut mirror, None).unwrap();
+    send_with_mirror(&mut client, &next_edit.into(), &tx, &mut mirror).unwrap();
     assert!(matches!(rx.try_recv().unwrap(), ModelUpdate::Committed {
         edit: ModelEdit::ChangeView { operation, .. }, ..
     } if operation == next));
@@ -5871,7 +5997,8 @@ fn an_observed_reopen_cancels_an_outstanding_publication_for_the_previous_close(
                 repository.clone(),
                 remote.name,
                 remote.kind,
-                Some(observed)
+                Some(observed),
+                None,
             ));
         }
         let pending = requests.try_recv_request().expect("queued explicit reopen");
@@ -8868,6 +8995,7 @@ fn an_update_of_another_kind_meets_the_window_reconciled_after_the_edges_before_
         "repo".into(),
         ProjectKind::Git,
         Some(project_close_at(baseline.identity, baseline.sequence)),
+        None,
     ));
     let reopen = requests.try_recv_request().unwrap().reopen.unwrap();
     // A failed reopen reconciles nothing itself; one at a time, it would
@@ -10421,16 +10549,9 @@ fn source_bound_closes_settle_on_replacement_or_retry_exhaustion() {
         let mut mirror = Mirror::default();
         mirror.install_at(scope, Some(current.clone()), 2);
         let (updates, received) = async_channel::unbounded();
-        send_with_mirror(
-            &mut client,
-            edit,
-            None,
-            None,
-            &updates,
-            &mut mirror,
-            placement.as_ref(),
-        )
-        .unwrap();
+        let mut request = ModelRequest::from(edit);
+        request.placement_close = placement.map(|pane| (uuid::Uuid::nil(), Box::new(pane)));
+        send_with_mirror(&mut client, &request, &updates, &mut mirror).unwrap();
         drop(client);
         server.join().unwrap();
         if !placement_only {
