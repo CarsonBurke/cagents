@@ -5755,7 +5755,7 @@ fn named_device_terminal_recovery_replays_once_and_binds_both_reads_to_its_worke
     assert_eq!(view.panes[0].kind, CardKind::Terminal(detached));
     let capture = CapturedTerminalSource {
         registry: model.identity,
-        repository: root,
+        repository: root.clone(),
         scope: scope.clone(),
         view_revision: view.revision,
         model_sequence: model.sequence,
@@ -5852,6 +5852,9 @@ fn named_device_terminal_recovery_replays_once_and_binds_both_reads_to_its_worke
     assert!(worker.started_here);
     assert_eq!(worker.session.predecessor, Some(source.id));
     assert!(!worker.worker.is_nil());
+    let transcript = crate::terminal::transcript_path(worker.session.id).unwrap();
+    assert!(transcript.starts_with(root.join("data")));
+    assert_eq!(worker.session.transcript_path.as_ref(), Some(&transcript));
     // As in an ordinary shared Retry, the admitting daemon retains the
     // original pane until the window attaches the worker and saves its source.
     let model = client.read_workspace_model().unwrap();
@@ -5875,6 +5878,7 @@ fn named_device_terminal_recovery_replays_once_and_binds_both_reads_to_its_worke
         assert!(!returned.started_here);
         assert_eq!(returned.session.id, worker.session.id);
         assert_eq!(returned.worker, worker.worker);
+        assert_eq!(returned.session.transcript_path.as_ref(), Some(&transcript));
     }
     assert_eq!(client.list().unwrap().len(), 1);
     drop(client);
@@ -5882,6 +5886,7 @@ fn named_device_terminal_recovery_replays_once_and_binds_both_reads_to_its_worke
     let handle = host.lock().unwrap().terminals[&worker.session.id]
         .handle
         .clone();
+    assert!(handle.transcript_location().is_some());
     handle
         .shutdown_until(Instant::now() + Duration::from_secs(5))
         .unwrap();

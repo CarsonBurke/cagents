@@ -140,13 +140,13 @@ pub(super) fn answer(
             let Some(open) = request.open.as_ref() else {
                 return Ok(None);
             };
-            let transcript = source.transcript_path.as_ref().and_then(|_| {
-                crate::instance::project_dirs().map(|dirs| {
-                    dirs.data_dir()
-                        .join("transcripts")
-                        .join(format!("{id}.log"))
-                })
-            });
+            // Replay is a new process on this device. An older descriptor
+            // may have no archive even though the new worker can record one.
+            let transcript = if crate::account::login::is_sign_in(&recipe) {
+                None
+            } else {
+                crate::terminal::transcript_path(id)
+            };
             let replacement = recovery::replacement_session(source, id, recipe, transcript);
             let spawn = match open.capture.as_ref() {
                 Some(capture) => {
