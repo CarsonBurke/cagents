@@ -84,6 +84,14 @@ pub(super) fn complete(
     session: &TerminalSession,
     options: TerminalSpawnOptions,
 ) -> Result<(TerminalDescriptor, Option<Failure>), String> {
+    if crate::device::is_remote()
+        && session.transcript_path.is_none()
+        && !crate::account::login::is_sign_in(&session.launch)
+    {
+        client
+            .prepare_terminal_transcript(session.id, Some(reservation.pane.id))
+            .map_err(|error| error.reason())?;
+    }
     for _ in 0..100 {
         match client.complete_pending_terminal(reservation.pane.id, session.id, options.clone()) {
             Ok(hosted) => return Ok((hosted, None)),

@@ -1,7 +1,10 @@
 //! Coordination metadata for the provider-owned browser login. No login
 //! output, callback request, or credential is retained here.
 
-use crate::model::LaunchRecipe;
+use crate::{
+    agent::{Provider, antigravity},
+    model::LaunchRecipe,
+};
 
 pub const BUSY: &str = "A Codex browser sign-in is already running. Finish or cancel it, or choose ChatGPT (Codex) with a code.";
 pub const PORT_BUSY: &str = "Codex's browser callback port (1455) is busy. Finish the other sign-in, or choose ChatGPT (Codex) with a code.";
@@ -11,6 +14,51 @@ pub fn is_codex_browser(recipe: &LaunchRecipe) -> bool {
         .file_name()
         .is_some_and(|name| name == "codex")
         && recipe.arguments == ["login"]
+}
+
+/// How a provider's CLI signs in: through the browser by default, or, for
+/// Codex, with a device code a reader can finish on another machine.
+pub fn login_arguments(provider: Provider, device: bool) -> Option<&'static [&'static str]> {
+    Some(match (provider, device) {
+        (Provider::Claude, _) => &["auth", "login", "--claudeai"],
+        (Provider::Codex, false) => &["login"],
+        (Provider::Codex, true) => &["login", "--device-auth"],
+        (Provider::Antigravity, _) => ANTIGRAVITY_LOGIN,
+        // A device code shown in the terminal, approved in any browser.
+        (Provider::Muse, _) => &["login"],
+        (Provider::Omp, _) => return None,
+    })
+}
+
+/// Antigravity's sign-in, which its ACP server offers a client to run in a
+/// terminal: Google's, in the browser, after which `agy` exits. The account's
+/// home is bound into it as an option (see [`crate::account::Account::bind_home`]).
+const ANTIGRAVITY_LOGIN: &[&str] = &["acp", "--login", "--disable-telemetry"];
+
+/// Whether `recipe` runs a provider's sign-in, using the standard CLI arguments.
+pub fn is_sign_in(recipe: &LaunchRecipe) -> bool {
+    sign_in_provider(recipe).is_some()
+}
+
+/// The provider whose login `recipe` runs, if it runs one: the command
+/// [`login_arguments`] gives, or Claude's older `auth login`.
+pub fn sign_in_provider(recipe: &LaunchRecipe) -> Option<Provider> {
+    let (provider, arguments) = Provider::launched(recipe)?;
+    // Antigravity's account is an option of the command itself, so the login
+    // is the same command whichever account's home it names.
+    let mut unbound;
+    let mut arguments = arguments;
+    if provider == Provider::Antigravity {
+        unbound = arguments.to_vec();
+        antigravity::bind_home(&mut unbound, None).ok()?;
+        arguments = &unbound;
+    }
+    let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    let login = [false, true]
+        .into_iter()
+        .filter_map(|device| login_arguments(provider, device))
+        .any(|login| login == arguments.as_slice());
+    (login || (provider == Provider::Claude && arguments == ["auth", "login"])).then_some(provider)
 }
 
 /// Probe by binding, never by talking to the occupant. Current Codex may send

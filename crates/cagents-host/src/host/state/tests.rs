@@ -758,6 +758,8 @@ fn pending_terminal_completion_is_idempotent_and_fenced_by_its_pane() {
     state.register_client(1);
     state.register_client(2);
     let host = Arc::new(HostLock::new(state));
+    let recording = directory.path().join("device-transcript.log");
+    let other_recording = directory.path().join("other-transcript.log");
     // Both clients observed the reservation before either actor existed.
     let first = spawn_pending_terminal(
         &host,
@@ -765,6 +767,7 @@ fn pending_terminal_completion_is_idempotent_and_fenced_by_its_pane() {
         pane.id,
         session.id,
         TerminalSpawnOptions::default(),
+        Some(&recording),
     )
     .unwrap();
     let second = spawn_pending_terminal(
@@ -773,14 +776,28 @@ fn pending_terminal_completion_is_idempotent_and_fenced_by_its_pane() {
         pane.id,
         session.id,
         TerminalSpawnOptions::default(),
+        Some(&other_recording),
     )
     .unwrap();
     assert_eq!(first.session.id, second.session.id);
+    assert_eq!(
+        first.session.transcript_path.as_deref(),
+        Some(recording.as_path())
+    );
+    assert_eq!(
+        second.session.transcript_path,
+        first.session.transcript_path
+    );
+    assert!(!other_recording.exists());
     let handle = {
         let mut state = host.lock().unwrap();
         assert_eq!(state.terminals.len(), 1);
         let view = state.read_model().unwrap().views.pop().unwrap();
         assert!(!view.panes[0].pending_terminal_start);
+        let crate::model::CardKind::Terminal(saved) = &view.panes[0].kind else {
+            panic!("the reservation must publish its terminal");
+        };
+        assert_eq!(saved.transcript_path, first.session.transcript_path);
         state
             .model
             .as_mut()
@@ -800,6 +817,7 @@ fn pending_terminal_completion_is_idempotent_and_fenced_by_its_pane() {
         pane.id,
         session.id,
         TerminalSpawnOptions::default(),
+        None,
     )
     .unwrap_err();
     assert_eq!(error.code, ProtocolErrorCode::TerminalNotFound);
