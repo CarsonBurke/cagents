@@ -16795,8 +16795,9 @@ fn view_publishes(app: &mut Cagents, panes: Vec<crate::workspace_model::views::P
 
 #[test]
 fn an_omp_refusal_survives_pane_adoption_and_workspace_restart_in_its_profile() {
+    use crate::model::BootId;
     use crate::persistence::{SnapshotBase, StateStore};
-    use crate::workspace_model::views::ChatPaneSuccession;
+    use crate::workspace_model::views::{ChatPaneSuccession, Scope};
 
     chat::attachment_assets::with_test_image(|image| {
         let directory = tempfile::tempdir().unwrap();
