@@ -1,5 +1,8 @@
+use std::{io::Read, time::Instant};
+
 use crate::terminal_ipc::{
-    ServerMessage,
+    ServerEnvelope, ServerMessage,
+    client_session::{DeadlineReader, DeadlineWriter},
     named::{Frame, NamedEnvelope, Operation, read_response},
     write_frame,
 };
@@ -19,11 +22,28 @@ impl ControlClient {
         request: R,
         sign: Signer,
     ) -> Result<Option<R::Reply>, ControlError> {
+        self.request_named_at(request, sign, None)
+    }
+
+    pub(crate) fn request_named_until<R: Operation>(
+        &mut self,
+        request: R,
+        deadline: Instant,
+    ) -> Result<Option<R::Reply>, ControlError> {
+        self.request_named_at(request, sign_here, Some(deadline))
+    }
+
+    fn request_named_at<R: Operation>(
+        &mut self,
+        request: R,
+        sign: Signer,
+        deadline: Option<Instant>,
+    ) -> Result<Option<R::Reply>, ControlError> {
         let capability = R::CAPABILITY;
         if !self.supports(capability) {
             return Ok(None);
         }
-        self.renew_device_peer(sign, None)?;
+        self.renew_device_peer(sign, deadline)?;
         let request_id = self.take_request_id();
         let request = NamedEnvelope::new(
             self.protocol,
@@ -32,14 +52,25 @@ impl ControlClient {
             capability,
             request,
         )?;
-        let timeout = self.stream.read_timeout().ok().flatten();
-        write_frame(&mut self.stream, &request.wire())?;
+        let timeout = deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+            .or_else(|| self.stream.read_timeout().ok().flatten());
+        if let Some(deadline) = deadline {
+            write_frame(
+                &mut DeadlineWriter::new(&mut self.stream, deadline),
+                &request.wire(),
+            )?;
+        } else {
+            write_frame(&mut self.stream, &request.wire())?;
+        }
         loop {
-            let mut reader = std::io::Read::take(&mut self.stream, u64::MAX);
-            let frame = read_response(&mut reader)
-                .map_err(|error| reply_error(error, timeout))?
-                .ok_or(ControlError::ConnectionClosed)?;
-            let frame_bytes = (u64::MAX - reader.limit()) as usize;
+            let (frame, frame_bytes) = if let Some(deadline) = deadline {
+                read_counted(DeadlineReader::new(&mut self.stream, deadline))
+            } else {
+                read_counted(&mut self.stream)
+            }
+            .map_err(|error| reply_error(error, timeout))?;
+            let frame = frame.ok_or(ControlError::ConnectionClosed)?;
 
             let actual = match &frame {
                 Frame::Named(reply) => {
@@ -93,6 +124,14 @@ impl ControlClient {
     }
 }
 
+fn read_counted(
+    reader: impl Read,
+) -> Result<(Option<Frame<ServerEnvelope>>, usize), crate::terminal_ipc::FrameError> {
+    let mut reader = reader.take(u64::MAX);
+    let frame = read_response(&mut reader)?;
+    Ok((frame, (u64::MAX - reader.limit()) as usize))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -100,7 +139,7 @@ mod tests {
         model::HostSessionProof,
         terminal_ipc::{
             ClientEnvelope, ClientRequest, FrameCodec, MAX_FRAME_BYTES, PROTOCOL_VERSION,
-            ServerEnvelope, ServerResponse,
+            ServerResponse,
             capabilities::Capabilities,
             named::{WorkspaceSequence, WorkspaceSequenceReply},
             read_frame,
@@ -108,6 +147,61 @@ mod tests {
         workspace_model::metadata,
     };
     use std::{os::unix::net::UnixStream, thread};
+
+    #[test]
+    fn a_legacy_hello_never_receives_an_editor_write() {
+        use crate::device_service::editor::Request;
+
+        let (stream, mut daemon) = UnixStream::pair().unwrap();
+        daemon
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let peer = thread::spawn(move || {
+            let proof = HostSessionProof {
+                host_session_id: "session".into(),
+                boot_id: "boot".into(),
+                host_incarnation: "incarnation".into(),
+            };
+            let connect: ClientEnvelope = read_frame(&mut daemon).unwrap().unwrap();
+            assert_eq!(connect.version, PROTOCOL_VERSION);
+            write_frame(
+                &mut daemon,
+                &ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: Some(connect.request_id),
+                    proof: proof.clone(),
+                    message: ServerMessage::Response {
+                        response: ServerResponse::Connected {
+                            proof,
+                            resumed: Vec::new(),
+                        },
+                    },
+                },
+            )
+            .unwrap();
+            let mut byte = [0];
+            assert_eq!(daemon.read(&mut byte).unwrap(), 0);
+        });
+        let mut client = ControlClient::from_stream(stream).unwrap();
+        let revision = serde_json::from_value(serde_json::json!({
+            "device": 3, "inode": 4, "changed_seconds": 7, "changed_nanoseconds": 9,
+        }))
+        .unwrap();
+        assert!(
+            client
+                .device_editor_operation(Request::Write {
+                    root: "/project".into(),
+                    path: "note.txt".into(),
+                    expected: "A".into(),
+                    revision,
+                    content: "B".into(),
+                })
+                .unwrap()
+                .is_none()
+        );
+        drop(client);
+        peer.join().unwrap();
+    }
 
     #[test]
     fn workspace_sequence_falls_back_to_the_baseline_daemon() {

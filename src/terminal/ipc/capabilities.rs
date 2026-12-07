@@ -14,15 +14,21 @@ const MAX_NAMES_BYTES: usize = 1024;
 pub enum Capability {
     WorkspaceSequence,
     WorkspaceSequenceNamed,
+    DeviceEditorFile,
 }
 
 impl Capability {
-    const ALL: &[Self] = &[Self::WorkspaceSequence, Self::WorkspaceSequenceNamed];
+    const ALL: &[Self] = &[
+        Self::WorkspaceSequence,
+        Self::WorkspaceSequenceNamed,
+        Self::DeviceEditorFile,
+    ];
 
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::WorkspaceSequence => "workspace.sequence.v1",
             Self::WorkspaceSequenceNamed => "workspace.sequence.named.v1",
+            Self::DeviceEditorFile => "device.editor.file.v1",
         }
     }
 
@@ -150,7 +156,9 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(hello.envelope, 283);
-        assert_eq!(hello.capabilities.unwrap(), Some(Capabilities::supported()));
+        let offered =
+            Capability::WorkspaceSequence.bit() | Capability::WorkspaceSequenceNamed.bit();
+        assert_eq!(hello.capabilities.unwrap(), Some(Capabilities(offered)));
     }
 
     #[test]
