@@ -64,15 +64,19 @@ pub enum AccountCommand {
         #[arg(long, required = true)]
         yes: bool,
     },
-    /// List active accounts.
-    #[command(after_help = "Includes any retained caller account. Reads from the selected daemon.")]
+    /// List accounts with their plan and what is left of each.
+    #[command(
+        after_help = "One row per active account, and the one your session runs on even if it is archived: its stable ID, name, default and current markers, plan, and the window that limits it most, with what is left and when it resets. Plans and allowances are the selected daemon's last reading; nothing is probed, so an account it has not read shows unknown. For every window, resets and extra usage, use account info."
+    )]
     List {
         /// Limit rows to claude, codex, agy, muse, or omp; never probe its CLI.
         #[arg(long, value_parser = super::agents::parse_provider)]
         provider: Option<crate::agent::Provider>,
     },
-    /// Read caller context and configured account plan allowances.
-    #[command(after_help = "Probes no provider unless --refresh asks.")]
+    /// Show each account's plan, usage windows, resets and extra usage in detail.
+    #[command(
+        after_help = "Inside a cagents session, also shows the caller's context occupancy and account. Reads the selected daemon's last usage readings and probes no provider unless --refresh asks. For one line per account, use account list."
+    )]
     Info {
         /// Limit account rows to claude, codex, agy, muse, or omp.
         #[arg(long, value_parser = super::agents::parse_provider)]

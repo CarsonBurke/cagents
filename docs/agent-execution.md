@@ -229,12 +229,20 @@ cagents account list
 cagents account list --provider codex --json
 ```
 
-`account list` reads active accounts and any retained caller account from the
-selected daemon. Its table shows stable account IDs, names, defaults, current
-caller selection and archived status. JSON projects those metadata fields with
-lowercase provider names; it omits usage bodies and launch recipes. This request
-does not probe a provider CLI. A default marker describes saved preferences,
-not a guarantee that the account is currently available for new work.
+`account list` answers which plan each account is on and how much is left. It
+reads active accounts and any retained caller account from the selected daemon.
+Its table shows stable account IDs, names, defaults, current caller selection,
+the plan, and the window that limits the account most: what is left of it and
+when it resets. An ARCHIVED column appears when a listed account is archived.
+The plan is named as the app's account badge names it; an account with no
+reading, or whose provider names no plan, reads `unknown` rather than a guessed
+plan. JSON adds `plan` (null when unknown), the raw `rate_limit_tier`, `status`,
+`left` (`window`, `left_percent`, `resets_at` in Unix seconds), `observed_at`
+and `stale`; it omits the other windows, resets, credits and launch recipes,
+which `account info` shows. This request does not probe a provider CLI, so
+figures are as of the daemon's last reading. A default marker describes saved
+preferences, not a guarantee that the account is currently available for new
+work.
 
 ```sh
 cagents account info --json
