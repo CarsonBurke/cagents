@@ -711,6 +711,16 @@ fn undo_keeps_the_line_endings_each_step_recorded() {
     assert_eq!(runtime.composer.text(), pasted);
 }
 
+fn request_preview(app: &mut Cagents, target: Target, index: usize) -> uuid::Uuid {
+    drop(app.update(Message::ChatUi(Action::OpenAttachment(target, index))));
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .opening_attachment
+        .as_ref()
+        .unwrap()
+        .0
+}
+
 #[test]
 fn only_the_image_opened_last_shows_when_loads_finish_out_of_order() {
     let _admission = attachment_draft::test_admission();
@@ -718,20 +728,86 @@ fn only_the_image_opened_last_shows_when_loads_finish_out_of_order() {
         let second = chat::attachment_assets::test_image("second.png");
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let target = draft_with_images(&mut app, "Compare ", &[first.clone(), second.clone()]);
-        drop(app.handle_chat_ui(Action::OpenAttachment(target, 0)));
-        drop(app.handle_chat_ui(Action::OpenAttachment(target, 1)));
+        let first_request = request_preview(&mut app, target, 0);
+        let second_request = request_preview(&mut app, target, 1);
         let failed = || images::Loaded::Failed("could not read it".into());
-        drop(app.handle_chat_ui(Action::AttachmentOpened(target, first.clone(), failed())));
+        drop(app.handle_chat_ui(Action::AttachmentOpened(target, first_request, failed())));
         assert_eq!(
             app.chat_runtime_mut(target).unwrap().error,
             None,
             "the earlier load is ignored"
         );
-        drop(app.handle_chat_ui(Action::AttachmentOpened(target, second.clone(), failed())));
+        drop(app.handle_chat_ui(Action::AttachmentOpened(target, second_request, failed())));
         assert_eq!(
             app.chat_runtime_mut(target).unwrap().error.as_deref(),
             Some("could not read it")
         );
+    });
+}
+
+#[test]
+fn find_supersedes_a_preview_even_if_the_same_attachment_is_opened_again() {
+    let _admission = attachment_draft::test_admission();
+    chat::attachment_assets::with_test_image(|image| {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let target = draft_with_images(&mut app, "See ", std::slice::from_ref(&image));
+        let pane = images::ViewerHost::Pane(target);
+        let deliver = |app: &mut Cagents, request| {
+            let loaded = images::attachment_preview(&image);
+            assert!(matches!(loaded, images::Loaded::Ready(_)));
+            drop(app.update(Message::ChatUi(Action::AttachmentOpened(
+                target, request, loaded,
+            ))));
+        };
+
+        let initial = request_preview(&mut app, target, 0);
+        let find = app.open_chat_find().expect("the chat owns keyboard focus");
+        drop(find);
+        deliver(&mut app, initial);
+        assert!(app.chat_runtime_mut(target).unwrap().find.is_some());
+        assert!(app.image_viewer(pane).is_none());
+
+        let old = request_preview(&mut app, target, 0);
+        let current = request_preview(&mut app, target, 0);
+        deliver(&mut app, old);
+        assert!(app.image_viewer(pane).is_none());
+        deliver(&mut app, current);
+        assert!(app.image_viewer(pane).is_some());
+    });
+}
+
+#[test]
+fn an_old_image_preview_cannot_return_after_the_draft_changes() {
+    let _admission = attachment_draft::test_admission();
+    chat::attachment_assets::with_test_image(|image| {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let target = draft_with_images(&mut app, "See ", std::slice::from_ref(&image));
+        let pane = images::ViewerHost::Pane(target);
+
+        let reject = |app: &mut Cagents, request| {
+            let loaded = images::attachment_preview(&image);
+            assert!(matches!(loaded, images::Loaded::Ready(_)));
+            drop(app.update(Message::ChatUi(Action::AttachmentOpened(
+                target, request, loaded,
+            ))));
+            assert!(app.image_viewer(pane).is_none());
+        };
+
+        let before_removal = request_preview(&mut app, target, 0);
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        assert!(runtime.remove_attachment(0));
+        assert!(runtime.undo_composer(false));
+        reject(&mut app, before_removal);
+
+        let before_replacement = request_preview(&mut app, target, 0);
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        let draft = runtime.composer.text();
+        runtime.replace_draft(text_editor::Content::with_text(&draft));
+        reject(&mut app, before_replacement);
+
+        let before_transcript_reset = request_preview(&mut app, target, 0);
+        app.chat_runtime_mut(target).unwrap().forget_transcript();
+        reject(&mut app, before_transcript_reset);
     });
 }
 
@@ -791,7 +867,7 @@ fn a_draft_image_still_loading_stays_closed_once_another_image_opens() {
         ];
         // The tile is asked for, then a transcript image is opened and
         // closed before the tile's image has loaded.
-        drop(app.update(Message::ChatUi(Action::OpenAttachment(target, 0))));
+        let request = request_preview(&mut app, target, 0);
         drop(app.update(Message::ChatUi(Action::OpenImage(target, "image".into()))));
         let pane = images::ViewerHost::Pane(target);
         assert!(app.image_viewer(pane).is_some());
@@ -799,7 +875,7 @@ fn a_draft_image_still_loading_stays_closed_once_another_image_opens() {
         let loaded = images::attachment_preview(&image);
         assert!(matches!(loaded, images::Loaded::Ready(_)));
         drop(app.update(Message::ChatUi(Action::AttachmentOpened(
-            target, image, loaded,
+            target, request, loaded,
         ))));
         assert!(app.image_viewer(pane).is_none());
     });
@@ -814,18 +890,19 @@ fn a_tile_opens_in_its_own_pane_beside_another_panes_image() {
         let left = draft_with_images(&mut app, "Compare ", std::slice::from_ref(&first));
         let right = draft_with_images(&mut app, "With ", std::slice::from_ref(&second));
         assert_ne!(left.card, right.card);
-        drop(app.update(Message::ChatUi(Action::OpenAttachment(left, 0))));
-        drop(app.update(Message::ChatUi(Action::OpenAttachment(right, 0))));
+        let left_request = request_preview(&mut app, left, 0);
+        let right_request = request_preview(&mut app, right, 0);
         // Each pane has its own viewer, so neither load is superseded by
         // the other's, whichever finishes first, and no dialog covers the
         // workspace.
-        for (target, image) in [(right, &second), (left, &first)] {
+        for (target, request, image) in [
+            (right, right_request, &second),
+            (left, left_request, &first),
+        ] {
             let loaded = images::attachment_preview(image);
             assert!(matches!(loaded, images::Loaded::Ready(_)));
             drop(app.update(Message::ChatUi(Action::AttachmentOpened(
-                target,
-                image.clone(),
-                loaded,
+                target, request, loaded,
             ))));
             assert!(app.image_viewer(images::ViewerHost::Pane(target)).is_some());
         }

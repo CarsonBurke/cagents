@@ -539,9 +539,12 @@ fn retire(cached: &mut CachedItem, evicted: bool) {
     cached.image_attempt = cached.image_attempt.wrapping_add(1);
 }
 impl Runtime {
-    /// Opens `gallery` in this pane's viewer. It is what the reader asked
-    /// for last, so a draft image still loading from an earlier press on
-    /// its tile stays closed when it arrives.
+    pub(super) fn dismiss_image_viewer(&mut self) {
+        self.image_viewer = None;
+        self.opening_attachment = None;
+    }
+
+    /// Opens `gallery` in this pane's viewer and supersedes any pending preview.
     pub(super) fn show_image(&mut self, mut gallery: Gallery) {
         self.opening_attachment = None;
         if !self.is_visible() {
