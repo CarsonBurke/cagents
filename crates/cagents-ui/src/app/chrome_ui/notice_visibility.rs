@@ -3,25 +3,43 @@
 use super::{Action, Message};
 use cosmic::iced::advanced::{
     Clipboard, Layout, Shell, Widget, layout, overlay, renderer,
-    widget::{Operation, Tree, tree},
+    widget::{Id, Operation, Tree, tree},
 };
 use cosmic::iced::{Event, Length, Rectangle, Size, Vector, mouse, window};
 use cosmic::{Element, Renderer, Theme};
 
-pub(super) fn observe(body: Element<'_, Message>, id: u64, enabled: bool) -> Element<'_, Message> {
-    // Preserve the child's widget tree and text selection across acknowledgment and focus changes.
-    Element::new(NoticeVisibility { body, id, enabled })
+pub(super) fn observe(
+    body: Element<'_, Message>,
+    notice: u64,
+    enabled: bool,
+) -> Element<'_, Message> {
+    Element::new(NoticeVisibility {
+        body,
+        widget_id: Id::new(format!("application-notice-body-{notice}")),
+        notice,
+        enabled,
+    })
 }
 
 struct NoticeVisibility<'a> {
     body: Element<'a, Message>,
-    id: u64,
+    widget_id: Id,
+    notice: u64,
     enabled: bool,
 }
 
 impl Widget<Message, Theme, Renderer> for NoticeVisibility<'_> {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<NoticeVisibility<'static>>()
+    }
+
+    // Text selection follows its notice when another notice moves the row.
+    fn id(&self) -> Option<Id> {
+        Some(self.widget_id.clone())
+    }
+
+    fn set_id(&mut self, id: Id) {
+        self.widget_id = id;
     }
 
     fn children(&self) -> Vec<Tree> {
@@ -70,7 +88,7 @@ impl Widget<Message, Theme, Renderer> for NoticeVisibility<'_> {
             // before this frame can reject the report, so a later redraw
             // must still report a notice the application considers unread.
             shell.publish(Message::ChromeUi(Action::MergedWorktreeNoticeVisible(
-                self.id,
+                self.notice,
             )));
         }
         self.body.as_widget_mut().update(
@@ -169,10 +187,7 @@ mod tests {
     use super::*;
     use crate::app::{NoticeKey, TransientNotice, tests::context_inspector_test_app};
     use crate::model::WorktreeId;
-    use cosmic::iced::advanced::widget::{
-        Id,
-        operation::{Scrollable, scrollable::AbsoluteOffset},
-    };
+    use cosmic::iced::advanced::widget::operation::{Scrollable, scrollable::AbsoluteOffset};
     use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
 
     #[derive(Default)]
@@ -337,6 +352,34 @@ mod tests {
             messages.is_empty(),
             "the acknowledged notice stops reporting"
         );
+
+        let cache = ui.into_cache();
+        app.report_notice(TransientNotice {
+            merged_worktree_fingerprint: Some("other-changes".into()),
+            ..TransientNotice::warning("Unrelated changes from a merged worktree")
+                .with_key(NoticeKey::MergedWorktree(WorktreeId::new()))
+        });
+        let mut ui = UserInterface::build(app.notices_list(), size, cache, &mut renderer);
+        let _ = ui.update(
+            &[command("c")],
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut copied,
+            &mut messages,
+        );
+        assert_eq!(copied.0, [TEXT, TEXT, TEXT], "selection follows its notice");
+
+        let cache = ui.into_cache();
+        drop(app.update(Message::DismissNotice(notice)));
+        let mut ui = UserInterface::build(app.notices_list(), size, cache, &mut renderer);
+        let _ = ui.update(
+            &[command("c")],
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut copied,
+            &mut messages,
+        );
+        assert_eq!(copied.0, [TEXT, TEXT, TEXT], "dismissal clears selection");
     }
 
     #[test]
