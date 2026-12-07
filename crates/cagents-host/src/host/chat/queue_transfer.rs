@@ -1607,7 +1607,8 @@ impl Storage {
             }
             staged.set_times(fs::FileTimes::new().set_modified(file.metadata()?.modified()?))?;
             staged.sync_all()?;
-            fs_safety::rename_new_within(directory, staging_name, name).map_err(io::Error::other)?;
+            fs_safety::rename_new_within(directory, staging_name, name)
+                .map_err(io::Error::other)?;
             Ok(staged)
         })();
         if published.is_err() {
