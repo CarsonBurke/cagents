@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 
 pub use super::observations::{Catalog, CatalogObservation, Entry};
 
-use super::{Identity, codex, resets::may_act_for, schedule::CLOCK_SLACK};
+use super::{Identity, codex, history, resets::may_act_for, schedule::CLOCK_SLACK};
 use crate::{agent::Provider, chat::Model};
 
 const FILE_NAME: &str = "account-usage.json";
@@ -275,6 +275,10 @@ fn reasoning_stamp(
 struct Document {
     version: u32,
     entries: BTreeMap<String, Entry>,
+    /// The keys of the entries this publish recorded an observation into,
+    /// for [`super::history`]. Never written.
+    #[serde(skip)]
+    observed: BTreeSet<String>,
     /// Evidence from complete Antigravity reports and their own sessions.
     /// Earlier caches have usage figures but no evidence of completeness.
     #[serde(
@@ -367,7 +371,11 @@ impl Document {
                     now,
                 )
             {
-                return existing.retain_newer_observations(&entry, now);
+                let retained = existing.retain_newer_observations(&entry, now);
+                if retained {
+                    self.observed.insert(key.to_owned());
+                }
+                return retained;
             }
             entry.retain_newer_observations(existing, now);
         }
@@ -387,6 +395,7 @@ impl Document {
         }
         self.complete_antigravity_quota.remove(key);
         self.entries.insert(key.to_owned(), entry);
+        self.observed.insert(key.to_owned());
         true
     }
 
@@ -861,8 +870,48 @@ impl Cache {
         if record(&mut document, now) {
             document.version = VERSION;
             self.write(&document)?;
+            self.record_history(&document, now);
         }
         Ok(())
+    }
+
+    /// Adds the readings this publish accepted into `document` to the usage
+    /// history, under the lock the publish holds. History only adds context
+    /// to the figures just written, so failing to keep it fails nothing else.
+    fn record_history(&self, document: &Document, now: u64) {
+        if document.observed.is_empty() {
+            return;
+        }
+        let mut history = history::read(&history::path(&self.directory));
+        let mut changed = false;
+        for key in &document.observed {
+            if let Some(entry) = document.entries.get(key) {
+                changed |= history.record(key, entry, now);
+            }
+        }
+        // Accounts leave the history with [`Cache::prune`], under its own
+        // rule: a cache that could not be read here leaves `document` with
+        // only this publish's entries, and must not take the rest's history.
+        changed |= history.prune(None, now);
+        if changed && let Err(error) = history::write(&self.directory, &mut history) {
+            tracing::debug!(%error, "account usage history could not be kept");
+        }
+    }
+
+    /// How each account's usage windows moved over the last
+    /// [`history::RETENTION`], as of `now` in Unix milliseconds. Reads the
+    /// file without the lock, which a whole-file replacement makes safe;
+    /// call it off the UI thread.
+    pub fn history(&self, now: u64) -> history::UsageHistory {
+        let mut history = history::read(&history::path(&self.directory));
+        history.hide_future(now);
+        history
+    }
+
+    /// Path of the usage history file, whose modification time says when
+    /// [`Cache::history`] has something new.
+    pub fn history_path(&self) -> PathBuf {
+        history::path(&self.directory)
     }
 
     /// Serializes just this account's profile lookup across windows. This is
@@ -1028,7 +1077,15 @@ impl Cache {
         // deleting one could let a generation-zero in-flight read publish if
         // an account key is recreated. The document size remains bounded.
 
-        self.write(&document)
+        self.write(&document)?;
+        let mut history = history::read(&history::path(&self.directory));
+        let keep = document.entries.keys().cloned().collect();
+        if history.prune(Some(&keep), now)
+            && let Err(error) = history::write(&self.directory, &mut history)
+        {
+            tracing::debug!(%error, "account usage history could not be pruned");
+        }
+        Ok(())
     }
 
     /// Replaces the file with `document`, whole: written to a private

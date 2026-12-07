@@ -30,6 +30,7 @@ pub mod claude;
 pub mod codex;
 #[cfg(feature = "host")]
 pub mod handoff;
+pub mod history;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod home;
 pub mod info;
