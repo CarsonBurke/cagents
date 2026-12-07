@@ -988,11 +988,15 @@ mod tests {
         let source = archived_source();
         let proof = source.proof.as_ref().unwrap().clone();
         let archive = Arc::new(Archive::new(root.path(), proof.boot_id.clone()));
+        let other_source = Session {
+            id: TerminalId::new(),
+            ..source.clone()
+        };
         let first = Uuid::new_v4();
         let later = Uuid::new_v4();
-        for (execution, body) in [
-            (first, b"first receipt".as_slice()),
-            (later, b"later receipt"),
+        for (source, execution, body) in [
+            (&source, first, b"first receipt".as_slice()),
+            (&other_source, later, b"later receipt"),
         ] {
             archive
                 .retain(source.clone(), source.clone(), execution, [0; 32], body)
@@ -1041,7 +1045,7 @@ mod tests {
             ReceiptLookup::Found(b"first receipt".to_vec())
         );
         assert_eq!(
-            successor.read(&source, Some(later)).unwrap(),
+            successor.read(&other_source, Some(later)).unwrap(),
             ReceiptLookup::Found(b"later receipt".to_vec())
         );
     }
