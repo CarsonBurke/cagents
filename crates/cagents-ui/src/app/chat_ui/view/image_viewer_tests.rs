@@ -892,45 +892,66 @@ fn a_lone_picture_draws_no_gallery_counter() {
 #[test]
 fn the_toolbar_names_its_icons_and_explains_what_it_cannot_do() {
     use iced::advanced::Layout;
+    use iced_accessibility::accesskit::Role;
+    /// Each button the viewer draws: its name, whether it is disabled and
+    /// its description.
+    fn buttons(gallery: &Gallery, target: Target) -> Vec<(String, bool, Option<String>)> {
+        let renderer = crate::app::tests::headless_renderer();
+        let mut element = gallery.pane_view(target, 0.0);
+        let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(640.0, 600.0));
+        let accessible = element.as_widget().a11y_nodes(
+            Layout::new(&node),
+            &tree,
+            iced::mouse::Cursor::Unavailable,
+        );
+        crate::app::chat_ui::test_support::a11y_nodes(&accessible)
+            .map(|node| node.node())
+            .filter(|node| node.role() == Role::Button)
+            .filter_map(|node| {
+                Some((
+                    node.label()?.to_owned(),
+                    node.is_disabled(),
+                    node.description().map(str::to_owned),
+                ))
+            })
+            .collect()
+    }
+    let find = |buttons: &[(String, bool, Option<String>)], label: &str| {
+        buttons
+            .iter()
+            .find(|(name, ..)| name == label)
+            .cloned()
+            .unwrap_or_else(|| panic!("no {label:?} button in {buttons:?}"))
+    };
     let (mut runtime, _handle) = super::tests::furnished_runtime();
     let images = show_images(&mut runtime, 2);
     let gallery = Gallery::new(&runtime, &images[0].0).unwrap();
-    let renderer = crate::app::tests::headless_renderer();
-    let size = iced::Size::new(640.0, 600.0);
-    let mut element = gallery.pane_view(runtime.target, 0.0);
-    let (tree, node) = laid_out(&mut element, &renderer, size);
-    let accessible =
-        element
-            .as_widget()
-            .a11y_nodes(Layout::new(&node), &tree, iced::mouse::Cursor::Unavailable);
-    let nodes: Vec<_> = crate::app::chat_ui::test_support::a11y_nodes(&accessible)
-        .map(|node| node.node())
-        .filter(|node| node.role() == iced_accessibility::accesskit::Role::Button)
-        .collect();
-    let button = |label: &str| {
-        nodes
-            .iter()
-            .find(|node| node.label() == Some(label))
-            .unwrap_or_else(|| panic!("no {label:?} button"))
-    };
+    let shown = buttons(&gallery, runtime.target);
     for label in [
         "Previous image",
         "Next image",
         "Copy image",
+        "Open in another app",
         "Zoom out",
         "Fit to the viewer",
         "Zoom in",
         "Close image",
     ] {
-        assert!(!button(label).is_disabled(), "{label}");
+        assert!(!find(&shown, label).1, "{label} is enabled: {shown:?}");
     }
-    // The test's pictures came inside the conversation: no other app can
-    // open them, and the control says so.
-    assert!(gallery.external().is_none());
-    let external = button("Open in another app");
-    assert!(external.is_disabled());
+    // A draft's attachment has no file another app may open, and the
+    // control says so instead of looking broken.
+    let attachment = Gallery::attachment(
+        None,
+        chat::Attachment::file("/fixture/picture.png"),
+        iced::widget::image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255]),
+    );
+    assert!(attachment.external().is_none());
+    let (_, disabled, description) =
+        find(&buttons(&attachment, runtime.target), "Open in another app");
+    assert!(disabled);
     assert_eq!(
-        external.description(),
+        description.as_deref(),
         Some("This image has no file another app can open")
     );
 }

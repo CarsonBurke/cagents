@@ -153,10 +153,17 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Canvas<'_> {
         let geometry = *tree.children[0].state.downcast_ref::<viewer::State>();
         // A gesture owns its grab only while a native canvas is drawn.
         // Remember the completed zoom/pan, without keeping any image pixels.
-        if !geometry.is_cursor_grabbed() {
-            self.geometry.state.set(geometry);
-            // A wheel turn, a resize or the first frame can change how large
-            // the picture is drawn; the toolbar hears of each change once.
+        if geometry.is_cursor_grabbed() {
+            return;
+        }
+        self.geometry.state.set(geometry);
+        // Only a wheel turn, a resize or a drawn frame can change how large
+        // the picture is drawn; a key or a pointer move never does. The
+        // toolbar hears of each change once.
+        if matches!(
+            event,
+            Event::Window(_) | Event::Mouse(mouse::Event::WheelScrolled { .. })
+        ) {
             let percent = self.percent(renderer, &geometry, layout.bounds().size());
             if percent.is_some() && percent != self.geometry.percent.get() {
                 shell.publish(action(Action::ImageZoomed(self.host, percent)));

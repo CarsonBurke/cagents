@@ -1488,11 +1488,7 @@ impl Gallery {
     /// control floating over its corner, such as the inspector toggle. It
     /// holds the pane's keyboard while it is open (see [`viewer_focus`]);
     /// the composer below it keeps its own.
-    pub(in crate::app) fn pane_view(
-        &self,
-        target: Target,
-        clearance: f32,
-    ) -> Element<'_, Message> {
+    pub(in crate::app) fn pane_view(&self, target: Target, clearance: f32) -> Element<'_, Message> {
         let trailing = step::GAP_M.max(clearance);
         let [toolbar, label, canvas, hint] = self.parts(ViewerHost::Pane(target));
         // The pane gives its keyboard to this holder while the viewer is
