@@ -81,6 +81,81 @@ fn budget_key(host: &str) -> String {
 
 pub use crate::github_rate_limit::{RateLimit, now};
 
+/// Where this process shares its GitHub cooldowns, once it has chosen to.
+static SHARED: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+/// When each credential scope, host and resource last took on the shared
+/// cooldown, so a burst of reads costs one file read.
+static ADOPTED: LazyLock<Mutex<HashMap<(String, String), u64>>> = LazyLock::new(Default::default);
+/// How long a process goes on its own budget before reading the shared one.
+const ADOPT_EVERY: u64 = 5;
+
+/// Shares this process's GitHub cooldowns, through the host budget the
+/// agents' `cagents gh` keeps, with every other window, daemon and agent on
+/// the account: a rate limit one of them meets pauses all of them until it
+/// resets. The app and the daemon call this as they start; tests and
+/// fixtures that don't keep their budgets apart.
+pub fn share_cooldowns() {
+    if let Ok(root) = crate::github_status::state_root() {
+        let _ = SHARED.set(root);
+    }
+}
+
+/// The rate limit another process on this credential met, taken into this
+/// process's budget so its own readers, the UI's scheduler among them, wait
+/// for it too. Read from a worker, at most every [`ADOPT_EVERY`] seconds.
+pub(crate) fn adopt_shared(host: &str) {
+    let (Some(root), Some(scope)) = (shared_root(), current_scope()) else {
+        return;
+    };
+    let resource = resource();
+    let at = now();
+    {
+        let mut adopted = ADOPTED.lock().unwrap_or_else(|e| e.into_inner());
+        let last = adopted
+            .entry((budget_key(host), resource.clone()))
+            .or_default();
+        if at.saturating_sub(*last) < ADOPT_EVERY {
+            return;
+        }
+        *last = at;
+    }
+    let Some(limit) =
+        crate::github_status::peek_cooldown(&root, &scope, &host.to_ascii_lowercase(), &resource)
+    else {
+        return;
+    };
+    let mut budgets = BUDGETS.lock().unwrap_or_else(|e| e.into_inner());
+    budgets.entry(budget_key(host)).or_default().pause(limit);
+}
+
+#[cfg(not(test))]
+fn shared_root() -> Option<PathBuf> {
+    SHARED.get().cloned()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own shared budget: tests never touch the account's.
+    static TEST_SHARED: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn shared_root() -> Option<PathBuf> {
+    TEST_SHARED.with(|root| root.borrow().clone())
+}
+
+/// Tells the other processes on this credential about a rate limit.
+fn publish(host: &str, limit: &RateLimit) {
+    let (Some(root), Some(scope)) = (shared_root(), current_scope()) else {
+        return;
+    };
+    if crate::github_status::private_directory(&root).is_err() {
+        return;
+    }
+    let _ =
+        crate::github_status::try_record_cooldown(&root, &scope, &host.to_ascii_lowercase(), limit);
+}
+
 #[derive(Default)]
 struct Budget {
     failures: u32,
@@ -92,6 +167,22 @@ struct Budget {
 }
 static BUDGETS: LazyLock<Mutex<HashMap<String, Budget>>> = LazyLock::new(Default::default);
 impl Budget {
+    /// Waits out a rate limit: its resource's reset, or a secondary pause
+    /// covering every resource.
+    fn pause(&mut self, limit: RateLimit) {
+        if let Some(resource) = limit.resource {
+            let due = self.primary.entry(resource).or_default();
+            *due = (*due).max(limit.retry_at);
+            if let Some(secondary) = limit.secondary_retry_at {
+                self.due = self.due.max(secondary);
+                self.rate_limited = true;
+            }
+        } else {
+            self.due = self.due.max(limit.retry_at);
+            self.rate_limited = true;
+        }
+    }
+
     fn limit(&self, resource: &str, at: u64) -> Option<RateLimit> {
         let secondary = (self.rate_limited && self.due > at).then_some(self.due);
         if let Some(&due) = self.primary.get(resource).filter(|&&due| due > at) {
@@ -160,21 +251,14 @@ pub fn failed(host: &str, error: &GitHubError) {
     {
         return;
     }
+    if let Some(limit) = &rate_limit {
+        publish(host, limit);
+    }
     let mut budgets = BUDGETS.lock().unwrap_or_else(|e| e.into_inner());
     let budget = budgets.entry(budget_key(host)).or_default();
     budget.failures = budget.failures.saturating_add(1);
     if let Some(limit) = rate_limit {
-        if let Some(resource) = limit.resource {
-            let due = budget.primary.entry(resource).or_default();
-            *due = (*due).max(limit.retry_at);
-            if let Some(secondary) = limit.secondary_retry_at {
-                budget.due = budget.due.max(secondary);
-                budget.rate_limited = true;
-            }
-        } else {
-            budget.due = budget.due.max(limit.retry_at);
-            budget.rate_limited = true;
-        }
+        budget.pause(limit);
     } else if !budget.rate_limited || budget.due <= now() {
         let delay = 30u64.saturating_mul(1u64 << budget.failures.saturating_sub(1).min(6));
         // A per-host/time offset staggers windows recovering together.
@@ -205,6 +289,115 @@ pub fn succeeded(host: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The agents' `cagents gh` and this process keep one host budget: a
+    /// limit either meets pauses the other's reads of that resource, and
+    /// only that resource, without a request.
+    #[test]
+    fn a_rate_limit_another_process_met_pauses_this_one_and_this_ones_pauses_others() {
+        struct Answers(Mutex<Vec<&'static str>>);
+        impl ProcessExecutor for Answers {
+            fn execute(
+                &self,
+                command: &CommandSpec,
+                _: &CancellationToken,
+            ) -> Result<ProcessOutput, ProcessFailure> {
+                self.0.lock().unwrap().push(command_resource(command));
+                Ok(ProcessOutput {
+                    success: true,
+                    exit_code: Some(0),
+                    signal: None,
+                    stdout: br#"{"data":{"viewer":{"login":"reader"}}}"#.to_vec(),
+                    stderr: vec![],
+                })
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let shared = root.path().join("github-status");
+        TEST_SHARED.with(|root| *root.borrow_mut() = Some(shared.clone()));
+        let credentials = "shared-cooldown-account";
+        let host = "shared-cooldown.invalid";
+        let repository = GitHubRepoKey::new(host, None, "o", "r").unwrap();
+        let executor = Arc::new(Answers(Mutex::default()));
+        let service = GitHubService::new("gh", executor.clone());
+        let cancellation = CancellationToken::new();
+        with_scope(credentials, || {
+            // An agent's `cagents gh` met the account's spent GraphQL quota.
+            let reset = now() + 600;
+            crate::github_status::private_directory(&shared).unwrap();
+            crate::github_status::record_cooldown(
+                &shared,
+                credentials,
+                host,
+                &RateLimit {
+                    retry_at: reset,
+                    resource: Some("graphql".into()),
+                    secondary_retry_at: None,
+                },
+                &cancellation,
+            )
+            .unwrap();
+            // Reading it waits for no lock, which a stopped `cagents gh`
+            // could hold.
+            let _held = crate::github_status::lock(
+                &crate::github_status::host_paths(&shared, credentials, host).0,
+                &cancellation,
+            )
+            .unwrap();
+            let refused = service
+                .graphql(&repository, "query{viewer{login}}", vec![], &cancellation)
+                .unwrap_err();
+            assert_eq!(
+                refused.rate_limit().map(|limit| limit.retry_at),
+                Some(reset)
+            );
+            assert!(executor.0.lock().unwrap().is_empty());
+            // The UI's scheduler, which reads no files, now waits as well.
+            assert_eq!(ready_at(host), Some(reset));
+            // REST quota is still there to read with.
+            let rest = service.gh_command(["api", "--include", "repos/o/r"]);
+            service
+                .run_checked(&rest, &repository, &cancellation)
+                .unwrap();
+            assert_eq!(*executor.0.lock().unwrap(), ["core"]);
+            BUDGETS.lock().unwrap().remove(&budget_key(host));
+        });
+
+        // A limit this process meets is the others' to wait for too, from a
+        // fresh state directory.
+        std::fs::remove_dir_all(&shared).unwrap();
+        let other = "shared-publish.invalid";
+        let meet = || {
+            with_scope(credentials, || {
+                failed(
+                    other,
+                    &GitHubError::RateLimited {
+                        limit: RateLimit::secondary(now() + 120),
+                    },
+                );
+                BUDGETS.lock().unwrap().remove(&budget_key(other));
+            })
+        };
+        let published = |resource| {
+            crate::github_status::peek_cooldown(&shared, credentials, other, resource).is_some()
+        };
+        // Publishing waits for no lock either: a busy one drops the update,
+        // which this process keeps in its own budget.
+        crate::github_status::private_directory(&shared).unwrap();
+        let held = crate::github_status::lock(
+            &crate::github_status::host_paths(&shared, credentials, other).0,
+            &cancellation,
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        meet();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(!published("graphql"));
+        drop(held);
+        meet();
+        assert!(published("graphql") && published("core"));
+        TEST_SHARED.with(|root| *root.borrow_mut() = None);
+    }
 
     #[test]
     fn headerless_plain_cli_graphql_failure_leaves_rest_reads_and_comments_available() {

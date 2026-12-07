@@ -1619,7 +1619,14 @@ impl<E: ProcessExecutor> GitHubService<E> {
     }
 
     fn with_transport_scope<T>(&self, host: &str, resource: &str, read: impl FnOnce() -> T) -> T {
-        self.with_host_scope(host, || polling::with_resource(resource, read))
+        self.with_host_scope(host, || {
+            polling::with_resource(resource, || {
+                // Before admission: a limit another process met refuses
+                // this read as the process's own would.
+                polling::adopt_shared(host);
+                read()
+            })
+        })
     }
 
     /// Public GitHub or an enterprise host already known to gh. Arbitrary HTTPS
