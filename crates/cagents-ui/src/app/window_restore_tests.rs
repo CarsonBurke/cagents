@@ -84,11 +84,7 @@ fn restart_with(
         let store = session.operation_store();
         let mut view: serde_json::Value =
             serde_json::from_str(&store.load_window_view().unwrap().unwrap()).unwrap();
-        for field in [
-            "channel_offsets",
-            "settings_category",
-            "settings_search",
-        ] {
+        for field in ["channel_offsets", "settings_category", "settings_search"] {
             view.as_object_mut().unwrap().remove(field);
         }
         let sidebar = view["sidebar"].as_object_mut().unwrap();
@@ -154,34 +150,68 @@ fn merged_worktree_notice_acknowledgements_follow_exact_rows_across_window_reope
     let mut app = fixture(directory.path());
     record(&mut app, unread, "unread");
     let mut app = restart(app, &database, false);
-    assert!(app.project_ui.acknowledged_merged_worktree_notices.is_empty());
+    assert!(
+        app.project_ui
+            .acknowledged_merged_worktree_notices
+            .is_empty()
+    );
 
     let replaced = record(&mut app, seen, "old");
     let seen_entry = record(&mut app, seen, "seen");
     let dismissed_entry = record(&mut app, dismissed, "dismissed");
     record(&mut app, unread, "unread");
-    assert_eq!(app.notices.len(), 3, "same branch names have distinct notices");
+    assert_eq!(
+        app.notices.len(),
+        3,
+        "same branch names have distinct notices"
+    );
     drop(app.update(Message::ChromeUi(Action::ToggleNotices)));
     app.refresh_ui.focused = false;
-    drop(app.update(Message::ChromeUi(Action::MergedWorktreeNoticeVisible(seen_entry))));
-    assert!(app.project_ui.acknowledged_merged_worktree_notices.is_empty());
+    drop(
+        app.update(Message::ChromeUi(Action::MergedWorktreeNoticeVisible(
+            seen_entry,
+        ))),
+    );
+    assert!(
+        app.project_ui
+            .acknowledged_merged_worktree_notices
+            .is_empty()
+    );
 
     app.refresh_ui.focused = true;
     drop(app.update(Message::DismissNotice(replaced)));
-    drop(app.update(Message::ChromeUi(Action::MergedWorktreeNoticeVisible(replaced))));
-    assert!(app.project_ui.acknowledged_merged_worktree_notices.is_empty());
-    drop(app.update(Message::ChromeUi(Action::MergedWorktreeNoticeVisible(seen_entry))));
+    drop(
+        app.update(Message::ChromeUi(Action::MergedWorktreeNoticeVisible(
+            replaced,
+        ))),
+    );
+    assert!(
+        app.project_ui
+            .acknowledged_merged_worktree_notices
+            .is_empty()
+    );
+    drop(
+        app.update(Message::ChromeUi(Action::MergedWorktreeNoticeVisible(
+            seen_entry,
+        ))),
+    );
     drop(app.update(Message::DismissNotice(dismissed_entry)));
     let mut app = restart(app, &database, false);
     assert_eq!(
         app.project_ui.acknowledged_merged_worktree_notices,
-        BTreeMap::from([(seen, "seen".to_owned()), (dismissed, "dismissed".to_owned())])
+        BTreeMap::from([
+            (seen, "seen".to_owned()),
+            (dismissed, "dismissed".to_owned())
+        ])
     );
 
     record(&mut app, unread, "unread");
     drop(app.update(Message::DismissAllNotices));
     let app = restart(app, &database, false);
-    assert_eq!(app.project_ui.acknowledged_merged_worktree_notices[&unread], "unread");
+    assert_eq!(
+        app.project_ui.acknowledged_merged_worktree_notices[&unread],
+        "unread"
+    );
 }
 
 #[test]
@@ -209,10 +239,11 @@ fn saving_the_window_before_panes_arrive_preserves_their_inspector_choices() {
     durable.local_only_cards.insert(retained.id);
     app.shared_views.closed.insert(retired);
     app.shared_views.closed.insert(retained.id);
-    app.pane_inspectors = pane_inspector::PaneInspectors::restore_choices(pane_inspector::Choices {
-        opened: vec![opened.id, retained.id, retired, settings.id],
-        closed: vec![closed.id],
-    });
+    app.pane_inspectors =
+        pane_inspector::PaneInspectors::restore_choices(pane_inspector::Choices {
+            opened: vec![opened.id, retained.id, retired, settings.id],
+            closed: vec![closed.id],
+        });
 
     assert!(app.card_state(opened.id).is_none());
     assert!(app.card_state(closed.id).is_none());
@@ -230,8 +261,13 @@ fn saving_the_window_before_panes_arrive_preserves_their_inspector_choices() {
     app.pane_inspectors =
         pane_inspector::PaneInspectors::restore_choices(choices.clone()).with_default(true);
     let unchosen = terminal(directory.path());
-    Arc::make_mut(&mut app.durable).cards =
-        vec![opened.clone(), closed.clone(), unchosen.clone(), retained.clone()].into();
+    Arc::make_mut(&mut app.durable).cards = vec![
+        opened.clone(),
+        closed.clone(),
+        unchosen.clone(),
+        retained.clone(),
+    ]
+    .into();
     app.sync_pane_inspectors();
     assert!(app.pane_inspectors.is_open(opened.id));
     assert!(!app.pane_inspectors.is_open(closed.id));
@@ -576,7 +612,11 @@ fn a_restored_file_filter_and_open_folders_are_read_once_restored() {
         sidebar["files_query"] = serde_json::json!(files_query);
         app.sidebar_state
             .restore_view(serde_json::from_value(sidebar).unwrap());
-        let restored = restart(app, &directory.path().join(format!("{name}.sqlite3")), false);
+        let restored = restart(
+            app,
+            &directory.path().join(format!("{name}.sqlite3")),
+            false,
+        );
         assert_eq!(restored.sidebar_state.files_query(), files_query);
         restored.refresh_ui.source_generation
     };
@@ -604,8 +644,14 @@ fn a_saved_presentation_value_this_build_does_not_know_keeps_the_rest_of_the_vie
     assert_eq!(view.settings_category, None);
     assert_eq!(view.settings_search, "kept");
     let sidebar = serde_json::to_value(&view.sidebar).unwrap();
-    assert_eq!(sidebar["filter"], serde_json::json!(sidebar::SidebarFilter::default()));
+    assert_eq!(
+        sidebar["filter"],
+        serde_json::json!(sidebar::SidebarFilter::default())
+    );
     assert_eq!(sidebar["toggled_sections"], serde_json::json!([]));
-    assert_eq!(sidebar["changes_tab"], serde_json::json!(sidebar::ChangesTab::default()));
+    assert_eq!(
+        sidebar["changes_tab"],
+        serde_json::json!(sidebar::ChangesTab::default())
+    );
     assert_eq!(sidebar["files_query"], serde_json::json!("kept"));
 }

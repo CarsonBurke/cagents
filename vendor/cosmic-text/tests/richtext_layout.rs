@@ -124,12 +124,7 @@ fn a_line_sized_shorter_than_the_default_font_keeps_its_own_centre() {
     let mut buffer = Buffer::new(&mut font_system, Metrics::new(32.0, 44.0));
     let attrs = Attrs::new();
     let small = attrs.clone().metrics(Metrics::new(10.0, 14.0));
-    buffer.set_rich_text(
-        [("small text", small)],
-        &attrs,
-        Shaping::Advanced,
-        None,
-    );
+    buffer.set_rich_text([("small text", small)], &attrs, Shaping::Advanced, None);
     buffer.set_size(Some(500.0), None);
     buffer.shape_until_scroll(&mut font_system, false);
 
@@ -199,9 +194,8 @@ fn inline_padding_lays_out_room_at_both_edges_of_a_span() {
     }
     assert!((after[3].2 - before[3].2 - room).abs() < 0.01);
     // The text after the span moves by both edges.
-    let period = |glyphs: &[(usize, f32, f32, f32)]| {
-        glyphs.iter().find(|glyph| glyph.0 == 2).unwrap().1
-    };
+    let period =
+        |glyphs: &[(usize, f32, f32, f32)]| glyphs.iter().find(|glyph| glyph.0 == 2).unwrap().1;
     assert!((period(&padded) - period(&plain) - 2.0 * room).abs() < 0.01);
 }
 
@@ -214,7 +208,14 @@ fn padded_layout(
     let attrs = Attrs::new();
     let spans = parts.map(|(text, padded)| {
         let span = attrs.clone().metadata(usize::from(padded));
-        (text, if padded { span.inline_padding(padding) } else { span })
+        (
+            text,
+            if padded {
+                span.inline_padding(padding)
+            } else {
+                span
+            },
+        )
     });
     buffer.set_rich_text(spans, &attrs, Shaping::Advanced, None);
     buffer.set_size(Some(1000.0), None);
@@ -237,11 +238,17 @@ fn inline_padding_survives_a_same_font_ligature_edge() {
     let (plain, plain_w) = padded_layout(&mut font_system, parts, 0.0);
     let (padded, padded_w) = padded_layout(&mut font_system, parts, 0.25);
     let room = 0.25 * 20.0;
-    let first = padded.iter().find(|glyph| glyph.0 == 2).expect("a glyph at the edge");
+    let first = padded
+        .iter()
+        .find(|glyph| glyph.0 == 2)
+        .expect("a glyph at the edge");
     assert!((first.4 * 20.0 - room).abs() < 0.01, "{padded:?}");
     assert!(padded.iter().any(|glyph| glyph.1 == 6), "{padded:?}");
     // Zero padding still breaks the run, so the widths compare like for like.
-    assert!((padded_w - plain_w - 2.0 * room).abs() < 0.01, "{plain:?} {padded:?}");
+    assert!(
+        (padded_w - plain_w - 2.0 * room).abs() < 0.01,
+        "{plain:?} {padded:?}"
+    );
 }
 
 // In a right-to-left paragraph, left-to-right code keeps its room on its own

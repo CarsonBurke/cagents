@@ -20,13 +20,13 @@ use cagents_ui_kit::{
     lsp::{LspDocumentId, LspEvent, LspManager, LspPosition, LspStatus},
     pull_request_review::{self, ReviewSource},
     repository_widget::{
-        self, CompletionTarget, HunkStaging, LspIntent,
-        OldPath, RepositoryAction, RepositoryFile, RepositoryRuntime,
+        self, CompletionTarget, HunkStaging, LspIntent, OldPath, RepositoryAction, RepositoryFile,
+        RepositoryRuntime,
     },
     sidebar::{
-        self, ActiveWorktreeKey, FileCommand, FileSearch, FolderListing, MutationKind, SidebarAction,
-        SidebarFocus, SidebarMode, SidebarModel, SidebarProject, SidebarState, SidebarWorktree,
-        SourceControlModel, WorktreePanel,
+        self, ActiveWorktreeKey, FileCommand, FileSearch, FolderListing, MutationKind,
+        SidebarAction, SidebarFocus, SidebarMode, SidebarModel, SidebarProject, SidebarState,
+        SidebarWorktree, SourceControlModel, WorktreePanel,
     },
     ui_controls::{self, Icon, icon_button, popover, toolbar_actions},
     workspace_widget,
@@ -1224,8 +1224,7 @@ fn tab_title_style() -> cosmic::theme::Button {
     fn appearance(focused: bool, theme: &cosmic::Theme) -> widget::button::Style {
         widget::button::Style {
             border_radius: theme.cosmic().corner_radii.radius_s.into(),
-            background: focused
-                .then(|| iced::Background::Color(ui_controls::hover_fill(theme))),
+            background: focused.then(|| iced::Background::Color(ui_controls::hover_fill(theme))),
             border_width: 0.0,
             ..widget::button::Style::new()
         }
@@ -3177,9 +3176,7 @@ impl Editor {
         + Send
         + 'static,
     ) -> Task<Message> {
-        self.git_command_reporting(id, kind, run, move |result| {
-            Message::Mutation(id, result)
-        })
+        self.git_command_reporting(id, kind, run, move |result| Message::Mutation(id, result))
     }
 
     /// A Git step that may commit the tab's draft, `submitted`: the draft
@@ -3222,89 +3219,87 @@ impl Editor {
 }
 
 fn tab_strip(editor: &Editor) -> Element<'_, Message> {
-    let tabs: Vec<Element<'_, Message>> =
-        editor
-            .tabs
-            .iter()
-            .map(|tab| {
-                let selected = editor.active == Some(tab.id);
-                let title = format!(
-                    "{}{}",
-                    if tab.runtime.is_dirty() { "• " } else { "" },
-                    tab.title
+    let tabs: Vec<Element<'_, Message>> = editor
+        .tabs
+        .iter()
+        .map(|tab| {
+            let selected = editor.active == Some(tab.id);
+            let title = format!(
+                "{}{}",
+                if tab.runtime.is_dirty() { "• " } else { "" },
+                tab.title
+            );
+            let icon = tab
+                .pending_file
+                .as_ref()
+                .map(|pending| pending.canonical.as_ref().unwrap_or(&pending.path))
+                .or(tab.owned_file.as_ref())
+                .map_or_else(
+                    || cagents_ui_kit::file_icon::folder(true),
+                    |path| cagents_ui_kit::file_icon::icon(path),
                 );
-                let icon = tab
-                    .pending_file
-                    .as_ref()
-                    .map(|pending| pending.canonical.as_ref().unwrap_or(&pending.path))
-                    .or(tab.owned_file.as_ref())
-                    .map_or_else(
-                        || cagents_ui_kit::file_icon::folder(true),
-                        |path| cagents_ui_kit::file_icon::icon(path),
-                    );
-                cagents_ui_kit::interaction::hover(cagents_ui_kit::tab_strip::middle_click_close(
-                    widget::container(
-                        widget::row::with_children(vec![
-                            cagents_ui_kit::interaction::tooltip(
-                                cagents_ui_kit::reorder::handle(
-                                    widget::button::custom(
-                                        widget::row::with_children(vec![
-                                    widget::container(icon).center_y(Length::Fill).into(),
-                                    cagents_ui_kit::ui_controls::fade_text(title.clone())
-                                        .width(Length::Fill)
-                                        .into(),
-                                ])
-                                        .spacing(6)
-                                        .align_y(iced::Alignment::Center)
-                                        .height(Length::Fill)
-                                        .width(Length::Fill),
-                                    )
-                                    .id(widget::Id::new(format!("ceditor.tab.{}.title", tab.id)))
-                                    .name(title.clone())
-                                    .class(tab_title_style())
-                                    .padding([0, 8])
-                                    .width(Length::Fill)
+            cagents_ui_kit::interaction::hover(cagents_ui_kit::tab_strip::middle_click_close(
+                widget::container(
+                    widget::row::with_children(vec![
+                        cagents_ui_kit::interaction::tooltip(
+                            cagents_ui_kit::reorder::handle(
+                                widget::button::custom(
+                                    widget::row::with_children(vec![
+                                        widget::container(icon).center_y(Length::Fill).into(),
+                                        cagents_ui_kit::ui_controls::fade_text(title.clone())
+                                            .width(Length::Fill)
+                                            .into(),
+                                    ])
+                                    .spacing(6)
+                                    .align_y(iced::Alignment::Center)
                                     .height(Length::Fill)
-                                    .on_press(Message::Select(tab.id)),
-                                    tab.id,
-                                ),
-                                title,
+                                    .width(Length::Fill),
+                                )
+                                .id(widget::Id::new(format!("ceditor.tab.{}.title", tab.id)))
+                                .name(title.clone())
+                                .class(tab_title_style())
+                                .padding([0, 8])
+                                .width(Length::Fill)
+                                .height(Length::Fill)
+                                .on_press(Message::Select(tab.id)),
+                                tab.id,
                             ),
-                            icon_button(Icon::Close, "Close tab")
-                                // The shortcut closes the active tab.
-                                .chord(
-                                    selected
-                                        .then(|| editor.shortcuts.chord(EditorShortcut::CloseTab))
-                                        .flatten(),
-                                )
-                                .on_press_maybe(
-                                    (!editor.modal_open()).then_some(Message::CloseTab(tab.id)),
-                                )
-                                .id(widget::Id::new(format!("ceditor.tab.{}.close", tab.id)))
-                                .into(),
-                        ])
-                        .align_y(iced::Alignment::Center)
-                        .spacing(2)
-                        .height(Length::Fill),
-                    )
-                    .width(184)
-                    .height(design::PRIMARY_CONTROL_SIZE)
-                    .class(cosmic::theme::Container::custom(move |theme| {
-                        iced::widget::container::Style {
-                            background: selected.then(|| {
-                                iced::Background::Color(ui_controls::selected_fill(theme))
-                            }),
-                            border: iced::Border {
-                                radius: theme.cosmic().corner_radii.radius_s.into(),
-                                ..Default::default()
-                            },
+                            title,
+                        ),
+                        icon_button(Icon::Close, "Close tab")
+                            // The shortcut closes the active tab.
+                            .chord(
+                                selected
+                                    .then(|| editor.shortcuts.chord(EditorShortcut::CloseTab))
+                                    .flatten(),
+                            )
+                            .on_press_maybe(
+                                (!editor.modal_open()).then_some(Message::CloseTab(tab.id)),
+                            )
+                            .id(widget::Id::new(format!("ceditor.tab.{}.close", tab.id)))
+                            .into(),
+                    ])
+                    .align_y(iced::Alignment::Center)
+                    .spacing(2)
+                    .height(Length::Fill),
+                )
+                .width(184)
+                .height(design::PRIMARY_CONTROL_SIZE)
+                .class(cosmic::theme::Container::custom(move |theme| {
+                    iced::widget::container::Style {
+                        background: selected
+                            .then(|| iced::Background::Color(ui_controls::selected_fill(theme))),
+                        border: iced::Border {
+                            radius: theme.cosmic().corner_radii.radius_s.into(),
                             ..Default::default()
-                        }
-                    })),
-                    Message::CloseTab(tab.id),
-                ))
-            })
-            .collect();
+                        },
+                        ..Default::default()
+                    }
+                })),
+                Message::CloseTab(tab.id),
+            ))
+        })
+        .collect();
     // Keep the tab strip on the same fixed baseline as the app header.
     let mut tab_row = tabs;
     tab_row.push(
@@ -3562,8 +3557,10 @@ impl Application for Editor {
                 && !modifiers.logo()
                 && matches!(key, keyboard::Key::Character(value) if value.eq_ignore_ascii_case("f"))
             {
-                return iced::widget::operation::focus(cagents_ui_kit::settings_widgets::search_id())
-                    .map(cosmic::Action::App);
+                return iced::widget::operation::focus(
+                    cagents_ui_kit::settings_widgets::search_id(),
+                )
+                .map(cosmic::Action::App);
             }
             if let Message::Key(
                 keyboard::Event::KeyPressed {
@@ -3798,7 +3795,8 @@ impl Application for Editor {
                 Message::Select(id) => self.select_tab(id),
                 Message::ReorderTab { card, before } => {
                     let order: Vec<_> = self.tabs.iter().map(|tab| tab.id).collect();
-                    let Some(destination) = cagents_ui_kit::reorder::destination(&order, card, before)
+                    let Some(destination) =
+                        cagents_ui_kit::reorder::destination(&order, card, before)
                     else {
                         return Task::none();
                     };
@@ -4355,14 +4353,19 @@ impl Application for Editor {
                                 .map(|tab| tab.navigation.commit_message().to_owned())
                                 .unwrap_or_default();
                             let message = (kind == OperationKind::Rebase).then(|| draft.clone());
-                            self.git_step(id, MutationKind::Continue, draft, move |service, root| {
-                                HistoryMutations::new(service).continue_operation(
-                                    root,
-                                    kind,
-                                    message.as_deref(),
-                                    &CancellationToken::default(),
-                                )
-                            })
+                            self.git_step(
+                                id,
+                                MutationKind::Continue,
+                                draft,
+                                move |service, root| {
+                                    HistoryMutations::new(service).continue_operation(
+                                        root,
+                                        kind,
+                                        message.as_deref(),
+                                        &CancellationToken::default(),
+                                    )
+                                },
+                            )
                         }
                         SidebarAction::SkipOperation { kind, .. } => {
                             // The draft was for the dropped step.
@@ -4672,9 +4675,9 @@ impl Application for Editor {
                 Message::Stepped(id, submitted, result) => {
                     if matches!(
                         result,
-                        Ok(MutationOutcome::Applied { .. } | MutationOutcome::PartiallyApplied { .. })
-                    )
-                        && let Some(tab) = self.tab_mut(id)
+                        Ok(MutationOutcome::Applied { .. }
+                            | MutationOutcome::PartiallyApplied { .. })
+                    ) && let Some(tab) = self.tab_mut(id)
                         && tab.navigation.commit_message() == submitted
                     {
                         tab.navigation.clear_commit_message();
@@ -5550,7 +5553,9 @@ impl Application for Editor {
                             .width(Length::Fill)
                             .into(),
                         icon_button(Icon::Close, "Dismiss clipboard error")
-                            .on_press_maybe((!self.modal_open()).then_some(Message::DismissClipboardRead))
+                            .on_press_maybe(
+                                (!self.modal_open()).then_some(Message::DismissClipboardRead),
+                            )
                             .into(),
                     ])
                     .align_y(iced::Alignment::Center),
@@ -5987,12 +5992,14 @@ impl Editor {
                     )],
                 )],
             };
-            let query =
-                if cagents_ui_kit::settings_widgets::matches(category.label(), &self.settings_search) {
-                    ""
-                } else {
-                    &self.settings_search
-                };
+            let query = if cagents_ui_kit::settings_widgets::matches(
+                category.label(),
+                &self.settings_search,
+            ) {
+                ""
+            } else {
+                &self.settings_search
+            };
             results.extend(
                 controls
                     .into_iter()
@@ -6780,11 +6787,13 @@ mod tests {
                 "journal path is not writable".into(),
             )))),
         );
-        app.begin_checkout(cagents_ui_kit::pull_request_review::CheckoutTarget::read_only(
-            PathBuf::from("/review"),
-            1,
-            cagents::repository::Oid::parse("a".repeat(40)).unwrap(),
-        ));
+        app.begin_checkout(
+            cagents_ui_kit::pull_request_review::CheckoutTarget::read_only(
+                PathBuf::from("/review"),
+                1,
+                cagents::repository::Oid::parse("a".repeat(40)).unwrap(),
+            ),
+        );
         assert_eq!(
             app.checkout_error.as_deref(),
             Some("journal path is not writable")
@@ -8590,7 +8599,9 @@ mod tests {
             app.update(Message::DismissNotices(control.clone()))
         ));
         assert!(!app.notices_open);
-        assert!(!focuses(app.update(Message::DismissNotices(control.clone()))));
+        assert!(!focuses(
+            app.update(Message::DismissNotices(control.clone()))
+        ));
 
         drop(app.update(Message::Notices));
         assert!(focuses(app.update(Message::Notices)), "its control again");
@@ -8741,13 +8752,17 @@ mod tests {
         app.settings.editor_wrap_lines = !defaults.editor_wrap_lines;
         flush_settings(&mut app);
         assert_eq!(
-            settings::load(&app.settings_path).unwrap().editor_wrap_lines,
+            settings::load(&app.settings_path)
+                .unwrap()
+                .editor_wrap_lines,
             !defaults.editor_wrap_lines
         );
         app.settings.editor_wrap_lines = defaults.editor_wrap_lines;
         flush_settings(&mut app);
         assert_eq!(
-            settings::load(&app.settings_path).unwrap().editor_wrap_lines,
+            settings::load(&app.settings_path)
+                .unwrap()
+                .editor_wrap_lines,
             defaults.editor_wrap_lines
         );
 
@@ -8759,7 +8774,9 @@ mod tests {
         app.settings_path = path;
         flush_settings(&mut app);
         assert_eq!(
-            settings::load(&app.settings_path).unwrap().editor_wrap_lines,
+            settings::load(&app.settings_path)
+                .unwrap()
+                .editor_wrap_lines,
             !defaults.editor_wrap_lines
         );
     }
@@ -8879,9 +8896,7 @@ mod tests {
             toml::Value::try_from(persisted).unwrap(),
             toml::Value::try_from(defaults).unwrap()
         );
-        assert!(
-            crate::preferences::load_language_server_assistance(&first.settings_path).unwrap()
-        );
+        assert!(crate::preferences::load_language_server_assistance(&first.settings_path).unwrap());
     }
 
     #[test]
@@ -8904,7 +8919,9 @@ mod tests {
         older.run().unwrap();
 
         assert_eq!(
-            settings::load(&app.settings_path).unwrap().editor_wrap_lines,
+            settings::load(&app.settings_path)
+                .unwrap()
+                .editor_wrap_lines,
             !defaults.editor_wrap_lines
         );
         assert!(crate::preferences::load_language_server_assistance(&app.settings_path).unwrap());
@@ -9459,7 +9476,10 @@ mod tests {
             branch: Some("main".into()),
         };
         let fresh = checkout_row(WorktreeId::new(), "/fresh".into(), Some(&unborn));
-        assert_eq!((fresh.branch.as_deref(), fresh.detached), (Some("main"), false));
+        assert_eq!(
+            (fresh.branch.as_deref(), fresh.detached),
+            (Some("main"), false)
+        );
         let mut detached = changes_snapshot(Vec::new());
         detached.status.head = HeadState::Detached {
             oid: "22".repeat(20),
@@ -10371,7 +10391,13 @@ mod tests {
         assert!(app.tab_is_untitled(app.tab(first).unwrap()));
         // The notes' directory is no repository and has no name anyone gave
         // it: the sidebar shows a folder called what the notes are.
-        let source = app.tab(first).unwrap().sidebar.source_control.as_ref().unwrap();
+        let source = app
+            .tab(first)
+            .unwrap()
+            .sidebar
+            .source_control
+            .as_ref()
+            .unwrap();
         assert!(source.is_folder());
         assert_eq!(source.heading(), UNTITLED_FOLDER_TITLE);
         assert_eq!(source.unpushable_reason(), None);
@@ -10384,7 +10410,13 @@ mod tests {
             "opening the scratch file must not rename the tab to the on-disk name"
         );
         // The listing that replaces the loading panel keeps the name.
-        let source = app.tab(first).unwrap().sidebar.source_control.as_ref().unwrap();
+        let source = app
+            .tab(first)
+            .unwrap()
+            .sidebar
+            .source_control
+            .as_ref()
+            .unwrap();
         assert!(source.folder_listing().is_some(), "the listing was applied");
         assert_eq!(source.heading(), UNTITLED_FOLDER_TITLE);
         drop(app.update(Message::NewTab));

@@ -76,7 +76,9 @@ impl RenderState {
     /// Copies the terminal's viewport and its damage into this state.
     pub fn update(&mut self, terminal: &Terminal<'_>) -> Result<Snapshot<'_>> {
         // SAFETY: both handles are live.
-        from_result(unsafe { ffi::ghostty_render_state_update(self.0.as_ptr(), terminal.as_raw()) })?;
+        from_result(unsafe {
+            ffi::ghostty_render_state_update(self.0.as_ptr(), terminal.as_raw())
+        })?;
         Ok(Snapshot(self))
     }
 }
@@ -96,11 +98,13 @@ impl Snapshot<'_> {
 
     /// How much of the viewport changed since the damage was last cleared.
     pub fn dirty(&self) -> Result<Dirty> {
-        Ok(match self.get::<ffi::RenderStateDirty::Type>(ffi::RenderStateData::DIRTY)? {
-            ffi::RenderStateDirty::FALSE => Dirty::Clean,
-            ffi::RenderStateDirty::PARTIAL => Dirty::Partial,
-            _ => Dirty::Full,
-        })
+        Ok(
+            match self.get::<ffi::RenderStateDirty::Type>(ffi::RenderStateData::DIRTY)? {
+                ffi::RenderStateDirty::FALSE => Dirty::Clean,
+                ffi::RenderStateDirty::PARTIAL => Dirty::Partial,
+                _ => Dirty::Full,
+            },
+        )
     }
 
     /// Records how much of the viewport is still to be redrawn.
@@ -165,7 +169,8 @@ impl Snapshot<'_> {
     /// The cursor's color, when the terminal sets one.
     pub fn cursor_color(&self) -> Result<Option<RgbColor>> {
         if self.get(ffi::RenderStateData::COLOR_CURSOR_HAS_VALUE)? {
-            self.get::<ffi::ColorRgb>(ffi::RenderStateData::COLOR_CURSOR).map(|color| Some(color.into()))
+            self.get::<ffi::ColorRgb>(ffi::RenderStateData::COLOR_CURSOR)
+                .map(|color| Some(color.into()))
         } else {
             Ok(None)
         }
@@ -308,7 +313,11 @@ impl CellIteration<'_> {
         unsafe { ffi::ghostty_render_state_row_cells_next(self.iter.0.as_ptr()) }.then_some(self)
     }
 
-    fn query(&self, data: ffi::RenderStateRowCellsData::Type, out: *mut std::ffi::c_void) -> ffi::Result::Type {
+    fn query(
+        &self,
+        data: ffi::RenderStateRowCellsData::Type,
+        out: *mut std::ffi::c_void,
+    ) -> ffi::Result::Type {
         // SAFETY: the cells are live; callers pass the type `data` writes.
         unsafe { ffi::ghostty_render_state_row_cells_get(self.iter.0.as_ptr(), data, out) }
     }
@@ -325,7 +334,8 @@ impl CellIteration<'_> {
 
     /// The cell's style.
     pub fn style(&self) -> Result<Style> {
-        self.get::<ffi::Style>(ffi::RenderStateRowCellsData::STYLE).map(Into::into)
+        self.get::<ffi::Style>(ffi::RenderStateRowCellsData::STYLE)
+            .map(Into::into)
     }
 
     fn color(&self, data: ffi::RenderStateRowCellsData::Type) -> Result<Option<RgbColor>> {
@@ -356,7 +366,10 @@ impl CellIteration<'_> {
                 cap: spare.len(),
                 len: 0,
             };
-            match self.query(ffi::RenderStateRowCellsData::GRAPHEMES_UTF8, (&raw mut buffer).cast()) {
+            match self.query(
+                ffi::RenderStateRowCellsData::GRAPHEMES_UTF8,
+                (&raw mut buffer).cast(),
+            ) {
                 ffi::Result::SUCCESS => {
                     // SAFETY: the library wrote `len` bytes of the spare capacity.
                     unsafe { bytes.set_len(bytes.len() + buffer.len) };
@@ -438,10 +451,20 @@ mod tests {
     fn damage_clears_and_returns() {
         let mut terminal = terminal();
         let mut state = RenderState::new().unwrap();
-        state.update(&terminal).unwrap().set_dirty(Dirty::Clean).unwrap();
-        assert_eq!(state.update(&terminal).unwrap().dirty().unwrap(), Dirty::Clean);
+        state
+            .update(&terminal)
+            .unwrap()
+            .set_dirty(Dirty::Clean)
+            .unwrap();
+        assert_eq!(
+            state.update(&terminal).unwrap().dirty().unwrap(),
+            Dirty::Clean
+        );
         terminal.vt_write(b"x");
-        assert_ne!(state.update(&terminal).unwrap().dirty().unwrap(), Dirty::Clean);
+        assert_ne!(
+            state.update(&terminal).unwrap().dirty().unwrap(),
+            Dirty::Clean
+        );
     }
 
     #[test]
@@ -478,7 +501,10 @@ mod tests {
         let mut state = RenderState::new().unwrap();
         let snapshot = state.update(&terminal).unwrap();
         assert!(snapshot.cursor_visible().unwrap());
-        assert_eq!(snapshot.cursor_visual_style().unwrap(), CursorVisualStyle::Underline);
+        assert_eq!(
+            snapshot.cursor_visual_style().unwrap(),
+            CursorVisualStyle::Underline
+        );
         assert!(!snapshot.cursor_blinking().unwrap());
         let position = snapshot.cursor_viewport().unwrap().unwrap();
         assert_eq!((position.x, position.y), (2, 0));

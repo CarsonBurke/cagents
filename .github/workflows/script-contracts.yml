@@ -72,7 +72,9 @@ jobs:
       - uses: ./.github/actions/script-contracts-setup
 
       - name: Check repository formatting
-        run: scripts/check-format
+        run: |
+          python3 -I -B tests/check_format.py FormatCheck.test_workspace_inventory
+          scripts/check-format
 
       - name: Check selected IPC source contract
         env:
