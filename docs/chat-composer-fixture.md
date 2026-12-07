@@ -375,6 +375,12 @@ turn reaches that line: the fixture records each such line's number in
 `fixture-frames.exited`, so the reconnected provider goes on, and removing
 that file arms them all again.
 
+A `control_request` the frames send, such as a `can_use_tool` approval or
+question, waits until the app answers it. A Stop first withdraws each one
+still waiting with a `control_cancel_request`, as Claude Code 2.1.296 does,
+so stopping or closing a conversation that waits on the person ends its turn
+at once.
+
 A Stop on an agent the frames started answers as Claude Code 2.1.296 does
 for an agent that already sent its notice and is waiting on its own
 background work: a `task_updated` frame patching the task `killed`, with no
