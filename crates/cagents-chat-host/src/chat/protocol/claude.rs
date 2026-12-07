@@ -7717,28 +7717,8 @@ fn route_subagent_events(events: &mut Vec<Event>, start: usize, parent: &str) {
     events.extend(child);
 }
 fn slash_command_prompt(content: &str) -> Option<String> {
-    // The stream sends the message first; the transcript records the name
-    // first, with the later elements indented.
-    let mut rest = content;
-    let mut element = |tag: &str| {
-        let open = format!("<{tag}>");
-        let close = format!("</{tag}>");
-        let (value, after) = rest
-            .trim_start()
-            .strip_prefix(open.as_str())?
-            .split_once(close.as_str())?;
-        rest = after;
-        Some(value)
-    };
-    let (message, name) = if content.starts_with("<command-message>") {
-        let message = element("command-message")?;
-        (message, element("command-name")?)
-    } else {
-        let name = element("command-name")?;
-        (element("command-message")?, name)
-    };
-    let args = element("command-args")?;
-    if !rest.trim().is_empty() || name.strip_prefix('/')? != message || message.is_empty() {
+    let (name, args, trailing) = crate::chat::claude_command_parts(content)?;
+    if !trailing.trim().is_empty() {
         return None;
     }
     Some(if args.is_empty() {

@@ -298,13 +298,15 @@ fn a_device_reads_a_conversations_opening_and_checks_from_its_own_history() {
         "type": "user",
         "sessionId": id,
         "cwd": project,
-        "message": {"content": "Chart revenue by quarter"},
+        "message": {
+            "content": "<command-name>/steward-pr</command-name>\n<command-message>steward-pr</command-message>\n<command-args>https://github.com/owner/repo/pull/15504</command-args>\nReview every requirement in the expanded skill",
+        },
     });
     std::fs::write(&path, format!("{record}\n")).unwrap();
     assert_eq!(crate::agent::native_history_path(&launch), Some(path));
 
     let named = crate::opening_name(&launch);
-    assert!(named.is_some(), "the opening names a task");
+    assert_eq!(named.as_deref(), Some("steward-pr #15504"));
     match ask(&Request::OpeningName {
         launch: launch.clone(),
     }) {

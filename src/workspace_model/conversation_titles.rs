@@ -2,6 +2,9 @@
 //! Provider names remain preferable. This only examines a bounded prompt when
 //! conversation content changes; it does not run inference or read history.
 
+use crate::github_identity::PullRequestKey;
+use std::borrow::Cow;
+
 const INPUT_BYTES: usize = 32 * 1024;
 const INPUT_LINES: usize = 128;
 
@@ -45,13 +48,18 @@ pub fn first_title_line(prompt: &str) -> Option<String> {
 /// Each line that could title the prompt, scored, in order.
 fn candidates(prompt: &str) -> impl Iterator<Item = (usize, String)> + '_ {
     let limit = prompt.floor_char_boundary(prompt.len().min(INPUT_BYTES));
+    let prompt = &prompt[..limit];
+    let command = crate::chat::claude_command_parts(prompt);
+    let command_title = command
+        .and_then(|(name, arguments, _)| candidate(&format!("{name} {arguments}"), false, false));
     let mut fence = None;
     let mut context_depth = 0usize;
-    prompt[..limit]
+    let lines = prompt
         .lines()
-        .take(INPUT_LINES)
+        .take(if command.is_some() { 0 } else { INPUT_LINES })
         .filter_map(move |line| {
             let text = without_image_placeholders(line);
+            let with_image = matches!(text, Cow::Owned(_));
             let text = without_markdown_links(&text);
             let line = text.trim();
             let quoted = line.starts_with('>');
@@ -85,11 +93,12 @@ fn candidates(prompt: &str) -> impl Iterator<Item = (usize, String)> + '_ {
             if context_depth != 0 || line.starts_with("# AGENTS.md") || line.starts_with('<') {
                 return None;
             }
-            candidate(line, quoted)
-        })
+            candidate(line, quoted, with_image)
+        });
+    command_title.into_iter().chain(lines)
 }
 
-fn candidate(line: &str, quoted: bool) -> Option<(usize, String)> {
+fn candidate(line: &str, quoted: bool, with_image: bool) -> Option<(usize, String)> {
     let line = line.trim_start_matches(['#', '*', '-', ' ', '"', '“', '”']);
     let line = line
         .split_once(". ")
@@ -108,7 +117,7 @@ fn candidate(line: &str, quoted: bool) -> Option<(usize, String)> {
             "help me ",
         ],
     );
-    if line.is_empty() || line.starts_with(['$', '@']) || reference(line) {
+    if line.is_empty() || line.starts_with(['$', '@']) {
         return None;
     }
     let lower = line.to_ascii_lowercase();
@@ -134,20 +143,54 @@ fn candidate(line: &str, quoted: bool) -> Option<(usize, String)> {
     {
         return None;
     }
-    // A skill invocation may carry the actual task; the invocation alone does
-    // not. Keep its arguments, which identify the work rather than the skill.
-    let line = if line.starts_with('/') {
-        let (_, arguments) = line.split_once(char::is_whitespace)?;
+    // A skill's prose arguments can title the work. When its argument is
+    // a pull request, the command and PR together say what was requested.
+    let mut command = None;
+    let line = if let Some(invocation) = line.strip_prefix('/') {
+        let (name, arguments) = invocation.split_once(char::is_whitespace)?;
+        if !name.is_empty()
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:".contains(&byte))
+        {
+            command = Some(name);
+        }
         arguments.trim()
     } else {
         line
     };
-    if reference(line) {
-        return None;
-    }
-    let line = line.trim_end_matches(['"', '“', '”', '.', '?', '!', '*']);
+    let pull = leading_pull_request(line);
+    let pull_title = pull
+        .as_ref()
+        .is_some_and(|(_, prose)| command.is_some() || !prose.is_empty());
+    let text = match pull {
+        Some((number, prose)) if pull_title => {
+            let title = match command {
+                Some(command) if prose.is_empty() => format!("{command} #{number}"),
+                Some(command) => format!("{command} #{number} {prose}"),
+                None => format!("#{number} {prose}"),
+            };
+            Cow::Owned(title)
+        }
+        _ if reference(line) => return None,
+        _ => Cow::Borrowed(line),
+    };
+    let line = text.trim_end_matches(['"', '“', '”', '*']).trim_end();
+    // One question about an image can be the whole task. Keep its question
+    // mark and require an actual word; an attachment caption alone is no task.
+    let image_question = with_image
+        && line.strip_suffix('?').is_some_and(|question| {
+            !question.trim().contains(char::is_whitespace)
+                && question.chars().any(char::is_alphabetic)
+        });
+    let line = if image_question {
+        line
+    } else {
+        line.trim_end_matches(['"', '“', '”', '.', '?', '!', '*'])
+            .trim_end()
+    };
     let words: Vec<_> = line.split_whitespace().take(48).collect();
-    if words.len() < 2 {
+    if words.len() < 2 && !image_question {
         return None;
     }
     let task = words.iter().take(4).any(|word| {
@@ -201,13 +244,25 @@ fn candidate(line: &str, quoted: bool) -> Option<(usize, String)> {
         .iter()
         .filter(|word| word.chars().filter(|c| c.is_alphabetic()).count() >= 3)
         .count();
-    if meaningful < 2 && !task {
+    if meaningful < 2 && !task && !pull_title && !image_question {
         return None;
     }
     let text = line.replace('`', "");
     let title = channel_title(&text)?;
     let score = meaningful.min(12) + usize::from(task) * 64 + usize::from(!quoted) * 16;
     Some((score, title))
+}
+
+fn leading_pull_request(line: &str) -> Option<(u64, &str)> {
+    if !line.starts_with("https://") {
+        return None;
+    }
+    let (url, prose) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+    // A link to part of the pull request still names the pull request. Only
+    // its validated number goes into the title.
+    let base = url.split(['?', '#']).next()?.trim_end_matches(['.', ',']);
+    let key = PullRequestKey::from_url(base).ok()?;
+    Some((key.number, prose.trim()))
 }
 
 /// The caption Claude and Codex add for an attachment does not describe the
@@ -458,6 +513,56 @@ mod tests {
                 .as_deref(),
             Some("Fix history paging")
         );
+    }
+
+    #[test]
+    fn a_leading_pull_request_names_a_skill_or_prose_request() {
+        let pull = "https://github.com/owner/repo/pull/15504";
+        assert_eq!(
+            channel_title_from_prompt(&format!("/steward-pr {pull}")).as_deref(),
+            Some("steward-pr #15504")
+        );
+        assert_eq!(
+            channel_title_from_prompt(&format!("{pull}#discussion_r82 review the findings"))
+                .as_deref(),
+            Some("#15504 review the findings")
+        );
+        assert_eq!(channel_title_from_prompt(pull), None);
+        assert_eq!(
+            channel_title_from_prompt("/steward-pr https://github.com/owner/repo/pull/invalid"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_claude_command_titles_its_request_instead_of_its_expanded_skill() {
+        let command = "<command-message>steward-pr</command-message>
+<command-name>/steward-pr</command-name>
+<command-args>https://github.com/owner/repo/pull/15504</command-args>
+Review every requirement in this unrelated skill body";
+        assert_eq!(
+            channel_title_from_prompt(command).as_deref(),
+            Some("steward-pr #15504")
+        );
+        assert_eq!(
+            first_title_line(command).as_deref(),
+            Some("steward-pr #15504")
+        );
+        let bare = "<command-name>/clear</command-name>
+<command-message>clear</command-message>
+<command-args></command-args>
+Review irrelevant expanded context";
+        assert_eq!(channel_title_from_prompt(bare), None);
+    }
+
+    #[test]
+    fn the_one_word_question_with_an_image_keeps_its_question_mark() {
+        assert_eq!(
+            channel_title_from_prompt("[Image 86] status?").as_deref(),
+            Some("status?")
+        );
+        assert_eq!(channel_title_from_prompt("status?"), None);
+        assert_eq!(channel_title_from_prompt("[Image 86] ?"), None);
     }
 
     #[test]
