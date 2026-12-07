@@ -303,9 +303,10 @@ pub(in crate::app) fn published(
         views: after_views.clone(),
         ..WorkspaceModel::default()
     };
-    published_events(request, receipt, after_views, model)
-        .pop()
-        .expect("the publisher reports its receipt")
+    let mut events = published_events(request, receipt, after_views, model);
+    let receipt = events.pop().expect("the publisher reports its receipt");
+    assert!(events.is_empty() || matches!(events.as_slice(), [ModelUpdate::Read(_)]));
+    receipt
 }
 
 /// Every message from the publisher, including an ownership read before a receipt.

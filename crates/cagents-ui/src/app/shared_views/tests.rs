@@ -671,14 +671,24 @@ fn a_pending_title_or_width_follows_two_peer_moves_and_ignores_old_receipts() {
             advance_views(model, &scopes);
         };
         move_pane(&mut model, 0, 1);
-        let obsolete = commit_fixture_view_edit(&mut model, original);
         // The publisher's complete read can be the first news of the move.
-        drop(
-            app.update(Message::WorkspaceModelObserved(ModelUpdate::Read(
-                model.clone(),
-            ))),
+        let events = test_server::published_events(
+            original,
+            EditReceipt {
+                identity: model.identity,
+                sequence: model.sequence,
+                effects: EditEffects::default(),
+            },
+            vec![view_in(&model, &scopes[0]).unwrap().clone()],
+            model.clone(),
         );
-        drop(app.update(Message::WorkspaceModelObserved(obsolete)));
+        assert!(matches!(
+            events.as_slice(),
+            [ModelUpdate::Read(_), ModelUpdate::Committed { .. }]
+        ));
+        for event in events {
+            drop(app.update(Message::WorkspaceModelObserved(event)));
+        }
         assert_moving_metadata(&app, &wanted);
         let first_retry = rx.try_recv_request().unwrap();
         assert!(
