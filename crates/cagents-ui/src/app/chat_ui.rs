@@ -23444,7 +23444,7 @@ impl Cagents {
                     // Save the confirmed thread and console for local conversion.
                     // The daemon publishes the managed pane's final surface.
                     if self.install_chat_session(target.card, session).is_some() {
-                        self.save_workspace_with_view_publication(|_| {});
+                        let _ = self.save_workspace_with_view_publication(|_| {});
                     }
                 } else {
                     self.commit_chat_session(target.card, session);
