@@ -5788,6 +5788,32 @@ fn a_late_close_callback_cannot_override_a_reopen() {
     assert!(!app.project_ui.closed.contains(&repository));
 }
 
+fn project_close_at(
+    identity: uuid::Uuid,
+    through: u64,
+) -> crate::workspace_model::ProjectCloseObservation {
+    crate::workspace_model::ProjectCloseObservation {
+        registry: identity,
+        through,
+    }
+}
+
+/// Installs the selected close on a window that completed the picker read.
+fn picked_project_reopen(
+    app: &mut Cagents,
+    project: ProjectId,
+    repository: &Path,
+    observed: crate::workspace_model::ProjectCloseObservation,
+) {
+    app.project_ui.reopening.insert(
+        project,
+        super::super::project_ui::ProjectReopenTarget {
+            repository: repository.to_path_buf(),
+            observed: Some(observed),
+        },
+    );
+}
+
 #[test]
 fn an_unchanged_explicit_open_acknowledges_the_pending_reopen() {
     let (mut app, project, repository) = app_with_project();
@@ -5800,7 +5826,12 @@ fn an_unchanged_explicit_open_acknowledges_the_pending_reopen() {
     });
     drop(app.apply_workspace_model_update(connected(model.clone())));
     let requests = intercept_publishes(&mut app);
-    app.project_ui.reopening.insert(project, repository.clone());
+    picked_project_reopen(
+        &mut app,
+        project,
+        &repository,
+        project_close_at(model.identity, 0),
+    );
     app.publish_project_opened(project);
     let request = requests.try_recv_request().unwrap();
     drop(app.apply_workspace_model_update(published(
@@ -5830,16 +5861,18 @@ fn an_observed_reopen_cancels_an_outstanding_publication_for_the_previous_close(
         // open while the shared model still holds the original close.
         assert!(app.install_workspace_model_snapshot(closed.clone()));
         let requests = intercept_publishes(&mut app);
+        let observed = app.project_close_observations()[&repository].unwrap();
         if through_picker {
-            app.project_ui.reopening.insert(project, repository.clone());
+            picked_project_reopen(&mut app, project, &repository, observed);
             app.publish_project_opened(project);
         } else {
             let remote = held_project(&repository);
-            app.publish_model_edit(ModelEdit::ReopenProject {
-                repository: repository.clone(),
-                name: remote.name,
-                kind: remote.kind,
-            });
+            assert!(app.publish_picked_project(
+                repository.clone(),
+                remote.name,
+                remote.kind,
+                Some(observed)
+            ));
         }
         let pending = requests.try_recv_request().expect("queued explicit reopen");
         let request = pending.reopen.as_ref().unwrap();
@@ -5876,87 +5909,59 @@ fn an_observed_reopen_cancels_an_outstanding_publication_for_the_previous_close(
 }
 
 #[test]
-fn an_outstanding_project_reopen_survives_a_replacement_registrys_tombstone() {
-    let (mut app, project, repository) = app_with_project();
-    let mut old = registry(Vec::new());
-    old.projects.push(held_project(&repository));
-    assert_eq!(app.workspace_model.identity, NO_REGISTRY);
-    let requests = intercept_publishes(&mut app);
-    app.project_ui.reopening.insert(project, repository.clone());
-    app.publish_project_opened(project);
-    let unbound = requests.try_recv_request().unwrap();
-    assert_eq!(unbound.reopen.as_ref().unwrap().registry, None);
+fn an_outstanding_project_reopen_cannot_lift_a_replacement_registrys_tombstone() {
+    for successor_closed in [true, false] {
+        let (mut app, project, repository) = app_with_project();
+        let mut old = registry(Vec::new());
+        old.sequence = 1;
+        old.closed_projects.push(repository.clone());
+        assert!(app.install_workspace_model_snapshot(old.clone()));
+        let requests = intercept_publishes(&mut app);
+        let observed = app.project_close_observations()[&repository].unwrap();
+        picked_project_reopen(&mut app, project, &repository, observed);
+        app.publish_project_opened(project);
+        let previous = requests.try_recv_request().unwrap();
+        let previous_reopen = Arc::clone(previous.reopen.as_ref().unwrap());
 
-    // Even a saved registry can answer read-only first. Its publisher must
-    // wait for the writable baseline before draining the queued open.
-    Arc::make_mut(&mut app.durable).workspace_model_identity = Some(old.identity);
-    drop(
-        app.apply_workspace_model_update(ModelUpdate::ConnectedReopening {
-            model: old.clone(),
-            closed: vec![],
-            proof: crate::model::HostSessionProof {
-                host_session_id: "reopen-session".into(),
-                boot_id: "reopen-boot".into(),
-                host_incarnation: "reopen-incarnation".into(),
+        let mut successor = registry(Vec::new());
+        if successor_closed {
+            successor.closed_projects.push(repository.clone());
+        }
+        drop(app.apply_workspace_model_update(connected(successor.clone())));
+        assert!(previous_reopen.cancelled.is_cancelled());
+        assert!(!app.project_ui.is_reopening(&repository));
+        let edits = drain(&requests);
+        if successor_closed {
+            assert!(edits.is_empty(), "{edits:?}");
+            assert!(app.project_ui.closed.contains(&repository));
+        } else {
+            assert!(
+                matches!(edits.as_slice(), [ModelEdit::OpenProject { repository: key, .. }] if *key == repository)
+            );
+        }
+
+        app.status = None;
+        drop(app.apply_workspace_model_update(ModelUpdate::ReopenFailed {
+            reopen: previous_reopen,
+            registry: Some(old.identity),
+            repository: repository.clone(),
+            error: "the old request was refused".into(),
+        }));
+        drop(app.apply_workspace_model_update(published(
+            previous,
+            EditReceipt {
+                identity: old.identity,
+                sequence: old.sequence,
+                effects: EditEffects {
+                    projects: vec![held_project(&repository)],
+                    ..Default::default()
+                },
             },
-        }),
-    );
-    assert!(unbound.reopen.as_ref().unwrap().cancelled.is_cancelled());
-    assert!(drain(&requests).is_empty());
-    assert!(app.project_ui.is_reopening(&repository));
-    drop(app.apply_workspace_model_update(connected(old.clone())));
-    let previous = requests.try_recv_request().unwrap();
-    assert_eq!(unbound.edit, previous.edit);
-    let previous_reopen = Arc::clone(previous.reopen.as_ref().unwrap());
-    assert_eq!(previous_reopen.registry, Some(old.identity));
-
-    let mut current = registry(Vec::new());
-    current.closed_projects.push(repository.clone());
-    drop(app.apply_workspace_model_update(connected(current.clone())));
-    assert!(previous_reopen.cancelled.is_cancelled());
-    assert!(app.project_ui.is_reopening(&repository));
-    assert!(!app.project_ui.closing.contains_key(&project));
-    assert!(app.sidebar_model.project(project).is_some());
-    let requested = requests.try_recv_request().unwrap();
-    assert_eq!(requested.edit, previous.edit);
-    assert_eq!(
-        requested.reopen.as_ref().unwrap().registry,
-        Some(current.identity)
-    );
-    app.status = None;
-    drop(app.apply_workspace_model_update(ModelUpdate::ReopenFailed {
-        reopen: previous_reopen,
-        registry: Some(old.identity),
-        repository: repository.clone(),
-        error: "the old request was refused".into(),
-    }));
-    drop(app.apply_workspace_model_update(published(
-        previous,
-        EditReceipt {
-            identity: old.identity,
-            sequence: old.sequence,
-            effects: EditEffects::default(),
-        },
-        vec![],
-    )));
-    assert!(app.status.is_none());
-    assert_eq!(app.workspace_model.identity, current.identity);
-    assert!(app.project_ui.is_reopening(&repository));
-
-    drop(app.apply_workspace_model_update(published(
-        requested,
-        EditReceipt {
-            identity: current.identity,
-            sequence: current.sequence + 1,
-            effects: EditEffects {
-                projects: vec![held_project(&repository)],
-                ..EditEffects::default()
-            },
-        },
-        vec![],
-    )));
-    assert!(!app.project_ui.is_reopening(&repository));
-    assert!(app.workspace_model.project(&repository).is_some());
+            vec![],
+        )));
+        assert!(app.status.is_none());
+        assert_eq!(app.workspace_model.identity, successor.identity);
+    }
 }
 
 #[test]
@@ -5966,7 +5971,12 @@ fn a_delayed_reopen_reply_cannot_settle_a_new_picker_load_before_it_publishes() 
     model.projects.push(held_project(&repository));
     drop(app.apply_workspace_model_update(connected(model.clone())));
     let requests = intercept_publishes(&mut app);
-    app.project_ui.reopening.insert(project, repository.clone());
+    picked_project_reopen(
+        &mut app,
+        project,
+        &repository,
+        project_close_at(model.identity, 0),
+    );
     app.publish_project_opened(project);
     let old = requests.try_recv_request().unwrap();
     let old_reopen = Arc::clone(old.reopen.as_ref().unwrap());
@@ -5993,7 +6003,13 @@ fn a_delayed_reopen_reply_cannot_settle_a_new_picker_load_before_it_publishes() 
             kind: ProjectKind::Git,
         }),
     }));
-    assert_eq!(app.project_ui.reopening.get(&picker), Some(&repository));
+    assert_eq!(
+        app.project_ui
+            .reopening
+            .get(&picker)
+            .map(|target| &target.repository),
+        Some(&repository)
+    );
     assert!(drain(&requests).is_empty());
     app.status = None;
     drop(app.apply_workspace_model_update(ModelUpdate::ReopenFailed {
@@ -6007,11 +6023,20 @@ fn a_delayed_reopen_reply_cannot_settle_a_new_picker_load_before_it_publishes() 
         EditReceipt {
             identity: model.identity,
             sequence: model.sequence,
-            effects: EditEffects::default(),
+            effects: EditEffects {
+                projects: model.projects.clone(),
+                ..Default::default()
+            },
         },
         vec![],
     )));
-    assert_eq!(app.project_ui.reopening.get(&picker), Some(&repository));
+    assert_eq!(
+        app.project_ui
+            .reopening
+            .get(&picker)
+            .map(|target| &target.repository),
+        Some(&repository)
+    );
     assert!(app.status.is_none());
 }
 
@@ -6020,7 +6045,8 @@ fn a_queued_reopen_waits_for_its_registry_and_cannot_outlive_cancellation() {
     let (mut app, project, repository) = app_with_project();
     app.workspace_model = registry(Vec::new()).into();
     let requests = intercept_publishes(&mut app);
-    app.project_ui.reopening.insert(project, repository.clone());
+    let observed = project_close_at(app.workspace_model.identity, 0);
+    picked_project_reopen(&mut app, project, &repository, observed);
     app.publish_project_opened(project);
     let request = requests.try_recv_request().unwrap();
     let reopen = Arc::clone(request.reopen.as_ref().unwrap());
@@ -6053,6 +6079,105 @@ fn a_queued_reopen_waits_for_its_registry_and_cannot_outlive_cancellation() {
     assert!(received.try_recv().is_err());
     drop(client);
     server.join().unwrap();
+}
+
+#[test]
+fn a_guarded_project_reopen_sends_nothing_to_an_older_daemon() {
+    let (mut client, server) = publisher_connection(|peer, _| {
+        assert!(read_frame::<ClientEnvelope>(peer).unwrap().is_none());
+    });
+    let result = client.reopen_observed_project(
+        "/project".into(),
+        "Project".into(),
+        crate::model::ProjectKind::Git,
+        crate::workspace_model::ProjectCloseObservation {
+            registry: uuid::Uuid::new_v4(),
+            through: 7,
+        },
+    );
+    assert!(matches!(
+        result,
+        Err(crate::control::ControlError::Remote {
+            code: ProtocolErrorCode::InvalidRequest,
+            retryable: false,
+            ..
+        }),
+    ));
+    drop(client);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_project_reopen_retries_with_only_the_close_the_picker_observed() {
+    let (mut app, project, repository) = app_with_project();
+    let mut initial = registry(Vec::new());
+    initial.sequence = 3;
+    initial.closed_projects.push(repository.clone());
+    assert!(app.install_workspace_model_snapshot(initial.clone()));
+
+    // The window can read a newer receipt for another project before it
+    // discovers that this project reopened and closed again.
+    drop(app.apply_workspace_model_update(observed(
+        &initial,
+        9,
+        ModelEdit::OpenProject {
+            repository: "/unrelated".into(),
+            name: "unrelated".into(),
+            kind: ProjectKind::Git,
+        },
+        EditEffects {
+            projects: vec![held_project(Path::new("/unrelated"))],
+            ..Default::default()
+        },
+    )));
+    assert_eq!(app.workspace_model.sequence, 9);
+    let observed = app.project_close_observations()[&repository].unwrap();
+    assert_eq!(observed, project_close_at(initial.identity, 3));
+
+    let requests = intercept_publishes(&mut app);
+    picked_project_reopen(&mut app, project, &repository, observed);
+    app.publish_project_opened(project);
+    let request = requests.try_recv_request().unwrap();
+    let mut pending = Some((request, std::time::SystemTime::now()));
+    let (updates, received) = async_channel::unbounded();
+    let (queue, incoming) = async_channel::unbounded();
+    drop(queue);
+    let mut mirror = Mirror::for_model(&app.workspace_model);
+    for reply in [false, true] {
+        let repository = repository.clone();
+        let (mut client, server) =
+            super::test_server::named_project_publisher(move |peer, proof| {
+                let (id, request) = super::test_server::read_observed_project_reopen(peer, proof);
+                assert_eq!(request.repository, repository);
+                assert_eq!(request.observed, observed);
+                if reply {
+                    publisher_reply(
+                        peer,
+                        proof,
+                        id,
+                        ServerMessage::Error(ProtocolError::new(
+                            ProtocolErrorCode::InvalidRequest,
+                            "The project closed again. Open it again.",
+                            false,
+                        )),
+                    );
+                }
+            });
+        assert!(
+            publish_with_mirror(&updates, &incoming, &mut pending, &mut client, &mut mirror)
+                .is_err()
+        );
+        drop(client);
+        server.join().unwrap();
+        assert_eq!(pending.is_some(), !reply);
+    }
+    let refusal = received.try_recv().unwrap();
+    assert!(
+        matches!(&refusal, ModelUpdate::ReopenFailed { repository: key, .. } if key == &repository)
+    );
+    drop(app.apply_workspace_model_update(refusal));
+    assert!(app.workspace_model.closed_projects.contains(&repository));
+    assert!(!app.project_ui.is_reopening(&repository));
 }
 
 /// Replaces the publish queue with one the test can read, which is how the
@@ -6859,7 +6984,8 @@ fn opening_a_project_the_registry_holds_identically_publishes_nothing() {
     // An explicit reopen is always the user's intent, never redundant.
     app.workspace_model = registry(Vec::new()).into();
     app.workspace_model.projects.push(held_project(&repository));
-    app.project_ui.reopening.insert(project, repository.clone());
+    let observed = project_close_at(app.workspace_model.identity, 0);
+    picked_project_reopen(&mut app, project, &repository, observed);
     app.publish_project_opened(project);
     assert!(matches!(
         drain(&published).as_slice(),
@@ -7144,7 +7270,13 @@ fn joining_a_replacement_registry_reopens_projects_it_lacks() {
         if name == "tombstoned" {
             // Being reopened, so the successor's tombstone does not close
             // it: only the tombstone itself keeps a plain open from going.
-            app.project_ui.reopening.insert(row.id, repository.clone());
+            app.project_ui.reopening.insert(
+                row.id,
+                super::super::project_ui::ProjectReopenTarget {
+                    repository: repository.clone(),
+                    observed: None,
+                },
+            );
         }
         app.sidebar_model.projects.push(row);
         repository
@@ -8731,11 +8863,12 @@ fn an_update_of_another_kind_meets_the_window_reconciled_after_the_edges_before_
     let (created, mut edges) = spawn_burst(&baseline, &repository);
     let last = edges.pop().unwrap();
     let requests = intercept_publishes(&mut app);
-    assert!(app.publish_model_edit(ModelEdit::ReopenProject {
-        repository: repository.clone(),
-        name: "repo".into(),
-        kind: ProjectKind::Git,
-    }));
+    assert!(app.publish_picked_project(
+        repository.clone(),
+        "repo".into(),
+        ProjectKind::Git,
+        Some(project_close_at(baseline.identity, baseline.sequence)),
+    ));
     let reopen = requests.try_recv_request().unwrap().reopen.unwrap();
     // A failed reopen reconciles nothing itself; one at a time, it would
     // follow the edges' own reconciliation.

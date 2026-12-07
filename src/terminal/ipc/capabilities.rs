@@ -15,6 +15,7 @@ pub enum Capability {
     WorkspaceSequence,
     WorkspaceSequenceNamed,
     ChatOpenHistory,
+    ReopenObservedProject,
     DeviceEditorFile,
     PrepareTerminalTranscript,
 }
@@ -24,6 +25,7 @@ impl Capability {
         Self::WorkspaceSequence,
         Self::WorkspaceSequenceNamed,
         Self::ChatOpenHistory,
+        Self::ReopenObservedProject,
         Self::DeviceEditorFile,
         Self::PrepareTerminalTranscript,
     ];
@@ -33,6 +35,7 @@ impl Capability {
             Self::WorkspaceSequence => "workspace.sequence.v1",
             Self::WorkspaceSequenceNamed => "workspace.sequence.named.v1",
             Self::ChatOpenHistory => "chat.open_history.v1",
+            Self::ReopenObservedProject => "workspace.project.reopen_observed.v1",
             Self::DeviceEditorFile => "device.editor.file.v1",
             Self::PrepareTerminalTranscript => "terminal.prepare_transcript.v1",
         }
@@ -58,6 +61,10 @@ impl Capabilities {
                 .iter()
                 .fold(0, |bits, name| bits | name.bit()),
         )
+    }
+
+    pub fn only(capability: Capability) -> Self {
+        Self(capability.bit())
     }
 
     pub fn contains(self, capability: Capability) -> bool {

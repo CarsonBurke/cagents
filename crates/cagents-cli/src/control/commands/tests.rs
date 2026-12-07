@@ -272,10 +272,13 @@ fn an_ambiguous_repository_prints_every_candidate_and_structured_details() {
         cagents::github_identity::GitHubRepoKey::new("github.com", None, "owner", "project")
             .unwrap();
     let projects = vec![PathBuf::from("/first/.git"), PathBuf::from("/second")];
-    let error = refusal(RunError::AmbiguousRepository {
-        repository,
-        projects: projects.clone(),
-    });
+    let error = refusal(
+        RunError::AmbiguousRepository {
+            repository,
+            projects: projects.clone(),
+        },
+        None,
+    );
     assert_eq!(error.kind, "ambiguous_repository");
     assert!(error.message.contains("--project:\n  /first\n  /second"));
     assert_eq!(
@@ -632,12 +635,28 @@ fn no_eligible_account_prints_the_first_reset_and_retains_the_account_identity()
         reset_ms: super::super::sessions::now_ms() + 3_600_000,
     };
     let expected = json!(reset);
-    let error = refusal(RunError::NoEligibleAccount {
-        earliest: Some(reset),
-    });
+    let unnamed = refusal(
+        RunError::NoEligibleAccount {
+            earliest: Some(reset.clone()),
+        },
+        None,
+    );
+    assert!(unnamed.message.contains("(codex/system)"));
+    let error = refusal(
+        RunError::NoEligibleAccount {
+            earliest: Some(reset),
+        },
+        Some("codex me@example.invalid (system login)".into()),
+    );
     assert_eq!(error.kind, "no_eligible_account");
     assert!(error.message.contains("earliest Codex account"));
-    assert!(error.message.contains("(codex/system)"));
+    assert!(
+        error
+            .message
+            .contains("(codex me@example.invalid (system login))"),
+        "{}",
+        error.message
+    );
     assert_eq!(
         error.details.unwrap()["NoEligibleAccount"]["earliest"],
         expected

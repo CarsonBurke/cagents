@@ -27,7 +27,7 @@ use std::{
 
 use iced::futures::{Stream, StreamExt, stream};
 
-use crate::{design, diff_view::SnippetHighlighter, settings::EditorSyntaxTheme};
+use crate::{design, diff_view::SnippetHighlighter, settings::EditorSyntaxTheme, text_selection};
 
 mod cache;
 
@@ -490,21 +490,41 @@ pub fn parse(source: &str) -> Arc<[markdown::Item]> {
     markdown::parse_with_raw_code(source).collect()
 }
 
-/// Draws Markdown whose fences are `fences`.
+/// Draws Markdown whose fences are `fences`, its text selectable and
+/// copyable as one document (see [`text_selection::scope`]).
 pub fn view<'a>(
     items: &'a [markdown::Item],
     settings: markdown::Settings,
     fences: &'a Fences,
 ) -> Element<'a, markdown::Uri> {
-    markdown::view_with(items, settings, &Viewer(fences))
+    text_selection::scope(markdown::view_with(items, settings, &Viewer(fences)))
 }
 
-/// Draws Markdown with its fences drawn by [`Fences::view`].
+/// Draws Markdown with its fences drawn by [`Fences::view`] and its text
+/// selectable inside a [`text_selection::scope`].
 pub struct Viewer<'a>(pub &'a Fences);
 
 impl<'a> markdown::Viewer<'a, markdown::Uri, cosmic::Theme, cosmic::Renderer> for Viewer<'a> {
     fn on_link_click(uri: markdown::Uri) -> markdown::Uri {
         uri
+    }
+
+    fn heading(
+        &self,
+        settings: markdown::Settings,
+        level: &'a markdown::HeadingLevel,
+        text: &'a markdown::Text,
+        index: usize,
+    ) -> Element<'a, markdown::Uri> {
+        text_selection::markdown_blocks::heading(settings, level, text, index, Self::on_link_click)
+    }
+
+    fn paragraph(
+        &self,
+        settings: markdown::Settings,
+        text: &markdown::Text,
+    ) -> Element<'a, markdown::Uri> {
+        text_selection::markdown_blocks::paragraph(settings, text, Self::on_link_click)
     }
 
     fn code_block(
@@ -528,12 +548,12 @@ fn code_block<'a, Message: 'a>(
     paper: Option<Paper>,
 ) -> Element<'a, Message> {
     let text: Element<'a, Message> = match spans {
-        Some(spans) => iced::widget::rich_text(spans)
+        Some(spans) => text_selection::rich::<(), Message>(spans)
             .font(settings.style.code_block_font)
             .size(settings.code_size)
             .wrapping(iced::widget::text::Wrapping::None)
             .into(),
-        None => widget::text(body(code))
+        None => text_selection::rich::<(), Message>([Span::new(body(code))])
             .font(settings.style.code_block_font)
             .size(settings.code_size)
             .wrapping(iced::widget::text::Wrapping::None)

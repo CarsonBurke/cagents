@@ -3368,7 +3368,10 @@ class RemoteEvidence(unittest.TestCase):
                 sys.exit(128 + number)
             for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
                 signal.signal(number, stop)
-            (root / "ssh-pid").write_text(str(os.getpid()))
+            # Publish readiness only after the PID can be read in full.
+            ready = root / "ssh-pid.ready"
+            ready.write_text(str(os.getpid()))
+            ready.replace(root / "ssh-pid")
             signal.pause()
         """))
         # Each connection the wrapper makes, held open where it is made, the
@@ -3417,11 +3420,13 @@ class RemoteEvidence(unittest.TestCase):
                     signal_file = self.logs / "ssh-signal"
                     pid_file.unlink(missing_ok=True)
                     signal_file.unlink(missing_ok=True)
-                    # A tool that changed since the last build makes the
-                    # wrapper send it again, and a new source state builds.
-                    (self.tool / "scripts/stamp").write_text(f"{stage} {number}\n")
-                    (checkout / "src.rs").write_text(f"{stage} {number}\n")
-                    arguments = ["shot", "home"] if stage == "status" else ["build", "before", str(checkout)]
+                    arguments = ["build", "before", str(checkout)]
+                    if stage == "status":
+                        arguments = ["shot", "home"]
+                    elif stage in ("checkout", "build", "stopped", "stopped-wrapper"):
+                        # These holds address a host build. Use the route that
+                        # builds there without staging local executables first.
+                        arguments.append("--integrated")
                     with (self.logs / "cancel-output").open("w") as output:
                         process = subprocess.Popen(
                             [str(SCRIPT), "--remote", "buildhost", "--task", str(self.task), *arguments],
@@ -3467,7 +3472,13 @@ class RemoteEvidence(unittest.TestCase):
                             except ProcessLookupError:
                                 pass
                         if process.poll() is None:
-                            process.kill()
+                            # Let the supervisor drain its connections even if
+                            # an assertion failed before the PID was captured.
+                            process.terminate()
+                            try:
+                                process.wait(timeout=HANG_GUARD)
+                            except subprocess.TimeoutExpired:
+                                process.kill()
                         process.wait(timeout=HANG_GUARD)
 
     def test_a_lost_connection_ends_what_it_started_on_the_host(self) -> None:

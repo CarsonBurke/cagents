@@ -1,4 +1,5 @@
 mod closed_stays_closed;
+mod editor_placement;
 mod history_start;
 mod pane_follow;
 mod published_card_edits;
@@ -6455,7 +6456,7 @@ fn shared_pull_request_adoption_initializes_native_viewer() {
 }
 
 #[test]
-fn remote_shared_native_panes_do_not_initialize_local_viewers() {
+fn remote_shared_native_panes_open_device_files_and_no_local_viewers() {
     // Device selection is process-wide and cannot be reset. Test the real
     // remote guards without changing the backend of parallel local tests.
     const CHILD: &str = "CAGENTS_TEST_REMOTE_NATIVE_PANES";
@@ -6466,7 +6467,7 @@ fn remote_shared_native_panes_do_not_initialize_local_viewers() {
                 "--exact",
                 concat!(
                     "app::shared_views::tests::",
-                    "remote_shared_native_panes_do_not_initialize_local_viewers"
+                    "remote_shared_native_panes_open_device_files_and_no_local_viewers"
                 ),
                 "--nocapture",
             ])
@@ -6514,10 +6515,17 @@ fn remote_shared_native_panes_do_not_initialize_local_viewers() {
         let mut view = View::empty(channel);
         view.panes.push(pane.clone());
         drop(app.project_shared_view(&view, &HashSet::from([pane.id])));
-        assert!(
-            matches!(app.cards.get(&pane.id), Some(CardRuntime::Failed(reason))
-            if reason.contains("unavailable on remote devices"))
-        );
+        match &kind {
+            // A file pane reads and saves on the device, never here.
+            CardKind::Repository(_) => assert!(
+                matches!(app.cards.get(&pane.id), Some(CardRuntime::Repository(runtime))
+                if runtime.files_on_device() && !runtime.can_open_external())
+            ),
+            _ => assert!(
+                matches!(app.cards.get(&pane.id), Some(CardRuntime::Failed(reason))
+                if reason.contains("unavailable on remote devices"))
+            ),
+        }
         assert_eq!(app.card_state(pane.id).unwrap().kind, kind);
     }
 }
@@ -6662,6 +6670,115 @@ fn retargeted_shared_repository_preserves_unsaved_document() {
     };
     assert!(runtime.is_dirty());
     assert_eq!(runtime.descriptor, original);
+}
+
+#[test]
+fn a_retained_editor_notice_stays_dismissed_until_the_shared_change_changes() {
+    let (mut app, channel, _, mut pane) = fixture();
+    Arc::make_mut(&mut app.durable).workspace_model_identity = Some(app.workspace_model.identity);
+    let editor = RepositoryRuntime::dirty_fixture(pane.id);
+    let original = editor.descriptor.clone();
+    pane.kind = CardKind::Repository(original.clone());
+    let mut view = View::empty(channel);
+    view.panes.push(pane.clone());
+    let owned = HashSet::from([pane.id]);
+    drop(app.project_shared_view(&view, &owned));
+    app.cards
+        .insert(pane.id, CardRuntime::Repository(Box::new(editor)));
+    let key = NoticeKey::SharedEditorChange(pane.id);
+
+    let mut incoming = original.clone();
+    incoming.selected_file = Some("incoming.rs".into());
+    view.panes[0].kind = CardKind::Repository(incoming.clone());
+    drop(app.project_shared_view(&view, &owned));
+    let notice = app
+        .notices
+        .recent()
+        .find(|entry| entry.notice.key.as_ref() == Some(&key))
+        .expect("the first shared change reports its warning");
+    let id = notice.id;
+    drop(app.project_shared_view(&view, &owned));
+    assert_eq!(
+        app.notices
+            .recent()
+            .find(|entry| entry.id == id)
+            .unwrap()
+            .repeats,
+        1
+    );
+    app.notices.dismiss(id);
+    view.revision += 1;
+    drop(app.project_shared_view(&view, &owned));
+    assert!(!app.notice_stands(key.clone()));
+    assert_eq!(app.card_state(pane.id).unwrap().kind, pane.kind);
+
+    incoming.selected_file = Some("different.rs".into());
+    view.panes[0].kind = CardKind::Repository(incoming.clone());
+    drop(app.project_shared_view(&view, &owned));
+    let notice = app
+        .notices
+        .recent()
+        .find(|entry| entry.notice.key.as_ref() == Some(&key))
+        .unwrap();
+    assert_ne!(notice.id, id);
+    assert_eq!(notice.repeats, 1);
+
+    view.panes[0].kind = pane.kind.clone();
+    drop(app.project_shared_view(&view, &owned));
+    assert!(!app.notice_stands(key.clone()));
+    view.panes[0].kind = CardKind::Repository(incoming);
+    drop(app.project_shared_view(&view, &owned));
+    assert!(
+        app.notice_stands(key.clone()),
+        "a later incident can report"
+    );
+    drop(
+        app.update(Message::Repository(RepositoryAction::DiscardEdits {
+            card: pane.id,
+        })),
+    );
+    assert!(!app.notice_stands(key.clone()));
+    app.cards.insert(
+        pane.id,
+        CardRuntime::Repository(Box::new(RepositoryRuntime::dirty_fixture(pane.id))),
+    );
+    drop(app.project_shared_view(&view, &owned));
+    assert!(
+        app.notice_stands(key.clone()),
+        "the editor became dirty again"
+    );
+
+    let prior_notice = app
+        .notices
+        .recent()
+        .find(|entry| entry.notice.key.as_ref() == Some(&key))
+        .unwrap()
+        .id;
+    drop(
+        app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
+            model: WorkspaceModel {
+                identity: uuid::Uuid::new_v4(),
+                ..WorkspaceModel::default()
+            },
+            closed: Vec::new(),
+            proof: None,
+        }),
+    );
+    assert!(!app.notice_stands(key.clone()));
+    assert!(
+        matches!(app.cards.get(&pane.id), Some(CardRuntime::Repository(editor)) if editor.is_dirty())
+    );
+    drop(app.project_shared_view(&view, &owned));
+    let new_notice = app
+        .notices
+        .recent()
+        .find(|entry| entry.notice.key.as_ref() == Some(&key))
+        .unwrap();
+    assert_ne!(new_notice.id, prior_notice);
+    assert_eq!(new_notice.repeats, 1);
+
+    let _ = app.record_detached_close(pane.id);
+    assert!(!app.notice_stands(key));
 }
 
 #[cfg(not(feature = "integrated-browser"))]

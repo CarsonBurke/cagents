@@ -320,6 +320,7 @@ impl Cagents {
         &mut self,
         card: CardId,
     ) -> Option<crate::model::OperationId> {
+        self.clear_retained_editor_change(card);
         if let Some(close) = self.shared_views.detached_closes.get(&card) {
             Arc::make_mut(&mut self.durable)
                 .pending_pane_closes

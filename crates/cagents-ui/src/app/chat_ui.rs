@@ -4768,12 +4768,16 @@ impl Runtime {
         request: file_suggestions::Request,
         result: Result<file_suggestions::ReadResult, file_suggestions::ReadError>,
     ) -> Option<f32> {
+        if !self.is_visible() {
+            self.file_suggestions.discard_answer(&request);
+            return None;
+        }
         let checkout = &self.session.launch.recipe.working_directory;
-        let token = if matches!(&result, Ok(file_suggestions::ReadResult::Listed(..))) {
-            self.completion_token().filter(|token| token.sigil == '@')
-        } else {
-            None
-        };
+        let token = result
+            .is_ok()
+            .then(|| self.completion_token())
+            .flatten()
+            .filter(|token| token.sigil == '@');
         let highlighted = token.as_ref().and_then(|token| {
             let rows = self.file_suggestions.candidates(checkout, &token.query);
             let index = self
@@ -8549,7 +8553,7 @@ impl Runtime {
 
     pub(super) fn set_visible(&mut self, visible: bool) -> Result<(), String> {
         if !visible {
-            self.file_suggestions.clear();
+            self.file_suggestions.hide();
             // A strip that is no longer drawn hears no pointer leave it, so
             // the hold the pointer took on it ends here instead.
             self.child_strip_hold = None;
@@ -15409,11 +15413,18 @@ impl Cagents {
     /// suggestion can be refused, as when the pane has not yet recorded its
     /// conversation; a chat on no screen reads no snapshot, so only the kept
     /// observation offers the name again at the channel's next view.
-    pub(super) fn name_channel_from_prompt(&mut self, target: Target, prompt: &str) {
+    pub(super) fn name_channel_from_prompt(
+        &mut self,
+        target: Target,
+        prompt: &str,
+        has_image: bool,
+    ) {
         if !self.channel_lacks_name(target.card) {
             return;
         }
-        let Some(title) = crate::workspace_model::channel_title_from_prompt(prompt) else {
+        let Some(title) =
+            crate::workspace_model::channel_title_from_prompt_with_images(prompt, has_image)
+        else {
             return;
         };
         if !self.chat_ui.channel_names.contains_key(&target) {
@@ -16760,8 +16771,8 @@ impl Cagents {
             }
         }
         runtime.refresh();
-        if !unconfirmed && let Some(prompt) = pending.first_prompt {
-            self.name_channel_from_prompt(target, &prompt);
+        if !unconfirmed && let Some((prompt, has_image)) = pending.first_prompt {
+            self.name_channel_from_prompt(target, &prompt, has_image);
         }
         Task::none()
     }
@@ -21800,8 +21811,8 @@ impl Cagents {
                 if followups_sent {
                     self.persist();
                 }
-                if let Some(prompt) = first_prompt {
-                    self.name_channel_from_prompt(target, &prompt);
+                if let Some((prompt, has_image)) = first_prompt {
+                    self.name_channel_from_prompt(target, &prompt, has_image);
                 }
                 // Idle may have arrived while this command was awaiting its
                 // acknowledgement. No later provider event is guaranteed to

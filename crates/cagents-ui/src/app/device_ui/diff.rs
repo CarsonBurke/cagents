@@ -1111,9 +1111,9 @@ mod tests {
     }
 
     #[test]
-    fn a_device_change_opens_in_the_dialog_and_stages_on_to_the_next() {
+    fn a_device_change_opens_in_a_pane_and_the_dialog_stages_on_to_the_next() {
         const CHILD: &str = "CAGENTS_TEST_DEVICE_DIFF";
-        const TEST: &str = "app::device_ui::diff::tests::a_device_change_opens_in_the_dialog_and_stages_on_to_the_next";
+        const TEST: &str = "app::device_ui::diff::tests::a_device_change_opens_in_a_pane_and_the_dialog_stages_on_to_the_next";
         if std::env::var_os(CHILD).is_none() {
             let root = tempfile::tempdir().unwrap();
             let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -1216,11 +1216,32 @@ mod tests {
                 .map(|diff| diff.request.path.to_string())
         };
 
+        // A change in Changes opens in a pane that compares and stages it on
+        // the device.
         drop(app.update(Message::Sidebar(SidebarAction::OpenChange {
             key: key.clone(),
             path: crate::repository::RepoPath::parse("a.txt").unwrap(),
             area: ChangeArea::Unstaged,
         })));
+        assert!(!app.device_ui.open);
+        assert!(
+            app.cards.values().any(|runtime| matches!(
+                runtime,
+                CardRuntime::Repository(runtime)
+                    if runtime.files_on_device()
+                        && runtime.descriptor.worktree == key.canonical_path
+            )),
+            "the change opens in a pane on the device's checkout"
+        );
+
+        // The dialog's own comparison steps and stages through the changes.
+        let request = DiffRequest {
+            worktree: key.canonical_path.clone(),
+            basis: DiffBasis::IndexToWorktree,
+            path: crate::repository::RepoPath::parse("a.txt").unwrap(),
+            old_path: None,
+        };
+        drop(app.open_device_diff(key.clone(), request, Some(ChangeArea::Unstaged)));
         assert!(app.device_ui.open, "the change opens in the device dialog");
         assert_eq!(shown(&app).as_deref(), Some("a.txt"));
         let diff = app.device_ui.diff.as_ref().unwrap();

@@ -216,8 +216,8 @@ pub enum ControlError {
     #[error("the shared window observer exhausted its request budget")]
     WindowObservationTimeout,
     #[cfg(feature = "ui")]
-    #[error("the device did not answer before the history read deadline")]
-    DeviceHistoryTimeout,
+    #[error("the device did not answer before the read deadline")]
+    DeviceReadTimeout,
     #[error("the daemon returned mismatched terminal lineage")]
     InvalidTerminalLineage,
     #[error("the daemon returned an invalid page for the retired input queue")]
@@ -307,7 +307,7 @@ enum RequestDeadline {
     TerminalAttachment(Instant),
     WindowObservation(Instant),
     #[cfg(feature = "ui")]
-    DeviceHistory(Instant),
+    DeviceRead(Instant),
 }
 
 /// Why a request a person is waiting on did not complete, separating the
@@ -729,7 +729,7 @@ impl ControlClient {
     }
 
     #[cfg(feature = "ui")]
-    pub(crate) fn authenticate_for_device_history(
+    pub(crate) fn authenticate_for_device_read(
         &mut self,
         authority: Authority,
         deadline: Instant,
@@ -737,7 +737,7 @@ impl ControlClient {
         let reply = self.request_until(
             ClientRequest::Authenticate { authority },
             None,
-            RequestDeadline::DeviceHistory(deadline),
+            RequestDeadline::DeviceRead(deadline),
         )?;
         Self::expect_authenticated(reply)
     }
@@ -1180,6 +1180,28 @@ impl ControlClient {
             ) => Ok((identity, labels)),
             response => Err(unexpected_response("agent labels", &response)),
         }
+    }
+
+    /// Lift only a project close that the window had already observed at selection.
+    pub fn reopen_observed_project(
+        &mut self,
+        repository: PathBuf,
+        name: String,
+        kind: crate::model::ProjectKind,
+        observed: crate::workspace_model::ProjectCloseObservation,
+    ) -> Result<crate::workspace_model::delta::EditReceipt, ControlError> {
+        self.request_named(terminal::ipc::named::ReopenObservedProject {
+            repository,
+            name,
+            kind,
+            observed,
+        })?
+        .map(terminal::ipc::named::ReopenObservedProjectReply::into_receipt)
+        .ok_or_else(|| ControlError::Remote {
+            code: crate::terminal::ipc::ProtocolErrorCode::InvalidRequest,
+            message: "Update cagents before reopening this project.".into(),
+            retryable: false,
+        })
     }
 
     /// Commit an edit without reading or transporting unrelated model state.
@@ -3226,12 +3248,12 @@ impl ControlClient {
     }
 
     #[cfg(feature = "ui")]
-    pub(crate) fn read_device_history_until(
+    pub(crate) fn device_read_until(
         &mut self,
         operation: crate::device_service::Operation,
         deadline: Instant,
     ) -> Result<crate::device_service::Reply, ControlError> {
-        self.device_operation_by(operation, RequestDeadline::DeviceHistory(deadline))
+        self.device_operation_by(operation, RequestDeadline::DeviceRead(deadline))
     }
 
     fn device_operation_by(
@@ -3383,7 +3405,7 @@ impl ControlClient {
         };
         #[cfg(feature = "ui")]
         let device_deadline = match deadline {
-            Some(RequestDeadline::DeviceHistory(deadline)) => Some(deadline),
+            Some(RequestDeadline::DeviceRead(deadline)) => Some(deadline),
             _ => None,
         };
         #[cfg(not(feature = "ui"))]
@@ -3391,7 +3413,7 @@ impl ControlClient {
         let timeout = || {
             #[cfg(feature = "ui")]
             if device_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                return Some(ControlError::DeviceHistoryTimeout);
+                return Some(ControlError::DeviceReadTimeout);
             }
             inventory_deadline
                 .filter(|deadline| Instant::now() >= *deadline)
@@ -3420,7 +3442,7 @@ impl ControlClient {
                 | RequestDeadline::WindowObservation(deadline),
             ) => (Some(deadline), false),
             #[cfg(feature = "ui")]
-            Some(RequestDeadline::DeviceHistory(deadline)) => (Some(deadline), false),
+            Some(RequestDeadline::DeviceRead(deadline)) => (Some(deadline), false),
             Some(RequestDeadline::TerminalList(deadline)) => {
                 let per_request = Instant::now() + io_timeout();
                 (Some(deadline.min(per_request)), deadline <= per_request)
@@ -3439,7 +3461,7 @@ impl ControlClient {
                     }
                     #[cfg(feature = "ui")]
                     if device_deadline.is_some() {
-                        return ControlError::DeviceHistoryTimeout;
+                        return ControlError::DeviceReadTimeout;
                     }
                     if window_deadline.is_some() {
                         // A fast fallback budget is not a daemon health failure.
@@ -3449,7 +3471,7 @@ impl ControlClient {
                 error
             });
         #[cfg(feature = "ui")]
-        if !matches!(result, Err(ControlError::DeviceHistoryTimeout)) {
+        if !matches!(result, Err(ControlError::DeviceReadTimeout)) {
             crate::daemon_health::request(&self.stream, &result, health_request);
         }
         result

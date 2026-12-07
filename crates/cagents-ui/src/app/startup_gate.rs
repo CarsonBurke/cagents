@@ -236,6 +236,7 @@ impl SavedPaneSource {
 }
 
 impl StartupReport {
+    #[cfg(any(target_os = "linux", test))]
     fn message(&self) -> &str {
         match self {
             Self::PaneNotes(notes) => &notes.message,

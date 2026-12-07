@@ -1,5 +1,6 @@
 //! Owned selectable rich text: selection uses the same shaped paragraph as prose.
 use super::*;
+use crate::text_selection::{hit, keyboard_owner, paint_ranges};
 use iced::advanced::Renderer as _;
 use iced::advanced::text::{Paragraph, Renderer as TextRenderer};
 use iced::advanced::{
@@ -8,12 +9,8 @@ use iced::advanced::{
 };
 use iced::widget::text::{Span, Wrapping};
 use iced::{Event, Point, Rectangle, Size};
-use unicode_segmentation::UnicodeSegmentation;
 
 type ParagraphBuffer = <cosmic::Renderer as TextRenderer>::Paragraph;
-
-static NEXT_SELECTION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-application_atomic!(fn active_selection() -> AtomicU64);
 
 pub(super) struct State {
     pub(super) identity: u64,
@@ -60,7 +57,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             a11y_id: iced::advanced::widget::Id::unique(),
-            identity: NEXT_SELECTION.fetch_add(1, Ordering::Relaxed),
+            identity: keyboard_owner::identity(),
             logical: None,
             logical_active: false,
             plain: Arc::from(""),
@@ -282,17 +279,7 @@ impl State {
         // Link activation uses the glyph under the pointer, rather than a
         // caret offset: iced's hit_span rejects line.len() even with Before
         // affinity, losing the right half of the last linked glyph.
-        let index = self.paragraph().buffer().layout_runs().find_map(|run| {
-            (position.y >= run.line_top && position.y < run.line_top + run.line_height)
-                .then(|| {
-                    run.glyphs
-                        .iter()
-                        .find(|glyph| position.x >= glyph.x && position.x < glyph.x + glyph.w)
-                        .map(|glyph| glyph.metadata)
-                })
-                .flatten()
-        })?;
-        Some(index)
+        crate::text_selection::glyph_span(self.paragraph(), position)
     }
 
     /// Follows the pointer onto and off a pull request link, whose card
@@ -991,103 +978,6 @@ pub(super) fn draw_formulas(
     }
 }
 
-fn paint_ranges(
-    renderer: &mut cosmic::Renderer,
-    paragraph: &ParagraphBuffer,
-    ranges: &[std::ops::Range<usize>],
-    translation: iced::Vector,
-    color: iced::Color,
-) {
-    visit_range_bounds(paragraph, ranges, |bounds| {
-        renderer.fill_quad(
-            renderer::Quad {
-                bounds: Rectangle {
-                    x: bounds.x + translation.x,
-                    y: bounds.y + translation.y,
-                    ..bounds
-                },
-                ..Default::default()
-            },
-            color,
-        );
-    });
-}
-
-fn visit_range_bounds(
-    paragraph: &ParagraphBuffer,
-    ranges: &[std::ops::Range<usize>],
-    mut paint: impl FnMut(Rectangle),
-) {
-    if ranges.is_empty() {
-        return;
-    }
-    let mut starts = Vec::with_capacity(paragraph.buffer().lines.len());
-    let mut offset = 0;
-    for line in &paragraph.buffer().lines {
-        starts.push(offset);
-        offset += line.text().len() + line.ending().as_str().len();
-    }
-    for run in paragraph.buffer().layout_runs() {
-        let prefix = starts[run.line_i];
-        let mut bounds: Option<(f32, f32)> = None;
-        let mut flush = |bounds: &mut Option<(f32, f32)>| {
-            if let Some((left, right)) = bounds.take() {
-                paint(Rectangle::new(
-                    Point::new(left, run.line_top),
-                    Size::new(right - left, run.line_height),
-                ));
-            }
-        };
-        for glyph in run.glyphs {
-            // Buffer::hit divides a shaped cluster into equal-width grapheme
-            // regions. Paint those same regions so a partial ligature copies
-            // and highlights the same text, without reshaping the paragraph.
-            let cluster = &run.text[glyph.start..glyph.end];
-            let width = glyph.w / cluster.graphemes(true).count().max(1) as f32;
-            for (index, (byte, grapheme)) in cluster.grapheme_indices(true).enumerate() {
-                let start = prefix + glyph.start + byte;
-                let end = start + grapheme.len();
-                let found = ranges.partition_point(|range| range.end <= start);
-                if ranges.get(found).is_some_and(|range| range.start < end) {
-                    let left = glyph.x + index as f32 * width;
-                    let right = left + width;
-                    if let Some((lo, hi)) = bounds.as_mut() {
-                        *lo = lo.min(left);
-                        *hi = hi.max(right);
-                    } else {
-                        bounds = Some((left, right));
-                    }
-                } else {
-                    flush(&mut bounds);
-                }
-            }
-        }
-        flush(&mut bounds);
-    }
-}
-
-fn hit(paragraph: &ParagraphBuffer, plain: &str, position: Point) -> usize {
-    if position.y < 0.0 {
-        return 0;
-    }
-    if position.y >= paragraph.min_bounds().height {
-        return plain.len();
-    }
-    let buffer = paragraph.buffer();
-    let Some(cursor) = buffer.hit(position.x, position.y) else {
-        return if position.x <= 0.0 { 0 } else { plain.len() };
-    };
-    // Iced's paragraph Hit omits the line number. Code blocks and hard
-    // breaks need the cursor's full byte offset in the original source.
-    let prefix: usize = buffer
-        .lines
-        .iter()
-        .take(cursor.line)
-        .map(|line| line.text().len() + line.ending().as_str().len())
-        .sum();
-    (prefix + cursor.index).min(plain.len())
-}
-
 impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
     fn a11y_nodes(
         &self,
@@ -1171,7 +1061,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
             } else {
                 !self.plain.starts_with(state.plain.as_ref())
             } {
-                state.identity = NEXT_SELECTION.fetch_add(1, Ordering::Relaxed);
+                state.identity = keyboard_owner::identity();
                 state.anchor = 0;
                 state.end = 0;
                 state.dragging = false;
@@ -1584,7 +1474,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 state.focused = position.is_some() && cursor.is_over(*viewport);
                 if state.focused {
-                    active_selection().store(state.identity, Ordering::Relaxed);
+                    keyboard_owner::claim(state.identity);
                     state.anchor = self.hit(state, position.unwrap());
                     state.end = state.anchor;
                     state.dragging = true;
@@ -1624,10 +1514,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
                 physical_key,
                 modifiers,
                 ..
-            }) if state.focused
-                && active_selection().load(Ordering::Relaxed) == state.identity
-                && modifiers.command() =>
-            {
+            }) if state.focused && keyboard_owner::owns(state.identity) && modifiers.command() => {
                 let letter = crate::interaction::latin_key(key, *physical_key);
                 if letter == Some('c') && state.anchor != state.end {
                     super::text_copy::invalidate();
@@ -1707,6 +1594,8 @@ pub(super) fn inline_code_answer_spans(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::text_selection::visit_range_bounds;
+    use unicode_segmentation::UnicodeSegmentation;
 
     #[test]
     fn selection_and_find_preserve_markdown_strikes_and_span_underlines() {

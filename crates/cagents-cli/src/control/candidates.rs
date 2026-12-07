@@ -226,7 +226,10 @@ fn feedback(arguments: FeedbackArgs) -> Result<Request, AppError> {
     } else {
         FeedbackDestination::NewSession {
             provider: arguments.provider,
-            account: arguments.account,
+            account: super::accounts::reference::resolve_optional(
+                arguments.account,
+                arguments.provider,
+            )?,
         }
     };
     Ok(Request::Feedback {

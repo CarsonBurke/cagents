@@ -5555,6 +5555,62 @@ fn capability_hello_answers_only_clients_that_offered_capabilities() {
 }
 
 #[test]
+fn named_project_reopen_checks_the_registry_close_at_publication() {
+    use crate::{
+        control::ControlClient,
+        workspace_model::{ModelEdit, ProjectCloseObservation},
+    };
+
+    let (_, host) = panic_test_host("named-observed-project");
+    let directory = crate::fixture_tempdir().unwrap();
+    host.lock().unwrap().install_model(
+        super::super::model::Registry::at(&directory.path().join("registry.sqlite3")).unwrap(),
+    );
+    let repository = directory.path().canonicalize().unwrap().join("project");
+    let (stream, peer) = UnixStream::pair().unwrap();
+    let daemon = thread::spawn(move || serve_fixture_user(peer, 1, host));
+    let mut client = ControlClient::from_stream(stream).unwrap();
+    let kind = crate::model::ProjectKind::Folder;
+    let open = ModelEdit::OpenProject {
+        repository: repository.clone(),
+        name: "Before close".into(),
+        kind,
+    };
+    let close = ModelEdit::CloseProject {
+        repository: repository.clone(),
+    };
+    client.apply_workspace_edit(open).unwrap();
+    let closed = client.apply_workspace_edit(close.clone()).unwrap();
+    let observation = ProjectCloseObservation {
+        registry: closed.identity,
+        through: closed.sequence,
+    };
+    let receipt = client
+        .reopen_observed_project(repository.clone(), "Reopened".into(), kind, observation)
+        .unwrap();
+    assert_eq!(receipt.effects.projects[0].name, "Reopened");
+    assert!(receipt.sequence > observation.through);
+    let closed_again = client.apply_workspace_edit(close).unwrap();
+    let error = client
+        .reopen_observed_project(repository, "Stale picker".into(), kind, observation)
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        crate::control::ControlError::Remote {
+            code: ProtocolErrorCode::InvalidRequest,
+            retryable: false,
+            ..
+        }
+    ));
+    assert_eq!(
+        client.read_workspace_sequence().unwrap(),
+        Some((closed_again.identity, closed_again.sequence))
+    );
+    drop(client);
+    daemon.join().unwrap();
+}
+
+#[test]
 fn a_newer_device_save_of_the_original_bytes_fences_an_unadmitted_write() {
     use crate::{control::ControlClient, device_service::editor};
 

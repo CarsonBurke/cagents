@@ -21,16 +21,75 @@ fn a_missing_device_checkout_names_its_path() {
 
     let directory = tempfile::tempdir().unwrap();
     let checkout = directory.path().join("removed-worktree");
-    let error = repository(RepositoryRequest::Snapshot {
-        worktree: checkout.clone(),
-        options: SnapshotOptions::default(),
-        previous: None,
-        files: false,
-        ignored: false,
-    })
+    let error = repository(
+        RepositoryRequest::Snapshot {
+            worktree: checkout.clone(),
+            options: SnapshotOptions::default(),
+            previous: None,
+            files: false,
+            ignored: false,
+        },
+        MAX_DEVICE_IMAGE_BYTES,
+    )
     .unwrap_err();
     assert!(error.contains("The device checkout could not be found"));
     assert!(error.contains(checkout.to_string_lossy().as_ref()));
+}
+
+#[test]
+fn device_mentions_report_missing_checkouts_and_oversized_encoded_listings() {
+    let directory = tempfile::tempdir().unwrap();
+    let checkout = directory.path().join("checkout");
+    let request = RepositoryRequest::MentionFiles {
+        worktree: checkout.clone(),
+        previous: None,
+    };
+    let Reply::Repository(missing) = execute(serde_json::to_string(&request).unwrap()).unwrap()
+    else {
+        panic!("expected a repository reply");
+    };
+    let decode = |reply: &str| {
+        serde_json::from_str::<RepositoryReply>(reply)
+            .unwrap()
+            .into_mention_files()
+            .unwrap()
+    };
+    assert_eq!(
+        decode(&missing),
+        MentionFilesRead::Unavailable(MentionFilesUnavailable::CheckoutMissing)
+    );
+
+    std::fs::create_dir(&checkout).unwrap();
+    git_output(&checkout, &["init", "-q", "--template="]);
+    let filename = format!("{}.txt", "\n".repeat(64));
+    std::fs::write(checkout.join(&filename), "").unwrap();
+    let encoded = repository(request.clone(), MAX_DEVICE_IMAGE_BYTES).unwrap();
+    let MentionFilesRead::Listed { paths, digest } = decode(&encoded) else {
+        panic!("expected an initial listing");
+    };
+    assert_eq!(paths, [filename]);
+    let oversized = repository(request, encoded.len() - 1).unwrap();
+    assert_eq!(
+        decode(&oversized),
+        MentionFilesRead::Unavailable(MentionFilesUnavailable::TooLarge)
+    );
+
+    // The inner JSON is a length-prefixed string in the outer postcard
+    // frame. Its escaped file names are counted only once.
+    let message = cagents::terminal::ipc::ServerMessage::Response {
+        response: cagents::terminal::ipc::ServerResponse::DeviceOperation {
+            reply: Reply::Repository(encoded.clone()),
+        },
+    };
+    let mut frame = Vec::new();
+    cagents::terminal::ipc::write_frame(&mut frame, &message).unwrap();
+    assert!(frame.len() < encoded.len() + 4096);
+    let unchanged = RepositoryRequest::MentionFiles {
+        worktree: checkout,
+        previous: Some(digest),
+    };
+    let unchanged = repository(unchanged, 128).unwrap();
+    assert_eq!(decode(&unchanged), MentionFilesRead::Unchanged);
 }
 
 #[test]

@@ -29,8 +29,8 @@ pub use cagents_ui_kit::{
     file_icon, file_manager, inspector, interaction, lifecycle, lsp, operation_recovery,
     pdf_viewer, permission_review_ui, pull_request_observations, pull_request_review, question,
     reorder, repository_widget, settings_widgets, shortcut_hints, sidebar, startup_window,
-    tab_history, tab_strip, ui_controls, ui_memory, window_system, work_ui, workspace,
-    workspace_widget, worktrees_ui,
+    tab_history, tab_strip, text_selection, ui_controls, ui_memory, window_system, work_ui,
+    workspace, workspace_widget, worktrees_ui,
 };
 pub(crate) use cagents_ui_kit::{
     desktop_cursor_blink, editor_assistance, editor_history, fingerprint, revision,
