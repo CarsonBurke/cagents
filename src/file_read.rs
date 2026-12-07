@@ -5,7 +5,7 @@
 
 use crate::{
     descriptor_frame::{FrameByteOrder, receive_json_with_fds_until, send_json_with_fds_until},
-    fs_safety::{self, ResolveError, Root},
+    fs_safety::{self, FileRevision, ResolveError, Root},
     terminal::ipc::{read_frame_with_limit, write_frame},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -15,11 +15,7 @@ use std::{
     io::{self, Read, Seek},
     os::{
         fd::{AsFd, OwnedFd},
-        unix::{
-            fs::{MetadataExt, OpenOptionsExt},
-            net::UnixStream,
-            process::CommandExt,
-        },
+        unix::{fs::OpenOptionsExt, net::UnixStream, process::CommandExt},
     },
     path::{Path, PathBuf},
     process::{Child, Command, ExitCode, Stdio},
@@ -44,28 +40,6 @@ pub struct FileInfo {
     pub bytes: u64,
     pub regular: bool,
     pub directory: bool,
-}
-
-/// The identity and change stamp of the exact descriptor that held a text
-/// snapshot. A replacement can contain the same bytes under a new identity.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FileRevision {
-    device: u64,
-    inode: u64,
-    changed_seconds: i64,
-    changed_nanoseconds: i64,
-}
-
-impl FileRevision {
-    pub(crate) fn of(file: &File) -> io::Result<Self> {
-        let metadata = file.metadata()?;
-        Ok(Self {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-            changed_seconds: metadata.ctime(),
-            changed_nanoseconds: metadata.ctime_nsec(),
-        })
-    }
 }
 
 #[derive(Serialize, Deserialize)]

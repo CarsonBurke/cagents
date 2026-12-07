@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{file_read::FileRevision, terminal_ipc::capabilities::Capability};
+use crate::{fs_safety::FileRevision, terminal_ipc::capabilities::Capability};
 
 /// The named operation is required on every save, including the first.
 #[derive(Serialize, Deserialize)]

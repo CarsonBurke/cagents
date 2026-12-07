@@ -664,7 +664,7 @@ fn write_editor_text(
     root: &std::path::Path,
     path: &std::path::Path,
     expected: &str,
-    revision: Option<crate::file_read::FileRevision>,
+    revision: Option<crate::fs_safety::FileRevision>,
     content: &str,
     sync_parent: impl FnOnce(&crate::fs_safety::Root) -> std::io::Result<()>,
 ) -> Result<editor::Saved, String> {
@@ -714,7 +714,7 @@ fn write_editor_text(
     let durability_error = sync_parent(&parent).err().map(|error| error.to_string());
     // Rename can change ctime. Report the installed descriptor's revision
     // after publication, while the mutation lock still orders editor saves.
-    let revision = revision.and_then(|_| crate::file_read::FileRevision::of(&file).ok());
+    let revision = revision.and_then(|_| crate::fs_safety::FileRevision::of(&file).ok());
     Ok(editor::Saved {
         revision,
         durability_error,
@@ -853,7 +853,7 @@ fn decode_editor_text(bytes: Vec<u8>) -> Result<String, String> {
 fn read_editor_text(
     root: &crate::fs_safety::Root,
     path: &std::path::Path,
-) -> Result<(String, crate::file_read::FileRevision), String> {
+) -> Result<(String, crate::fs_safety::FileRevision), String> {
     let file =
         crate::file_read::Reader::open_beneath(root, path).map_err(|error| error.to_string())?;
     if !file.info.regular {
@@ -870,7 +870,7 @@ fn verify_editor_text(
     root: &crate::fs_safety::Root,
     path: &std::path::Path,
     expected: &str,
-    revision: Option<crate::file_read::FileRevision>,
+    revision: Option<crate::fs_safety::FileRevision>,
 ) -> Result<(), String> {
     let matches = match revision {
         Some(revision) => {
@@ -3463,7 +3463,7 @@ pub fn request_editor_read(root: PathBuf, path: PathBuf) -> Result<editor::Loade
 #[cfg(feature = "ui")]
 pub fn request_editor_save(
     operation: Operation,
-    revision: Option<crate::file_read::FileRevision>,
+    revision: Option<crate::fs_safety::FileRevision>,
 ) -> Result<editor::Saved, FileSaveFailure> {
     use crate::terminal_ipc::{ProtocolErrorCode, capabilities::Capability};
 

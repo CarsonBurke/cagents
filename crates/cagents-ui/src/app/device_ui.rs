@@ -2,7 +2,7 @@
 //! selected device's path through the local filesystem.
 use super::*;
 use crate::device_service::{FileSaveFailure, GitOperation, Operation, ReadFailure, Reply, editor};
-use crate::file_read::FileRevision;
+use crate::fs_safety::FileRevision;
 use cosmic::widget::text_editor;
 use std::collections::{BTreeMap, HashSet};
 
