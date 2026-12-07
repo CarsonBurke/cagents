@@ -3692,7 +3692,10 @@ pub fn request_read(operation: Operation) -> Result<Reply, ReadFailure> {
 /// words `outdated` gives it for the device's name, or for none when it is
 /// this computer's, since it could not decode the operation.
 #[cfg(feature = "ui")]
-pub struct ReadConnection(crate::control::ControlClient);
+pub struct ReadConnection {
+    client: crate::control::ControlClient,
+    deadline: Option<std::time::Instant>,
+}
 
 #[cfg(feature = "ui")]
 impl ReadConnection {
@@ -3707,21 +3710,62 @@ impl ReadConnection {
             ready_client,
             read_failure,
         )?;
+        Self::after_handshake(client, since, outdated, None)
+    }
+
+    /// Reads from the selected daemon within one I/O budget, including the
+    /// initial handshake, session authentication and every request.
+    pub fn open_until(
+        since: u16,
+        outdated: impl FnOnce(Option<&str>) -> String,
+        deadline: std::time::Instant,
+    ) -> Result<Self, ReadFailure> {
+        let authority = crate::agent_execution::Authority::from_environment();
+        let socket = crate::terminal_ipc::daemon_socket_path()
+            .map_err(|error| read_failure(crate::control::ControlError::Connect(error)))?;
+        Self::open_socket_until(&socket, authority, since, outdated, deadline)
+    }
+
+    fn open_socket_until(
+        socket: &Path,
+        authority: crate::agent_execution::Authority,
+        since: u16,
+        outdated: impl FnOnce(Option<&str>) -> String,
+        deadline: std::time::Instant,
+    ) -> Result<Self, ReadFailure> {
+        use crate::control::{ControlClient, ControlError};
+        use crate::terminal_ipc::client_session::connect_until;
+
+        let stream = connect_until(socket, deadline, || false)
+            .map_err(|error| read_failure(ControlError::Connect(error)))?;
+        let client =
+            ControlClient::from_stream_with_deadline(stream, deadline).map_err(read_failure)?;
+        let mut read = Self::after_handshake(client, since, outdated, Some(deadline))?;
+        read.client
+            .authenticate_for_device_history(authority, deadline)
+            .map_err(read_failure)?;
+        Ok(read)
+    }
+
+    fn after_handshake(
+        client: crate::control::ControlClient,
+        since: u16,
+        outdated: impl FnOnce(Option<&str>) -> String,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Self, ReadFailure> {
         if client.protocol() < since {
             let device = crate::device::selected().map(|device| device.name.as_str());
             return Err(ReadFailure::Failed(outdated(device)));
         }
-        Ok(Self(client))
+        Ok(Self { client, deadline })
     }
 
     pub fn request(&mut self, operation: Operation) -> Result<Reply, ReadFailure> {
-        self.0.device_operation(operation).map_err(read_failure)
-    }
-
-    /// The protocol of the daemon answering, for a reader that asks an
-    /// older one in the form it understands.
-    pub fn protocol(&self) -> u16 {
-        self.0.protocol()
+        match self.deadline {
+            Some(deadline) => self.client.read_device_history_until(operation, deadline),
+            None => self.client.device_operation(operation),
+        }
+        .map_err(read_failure)
     }
 }
 

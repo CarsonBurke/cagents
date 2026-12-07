@@ -6,7 +6,10 @@ use crate::account::{
 };
 use crate::device_service::{Operation, ReadConnection, ReadFailure, Reply as DeviceReply};
 use crate::wire::{Reply, Request};
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 /// What a device too old to list its conversations is told to do. Without
 /// one, the daemon is this computer's, older than this window.
@@ -38,18 +41,36 @@ fn failure(failure: ReadFailure) -> String {
 
 /// A connection to ask on; one that can't be made has listed nothing yet.
 fn connect() -> Result<ReadConnection, String> {
-    ReadConnection::open(crate::terminal_ipc::CONVERSATION_HISTORY_PROTOCOL, outdated).map_err(
-        |failure| match failure {
-            ReadFailure::Disconnected { device, detail } => {
-                tracing::warn!(%detail, "could not reach the device to list its conversations");
-                format!(
-                    "Couldn't reach {device} to list its conversations. Open Resume again once \
-                     {device} is back."
-                )
-            }
-            ReadFailure::Failed(message) => message,
-        },
-    )
+    describe_connection(ReadConnection::open(
+        crate::terminal_ipc::CONVERSATION_HISTORY_PROTOCOL,
+        outdated,
+    ))
+}
+
+/// These reads inform a restore, a channel name or a draft. Each caller can
+/// proceed or retry when the device cannot answer promptly.
+fn connect_for_history_check() -> Result<ReadConnection, String> {
+    const HISTORY_CHECK_BUDGET: Duration = Duration::from_secs(5);
+    describe_connection(ReadConnection::open_until(
+        crate::terminal_ipc::CONVERSATION_HISTORY_PROTOCOL,
+        outdated,
+        Instant::now() + HISTORY_CHECK_BUDGET,
+    ))
+}
+
+fn describe_connection(
+    connection: Result<ReadConnection, ReadFailure>,
+) -> Result<ReadConnection, String> {
+    connection.map_err(|failure| match failure {
+        ReadFailure::Disconnected { device, detail } => {
+            tracing::warn!(%detail, "could not reach the device to list its conversations");
+            format!(
+                "Couldn't reach {device} to list its conversations. Open Resume again once \
+                 {device} is back."
+            )
+        }
+        ReadFailure::Failed(message) => message,
+    })
 }
 
 fn ask(connection: &mut ReadConnection, request: &Request) -> Result<Reply, String> {
@@ -172,7 +193,10 @@ impl Listing {
 /// The channel name the device's conversation `launch` resumes opens with,
 /// read there as [`crate::opening_name`] reads it here.
 pub fn opening_name(launch: crate::chat::Launch) -> Result<Option<String>, String> {
-    match ask(&mut connect()?, &Request::OpeningName { launch })? {
+    match ask(
+        &mut connect_for_history_check()?,
+        &Request::OpeningName { launch },
+    )? {
         Reply::OpeningName(name) => Ok(name),
         _ => Err(unexpected()),
     }
@@ -191,7 +215,7 @@ pub fn delivered(
         anchors,
         prompt,
     };
-    match ask(&mut connect()?, &request)? {
+    match ask(&mut connect_for_history_check()?, &request)? {
         Reply::Delivered(delivered) => Ok(delivered),
         _ => Err(unexpected()),
     }
@@ -203,7 +227,7 @@ pub fn delivered(
 pub fn advanced(
     checks: Vec<(crate::chat::Launch, crate::update::in_flight::ResumePoint)>,
 ) -> Result<Vec<bool>, String> {
-    let mut connection = connect()?;
+    let mut connection = connect_for_history_check()?;
     let mut answers = Vec::with_capacity(checks.len());
     for chunk in checks.chunks(crate::wire::MAX_CHECKS) {
         let request = Request::Advanced {
@@ -221,7 +245,10 @@ pub fn advanced(
 /// the device's provider configuration as
 /// [`crate::chat::draft_permission::draft`] reads this computer's.
 pub fn draft_permission(launch: crate::chat::Launch) -> Result<Option<String>, String> {
-    match ask(&mut connect()?, &Request::DraftPermission { launch })? {
+    match ask(
+        &mut connect_for_history_check()?,
+        &Request::DraftPermission { launch },
+    )? {
         Reply::DraftPermission(mode) => Ok(mode),
         _ => Err(unexpected()),
     }
