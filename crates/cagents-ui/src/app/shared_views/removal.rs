@@ -577,6 +577,12 @@ impl Cagents {
         self.refocus_notices()
     }
 
+    pub(in crate::app) fn clear_worktree_close_notices(&mut self) {
+        for card in std::mem::take(&mut self.shared_views.worktree_close_retries).into_keys() {
+            self.resolve_notice(NoticeKey::SharedWorktreeClose(card));
+        }
+    }
+
     pub(in crate::app) fn resolve_worktree_close_notices(&mut self) {
         let obsolete: Vec<_> = self
             .shared_views

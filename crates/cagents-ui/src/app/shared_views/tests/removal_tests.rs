@@ -904,6 +904,62 @@ fn retrying_a_refused_worktree_close_keeps_the_tombstone_and_original_source() {
 }
 
 #[test]
+fn a_replacement_registry_clears_refused_and_retrying_worktree_close_notices() {
+    let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+    for retry in [false, true] {
+        let (mut app, pane) = close_fixture(directory.path(), false, true);
+        Arc::make_mut(&mut app.durable).workspace_model_identity =
+            Some(app.workspace_model.identity);
+        let (operation, scope, change) = published_close(&mut app, "worktree", &pane);
+        let held = view_holding(&app, &scope);
+        registry_refuses(&mut app, operation, change, held);
+        let notice = app
+            .notices
+            .recent()
+            .find(|entry| entry.worktree_close_retry() == Some(pane.id))
+            .unwrap()
+            .id;
+        let (tx, requests) = test_model_channel();
+        app.workspace_model_tx = tx;
+        let mut operation = operation;
+        if retry {
+            drop(app.update(Message::RetrySharedWorktreeClose(notice)));
+            let ModelEdit::ChangeView {
+                operation: sent, ..
+            } = requests.try_recv().unwrap()
+            else {
+                panic!("expected a shared close retry");
+            };
+            operation = sent;
+        }
+        assert!(app.notice_stands(NoticeKey::SharedWorktreeClose(pane.id)));
+
+        let mut replacement = (*app.workspace_model).clone();
+        replacement.identity = uuid::Uuid::new_v4();
+        let identity = replacement.identity;
+        drop(
+            app.update(Message::WorkspaceModelObserved(test_server::connected(
+                replacement,
+            ))),
+        );
+        assert_eq!(app.workspace_model.identity, identity);
+        assert!(!app.notice_stands(NoticeKey::SharedWorktreeClose(pane.id)));
+
+        drop(app.update(Message::RetrySharedWorktreeClose(notice)));
+        drop(
+            app.update(Message::WorkspaceModelObserved(ModelUpdate::ViewRefused {
+                scope,
+                operation,
+                error: "Refused by the old registry".into(),
+            })),
+        );
+        assert!(!app.notice_stands(NoticeKey::SharedWorktreeClose(pane.id)));
+        assert!(!app.card_state(pane.id).unwrap().existence.is_open());
+        assert_no_detached_close_publication(&requests, pane.id);
+    }
+}
+
+#[test]
 fn a_stopped_returned_chat_that_becomes_fenced_settles_its_removal_once() {
     use super::super::workspace_model_sync::ModelUpdate;
     use crate::app::chat_ui::Action;
