@@ -15531,6 +15531,143 @@ fn a_resumed_successor_replaces_its_card_only_after_the_store_commits_it() {
 }
 
 #[test]
+fn resume_waits_for_the_exact_stopped_conversations_identity_to_publish() {
+    use crate::app::workspace_model_sync::{EdgeChanges, ModelUpdate, test_model_channel};
+    use crate::workspace_model::{
+        ModelEdit,
+        delta::{EditReceipt, ViewChanges},
+        views::Change,
+    };
+
+    for outcome in ["confirmed", "replaced and returned", "refused", "closed"] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat_for_provider(&mut app, Provider::Claude, None);
+        let channel = active_shared_channel(&mut app, card);
+        let previous = show_in_channel_view(&mut app, channel, card);
+        let original = app.workspace_model.views[0].clone();
+        let (publisher, requests) = test_model_channel();
+        app.workspace_model_tx = publisher;
+        let runtime = chat_runtime(&app, card);
+        let target = runtime.target;
+        let handle = runtime.handle().unwrap();
+        let mut stopped = (*handle.snapshot()).clone();
+        stopped.generation += 1;
+        stopped.exited = true;
+        stopped.session_id = Some(KNOWN_THREAD.into());
+        stopped.native_continuity = chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+        handle.publish_snapshot_for_test(stopped);
+        drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+        let session = chat_runtime(&app, card).session.clone();
+        assert!(chat_runtime(&app, card).resumes_in_place());
+        assert_eq!(session.launch.session_id.as_deref(), Some(KNOWN_THREAD));
+        assert_eq!(app.workspace_model.views[0].panes[0], previous);
+        let edit = std::iter::from_fn(|| requests.try_recv().ok())
+            .find(|edit| {
+                matches!(edit, ModelEdit::ChangeView { change: Change::Update { before, pane }, .. }
+                    if before.kind == previous.kind && pane.kind == CardKind::Chat(session.clone()))
+            })
+            .expect("the wake queued publication of the newly confirmed source");
+        let ModelEdit::ChangeView {
+            operation,
+            scope,
+            change: Change::Update { pane, .. },
+            ..
+        } = &edit
+        else {
+            unreachable!()
+        };
+        let operation = *operation;
+        let scope = scope.clone();
+        let confirmed = pane.clone();
+        for _ in 0..2 {
+            drop(app.handle_chat_ui(Action::Reconnect(target)));
+            assert!(app.chat_ui.attempt(card).is_none());
+        }
+        assert_eq!(app.chat_ui.deferred_pane_resumes.len(), 1);
+
+        let identity = app.workspace_model.identity;
+        let mut published = original.clone();
+        published.revision += 2;
+        published.panes[0] = confirmed;
+        let acknowledge = ModelUpdate::Committed {
+            receipt: EditReceipt {
+                identity,
+                sequence: 3,
+                effects: Default::default(),
+            },
+            edit,
+            views: ViewChanges {
+                sequence: 3,
+                views: vec![published],
+                ..Default::default()
+            },
+        };
+        match outcome {
+            "confirmed" => drop(app.apply_workspace_model_update(acknowledge)),
+            "replaced and returned" => {
+                let (replacement, _) = with_another_conversation(&previous, true);
+                let mut replaced = original;
+                replaced.revision += 1;
+                replaced.panes[0] = replacement.clone();
+                drop(app.apply_workspace_model_updates(vec![
+                    ModelUpdate::Changed {
+                        sequence: 2,
+                        edit: ModelEdit::ChangeView {
+                            scope,
+                            expected_revision: 1,
+                            operation: uuid::Uuid::new_v4(),
+                            change: Change::Update {
+                                before: previous,
+                                pane: replacement,
+                            },
+                        },
+                        changes: EdgeChanges {
+                            identity: Some(identity),
+                            views: ViewChanges {
+                                sequence: 2,
+                                views: vec![replaced],
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                    },
+                    acknowledge,
+                ]));
+            }
+            "refused" => drop(app.apply_workspace_model_update(ModelUpdate::ViewRefused {
+                scope,
+                operation,
+                error: "The pane source changed.".into(),
+            })),
+            "closed" => {
+                drop(app.begin_chat_close(card));
+                drop(app.apply_workspace_model_update(acknowledge));
+            }
+            _ => unreachable!(),
+        }
+        assert!(app.chat_ui.deferred_pane_resumes.is_empty(), "{outcome}");
+        if outcome == "confirmed" {
+            let attempt = app
+                .chat_ui
+                .attempt(card)
+                .expect("confirmation releases Resume");
+            assert_eq!(attempt.intent, chat::Intent::Resume);
+            assert_eq!(attempt.session, session);
+            let dispatched = attempt.target;
+            drop(app.settle_pane_resumes());
+            assert_eq!(chat_runtime_attempt(&app, card), dispatched);
+        } else {
+            assert!(
+                app.chat_ui
+                    .attempt(card)
+                    .is_none_or(|attempt| attempt.intent != chat::Intent::Resume),
+                "{outcome}"
+            );
+        }
+    }
+}
+
+#[test]
 fn late_muse_handoff_refusal_keeps_the_draft_until_explicit_resume() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let mut source = chat::fresh_session(

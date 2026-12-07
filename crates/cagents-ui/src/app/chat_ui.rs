@@ -156,6 +156,7 @@ pub(super) use pull_request_links::Board as PullRequestBoard;
 mod reattach;
 pub(super) use closed_draft::closed_draft_source_matches;
 pub(super) mod blocked_recovery;
+mod pane_resume;
 pub(in crate::app) use update_recovery::UpdateWait;
 mod scroll;
 mod selectable_prose;
@@ -1991,6 +1992,7 @@ pub(super) struct State {
     blocked_starts: HashMap<CardId, blocked_recovery::BlockedStart>,
     /// Fresh starts that need the daemon to acknowledge their shared source edit.
     fresh_starts: HashMap<CardId, blocked_recovery::PendingFreshStart>,
+    deferred_pane_resumes: HashMap<CardId, pane_resume::DeferredResume>,
     /// A message to resume a conversation's stopped work, held for a card
     /// reopening without a chat runtime until its conversation attaches.
     held_for_start: HashMap<CardId, HeldUpdateResume>,
@@ -2074,6 +2076,7 @@ impl Default for State {
             capacity_offers: HashSet::new(),
             blocked_starts: HashMap::new(),
             fresh_starts: HashMap::new(),
+            deferred_pane_resumes: HashMap::new(),
             held_for_start: HashMap::new(),
             held_for_update: HashMap::new(),
             resuming_on_attach: HashMap::new(),
@@ -13414,6 +13417,7 @@ impl Cagents {
 
     pub(super) fn chat_forget(&mut self, card: CardId) {
         self.chat_ui.fresh_starts.remove(&card);
+        self.chat_ui.deferred_pane_resumes.remove(&card);
         self.chat_ui.first_send_rollbacks.remove(&card);
         self.chat_ui.completed_queues.remove(&card);
         self.forget_settled_reopening_checkpoint(card);
@@ -14440,6 +14444,7 @@ impl Cagents {
     /// behind its source terminal closes before that terminal's own close, so
     /// the terminal's close never races the actor that owns it.
     pub(super) fn begin_chat_close(&mut self, card: CardId) -> Task<Message> {
+        self.chat_ui.deferred_pane_resumes.remove(&card);
         self.clear_close_refusal(card);
         if let Some(closed) = self.close_fenced_card(card) {
             return closed;
@@ -14859,6 +14864,11 @@ impl Cagents {
         } else {
             None
         };
+        if let Some(origin) = resume_origin.as_ref()
+            && self.defer_pane_resume(origin, &session, intent)
+        {
+            return Task::none();
+        }
         self.start_chat_with_upgrade(
             card,
             session,
@@ -14940,6 +14950,7 @@ impl Cagents {
             }
         }
         let initially_visible = self.workspace.visibility(card) == Some(VisibilityClass::Visible);
+        self.chat_ui.deferred_pane_resumes.remove(&card);
         self.chat_ui.completed_queues.remove(&card);
         let target = self.chat_ui.next_target(card);
         self.chat_ui.phases.insert(
