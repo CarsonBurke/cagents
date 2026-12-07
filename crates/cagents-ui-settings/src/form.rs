@@ -108,6 +108,7 @@ pub enum SettingsField {
     InspectorWidth,
     RelaunchAgentsOnUpgrade,
     ResumeSessionsAfterReboot,
+    CreditCagentsInCommits,
     CheckForUpdates,
     EditorSyntaxTheme,
     Confirm(settings::Confirmation),
@@ -296,6 +297,7 @@ impl SettingsField {
             Self::AutoDeleteMergedWorktrees => "Notify about merged worktrees",
             Self::RelaunchAgentsOnUpgrade => "Unresumable agents",
             Self::ResumeSessionsAfterReboot => "Resume sessions when this computer starts",
+            Self::CreditCagentsInCommits => "Credit cagents in agents' commits",
             Self::CheckForUpdates => "Automatic checks",
             Self::EditorSyntaxTheme => "Syntax theme",
             Self::Confirm(settings::Confirmation::StopWorkingChat) => "Working chats",
@@ -357,6 +359,7 @@ impl SettingsField {
             | Self::SidebarWorktrees
             | Self::DefaultWorktreePane
             | Self::DefaultChannelPane
+            | Self::CreditCagentsInCommits
             | Self::Confirm(_)
             | Self::FocusFollowsMouse => SettingsCategory::General,
             Self::ChatEnterSends
@@ -597,6 +600,7 @@ pub struct SettingsDraft {
     pub(crate) inspector_width: String,
     pub(crate) relaunch_agents_on_upgrade: bool,
     pub(crate) resume_sessions_after_reboot: bool,
+    pub(crate) credit_cagents_in_commits: bool,
     pub(crate) check_for_updates: bool,
     pub(crate) focus_follows_mouse: bool,
     pub(crate) link_open_destination: LinkOpenDestination,
@@ -717,6 +721,7 @@ impl SettingsDraft {
             inspector_width: settings.inspector_width.to_string(),
             relaunch_agents_on_upgrade: settings.relaunch_agents_on_upgrade,
             resume_sessions_after_reboot: settings.resume_sessions_after_reboot,
+            credit_cagents_in_commits: settings.credit_cagents_in_commits,
             check_for_updates: settings.check_for_updates,
             editor_syntax_theme: settings.editor_syntax_theme,
             focus_follows_mouse: settings.focus_follows_mouse,
@@ -812,6 +817,9 @@ impl SettingsDraft {
             }
             SettingsField::ResumeSessionsAfterReboot => {
                 self.resume_sessions_after_reboot = value == "true"
+            }
+            SettingsField::CreditCagentsInCommits => {
+                self.credit_cagents_in_commits = value == "true"
             }
             SettingsField::CheckForUpdates => self.check_for_updates = value == "true",
             SettingsField::EditorSyntaxTheme => {
@@ -1148,6 +1156,10 @@ pub fn settings_update(
             .parse::<bool>()
             .map(|enabled| next.resume_sessions_after_reboot = enabled)
             .map_err(|_| "Choose whether sessions resume when this computer starts.".to_owned()),
+        SettingsField::CreditCagentsInCommits => value
+            .parse::<bool>()
+            .map(|enabled| next.credit_cagents_in_commits = enabled)
+            .map_err(|_| "Choose whether agents' commits credit cagents.".to_owned()),
         SettingsField::CheckForUpdates => value
             .parse::<bool>()
             .map(|enabled| next.check_for_updates = enabled)

@@ -6296,3 +6296,53 @@ fn asking_whether_input_settled_matches_the_handoff_refusal_and_changes_nothing(
     assert!(worker.input_drained_for_handoff().is_ok());
     worker.run();
 }
+
+#[test]
+fn only_a_provider_terminal_credits_cagents_in_its_commits() {
+    let hook = |command: &CommandBuilder| {
+        let count: usize = command
+            .get_env("GIT_CONFIG_COUNT")
+            .map_or(0, |count| count.to_str().unwrap().parse().unwrap());
+        (0..count)
+            .filter(|index| {
+                command
+                    .get_env(format!("GIT_CONFIG_KEY_{index}"))
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|key| key.starts_with("hook.cagents-coauthor."))
+            })
+            .count()
+    };
+    let launch = |program: &str| LaunchRecipe {
+        program: program.to_owned(),
+        ..env_recipe(BTreeMap::new())
+    };
+    let fresh = || {
+        let mut command = CommandBuilder::new("/bin/sh");
+        command.env_clear();
+        command.env("GIT_CONFIG_COUNT", "1");
+        command.env("GIT_CONFIG_KEY_0", "commit.gpgsign");
+        command.env("GIT_CONFIG_VALUE_0", "false");
+        command
+    };
+
+    let mut provider = fresh();
+    apply_commit_credit(&mut provider, &launch("/usr/bin/claude"), || true);
+    assert_eq!(hook(&provider), 2);
+    assert_eq!(
+        provider.get_env("GIT_CONFIG_KEY_0"),
+        Some(OsStr::new("commit.gpgsign"))
+    );
+
+    let mut declined = fresh();
+    apply_commit_credit(&mut declined, &launch("/usr/bin/codex"), || false);
+    assert_eq!(hook(&declined), 0);
+
+    // A shell inherits the hook from wherever it was started, but never
+    // keeps it, and the setting is not read for it.
+    let mut shell = provider.clone();
+    apply_commit_credit(&mut shell, &launch("/bin/bash"), || {
+        panic!("a shell reads no setting")
+    });
+    assert_eq!(hook(&shell), 0);
+    assert_eq!(shell.get_env("GIT_CONFIG_COUNT"), Some(OsStr::new("1")));
+}

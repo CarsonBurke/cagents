@@ -3760,6 +3760,25 @@ fn nonblocking_writer(writer: &File) -> Result<(), String> {
     Ok(())
 }
 
+/// Registers the co-author hook in a provider's environment when `enabled`
+/// says the person asked for it. Only a provider's own process commits as an
+/// agent. A shell is the person's, so it never keeps a hook it inherited, and
+/// costs no settings read.
+fn apply_commit_credit(
+    command: &mut CommandBuilder,
+    execution: &LaunchRecipe,
+    enabled: impl FnOnce() -> bool,
+) {
+    use crate::agent::coauthor::{Change, environment_changes};
+    let credit = crate::agent::Provider::launched(execution).is_some() && enabled();
+    for change in environment_changes(credit, |name| command.get_env(name).map(ToOwned::to_owned)) {
+        match change {
+            Change::Set(name, value) => command.env(name, value),
+            Change::Remove(name) => command.env_remove(name),
+        }
+    }
+}
+
 impl Worker {
     fn prepare(
         session: TerminalSession,
@@ -3875,6 +3894,13 @@ impl Worker {
                     marker,
                 );
             }
+        }
+        if config.adoption.is_none() {
+            apply_commit_credit(
+                &mut command,
+                &execution,
+                crate::agent::coauthor::enabled,
+            );
         }
         for name in [
             reports::REPORTER_ENV,
