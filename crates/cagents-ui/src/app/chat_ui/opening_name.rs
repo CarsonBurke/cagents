@@ -10,6 +10,7 @@
 //! names use, so it is published with the same shared-view proof and never
 //! replaces a name the reader gave.
 use super::*;
+use crate::device_service::ReadFailure;
 
 /// Transcript heads read at once. A window that starts with many unnamed
 /// channels queues their reads rather than contending for the disk.
@@ -26,7 +27,7 @@ pub(super) enum ReadState {
 
 /// Reads the first prompt that names a task. A successful empty read is
 /// final. A Device connection failure can be retried.
-fn read(launch: &chat::Launch) -> Result<Option<String>, String> {
+fn read(launch: &chat::Launch) -> Result<Option<String>, ReadFailure> {
     if crate::device::is_remote() {
         return cagents_conversation_history::remote::opening_name(launch.clone());
     }
@@ -77,9 +78,9 @@ impl Cagents {
             let read = match READS.acquire().await {
                 Ok(_permit) => tokio::task::spawn_blocking(move || read(&launch))
                     .await
-                    .map_err(|error| error.to_string())
+                    .map_err(|error| ReadFailure::Failed(error.to_string()))
                     .and_then(std::convert::identity),
-                Err(error) => Err(error.to_string()),
+                Err(error) => Err(ReadFailure::Failed(error.to_string())),
             };
             Message::ChatUi(Action::OpeningName(card, conversation, read))
         }))
@@ -99,7 +100,7 @@ impl Cagents {
         &mut self,
         card: CardId,
         conversation: String,
-        result: Result<Option<String>, String>,
+        result: Result<Option<String>, ReadFailure>,
     ) -> Task<Message> {
         let key = (card, conversation);
         let Some(state) = self.chat_ui.opening_names.get_mut(&key) else {
@@ -119,8 +120,13 @@ impl Cagents {
                 }
                 Task::none()
             }
-            Err(error) => {
+            Err(ReadFailure::Failed(error)) => {
                 tracing::debug!(%card, %error, "could not read a conversation's opening");
+                *state = ReadState::Settled(None);
+                Task::none()
+            }
+            Err(ReadFailure::Disconnected { device, detail }) => {
+                tracing::debug!(%card, %device, %detail, "lost the device while reading a conversation's opening");
                 let at = Instant::now() + retry_delay;
                 *state = ReadState::RetryAt {
                     at,
@@ -425,7 +431,10 @@ mod tests {
         let failed = app.update(Message::ChatUi(Action::OpeningName(
             card,
             ID.into(),
-            Err("Device connection closed".into()),
+            Err(ReadFailure::Disconnected {
+                device: "fixture-device".into(),
+                detail: "connection closed".into(),
+            }),
         )));
         assert!(cosmic::iced::runtime::task::into_stream(failed).is_some());
         let key = (card, ID.to_owned());
@@ -456,6 +465,18 @@ mod tests {
         ))));
         assert_eq!(app.durable.channels[0].title, "");
         assert!(!reads(app.request_opening_name(target)));
+        app.chat_ui.opening_names.remove(&key);
+        assert!(reads(app.request_opening_name(target)));
+        let refused = app.update(Message::ChatUi(Action::OpeningName(
+            card,
+            ID.into(),
+            Err(ReadFailure::Failed(
+                "the device does not support this read".into(),
+            )),
+        )));
+        assert!(cosmic::iced::runtime::task::into_stream(refused).is_none());
+        assert!(!reads(app.request_opening_name(target)));
+
         // A read for a conversation the pane no longer shows names nothing.
         drop(app.opening_name_read(card, "another".into(), Ok(Some("Stale task".into()))));
         assert_eq!(app.durable.channels[0].title, "");

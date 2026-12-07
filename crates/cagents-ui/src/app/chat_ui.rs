@@ -541,7 +541,11 @@ pub enum Action {
     Wake(Target, Wake),
     /// What the opening of a pane's conversation names its channel, read
     /// once because the chat's loaded window starts after it.
-    OpeningName(CardId, String, Result<Option<String>, String>),
+    OpeningName(
+        CardId,
+        String,
+        Result<Option<String>, crate::device_service::ReadFailure>,
+    ),
     RetryOpeningName(CardId, String, Instant),
     UpdatesAcknowledged(Target, Result<(), String>, bool),
     Reconnect(Target),
