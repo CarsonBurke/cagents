@@ -182,6 +182,9 @@ def selection(parser, args):
     for value in [*args.names, *args.prefix]:
         if not value or value.startswith("-") or any(ord(char) < 32 for char in value):
             parser.error("test names and prefixes must be nonempty literal names")
+    for name in args.names:
+        if name.endswith("::"):
+            parser.error(f"{name!r} is a module prefix. Use --prefix MODULE:: to select its tests.")
     for prefix in args.prefix:
         if not prefix.endswith("::") or prefix == "::" or any(c in prefix for c in "*?[]"):
             parser.error("--prefix requires a literal module prefix ending in ::")

@@ -3,6 +3,8 @@
 
 #[cfg(feature = "host")]
 pub mod device;
+#[cfg(feature = "ui")]
+mod device_review;
 mod files;
 mod history_mutations;
 mod index;
@@ -16,6 +18,8 @@ mod isolated_git;
 #[path = "../../../tests/support/repository_scale.rs"]
 mod scale_support;
 
+#[cfg(feature = "ui")]
+pub use device_review::{DeviceReview, review_outdated, window_review};
 pub use history_mutations::HistoryMutations;
 pub use index::Index;
 
@@ -158,6 +162,11 @@ fn run<E: ProcessExecutor>(
                     .map_err(|error| error.to_string()),
             )
         }
+        // The daemon builds each of its commands; the window sends values.
+        RepositoryRequest::Review {
+            worktree,
+            operation,
+        } => RepositoryReply::Review(operation.answer(service, &worktree, cancellation)),
     })
 }
 

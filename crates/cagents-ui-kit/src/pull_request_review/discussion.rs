@@ -194,7 +194,7 @@ fn pending_review(
 /// rendered in the submission confirmation, rather than a mutable selection.
 pub fn execute(
     api: &dyn GitHubReviewApi,
-    git: &RepositoryService,
+    git: &dyn crate::repository::PullRequestGit,
     authority: &Authority,
     mutation: &Mutation,
     cancellation: &CancellationToken,
@@ -255,7 +255,7 @@ fn verify_anchor_base(
 
 pub(super) fn verify_authority(
     api: &dyn GitHubReviewApi,
-    git: &RepositoryService,
+    git: &dyn crate::repository::PullRequestGit,
     authority: &Authority,
     cancellation: &CancellationToken,
 ) -> Result<(PullRequestKey, ReviewContext), Outcome> {
@@ -266,7 +266,7 @@ pub(super) fn verify_authority(
 
 fn verify_identity(
     api: &dyn GitHubReviewApi,
-    git: &RepositoryService,
+    git: &dyn crate::repository::PullRequestGit,
     authority: &Authority,
     cancellation: &CancellationToken,
 ) -> Result<(PullRequestKey, ReviewContext), Outcome> {
@@ -1013,7 +1013,7 @@ fn map_range(old: &str, new: &str, start: u64, end: u64) -> Result<(u64, u64), S
 }
 
 pub(super) fn reanchor(
-    git: &RepositoryService,
+    git: &dyn crate::repository::PullRequestGit,
     worktree: &Path,
     old_range: &PullRequestRange,
     new_range: &PullRequestRange,

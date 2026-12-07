@@ -3,6 +3,7 @@
 
 const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
 
+pub mod forecast;
 pub mod probe;
 
 cagents::test_binary_setup!();

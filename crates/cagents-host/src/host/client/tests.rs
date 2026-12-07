@@ -5611,6 +5611,88 @@ fn named_project_reopen_checks_the_registry_close_at_publication() {
 }
 
 #[test]
+fn a_newer_device_save_of_the_original_bytes_fences_an_unadmitted_write() {
+    use crate::{control::ControlClient, device_service::editor};
+
+    let (_proof, host) = panic_test_host("device-editor");
+    let private = crate::fixture_tempdir().unwrap();
+    let root = private.path().to_owned();
+    let path = std::path::PathBuf::from("draft.txt");
+    std::fs::write(root.join(&path), "original").unwrap();
+    let connect = |id| {
+        let (client, peer) = UnixStream::pair().unwrap();
+        let host = Arc::clone(&host);
+        let server = thread::spawn(move || serve(peer, id, host));
+        (ControlClient::from_stream(client).unwrap(), server)
+    };
+    let (mut first, first_server) = connect(1);
+    let (mut second, second_server) = connect(2);
+    let read = || editor::Request::Read {
+        root: root.clone(),
+        path: path.clone(),
+    };
+    let Some(editor::Reply::Read(original)) = first.device_editor_operation(read()).unwrap() else {
+        panic!("the initial editor read must prove its revision");
+    };
+    let revision = original.revision.unwrap();
+    let write = |content: &str| editor::Request::Write {
+        root: root.clone(),
+        path: path.clone(),
+        expected: "original".into(),
+        revision,
+        content: content.into(),
+    };
+
+    // This payload already names the old revision. Its connection can
+    // enter the daemon only after the newer explicit Save has succeeded.
+    let delayed = write("obsolete first edit");
+    let Some(editor::Reply::Saved(saved)) =
+        second.device_editor_operation(write("original")).unwrap()
+    else {
+        panic!("an explicit same-text Save must publish a new revision");
+    };
+    assert_ne!(saved.revision, Some(revision));
+    let error = first.device_editor_operation(delayed).unwrap_err();
+    assert!(matches!(
+        error,
+        crate::control::ControlError::Remote {
+            code: ProtocolErrorCode::InvalidRequest,
+            message,
+            ..
+        } if message.contains("file changed on the device")
+    ));
+
+    let Some(editor::Reply::Read(current)) = second.device_editor_operation(read()).unwrap() else {
+        panic!("the saved revision must be readable");
+    };
+    assert_eq!(current.revision, saved.revision);
+    assert_eq!(current.text, "original");
+    assert_eq!(
+        std::fs::read_to_string(root.join(&path)).unwrap(),
+        "original"
+    );
+
+    let old_write = second.device_operation(crate::device_service::Operation::Write {
+        root: root.clone(),
+        path: path.clone(),
+        expected: "original".into(),
+        content: "bytes-only write".into(),
+    });
+    assert!(matches!(
+        old_write,
+        Err(crate::control::ControlError::Remote { code: ProtocolErrorCode::InvalidRequest, message, .. })
+            if message.contains("Update the window")
+    ));
+    assert_eq!(
+        std::fs::read_to_string(root.join(path)).unwrap(),
+        "original"
+    );
+    drop((first, second));
+    first_server.join().unwrap();
+    second_server.join().unwrap();
+}
+
+#[test]
 fn named_workspace_read_requires_a_negotiated_capability() {
     use crate::{
         control::ControlClient,

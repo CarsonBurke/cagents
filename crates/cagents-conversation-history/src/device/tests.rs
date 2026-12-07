@@ -411,6 +411,7 @@ fn a_device_reads_a_drafts_permission_mode_from_its_own_configuration() {
     let launch = claude(root.path(), &project, 0, "");
     let ask_mode = |launch: &crate::chat::Launch| match ask(&Request::DraftPermission {
         launch: launch.clone(),
+        remembered: None,
     }) {
         Ok(Reply::DraftPermission(mode)) => mode,
         reply => panic!("unexpected reply {reply:?}"),
@@ -448,4 +449,62 @@ fn a_device_reads_a_drafts_permission_mode_from_its_own_configuration() {
     )
     .unwrap();
     assert_eq!(ask_mode(&launch).as_deref(), Some("yolo"));
+}
+
+#[test]
+fn a_device_checks_the_remembered_mode_in_the_bound_account_home() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let launch = claude(root.path(), &project, 0, "");
+    let ask_preference = || match ask(&Request::DraftPermission {
+        launch: launch.clone(),
+        remembered: Some("bypassPermissions".into()),
+    }) {
+        Ok(Reply::DraftPermissionResolved(resolution)) => resolution,
+        reply => panic!("unexpected reply {reply:?}"),
+    };
+    assert_eq!(
+        ask_preference(),
+        wire::DraftPermissionResolution {
+            mode: Some("bypassPermissions".into()),
+            apply_remembered: true,
+        }
+    );
+    std::fs::write(
+        root.path().join("claude/settings.json"),
+        r#"{"permissions":{"defaultMode":"acceptEdits","disableBypassPermissionsMode":"disable"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        ask_preference(),
+        wire::DraftPermissionResolution {
+            mode: Some("acceptEdits".into()),
+            apply_remembered: false,
+        }
+    );
+
+    let project_settings = project.join(".claude");
+    std::fs::create_dir(&project_settings).unwrap();
+    std::fs::write(
+        project_settings.join("settings.json"),
+        r#"{"permissions":{"defaultMode":"plan"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        ask_preference(),
+        wire::DraftPermissionResolution {
+            mode: None,
+            apply_remembered: false
+        },
+        "a display default must not override the checkout's policy"
+    );
+    assert!(matches!(
+        ask(&Request::DraftPermission { launch: launch.clone(), remembered: None }).unwrap(),
+        Reply::DraftPermission(Some(mode)) if mode == "manual"
+    ));
+    assert!(matches!(
+        ask(&Request::DraftPermission { launch, remembered: Some("plan".into()) }).unwrap(),
+        Reply::DraftPermissionResolved(wire::DraftPermissionResolution { mode: Some(mode), apply_remembered: true }) if mode == "plan"
+    ));
 }

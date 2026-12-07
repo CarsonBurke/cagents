@@ -204,6 +204,11 @@ pub(crate) fn process_owns_lock(
     pid: u32,
     expected: &fs::Metadata,
 ) -> io::Result<bool> {
+    // An inode number can collide across filesystems. Exclude foreign owners
+    // before their private fdinfo can refuse inspection.
+    if fs::metadata(process)?.uid() != expected.uid() {
+        return Ok(false);
+    }
     Ok(fs::read_dir(process.join("fdinfo"))?
         .filter_map(Result::ok)
         .any(|entry| {
@@ -228,18 +233,11 @@ pub(crate) fn holder_pid(proc_root: &Path, expected: &fs::Metadata) -> io::Resul
     // the caller's own validated file remains the authoritative reservation.
     let owners = proven_owners(proc_root, expected, &[], |pid| {
         let process = proc_root.join(pid.to_string());
-        // Inode collisions can belong to another user's filesystem. Exclude
-        // those owners before their private fdinfo can refuse inspection.
         // A process may exit, revoke inspection, or change namespaces
         // between the index read and this proof. It is not a proven owner.
-        Ok(match fs::metadata(&process) {
-            Ok(metadata) if metadata.uid() == expected.uid() => {
-                process_owns_lock(&process, pid, expected)
-                    .unwrap_or(false)
-                    .then_some(pid)
-            }
-            _ => None,
-        })
+        Ok(process_owns_lock(&process, pid, expected)
+            .unwrap_or(false)
+            .then_some(pid))
     });
     Ok(owners.ok().and_then(|owners| owners.into_iter().next()))
 }

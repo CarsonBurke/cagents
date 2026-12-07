@@ -20,9 +20,11 @@ use super::{
 };
 use crate::{
     device_folders::DeviceSession,
-    diff_view::{RenderedDiff, load_repository_diff},
+    diff_view::{RenderedDiff, load_repository_diff_with},
     editor::{FileIoError, FileRead, PdfTone},
-    repository::{CancellationToken, DiffBasis, FileInventoryDigest, ValidatedRefName},
+    repository::{
+        CancellationToken, DiffBasis, FileInventoryDigest, PullRequestGit, ValidatedRefName,
+    },
 };
 
 /// The computer whose files and Git a repository pane reads and changes.
@@ -136,10 +138,12 @@ impl FileHost {
         }
     }
 
-    /// One path's comparison, rendered.
+    /// One path's comparison, rendered, read with `git`: the pane's own,
+    /// which a pull request pane in a device window points at the device.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn diff(
         &self,
+        git: &dyn PullRequestGit,
         worktree: &Path,
         pathspec: &Path,
         basis: &DiffBasis,
@@ -149,7 +153,8 @@ impl FileHost {
         cancellation: &CancellationToken,
     ) -> RenderedDiff {
         match self {
-            Self::Local => load_repository_diff(
+            Self::Local => load_repository_diff_with(
+                git,
                 worktree,
                 pathspec,
                 basis,

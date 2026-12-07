@@ -5,12 +5,13 @@
 //! device's cagents is the cause, and tries again. It never opens a window on
 //! this computer unless asked to.
 
-use super::device_ui::{OpenFailure, diagnose};
-use super::device_update_ui::{Event, Failure, Need, RunStatus, Success, run_update, strip};
+use super::device_ui::{OpenFailure, cli_json, diagnose};
+use super::device_update_ui::{
+    Event, Failure, Need, RunStatus, Success, error_message, run_update, strip,
+};
 use super::*;
 use cosmic::app::cosmic::Cosmic;
 use cosmic::iced::futures::StreamExt;
-use std::os::unix::process::CommandExt;
 
 /// What the window that could not open hands this screen.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -67,6 +68,7 @@ struct Reconnect {
     core: Core,
     request: Request,
     phase: Phase,
+    opening_here: bool,
     /// Why opening this computer's window failed.
     notice: Option<String>,
     /// How often, and when last, the person tried again. A device that
@@ -104,7 +106,7 @@ impl Reconnect {
     /// Opening the window or updating the device, which leaving now would
     /// cut short.
     fn committed(&self) -> bool {
-        matches!(self.phase, Phase::Connecting) || self.updating()
+        self.opening_here || matches!(self.phase, Phase::Connecting) || self.updating()
     }
 
     /// Updating the device, which closing would cut off partway: the update
@@ -144,6 +146,10 @@ impl Reconnect {
     fn busy(&self) -> bool {
         self.committed() || matches!(self.phase, Phase::Checking)
     }
+
+    fn can_close(&self) -> bool {
+        !self.opening_here && !self.updating()
+    }
 }
 
 /// Opens this computer's window in place of the device's, and forgets that
@@ -151,24 +157,25 @@ impl Reconnect {
 fn open_here(device: &str, slot: &str) -> Result<(), String> {
     let origin =
         crate::device::placement::origin(device, slot).map_err(|error| error.to_string())?;
-    let launcher = crate::companion::Product::Cli
-        .beside_current()
-        .map_err(|error| error.to_string())?;
-    // Naming this computer skips the record, so it can go once the window
-    // is on its way.
-    crate::descriptor_limit::companion(launcher)
-        .args(["--device", "local", "ui", "--window"])
-        .arg(origin.as_deref().unwrap_or(crate::instance::PRIMARY_WINDOW))
-        .env_remove(crate::instance::UI_LAUNCH_HANDSHAKE_ENV)
-        .env_remove(crate::instance::UI_LAUNCH_RECOVERY_PROGRESS_ENV)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .process_group(0)
-        .spawn()
-        .map_err(|error| format!("Could not open cagents on this computer: {error}"))?;
+    // Explicit local selection bypasses the saved placement. The CLI waits
+    // for a startup acknowledgment or confirms a running window's activation.
+    let (opened, output) = cli_json(&[
+        "--device",
+        "local",
+        "ui",
+        crate::instance::CALLER_REPORTS_STARTUP_FAILURE_ARGUMENT,
+        "--window",
+        origin.as_deref().unwrap_or(crate::instance::PRIMARY_WINDOW),
+    ])
+    .map_err(|error| format!("Could not open cagents on this computer. {error}"))?;
+    if !opened {
+        return Err(match error_message(&output) {
+            Some(error) => format!("Could not open cagents on this computer. {error}"),
+            None => "Could not open cagents on this computer.".into(),
+        });
+    }
     if let Some(origin) = &origin
-        && let Err(error) = crate::device::placement::record(origin, None)
+        && let Err(error) = crate::device::placement::clear_if_device(origin, device)
     {
         tracing::warn!(%error, "could not forget which device this window showed");
     }
@@ -187,6 +194,7 @@ impl cosmic::Application for Reconnect {
             core,
             request,
             phase: Phase::Checking,
+            opening_here: false,
             notice: None,
             retries: 0,
             last_retry: None,
@@ -232,6 +240,9 @@ impl cosmic::Application for Reconnect {
             ReconnectMessage::Connected(Ok(())) => iced::exit(),
             ReconnectMessage::Connected(Err(reason)) => self.diagnose(reason),
             ReconnectMessage::StartUpdate => {
+                if self.opening_here {
+                    return Task::none();
+                }
                 let Phase::Needs {
                     need,
                     blocked: None,
@@ -284,6 +295,8 @@ impl cosmic::Application for Reconnect {
                 if self.committed() {
                     return Task::none();
                 }
+                self.opening_here = true;
+                self.notice = None;
                 let Request { device, slot, .. } = self.request.clone();
                 cosmic::task::future(async move {
                     let result = tokio::task::spawn_blocking(move || open_here(&device, &slot))
@@ -292,14 +305,22 @@ impl cosmic::Application for Reconnect {
                     ReconnectMessage::OpenedHere(result)
                 })
             }
-            ReconnectMessage::Close if self.updating() => Task::none(),
+            ReconnectMessage::Close if !self.can_close() => Task::none(),
             ReconnectMessage::CopyCommand(command) => {
                 iced::clipboard::write(command).map(cosmic::Action::App)
             }
-            ReconnectMessage::OpenedHere(Ok(())) | ReconnectMessage::Close => iced::exit(),
-            ReconnectMessage::OpenedHere(Err(error)) => {
-                self.notice = Some(error);
-                Task::none()
+            ReconnectMessage::Close => iced::exit(),
+            ReconnectMessage::OpenedHere(result) => {
+                if !std::mem::take(&mut self.opening_here) {
+                    return Task::none();
+                }
+                match result {
+                    Ok(()) => iced::exit(),
+                    Err(error) => {
+                        self.notice = Some(error);
+                        Task::none()
+                    }
+                }
             }
         }
     }
@@ -376,7 +397,7 @@ impl cosmic::Application for Reconnect {
                     need,
                     blocked.as_deref(),
                     status.as_ref(),
-                    Some(ReconnectMessage::StartUpdate),
+                    (!self.opening_here).then_some(ReconnectMessage::StartUpdate),
                     None,
                 ));
             }
@@ -397,11 +418,14 @@ impl cosmic::Application for Reconnect {
         if let Some(notice) = &self.notice {
             rows.push(design::caption(notice.clone()).into());
         }
+        if self.opening_here {
+            rows.push(design::caption("Opening on this computer…").into());
+        }
         let mut actions: Vec<Element<'_, ReconnectMessage>> = Vec::new();
         if retry {
             actions.push(
                 crate::ui_controls::button::primary("Try again")
-                    .on_press(ReconnectMessage::Retry)
+                    .on_press_maybe((!self.busy()).then_some(ReconnectMessage::Retry))
                     .into(),
             );
         }
@@ -413,7 +437,7 @@ impl cosmic::Application for Reconnect {
         );
         actions.push(
             crate::ui_controls::button::secondary("Close")
-                .on_press_maybe((!self.updating()).then_some(ReconnectMessage::Close))
+                .on_press_maybe(self.can_close().then_some(ReconnectMessage::Close))
                 .into(),
         );
         rows.push(iced::widget::Space::new().height(Length::Fill).into());
@@ -493,6 +517,7 @@ mod tests {
                 reason: "could not connect".into(),
             },
             phase,
+            opening_here: false,
             notice: None,
             retries: 0,
             last_retry: None,
@@ -539,6 +564,38 @@ mod tests {
                 .tried_again()
                 .is_some_and(|tried| tried.starts_with("Tried again 2 times"))
         );
+    }
+
+    #[test]
+    fn a_local_fallback_keeps_the_recovery_screen_until_its_launcher_answers() {
+        let mut screen = screen(Phase::Checking);
+        drop(screen.update(ReconnectMessage::OpenHere));
+        assert!(screen.opening_here);
+        assert!(screen.committed());
+        // The separate diagnosis is allowed to finish while local startup is pending.
+        drop(
+            screen.update(ReconnectMessage::Diagnosed(OpenFailure::Needs {
+                need: Need::Update(Some(1)),
+                blocked: None,
+            })),
+        );
+        drop(screen.update(ReconnectMessage::Retry));
+        drop(screen.update(ReconnectMessage::StartUpdate));
+        assert_eq!(screen.retries, 0);
+        assert!(matches!(screen.phase, Phase::Needs { status: None, .. }));
+        assert!(!screen.can_close());
+
+        drop(screen.update(ReconnectMessage::OpenedHere(Err(
+            "Local launch refused".into(),
+        ))));
+        assert_eq!(screen.notice.as_deref(), Some("Local launch refused"));
+        assert!(screen.can_close());
+        assert!(!screen.busy());
+        drop(screen.update(ReconnectMessage::OpenHere));
+        assert!(screen.opening_here);
+        assert!(screen.notice.is_none());
+        drop(screen.update(ReconnectMessage::OpenedHere(Ok(()))));
+        assert!(!screen.opening_here);
     }
 
     #[test]

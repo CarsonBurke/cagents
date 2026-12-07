@@ -66,6 +66,9 @@ class FakeConnection {
     /** Simulates a socket write that can only be interrupted by closing the transport. */
     var stallPingWrite = false
 
+    /** A read the app's own close interrupts throws, as SSH's does, rather than ending the stream. */
+    var closingFailsReads = false
+
     /** When part of a line last moved, as the transport would see it; set by [trickle]. */
     private var activity: TimeMark? = null
 
@@ -73,6 +76,7 @@ class FakeConnection {
         override val lastActivity: TimeMark? get() = activity
 
         override suspend fun readLine(): String? = toClient.receiveCatching().getOrNull()
+            ?: if (closingFailsReads && closed.isCompleted) throw ConnectFailure.Network("Socket closed") else null
         override suspend fun writeLine(line: String) {
             writing.withLock {
                 toServer.send(line)

@@ -1245,11 +1245,35 @@ pub fn load_repository_diff(
     font: cosmic::iced::Font,
     cancellation: &CancellationToken,
 ) -> RenderedDiff {
+    load_repository_diff_with(
+        &RepositoryService::system("git"),
+        worktree,
+        relative_path,
+        basis,
+        previous_path,
+        theme,
+        font,
+        cancellation,
+    )
+}
+
+/// [`load_repository_diff`] read by `git`, such as a device's.
+#[allow(clippy::too_many_arguments)]
+pub fn load_repository_diff_with(
+    git: &dyn crate::repository::PullRequestGit,
+    worktree: &Path,
+    relative_path: &Path,
+    basis: &DiffBasis,
+    previous_path: Option<&Path>,
+    theme: crate::settings::EditorSyntaxTheme,
+    font: cosmic::iced::Font,
+    cancellation: &CancellationToken,
+) -> RenderedDiff {
     let request = match diff_request(worktree, relative_path, basis, previous_path) {
         Ok(request) => request,
         Err(error) => return RenderedDiff::Error(error),
     };
-    match RepositoryService::system("git").diff(&request, cancellation) {
+    match git.diff(&request, cancellation) {
         Ok(content) => {
             RenderedDiff::from_content(content, relative_path, theme, font, cancellation)
         }

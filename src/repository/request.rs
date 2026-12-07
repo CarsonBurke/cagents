@@ -92,6 +92,12 @@ pub enum RepositoryRequest {
     /// An editor pane's buffer saved over the file it was read from.
     /// Appended.
     WriteFile(editor_file::FileWriteRequest),
+    /// One read or change of a pull request's review, answered by the
+    /// device's own gh and Git in `worktree`: see [`ReviewOperation`].
+    Review {
+        worktree: PathBuf,
+        operation: ReviewOperation,
+    },
 }
 
 /// How a device's daemon begins its refusal of a request it can't read,
@@ -129,6 +135,8 @@ pub enum RepositoryReply {
     FileInventory(FileInventoryRead),
     File(editor_file::FileReadReply),
     FileWritten(editor_file::FileWriteOutcome),
+    /// What a review's read or change returned, or why it didn't.
+    Review(Result<ReviewAnswer, ReviewFailure>),
 }
 
 /// The answer to [`RepositoryRequest::GitHub`].
@@ -152,7 +160,8 @@ impl RepositoryRequest {
             | Self::Skip { worktree, .. }
             | Self::GitHub { worktree, .. }
             | Self::CreatePullRequest { worktree, .. }
-            | Self::FileInventory { worktree, .. } => worktree,
+            | Self::FileInventory { worktree, .. }
+            | Self::Review { worktree, .. } => worktree,
             Self::ReadFile(request) => &request.worktree,
             Self::WriteFile(request) => &request.worktree,
             Self::History(request) => &request.worktree,
@@ -168,6 +177,9 @@ impl RepositoryRequest {
 
     /// Whether answering it may change the index, the worktree or a ref.
     pub fn mutates(&self) -> bool {
+        if let Self::Review { operation, .. } = self {
+            return operation.mutates();
+        }
         !matches!(
             self,
             Self::Snapshot { .. }
@@ -199,7 +211,9 @@ impl RepositoryRequest {
             Self::WriteFile(request) => &mut request.worktree,
             Self::Abort { worktree, .. }
             | Self::Continue { worktree, .. }
-            | Self::Skip { worktree, .. } => worktree,
+            | Self::Skip { worktree, .. }
+            // Its Git and gh run in the checkout the lock is taken for.
+            | Self::Review { worktree, .. } => worktree,
             Self::Discard(_)
             | Self::Snapshot { .. }
             | Self::MentionFiles { .. }
@@ -260,6 +274,13 @@ impl RepositoryReply {
             Self::BrowsingSnapshot { read, ignored } => Ok((read, ignored)),
             Self::Snapshot(read) => Ok((read, WorkingFiles::default())),
             _ => Err(unexpected("a snapshot")),
+        }
+    }
+
+    pub fn into_review(self) -> Result<Result<ReviewAnswer, ReviewFailure>, String> {
+        match self {
+            Self::Review(result) => Ok(result),
+            _ => Err(unexpected("a review's answer")),
         }
     }
 
