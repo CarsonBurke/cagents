@@ -382,7 +382,17 @@ impl State {
     }
 
     pub(super) fn failure_message(&self, checkout: &Path) -> Option<&'static str> {
-        self.finished(checkout)?.failure.map(Failure::message)
+        let finished = self.finished(checkout)?;
+        let failure = finished.failure?;
+        if finished.listing.is_some()
+            || self
+                .pending
+                .iter()
+                .any(|pending| pending.request.0.as_path() == checkout)
+        {
+            return None;
+        }
+        Some(failure.message())
     }
 
     fn listing(&self, checkout: &Path) -> Option<&Listing> {
@@ -558,6 +568,7 @@ mod tests {
             .begin(checkout, completed, true)
             .expect("a new mention retries immediately");
         assert!(state.begin(checkout, completed, true).is_none());
+        assert_eq!(state.failure_message(checkout), None);
         let result = request.read(None).await;
         assert!(matches!(&result, Ok(ReadResult::Listed(paths, None)) if paths.is_empty()));
         state.finish(checkout, request, result, completed);
@@ -1018,6 +1029,39 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_refresh_does_not_show_an_error_for_an_unmatched_mention_with_a_listing() {
+        use chat_ui::tests::{chat_runtime_mut, draft_chat_in, visible_text};
+
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let directory = tempfile::tempdir().unwrap();
+        let checkout = directory.path();
+        let card = draft_chat_in(&mut app, Provider::Claude, checkout);
+        let runtime = chat_runtime_mut(&mut app, card);
+        runtime.set_visible(true).unwrap();
+        let target = runtime.target;
+        for character in "@unmatched".chars() {
+            drop(app.handle_chat_ui(type_character(target, character)));
+        }
+        let runtime = chat_runtime_mut(&mut app, card);
+        let first = runtime.file_suggestions.pending[0].request.clone();
+        drop(app.handle_chat_ui(Action::Files(target, first, Ok(listed(["file.txt"])))));
+
+        let runtime = chat_runtime_mut(&mut app, card);
+        let refresh = runtime
+            .file_suggestions
+            .begin(checkout, Instant::now() + MAX_AGE, false)
+            .unwrap();
+        drop(app.handle_chat_ui(Action::Files(target, refresh, listing_failed())));
+        let runtime = chat_runtime_mut(&mut app, card);
+        assert!(rows(&runtime.file_suggestions, checkout, "unmatched").is_empty());
+        assert_eq!(
+            rows(&runtime.file_suggestions, checkout, "file"),
+            ["file.txt"]
+        );
+        assert!(!visible_text(&app, card).contains(&Failure::ListingFailed.message().to_owned()));
+    }
+
+    #[test]
     fn a_new_composer_mention_recovers_after_git_init() {
         use chat_ui::test_support::coded_key;
         use chat_ui::tests::{
@@ -1030,18 +1074,42 @@ mod tests {
             .build()
             .unwrap();
         let directory = tempfile::tempdir().unwrap();
-        let checkout = directory.path();
+        let parent = directory.path().canonicalize().unwrap();
+        git(&parent, &["init", "--template="]);
+        let checkout = &parent.join("plain");
+        std::fs::create_dir(checkout).unwrap();
         std::fs::write(checkout.join("file.txt"), "untracked").unwrap();
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let card = draft_chat_in(&mut app, Provider::Claude, checkout);
         let runtime = chat_runtime_mut(&mut app, card);
         runtime.set_visible(true).unwrap();
         let target = runtime.target;
-        let first = executor
-            .block_on(async { file_reply(app.handle_chat_ui(type_character(target, '@'))).await });
-        drop(app.handle_chat_ui(first));
+        drop(app.handle_chat_ui(type_character(target, '@')));
+        let request = chat_runtime_mut(&mut app, card).file_suggestions.pending[0]
+            .request
+            .clone();
+        let mut command = request.command();
+        command.env("GIT_CEILING_DIRECTORIES", &parent);
+        let result = executor.block_on(Request::read_with(&mut command, None));
+        assert!(matches!(&result, Err(error) if error.reason == Failure::NotRepository));
+        drop(app.handle_chat_ui(Action::Files(target, request, result)));
         let reason = "File suggestions need a Git repository".to_owned();
         assert!(visible_text(&app, card).contains(&reason));
+
+        let renderer = crate::app::tests::headless_renderer();
+        for (key, code) in [
+            (Named::Tab, Code::Tab),
+            (Named::Enter, Code::Enter),
+            (Named::ArrowUp, Code::ArrowUp),
+            (Named::ArrowDown, Code::ArrowDown),
+        ] {
+            let messages =
+                composer_key_messages(&app, card, 900.0, coded_key(key, code), &renderer);
+            assert!(!messages.iter().any(|message| matches!(
+                message,
+                Message::ChatUi(Action::Complete(..) | Action::CompletionMove(..))
+            )));
+        }
 
         drop(app.handle_chat_ui(type_character(target, 'f')));
         assert!(
@@ -1065,8 +1133,14 @@ mod tests {
 
         git(checkout, &["init"]);
         drop(app.handle_chat_ui(type_character(target, ' ')));
-        let recovered = executor
-            .block_on(async { file_reply(app.handle_chat_ui(type_character(target, '@'))).await });
+        let retry = app.handle_chat_ui(type_character(target, '@'));
+        assert!(
+            chat_runtime_mut(&mut app, card)
+                .file_suggestions
+                .is_reading()
+        );
+        assert!(!visible_text(&app, card).contains(&reason));
+        let recovered = executor.block_on(file_reply(retry));
         drop(app.handle_chat_ui(recovered));
         let text = visible_text(&app, card);
         assert!(text.contains(&"file.txt".to_owned()));
