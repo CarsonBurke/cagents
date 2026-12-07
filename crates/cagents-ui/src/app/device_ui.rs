@@ -258,6 +258,9 @@ pub enum Action {
     DiscardChanges,
     /// Opens the open file's saved copy with this computer's app.
     OpenInSystemApp,
+    /// Opens a file of the listed folder, by its name there, with this
+    /// computer's app, whether or not Files can show it.
+    OpenListedInSystemApp(PathBuf),
     Path(String),
     Browse,
     Visit(PathBuf),
@@ -435,6 +438,10 @@ pub(super) struct State {
     directory: PathBuf,
     entries: Vec<crate::device_service::Entry>,
     file: Option<PathBuf>,
+    /// A file of the listed folder that Read refused to show as text, shown
+    /// in the open file's place with a way to open it in this computer's
+    /// app. Never set with `file`.
+    refused: Option<RefusedFile>,
     original: String,
     file_revision: Option<FileRevision>,
     unconfirmed_save: Option<UnconfirmedFileSave>,
@@ -774,6 +781,7 @@ impl Default for State {
             directory: PathBuf::new(),
             entries: Vec::new(),
             file: None,
+            refused: None,
             original: String::new(),
             file_revision: None,
             unconfirmed_save: None,
@@ -820,6 +828,24 @@ impl Default for State {
         }
     }
 }
+/// A listed file's menu entry, which opens it in this computer's app.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ListedFileMenu<'a>(&'a str);
+
+impl widget::menu::Action for ListedFileMenu<'_> {
+    type Message = Message;
+
+    fn message(&self) -> Message {
+        Message::Device(Action::OpenListedInSystemApp(self.0.into()))
+    }
+}
+
+/// A file Files can't show: its name in the listed folder, and why.
+pub(super) struct RefusedFile {
+    name: PathBuf,
+    refusal: crate::device_service::ReadRefusal,
+}
+
 /// An open Markdown file as the repository pane's preview renders it: its
 /// items, parsed once from the text it shows, and their highlighted fences.
 pub(super) struct Preview {
@@ -2166,6 +2192,7 @@ impl Cagents {
                 self.device_ui.panel = Panel::Files;
                 self.device_ui.unconfirmed_save = None;
                 self.device_ui.file = None;
+                self.device_ui.refused = None;
                 self.device_ui.entries.clear();
                 // Start at home with no previously loaded folder.
                 self.device_ui.directory.clear();
@@ -2262,8 +2289,50 @@ impl Cagents {
                     )
                 };
                 let dialog = super::file_ui::DialogOpen {
-                    saved: blake3::hash(self.device_ui.original.as_bytes()),
+                    saved: Some(blake3::hash(self.device_ui.original.as_bytes())),
                     opened,
+                };
+                return self.copy_device_file_to_system(path, Some(dialog));
+            }
+            Action::OpenListedInSystemApp(name) => {
+                if !self.device_ui.open || self.modal_over_form_dialogs() {
+                    return Task::none();
+                }
+                // The open file opens as saved, saying so when it has
+                // unsaved edits.
+                if self.device_ui.file.as_ref() == Some(&name) {
+                    return self.update_device(Action::OpenInSystemApp);
+                }
+                // A file the listing shows, or the one shown as refused. A
+                // linked file stays unopened, as it stays unread: the device
+                // reads files only beneath the folder shown.
+                let listed = self.device_ui.entries.iter().any(|entry| {
+                    !entry.directory && !entry.symlink && Path::new(&entry.name) == name
+                });
+                let refused = self
+                    .device_ui
+                    .refused
+                    .as_ref()
+                    .is_some_and(|refused| refused.name == name);
+                if !listed && !refused {
+                    return Task::none();
+                }
+                let path = self.device_ui.directory.join(&name);
+                if self.refuse_in_deleting_worktree(&path) {
+                    return Task::none();
+                }
+                let name = name.file_name().map_or_else(
+                    || name.display().to_string(),
+                    |name| name.to_string_lossy().into_owned(),
+                );
+                let device =
+                    crate::device::selected().map_or("the device", |device| device.name.as_str());
+                let dialog = super::file_ui::DialogOpen {
+                    saved: None,
+                    opened: format!(
+                        "Opened a read-only copy of {name}: edits in this computer's app don't \
+                         go back to {device}."
+                    ),
                 };
                 return self.copy_device_file_to_system(path, Some(dialog));
             }
@@ -2590,6 +2659,32 @@ impl Cagents {
                     }
                     return task;
                 }
+                // A file Read can't show as text takes the open file's place,
+                // offering this computer's app, which can.
+                if let (Some(Operation::Read { root, path }), Err(error)) = (&pending, &result)
+                    && let Some(refusal) = crate::device_service::ReadRefusal::recognize(error)
+                {
+                    self.device_ui.linked_file = None;
+                    self.device_ui.linked_fragment = None;
+                    self.device_ui.directory = root.clone();
+                    if self.device_ui.pathspec_auto {
+                        self.device_ui.pathspec = path.display().to_string();
+                    }
+                    // Read replaces only a clean editor, so nothing unsaved
+                    // is lost.
+                    self.device_ui.unconfirmed_save = None;
+                    self.device_ui.file = None;
+                    self.device_ui.file_revision = None;
+                    self.device_ui.preview = None;
+                    self.device_ui.original.clear();
+                    self.device_ui.content = text_editor::Content::new();
+                    self.device_ui.refused = Some(RefusedFile {
+                        name: path.clone(),
+                        refusal,
+                    });
+                    self.device_ui.panel = Panel::Files;
+                    return Task::none();
+                }
                 match result {
                     Err(error) => {
                         self.device_ui.linked_file = None;
@@ -2629,6 +2724,7 @@ impl Cagents {
                         self.device_ui.entries = entries;
                         self.device_ui.unconfirmed_save = None;
                         self.device_ui.file = None;
+                        self.device_ui.refused = None;
                         self.device_ui.preview = None;
                         self.device_ui.output.clear();
                         self.device_ui.worktree_output.clear();
@@ -2656,6 +2752,7 @@ impl Cagents {
                             }
                             self.device_ui.file = Some(path);
                         }
+                        self.device_ui.refused = None;
                         self.device_ui.unconfirmed_save = None;
                         self.device_ui.file_revision = file_revision;
                         self.device_ui.content = text_editor::Content::with_text(&text);
@@ -2885,6 +2982,7 @@ impl Cagents {
         self.device_ui.unconfirmed_save = None;
         self.device_ui.file = None;
         self.device_ui.file_revision = None;
+        self.device_ui.refused = None;
         self.device_ui.entries.clear();
         self.device_ui.output.clear();
         self.device_ui.worktree_output.clear();
@@ -3796,7 +3894,8 @@ impl Cagents {
                 let selected = state
                     .file
                     .as_ref()
-                    .is_some_and(|file| file == &PathBuf::from(&entry.name));
+                    .or(state.refused.as_ref().map(|refused| &refused.name))
+                    .is_some_and(|file| file == Path::new(&entry.name));
                 let row = widget::button::custom(
                     widget::row::with_children(vec![
                         glyph,
@@ -3828,8 +3927,26 @@ impl Cagents {
                             entry.name
                         ),
                     )
-                } else {
+                } else if entry.directory {
                     crate::interaction::tooltip(row, entry.name.as_str())
+                } else {
+                    // Any file, text or not, opens in this computer's app
+                    // from its menu, without loading it here first.
+                    let name = entry.name.as_str();
+                    let busy = state.busy;
+                    crate::interaction::context_menu_lazy(
+                        crate::interaction::tooltip(row, name),
+                        move || {
+                            let label = "Open in this computer's app";
+                            let action = ListedFileMenu(name);
+                            let item = if busy {
+                                widget::menu::Item::ButtonDisabled(label, None, action)
+                            } else {
+                                widget::menu::Item::Button(label, None, action)
+                            };
+                            widget::menu::items(&std::collections::HashMap::new(), vec![item])
+                        },
+                    )
                 }
             })
             .collect();
@@ -3868,6 +3985,9 @@ impl Cagents {
     fn device_file_viewer(&self) -> Element<'_, Message> {
         let state = &self.device_ui;
         let action = |action| Message::Device(action);
+        if let Some(refused) = &state.refused {
+            return self.device_refused_file(refused);
+        }
         let Some(file) = &state.file else {
             return widget::container(
                 widget::column::with_children(vec![
@@ -4009,6 +4129,50 @@ impl Cagents {
         .spacing(space::S)
         .width(Length::Fill)
         .height(Length::Fill)
+        .into()
+    }
+
+    /// A file Files can't show, in the open file's place: what it is, why it
+    /// isn't shown, and this computer's app to open it in.
+    fn device_refused_file<'a>(&'a self, refused: &'a RefusedFile) -> Element<'a, Message> {
+        use crate::device_service::ReadRefusal;
+        let busy = self.device_ui.busy;
+        let reason = match refused.refusal {
+            ReadRefusal::Binary => "This file isn't text, so Files can't show it.".to_owned(),
+            ReadRefusal::NotUtf8 => {
+                "This file isn't UTF-8 text, so Files can't show it.".to_owned()
+            }
+            ReadRefusal::TooLarge => format!(
+                "This file is larger than {} KiB, the most Files can show and edit.",
+                crate::device_service::MAX_TEXT_BYTES / 1024
+            ),
+        };
+        let open = crate::ui_controls::button::primary("Open in this computer's app")
+            .on_press_maybe(
+                (!busy)
+                    .then(|| Message::Device(Action::OpenListedInSystemApp(refused.name.clone()))),
+            );
+        let open: Element<'_, Message> = if busy {
+            crate::interaction::disabled_tooltip(open, "Waiting for the device")
+        } else {
+            open.into()
+        };
+        let name = refused.name.display().to_string();
+        widget::container(
+            widget::column::with_children(vec![
+                crate::file_icon::icon(&refused.name).size(32).into(),
+                crate::ui_controls::FadeText::heading(name.clone())
+                    .edge(crate::ui_controls::FadeEdge::for_file(&name))
+                    .into(),
+                design::caption(reason).into(),
+                widget::container(open).padding([space::S, 0.0]).into(),
+                design::caption("It opens as a read-only copy.").into(),
+            ])
+            .spacing(space::S)
+            .align_x(Alignment::Center)
+            .max_width(420),
+        )
+        .center(Length::Fill)
         .into()
     }
 
@@ -7948,7 +8112,7 @@ mod tests {
         let (&id, _) = app
             .device_file_opens
             .iter()
-            .find(|(_, open)| open.dialog.as_ref().unwrap().saved == saved)
+            .find(|(_, open)| open.dialog.as_ref().unwrap().saved == Some(saved))
             .unwrap();
         drop(app.update(Message::DeviceFileFetched(id, Ok("/cache/first".into()))));
         assert_eq!(
@@ -7993,6 +8157,202 @@ mod tests {
         app.device_ui.open = false;
         drop(app.update_device(Action::OpenInSystemApp));
         assert!(opening(&app).is_empty(), "only the open dialog asks");
+    }
+
+    /// A dialog on `/remote/project` listing a PDF, a text file, a linked
+    /// file and a folder.
+    fn listed_files() -> Cagents {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        app.device_ui.open = true;
+        app.device_ui.directory = "/remote/project".into();
+        app.device_ui.path = "/remote/project".into();
+        let entry = |name: &str, directory, symlink| crate::device_service::Entry {
+            name: name.into(),
+            directory,
+            symlink,
+        };
+        app.device_ui.entries = vec![
+            entry("docs", true, false),
+            entry("linked.pdf", false, true),
+            entry("notes.txt", false, false),
+            entry("report.pdf", false, false),
+        ];
+        app
+    }
+
+    /// What the dialog is copying here, by device path, and whether each
+    /// copy started from loaded text.
+    fn dialog_opens(app: &Cagents) -> Vec<(PathBuf, Option<blake3::Hash>)> {
+        app.device_file_opens
+            .values()
+            .map(|open| (open.path.clone(), open.dialog.as_ref().unwrap().saved))
+            .collect()
+    }
+
+    /// A file Read refuses as binary, not UTF-8 or too large takes the open
+    /// file's place, saying why and offering this computer's app, which
+    /// copies the device's file at its absolute path. Any other failure
+    /// stays a failure.
+    #[test]
+    fn a_file_files_cannot_show_offers_this_computers_app() {
+        use crate::device_service::ReadRefusal;
+        for refusal in [
+            ReadRefusal::Binary,
+            ReadRefusal::NotUtf8,
+            ReadRefusal::TooLarge,
+        ] {
+            let mut app = listed_files();
+            drop(app.update_device(Action::Read("notes.txt".into())));
+            drop(app.update_device(Action::EditorLoaded {
+                generation: app.device_ui.generation,
+                result: Ok(editor::Reply::Read(editor::Loaded {
+                    text: "notes".into(),
+                    revision: Some(editor_revision(1)),
+                })),
+            }));
+            drop(app.update_device(Action::Read("report.pdf".into())));
+            // An editor read reports the daemon's refusal as its message
+            // alone, from the editor operation or an older daemon's Read.
+            drop(app.update_device(Action::EditorLoaded {
+                generation: app.device_ui.generation,
+                result: Err(refusal.message().into()),
+            }));
+            let refused = app.device_ui.refused.as_ref().expect("shown as refused");
+            assert_eq!(refused.name, Path::new("report.pdf"));
+            assert_eq!(refused.refusal, refusal);
+            assert!(
+                app.device_ui.file.is_none(),
+                "nothing is left to edit or save"
+            );
+            assert!(app.device_ui.file_revision.is_none());
+            assert!(!app.device_ui.dirty());
+            assert_eq!(app.device_ui.content.text(), "");
+            assert!(app.device_ui.notice.is_none(), "the placeholder says why");
+
+            drop(app.update_device(Action::OpenListedInSystemApp("report.pdf".into())));
+            assert_eq!(
+                dialog_opens(&app),
+                [(PathBuf::from("/remote/project/report.pdf"), None)]
+            );
+            assert_eq!(
+                app.device_ui.notice.as_deref(),
+                Some("Opening report.pdf from the device…")
+            );
+            let id = *app.device_file_opens.keys().next().unwrap();
+            drop(app.update(Message::DeviceFileFetched(
+                id,
+                Ok("/cache/report.pdf".into()),
+            )));
+            assert_eq!(
+                app.device_ui.notice.as_deref(),
+                Some(
+                    "Opened a read-only copy of report.pdf: edits in this computer's app \
+                     don't go back to the device."
+                )
+            );
+
+            // A text file read next replaces it.
+            drop(app.update_device(Action::Read("notes.txt".into())));
+            drop(app.update_device(Action::EditorLoaded {
+                generation: app.device_ui.generation,
+                result: Ok(editor::Reply::Read(editor::Loaded {
+                    text: "notes".into(),
+                    revision: Some(editor_revision(1)),
+                })),
+            }));
+            assert!(app.device_ui.refused.is_none());
+            assert_eq!(app.device_ui.file.as_deref(), Some(Path::new("notes.txt")));
+        }
+
+        let mut app = listed_files();
+        drop(app.update_device(Action::Read("report.pdf".into())));
+        drop(app.update_device(Action::EditorLoaded {
+            generation: app.device_ui.generation,
+            result: Err("No such file or directory (os error 2)".into()),
+        }));
+        assert!(app.device_ui.refused.is_none());
+        assert_eq!(
+            app.device_ui.notice.as_deref(),
+            Some("No such file or directory (os error 2)")
+        );
+    }
+
+    /// A listed file's menu opens it in this computer's app without reading
+    /// it first; the open file opens as saved, as the header's button does.
+    /// Folders, linked files and names the listing doesn't show open nothing.
+    #[test]
+    fn a_listed_files_menu_opens_it_in_this_computers_app() {
+        let mut app = listed_files();
+        for name in ["docs", "linked.pdf", "elsewhere.pdf"] {
+            drop(app.update_device(Action::OpenListedInSystemApp(name.into())));
+        }
+        assert!(app.device_file_opens.is_empty());
+        drop(app.update_device(Action::OpenListedInSystemApp("report.pdf".into())));
+        assert_eq!(
+            dialog_opens(&app),
+            [(PathBuf::from("/remote/project/report.pdf"), None)]
+        );
+        assert!(app.status.is_none(), "the dialog says it, not the window");
+
+        let mut app = loaded_file();
+        drop(app.update_device(Action::OpenListedInSystemApp("first".into())));
+        assert_eq!(
+            dialog_opens(&app),
+            [(
+                PathBuf::from("/remote/project/first"),
+                Some(blake3::hash(b"original"))
+            )]
+        );
+
+        let mut app = listed_files();
+        app.device_ui.busy = true;
+        drop(app.update_device(Action::OpenListedInSystemApp("report.pdf".into())));
+        assert!(app.device_file_opens.is_empty(), "nothing opens while busy");
+        let mut app = listed_files();
+        app.device_ui.open = false;
+        drop(app.update_device(Action::OpenListedInSystemApp("report.pdf".into())));
+        assert!(
+            app.device_file_opens.is_empty(),
+            "only the open dialog asks"
+        );
+    }
+
+    /// A copy whose progress went to the window while the dialog was closed
+    /// leaves no progress notice behind when it fails after the dialog
+    /// reopened; the failure goes to the dialog.
+    #[test]
+    fn a_failed_copy_withdraws_its_progress_from_the_window() {
+        let mut app = listed_files();
+        drop(app.update_device(Action::OpenListedInSystemApp("report.pdf".into())));
+        let id = *app.device_file_opens.keys().next().unwrap();
+        drop(app.update_device(Action::Close));
+        let part = crate::device_service::file_download::PART_BYTES as u64;
+        drop(app.update(Message::DeviceFileProgress(id, 2 * part, 4 * part)));
+        let key = NoticeKey::DeviceFileOpen(id);
+        assert!(
+            app.notices.has(key.clone())
+                || app
+                    .status
+                    .as_ref()
+                    .is_some_and(|notice| notice.key == Some(key.clone())),
+            "the closed dialog's copy reports to the window"
+        );
+        app.device_ui.open = true;
+        drop(app.update(Message::DeviceFileFetched(
+            id,
+            Err("report.pdf isn't on the device any more.".into()),
+        )));
+        assert!(!app.notices.has(key.clone()));
+        assert!(
+            !app.status
+                .as_ref()
+                .is_some_and(|notice| notice.key == Some(key.clone())),
+            "no progress is left standing in the window"
+        );
+        assert_eq!(
+            app.device_ui.notice.as_deref(),
+            Some("report.pdf isn't on the device any more.")
+        );
     }
 
     fn fail_device_save(app: &mut Cagents, message: &str, outcome_unknown: bool) {

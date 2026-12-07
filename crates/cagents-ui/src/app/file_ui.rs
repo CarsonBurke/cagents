@@ -52,8 +52,9 @@ pub(super) struct DeviceFileOpen {
 /// over it.
 pub(super) struct DialogOpen {
     /// The digest of the text the dialog last read or saved, so a press after
-    /// a save copies the saved file again rather than joining an older copy.
-    pub(super) saved: blake3::Hash,
+    /// a save copies the saved file again rather than joining an older copy;
+    /// none for a file the dialog hasn't loaded, such as one it can't show.
+    pub(super) saved: Option<blake3::Hash>,
     /// What the dialog says once the copy has opened.
     pub(super) opened: String,
 }
@@ -346,6 +347,9 @@ impl Cagents {
                 self.hand_to_system(&copy, in_dialog)
             }
             Err(error) => {
+                // A progress notice posted to the window, while the dialog
+                // was closed, gives way to the failure wherever it goes.
+                self.resolve_notice(NoticeKey::DeviceFileOpen(id));
                 self.report_file_open(
                     in_dialog,
                     TransientNotice::error(error).with_key(NoticeKey::DeviceFileOpen(id)),
