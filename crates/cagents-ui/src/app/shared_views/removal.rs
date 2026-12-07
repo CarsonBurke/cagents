@@ -433,8 +433,9 @@ impl Cagents {
                 self.shared_views.seed_failures.get(&close.scope).cloned()
             };
             if let Some(error) = refusal {
+                let retry = matches!(&close.scope, Scope::Worktree { .. }).then(|| close.clone());
                 self.settle_detached_close(&close.scope, operation);
-                self.report_refused_close(&close.scope, operation, *card, &error);
+                self.report_refused_close(&close.scope, operation, *card, retry, &error);
                 return false;
             }
             if !self.shared_views.initialized.contains(&close.scope) {
@@ -451,6 +452,157 @@ impl Cagents {
             false
         });
         self.shared_views.detached_closes = closes;
+    }
+
+    pub(in crate::app) fn capture_worktree_close_retry(
+        &self,
+        scope: &Scope,
+        operation: uuid::Uuid,
+        change: &Change,
+    ) -> Option<PendingPaneClose> {
+        if !matches!(scope, Scope::Worktree { .. }) {
+            return None;
+        }
+        match change {
+            Change::RemoveSource { registry, .. } => Some(PendingPaneClose {
+                registry: *registry,
+                scope: scope.clone(),
+                revision: 0,
+                operation: operation.into(),
+                change: change.clone(),
+                placement: None,
+            }),
+            Change::Remove { id } => self
+                .durable
+                .pending_pane_closes
+                .get(id)
+                .or_else(|| self.shared_views.worktree_close_retries.get(id))
+                .filter(|close| {
+                    close.operation.as_uuid() == operation
+                        && &close.scope == scope
+                        && &close.change == change
+                })
+                .cloned(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn worktree_close_retry_revision(&self, close: &PendingPaneClose) -> Option<u64> {
+        let card = close.change.pane_id();
+        if close.registry != self.workspace_model.identity
+            || !self.closed_here(card)
+            || self.shared_views.closed.contains(&card)
+        {
+            return None;
+        }
+        let mut owners = self.workspace_model.views.iter().filter_map(|view| {
+            view.panes
+                .iter()
+                .find(|pane| pane.id == card)
+                .map(|pane| (view, pane))
+        });
+        let (view, pane) = owners.next()?;
+        if view.scope != close.scope || view.retired.contains(&card) || owners.next().is_some() {
+            return None;
+        }
+        let current = if let Some(placement) = close.placement.as_deref() {
+            views::same_removal_source(placement, pane)
+        } else {
+            views::removal_source_holds(
+                &self.workspace_model,
+                &close.scope,
+                &close.change,
+                Some((&view.scope, pane)),
+            )
+        };
+        current.then_some(view.revision)
+    }
+
+    pub(super) fn report_worktree_close_retry(
+        &mut self,
+        card: CardId,
+        close: PendingPaneClose,
+        title: Option<&str>,
+        error: &str,
+    ) {
+        let subject = title.map_or_else(|| "This pane".to_owned(), |title| format!("“{title}”"));
+        self.shared_views.worktree_close_retries.insert(card, close);
+        self.notices.record(
+            TransientNotice::warning(format!(
+                "{subject} closed here, but the workspace couldn't close it in other windows."
+            ))
+            .with_key(NoticeKey::SharedWorktreeClose(card))
+            .with_details(error)
+            .answering_request(),
+        );
+    }
+
+    pub(in crate::app) fn retry_worktree_close(&mut self, notice: u64) -> Task<Message> {
+        let Some((card, mut close)) = self.notices.recent().find_map(|entry| {
+            if entry.id != notice {
+                return None;
+            }
+            let card = entry.worktree_close_retry()?;
+            self.shared_views
+                .worktree_close_retries
+                .get(&card)
+                .cloned()
+                .map(|close| (card, close))
+        }) else {
+            return Task::none();
+        };
+        let Some(revision) = self.worktree_close_retry_revision(&close) else {
+            self.notices.dismiss(notice);
+            self.shared_views.worktree_close_retries.remove(&card);
+            return self.reconcile_notice_popup();
+        };
+        if self.refuse_workspace_write() {
+            return Task::none();
+        }
+        close.operation = crate::model::OperationId::new();
+        close.revision = revision;
+        if !self.publish_pending_pane_close(&close, unix_millis()) {
+            return Task::none();
+        }
+        self.shared_views.pending.push((
+            close.operation.as_uuid(),
+            close.scope.clone(),
+            close.change.clone(),
+        ));
+        self.shared_views.worktree_close_retries.insert(card, close);
+        self.notices.record(TransientNotice::progress(
+            NoticeKey::SharedWorktreeClose(card),
+            "Closing the pane in other windows…",
+        ));
+        self.refocus_notices()
+    }
+
+    pub(in crate::app) fn resolve_worktree_close_notices(&mut self) {
+        let obsolete: Vec<_> = self
+            .shared_views
+            .worktree_close_retries
+            .iter()
+            .filter_map(|(&card, close)| {
+                let pending = self
+                    .shared_views
+                    .pending
+                    .iter()
+                    .any(|(operation, scope, _)| {
+                        *operation == close.operation.as_uuid() && *scope == close.scope
+                    });
+                (!pending
+                    && (self.worktree_close_retry_revision(close).is_none()
+                        || !self
+                            .notices
+                            .recent()
+                            .any(|entry| entry.worktree_close_retry() == Some(card))))
+                .then_some(card)
+            })
+            .collect();
+        for card in obsolete {
+            self.resolve_notice(NoticeKey::SharedWorktreeClose(card));
+            self.shared_views.worktree_close_retries.remove(&card);
+        }
     }
 
     fn shared_removal_refused(&mut self) {

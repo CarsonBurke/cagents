@@ -622,6 +622,8 @@ pub(super) struct State {
     pub quarantined: HashSet<CardId>,
     /// Fenced and unstarted panes whose close has yet to enter the publisher.
     pub(super) detached_closes: HashMap<CardId, PendingPaneClose>,
+    /// Worktree closes that can be published again using their original source.
+    worktree_close_retries: HashMap<CardId, PendingPaneClose>,
     pub adoptions: Vec<crate::persistence::TerminalPaneAdoption>,
     /// Chat cards whose shared view re-pointed them since this window last
     /// saved, which its own store must be told explicitly.
@@ -961,6 +963,7 @@ impl State {
             blocked,
             quarantined,
             detached_closes,
+            worktree_close_retries,
             adoptions,
             chat_adoptions,
             restorations,
@@ -1021,6 +1024,7 @@ impl State {
             blocked: blocked.clone(),
             quarantined: quarantined.clone(),
             detached_closes: detached_closes.clone(),
+            worktree_close_retries: worktree_close_retries.clone(),
             adoptions: adoptions.clone(),
             chat_adoptions: chat_adoptions.clone(),
             restorations: restorations.clone(),
@@ -1155,11 +1159,12 @@ impl Cagents {
             {
                 return self.reconcile_workspace_model();
             }
+            let close_retry = self.capture_worktree_close_retry(&scope, operation, &change);
             self.shared_views.refused(operation);
             self.settle_detached_close(&scope, operation);
             let card = change.pane_id();
             let projected = self.reconcile_workspace_model();
-            self.report_refused_close(&scope, operation, card, &error);
+            self.report_refused_close(&scope, operation, card, close_retry, &error);
             return projected;
         }
         if self.workspace_write_held()
@@ -1373,6 +1378,7 @@ impl Cagents {
         scope: &Scope,
         operation: uuid::Uuid,
         card: CardId,
+        close_retry: Option<PendingPaneClose>,
         error: &str,
     ) {
         let Some(kept) = self
@@ -1408,10 +1414,15 @@ impl Cagents {
             // The pane stays closed here whatever the registry kept: storage
             // holds its tombstone, and the view does not bring it back.
             tracing::warn!(?scope, %operation, %error, %card, "the registry kept a pane closed here");
-            let notice = pane_closed_here_kept_elsewhere(
-                self.closed_pane_notice_title(card, scope).as_deref(),
-            );
-            self.notices.record(TransientNotice::warning(notice));
+            let title = self.closed_pane_notice_title(card, scope);
+            if let Some(close) = close_retry {
+                if self.worktree_close_retry_revision(&close).is_some() {
+                    self.report_worktree_close_retry(card, close, title.as_deref(), error);
+                }
+            } else {
+                let notice = pane_closed_here_kept_elsewhere(title.as_deref());
+                self.notices.record(TransientNotice::warning(notice));
+            }
         } else {
             tracing::warn!(?scope, %operation, %error, %card, "the registry refused a close and kept its pane");
             let shown = self.workspace.order().any(|id| id == card);

@@ -2992,6 +2992,10 @@ fn notice_dismiss_id(id: u64) -> String {
     format!("chrome.notices.dismiss.{id}")
 }
 
+fn notice_retry_close_id(id: u64) -> String {
+    format!("chrome.notices.retry-close.{id}")
+}
+
 fn notice_copy_id(id: u64) -> String {
     format!("chrome.notices.copy.{id}")
 }
@@ -3129,6 +3133,9 @@ impl Cagents {
                 // the command it ends with.
                 for entry in self.notices.recent() {
                     ring.push(Cow::Owned(notice_dismiss_id(entry.id)));
+                    if entry.worktree_close_retry().is_some() {
+                        ring.push(Cow::Owned(notice_retry_close_id(entry.id)));
+                    }
                     if super::command_text::trailing_command(&entry.notice.message).is_some() {
                         ring.push(Cow::Owned(notice_copy_id(entry.id)));
                     }
@@ -4370,6 +4377,15 @@ impl Cagents {
                 None => lines.push(super::notice_body(&entry.notice.message)),
             }
             let mut extra = Vec::new();
+            if entry.worktree_close_retry().is_some() {
+                extra.push(super::notice_surface_action(
+                    severity,
+                    "Retry close",
+                    "Retry closing this pane in other windows",
+                    widget::Id::new(notice_retry_close_id(entry.id)),
+                    Message::RetrySharedWorktreeClose(entry.id),
+                ));
+            }
             if let Some(trailing) = &trailing {
                 extra.push(super::notice_command(
                     severity,

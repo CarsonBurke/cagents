@@ -426,6 +426,8 @@ enum NoticeKey {
     CardRestore(CardId),
     /// An incoming shared change held behind this editor's unsaved work.
     SharedEditorChange(CardId),
+    /// A locally closed worktree pane whose shared close can be retried.
+    SharedWorktreeClose(CardId),
     /// Closing this pane, which waits for another pane's close to finish.
     CloseWaiting(CardId),
     /// Putting the conversations that lost their connection back on it.
@@ -483,6 +485,19 @@ struct LoggedNotice {
     /// When a short-lived notice retires. Other notices stay until they
     /// resolve or the reader dismisses them.
     expires_at: Option<Instant>,
+}
+
+impl LoggedNotice {
+    fn worktree_close_retry(&self) -> Option<CardId> {
+        match self.notice.key {
+            Some(NoticeKey::SharedWorktreeClose(card))
+                if self.notice.severity == NoticeSeverity::Warning =>
+            {
+                Some(card)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// The shell's notice history: a bounded ring plus the identity counter that
@@ -4553,6 +4568,7 @@ pub enum Message {
     DismissStatus,
     /// Dismisses exactly one logged notice; a stale id is a no-op.
     DismissNotice(u64),
+    RetrySharedWorktreeClose(u64),
     DismissAllNotices,
     /// The earliest confirmation in the notice log is due to retire.
     ExpireNotices,
@@ -15070,6 +15086,7 @@ impl Cagents {
     /// here, from a shared view that holds it, and its report goes then.
     fn resolve_card_notices(&mut self) {
         self.prune_terminal_save_notices();
+        self.resolve_worktree_close_notices();
         let closed = self
             .notices
             .entries
@@ -21317,6 +21334,7 @@ impl Cagents {
                 let reconciled = self.reconcile_notice_popup();
                 Task::batch([saved, reconciled, self.refocus_notices()])
             }
+            Message::RetrySharedWorktreeClose(id) => self.retry_worktree_close(id),
             Message::DismissNotice(id) => {
                 let saved = self.acknowledge_merged_worktree_notices(Some(id));
                 self.notices.dismiss(id);
