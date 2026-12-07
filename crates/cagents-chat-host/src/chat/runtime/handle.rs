@@ -804,6 +804,16 @@ impl Handle {
             Owner::Remote(remote) => remote.state().session_id.clone(),
         }
     }
+    /// Read the published identity without waiting behind actor state work.
+    /// An outer `None` means the snapshot is busy.
+    pub fn try_session_id(&self) -> Option<Option<String>> {
+        match &self.0 {
+            Owner::Local(local) => {
+                super::session_id_if_available(&local.0.state, |state| &state.session_id)
+            }
+            Owner::Remote(remote) => remote.try_session_id(),
+        }
+    }
     pub fn is_ready(&self) -> bool {
         match &self.0 {
             Owner::Local(local) => local.is_ready(),

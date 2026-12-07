@@ -5,6 +5,30 @@ mod courier_receipts;
 mod login_recovery;
 
 #[test]
+fn transcript_collection_can_defer_on_a_busy_actor_snapshot() {
+    let snapshot = Mutex::new(Snapshot {
+        session_id: Some("saved-session".into()),
+        ..Snapshot::default()
+    });
+    let active_reader = snapshot.lock().unwrap();
+    let busy = std::thread::scope(|scope| {
+        let (observed, result) = std::sync::mpsc::channel();
+        let snapshot = &snapshot;
+        scope.spawn(move || {
+            let _ = observed.send(session_id_if_available(snapshot, |state| &state.session_id));
+        });
+        let busy = result.recv_timeout(crate::test_timing::EVENTUALLY);
+        drop(active_reader);
+        busy
+    });
+    assert_eq!(busy.unwrap(), None);
+    assert_eq!(
+        session_id_if_available(&snapshot, |state| &state.session_id),
+        Some(Some("saved-session".into()))
+    );
+}
+
+#[test]
 fn notification_frame_fixture_preserves_busy_capture_and_acknowledges_teardown() {
     struct Waiting;
     impl Adapter for Waiting {

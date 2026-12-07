@@ -719,6 +719,10 @@ pub enum Action {
     /// A Markdown image came near the viewport and may need loading.
     LoadFigure(Target, u64),
     FigureLoaded(Target, u64, u64, images::figure::Outcome),
+    /// The device images seen since the first are asked about together.
+    ProbeFigures(Target),
+    /// What a device's daemon said of the images asked about.
+    FiguresProbed(Target, Vec<images::figure::Probed>),
     /// A while after a Markdown image could not be shown: it is looked at
     /// again if it is still near the viewport.
     RecheckFigure(Target, u64),
@@ -1305,6 +1309,8 @@ impl Action {
             Self::ImageLoaded(..) => "ImageLoaded",
             Self::LoadFigure(..) => "LoadFigure",
             Self::FigureLoaded(..) => "FigureLoaded",
+            Self::ProbeFigures(..) => "ProbeFigures",
+            Self::FiguresProbed(..) => "FiguresProbed",
             Self::RecheckFigure(..) => "RecheckFigure",
             Self::FigureOutOfSight => "FigureOutOfSight",
             Self::Figure(..) => "Figure",
@@ -1475,6 +1481,8 @@ impl Action {
                 | Self::ImageLoaded(..)
                 | Self::LoadFigure(..)
                 | Self::FigureLoaded(..)
+                | Self::ProbeFigures(..)
+                | Self::FiguresProbed(..)
                 | Self::RecheckFigure(..)
                 | Self::FigureOutOfSight
                 | Self::MarkdownPrepared(..)
@@ -8358,6 +8366,10 @@ impl Runtime {
         if !snapshot.busy || snapshot.turn_generation != self.snapshot.turn_generation {
             self.interrupt_armed = None;
         }
+        // The turn may have rewritten an image the transcript shows.
+        if self.snapshot.busy && !snapshot.busy {
+            images::figure::turn_finished(self);
+        }
         self.last_presented_tail = snapshot
             .items
             .last()
@@ -12587,9 +12599,15 @@ impl Cagents {
         let Some(working_directory) = directory.or_else(|| self.terminal_directory()) else {
             return cosmic::task::message(Message::OpenRepository);
         };
+        // The conversation joins the view the window shows, if any, rather
+        // than its directory's (see `new_pane_view`), so that view's writes
+        // are what admit it.
+        let view = self
+            .active_workspace
+            .as_deref()
+            .unwrap_or(&working_directory);
         if !ephemeral
-            && (self.durable.active_channel.is_some()
-                || self.worktree_view_scope(&working_directory).is_some())
+            && (self.durable.active_channel.is_some() || self.worktree_view_scope(view).is_some())
             && self.refuse_workspace_write()
         {
             return Task::none();
@@ -12604,13 +12622,7 @@ impl Cagents {
                 return Task::none();
             }
         };
-        let scope = if self.durable.active_channel.is_none()
-            && self.active_workspace.as_deref() != Some(working_directory.as_path())
-        {
-            self.select_worktree(working_directory, false)
-        } else {
-            Task::none()
-        };
+        let scope = self.new_pane_view(&working_directory);
         Task::batch([
             scope,
             self.insert_chat_card_with_lifetime(session, None, ephemeral, None, None),
@@ -13212,6 +13224,7 @@ impl Cagents {
     /// carried from a draft another window started is checked against that
     /// conversation's first message, once.
     pub(super) fn restore_saved_draft(&mut self, card: CardId, runtime: &mut Runtime) {
+        let sending_on_close = self.chat_ui.sending_on_close.remove(&card);
         let delivery = self
             .chat_ui
             .draft_deliveries
@@ -13251,7 +13264,7 @@ impl Cagents {
         }
         if self.chat_ui.started_elsewhere.remove(&card) {
             runtime.await_draft_echo(DraftEcho::First);
-        } else if self.chat_ui.sending_on_close.remove(&card) == Some(SentAfter::Different) {
+        } else if sending_on_close == Some(SentAfter::Different) {
             runtime.await_draft_echo(DraftEcho::Latest);
         } else if let Some(delivery) = delivery {
             runtime.await_draft_echo(DraftEcho::Repeat(delivery));
@@ -13352,10 +13365,17 @@ impl Cagents {
 
     /// Drops the saved text and attachments of chat `card`, which is going.
     pub(super) fn forget_saved_chat_draft(&mut self, card: CardId) {
-        self.chat_ui.draft_deliveries.remove(&card);
+        self.forget_saved_draft_echo(card);
         self.chat_ui.drafts.remove(&card);
         self.chat_ui.draft_attachments.remove(&card);
         self.chat_ui.recovered_draft_selections.remove(&card);
+    }
+
+    /// Drops the old transcript evidence while keeping the composer's contents.
+    fn forget_saved_draft_echo(&mut self, card: CardId) {
+        self.chat_ui.draft_deliveries.remove(&card);
+        self.chat_ui.sending_on_close.remove(&card);
+        self.chat_ui.started_elsewhere.remove(&card);
     }
 
     /// Moves the unsent text and attachments of chat `from`, about to be
@@ -13433,10 +13453,9 @@ impl Cagents {
     /// started from it.
     pub(super) fn carry_unsent_chat(&mut self, card: CardId, started: bool) {
         self.stash_unsent_chat(card);
+        self.forget_saved_draft_echo(card);
         if started && self.chat_is_draft(card) {
             self.chat_ui.started_elsewhere.insert(card);
-        } else {
-            self.chat_ui.started_elsewhere.remove(&card);
         }
     }
 
@@ -13602,8 +13621,6 @@ impl Cagents {
         self.chat_ui.restored_queues.remove(&card);
         self.chat_ui.restored_draft_queues.remove(&card);
         self.chat_ui.confirmed_losses.remove(&card);
-        self.chat_ui.sending_on_close.remove(&card);
-        self.chat_ui.started_elsewhere.remove(&card);
         self.chat_ui.parked.remove(&card);
         self.chat_ui.fresh_offers.remove(&card);
         self.chat_ui.blocked_starts.remove(&card);
@@ -19462,7 +19479,7 @@ impl Cagents {
                             },
                             cleanup,
                             running,
-                            if update_refused {
+                            if update_refused && !moved_on {
                                 self.update_refused()
                             } else {
                                 Task::none()
@@ -22117,6 +22134,16 @@ impl Cagents {
             Action::FigureLoaded(target, id, attempt, outcome) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     return images::figure::complete(runtime, id, attempt, outcome);
+                }
+            }
+            Action::ProbeFigures(target) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    return images::figure::probe(runtime);
+                }
+            }
+            Action::FiguresProbed(target, probed) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    return images::figure::probed(runtime, probed);
                 }
             }
             Action::RecheckFigure(target, id) => {

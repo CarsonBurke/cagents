@@ -208,8 +208,8 @@ use crate::{
         PullRequestOpenTarget,
     },
     sidebar::{
-        self, ActiveWorktreeKey, FileTree, MutationKind, PanelSection, SidebarAction,
-        SidebarDataState, SidebarFocus, SidebarMode, SidebarModel, SidebarProject,
+        self, ActiveWorktreeKey, FileTree, FolderListing, MutationKind, PanelSection,
+        SidebarAction, SidebarDataState, SidebarFocus, SidebarMode, SidebarModel, SidebarProject,
         SidebarPullRequest, SidebarState, SidebarWorktree, SourceControlModel,
     },
     splitter::{Edge as SplitterEdge, Splitter},
@@ -3946,8 +3946,9 @@ pub enum Message {
     DirectoryFilesLoaded {
         key: ActiveWorktreeKey,
         request: u64,
-        query: String,
-        result: Result<Vec<repository_widget::RepositoryFile>, String>,
+        /// The panel the read built, or `None` when it found the folder as
+        /// the panel already shows it.
+        result: Result<Option<Box<SourceControlModel>>, String>,
     },
     /// One page of the bound worktree's history.
     SourceControlHistory {
@@ -6724,13 +6725,7 @@ impl Cagents {
         {
             return Task::none();
         }
-        let scope = if self.durable.active_channel.is_none()
-            && self.active_workspace.as_deref() != Some(launch.working_directory.as_path())
-        {
-            self.select_worktree(launch.working_directory.clone(), false)
-        } else {
-            Task::none()
-        };
+        let scope = self.new_pane_view(&launch.working_directory);
         let id = self.reserved_terminal_ids.pop_front().unwrap_or_default();
         Task::batch([
             scope,
@@ -13661,26 +13656,6 @@ impl Cagents {
         let changed = self
             .sidebar_state
             .sync_active_worktree(&self.sidebar_model, &focus);
-        // A device's Git answers for its checkouts; a folder on a device has
-        // no listing here, since its files show through Device files.
-        if crate::device::is_remote()
-            && self
-                .sidebar_state
-                .active_worktree()
-                .is_none_or(|key| self.folder_scope(key))
-        {
-            if changed
-                || self.sidebar_model.source_control.is_some()
-                || self.refresh_ui.source_cancel.is_some()
-            {
-                self.cancel_source_read();
-                self.cancel_branch_changes();
-                self.history_ui.cancel();
-                self.history_ui.next_page_request();
-            }
-            self.sidebar_model.source_control = None;
-            return Task::none();
-        }
         if !changed {
             let history = self.load_pending_history();
             return Task::batch([history, self.load_deferred_files()]);
@@ -14779,9 +14754,6 @@ impl Cagents {
 
     fn source_control_snapshot_task(&mut self, key: ActiveWorktreeKey) -> Task<Message> {
         let remote = crate::device::is_remote();
-        if remote && self.folder_scope(&key) {
-            return Task::none();
-        }
         self.cancel_source_read();
         // This read begins after every change the watcher has reported.
         self.refresh_ui.source_reload.read_started();
@@ -14789,42 +14761,26 @@ impl Cagents {
         let cancellation = CancellationToken::default();
         self.refresh_ui.source_cancel = Some(cancellation.clone());
         if self.folder_scope(&key) {
-            let directory = key.canonical_path.clone();
             let expanded = self
                 .sidebar_state
                 .expanded_directory_paths()
                 .map(|path| path.as_path().to_path_buf())
                 .collect::<Vec<_>>();
-            let query = self.sidebar_state.files_query().to_owned();
-            let search = query.clone();
-            return cosmic::task::future(async move {
-                let result = tokio::task::spawn_blocking(move || {
-                    if !search.is_empty() {
-                        return repository_widget::search_directory_files_for_quick_open_cancellable(
-                            &directory, &search, &cancellation,
-                        );
-                    }
-                    let mut files = repository_widget::load_directory_files(&directory)?;
-                    for path in expanded {
-                        if cancellation.is_cancelled() {
-                            return Err("folder read cancelled".into());
-                        }
-                        files.extend(repository_widget::load_directory_listing(
-                            &directory, &path,
-                        )?);
-                    }
-                    Ok(files)
-                })
-                .await
-                .map_err(|error| format!("folder reader failed: {error}"))
-                .and_then(|result| result);
-                Message::DirectoryFilesLoaded {
-                    key,
-                    request,
-                    query,
-                    result,
-                }
-            });
+            let previous = self
+                .sidebar_model
+                .source_control
+                .as_ref()
+                .filter(|source| source.key == key)
+                .and_then(|source| source.folder_listing().cloned());
+            return source_control_ui::folder_task(
+                key,
+                request,
+                self.sidebar_state.files_query().to_owned(),
+                expanded,
+                remote,
+                previous,
+                cancellation,
+            );
         }
         let worktree = key.canonical_path.clone();
         let untracked_changes = self.sidebar_state.section_expanded(PanelSection::Untracked);
@@ -14833,10 +14789,8 @@ impl Cagents {
             untracked_files: untracked_changes
                 || self.workspace_view_shown() == Some(context_sections::WorkspaceView::Files),
         };
-        // A device window's Files shows the device's own browser, so its
-        // reads leave the listing on the device.
         let browse_files =
-            !remote && self.workspace_view_shown() == Some(context_sections::WorkspaceView::Files);
+            self.workspace_view_shown() == Some(context_sections::WorkspaceView::Files);
         let bound = self
             .sidebar_model
             .source_control
@@ -14859,16 +14813,19 @@ impl Cagents {
         let key_for_read = key.clone();
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
-                let read = cagents_source_control::answer_repository(
+                let (read, ignored) = cagents_source_control::answer_repository(
                     RepositoryRequest::Snapshot {
                         worktree: worktree.clone(),
                         options,
                         previous: previous_digest,
-                        files: !remote,
+                        // A device sends its file list only for a Files
+                        // panel that shows it; Changes polls stay small.
+                        files: !remote || browse_files,
+                        ignored: browse_files,
                     },
                     &cancellation,
                 )?
-                .into_snapshot()?;
+                .into_browsing_snapshot()?;
                 let (mut snapshot, digest) = match source_control_ui::snapshot_to_build(
                     read,
                     previous.as_deref(),
@@ -14878,13 +14835,21 @@ impl Cagents {
                     ControlFlow::Continue(build) => build,
                     ControlFlow::Break(kept) => return Ok(kept),
                 };
+                // The checkout's Git named its ignored entries; open
+                // ignored folders are listed from wherever it is.
                 if browse_files {
-                    let service = RepositoryService::system("git");
-                    let ignored = service
-                        .ignored_files(&worktree, &snapshot.files.paths, &cancellation)
-                        .map_err(|error| error.to_string())?;
                     snapshot.files.ignored = ignored.ignored;
                     snapshot.files.ignored_directories = ignored.ignored_directories;
+                }
+                if browse_files && remote {
+                    source_control_ui::expand_device_ignored_directories(
+                        &worktree,
+                        &mut snapshot.files,
+                        &expanded,
+                        &previous_errors,
+                        &cancellation,
+                    )?;
+                } else if browse_files {
                     repository_widget::expand_ignored_directories(
                         &worktree,
                         &mut snapshot.files,
@@ -21336,7 +21301,6 @@ impl Cagents {
             Message::DirectoryFilesLoaded {
                 key,
                 request,
-                query,
                 result,
             } => {
                 if request != self.refresh_ui.source_generation
@@ -21346,19 +21310,30 @@ impl Cagents {
                     return Task::none();
                 }
                 self.refresh_ui.source_cancel = None;
-                self.sidebar_model.source_control = Some(match result {
-                    Ok(files) => {
-                        let mut source = SourceControlModel::directory_listing(key, &files);
-                        if !query.is_empty() {
-                            source.set_file_search(SourceControlModel::file_search_results(
-                                query, &files, 0,
-                            ));
+                // A poll that found the folder as it was leaves the rows,
+                // and the pointer over them, alone, ending only a
+                // "Refreshing…" that a reload asked for.
+                let changed = match result {
+                    Ok(None) => {
+                        if let Some(source) = self.sidebar_model.source_control.as_mut() {
+                            source.set_reloading(false);
                         }
-                        source
+                        false
                     }
-                    Err(error) => SourceControlModel::failed(key, error),
-                });
-                Task::none()
+                    Ok(Some(source)) => {
+                        self.sidebar_model.source_control = Some(*source);
+                        true
+                    }
+                    Err(error) => {
+                        let source = SourceControlModel::failed(key, error);
+                        let changed = self.sidebar_model.source_control.as_ref() != Some(&source);
+                        if changed {
+                            self.sidebar_model.source_control = Some(source);
+                        }
+                        changed
+                    }
+                };
+                self.device_folder_read(changed)
             }
             Message::SourceControlLoaded {
                 key,

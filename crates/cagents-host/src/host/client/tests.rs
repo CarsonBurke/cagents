@@ -3311,9 +3311,7 @@ pub(in crate::host) fn slow_chat_close_allows_list_but_fences_upgrade_and_shutdo
         }
         fn command(&mut self, _: Command) -> Result<Step, String> {
             self.entered.send(()).map_err(|error| error.to_string())?;
-            self.release
-                .recv_timeout(Duration::from_secs(5))
-                .map_err(|error| error.to_string())?;
+            self.release.recv().map_err(|error| error.to_string())?;
             Ok(Step::default())
         }
         fn receive(&mut self, _: serde_json::Value) -> Result<Step, String> {
@@ -3388,23 +3386,23 @@ pub(in crate::host) fn slow_chat_close_allows_list_but_fences_upgrade_and_shutdo
         );
         state.shutdown_preflight(Instant::now()).unwrap().capability
     };
+    // These bounds report a missing handshake. They never let the worker
+    // proceed and stand in for the fixture's explicit release.
+    let handshake = Duration::from_secs(10);
     let command_handle = handle.clone();
     let command = thread::spawn(move || command_handle.command(Command::Interrupt));
-    pending.recv_timeout(Duration::from_secs(2)).unwrap();
+    pending
+        .recv_timeout(handshake)
+        .expect("provider received the blocked command");
     let close_host = Arc::clone(&host);
     let close = thread::spawn(move || {
         process_request(&close_host, 1, ClientRequest::ChatClose { chat_id })
     });
     let gate = control_gate(&host);
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        match gate.try_exclusive() {
-            None => break,
-            Some(guard) => drop(guard),
-        }
-        assert!(Instant::now() < deadline, "chat close was not admitted");
-        thread::yield_now();
-    }
+    assert!(
+        gate.wait_for_shared_admission(handshake),
+        "chat close was not admitted"
+    );
 
     // The actual close is joining the blocked provider worker. A separate
     // client's ordinary request must complete before that worker is released.
@@ -3417,44 +3415,40 @@ pub(in crate::host) fn slow_chat_close_allows_list_but_fences_upgrade_and_shutdo
     });
     assert!(matches!(
         listing
-            .recv_timeout(Duration::from_secs(1))
-            .unwrap()
+            .recv_timeout(handshake)
+            .expect("List must reply while the provider command is held")
             .unwrap()
             .0,
         ServerResponse::Listed { .. }
     ));
     list.join().unwrap();
 
+    // Observe that Upgrade reached the exclusive queue while Close still
+    // owns shared admission, then release the worker. A quiet result channel
+    // could also mean the upgrade thread had not been scheduled yet.
     let upgrade_host = Arc::clone(&host);
-    let (upgraded, upgrading) = crossbeam_channel::bounded(1);
     let upgrade = thread::spawn(move || {
-        upgraded
-            .send(process_request(
-                &upgrade_host,
-                2,
-                ClientRequest::PrepareUpgrade {
-                    capability,
-                    relaunch_agents: false,
-                },
-            ))
-            .unwrap();
+        process_request(
+            &upgrade_host,
+            2,
+            ClientRequest::PrepareUpgrade {
+                capability,
+                relaunch_agents: false,
+            },
+        )
     });
-    assert!(matches!(
-        upgrading.recv_timeout(Duration::from_millis(100)),
-        Err(crossbeam_channel::RecvTimeoutError::Timeout)
-    ));
+    assert!(
+        gate.wait_for_queued_exclusive(handshake),
+        "upgrade never queued behind Close"
+    );
     release.send(()).unwrap();
     let _ = command.join().unwrap();
     assert!(matches!(
         close.join().unwrap().unwrap().0,
         ServerResponse::ChatClosed { chat_id: id, .. } if id == chat_id
     ));
-    let error = upgrading
-        .recv_timeout(Duration::from_secs(2))
-        .unwrap()
-        .unwrap_err();
+    let error = upgrade.join().unwrap().unwrap_err();
     assert!(error.message.contains("inventory changed"));
-    upgrade.join().unwrap();
     assert!(!host.lock().unwrap().shutting_down);
     assert!(!host.lock().unwrap().chats.contains_key(&chat_id));
 

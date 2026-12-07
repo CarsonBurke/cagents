@@ -220,29 +220,51 @@ pub(super) fn save<T: Fact>(
 
 /// Replace a mutable fact atomically. Permission modes are outside transcript retention.
 pub(super) fn replace<T: Fact>(root: &Path, session: &str, fact: &T) -> io::Result<()> {
+    replace_with_sync(root, session, fact, fs_safety::sync_directory)
+}
+
+fn replace_with_sync<T: Fact>(
+    root: &Path,
+    session: &str,
+    fact: &T,
+    mut sync: impl FnMut(&Root) -> io::Result<()>,
+) -> io::Result<()> {
     T::validate_scope(session).map_err(io::Error::other)?;
     let bytes = fact_bytes(fact)?;
     let scope = Scope::open(root, T::KIND, session, true, libc::LOCK_EX)?;
-    publish(
+    publish_with_time(
         &scope.directory,
         OsStr::new(&file_name(&fact.identity())),
         &bytes,
         true,
-    )
-    .map(drop)
+        None,
+        &mut sync,
+    )?;
+    sync_fact_parents(&scope.directory, sync)
 }
 
 pub(super) fn remove<T: Fact>(root: &Path, session: &str, identity: &str) -> io::Result<()> {
+    remove_with_sync::<T>(root, session, identity, fs_safety::sync_directory)
+}
+
+fn remove_with_sync<T: Fact>(
+    root: &Path,
+    session: &str,
+    identity: &str,
+    sync: impl FnOnce(&Root) -> io::Result<()>,
+) -> io::Result<()> {
     T::validate_scope(session).map_err(io::Error::other)?;
     let scope = match Scope::open(root, T::KIND, session, false, libc::LOCK_EX) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         result => result?,
     };
-    match fs_safety::unlink_within(&scope.directory, OsStr::new(&file_name(identity))) {
-        Ok(()) => fs_safety::sync_directory(&scope.directory),
-        Err(error) if error.is_not_found() => Ok(()),
-        Err(error) => Err(io_error(error)),
+    if let Err(error) = fs_safety::unlink_within(&scope.directory, OsStr::new(&file_name(identity)))
+        && !error.is_not_found()
+    {
+        return Err(io_error(error));
     }
+    // An earlier attempt may have unlinked the receipt but failed to flush it.
+    sync(&scope.directory)
 }
 
 fn fact_bytes<T: Fact>(fact: &T) -> io::Result<Vec<u8>> {
@@ -318,10 +340,53 @@ fn sync_fact_parents(
         {
             break;
         }
-        sync(&parent)?;
+        if let Err(error) = sync(&parent)
+            && !can_skip_parent_sync(&parent, &error)
+        {
+            return Err(error);
+        }
         child = parent;
     }
     Ok(())
+}
+
+fn can_skip_parent_sync(parent: &Root, error: &io::Error) -> bool {
+    if error.raw_os_error() != Some(libc::EACCES) {
+        return false;
+    }
+    // A searchable ancestor can forbid reopening for sync. If the kernel
+    // also denies creating entries there, this write could only have used
+    // its existing child. Keep walking to sync the ancestor's own entry.
+    // SAFETY: parent keeps the descriptor live and both C strings are static.
+    // Linux uses the kernel check directly so ACLs are honored.
+    #[cfg(target_os = "linux")]
+    let access = unsafe {
+        libc::syscall(
+            libc::SYS_faccessat2,
+            parent.as_fd().as_raw_fd(),
+            c"".as_ptr(),
+            libc::W_OK | libc::X_OK,
+            libc::AT_EMPTY_PATH | libc::AT_EACCESS,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    let access = {
+        // Darwin's sys/unistd.h defines _APPEND_OK and _EXECUTE_OK for
+        // creating a subdirectory and searching. W_OK also requires the
+        // right to create files, which an ACL can deny independently.
+        const APPEND_OK: libc::c_int = 1 << 13;
+        const EXECUTE_OK: libc::c_int = 1 << 11;
+        // SAFETY: parent retains its descriptor and the literal is static.
+        unsafe {
+            libc::faccessat(
+                parent.as_fd().as_raw_fd(),
+                c".".as_ptr(),
+                APPEND_OK | EXECUTE_OK,
+                libc::AT_EACCESS,
+            )
+        }
+    };
+    access < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EACCES)
 }
 
 fn directory_mount(directory: &Root) -> io::Result<Option<u64>> {
@@ -612,6 +677,89 @@ mod tests {
             assert_eq!(synced.last().unwrap(), system.path());
         }
         assert_eq!(load::<Record>(&root, "session").unwrap(), [Record(1)]);
+    }
+
+    #[test]
+    fn replacement_syncs_new_ancestors_and_retries_after_a_sync_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let anchor = temp.path().canonicalize().unwrap();
+        let root = anchor.join("data").join("instance");
+        let kind = root.join(Record::KIND);
+        let session = kind.join("session");
+
+        let error = replace_with_sync(&root, "session", &Record(1), |directory| {
+            if directory.path() == anchor {
+                return Err(io::Error::other("ancestor sync failed"));
+            }
+            fs_safety::sync_directory(directory)
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "ancestor sync failed");
+        assert_eq!(
+            find::<Record>(&root, "session", "record").unwrap(),
+            Some(Record(1))
+        );
+
+        let mut synced = Vec::new();
+        replace_with_sync(&root, "session", &Record(2), |directory| {
+            fs_safety::sync_directory(directory)?;
+            synced.push(directory.path().to_owned());
+            Ok(())
+        })
+        .unwrap();
+        assert!(synced.starts_with(&[session, kind, root.clone(), anchor.join("data"), anchor]));
+        assert_eq!(
+            find::<Record>(&root, "session", "record").unwrap(),
+            Some(Record(2))
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn replacement_accepts_search_only_ancestors_that_cannot_publish_children() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if crate::daemon::current_uid() == 0 {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().canonicalize().unwrap().join("parent");
+        let root = parent.join("instance");
+        fs::create_dir_all(&root).unwrap();
+
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o100)).unwrap();
+        let established_parent = replace(&root, "session", &Record(1));
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o300)).unwrap();
+        let writable_parent = replace(&root, "session", &Record(2));
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+
+        established_parent.unwrap();
+        assert_eq!(
+            writable_parent.unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn invalidation_retries_the_directory_sync_after_unlink() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let session = root.join(Record::KIND).join("session");
+        let record = session.join(file_name("record"));
+        replace(&root, "session", &Record(1)).unwrap();
+
+        for _ in 0..2 {
+            let error = remove_with_sync::<Record>(&root, "session", "record", |directory| {
+                assert_eq!(directory.path(), session);
+                assert!(!record.exists());
+                Err(io::Error::other("invalidation sync failed"))
+            })
+            .unwrap_err();
+            assert_eq!(error.to_string(), "invalidation sync failed");
+        }
+
+        remove::<Record>(&root, "session", "record").unwrap();
+        assert_eq!(find::<Record>(&root, "session", "record").unwrap(), None);
     }
 
     #[test]

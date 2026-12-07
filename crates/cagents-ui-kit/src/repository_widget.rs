@@ -10315,6 +10315,24 @@ pub fn search_directory_files_for_quick_open_cancellable(
     search_directory_files(root, query, token).map(|(files, _)| files)
 }
 
+/// Searches a folder tree that `list` reads one folder at a time, as
+/// [`load_directory_listing`] reads one beneath its root: a device's folder,
+/// listed by its daemon. `list` answers `Ok(None)` for a folder it could not
+/// read, which is skipped, and an error for a failure that leaves the rest
+/// of the walk meaningless, such as a lost connection, which fails the
+/// search rather than presenting what it found so far as every match. The
+/// walk stops after `max_folders` folders, each of which costs a request.
+/// Returns the first matches and how many more there are, at least one when
+/// the walk stopped early.
+pub fn search_listed_files(
+    query: &str,
+    token: &CancellationToken,
+    max_folders: usize,
+    list: impl FnMut(&Path) -> Result<Option<Vec<RepositoryFile>>, String>,
+) -> Result<(Vec<RepositoryFile>, usize), String> {
+    search_listing(query, token, max_folders, list)
+}
+
 /// Lists expanded ignored folders without allowing one failed read to hide
 /// the worktree. Failed folders are retried only after an explicit user action.
 pub fn expand_ignored_directories(
@@ -10323,6 +10341,21 @@ pub fn expand_ignored_directories(
     expanded: &[RepoPath],
     previous_errors: &BTreeMap<RepoPath, String>,
     cancellation: &CancellationToken,
+) -> Result<(), String> {
+    expand_listed_ignored_directories(files, expanded, previous_errors, cancellation, |path| {
+        load_directory_listing(root, path)
+    })
+}
+
+/// [`expand_ignored_directories`] for a checkout whose folders `list` reads
+/// one at a time, as [`load_directory_listing`] reads one beneath its root:
+/// a device's checkout, listed by its daemon.
+pub fn expand_listed_ignored_directories(
+    files: &mut WorkingFiles,
+    expanded: &[RepoPath],
+    previous_errors: &BTreeMap<RepoPath, String>,
+    cancellation: &CancellationToken,
+    mut list: impl FnMut(&Path) -> Result<Vec<RepositoryFile>, String>,
 ) -> Result<(), String> {
     for path in expanded {
         if !files
@@ -10341,7 +10374,7 @@ pub fn expand_ignored_directories(
                 .insert(path.clone(), error.clone());
             continue;
         }
-        match load_directory_listing(root, path.as_path()) {
+        match list(path.as_path()) {
             Ok(entries) => {
                 for entry in entries {
                     let Ok(path) = RepoPath::parse(&entry.path) else {
@@ -10406,6 +10439,17 @@ fn search_directory_files(
     query: &str,
     token: &CancellationToken,
 ) -> Result<(Vec<RepositoryFile>, usize), String> {
+    search_listing(query, token, usize::MAX, |directory| {
+        Ok(load_directory_listing(root, directory).ok())
+    })
+}
+
+fn search_listing(
+    query: &str,
+    token: &CancellationToken,
+    max_folders: usize,
+    mut list: impl FnMut(&Path) -> Result<Option<Vec<RepositoryFile>>, String>,
+) -> Result<(Vec<RepositoryFile>, usize), String> {
     let needle = query.trim().to_ascii_lowercase();
     if needle.is_empty() {
         return Ok((Vec::new(), 0));
@@ -10414,13 +10458,18 @@ fn search_directory_files(
     let mut matches = Vec::new();
     let mut hidden = 0usize;
     let mut visited = 0usize;
+    let mut folders = 0usize;
     while let Some(directory) = queue.pop_front() {
         if token.is_cancelled() {
             return Ok((matches, hidden));
         }
-        let entries = match load_directory_listing(root, &directory) {
-            Ok(entries) => entries,
-            Err(_) => continue,
+        if folders == max_folders {
+            hidden = hidden.max(1);
+            break;
+        }
+        folders += 1;
+        let Some(entries) = list(&directory)? else {
+            continue;
         };
         for entry in entries {
             visited += 1;

@@ -24,7 +24,7 @@ use std::{
     },
     process::{Child, Command as Process, Stdio},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, TryLockError,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
@@ -76,6 +76,18 @@ pub(crate) use store::history_test;
 /// provider's active turn, so a caller can tell a turn that ended first
 /// from a provider that would not stop.
 pub const RUN_NO_LONGER_ACTIVE: &str = "The requested run is no longer the provider's active turn";
+
+fn session_id_if_available<T>(
+    state: &Mutex<T>,
+    session_id: impl FnOnce(&T) -> &Option<String>,
+) -> Option<Option<String>> {
+    let state = match state.try_lock() {
+        Ok(state) => state,
+        Err(TryLockError::Poisoned(error)) => error.into_inner(),
+        Err(TryLockError::WouldBlock) => return None,
+    };
+    Some(session_id(&state).clone())
+}
 /// How long a caller waits for the actor to acknowledge a command before its
 /// outcome is unknown.
 const COMMAND_ACKNOWLEDGEMENT: Duration = Duration::from_secs(10);
