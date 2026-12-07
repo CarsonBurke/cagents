@@ -3853,10 +3853,10 @@ fn a_deferred_hold_is_dropped_when_the_reader_returns_or_changes_panes() {
             ),
             "latest" => drop(app.handle_chat_ui(Action::Latest(target))),
             "layout" => {
-                chat_runtime(&app, card)
-                    .observed_scroll
-                    .borrow_mut()
-                    .insert(None, live_history_scroll(23_600.0));
+                let runtime = chat_runtime(&app, card);
+                let layout = live_history_scroll(23_600.0)
+                    .with_history_start(Some(runtime.snapshot.history.before));
+                runtime.observed_scroll.borrow_mut().insert(None, layout);
             }
             "subagent" => {
                 publish(&mut app, target, &handle, |snapshot| {
