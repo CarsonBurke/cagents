@@ -979,6 +979,40 @@ mod tests {
     }
 
     #[test]
+    fn preservation_requires_a_receipt_the_successor_can_open() {
+        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        let source = archived_source();
+        let boot = source.proof.as_ref().unwrap().boot_id.clone();
+        let archive = Archive::new(root.path(), boot.clone());
+        let execution = Uuid::new_v4();
+        let bytes = b"retained across shutdown";
+        archive
+            .retain(source.clone(), source.clone(), execution, [0; 32], bytes)
+            .unwrap();
+        let directory = &archive.storage.as_ref().unwrap().directory;
+        let path = directory.join(format!("{execution}.receipt"));
+        let other_name = directory.join("another-link");
+        fs::hard_link(&path, &other_name).unwrap();
+
+        let refusal = archive.preserve_on_exit().unwrap_err();
+        assert!(refusal.to_string().contains("singly linked private file"));
+        assert_eq!(
+            archive.read(&source, Some(execution)).unwrap(),
+            ReceiptLookup::Found(bytes.to_vec())
+        );
+        fs::remove_file(other_name).unwrap();
+        archive.preserve_on_exit().unwrap();
+        drop(archive);
+
+        assert_eq!(
+            Archive::new(root.path(), boot)
+                .read(&source, Some(execution))
+                .unwrap(),
+            ReceiptLookup::Found(bytes.to_vec())
+        );
+    }
+
+    #[test]
     fn upgrade_refuses_until_every_archived_queue_remains_addressable() {
         use crate::host::state::{HostLock, HostState, prepare_upgrade_with};
         use crate::upgrade::handoff::Store;
@@ -1549,7 +1583,7 @@ impl Storage {
     }
 
     fn republish(directory: &Root, mut file: File, size: usize, name: &OsStr) -> io::Result<File> {
-        use rustix::fs::{self as rfs, AtFlags, Mode, OFlags};
+        use rustix::fs::{self as rfs, Mode, OFlags};
 
         #[cfg(test)]
         BEFORE_RECEIPT_REPUBLICATION.with(|hook| {
@@ -1558,10 +1592,11 @@ impl Storage {
             }
         });
 
-        let staging_name = format!("{STAGING_PREFIX}{}", Uuid::new_v4());
+        let staging_key = format!("{STAGING_PREFIX}{}", Uuid::new_v4());
+        let staging_name = OsStr::new(&staging_key);
         let mut staged = File::from(rfs::openat(
             directory,
-            staging_name.as_str(),
+            staging_name,
             OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::RUSR | Mode::WUSR,
         )?);
@@ -1572,16 +1607,12 @@ impl Storage {
             }
             staged.set_times(fs::FileTimes::new().set_modified(file.metadata()?.modified()?))?;
             staged.sync_all()?;
-            rfs::linkat(
-                directory,
-                staging_name.as_str(),
-                directory,
-                name,
-                AtFlags::empty(),
-            )?;
+            fs_safety::rename_new_within(directory, staging_name, name).map_err(io::Error::other)?;
             Ok(staged)
         })();
-        let _ = rfs::unlinkat(directory, staging_name.as_str(), AtFlags::empty());
+        if published.is_err() {
+            let _ = fs_safety::unlink_within(directory, staging_name);
+        }
         published
     }
 
@@ -2032,7 +2063,11 @@ fn receipt_name(path: &Path) -> io::Result<&OsStr> {
 
 fn receipt_is_named(directory: &Root, name: &OsStr, file: &File) -> io::Result<bool> {
     match fs_safety::metadata_beneath(directory, Path::new(name)) {
-        Ok(named) => Ok(same_inode(&named, &file.metadata()?)),
+        Ok(named) if same_inode(&named, &file.metadata()?) => {
+            crate::secure_file::validate_private_open_file(&directory.path().join(name), file)?;
+            Ok(true)
+        }
+        Ok(_) => Ok(false),
         Err(error) if error.is_not_found() => Ok(false),
         Err(error) => Err(io::Error::other(error)),
     }
