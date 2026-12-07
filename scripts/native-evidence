@@ -975,6 +975,7 @@ import os
 from pathlib import Path
 import select
 import signal
+import subprocess
 import sys
 import time
 
@@ -1059,7 +1060,6 @@ def occupied(directory):
 
 
 def systemctl(*arguments):
-    import subprocess
     return subprocess.run(
         ["systemctl", "--user", *arguments],
         env={"PATH": "/usr/bin:/bin", "XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}"},
@@ -1071,41 +1071,53 @@ def systemctl(*arguments):
 
 
 def loaded(unit):
+    """Whether the user manager still knows `unit`. An unanswered query
+    counts as loaded, so a scope is never reported gone without an answer."""
     try:
         state = systemctl("show", "--property=LoadState", "--value", unit)
+    except subprocess.TimeoutExpired:
+        return True
     except (OSError, ValueError):
         return False
     return state.returncode == 0 and state.stdout.strip() not in ("", "not-found")
 
 
-def settle_scopes(scopes):
+def settle_scopes(scopes, foreign):
     """Fixture processes run in transient user-manager scopes, which systemd
-    collects once they are empty. Check each scope that held one is gone, and
-    stop only those: never a unit no fixture process was seen in."""
+    collects once they are empty. Check each scope that held one is gone.
+    Only an empty one is stopped, and never a unit no fixture process was seen
+    in. A scope that still holds a process is reported, not stopped: whatever
+    runs there outlived the fixture's cleanup."""
     if not scopes or not Path(f"/run/user/{os.getuid()}/systemd/private").exists():
         return
+    # The scope this check or its caller runs in, such as an agent's own
+    # session, holds a fixture process only because it started one.
+    left = sorted(scope for scope in scopes if scope not in foreign)
     deadline = time.monotonic() + 5
-    left = sorted(scopes)
     while left and time.monotonic() < deadline:
         left = [(unit, path) for unit, path in left if loaded(unit)]
         if left:
             time.sleep(0.2)
-    # Every fixture process has exited. A scope something else still runs in,
-    # such as the shell that started the session, isn't the fixture's.
-    left = [(unit, path) for unit, path in left if not occupied(path)]
-    for unit, _ in left:
+    busy = [unit for unit, path in left if occupied(path)]
+    for unit, path in left:
+        if unit in busy:
+            continue
         print("removing leftover fixture scope:", unit, flush=True)
         systemctl("stop", unit)
         systemctl("reset-failed", unit)
-    left = [unit for unit, _ in left if loaded(unit)]
-    if left:
-        raise RuntimeError(f"fixture scopes survived cleanup: {', '.join(left)}")
+    problems = [f"{unit} still runs processes" for unit in busy]
+    problems += [
+        f"{unit} survived stop" for unit, _ in left if unit not in busy and loaded(unit)
+    ]
+    if problems:
+        raise RuntimeError(f"fixture scopes outlived cleanup: {'; '.join(problems)}")
 
 
 def settle(task, excluded):
+    foreign = {scope for pid in excluded if (scope := user_scope(pid)) is not None}
     scopes = set()
     settle_processes(task, excluded, scopes)
-    settle_scopes(scopes)
+    settle_scopes(scopes, foreign)
 
 
 def settle_processes(task, excluded, scopes):

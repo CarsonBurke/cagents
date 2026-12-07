@@ -481,15 +481,21 @@ is removed, as a link that silently drops packets would.
 
 The device has no systemd user manager of its own, so its daemon starts
 outside a user scope, and a terminal check after a daemon restart can't rule
-out another login's `sshd-session`, which a real device reached over SSH
-can. To check recovery as such a device would, create
+out another `sshd-session` on this account, which a real device reached over
+SSH can. To check recovery as such a device would, create
 `devices/fixture-device/user-manager` before the device's daemon starts: the
-device then borrows this computer's user manager, which holds the daemon in a
-transient scope until `stop` ends it. Only on a device without a user manager does the
-refusal stand, as #7017 tracks. `stop` checks that every user-manager scope a
-fixture process ran in is gone once they have exited. It stops one that
-lingers empty, never a scope something else still runs in, and fails if one
-survives.
+device then borrows this computer's user manager, which holds each device
+daemon in its own transient scope until that daemon exits, whether `stop` or
+`--fresh-daemon` ends it, and its terminals in scopes of their own. Anything
+on the device that runs `systemctl --user` reaches this computer's manager
+while the marker exists. Only on a device without a user manager does the
+refusal stand, as #7017 tracks.
+
+`stop` checks the scopes of the fixture processes still running when it
+starts, after ending those processes. It stops a scope that lingers empty
+and fails if that scope survives. It fails on a scope that still holds a
+process and names it, without stopping it. It never touches the scope it or
+its caller runs in, or a unit no fixture process was seen in.
 
 To drop a file-save reply after the write reaches disk, create
 `devices/fixture-device/drop-after-published-file` before opening the
