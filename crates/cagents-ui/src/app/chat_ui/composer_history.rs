@@ -205,6 +205,29 @@ impl Cagents {
         changed
     }
 
+    pub(in crate::app) fn refresh_adopted_chat_prompts(&mut self, alias: CardId, card: CardId) {
+        self.checkpoint_card_recovered_prompts(alias);
+        self.checkpoint_card_recovered_prompts(card);
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) else {
+            return;
+        };
+        // A recalled editor holds a position in this list. The adoption path
+        // that takes an unsent draft has already restored that editor.
+        if runtime.history.recalling_recoverable() {
+            return;
+        }
+        let RecoverySource::Named(scope) = runtime.history.recovery_source() else {
+            return;
+        };
+        let saved = self
+            .durable
+            .recovered_chat_prompts
+            .iter()
+            .find(|saved| &saved.owner == scope)
+            .map_or(&[][..], |saved| saved.prompts.as_slice());
+        runtime.history.refresh_recoverable(scope.clone(), saved);
+    }
+
     fn apply_recovered_prompt_changes(&mut self, changes: Vec<RecoveryChange>) {
         if changes.is_empty() {
             return;
@@ -262,13 +285,22 @@ mod alias_tests {
     fn an_adopted_draft_replaces_the_recalled_prompt_and_survives_down() {
         let recalled_attachment = Attachment::file("/fixture/recalled.png");
         let attachment = Attachment::file("/fixture/adopted.png");
-        for (text, attachments) in [
-            ("Adopted draft", vec![]),
-            ("", vec![attachment.clone()]),
-            ("Adopted draft with attachment", vec![attachment]),
+        for (provider, text, attachments) in [
+            (Provider::Codex, "Adopted draft", vec![]),
+            (Provider::Codex, "", vec![attachment.clone()]),
+            (
+                Provider::Omp,
+                "Adopted draft with attachment",
+                vec![attachment],
+            ),
         ] {
             let mut app = context_inspector_test_app(false);
-            let card = chat_tests::live_chat(&mut app, Some("fixture-thread"));
+            let thread = if provider == Provider::Omp {
+                "12345678-1234-4234-8234-123456789abc"
+            } else {
+                "fixture-thread"
+            };
+            let card = chat_tests::live_chat_for_provider(&mut app, provider, Some(thread));
             let mut saved_alias = app.card_state(card).unwrap().clone();
             let pane = Pane::from_card(&saved_alias, None).unwrap();
             let alias = CardId::new();
@@ -278,6 +310,7 @@ mod alias_tests {
             };
             alias_source.proof.as_mut().unwrap().host_incarnation = "older-fixture-daemon".into();
             let alias_source = alias_source.clone();
+            let recovered_scope = RecoveredChatPromptScope::for_thread(&alias_source, thread);
             let channel = ChannelId::new();
             let durable = Arc::make_mut(&mut app.durable);
             durable.channels.push(ProjectChannel {
@@ -293,6 +326,15 @@ mod alias_tests {
             });
             durable.active_channel = Some(channel);
             durable.cards.push(saved_alias);
+            if let Some(owner) = recovered_scope {
+                durable.recovered_chat_prompts.push(RecoveredChatPrompts {
+                    owner,
+                    prompts: vec![Prompt {
+                        text: "The alias's refused submission".into(),
+                        attachments: vec![recalled_attachment.clone()],
+                    }],
+                });
+            }
             app.shared_views
                 .initialize(Scope::Channel(channel), vec![pane.clone()]);
             app.workspace_model.identity = uuid::Uuid::new_v4();
@@ -341,6 +383,11 @@ mod alias_tests {
             runtime.recall(true);
             assert_eq!(runtime.composer.text(), "Previous sent prompt");
             assert_eq!(runtime.attachments, [recalled_attachment.clone()]);
+            if provider == Provider::Omp {
+                runtime
+                    .history
+                    .remember_recoverable("The canonical pane's refusal".into(), vec![]);
+            }
             assert!(!app.shared_chat_has_local_work(card));
 
             drop(app.reconcile_shared_views());
@@ -369,6 +416,18 @@ mod alias_tests {
             assert_eq!(runtime.composer.text(), text);
             assert_eq!(runtime.attachments, attachments);
             assert!(!runtime.history.is_browsing());
+            if provider == Provider::Omp {
+                drop(app.handle_chat_ui(Action::HistoryOlder(target)));
+                assert_eq!(
+                    chat_tests::chat_runtime(&app, card).composer.text(),
+                    "The canonical pane's refusal"
+                );
+                drop(app.handle_chat_ui(Action::HistoryOlder(target)));
+                let runtime = chat_tests::chat_runtime(&app, card);
+                assert_eq!(runtime.composer.text(), "The alias's refused submission");
+                assert_eq!(runtime.attachments, [recalled_attachment.clone()]);
+                assert_eq!(runtime.unsent_text(), text);
+            }
         }
     }
 }

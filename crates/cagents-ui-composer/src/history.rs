@@ -182,6 +182,13 @@ impl<Editor> History<Editor> {
         }
     }
 
+    /// The caller has checkpointed edits from both panes before adoption.
+    pub fn refresh_recoverable(&mut self, scope: RecoveredChatPromptScope, prompts: &[Prompt]) {
+        self.recoverable
+            .insert(RecoverySource::Named(scope.clone()), prompts.to_vec());
+        self.checkpointed.insert(scope, prompts.to_vec());
+    }
+
     /// Report only work this history edited. Another runtime that loaded the
     /// same thread can keep additional prompts in the window's checkpoint.
     pub fn take_recovery_changes(&mut self) -> Vec<RecoveryChange> {

@@ -16901,24 +16901,29 @@ fn an_omp_refusal_survives_pane_adoption_and_workspace_restart_in_its_profile() 
         assert_eq!(runtime.attachments, [image]);
         drop(restored.handle_chat_ui(Action::HistoryNewer(target)));
 
-        let CardKind::Chat(other) = &mut pane.kind else {
-            unreachable!()
-        };
-        other.id = TerminalId::new();
-        other
-            .launch
-            .recipe
-            .arguments
-            .push("--profile=other-profile".into());
-        view_publishes(&mut restored, vec![pane]);
-        attach_start(&mut restored, card, Some(KNOWN_THREAD));
-        let runtime = chat_runtime(&restored, card);
-        assert!(!runtime.history.recalling_recoverable());
-        assert!(!runtime.history.navigation(true).0);
-        assert_eq!(
-            restored.persistent_workspace().recovered_chat_prompts,
-            saved.recovered_chat_prompts
-        );
+        for arguments in [
+            vec!["--profile=other-profile".to_owned()],
+            vec![
+                "--session-dir".to_owned(),
+                "/another-session-store".to_owned(),
+            ],
+        ] {
+            let mut other_pane = pane.clone();
+            let CardKind::Chat(other) = &mut other_pane.kind else {
+                unreachable!()
+            };
+            other.id = TerminalId::new();
+            other.launch.recipe.arguments.extend(arguments);
+            view_publishes(&mut restored, vec![other_pane]);
+            attach_start(&mut restored, card, Some(KNOWN_THREAD));
+            let runtime = chat_runtime(&restored, card);
+            assert!(!runtime.history.recalling_recoverable());
+            assert!(!runtime.history.navigation(true).0);
+            assert_eq!(
+                restored.persistent_workspace().recovered_chat_prompts,
+                saved.recovered_chat_prompts
+            );
+        }
     });
 }
 

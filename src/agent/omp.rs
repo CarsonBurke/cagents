@@ -107,6 +107,29 @@ pub(super) fn state_root(launch: &LaunchRecipe, home: &Path) -> Option<PathBuf> 
     storage_root(launch, home, "XDG_STATE_HOME")
 }
 
+/// Values of an Oh My Pi launch flag, in invocation order. A standalone
+/// double dash ends flag parsing in both interactive and native modes.
+fn launch_values<'a>(launch: &'a LaunchRecipe, option: &'a str) -> impl Iterator<Item = &'a str> {
+    launch
+        .arguments
+        .iter()
+        .take_while(|argument| argument.as_str() != "--")
+        .enumerate()
+        .filter_map(move |(index, argument)| {
+            if argument == option {
+                launch.arguments.get(index + 1).map(String::as_str)
+            } else {
+                argument.strip_prefix(option)?.strip_prefix('=')
+            }
+        })
+}
+
+pub(crate) fn explicit_session_directory(launch: &LaunchRecipe) -> Option<PathBuf> {
+    launch_values(launch, "--session-dir")
+        .last()
+        .map(|directory| launch.working_directory.join(directory))
+}
+
 fn storage_profile(launch: &LaunchRecipe) -> Option<&str> {
     launch
         .arguments
@@ -157,7 +180,12 @@ pub(crate) fn prompt_namespace(launch: &LaunchRecipe) -> Option<[u8; 32]> {
         explicit("XDG_CONFIG_HOME").map(String::as_str),
         explicit("XDG_STATE_HOME").map(String::as_str),
     ];
-    let encoded = serde_json::to_vec(&settings).expect("storage settings contain only strings");
+    let session_directory = explicit_session_directory(launch);
+    let config: Vec<_> = launch_values(launch, "--config").collect();
+    let profile_flags: Vec<_> = launch_values(launch, "--profile").collect();
+    let cwd = launch_values(launch, "--cwd").last();
+    let encoded =
+        serde_json::to_vec(&(settings, session_directory, config, profile_flags, cwd)).ok()?;
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(b"cagents Oh My Pi recovered prompt storage v1\0");
@@ -277,6 +305,44 @@ mod tests {
             .environment
             .insert("PI_CODING_AGENT_DIR".into(), "custom-agent".into());
         assert_eq!(session_root(&recipe, home), Some(home.join("custom-agent")));
+    }
+
+    #[test]
+    fn prompt_namespaces_keep_explicit_session_stores_and_ordered_overlays_distinct() {
+        let mut launch = LaunchRecipe {
+            program: "omp".into(),
+            arguments: vec!["--session-dir".into(), "owner".into()],
+            working_directory: "/fixture".into(),
+            environment: [("HOME".into(), "/fixture/home".into())].into(),
+            unset_environment: Default::default(),
+        };
+        let original = prompt_namespace(&launch).unwrap();
+        launch.arguments = vec!["--session-dir=/fixture/owner".into()];
+        assert_eq!(prompt_namespace(&launch).unwrap(), original);
+        launch.arguments.push("--session-dir=other".into());
+        assert_ne!(prompt_namespace(&launch).unwrap(), original);
+        launch.arguments = vec![
+            "--session-dir=owner".into(),
+            "--".into(),
+            "--session-dir=other".into(),
+        ];
+        assert_eq!(prompt_namespace(&launch).unwrap(), original);
+
+        launch.arguments = vec![
+            "--session-dir=owner".into(),
+            "--config".into(),
+            "one.yml".into(),
+            "--config=two.yml".into(),
+        ];
+        let overlay = prompt_namespace(&launch).unwrap();
+        assert_ne!(overlay, original);
+        launch.arguments = vec![
+            "--session-dir=owner".into(),
+            "--config=two.yml".into(),
+            "--config".into(),
+            "one.yml".into(),
+        ];
+        assert_ne!(prompt_namespace(&launch).unwrap(), overlay);
     }
 
     #[test]
