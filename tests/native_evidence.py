@@ -3470,10 +3470,17 @@ class RemoteEvidence(unittest.TestCase):
             import signal
             from pathlib import Path
             root = Path(os.environ["STUB_LOG"])
+
+            def publish(name, pid):
+                receipt = root / name
+                pending = receipt.with_suffix(".pending")
+                pending.write_text(str(pid))
+                pending.replace(receipt)
+
             signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
-            (root / "held").write_text(str(os.getpid()))
+            publish("held", os.getpid())
             sent = signal.sigwaitinfo({signal.SIGTERM})
-            (root / "held-ended").write_text(str(sent.si_pid))
+            publish("held-ended", sent.si_pid)
             raise SystemExit(128 + signal.SIGTERM)
         """))
         checkout = self.checkout("after", {"src.rs": "fn main() {}\n"})
@@ -3495,9 +3502,12 @@ class RemoteEvidence(unittest.TestCase):
             with process.stdin:
                 process.stdin.write(script)
 
-        def wait_for(condition) -> None:
+        def wait_for(observe):
             deadline = time.monotonic() + HANG_GUARD
-            while not condition() and time.monotonic() < deadline:
+            while True:
+                observed = observe()
+                if observed or time.monotonic() >= deadline:
+                    return observed
                 time.sleep(0.02)
 
         held = None
@@ -3531,9 +3541,9 @@ class RemoteEvidence(unittest.TestCase):
                 return [pid for pid in children(host) - {main}
                         if any(comm(nap) == "sleep" for nap in children(pid))]
 
-            wait_for(lambda: len(watchers()) == 1)
-            self.assertEqual(len(watchers()), 1, children(host))
-            watcher = watchers()[0]
+            observed_watchers = wait_for(watchers)
+            self.assertEqual(len(observed_watchers), 1, children(host))
+            watcher, = observed_watchers
             # The connection is the stand-in sshd above it; its client, the
             # ssh this machine runs, goes as if the network had.
             connection = host
@@ -3546,8 +3556,12 @@ class RemoteEvidence(unittest.TestCase):
             self.assertTrue((self.logs / "held-ended").exists(), "the host's work outlived its connection")
             # Ended by the watcher, for its connection's end, not by anything here.
             self.assertEqual(int((self.logs / "held-ended").read_text()), watcher)
-            self.assertFalse(Path(f"/proc/{connection}").exists() and
-                             Path(f"/proc/{connection}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z")
+            try:
+                connection_stat = Path(f"/proc/{connection}/stat").read_text()
+            except FileNotFoundError:
+                pass
+            else:
+                self.assertEqual(connection_stat.rsplit(")", 1)[1].split()[0], "Z")
         finally:
             if process.poll() is None:
                 process.kill()
