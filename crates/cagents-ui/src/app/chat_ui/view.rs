@@ -36,6 +36,7 @@ impl From<Option<&Phase>> for ViewTransition<'_> {
         match phase {
             None => Self::Idle,
             Some(Phase::SavingDraft { .. }) => Self::FirstStart,
+            Some(Phase::SavingHistoryResume(_)) => Self::Resuming,
             Some(Phase::Starting(attempt)) if attempt.intent == chat::Intent::Resume => {
                 Self::Resuming
             }

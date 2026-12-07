@@ -298,7 +298,7 @@ pub struct WorkspaceManifest {
     pub repository_navigation: HashMap<CardId, crate::model::RepositoryNavigation>,
     pub workspace_model_identity: Option<uuid::Uuid>,
     pub local_only_cards: HashSet<CardId>,
-    pub history_chat_readers: HashMap<CardId, TerminalId>,
+    pub history_chat_readers: HashMap<CardId, crate::model::SavedHistoryChat>,
     pub pending_chat_admissions: HashMap<CardId, crate::chat::Session>,
     pub pending_terminal_creations: HashSet<CardId>,
     pub cards: Vec<CardSummary>,
@@ -4837,7 +4837,7 @@ fn save_workspace_transaction(
             state.local_only_cards.contains(card)
                 && open_chats
                     .get(*card)
-                    .is_some_and(|source| source.id == **reader)
+                    .is_some_and(|source| source.id == reader.id())
         })
         .collect::<BTreeMap<_, _>>();
     set_metadata(

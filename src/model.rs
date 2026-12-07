@@ -2121,6 +2121,23 @@ pub struct RecoveredChatPrompts {
     pub prompts: Vec<RecoveredChatPrompt>,
 }
 
+/// A local History pane and any exact transition the person asked it to make.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SavedHistoryChat {
+    Reading(TerminalId),
+    Resuming { source: Box<crate::chat::Session> },
+}
+
+impl SavedHistoryChat {
+    pub fn id(&self) -> TerminalId {
+        match self {
+            Self::Reading(id) => *id,
+            Self::Resuming { source } => source.id,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkspaceState {
     pub schema_version: u32,
@@ -2217,7 +2234,7 @@ pub struct WorkspaceState {
     pub local_only_cards: HashSet<CardId>,
     /// Exact local chat readers whose panes restore history without provider ownership.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub history_chat_readers: HashMap<CardId, TerminalId>,
+    pub history_chat_readers: HashMap<CardId, SavedHistoryChat>,
     /// Saved shared sources kept inert until their exact descriptor is admitted.
     /// This is local presentation state, never provider or retirement authority.
     #[serde(default)]

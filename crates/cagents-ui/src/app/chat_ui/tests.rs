@@ -15223,60 +15223,102 @@ fn saved_history_explicit_resume_keeps_the_pane_draft_and_image_unsent() {
 }
 
 #[test]
-fn detached_history_leaves_read_only_only_after_an_explicit_confirmed_resume() {
+fn detached_history_can_attach_the_writer_after_losing_the_resume_reply() {
     let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+    let root = tempfile::tempdir().unwrap();
+    let (writer, _) = crate::session::SessionRuntime::open(
+        root.path().join("state.sqlite3"),
+        crate::model::BootId::new("history-resume-receipt"),
+    )
+    .unwrap();
+    let store = writer.operation_store();
+    app.session = Some(writer);
     let source = reading_saved_history(&mut app, card);
     app.retain_local_pane(card);
     Arc::make_mut(&mut app.durable)
         .history_chat_readers
-        .insert(card, source.id);
+        .insert(card, crate::model::SavedHistoryChat::Reading(source.id));
     let target = chat_runtime(&app, card).target;
+    assert_eq!(
+        app.chat_retry_intent(card, &source),
+        chat::Intent::OpenHistory
+    );
 
-    drop(app.handle_chat_ui(Action::ResumeSaved(target)));
+    let save = app.handle_chat_ui(Action::ResumeSaved(target));
+    assert!(
+        app.chat_ui.attempt(card).is_none(),
+        "storage must answer first"
+    );
+    let checkpoint = crate::app::tests::task_app_message(save);
+    let saved = store
+        .load_workspace(app.durable.id, source.proof.as_ref())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        saved.history_chat_readers.get(&card),
+        Some(&crate::model::SavedHistoryChat::Resuming {
+            source: Box::new(source.clone()),
+        })
+    );
+    drop(app.dispatch(checkpoint));
     let attempt = app.chat_ui.attempt(card).unwrap();
     assert_eq!(attempt.intent, chat::Intent::Start);
     assert_eq!(attempt.session, source);
-    let refused = attempt.target;
-    answer_start(&mut app, refused, Err("Provider unavailable".into()));
-    assert!(app.is_saved_history_reader(card, &source));
 
-    drop(app.handle_chat_ui(Action::Wake(
-        target,
-        Wake::Disconnected("The old reader stopped".into()),
-    )));
-    drop(app.handle_chat_ui(Action::Reconnect(target)));
+    // The writer starts, but the window exits before consuming the reply.
+    drop(app);
+    let mut restored = crate::app::tests::context_inspector_test_app(false);
+    restored.durable = Arc::new(saved);
+    assert_eq!(
+        restored.chat_retry_intent(card, &source),
+        chat::Intent::RestoreExisting
+    );
+    drop(restored.open_chat(card, source.clone(), chat::Intent::Restore));
+    let attempt = restored.chat_ui.attempt(card).unwrap();
+    assert_eq!(attempt.intent, chat::Intent::RestoreExisting);
+    let attached = attempt.target;
+    let mut writable = source.clone();
+    writable.native_continuity = chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+    answer_start(&mut restored, attached, Ok(ready_provider(&writable)));
+    assert!(!restored.is_saved_history_reader(card, &writable));
+    assert_eq!(
+        restored.chat_retry_intent(card, &writable),
+        chat::Intent::Restore
+    );
+    assert!(
+        chat_runtime(&restored, card)
+            .session
+            .native_continuity
+            .retains_provider()
+    );
+    assert!(!restored.pane_is_shared(card));
+}
+
+#[test]
+fn a_history_resume_recovery_that_finds_a_reader_keeps_the_transition() {
+    let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+    let source = reading_saved_history(&mut app, card);
+    app.retain_local_pane(card);
+    Arc::make_mut(&mut app.durable).history_chat_readers.insert(
+        card,
+        crate::model::SavedHistoryChat::Resuming {
+            source: Box::new(source.clone()),
+        },
+    );
+    drop(app.open_chat(card, source.clone(), chat::Intent::Restore));
     let attempt = app.chat_ui.attempt(card).unwrap();
-    assert_eq!(attempt.intent, chat::Intent::OpenHistory);
-    let reopened = attempt.target;
+    assert_eq!(attempt.intent, chat::Intent::RestoreExisting);
+    let attached = attempt.target;
     answer_start(
         &mut app,
-        reopened,
+        attached,
         Ok(Arc::new(ClientHandle::fixture(
             source.clone(),
             saved_history_snapshot(&source),
         ))),
     );
     assert!(app.is_saved_history_reader(card, &source));
-
-    drop(app.handle_chat_ui(Action::ResumeSaved(reopened)));
-    let attempt = app.chat_ui.attempt(card).unwrap();
-    assert_eq!(attempt.intent, chat::Intent::Start);
-    let resumed = attempt.target;
-    let mut writable = source.clone();
-    writable.native_continuity = chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
-    answer_start(&mut app, resumed, Ok(ready_provider(&writable)));
-    assert!(!app.is_saved_history_reader(card, &writable));
-    assert_eq!(
-        app.chat_retry_intent(card, &writable),
-        chat::Intent::Restore
-    );
-    assert!(
-        chat_runtime(&app, card)
-            .session
-            .native_continuity
-            .retains_provider()
-    );
-    assert!(!app.pane_is_shared(card));
+    assert!(app.saved_history_resume_matches(card, &source));
 }
 
 #[test]

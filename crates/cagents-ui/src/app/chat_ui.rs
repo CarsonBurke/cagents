@@ -138,6 +138,7 @@ mod kept_draft;
 use kept_draft::ConfirmedLoss;
 use revised::Revised;
 mod held_first_send;
+mod history_resume;
 mod literal_content;
 mod logical_prose;
 mod opening_name;
@@ -558,6 +559,7 @@ pub enum Action {
     /// Explicitly continue a settled saved-history reader in this same pane.
     /// Restoring a pane never acquires this launch permission.
     ResumeSaved(Target),
+    HistoryResumeCheckpointed(Target, uuid::Uuid, Result<(), String>),
     CopyClosedDraft(Target, u64),
     DiscardClosedDraft(Target, u64),
     SignIn(Target, Account),
@@ -1236,6 +1238,7 @@ impl Action {
             Self::Reconnect(..) => "Reconnect",
             Self::DraftStartCheckpointed(..) => "DraftStartCheckpointed",
             Self::ResumeSaved(..) => "ResumeSaved",
+            Self::HistoryResumeCheckpointed(..) => "HistoryResumeCheckpointed",
             Self::CopyClosedDraft(..) => "CopyClosedDraft",
             Self::DiscardClosedDraft(..) => "DiscardClosedDraft",
             Self::SignIn(..) => "SignIn",
@@ -1434,6 +1437,7 @@ impl Action {
                 | Self::ReopeningReady(..)
                 | Self::ReadyAfterExitedQueue(..)
                 | Self::DraftStartCheckpointed(..)
+                | Self::HistoryResumeCheckpointed(..)
                 | Self::DraftPermissionResolved(..)
                 | Self::RefreshDraftPermissions
                 | Self::FindAvailable
@@ -1671,6 +1675,7 @@ enum Phase {
     SavingDraft {
         target: Target,
     },
+    SavingHistoryResume(Box<history_resume::Checkpoint>),
     Starting(Box<Attempt>),
     Returning {
         target: Target,
@@ -1687,6 +1692,7 @@ impl Phase {
     fn target(&self) -> Target {
         match self {
             Self::SavingDraft { target } => *target,
+            Self::SavingHistoryResume(checkpoint) => checkpoint.target,
             Self::Starting(attempt) => attempt.target,
             Self::Returning { target, .. } | Self::Closing { target, .. } => *target,
         }
@@ -12856,7 +12862,7 @@ impl Cagents {
         if read_history {
             Arc::make_mut(&mut self.durable)
                 .history_chat_readers
-                .insert(card_id, session.id);
+                .insert(card_id, crate::model::SavedHistoryChat::Reading(session.id));
         }
         if read_history
             || (self.history_workspace().is_some()
@@ -12939,8 +12945,8 @@ impl Cagents {
 
     /// Preserve only the exact explicit launch the failed pane was trying.
     pub(super) fn chat_retry_intent(&self, card: CardId, session: &chat::Session) -> chat::Intent {
-        if self.is_saved_history_reader(card, session) {
-            return chat::Intent::OpenHistory;
+        if let Some(intent) = self.saved_history_restore_intent(card, session) {
+            return intent;
         }
         if let Some((request, retry)) = self.chat_ui.explicit_starts.get(&card)
             && request == session
@@ -12960,7 +12966,11 @@ impl Cagents {
 
     pub(super) fn is_saved_history_reader(&self, card: CardId, session: &chat::Session) -> bool {
         self.durable.local_only_cards.contains(&card)
-            && self.durable.history_chat_readers.get(&card) == Some(&session.id)
+            && self
+                .durable
+                .history_chat_readers
+                .get(&card)
+                .is_some_and(|reader| reader.id() == session.id)
     }
 
     pub(super) fn chat_only_holds_history(&self, card: CardId, session: &chat::Session) -> bool {
@@ -14300,7 +14310,9 @@ impl Cagents {
         }
         if let Some(phase) = self.chat_ui.phases.get(&card) {
             return Some(Cow::Borrowed(match phase {
-                Phase::SavingDraft { .. } => "Saving this conversation before connecting.",
+                Phase::SavingDraft { .. } | Phase::SavingHistoryResume(_) => {
+                    "Saving this conversation before connecting."
+                }
                 Phase::Starting(_) => {
                     "Connecting to native chat. Wait for the connection to finish."
                 }
@@ -14989,11 +15001,9 @@ impl Cagents {
         if self.chat_awaiting_admission(card) || self.holds_reopen(card) {
             return Task::none();
         }
-        let intent = if self.is_saved_history_reader(card, &session) {
-            chat::Intent::OpenHistory
-        } else {
-            intent
-        };
+        let intent = self
+            .saved_history_restore_intent(card, &session)
+            .unwrap_or(intent);
         let resume_origin = if source.is_none()
             && !terminate_source
             && matches!(
@@ -15080,6 +15090,8 @@ impl Cagents {
             .startup_gate
             .initial_panes
             .chat_intent(card, initial_session, intent);
+        let attach_history_resume = intent == chat::Intent::RestoreExisting
+            && self.saved_history_resume_matches(card, &session);
         if intent == chat::Intent::OpenHistory {
             self.chat_ui
                 .explicit_starts
@@ -15157,6 +15169,7 @@ impl Cagents {
                             upgrade_admission,
                             pane_start,
                             resume_origin,
+                            attach_history_resume,
                             wake,
                         )
                         .map(|handle| {
@@ -15194,7 +15207,8 @@ impl Cagents {
         upgrade_admission: Option<chat::Session>,
         pane_start: Option<crate::terminal_ipc::PaneChatStart>,
         resume_origin: Option<crate::terminal_ipc::PaneResumeOrigin>,
-        wake: impl Fn(Wake) + Send + Sync + 'static,
+        attach_history_resume: bool,
+        wake: impl Fn(Wake) + Clone + Send + Sync + 'static,
     ) -> Result<ClientHandle, chat::StartFailure> {
         if let Some(canonical) = upgrade_admission {
             ClientHandle::connect_upgrade_with_intent(session, canonical, intent, wake)
@@ -15202,6 +15216,8 @@ impl Cagents {
             ClientHandle::connect_in_pane(pane, session, wake)
         } else if let Some(origin) = resume_origin {
             ClientHandle::resume_in_pane(origin, session, intent, wake)
+        } else if attach_history_resume {
+            history_resume::attach(session, wake)
         } else {
             ClientHandle::connect(session, intent, source, terminate_source, None, wake)
         }
@@ -18565,6 +18581,9 @@ impl Cagents {
             Action::DraftStartCheckpointed(target, attempt, result) => {
                 return self.draft_start_checkpointed(target, attempt, result);
             }
+            Action::HistoryResumeCheckpointed(target, attempt, result) => {
+                return self.history_resume_checkpointed(target, attempt, result);
+            }
             Action::ReadyAfterExitedQueue(target, source, messages, ready) => {
                 if matches!(self.chat_ui.phases.get(&target.card),
                     Some(Phase::Starting(attempt)) if attempt.target == target)
@@ -19139,8 +19158,10 @@ impl Cagents {
                         if let Some(CardRuntime::Chat(runtime)) = self.cards.get(&target.card) {
                             session = runtime.session.clone();
                         }
-                        if attempt.intent == chat::Intent::Start
-                            && self.is_saved_history_reader(target.card, &attempt.session)
+                        if matches!(
+                            attempt.intent,
+                            chat::Intent::Start | chat::Intent::RestoreExisting
+                        ) && self.saved_history_resume_matches(target.card, &attempt.session)
                             && session.id == attempt.session.id
                             && session.launch.session_id == attempt.session.launch.session_id
                             && session.native_continuity.retains_provider()
@@ -20325,16 +20346,7 @@ impl Cagents {
                     if self.chat_awaiting_admission(target.card) || self.holds_reopen(target.card) {
                         return Task::none();
                     }
-                    return self.start_chat_with_upgrade(
-                        target.card,
-                        session,
-                        chat::Intent::Start,
-                        None,
-                        false,
-                        None,
-                        None,
-                        None,
-                    );
+                    return self.checkpoint_history_resume(target, session);
                 }
                 return self.start_chat(target.card, session, chat::Intent::Start, None, false);
             }
