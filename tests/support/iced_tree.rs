@@ -152,6 +152,17 @@ fn extracted_named_children_keep_focus_across_reorder_and_insertion() {
 }
 
 #[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "duplicate widget ID \"failure.copy\" in the state tree")]
+fn extracting_named_state_reports_duplicates_across_branches() {
+    let mut widget = counted(&[("failure.copy", 1), ("failure.copy", 2), ("footer", 3)]);
+    let duplicate = widget.children.remove(1);
+    widget.children[1].children.push(duplicate);
+    let mut tree = Tree::new(&widget as &dyn Widget<(), (), Renderer>);
+    tree.take_all_named();
+}
+
+#[test]
 fn extracted_unnamed_child_restores_state_without_construction() {
     let mut widget = counted(&[("restoration-first", 1), ("restoration-last", 2)]);
     widget.children[0].named = false;
