@@ -2287,9 +2287,16 @@ mod tests {
                 path: name.into(),
             })
             .unwrap_err();
-            ReadRefusal::recognize(&format!(
-                "daemon rejected the request (invalid_request): {error}"
-            ))
+            // As the window receives it: the daemon's refusal, rendered as
+            // the control connection reports it.
+            ReadRefusal::recognize(
+                &crate::control::ControlError::Remote {
+                    code: crate::terminal_ipc::ProtocolErrorCode::InvalidRequest,
+                    message: error,
+                    retryable: false,
+                }
+                .to_string(),
+            )
         };
         assert_eq!(load("report.pdf", b"%PDF-1.7\0"), Some(ReadRefusal::Binary));
         assert_eq!(load("latin1.txt", b"caf\xe9"), Some(ReadRefusal::NotUtf8));

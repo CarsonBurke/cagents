@@ -3958,11 +3958,14 @@ impl Cagents {
         use crate::device_service::ReadRefusal;
         let busy = self.device_ui.busy;
         let reason = match refused.refusal {
-            ReadRefusal::Binary => "This file isn't text, so Files can't show it.",
-            ReadRefusal::NotUtf8 => "This file isn't UTF-8 text, so Files can't show it.",
-            ReadRefusal::TooLarge => {
-                "This file is larger than 512 KiB, the most Files can show and edit."
+            ReadRefusal::Binary => "This file isn't text, so Files can't show it.".to_owned(),
+            ReadRefusal::NotUtf8 => {
+                "This file isn't UTF-8 text, so Files can't show it.".to_owned()
             }
+            ReadRefusal::TooLarge => format!(
+                "This file is larger than {} KiB, the most Files can show and edit.",
+                crate::device_service::MAX_TEXT_BYTES / 1024
+            ),
         };
         let open = crate::ui_controls::button::primary("Open in this computer's app")
             .on_press_maybe(
@@ -7741,13 +7744,18 @@ mod tests {
                 result: Ok(Reply::Text("notes".into())),
             }));
             drop(app.update_device(Action::Read("report.pdf".into())));
-            drop(app.update_device(Action::Loaded {
-                generation: app.device_ui.generation,
-                result: Err(format!(
-                    "daemon rejected the request (invalid_request): {}",
-                    refusal.message()
-                )),
-            }));
+            drop(
+                app.update_device(Action::Loaded {
+                    generation: app.device_ui.generation,
+                    // The daemon's refusal as the control connection renders it.
+                    result: Err(crate::control::ControlError::Remote {
+                        code: crate::terminal_ipc::ProtocolErrorCode::InvalidRequest,
+                        message: refusal.message().into(),
+                        retryable: false,
+                    }
+                    .to_string()),
+                }),
+            );
             let refused = app.device_ui.refused.as_ref().expect("shown as refused");
             assert_eq!(refused.name, Path::new("report.pdf"));
             assert_eq!(refused.refusal, refusal);
