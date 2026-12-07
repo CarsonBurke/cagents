@@ -149,7 +149,7 @@ pub(super) fn returned_pane_source_matches(
         return false;
     }
     match (&source.launch.session_id, &current.launch.session_id) {
-        (Some(source), Some(current)) => source == current,
+        (Some(_), Some(_)) => crate::app::resume_ui::same_conversation(source, current),
         (Some(_), None) => false,
         (None, _) => source.id == current.id,
     }
@@ -268,12 +268,13 @@ impl Cagents {
     /// whose stop was refused, or `card` is the closed pane a shared view put
     /// back after it stopped, which is still to go.
     pub(in crate::app) fn awaits_stop(&self, card: CardId, session: &chat::Session) -> bool {
-        self.pending_pane_removal(card, session)
-            || self.durable.stopping_chats.iter().any(|stopping| {
-                returned_pane_source_matches(&stopping.session, session)
-                    && !self.heard_stopped(stopping.session.id)
-                    && (!stopping.stopped || stopping.card == card)
-            })
+        !self.is_saved_history_reader(card, session)
+            && (self.pending_pane_removal(card, session)
+                || self.durable.stopping_chats.iter().any(|stopping| {
+                    returned_pane_source_matches(&stopping.session, session)
+                        && !self.heard_stopped(stopping.session.id)
+                        && (!stopping.stopped || stopping.card == card)
+                }))
     }
 
     /// Whether this window heard the conversation `id` stop. Its stop stays
@@ -314,7 +315,8 @@ impl Cagents {
                 .filter(|state| {
                     state.existence.is_open()
                         && matches!(&state.kind, CardKind::Chat(session)
-                            if returned_pane_source_matches(&stopping.session, session))
+                            if !self.is_saved_history_reader(state.id, session)
+                                && returned_pane_source_matches(&stopping.session, session))
                 })
                 .map(|state| state.id)
                 .filter(|card| self.awaits_attachment(*card))
@@ -1629,7 +1631,8 @@ impl Cagents {
                     && self.chat_awaiting_admission(state.id)
                     && !self.shared_views.quarantined.contains(&state.id)
                     && matches!(&state.kind, CardKind::Chat(session)
-                        if returned_pane_source_matches(&failure.session, session)
+                        if !self.is_saved_history_reader(state.id, session)
+                            && returned_pane_source_matches(&failure.session, session)
                             && !self.pending_pane_removal(state.id, session))
             })
             .map(|state| state.id)

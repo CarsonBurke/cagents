@@ -203,6 +203,7 @@ pub(super) fn long_lived_workspace() -> WorkspaceState {
         repository_navigation: HashMap::new(),
         workspace_model_identity: None,
         local_only_cards: HashSet::new(),
+        history_chat_readers: Default::default(),
         pending_chat_admissions,
         pending_terminal_creations: HashSet::new(),
     }

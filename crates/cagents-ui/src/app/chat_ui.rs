@@ -12853,6 +12853,11 @@ impl Cagents {
         if let Some(title) = user_title {
             self.chrome_ui.user_titles.insert(card_id, title);
         }
+        if read_history {
+            Arc::make_mut(&mut self.durable)
+                .history_chat_readers
+                .insert(card_id, session.id);
+        }
         if read_history
             || (self.history_workspace().is_some()
                 && !session.native_continuity.retains_provider()
@@ -12934,6 +12939,9 @@ impl Cagents {
 
     /// Preserve only the exact explicit launch the failed pane was trying.
     pub(super) fn chat_retry_intent(&self, card: CardId, session: &chat::Session) -> chat::Intent {
+        if self.is_saved_history_reader(card, session) {
+            return chat::Intent::OpenHistory;
+        }
         if let Some((request, retry)) = self.chat_ui.explicit_starts.get(&card)
             && request == session
             && match self.cards.get(&card) {
@@ -12950,13 +12958,20 @@ impl Cagents {
         }
     }
 
+    pub(super) fn is_saved_history_reader(&self, card: CardId, session: &chat::Session) -> bool {
+        self.durable.local_only_cards.contains(&card)
+            && self.durable.history_chat_readers.get(&card) == Some(&session.id)
+    }
+
     pub(super) fn chat_only_holds_history(&self, card: CardId, session: &chat::Session) -> bool {
-        self.chat_ui
-            .explicit_starts
-            .get(&card)
-            .is_some_and(|(requested, intent)| {
-                requested == session && *intent == chat::Intent::OpenHistory
-            })
+        self.is_saved_history_reader(card, session)
+            || self
+                .chat_ui
+                .explicit_starts
+                .get(&card)
+                .is_some_and(|(requested, intent)| {
+                    requested == session && *intent == chat::Intent::OpenHistory
+                })
             || matches!(self.cards.get(&card), Some(CardRuntime::Chat(runtime))
                 if runtime.session.id == session.id && runtime.snapshot.read_only_reason.is_some())
     }
@@ -14974,6 +14989,11 @@ impl Cagents {
         if self.chat_awaiting_admission(card) || self.holds_reopen(card) {
             return Task::none();
         }
+        let intent = if self.is_saved_history_reader(card, &session) {
+            chat::Intent::OpenHistory
+        } else {
+            intent
+        };
         let resume_origin = if source.is_none()
             && !terminate_source
             && matches!(

@@ -4904,6 +4904,102 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_history_reader_restores_without_taking_the_refused_actor() {
+        use super::super::chat_ui::tests::{live_chat_in, write};
+        use crate::persistence::{SnapshotBase, StateStore};
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let checkout = root.join("checkout");
+        let runtime = root.join("runtime");
+        std::fs::create_dir(&checkout).unwrap();
+        std::fs::create_dir(&runtime).unwrap();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.worktree_protections
+            .use_fixture_runtime(runtime.clone());
+        let original = live_chat_in(
+            &mut app,
+            Provider::Claude,
+            &checkout,
+            Some("7c50b3a3-6f7c-4a41-b4f9-cab5307e692a"),
+        );
+        let source = saved_chat(&app, original).unwrap();
+        let draft = "This draft still belongs to the refused actor";
+        write(&mut app, original, draft);
+        drop(app.update(Message::CloseCard(original)));
+        let stop = app.background_close_for_test(original).unwrap();
+
+        std::fs::remove_dir(&checkout).unwrap();
+        let entry = app.kept_chat_entry(original).unwrap();
+        drop(app.resume_saved_conversation_with_intent(entry, true));
+        let history = app.workspace.focused().unwrap();
+        let reader = saved_chat(&app, history).unwrap();
+        drop(app.update(Message::ChatUi(chat_ui::Action::Retired(
+            stop,
+            Err("Stop was refused".into()),
+        ))));
+        assert_eq!(app.refused_close_of(&source), Some(source.id));
+
+        let snapshot = app.persistent_workspace();
+        let database = root.join("history.sqlite");
+        let boot = crate::model::BootId::new("fixture-boot");
+        let store = StateStore::open(&database, boot.clone()).unwrap();
+        store
+            .save_workspace(
+                &snapshot,
+                SnapshotBase {
+                    workspace: 0,
+                    cards: &std::collections::BTreeMap::new(),
+                },
+            )
+            .unwrap();
+        drop(store);
+        drop(app);
+        std::fs::create_dir(&checkout).unwrap();
+
+        let store = StateStore::open(&database, boot).unwrap();
+        let restored = store.load_workspace(snapshot.id, None).unwrap().unwrap();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.worktree_protections.use_fixture_runtime(runtime);
+        app.workspace = Cagents::rebuild_workspace(&restored);
+        app.chat_ui = chat_ui::State::for_workspace(&restored);
+        app.durable = Arc::new(restored);
+
+        assert!(!app.awaits_stop(history, &reader));
+        let mut other_account = source.clone();
+        other_account.id = TerminalId::new();
+        other_account.launch.recipe.environment.insert(
+            "CLAUDE_CONFIG_DIR".into(),
+            root.join("other-account").into_os_string(),
+        );
+        assert_eq!(app.refused_close_of(&other_account), None);
+        assert!(app.awaits_stop(original, &source));
+        // The saved Stop may reconcile before the History worker publishes
+        // any read-only metadata. It cannot consume the reader's pane.
+        drop(app.resume_stopping_chats());
+        assert_eq!(app.refused_close_of(&source), Some(source.id));
+        assert_eq!(saved_chat(&app, history), Some(reader.clone()));
+        drop(app.initialize_runtimes());
+        assert!(app.chat_start_began(history));
+        assert_eq!(
+            app.chat_retry_intent(history, &reader),
+            chat::Intent::OpenHistory
+        );
+        assert_eq!(app.held_chat_draft(history), None);
+
+        drop(
+            app.update(Message::ChatUi(chat_ui::Action::ReopenRefusedClose(
+                source.id,
+            ))),
+        );
+        let actor = app.workspace.focused().unwrap();
+        assert_ne!(actor, history);
+        assert_eq!(saved_chat(&app, actor).unwrap().id, source.id);
+        assert_eq!(app.held_chat_draft(actor).map(str::trim), Some(draft));
+        assert_eq!(saved_chat(&app, history), Some(reader));
+    }
+
+    #[test]
     fn reopening_a_stopped_panes_draft_does_not_focus_a_detached_reader() {
         use super::super::chat_ui::tests::{live_chat_in, write};
 

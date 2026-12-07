@@ -5968,6 +5968,14 @@ impl Cagents {
                     }
                 }
                 CardKind::Chat(session) => {
+                    if self.is_saved_history_reader(card.id, &session) {
+                        repository_tasks.push(self.open_chat(
+                            card.id,
+                            session,
+                            crate::chat::Intent::OpenHistory,
+                        ));
+                        continue;
+                    }
                     if (self.shared_views.attached.contains(&card.id)
                         && !self.durable.local_only_cards.contains(&card.id))
                         || self.durable.pending_chat_admissions.get(&card.id) == Some(&session)
