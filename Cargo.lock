@@ -1249,7 +1249,7 @@ dependencies = [
 
 [[package]]
 name = "cagents"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "accesskit_unix",
  "arc-swap",
@@ -1369,7 +1369,7 @@ dependencies = [
 
 [[package]]
 name = "cagents-cli"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "base64 0.22.1",
  "cagents",
@@ -1379,6 +1379,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "crossbeam-channel",
+ "ed25519-dalek",
  "imara-diff",
  "libc",
  "png 0.18.1",
@@ -1419,7 +1420,7 @@ dependencies = [
 
 [[package]]
 name = "cagents-dictate"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "clap",
  "cpal",
@@ -1459,9 +1460,11 @@ dependencies = [
 
 [[package]]
 name = "cagents-host"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
+ "aes-gcm",
  "ashpd 0.12.3",
+ "base64 0.22.1",
  "cagents",
  "cagents-chat-host",
  "cagents-conversation-history",
@@ -1477,9 +1480,11 @@ dependencies = [
  "directories",
  "futures-util",
  "getrandom 0.4.3",
+ "hkdf",
  "jiff",
  "libc",
  "notify",
+ "p256",
  "postcard",
  "rusqlite",
  "rustix 1.1.4",
@@ -1577,7 +1582,7 @@ dependencies = [
 
 [[package]]
 name = "cagents-ui"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "async-channel",
  "base64 0.22.1",
@@ -1875,7 +1880,7 @@ dependencies = [
 
 [[package]]
 name = "ceditor"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "cagents",
  "cagents-source-control",

@@ -4,6 +4,7 @@ mod carry;
 mod close_processes;
 #[cfg(test)]
 mod close_tests;
+mod conversation_reports;
 #[cfg(test)]
 mod event_dispatch_tests;
 pub(crate) mod holder;
@@ -51,7 +52,7 @@ use portable_pty::{CommandBuilder, ExitStatus, PtySize};
 use crate::{
     model::{
         LaunchRecipe, TerminalExit, TerminalId, TerminalOutputActivity, TerminalSession,
-        agent_recovery::{AgentProcess, AgentProcessIdentity},
+        agent_recovery::{AgentProcess, AgentProcessIdentity, ForegroundObservation, reports},
     },
     pinned_process::PinnedProcess,
     secure_file::open_private_read_append_file,
@@ -238,7 +239,7 @@ enum Command {
     Restore {
         visible: bool,
     },
-    ObserveAgent(Sender<Option<String>>),
+    ObserveAgent(Sender<ForegroundObservation>),
     PrepareInputHandoff {
         token: Arc<AtomicBool>,
         resumed: Sender<Result<(), String>>,
@@ -2703,6 +2704,11 @@ impl TerminalHandle {
     /// Resolve fresh foreground evidence on the PTY owner thread. This never
     /// sends terminal input or starts a provider process.
     pub fn observe_agent(&self) -> Result<Option<String>, String> {
+        self.observe_conversation()
+            .map(|observation| observation.hint)
+    }
+
+    pub fn observe_conversation(&self) -> Result<ForegroundObservation, String> {
         let (sender, receiver) = crossbeam_channel::bounded(1);
         self.try_command(Command::ObserveAgent(sender))
             .map_err(|error| error.to_string())?;
@@ -3622,6 +3628,8 @@ struct Worker {
     terminal_id: crate::model::TerminalId,
     launch: LaunchRecipe,
     resume_hint: Option<String>,
+    conversation_reports: Option<conversation_reports::Reports>,
+    reported_session: Option<reports::ReportedSession>,
     resume_foreground: Option<libc::pid_t>,
     /// Current timer interval for foreground observation. Grows while the
     /// foreground process group is unchanged and no agent was found.
@@ -3868,6 +3876,24 @@ impl Worker {
                 );
             }
         }
+        for name in [
+            reports::REPORTER_ENV,
+            reports::SOCKET_ENV,
+            reports::TOKEN_ENV,
+        ] {
+            command.env_remove(name);
+        }
+        let conversation_reports = if config.adoption.is_none() {
+            match conversation_reports::Reports::bind(&mut command, published.capture_tx.clone()) {
+                Ok(reports) => Some(reports),
+                Err(error) => {
+                    tracing::debug!(%error, "Conversation reporting is unavailable for this terminal");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         command.env("CAGENTS_TERMINAL_ID", session.id.to_string());
         match crate::instance::development_instance() {
             Some(instance) => command.env(crate::instance::DEVELOPMENT_INSTANCE_ENV, instance),
@@ -3994,13 +4020,25 @@ impl Worker {
                         );
                     }
                 }
-                let _account = crate::account::registry::authorize_spawn(
+                let account_lease = crate::account::registry::authorize_spawn(
                     &environment,
                     None,
                     &execution.program,
                     &execution.arguments,
                 )
                 .map_err(|error| error.to_string())?;
+                if conversation_reports.is_some()
+                    && account_lease.is_some()
+                    && let Some(homes) = crate::account::home::Homes::installation()
+                    && let Some(home) = environment.get("CLAUDE_CONFIG_DIR")
+                    && let Err(error) = reports::install(
+                        &homes,
+                        crate::agent::Provider::Claude,
+                        std::path::Path::new(home),
+                    )
+                {
+                    tracing::debug!(%error, "Could not install the managed conversation hook");
+                }
                 let mut skill_environment: std::collections::BTreeMap<String, String> = environment;
                 if let Some(home) = command.get_env("HOME").and_then(|value| value.to_str()) {
                     skill_environment.insert("HOME".into(), home.into());
@@ -4156,6 +4194,8 @@ impl Worker {
         let worker = Self {
             terminal_id: session.id,
             resume_hint: crate::model::agent_recovery::observed_hint_from_launch(&execution),
+            conversation_reports,
+            reported_session: None,
             resume_foreground: None,
             foreground_poll: FOREGROUND_POLL_MIN,
             last_foreground_observation: std::time::Instant::now(),
@@ -4494,7 +4534,13 @@ impl Worker {
             let viewport_expiration = self.viewport_cache.expire_idle(Instant::now);
             // Output or a busy input queue must not keep resetting discovery's
             // timeout: an agent can start in an existing shell's process group.
-            if self.last_foreground_observation.elapsed() >= self.foreground_poll {
+            if self
+                .conversation_reports
+                .as_ref()
+                .is_some_and(conversation_reports::Reports::pending)
+            {
+                self.refresh_resume_hint(true);
+            } else if self.last_foreground_observation.elapsed() >= self.foreground_poll {
                 self.observe_foreground();
             }
             self.publish_input_settling(carried_command.is_some());
@@ -5256,7 +5302,11 @@ impl Worker {
             }
             Command::ObserveAgent(sender) => {
                 self.refresh_resume_hint(true);
-                let _ = sender.send(self.resume_hint.clone());
+                let _ = sender.send(ForegroundObservation {
+                    hint: self.resume_hint.clone(),
+                    agent: self.agent_process.clone(),
+                    reported_session: self.reported_session.clone(),
+                });
             }
             Command::ObserveAgentProcess(sender) => {
                 let process = self.observe_agent_process().cloned();
@@ -6733,20 +6783,31 @@ impl Worker {
         // One descent answers both questions. Resolving them separately meant
         // two full /proc walks - stat, cmdline, cwd, environ and children per
         // node - for a single observation.
+        let reports = self
+            .conversation_reports
+            .as_ref()
+            .map(conversation_reports::Reports::latest);
         let observation = if self.agent_exited {
             None
         } else {
             foreground
                 .map(|group| {
-                    crate::model::agent_recovery::foreground_observation(group, &self.launch)
+                    crate::model::agent_recovery::foreground_observation(
+                        group,
+                        &self.launch,
+                        reports.as_deref().unwrap_or_default(),
+                    )
                 })
                 // A group that moved mid-walk invalidates what the walk saw.
                 .filter(|_| self.foreground_group() == foreground)
         };
-        let (hint, process) = observation
-            .map(|observation| (observation.hint, observation.agent))
-            .unwrap_or_default();
-        self.adopt_agent_process(process);
+        let ForegroundObservation {
+            hint,
+            agent,
+            reported_session,
+        } = observation.unwrap_or_default();
+        self.reported_session = reported_session;
+        self.adopt_agent_process(agent);
         self.agent_provider = self.agent_process.as_ref().map(|process| process.provider);
         if hint != self.resume_hint {
             self.resume_hint = hint.clone();

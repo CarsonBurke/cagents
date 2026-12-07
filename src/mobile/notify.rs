@@ -76,7 +76,14 @@ pub fn relay_origin(input: &str) -> Result<Url, &'static str> {
         return Err(INVALID);
     }
     let url = Url::parse(input).map_err(|_| INVALID)?;
-    let allowed = match url.host() {
+    public_host(&url).then_some(url).ok_or(INVALID)
+}
+
+/// Whether `url` names a host on the public internet: a public address, or
+/// a domain outside the names reserved for local networks. The daemon still
+/// checks the addresses DNS returns before it connects.
+pub fn public_host(url: &Url) -> bool {
+    match url.host() {
         Some(Host::Domain(host)) => {
             let host = host.trim_end_matches('.');
             host.len() <= 253
@@ -100,8 +107,7 @@ pub fn relay_origin(input: &str) -> Result<Url, &'static str> {
         Some(Host::Ipv4(ip)) => public_address(ip.into()),
         Some(Host::Ipv6(ip)) => public_address(ip.into()),
         None => false,
-    };
-    allowed.then_some(url).ok_or(INVALID)
+    }
 }
 
 fn deserialize_origin<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Url, D::Error> {

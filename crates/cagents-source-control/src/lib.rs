@@ -51,7 +51,17 @@ fn run<E: ProcessExecutor>(
             options,
             previous,
             files,
+            ignored,
         } => {
+            if files && ignored {
+                let (read, ignored) = service.browsing_snapshot_if_changed(
+                    &worktree,
+                    options,
+                    previous.as_ref(),
+                    cancellation,
+                )?;
+                return Ok(RepositoryReply::BrowsingSnapshot { read, ignored });
+            }
             let mut read =
                 service.snapshot_if_changed(&worktree, options, previous.as_ref(), cancellation)?;
             if !files && let SnapshotRead::Changed { snapshot, .. } = &mut read {

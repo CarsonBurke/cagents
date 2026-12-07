@@ -140,6 +140,7 @@ const ROWS: crate::interaction::UniformRows = crate::interaction::UniformRows {
     height: ROW_HEIGHT,
     gap: ROW_GAP,
     padding: LIST_PADDING,
+    rail_in_padding: false,
 };
 
 /// `over` painted on `under`, for a fade that must end in the exact colour

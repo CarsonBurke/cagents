@@ -14,6 +14,7 @@ const MAX_NAMES_BYTES: usize = 1024;
 pub enum Capability {
     WorkspaceSequence,
     WorkspaceSequenceNamed,
+    ChatOpenHistory,
     RecoverTerminal,
     AttachCheckedTerminal,
 }
@@ -22,6 +23,7 @@ impl Capability {
     const ALL: &[Self] = &[
         Self::WorkspaceSequence,
         Self::WorkspaceSequenceNamed,
+        Self::ChatOpenHistory,
         Self::RecoverTerminal,
         Self::AttachCheckedTerminal,
     ];
@@ -30,6 +32,7 @@ impl Capability {
         match self {
             Self::WorkspaceSequence => "workspace.sequence.v1",
             Self::WorkspaceSequenceNamed => "workspace.sequence.named.v1",
+            Self::ChatOpenHistory => "chat.open_history.v1",
             Self::RecoverTerminal => "terminal.recover.v1",
             Self::AttachCheckedTerminal => "terminal.attach_checked.v1",
         }

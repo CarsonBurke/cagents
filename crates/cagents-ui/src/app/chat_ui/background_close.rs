@@ -150,7 +150,8 @@ pub(super) fn returned_pane_source_matches(
     }
     match (&source.launch.session_id, &current.launch.session_id) {
         (Some(source), Some(current)) => source == current,
-        _ => source.id == current.id,
+        (Some(_), None) => false,
+        (None, _) => source.id == current.id,
     }
 }
 
@@ -269,7 +270,7 @@ impl Cagents {
     pub(in crate::app) fn awaits_stop(&self, card: CardId, session: &chat::Session) -> bool {
         self.pending_pane_removal(card, session)
             || self.durable.stopping_chats.iter().any(|stopping| {
-                shares_conversation(&stopping.session, session)
+                returned_pane_source_matches(&stopping.session, session)
                     && !self.heard_stopped(stopping.session.id)
                     && (!stopping.stopped || stopping.card == card)
             })
@@ -313,7 +314,7 @@ impl Cagents {
                 .filter(|state| {
                     state.existence.is_open()
                         && matches!(&state.kind, CardKind::Chat(session)
-                            if shares_conversation(&stopping.session, session))
+                            if returned_pane_source_matches(&stopping.session, session))
                 })
                 .map(|state| state.id)
                 .filter(|card| self.awaits_attachment(*card))
@@ -360,7 +361,9 @@ impl Cagents {
                 && self.chat_awaiting_admission(stopping.card)
                 && self
                     .chat_return_session(stopping.card)
-                    .is_some_and(|session| shares_conversation(&session, &stopping.session))
+                    .is_some_and(|session| {
+                        returned_pane_source_matches(&stopping.session, &session)
+                    })
             {
                 reopens.push(stopping.card);
             }
@@ -826,9 +829,14 @@ impl Cagents {
         // A different conversation the view put in this pane is unrelated
         // to the close. Attach the current actor without reusing that receipt.
         let session = self.chat_return_session(card);
-        if let Some(session) =
-            session.filter(|session| !shares_conversation(session, &close.session))
-        {
+        if let Some(session) = session.filter(|session| {
+            if card == close.card {
+                !returned_pane_source_matches(&close.session, session)
+            } else {
+                !shares_conversation(&close.session, session)
+            }
+        }) {
+            self.forget_saved_draft_echo(card);
             return Task::batch([show, self.open_chat(card, session, chat::Intent::Restore)]);
         }
         let follow_on = match (close.refused, card == close.card) {
@@ -852,7 +860,7 @@ impl Cagents {
             && (self.awaits_attachment(closing.card) || self.chat_awaiting_admission(closing.card))
             && self
                 .chat_return_session(closing.card)
-                .is_some_and(|session| shares_conversation(&session, &closing.session))
+                .is_some_and(|session| returned_pane_source_matches(&closing.session, &session))
     }
 
     /// Whether `card` is an open chat pane that has not yet attached to
@@ -870,6 +878,7 @@ impl Cagents {
     pub(in crate::app) fn reopen_while_closing(
         &mut self,
         entry: &SavedConversation,
+        read_history: bool,
     ) -> Option<Task<Message>> {
         let target = self
             .chat_ui
@@ -877,7 +886,7 @@ impl Cagents {
             .iter()
             .find(|(_, closing)| shares_conversation(&closing.session, &entry.session))
             .map(|(target, _)| *target)?;
-        let (card, placed) = self.reopen_after_stop(entry.clone());
+        let (card, placed) = self.reopen_after_stop(entry.clone(), read_history);
         if let Some(card) = card
             && let Some(closing) = self.chat_ui.background_closes.get_mut(&target)
         {
@@ -938,8 +947,9 @@ impl Cagents {
         card: CardId,
         session: &chat::Session,
     ) -> bool {
-        let matches =
-            |closed: &chat::Session| !closed.is_unstarted() && shares_conversation(closed, session);
+        let matches = |closed: &chat::Session| {
+            !closed.is_unstarted() && returned_pane_source_matches(closed, session)
+        };
         self.pending_pane_removal(card, session)
             || self.chat_ui.stopped_closes.get(&card).is_some_and(matches)
             || self
@@ -988,7 +998,7 @@ impl Cagents {
             .chat_ui
             .background_closes
             .iter()
-            .find(|(_, closing)| shares_conversation(&closing.session, session))
+            .find(|(_, closing)| returned_pane_source_matches(&closing.session, session))
         {
             return Some(SharedChatClose::Pending(*target));
         }
@@ -996,7 +1006,7 @@ impl Cagents {
             .chat_ui
             .stopped_closes
             .get(&card)
-            .is_some_and(|stopped| shares_conversation(stopped, session))
+            .is_some_and(|stopped| returned_pane_source_matches(stopped, session))
         {
             return Some(SharedChatClose::RemoveReturned);
         }
@@ -1190,7 +1200,7 @@ impl Cagents {
                             .all(|pane| self.fenced_close_matches_return(card, &pane.kind))
                 });
             }
-            stopped.is_some_and(|stopped| shares_conversation(stopped, &current))
+            stopped.is_some_and(|stopped| returned_pane_source_matches(stopped, &current))
         });
         if open(self) && !holds_return {
             return self.keep_reused_return(card);
@@ -1261,17 +1271,45 @@ impl Cagents {
     /// Keeps a pane that was to go because another window has put a
     /// different conversation in it, back in sight.
     fn keep_reused_return(&mut self, card: CardId) -> Task<Message> {
+        self.forget_saved_draft_echo(card);
+        let draft_reclaimed = self
+            .durable
+            .pending_chat_pane_removals
+            .get(&card)
+            .or_else(|| self.chat_ui.stopped_closes.get(&card))
+            .cloned()
+            .is_some_and(|source| self.reclaim_reused_pane_draft(card, source));
         // Forgotten while it is still known to have stopped.
         self.forget_stop_of_removed(card);
-        self.forget_pending_pane_removal(card);
+        let removal = Arc::make_mut(&mut self.durable)
+            .pending_chat_pane_removals
+            .remove(&card);
         self.chat_ui.returns_to_remove.remove(&card);
         self.chat_ui.stopped_closes.remove(&card);
+        if draft_reclaimed || removal.is_some() {
+            self.persist();
+        }
         self.show_returned_close(card)
+    }
+
+    /// The closed descriptor still identifies the owner of any saved queue
+    /// even when the stop was refused or its in-memory record is gone.
+    pub(in crate::app) fn reclaim_replaced_closed_chat_draft(
+        &mut self,
+        card: CardId,
+        source: &chat::Session,
+        replacement: &chat::Session,
+    ) {
+        if !source.is_unstarted() && !returned_pane_source_matches(source, replacement) {
+            self.forget_saved_draft_echo(card);
+            self.reclaim_reused_pane_draft(card, source.clone());
+        }
     }
 
     /// Admission is already replacing the pane. Let that path save the
     /// removal together with the replacement and its draft.
     pub(super) fn release_reused_pane_removal(&mut self, card: CardId) -> Task<Message> {
+        self.forget_saved_draft_echo(card);
         Arc::make_mut(&mut self.durable)
             .pending_chat_pane_removals
             .remove(&card);
@@ -1387,7 +1425,7 @@ impl Cagents {
         self.durable.stopping_chats.iter().find(|stopping| {
             stopping.card == card
                 && stopping.refused.is_none()
-                && shares_conversation(&stopping.session, &current)
+                && returned_pane_source_matches(&stopping.session, &current)
         })
     }
 
@@ -1536,7 +1574,8 @@ impl Cagents {
             .stopping_chats
             .iter()
             .find(|stopping| {
-                stopping.refused.is_some() && shares_conversation(&stopping.session, session)
+                stopping.refused.is_some()
+                    && returned_pane_source_matches(&stopping.session, session)
             })
             .map(|stopping| stopping.session.id)
     }
@@ -1647,7 +1686,7 @@ impl Cagents {
         };
         Task::batch([
             scope,
-            self.place_resumed_conversation_in_scope(entry, session, None)
+            self.place_resumed_conversation_in_scope(entry, session, None, false)
                 .1,
         ])
     }

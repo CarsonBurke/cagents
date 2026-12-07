@@ -12,12 +12,16 @@ use super::*;
 pub enum RepositoryRequest {
     /// [`RepositoryService::snapshot_if_changed`]. Without `files` the reply
     /// leaves out the working-file listing, which only a file browser draws
-    /// and which is most of a large worktree's snapshot.
+    /// and which is most of a large worktree's snapshot. With `ignored` as
+    /// well it is [`RepositoryService::browsing_snapshot_if_changed`],
+    /// answered with [`RepositoryReply::BrowsingSnapshot`].
     Snapshot {
         worktree: PathBuf,
         options: SnapshotOptions,
         previous: Option<SnapshotDigest>,
         files: bool,
+        #[serde(default)]
+        ignored: bool,
     },
     History(HistoryRequest),
     /// [`RepositoryService::mention_files`]: the files a composer suggests
@@ -83,6 +87,13 @@ pub enum RepositoryRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RepositoryReply {
     Snapshot(SnapshotRead),
+    /// A snapshot read and the worktree's ignored entries, which only
+    /// [`WorkingFiles::ignored`] and [`WorkingFiles::ignored_directories`]
+    /// hold. Appended: a request that does not ask for them never gets one.
+    BrowsingSnapshot {
+        read: SnapshotRead,
+        ignored: WorkingFiles,
+    },
     History(Vec<CommitSummary>),
     Files(Vec<DiffEntry>),
     BranchComparison(BranchComparison),
@@ -206,6 +217,17 @@ impl RepositoryReply {
         match self {
             Self::PullRequestCreated(outcome) => outcome,
             _ => Err(unexpected("a pull request's outcome")),
+        }
+    }
+
+    /// A snapshot read and the ignored entries read with it. A device
+    /// whose daemon predates [`Self::BrowsingSnapshot`] answers with a
+    /// plain snapshot, which names none.
+    pub fn into_browsing_snapshot(self) -> Result<(SnapshotRead, WorkingFiles), String> {
+        match self {
+            Self::BrowsingSnapshot { read, ignored } => Ok((read, ignored)),
+            Self::Snapshot(read) => Ok((read, WorkingFiles::default())),
+            _ => Err(unexpected("a snapshot")),
         }
     }
 

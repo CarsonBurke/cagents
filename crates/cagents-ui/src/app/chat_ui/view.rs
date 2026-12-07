@@ -1405,7 +1405,7 @@ fn completion_row<'a>(
     message: Option<Message>,
 ) -> Element<'a, Message> {
     menu_row(
-        None,
+        MenuLead::None,
         row.label(),
         row.description,
         Some(completion_kind(row.kind)),
@@ -1494,21 +1494,33 @@ fn activity_row<'a>(
         .into()
 }
 
-/// A one-line row of a composer list: an optional icon, a name, what it
-/// does in muted text cut to the room left, and what kind of thing it is.
+/// What leads a [`menu_row`]: nothing, in a list without icons, or the list
+/// grid's icon column, holding an icon or kept empty so that a row without
+/// one starts its name where the rows with one do.
+enum MenuLead {
+    None,
+    Column(Option<Icon>),
+}
+
+/// A one-line row of a composer list: what leads it, a name, what it does in
+/// muted text cut to the room left, and what kind of thing it is.
 fn menu_row<'a>(
-    icon: Option<Icon>,
+    lead: MenuLead,
     label: impl Into<Cow<'a, str>> + 'a,
     description: impl Into<Cow<'a, str>> + 'a,
     kind: Option<&'a str>,
     highlighted: bool,
 ) -> widget::button::Button<'a, Message> {
     let mut cells: Vec<Element<'a, Message>> = Vec::new();
-    cells.extend(icon.map(|icon| {
-        widget::icon(icon.handle())
-            .size(design::COMPACT_ICON_SIZE)
-            .into()
-    }));
+    if let MenuLead::Column(icon) = lead {
+        cells.push(
+            icon.map_or_else(crate::ui_controls::empty_icon_slot, |icon| {
+                crate::ui_controls::icon_slot(
+                    widget::icon(icon.handle()).size(design::COMPACT_ICON_SIZE),
+                )
+            }),
+        );
+    }
     cells.push(
         design::body(label)
             .wrapping(iced::widget::text::Wrapping::None)
@@ -1532,7 +1544,7 @@ fn menu_row<'a>(
     // The control surface rings keyboard focus, so the row Tab reached
     // does not read as the one under the pointer.
     .class(crate::ui_controls::control_style(highlighted, None))
-    .padding(iced::Padding::from([0.0, step::GAP_S]))
+    .padding(iced::Padding::from([0.0, design::list::INSET]))
     .height(Length::Fixed(COMPLETION_ROW))
     .width(Length::Fill)
 }
@@ -2287,6 +2299,7 @@ impl Cagents {
                     self.card_state(card)
                         .map(|state| self.card_display_title(state)),
                     self.permission_reviewer_for(runtime.session.id),
+                    self.automation_request_cards(card),
                 );
                 if !runtime.closed_elsewhere
                     && let Some(recovery) = self.account_recovery_controls(card)
@@ -4045,6 +4058,7 @@ impl Runtime {
             true,
             None,
             None,
+            Vec::new(),
         )
     }
 
@@ -4071,6 +4085,10 @@ impl Runtime {
         provider_available: bool,
         pane_title: Option<&str>,
         permission_reviewer: Option<crate::permission_review_ui::SessionReview>,
+        // Requests this conversation's agent made of the person outside its
+        // provider's prompts, such as for scheduled work, drawn by the
+        // application beside the provider's own.
+        app_requests: Vec<Element<'a, Message>>,
     ) -> Element<'a, Message> {
         let transition = transition.into();
         let transitioning = !matches!(transition, ViewTransition::Idle);
@@ -4933,6 +4951,27 @@ impl Runtime {
                         REQUEST_CEILING
                     },
                 )
+                .into(),
+            );
+        }
+        // The agent's requests of the application wait in the same place as
+        // its provider's: between the conversation and the composer, and
+        // past the same height they scroll.
+        if !app_requests.is_empty() {
+            content.push(
+                widget::container(crate::interaction::overflow_fade_y(
+                    widget::scrollable(
+                        widget::column::with_children(app_requests)
+                            .spacing(step::GAP_M)
+                            .padding(design::with_vertical_rail(iced::Padding::ZERO)),
+                    )
+                    .direction(iced::widget::scrollable::Direction::Vertical(
+                        design::scrollbar(),
+                    ))
+                    .height(Length::Shrink),
+                    design::base,
+                ))
+                .max_height(REQUEST_CEILING)
                 .into(),
             );
         }
@@ -6399,8 +6438,8 @@ impl Runtime {
                             ),
                         };
                     let highlighted = chosen == Some(index);
-                    let mut button =
-                        menu_row(Some(icon), label.clone(), description, None, highlighted)
+                    let lead = MenuLead::Column(Some(icon));
+                    let mut button = menu_row(lead, label.clone(), description, None, highlighted)
                         .id(card_control_id(target.card, row.id()))
                         .on_press_maybe(pressed);
                     button = button.name(name.map_or(label, Cow::Borrowed));
@@ -6410,7 +6449,13 @@ impl Runtime {
                     let insertion = name.insertion.clone().into_owned();
                     let kind = completion_kind(name.kind);
                     let highlighted = chosen == Some(index);
-                    menu_row(None, name.label(), name.description, Some(kind), highlighted)
+                    menu_row(
+                        MenuLead::Column(None),
+                        name.label(),
+                        name.description,
+                        Some(kind),
+                        highlighted,
+                    )
                         .name(format!("{kind}: {}", name.label()))
                         .on_press_maybe(
                             enabled.then(|| action(Action::ComposerName(target, insertion))),
@@ -6450,7 +6495,8 @@ impl Runtime {
                     design::caption("Nothing matches")
                         .class(cosmic::theme::Text::Custom(design::muted_text)),
                 )
-                .padding([space::XS, step::GAP_S])
+                // On the search field's text column.
+                .padding([space::XS, design::list::label_offset()])
                 .into(),
             );
         } else {

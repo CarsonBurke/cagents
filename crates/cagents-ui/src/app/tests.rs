@@ -1373,7 +1373,7 @@ fn termination_can_commit_exit_with_a_retained_file_operation() {
 
 #[test]
 fn prepared_pr_checkout_rechecks_original_branch_source_and_update_admission() {
-    for changed in ["none", "branch", "source", "update"] {
+    for changed in ["none", "branch", "source", "update", "closing"] {
         let (mut app, project) = pull_request_test_app(&[]);
         let (card, task) = app.add_pull_requests_card("/repo".into());
         drop(task);
@@ -1451,6 +1451,21 @@ fn prepared_pr_checkout_rechecks_original_branch_source_and_update_admission() {
         app.update_prepared = changed == "update";
         let preparation = crate::model::OperationId::new();
         app.preparing_pr_checkouts.insert(card, preparation);
+        app.report_notice(TransientNotice::progress(
+            NoticeKey::PrCheckout(card),
+            "Preparing PR checkout…",
+        ));
+        if changed == "closing" {
+            drop(app.update(Message::CloseCard(card)));
+            assert_eq!(
+                app.workspace.pending_close().map(|close| close.unmounting),
+                Some(card)
+            );
+            assert!(matches!(
+                app.cards.get(&card),
+                Some(CardRuntime::PullRequests(_))
+            ));
+        }
         drop(app.update(Message::PullRequestCheckoutReady {
             card,
             preparation,
@@ -1459,6 +1474,8 @@ fn prepared_pr_checkout_rechecks_original_branch_source_and_update_admission() {
             target,
             result: Ok(prepared),
         }));
+        assert!(!app.notices.has(NoticeKey::PrCheckout(card)));
+        assert!(!app.preparing_pr_checkouts.contains_key(&card));
         assert_eq!(
             app.worktree_dialog.is_some(),
             changed == "none",

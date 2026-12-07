@@ -10,6 +10,7 @@ use crate::{
         client_session::{
             DeadlineReader, DeadlineWriter, ReplyError, connect_until, validate_reply,
         },
+        named::Operation as _,
     },
 };
 use arc_swap::ArcSwap;
@@ -74,6 +75,7 @@ enum ChatStream {
     Proven {
         stream: UnixStream,
         proof: HostSessionProof,
+        can_open_history: bool,
     },
     Bare(UnixStream),
 }
@@ -86,8 +88,13 @@ impl From<UnixStream> for ChatStream {
 
 impl From<crate::control::ControlClient> for ChatStream {
     fn from(client: crate::control::ControlClient) -> Self {
+        let can_open_history = client.supports(ipc::named::ChatOpenHistory::CAPABILITY);
         let (stream, proof) = client.into_handshaken_stream();
-        Self::Proven { stream, proof }
+        Self::Proven {
+            stream,
+            proof,
+            can_open_history,
+        }
     }
 }
 
@@ -1751,13 +1758,34 @@ fn chat_handshake(
     stream: ChatStream,
     codec: &mut FrameCodec,
     expected: Option<&HostSessionProof>,
+    open_history: bool,
 ) -> Result<(UnixStream, HostSessionProof), HandshakeError> {
+    let stream = match stream {
+        ChatStream::Bare(stream) if open_history => {
+            crate::control::ControlClient::from_stream_with_deadline(
+                stream,
+                Instant::now() + CHAT_ATTACH_TIMEOUT,
+            )
+            .map_err(|error| HandshakeError::Transport(error.to_string()))?
+            .into()
+        }
+        stream => stream,
+    };
     let (stream, proof) = match stream {
         ChatStream::Bare(mut stream) => {
             let proof = connect_handshake(&mut stream, codec, expected, CHAT_ATTACH_TIMEOUT)?;
             (stream, proof)
         }
-        ChatStream::Proven { stream, proof } => {
+        ChatStream::Proven {
+            stream,
+            proof,
+            can_open_history,
+        } => {
+            if open_history && !can_open_history {
+                return Err(
+                    "Update this device's daemon to open this saved conversation read-only.".into(),
+                );
+            }
             if let Some(expected) = expected {
                 ipc::validate_proof(Some(expected), &proof)
                     .map_err(|error| HandshakeError::ProofChanged(Some(error)))?;
@@ -1767,6 +1795,37 @@ fn chat_handshake(
     };
     set_chat_timeouts(&stream)?;
     Ok((stream, proof))
+}
+
+fn read_history_attachment(
+    bytes: &[u8],
+    request_id: u64,
+) -> Result<ServerEnvelope, ipc::FrameError> {
+    use ipc::named::{ChatOpenHistory, ChatOpenHistoryReply, Frame};
+    match Frame::<ServerEnvelope>::decode(bytes)? {
+        Frame::Named(reply)
+            if reply.capability() == Some(ChatOpenHistory::CAPABILITY)
+                && reply.request_id == request_id =>
+        {
+            let ChatOpenHistoryReply { session, snapshot } = reply.decode_payload()?;
+            Ok(ServerEnvelope {
+                version: reply.version,
+                request_id: Some(reply.request_id),
+                proof: reply.proof,
+                message: ServerMessage::Response {
+                    response: ServerResponse::ChatAttached { session, snapshot },
+                },
+            })
+        }
+        // The normal attach loop handles early chat updates and a correlated
+        // refusal. A baseline attach success cannot prove this operation.
+        Frame::Baseline(envelope)
+            if !matches!(envelope.message, ServerMessage::Response { .. }) =>
+        {
+            Ok(envelope)
+        }
+        _ => Err(postcard::Error::DeserializeBadEncoding.into()),
+    }
 }
 
 fn set_chat_timeouts(stream: &UnixStream) -> Result<(), String> {
@@ -3079,6 +3138,21 @@ impl ClientHandle {
         {
             return Err("Recovery restoration may only attach existing conversations".into());
         }
+        if intent == Intent::OpenHistory
+            && (source.is_some()
+                || terminate_source
+                || selection.is_some()
+                || account_recovery.is_some()
+                || upgrade_expected.is_some()
+                || pane.is_some()
+                || resume_origin.is_some()
+                || session.terminal.is_some()
+                || session.owned_codex_listener.is_some()
+                || session.native_continuity.retains_provider()
+                || !session.launch.reads_history_once_gone())
+        {
+            return Err("Read-only history must name a saved Claude conversation".into());
+        }
         if intent == Intent::RetryStart
             && (source.is_some()
                 || terminate_source
@@ -3134,14 +3208,17 @@ impl ClientHandle {
             .as_ref()
             .and_then(|session| session.proof.clone())
             .or_else(|| source.clone());
-        let (mut stream, proof) = chat_handshake(stream.into(), &mut codec, expected.as_ref())
-            .map_err(|error| {
-                if unasked {
-                    switch_unasked(error)
-                } else {
-                    connect_failure(error, expected.is_some())
-                }
-            })?;
+        let open_history = intent == Intent::OpenHistory;
+        let (mut stream, proof) =
+            chat_handshake(stream.into(), &mut codec, expected.as_ref(), open_history).map_err(
+                |error| {
+                    if unasked {
+                        switch_unasked(error)
+                    } else {
+                        connect_failure(error, expected.is_some())
+                    }
+                },
+            )?;
         let mut session = session;
         if intent == Intent::Start
             && source.is_none()
@@ -3157,7 +3234,32 @@ impl ClientHandle {
         let mut upgrade_recovery = None;
         let mut resumed_from = None;
         let direct_resume = (intent == Intent::Resume && !retained_resume).then(|| session.clone());
-        let request = if let Some(expected) = upgrade_expected {
+        let expected_history = open_history.then(|| {
+            let mut expected = session.clone();
+            expected.proof = Some(proof.clone());
+            expected
+        });
+        enum AttachRequest {
+            Baseline(Box<ClientRequest>),
+            History(ipc::named::NamedEnvelope),
+        }
+        impl AttachRequest {
+            fn baseline(request: ClientRequest) -> Self {
+                Self::Baseline(Box::new(request))
+            }
+        }
+        let request = if open_history {
+            AttachRequest::History(
+                ipc::named::NamedEnvelope::new(
+                    PROTOCOL_VERSION,
+                    attach_request,
+                    proof.clone(),
+                    ipc::named::ChatOpenHistory::CAPABILITY,
+                    ipc::named::ChatOpenHistory { session },
+                )
+                .map_err(|error| error.to_string())?,
+            )
+        } else if let Some(expected) = upgrade_expected {
             if expected.proof.as_ref() != Some(&proof) {
                 return Err("The canonical chat belongs to a different daemon".into());
             }
@@ -3179,42 +3281,44 @@ impl ClientHandle {
             match receive_upgrade_chat(&mut stream, &mut codec, request_id, &proof)? {
                 ServerResponse::UpgradeChatResolved { session: resolved }
                     if resolved == expected => {}
-                _ => return Err("The daemon did not authenticate the exact canonical chat".into()),
+                _ => {
+                    return Err("The daemon did not authenticate the exact canonical chat".into());
+                }
             }
             upgrade_recovery = Some((session, expected.clone()));
-            ClientRequest::ChatAttach { session: expected }
+            AttachRequest::baseline(ClientRequest::ChatAttach { session: expected })
         } else if let Some((source, automatic)) = account_recovery {
             let execution_environment = native_environment(&session, true);
-            ClientRequest::ChatRecoverAccount {
+            AttachRequest::baseline(ClientRequest::ChatRecoverAccount {
                 source,
                 replacement: session,
                 idle_generation: automatic.map(|(generation, _)| generation),
                 execution_environment,
-            }
+            })
         } else if let Some(token) = selection {
             if intent != Intent::Start || terminate_source {
                 return Err("Selected conversation activation requires a non-destructive shared-server attachment".into());
             }
-            ClientRequest::ChatStartSelected {
+            AttachRequest::baseline(ClientRequest::ChatStartSelected {
                 session,
                 source: source
                     .ok_or("Selected conversation activation requires a proven source terminal")?,
                 token,
-            }
+            })
         } else if let Some(source) = &direct_resume {
-            resume_direct(
+            AttachRequest::baseline(resume_direct(
                 &mut stream,
                 &mut codec,
                 &mut attach_request,
                 &proof,
                 source,
                 wake.as_ref(),
-            )?
+            )?)
         } else if intent == Intent::Resume {
             // Only this daemon's own proof names the ended actor it still
             // holds. A card from an earlier incarnation has no actor here to
             // retire, and its ordinary restore already resumes it from disk.
-            if session.proof.as_ref() != Some(&proof) {
+            AttachRequest::baseline(if session.proof.as_ref() != Some(&proof) {
                 restore(
                     &mut stream,
                     &mut codec,
@@ -3239,7 +3343,7 @@ impl ClientHandle {
                     resume_origin,
                     wake.as_ref(),
                 )?
-            }
+            })
         } else if intent == Intent::Start
             && crate::upgrade::floor::load()
                 .is_ok_and(|ledger| ledger.resume_source(&session).is_some())
@@ -3278,12 +3382,12 @@ impl ClientHandle {
             };
             resumed_from = Some(session);
             let execution_environment = native_environment(&prepared, true);
-            ClientRequest::ChatStart {
+            AttachRequest::baseline(ClientRequest::ChatStart {
                 session: prepared,
                 source: None,
                 terminate_source: false,
                 execution_environment,
-            }
+            })
         } else if intent == Intent::Start {
             // A direct actor can be replaced at the same allocation. Read
             // its exact eligible receipt before sending the replacing Start.
@@ -3304,7 +3408,7 @@ impl ClientHandle {
                 )?;
             }
             let execution_environment = native_environment(&session, source.is_none());
-            match pane {
+            AttachRequest::baseline(match pane {
                 Some(pane) => ClientRequest::ChatStartInPane {
                     pane,
                     session,
@@ -3316,9 +3420,9 @@ impl ClientHandle {
                     terminate_source,
                     execution_environment,
                 },
-            }
+            })
         } else {
-            restore(
+            AttachRequest::baseline(restore(
                 &mut stream,
                 &mut codec,
                 &mut attach_request,
@@ -3329,26 +3433,33 @@ impl ClientHandle {
                 intent,
                 resume_origin,
                 wake.as_ref(),
-            )?
+            )?)
         };
-        if crate::device::is_remote() {
+        let baseline = match &request {
+            AttachRequest::Baseline(request) => Some(request.as_ref()),
+            AttachRequest::History(_) => None,
+        };
+        if crate::device::is_remote()
+            && let Some(request) = baseline
+        {
             require_antigravity_resume_policy(
                 &mut stream,
                 &mut codec,
                 &mut attach_request,
                 &proof,
-                &request,
+                request,
             )?;
         }
-        if let ClientRequest::ChatStart { session, .. } = &request
+        if let Some(ClientRequest::ChatStart { session, .. }) = baseline
             && resumed_from.is_some()
         {
             // A proved successor is attached under the identity the daemon
             // allocated for it, never the stranded allocation's.
             id = session.id;
         }
-        let pane_retry =
-            matches!(&request, ClientRequest::ChatStartInPane { .. }).then(|| request.clone());
+        let pane_retry = baseline
+            .filter(|request| matches!(request, ClientRequest::ChatStartInPane { .. }))
+            .cloned();
         let pane_deadline = Instant::now() + Duration::from_secs(15);
         let mut pane_wait = Duration::from_millis(50);
         // A switch cancelled by now is never asked for; one cancelled from
@@ -3357,25 +3468,28 @@ impl ClientHandle {
             .as_ref()
             .map(|cancel| cancel.ask(&stream))
             .transpose()?;
-        codec
-            .write(
-                &mut DeadlineWriter::new(&mut stream, Instant::now() + CHAT_IO_TIMEOUT),
+        let mut writer = DeadlineWriter::new(&mut stream, Instant::now() + CHAT_IO_TIMEOUT);
+        let sent = match request {
+            AttachRequest::Baseline(request) => codec.write(
+                &mut writer,
                 &ClientEnvelope {
                     version: PROTOCOL_VERSION,
                     request_id: attach_request,
                     proof: Some(proof.clone()),
-                    request,
+                    request: *request,
                 },
-            )
-            .map_err(|error| {
-                // Cancelling closed the write side under the request, so
-                // the daemon read at most part of it and did nothing.
-                if switch_cancel.as_ref().is_some_and(SwitchCancel::cancelled) {
-                    switch_withdrawn()
-                } else {
-                    error.to_string().into()
-                }
-            })?;
+            ),
+            AttachRequest::History(history) => codec.write(&mut writer, &history.wire()),
+        };
+        sent.map_err(|error| {
+            // Cancelling closed the write side under the request, so
+            // the daemon read at most part of it and did nothing.
+            if switch_cancel.as_ref().is_some_and(SwitchCancel::cancelled) {
+                switch_withdrawn()
+            } else {
+                error.to_string().into()
+            }
+        })?;
         // Activity can race the attach response after subscription is installed.
         // Keep only the newest scalar state; the snapshot generation fences any
         // edge older than the handshake snapshot.
@@ -3391,7 +3505,14 @@ impl ClientHandle {
         let (session, mut initial) = loop {
             #[cfg(feature = "ui")]
             let health_request = crate::daemon_health::begin();
-            let frame = codec.read(&mut DeadlineReader::new(&mut stream, attach_deadline));
+            let mut reader = DeadlineReader::new(&mut stream, attach_deadline);
+            let frame = if open_history {
+                codec.read_decoding(&mut reader, |payload| {
+                    read_history_attachment(payload, attach_request)
+                })
+            } else {
+                codec.read(&mut reader)
+            };
             #[cfg(feature = "ui")]
             match &frame {
                 Err(error) => crate::daemon_health::frame_with_budget(
@@ -3517,14 +3638,18 @@ impl ClientHandle {
                         // conversation. The same action cannot recover it.
                         failure.recovery = super::Recovery::Blocked;
                     }
-                    if intent == Intent::RestoreExisting && !failure.recovery.is_blocked() {
+                    if matches!(intent, Intent::RestoreExisting | Intent::OpenHistory)
+                        && !failure.recovery.is_blocked()
+                    {
                         // An ordinary recovery attachment cannot enter the
                         // account-recovery path, whose callback starts a
                         // provider. Account changes remain explicit actions.
                         // A typed permanent refusal stays blocked: repeating
                         // the same attachment cannot succeed.
                         failure.recovery = super::Recovery::Retry;
-                        failure.message.push_str(" This recovery pane only attaches existing conversations. Restore its account in Settings if needed, then choose Start or Resume explicitly; Retry only attempts attachment.");
+                        if intent == Intent::RestoreExisting {
+                            failure.message.push_str(" This recovery pane only attaches existing conversations. Restore its account in Settings if needed, then choose Start or Resume explicitly; Retry only attempts attachment.");
+                        }
                     }
                     return Err(failure);
                 }
@@ -3532,6 +3657,9 @@ impl ClientHandle {
             }
         };
         drop(switch_asked);
+        if expected_history.is_some_and(|expected| expected != session) {
+            return Err("The daemon did not open the exact saved-history reader".into());
+        }
         if let Some(source) = direct_resume
             && (!matches_direct_resume(&source, &session, &initial)
                 || initial.exited

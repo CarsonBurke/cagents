@@ -496,6 +496,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 host: Some("desktop".into()),
                 conversation_details: false,
                 features: Vec::new(),
+                push: None,
             })),
         ),
         (
@@ -506,6 +507,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 host: Some("desktop".into()),
                 conversation_details: true,
                 features: Vec::new(),
+                push: None,
             })),
         ),
         (
@@ -516,6 +518,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 host: Some("desktop".into()),
                 conversation_details: true,
                 features: vec![Feature::ConversationDetails],
+                push: None,
             })),
         ),
         (
@@ -526,6 +529,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 host: Some("desktop".into()),
                 conversation_details: true,
                 features: vec![Feature::ConversationDetails, Feature::Sidebar],
+                push: None,
             })),
         ),
         (
@@ -540,6 +544,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     Feature::Sidebar,
                     Feature::RequestSummaries,
                 ],
+                push: None,
             })),
         ),
         (
@@ -554,6 +559,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     Feature::TypedAnswers,
                     Feature::ActionNotes,
                 ],
+                push: None,
             })),
         ),
         (
@@ -633,6 +639,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     Feature::ChatSettings,
                     Feature::SlashCommands,
                 ],
+                push: None,
             })),
         ),
         (
@@ -1107,6 +1114,43 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
             event(Event::TerminalEnded(TerminalEnded {
                 session: session(),
                 message: "The terminal is no longer running this agent.".into(),
+            })),
+        ),
+        (
+            "notifications.register",
+            request(
+                40,
+                Call::RegisterPush {
+                    phone: "SHA256:lbmsoA0yIEcEiVDRnMWuzm+nV+3ZEEpVIURqFoeSspg".into(),
+                    endpoint: "https://fcm.googleapis.com/fcm/send/dSHQ9ZDV2wk:APA91bG".into(),
+                    p256dh: "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4".into(),
+                    auth: "BTBZMqHH6r4Tts7J_aSIgg".into(),
+                    signature: "AAAAC3NzaC1lZDI1NTE5AAAAQMrOBiS3PRPJJ3sOSSCu0l0DKHXiu955AiGXOe35oHowDpgXTP0MUbrxldbJ7lY6sR_01S7YaITspxO3-g01fwU".into(),
+                },
+            ),
+        ),
+        (
+            "notifications.unregister",
+            request(
+                41,
+                Call::UnregisterPush {
+                    phone: "SHA256:lbmsoA0yIEcEiVDRnMWuzm+nV+3ZEEpVIURqFoeSspg".into(),
+                    signature: "AAAAC3NzaC1lZDI1NTE5AAAAQBcaHcZrBaMongbVk6AkH0ScqsaNYGs5LoTbs_DIDIf9pZy2f1qJS6a8lgVM98tyxJN4uyoNW2YWkGpo4wPJaAc".into(),
+                },
+            ),
+        ),
+        (
+            "welcome push wake",
+            server(ServerLine::Welcome(Welcome {
+                api: 1,
+                server_version: "0.3.1".into(),
+                host: Some("desktop".into()),
+                conversation_details: true,
+                features: vec![Feature::ConversationDetails, Feature::PushWake],
+                push: Some(PushKey {
+                    vapid: "BDd3_hVL9fZi9Ybo2UUzA284WG5FZR30_95YeZJsiApwXKpNcF1rRPF3foIiBHXRdJI2Qhumhf6_LFTeZaNndIo".into(),
+                    challenge: "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8".into(),
+                }),
             })),
         ),
         (

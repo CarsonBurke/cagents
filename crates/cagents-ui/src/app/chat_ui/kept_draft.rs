@@ -151,6 +151,7 @@ impl Cagents {
     /// its runtime is dropped, less what the reader confirmed this close
     /// discards.
     pub(in crate::app) fn keep_unsent_on_close(&mut self, card: CardId) -> bool {
+        self.checkpoint_card_recovered_prompts(card);
         let session = match self.card_state(card).map(|state| &state.kind) {
             Some(CardKind::Chat(session)) => session.id,
             Some(CardKind::Terminal(terminal)) => {
@@ -231,18 +232,30 @@ impl Cagents {
         }
         draft.returned_terminal = Some(terminal);
         let origin = existing.unwrap_or_default();
-        if existing.is_none() {
-            let Some(mut archive) = self.card_state(card).cloned() else {
-                return false;
-            };
-            archive.title = self.card_display_title(&archive).to_owned();
-            archive.id = origin;
-            archive.existence =
-                super::super::project_ui::removed_existence("chat returned to terminal");
-            archive.kind = CardKind::Chat(source);
-            Arc::make_mut(&mut self.durable).cards.push(archive);
+        if existing.is_none()
+            && !self.save_closed_draft_origin(card, origin, source, "chat returned to terminal")
+        {
+            return false;
         }
         self.record_kept_draft(origin, draft)
+    }
+
+    fn save_closed_draft_origin(
+        &mut self,
+        card: CardId,
+        origin: CardId,
+        source: chat::Session,
+        reason: &str,
+    ) -> bool {
+        let Some(mut archive) = self.card_state(card).cloned() else {
+            return false;
+        };
+        archive.title = self.card_display_title(&archive).to_owned();
+        archive.id = origin;
+        archive.existence = super::super::project_ui::removed_existence(reason);
+        archive.kind = CardKind::Chat(source);
+        Arc::make_mut(&mut self.durable).cards.push(archive);
+        true
     }
 
     pub(in crate::app) fn terminal_return_draft(
@@ -582,6 +595,55 @@ impl Cagents {
 
     pub(in crate::app) fn reclaim_kept_draft_for_actor(&mut self, closed: CardId) -> bool {
         self.reclaim_kept_draft_mode(closed, true)
+    }
+
+    /// A shared pane now holds another conversation. Its local composer may
+    /// return as unsent work, while any waiting messages keep their origin.
+    pub(super) fn reclaim_reused_pane_draft(
+        &mut self,
+        card: CardId,
+        source: chat::Session,
+    ) -> bool {
+        if !self.durable.kept_chat_drafts.contains_key(&card) {
+            return false;
+        }
+        let mut draft = Arc::make_mut(&mut self.durable)
+            .kept_chat_drafts
+            .remove(&card)
+            .expect("the pane has a saved draft");
+        if unix_millis().saturating_sub(draft.closed_at_unix_ms) > KeptChatDraft::RETENTION_MS {
+            return true;
+        }
+        if !draft.text.is_empty() {
+            let current = self.chat_ui.drafts.entry(card).or_default();
+            if !current.is_empty() {
+                draft.text.push('\n');
+                draft.text.push_str(current);
+            }
+            *current = std::mem::take(&mut draft.text);
+        }
+        if !draft.attachments.is_empty() {
+            let attachments = self.chat_ui.draft_attachments.entry(card).or_default();
+            draft.attachments.append(attachments);
+            *attachments = std::mem::take(&mut draft.attachments);
+        }
+        draft.sending = false;
+        draft.sent_after = SentAfter::default();
+        if !draft.waiting.is_empty()
+            && !draft
+                .confirmed_waiting
+                .as_ref()
+                .and_then(|proof| proof.receipt_key())
+                .is_some_and(|key| self.returned_chat_queue(card, key))
+        {
+            let origin = CardId::new();
+            if self.save_closed_draft_origin(card, origin, source, "chat pane reused") {
+                Arc::make_mut(&mut self.durable)
+                    .kept_chat_drafts
+                    .insert(origin, draft);
+            }
+        }
+        true
     }
 
     fn reclaim_kept_draft_mode(&mut self, closed: CardId, await_recipient: bool) -> bool {

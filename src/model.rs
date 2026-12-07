@@ -1212,7 +1212,7 @@ impl TerminalSession {
             }
             // Current recognition-only evidence withholds exact identity:
             // the original argv may still name a conversation since cleared.
-            if agent_recovery::observed_launch_from_hint(hint).is_some() {
+            if agent_recovery::withholds_original_resume(hint) {
                 return None;
             }
         }
@@ -2078,6 +2078,49 @@ impl ProviderConversation {
     }
 }
 
+/// A provider-declined submission kept separately from an active composer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveredChatPrompt {
+    pub text: String,
+    pub attachments: Vec<crate::chat::Attachment>,
+}
+
+/// The exact Oh My Pi thread in a launch's provider storage namespace.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct RecoveredChatPromptScope {
+    thread: String,
+    working_directory: PathBuf,
+    storage: [u8; 32],
+}
+
+impl RecoveredChatPromptScope {
+    pub fn for_thread(session: &crate::chat::Session, thread: &str) -> Option<Self> {
+        if session.launch.provider != crate::agent::Provider::Omp || thread.is_empty() {
+            return None;
+        }
+        Some(Self {
+            thread: thread.to_owned(),
+            working_directory: session.launch.recipe.working_directory.clone(),
+            storage: crate::agent::omp_prompt_namespace(&session.launch.recipe)?,
+        })
+    }
+
+    pub fn thread(&self) -> &str {
+        &self.thread
+    }
+
+    pub fn belongs_to(&self, session: &crate::chat::Session) -> bool {
+        Self::for_thread(session, &self.thread).as_ref() == Some(self)
+    }
+}
+
+/// Ordered, unsent submissions for one exact provider/account identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveredChatPrompts {
+    pub owner: RecoveredChatPromptScope,
+    pub prompts: Vec<RecoveredChatPrompt>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkspaceState {
     pub schema_version: u32,
@@ -2127,6 +2170,9 @@ pub struct WorkspaceState {
     /// keyed by the chat's card: see [`UpdateHeldPrompt`].
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub chat_update_held: HashMap<CardId, Vec<UpdateHeldPrompt>>,
+    /// Provider-declined prompts outlive a runtime and its pane allocation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recovered_chat_prompts: Vec<RecoveredChatPrompts>,
     /// What chats closed in this window had not sent, keyed by the closed
     /// card, so reopening the conversation brings it back to the composer.
     #[serde(default)]
@@ -2200,6 +2246,7 @@ impl Default for WorkspaceState {
             chat_draft_models: HashMap::new(),
             chat_waiting_messages: HashMap::new(),
             chat_update_held: HashMap::new(),
+            recovered_chat_prompts: Vec::new(),
             kept_chat_drafts: HashMap::new(),
             returned_chat_queues: BTreeMap::new(),
             stopping_chats: Vec::new(),

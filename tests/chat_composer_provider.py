@@ -50,6 +50,50 @@ class Provider(unittest.TestCase):
         return [block.get("text") for frame in output if frame.get("type") == "assistant"
                 for block in frame["message"]["content"] if block.get("type") == "text"]
 
+    def test_mobile_scene_stream_completes_its_first_turn(self):
+        task = self.root
+        self.root = task / "fixture"
+        self.config = self.root / "home/.claude"
+        self.config.mkdir(parents=True)
+        commands = task / "bin"
+        commands.mkdir()
+        sleep = commands / "sleep"
+        sleep.write_text("#!/bin/sh\nexit 0\n")
+        sleep.chmod(0o700)
+        evidence = commands / "evidence"
+        evidence.write_text('''#!/bin/sh
+case "$*" in
+    'cli --json channel list '*) printf '%s\\n' "$MOBILE_FIXTURE_CHANNELS" ;;
+    'cli --json agent spawn '*)
+        case "$*" in
+            *'--channel invoice '*) cp "$CLAUDE_CONFIG_DIR/fixture-frames.jsonl" "$CLAUDE_CONFIG_DIR/recorded-frames" ;;
+        esac
+        printf '%s\\n' '{"data":{"agent":{"id":"offline-agent"}}}' ;;
+    'cli --json ls --all') printf '%s\\n' '{"data":{"sessions":[]}}' ;;
+    'cli terminal spawn '*) : ;;
+    *) exit 2 ;;
+esac
+''')
+        evidence.chmod(0o700)
+        channels = ["Markdown export", "Eval harness", "Flaky login test",
+                    "Sidebar rail", "Crash on resume", "Invoice rounding"]
+        env = {"HOME": str(self.root / "home"), "CLAUDE_CONFIG_DIR": str(self.config),
+               "CAGENTS_EVIDENCE_TASK": str(task), "CAGENTS_EVIDENCE_TOOL": str(evidence),
+               "MOBILE_FIXTURE_CHANNELS": json.dumps([{"title": title, "id": title.split()[0].lower()}
+                                                      for title in channels]),
+               "PATH": f"{commands}:/usr/local/bin:/usr/bin:/bin"}
+        scene = SCRIPT.with_name("mobile-scene.sh")
+        for action in ("live", "stream"):
+            subprocess.run([str(scene), action], env=env, check=True, timeout=HANG_GUARD)
+        (self.config / "recorded-frames").rename(self.config / "fixture-frames.jsonl")
+        (self.config / "fixture-stream-reply").write_text("0\n240\n")
+
+        result, output, _ = self.run_provider()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("The drift came from rounding", self.texts(output)[-1])
+        self.assertEqual([frame["subtype"] for frame in output if frame.get("type") == "result"],
+                         ["success"])
+
     def test_side_question_is_answered_beside_a_running_turn_and_never_recorded(self):
         def side(request_id, question, history=()):
             return {"type": "control_request", "request_id": request_id,

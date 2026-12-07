@@ -37,7 +37,7 @@ fn a_phone_from_before_features_still_connects_and_keeps_its_details() {
         panic!("not a hello");
     };
     let api_version = negotiate(&hello).unwrap();
-    let line = serde_json::to_value(api::ServerLine::Welcome(welcome(api_version))).unwrap();
+    let line = serde_json::to_value(api::ServerLine::Welcome(welcome(api_version, None))).unwrap();
     let installed: InstalledWelcome = serde_json::from_value(line.clone()).unwrap();
     assert_eq!(installed.api, 1);
     assert!(installed.conversation_details);
@@ -58,7 +58,18 @@ fn a_phone_from_before_features_still_connects_and_keeps_its_details() {
 
 #[test]
 fn every_advertised_feature_is_named_and_the_legacy_flag_agrees() {
-    let welcome = welcome(api::API_VERSION);
+    let push = api::PushKey {
+        vapid: "BKey".into(),
+        challenge: "Challenge".into(),
+    };
+    let welcome = welcome(api::API_VERSION, Some(push.clone()));
+    assert!(welcome.features.contains(&api::Feature::PushWake));
+    assert_eq!(welcome.push, Some(push));
+    assert!(
+        !super::welcome(api::API_VERSION, None)
+            .features
+            .contains(&api::Feature::PushWake)
+    );
     assert!(!welcome.features.contains(&api::Feature::Unknown));
     let mut unique = welcome.features.clone();
     unique.sort();

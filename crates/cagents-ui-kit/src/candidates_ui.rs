@@ -1530,10 +1530,7 @@ impl<'a> View<'a> {
                     .spacing(space::S)
                     .align_y(Alignment::Center),
             )
-            .padding(Padding {
-                left: f32::from(design::ROW_ICON_SIZE) + space::S,
-                ..Padding::ZERO
-            })
+            .padding(Padding::ZERO.left(design::list::TEXT_INDENT))
             .into(),
         ])
         .spacing(space::XXS);

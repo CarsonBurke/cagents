@@ -107,3 +107,49 @@ attention ledger when **Show message previews** is enabled for desktop
 notifications. A title can come from a bounded label based on the first
 message. Alerts use generic text when a title is unavailable. The relay receives
 no separate message excerpts, request contents or workspace paths.
+
+## Phone alerts through the cagents app
+
+The cagents app can subscribe to wakes from the computers it is paired with,
+through the push service on the phone, such as Firebase Cloud Messaging or a
+UnifiedPush distributor. No ntfy topic or setup on the computer is needed. When
+the daemon records a request or failure, it wakes the phone. The app then
+connects over SSH, reads the notices and shows them itself. With
+`cagents mobile notify set --finished true`, successful completions wake the
+phone too. When you read a notice that woke the phone, on any device, the
+daemon wakes the phone again so that it can withdraw the alert.
+
+Each wake is encrypted to the phone (RFC 8291) and says only what kind it is
+(needs you, finished or cleared) beside a random marker. If the app can't reach
+the computer after a wake that says an agent needs you, it shows a generic
+“An agent needs you” alert. The push service sees the endpoint, the size and
+time of each wake, its urgency, and one of the labels `needs`, `done` or
+`clear`, but not titles, messages or which conversation woke the phone. The
+label lets a push service replace an undelivered wake with a newer one, though
+services don't always do so.
+
+The daemon limits wakes itself. A burst of requests sends one wake about two
+seconds later, and finished agents and read notices gather for 30 seconds into
+one normal-urgency wake. A request answered before its wake goes sends none.
+Wakes to one phone are at least 10 seconds apart. After 20 high-urgency wakes
+to a phone in an hour, further requests that hour still wake it, at normal
+urgency, which a phone in Doze may deliver later. A wake about a request is
+retried, backing off to five minutes, until it would expire after an hour;
+other wakes expire after six hours and are tried at most three times. The
+daemon honors the service's rate limits.
+
+The daemon signs wakes with a key stored in `mobile-push-vapid.key` beside the
+notification settings. The app's registrations are stored in
+`mobile-push.json`. Both files are readable only by you. Each registration
+belongs to one pairing: to register or unregister, the app signs a challenge
+from that connection with its paired SSH key, so one paired device can't
+register as another. The daemon checks the pairing again before each wake.
+Removing a phone in cagents deletes its registration, and replacing the SSH
+pairing stops the wakes and discards the registration at the next wake.
+
+The app registers again each time it connects, which also picks up a new
+signing key if `mobile-push-vapid.key` was deleted. Push wakes and ntfy alerts
+share the pairing's private notification record. If that record is lost, the
+next push registration or `cagents mobile notify set --phone` makes a new one,
+and the other must be set up again: the app registers again when it next
+connects, and ntfy needs `set --phone` and `subscribe`.

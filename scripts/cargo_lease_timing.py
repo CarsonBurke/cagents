@@ -21,7 +21,8 @@ RECORD_BYTES = 512
 SUMMARY_BYTES = 8 * 1024
 MAX_DURATION_MS = 7 * 24 * 60 * 60 * 1000
 DURATIONS = {"sync_ms", "prepare_ms", "build_ms", "probe_ms", "share_wait_ms", "combined_ms"}
-REPEATED = {"build_ms", "combined_ms", "probe_ms", "share_wait_ms"}
+REPEATED = {"build_ms", "combined_ms", "probe_ms", "share_wait_ms", "conditional_shares"}
+CONDITIONAL_BLOCKERS = {"host_memory", "slice_memory", "pressure", "memory_unavailable", "reservation"}
 RUN_MARKERS = {"run_started_ns", "run_finished_ns"}
 PACKAGE = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_-]{0,63}")
 VERSION = re.compile(r"[0-9][a-zA-Z0-9.+-]{0,47}")
@@ -88,6 +89,10 @@ def valid(event, values):
     value = values[0]
     if event in DURATIONS:
         return number(value)
+    if event == "conditional_shares":
+        return type(value) is int and 0 <= value <= 1024
+    if event == "conditional_blocker":
+        return isinstance(value, str) and value in CONDITIONAL_BLOCKERS
     if event in RUN_MARKERS:
         return type(value) is int and 0 <= value < 2**63
     if event == "status":
@@ -129,6 +134,7 @@ def summarize(path):
     summary = {"version": 1}
     run = {}
     groups = {}
+    blockers = set()
     for line in data.splitlines():
         if not line or len(line) > RECORD_BYTES:
             continue
@@ -150,10 +156,14 @@ def summarize(path):
                 group["link_sampled_units"] = group.get("link_sampled_units", 0) + 1
         elif event in RUN_MARKERS:
             run[event] = values[0]
+        elif event == "conditional_blocker":
+            blockers.add(values[0])
         elif event in REPEATED:
             summary[event] = summary.get(event, 0) + values[0]
         else:
             summary[event] = values[0]
+    if blockers:
+        summary["conditional_blockers"] = sorted(blockers)
     start, finish = run.get("run_started_ns"), run.get("run_finished_ns")
     if start is not None and finish is not None and start <= finish:
         duration = (finish - start) // 1_000_000

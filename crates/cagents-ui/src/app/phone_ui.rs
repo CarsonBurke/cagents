@@ -493,6 +493,12 @@ impl Cagents {
                         AuthorizedKeys::of_user()
                             .map_err(|error| error.to_string())?
                             .remove_phone(&phone.key)?;
+                        // The daemon stops waking a phone that is no longer
+                        // paired in any case; this also deletes its push
+                        // subscription at once.
+                        if let Some(path) = cagents::mobile::push::enrolments_path() {
+                            let _ = cagents::mobile::push::forget(&path, &phone.key.fingerprint());
+                        }
                         Ok(Some(format!("{} can no longer connect.", phone.name)))
                     },
                     Action::Finished,

@@ -535,6 +535,102 @@ fn a_startup_refusal_follows_the_peers_fresh_chat_on_either_side_of_projection()
 }
 
 #[test]
+fn only_the_sending_conversation_can_match_a_reclaimed_close_send() {
+    let prompt = "Keep this unsent note.";
+    for peer_replaced in [false, true] {
+        let (mut app, card) = shared_blocked_app();
+        assert_eq!(chat_runtime(&app, card).composer.text(), prompt);
+        let target = chat_runtime(&app, card).target;
+        let theme = chat_runtime(&app, card).syntax_theme;
+        Arc::make_mut(&mut app.durable).kept_chat_drafts.insert(
+            card,
+            crate::model::KeptChatDraft {
+                text: prompt.into(),
+                sending: true,
+                sent_after: SentAfter::Different,
+                closed_at_unix_ms: unix_millis(),
+                ..Default::default()
+            },
+        );
+        assert!(app.reclaim_kept_draft(card));
+
+        if peer_replaced {
+            let view = &mut app.workspace_model.views[0];
+            let CardKind::Chat(canonical) = &mut view.panes[0].kind else {
+                panic!("the shared pane holds a saved chat");
+            };
+            canonical.launch.session_id = Some("peer-conversation".into());
+            view.revision += 1;
+            drop(app.reconcile_shared_views());
+        }
+        let CardKind::Chat(session) = app.card_state(card).unwrap().kind.clone() else {
+            panic!("the pane holds the conversation to attach");
+        };
+        let snapshot = Snapshot {
+            generation: 1,
+            ready: true,
+            session_id: session.launch.session_id.clone(),
+            items: vec![super::tests::item(
+                "matching-prompt",
+                chat::Role::User,
+                super::tests::text(prompt),
+            )],
+            ..Snapshot::default()
+        };
+        let handle = Arc::new(ClientHandle::fixture(session.clone(), snapshot));
+        let mut runtime = Runtime::new(target, session, Connection::Live(handle), true, theme);
+        runtime.refresh();
+        assert_eq!(
+            user_messages(&runtime.snapshot).next_back().unwrap().1,
+            prompt
+        );
+        app.restore_saved_draft(card, &mut runtime);
+
+        assert_eq!(
+            runtime.composer.text(),
+            if peer_replaced { prompt } else { "" }
+        );
+        assert!(!app.chat_ui.sending_on_close.contains_key(&card));
+    }
+}
+
+#[test]
+fn a_superseded_start_cannot_reinstate_an_update_hold() {
+    let (mut app, card) = shared_blocked_app();
+    let CardKind::Chat(source) = app.card_state(card).unwrap().kind.clone() else {
+        panic!("the shared pane holds a saved chat");
+    };
+    app.cards.insert(card, CardRuntime::Loading);
+    app.chat_ui.blocked_starts.remove(&card);
+    app.chat_ui
+        .drafts
+        .insert(card, "Keep this while reopening.".into());
+    drop(app.start_chat(card, source, chat::Intent::Restore, None, false));
+    let target = chat_runtime_attempt(&app, card);
+    let canonical = publish_peer_fresh(&mut app, card);
+
+    answer_start(
+        &mut app,
+        target,
+        Err(chat::StartFailure {
+            message: "The daemon was restoring conversations".into(),
+            recovery: chat::Recovery::UpdateRecovery,
+        }),
+    );
+
+    assert_eq!(
+        app.card_state(card).unwrap().kind,
+        CardKind::Chat(canonical)
+    );
+    assert_eq!(app.chat_ui.update_recovery.wait, UpdateWait::Unconfirmed);
+    assert!(!app.chat_ui.blocked_starts.contains_key(&card));
+    assert_eq!(
+        app.chat_composer_text(card).as_deref(),
+        Some("Keep this while reopening.")
+    );
+}
+
+#[test]
 fn a_new_named_chat_does_not_attribute_the_change_to_another_window() {
     let (mut app, card) = shared_blocked_app();
     let mut view = app.workspace_model.views[0].clone();

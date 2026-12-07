@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::terminal_ipc::named::{
-    AttachCheckedTerminal, AttachCheckedTerminalReply, NamedEnvelope, Operation, RecoverTerminal,
-    WorkspaceSequence, WorkspaceSequenceReply,
+    AttachCheckedTerminal, AttachCheckedTerminalReply, ChatOpenHistory, ChatOpenHistoryReply,
+    NamedEnvelope, Operation, RecoverTerminal, WorkspaceSequence, WorkspaceSequenceReply,
 };
 
 pub(super) fn serve(
@@ -38,6 +38,14 @@ pub(super) fn serve(
     let capability = frame.capability().filter(|&name| negotiated.contains(name));
     let replay =
         (capability == Some(AttachCheckedTerminal::CAPABILITY)).then(|| delivery.replay_hold());
+    let _custody_reply = if capability == Some(ChatOpenHistory::CAPABILITY) {
+        match CustodyReply::new(host, client_id) {
+            Ok(reply) => Some(reply),
+            Err(error) => return push_error(delivery, host, frame.request_id, error).is_ok(),
+        }
+    } else {
+        None
+    };
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         dispatch(host, client_id, stream, &frame, &proof, capability)
     }))
@@ -116,6 +124,47 @@ fn dispatch(
                     false,
                 )),
             }
+        }
+        Some(ChatOpenHistory::CAPABILITY) => {
+            let request = frame.decode_payload::<ChatOpenHistory>().map_err(|_| {
+                ProtocolError::new(
+                    ProtocolErrorCode::InvalidRequest,
+                    "invalid saved-history request payload",
+                    false,
+                )
+            })?;
+            // Use ordinary chat-start admission to reserve the allocation and
+            // check its scope. The request itself can only open a reader.
+            let admission = ClientRequest::ChatStart {
+                session: request.session.clone(),
+                source: None,
+                terminate_source: false,
+                execution_environment: Default::default(),
+            };
+            ensure_request_open(host, &admission)?;
+            ensure_startup_recovery_request(host, &admission)?;
+            let gate = control_gate(host);
+            let _shared = gate.shared();
+            ensure_request_open(host, &admission)?;
+            ensure_startup_recovery_request(host, &admission)?;
+            super::super::agent_execution::terminals::admit(host, client_id, &admission)?;
+            super::super::account_lifecycle::ensure_idle(host)?;
+            super::super::worktree_removal::admit(host, &admission)?;
+            let response =
+                super::super::chat::open_saved_history(host, client_id, request.session)?;
+            let ServerResponse::ChatAttached { session, snapshot } = response else {
+                return Err(ProtocolError::new(
+                    ProtocolErrorCode::Internal,
+                    "saved-history request returned an unexpected reply",
+                    false,
+                ));
+            };
+            reply::<ChatOpenHistory>(
+                frame,
+                proof,
+                ChatOpenHistoryReply { session, snapshot },
+                Vec::new(),
+            )
         }
         Some(RecoverTerminal::CAPABILITY) => {
             let recovery = payload::<RecoverTerminal>(frame)?;

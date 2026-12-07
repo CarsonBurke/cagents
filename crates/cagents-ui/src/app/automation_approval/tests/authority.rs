@@ -139,7 +139,7 @@ impl Peer {
                 None => Request::PendingProposals {
                     repository: proposal.definition.agent.target.repository.clone(),
                     after: None,
-                    limit: 1,
+                    limit: PER_PROJECT,
                 },
                 Some(approved) => Request::ResolveProposal {
                     id: proposal.id,
@@ -224,7 +224,7 @@ impl Peer {
                     Request::PendingProposals {
                         repository: proposal.definition.agent.target.repository.clone(),
                         after: None,
-                        limit: 1,
+                        limit: PER_PROJECT,
                     },
                 );
                 respond(
@@ -344,7 +344,10 @@ fn exercise_app() {
                         "This window's agent session isn't allowed to view automation requests."
                     );
                 } else {
-                    assert_eq!(result.as_ref().as_ref().unwrap(), &vec![proposal.clone()]);
+                    assert_eq!(
+                        result.as_ref().as_ref().unwrap().proposals,
+                        vec![proposal.clone()]
+                    );
                 }
             }
             Action::Finished { result, .. } => {
@@ -370,11 +373,11 @@ fn exercise_app() {
             assert!(!app.automation_approval_open());
             assert_eq!(
                 app.automation_approval.available,
-                (!scoped).then_some(proposal)
+                if scoped { Vec::new() } else { vec![proposal] }
             );
         } else if scoped {
             assert_eq!(app.automation_approval.proposal, Some(proposal.clone()));
-            assert_eq!(app.automation_approval.available, Some(proposal));
+            assert_eq!(app.automation_approval.available, vec![proposal]);
             assert_eq!(
                 app.automation_approval.error.as_deref(),
                 Some(
@@ -383,7 +386,7 @@ fn exercise_app() {
             );
         } else {
             assert!(!app.automation_approval_open());
-            assert!(app.automation_approval.available.is_none());
+            assert!(app.automation_approval.available.is_empty());
         }
         drop(app); // Release the retained approval reader before checking EOF.
         peer.finished();
@@ -414,7 +417,7 @@ fn effect(app: &mut Cagents, proposal: &Proposal, approved: Option<bool>) -> Tas
         })
     } else {
         drop(app.cancel_automation_approval());
-        app.automation_approval.available = None;
+        app.automation_approval.available.clear();
         assert!(app.automation_approval_read_owed());
         app.read_owed_automation_requests()
     }
@@ -492,7 +495,7 @@ fn exercise_cache(role: &str) {
         .unwrap();
     let (mut app, proposal) = reviewing();
     drop(app.cancel_automation_approval());
-    app.automation_approval.available = None;
+    app.automation_approval.available.clear();
     let (peer, closure) = Peer::cached_reads(proposal.clone(), authority.clone());
     for read in 0..3 {
         if read == 2 {
@@ -519,14 +522,21 @@ fn exercise_cache(role: &str) {
                 "This window's agent session isn't allowed to view automation requests."
             );
         } else {
-            assert_eq!(result.as_ref().as_ref().unwrap(), &vec![proposal.clone()]);
+            assert_eq!(
+                result.as_ref().as_ref().unwrap().proposals,
+                vec![proposal.clone()]
+            );
         }
         drop(app.update_automation_approval(completion));
         assert!(!app.automation_approval.reading);
         assert!(!app.automation_approval_open());
         assert_eq!(
             app.automation_approval.available,
-            (!scoped).then_some(proposal.clone())
+            if scoped {
+                Vec::new()
+            } else {
+                vec![proposal.clone()]
+            }
         );
         assert!(
             app.automation_approval.reader.lock().unwrap().is_some(),

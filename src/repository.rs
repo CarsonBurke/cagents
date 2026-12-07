@@ -4838,6 +4838,54 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         })
     }
 
+    /// [`Self::snapshot_if_changed`] for a file browser, which also shows
+    /// the worktree's ignored entries ([`Self::ignored_files`]). The digest
+    /// leaves them out, so they are read on every call, an unchanged one
+    /// too, and returned beside the read rather than in its snapshot.
+    pub fn browsing_snapshot_if_changed(
+        &self,
+        worktree: &Path,
+        options: SnapshotOptions,
+        previous: Option<&SnapshotDigest>,
+        cancellation: &CancellationToken,
+    ) -> Result<(SnapshotRead, WorkingFiles), RepositoryError> {
+        let racy_after = std::time::SystemTime::now()
+            .checked_sub(SNAPSHOT_RACY_WINDOW)
+            .unwrap_or(std::time::UNIX_EPOCH);
+        self.browsing_snapshot_settled_before(worktree, options, previous, racy_after, cancellation)
+    }
+
+    /// [`Self::browsing_snapshot_if_changed`] trusting the identity of files
+    /// last written before `racy_after`.
+    fn browsing_snapshot_settled_before(
+        &self,
+        worktree: &Path,
+        options: SnapshotOptions,
+        previous: Option<&SnapshotDigest>,
+        racy_after: std::time::SystemTime,
+        cancellation: &CancellationToken,
+    ) -> Result<(SnapshotRead, WorkingFiles), RepositoryError> {
+        let worktree = physical_worktree(worktree);
+        let worktree = worktree.as_ref();
+        let listing = self.snapshot_listing(worktree, options, cancellation)?;
+        let digest = snapshot_digest(worktree, options, &listing, racy_after);
+        if digest.is_some() && digest.as_ref() == previous {
+            let parsed = parse_working_files(&listing.files.stdout);
+            let known = invalid_output(parsed, listing.files)?;
+            let ignored = self.ignored_files(worktree, &known.paths, cancellation)?;
+            return Ok((SnapshotRead::Unchanged, ignored));
+        }
+        let snapshot = self.complete_snapshot(worktree, listing, cancellation)?;
+        let ignored = self.ignored_files(worktree, &snapshot.files.paths, cancellation)?;
+        Ok((
+            SnapshotRead::Changed {
+                snapshot: Box::new(snapshot),
+                digest,
+            },
+            ignored,
+        ))
+    }
+
     /// The reads that decide whether a snapshot changed, parsed only as far
     /// as finding the changed paths.
     fn snapshot_listing(
@@ -8369,6 +8417,41 @@ mod tests {
                 files.ignored_directories.contains(&path("build")),
                 "an ignored folder with only tracked children still has ignored styling"
             );
+        }
+
+        /// Whether a file is ignored is not part of the digest, so a
+        /// browsing read names the ignored entries even when the rest of
+        /// the snapshot is unchanged.
+        #[test]
+        fn a_browsing_read_names_ignored_entries_even_when_unchanged() {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path();
+            git(root, &["init", "-b", "main"]);
+            fs::write(root.join(".gitignore"), "*.log\n").unwrap();
+            fs::write(root.join("first.log"), "").unwrap();
+            let cancel = CancellationToken::new();
+            let read = |previous: Option<&SnapshotDigest>| {
+                service()
+                    .browsing_snapshot_settled_before(
+                        root,
+                        SnapshotOptions::default(),
+                        previous,
+                        std::time::SystemTime::now(),
+                        &cancel,
+                    )
+                    .unwrap()
+            };
+            let (SnapshotRead::Changed { snapshot, digest }, ignored) = read(None) else {
+                panic!("a read with no previous digest is a change");
+            };
+            assert!(snapshot.files.ignored.is_empty(), "named beside the read");
+            assert_eq!(ignored.ignored, [path("first.log")]);
+            let digest = digest.expect("no write is racy");
+
+            fs::write(root.join("second.log"), "").unwrap();
+            let (read, ignored) = read(Some(&digest));
+            assert_eq!(read, SnapshotRead::Unchanged);
+            assert_eq!(ignored.ignored, [path("first.log"), path("second.log")]);
         }
 
         #[test]
