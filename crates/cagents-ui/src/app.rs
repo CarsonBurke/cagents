@@ -5065,6 +5065,10 @@ struct LspInspectorState {
     failure: Option<String>,
     /// The server's current progress report, if it is still working.
     progress: Option<String>,
+    /// The pane is hibernated and its document is closed at the boundary
+    /// while its buffer stays here, so the server can idle out. Hydrating
+    /// the pane reopens the buffer as it is then.
+    dormant: bool,
 }
 
 impl LspInspectorState {
@@ -7852,6 +7856,10 @@ impl Cagents {
         let load = repository_task(runtime.initial_load(card));
         self.cards
             .insert(card, CardRuntime::Repository(Box::new(runtime)));
+        // The pane holds no engine to start, but the lifecycle still decides
+        // when it is hidden long enough to release its language server.
+        let exposure = self.exposure(card);
+        self.register_presence(card, exposure, Residency::Hot);
         load
     }
 
@@ -11889,6 +11897,7 @@ impl Cagents {
                         Ok(()) => {
                             self.lifecycle.hydration_finished(card, epoch, Ok(()));
                             self.set_residency(card, Residency::Hot);
+                            tasks.push(self.resume_lsp_document(card));
                             schedule_sweep |= offscreen_hot(&self.lifecycle, card);
                         }
                         Err(message) => {
@@ -11915,6 +11924,7 @@ impl Cagents {
                         Ok(()) => {
                             self.lifecycle.hibernation_finished(card, epoch);
                             self.set_residency(card, Residency::Hibernated);
+                            self.suspend_lsp_document(card);
                         }
                         Err(message) => {
                             if let Some(residency) =
@@ -14008,6 +14018,14 @@ impl Cagents {
         let mut tasks = vec![auto_save];
         for intent in intents {
             match intent {
+                // A file that loads into a hibernated pane waits for the pane
+                // to come back; hydrating reopens whatever the buffer is then.
+                LspIntent::Open { .. } if self.lsp_dormant(card) => {
+                    // The buffer the card had is gone, along with its path
+                    // and status.
+                    self.close_lsp_document(card);
+                    self.lsp_contexts.entry(card).or_default().dormant = true;
+                }
                 LspIntent::Open {
                     absolute_path,
                     worktree,
@@ -14063,6 +14081,58 @@ impl Cagents {
         self.lsp_contexts.get(&card)?.context.attachment.document
     }
 
+    /// Whether the lifecycle has released, or is releasing, the card.
+    fn lsp_dormant(&self, card: CardId) -> bool {
+        matches!(
+            self.lifecycle.state(card),
+            Some((_, Residency::Hibernated | Residency::Evicting { .. }))
+        )
+    }
+
+    /// Closes a hibernated pane's document at the boundary, keeping its buffer.
+    ///
+    /// A server idles out only once it holds no documents, and admission never
+    /// evicts one that does, so a hidden pane left open would keep its server
+    /// alive for the whole session and, one worktree at a time, fill the
+    /// session cap. Only the protocol copy goes: unsaved edits stay in the
+    /// buffer and are what [`Self::resume_lsp_document`] reopens.
+    fn suspend_lsp_document(&mut self, card: CardId) {
+        if !matches!(self.cards.get(&card), Some(CardRuntime::Repository(_))) {
+            return;
+        }
+        let Some(state) = self.lsp_contexts.get(&card) else {
+            return;
+        };
+        // A file no server claims holds nothing, and its status says so.
+        if state.context.attachment.document.is_none() && !state.blocked_by_other_buffer {
+            return;
+        }
+        self.close_lsp_document(card);
+        let state = self.lsp_contexts.entry(card).or_default();
+        // The reopened document is analysed afresh, so nothing the old one
+        // reported still applies to it.
+        state.failure = None;
+        state.progress = None;
+        state.refresh_notice();
+        state.dormant = true;
+    }
+
+    /// Reopens the document a hibernated pane closed, from the buffer as it
+    /// is now.
+    fn resume_lsp_document(&mut self, card: CardId) -> Task<Message> {
+        let Some(state) = self.lsp_contexts.get_mut(&card) else {
+            return Task::none();
+        };
+        if !std::mem::take(&mut state.dormant) {
+            return Task::none();
+        }
+        let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) else {
+            return Task::none();
+        };
+        runtime.resync_lsp();
+        self.drain_lsp_intents(card)
+    }
+
     /// Opens `path` at the LSP boundary and answers any jump parked on it.
     fn open_lsp_document(
         &mut self,
@@ -14079,6 +14149,7 @@ impl Cagents {
         // a card that has moved on.
         self.close_lsp_document(card);
         let state = self.lsp_contexts.entry(card).or_default();
+        state.dormant = false;
         state.path = Some(path.to_path_buf());
         let Some(language) = self.lsp.language_for(path) else {
             // No configured server claims this extension. That is a supported

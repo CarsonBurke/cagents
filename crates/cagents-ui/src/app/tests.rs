@@ -9597,6 +9597,113 @@ fn closing_a_card_retires_everything_it_held_at_the_lsp_boundary() {
     assert!(!app.lsp_pending_jumps.contains_key(&card));
 }
 
+/// A server idles out only once it holds no documents, so a hidden pane
+/// that kept its document would keep its server for the whole session and,
+/// one worktree at a time, fill the session cap.
+#[test]
+fn hibernating_a_repository_pane_releases_its_document_until_it_returns() {
+    let executor = current_thread_runtime();
+    let _entered = executor.enter();
+    let mut app = lsp_test_app();
+    app.lsp = LspManager::new(AppSettings::default().language_servers);
+    app.lifecycle = LifecycleManager::new(LifecycleBudget {
+        max_hot_cards: 6,
+        offscreen_grace: Duration::ZERO,
+    });
+    let now = Instant::now();
+    let panes: Vec<_> = (0..3)
+        .map(|index| {
+            let card = repository_card(&mut app, "/repo");
+            let (runtime, _) =
+                RepositoryRuntime::open_fixture(card, &format!("{index}.rs"), "fn main() {}\n");
+            app.cards
+                .insert(card, CardRuntime::Repository(Box::new(runtime)));
+            app.lifecycle
+                .register(card, Exposure::Visible, Residency::Hot, now);
+            drop(app.drain_lsp_intents(card));
+            card
+        })
+        .collect();
+    let [hidden, other, shown] = panes[..] else {
+        unreachable!()
+    };
+    let opened: Vec<_> = panes
+        .iter()
+        .map(|card| app.lsp_document(*card).unwrap())
+        .collect();
+    // An unsaved edit the reopened document has to carry.
+    let runtime = repository_runtime_mut(&mut app, hidden);
+    runtime.move_cursor_to(LspPosition::new(0, 0));
+    drop(runtime.update(RepositoryAction::EditorAction {
+        card: hidden,
+        action: widget::text_editor::Action::Edit(widget::text_editor::Edit::Paste(Arc::new(
+            "\n".into(),
+        ))),
+    }));
+    drop(app.drain_lsp_intents(hidden));
+    assert_eq!(app.lsp.document_version(opened[0]), Some(2));
+
+    drop(app.reconcile_lifecycle(&HashSet::from([shown]), &HashSet::new(), &HashSet::new()));
+
+    let open_documents = opened
+        .iter()
+        .filter(|doc| app.lsp.document_version(**doc).is_some())
+        .count();
+    for card in [hidden, other] {
+        assert_eq!(
+            app.lifecycle.state(card).map(|(_, residency)| residency),
+            Some(&Residency::Hibernated)
+        );
+        assert!(app.lsp_document(card).is_none());
+    }
+    assert_eq!(open_documents, 1);
+    assert_eq!(app.lsp_document(shown), Some(opened[2]));
+    assert!(repository_runtime_mut(&mut app, hidden).is_dirty());
+
+    // A file that loads while the pane is hidden waits for it to return.
+    repository_runtime_mut(&mut app, other).resync_lsp();
+    drop(app.drain_lsp_intents(other));
+    assert!(app.lsp_document(other).is_none());
+
+    drop(app.reconcile_lifecycle(
+        &HashSet::from([hidden, shown]),
+        &HashSet::new(),
+        &HashSet::new(),
+    ));
+
+    let reopened = app.lsp_document(hidden).unwrap();
+    assert_ne!(reopened, opened[0]);
+    assert_eq!(app.lsp.document_version(reopened), Some(2));
+    assert_eq!(app.lsp_document(shown), Some(opened[2]));
+    assert!(app.lsp_document(other).is_none());
+
+    // The pane whose open waited reopens too, once, when it returns.
+    drop(app.reconcile_lifecycle(
+        &HashSet::from([hidden, other, shown]),
+        &HashSet::new(),
+        &HashSet::new(),
+    ));
+    assert!(app.lsp_document(other).is_some());
+    assert_eq!(app.lsp_document(hidden), Some(reopened));
+}
+
+/// A repository pane is opened like any other, so the lifecycle has to hold
+/// it for hibernation to ever release its language server.
+#[test]
+fn an_attached_repository_pane_is_held_by_the_lifecycle() {
+    let mut app = lsp_test_app();
+    let card = repository_card(&mut app, "/repo");
+    let view = match &app.card_state(card).unwrap().kind {
+        CardKind::Repository(view) => view.clone(),
+        _ => unreachable!(),
+    };
+    drop(app.attach_repository_pane(card, view));
+    assert_eq!(
+        app.lifecycle.state(card).map(|(_, residency)| residency),
+        Some(&Residency::Hot)
+    );
+}
+
 #[test]
 fn inexact_editor_changes_invalidate_diagnostics_through_the_real_drain() {
     let executor = current_thread_runtime();
