@@ -291,3 +291,32 @@ fn keys_go_to_the_selection_used_last() {
     super::keyboard_owner::claim(super::keyboard_owner::identity());
     assert_eq!(preview.copied(), None);
 }
+
+#[test]
+fn tab_never_stops_on_the_preview() {
+    struct Stops(usize);
+    impl Operation for Stops {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+        fn focusable(
+            &mut self,
+            _id: Option<&widget::Id>,
+            _bounds: Rectangle,
+            state: &mut dyn widget::operation::Focusable,
+        ) {
+            self.0 += usize::from(state.is_focus_stop());
+        }
+    }
+    let mut preview = Preview::new(REPORT);
+    let settings = crate::design::markdown_settings(&cosmic::Theme::dark(), 16.0);
+    let mut ui = UserInterface::build(
+        crate::code_fence::view(&preview.items, settings, &preview.fences),
+        Size::new(480.0, 600.0),
+        preview.cache.take().expect("a cache"),
+        &mut preview.renderer,
+    );
+    let mut stops = Stops(0);
+    ui.operate(&preview.renderer, &mut stops);
+    assert_eq!(stops.0, 0, "nothing on screen would show the focus");
+}

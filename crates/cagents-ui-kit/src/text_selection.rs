@@ -495,6 +495,11 @@ impl iced::advanced::widget::operation::Focusable for ScopeState {
         self.focused
     }
 
+    /// A click focuses the text, never Tab: nothing would show it.
+    fn is_focus_stop(&self) -> bool {
+        false
+    }
+
     fn focus(&mut self) {
         self.focused = true;
         keyboard_owner::claim(self.identity);
