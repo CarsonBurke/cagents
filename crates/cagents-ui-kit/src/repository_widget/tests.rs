@@ -8880,7 +8880,7 @@ fn a_symlink_comparison_reads_the_target_text() {
     run_git(root.path(), ["commit", "-qm", "add both"]);
     std::fs::write(root.path().join("CLAUDE.md"), "new\n").unwrap();
     let token = CancellationToken::new();
-    let link = load_repository_diff(
+    let link = crate::diff_view::load_repository_diff(
         root.path(),
         Path::new("AGENTS.md"),
         &DiffBasis::IndexToWorktree,
@@ -8893,7 +8893,7 @@ fn a_symlink_comparison_reads_the_target_text() {
         matches!(link, RenderedDiff::NoText(_)),
         "the link row is not a text diff: {link:?}"
     );
-    let target = load_repository_diff(
+    let target = crate::diff_view::load_repository_diff(
         root.path(),
         Path::new("CLAUDE.md"),
         &DiffBasis::IndexToWorktree,

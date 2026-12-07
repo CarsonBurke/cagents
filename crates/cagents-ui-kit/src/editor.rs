@@ -269,13 +269,21 @@ fn validate_read_root_for_worktree(root: &Root, worktree: &Path) -> Result<(), F
     Ok(())
 }
 
+/// Where a [`FileRead`]'s bytes came from, which is what a later save of
+/// them is held to.
+#[derive(Debug, Clone)]
+pub enum ReadOrigin {
+    /// This computer's worktree, as the physical root the read opened.
+    Local(std::sync::Arc<Root>),
+}
+
 /// A completed read from one original physical scope. Only the worker can
 /// construct this association; a pure root setter alone cannot admit Save.
 #[derive(Debug, Clone)]
 pub struct FileRead {
     pub(crate) watch_revision: Option<u64>,
     worktree: PathBuf,
-    root: std::sync::Arc<Root>,
+    origin: ReadOrigin,
     result: Result<LoadedFile, FileIoError>,
 }
 impl FileRead {
@@ -299,8 +307,8 @@ impl FileRead {
             _ => false,
         }
     }
-    pub fn into_parts(self) -> (std::sync::Arc<Root>, Result<LoadedFile, FileIoError>) {
-        (self.root, self.result)
+    pub fn into_parts(self) -> (ReadOrigin, Result<LoadedFile, FileIoError>) {
+        (self.origin, self.result)
     }
 }
 pub(crate) fn read_file_at(
@@ -322,7 +330,7 @@ pub(crate) fn read_file_at(
     Ok(FileRead {
         watch_revision: None,
         worktree: worktree.to_owned(),
-        root,
+        origin: ReadOrigin::Local(root),
         result,
     })
 }
