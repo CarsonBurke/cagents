@@ -521,8 +521,9 @@ shows as connected to GitHub only when its checkout has a github.com remote,
 so add one: `git remote add origin https://github.com/OWNER/NAME`. The fixture
 sets `GIT_ALLOW_PROTOCOL=file`, so Git never fetches from or pushes to it.
 
-The named `SidebarPullRequests` and `SidebarHistory` GraphQL queries, and the
-Work board's `CagentsAuthoredPullRequests`, use seeded rows too; the board's
+The sidebar's named `SidebarPullRequests` GraphQL query, with its open and
+history pages, and the Work board's `CagentsAuthoredPullRequests`, use seeded
+rows too; the board's
 lists `fixture`'s seeds, newest `updatedAt` first, and moves each check run's
 `workflowName` to `checkSuite.workflowRun.workflow.name`, where GraphQL keeps
 it. The open query computes the aggregate check state from the seed's

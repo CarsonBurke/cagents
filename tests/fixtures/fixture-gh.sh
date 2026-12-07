@@ -655,20 +655,20 @@ api() {
         trace "api graphql ${operation:-anonymous} repository=$owner/$name"
         require_graphql_quota "$include"
         case $query in
-            'query SidebarPullRequests('* | 'query SidebarHistory('*)
+            'query SidebarPullRequests('*)
+                # The open page with its aggregate check state, and recent
+                # history in any state without it.
                 check_seed
                 ! "$include" || headers '200 OK' graphql
-                open=false
-                case $query in 'query SidebarPullRequests('*) open=true ;; esac
-                seeded "$owner/$name" | jq -c --argjson open "$open" --argjson limit "$limit" "$checks_jq"'
-                    map(select(($open | not) or .state == "OPEN")) | .[:$limit]
-                    | map(.headRepository.owner = .headRepositoryOwner
-                        | if $open then
-                            .commits = {nodes:[{commit:{statusCheckRollup:
+                seeded "$owner/$name" | jq -c --argjson limit "$limit" "$checks_jq"'
+                    map(.headRepository.owner = .headRepositoryOwner) as $seeds
+                    | {data: {rateLimit: {cost: 1}, repository: {
+                        open: {nodes: ($seeds | map(select(.state == "OPEN")) | .[:$limit]
+                            | map(.commits = {nodes: [{commit: {statusCheckRollup:
                                 (if (.statusCheckRollup // [] | length) == 0 then null
-                                 else {state:(.statusCheckRollup | aggregate)} end)}}]}
-                          else del(.statusCheckRollup, .commits) end)
-                    | {data:{rateLimit:{cost:1},repository:{pullRequests:{nodes:.}}}}'
+                                 else {state: (.statusCheckRollup | aggregate)} end)}}]}))},
+                        history: {nodes: ($seeds | .[:$limit]
+                            | map(del(.statusCheckRollup, .commits)))}}}}'
                 ;;
             *'pullRequests(first:'*)
                 # The pull request browser, and the review-request poll, which

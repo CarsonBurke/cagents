@@ -765,7 +765,9 @@ fn ask<E: crate::repository::ProcessExecutor>(
         cancellation,
     ) {
         Ok(Revalidation::NotModified) => Answer::Current(listing.probe.clone()),
-        Ok(Revalidation::Modified { etag, body, date }) => match Recent::of(
+        Ok(Revalidation::Modified {
+            etag, body, date, ..
+        }) => match Recent::of(
             &body,
             date.map_or(jiff::SignedDuration::ZERO, |date| {
                 date.duration_since(asked)

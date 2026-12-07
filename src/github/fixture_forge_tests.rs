@@ -188,7 +188,7 @@ fn the_fixture_forge_answers_with_a_seeded_pull_request() {
     let listed = service.list(&request, &cancellation).unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].title, "Teach the sidebar about avatars");
-    let sidebar = service.sidebar_open(&key, 50, &cancellation).unwrap();
+    let (sidebar, _) = service.sidebar_pages(&key, 50, &cancellation).unwrap();
     assert_eq!(sidebar.len(), 1);
     assert_eq!(
         sidebar[0].head_repository_key(),
@@ -200,9 +200,8 @@ fn the_fixture_forge_answers_with_a_seeded_pull_request() {
         {"__typename":"StatusContext","context":"ci","state":"FAILURE"}
     ]);
     std::fs::write(&forge.seed, seeded_checks.to_string()).unwrap();
-    let failing = service.sidebar_open(&key, 50, &cancellation).unwrap();
+    let (failing, history) = service.sidebar_pages(&key, 50, &cancellation).unwrap();
     assert_eq!(failing[0].check_summaries()[0].state.0, "FAILURE");
-    let history = service.recent_history(&key, 50, &cancellation).unwrap();
     assert!(history[0].check_summaries().is_empty());
     let authored = service
         .authored_pull_requests(&key, 50, 100, &cancellation)
