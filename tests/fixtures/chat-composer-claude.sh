@@ -1297,6 +1297,7 @@ settle_first_turn() {
                     break
                     ;;
                 control_request/*) handle_control "$frame" ;;
+                control_response/) control_answered "$(printf '%s' "$frame" | jq -r '.response.request_id // ""')" ;;
                 user/) queue_user "$frame" ;;
             esac
         done
