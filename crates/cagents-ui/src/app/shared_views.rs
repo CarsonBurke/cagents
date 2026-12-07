@@ -5619,8 +5619,6 @@ impl Cagents {
         members.into_iter().map(|(_, card)| card).collect()
     }
 
-    /// `listed` holds every pane the registry's raw views list, which
-    /// projecting a view leaves as it is.
     fn report_retained_editor_change(
         &mut self,
         card: CardId,
@@ -5662,6 +5660,14 @@ impl Cagents {
         }
     }
 
+    pub(super) fn clear_retained_editor_changes(&mut self) {
+        for card in std::mem::take(&mut self.shared_views.retained_editor_changes).into_keys() {
+            self.resolve_notice(NoticeKey::SharedEditorChange(card));
+        }
+    }
+
+    /// `listed` holds every pane the registry's raw views list, which
+    /// projecting a view leaves as it is.
     fn project_shared_view_with_cards(
         &mut self,
         view: &View,

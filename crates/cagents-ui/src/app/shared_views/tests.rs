@@ -6667,6 +6667,7 @@ fn retargeted_shared_repository_preserves_unsaved_document() {
 #[test]
 fn a_retained_editor_notice_stays_dismissed_until_the_shared_change_changes() {
     let (mut app, channel, _, mut pane) = fixture();
+    Arc::make_mut(&mut app.durable).workspace_model_identity = Some(app.workspace_model.identity);
     let editor = RepositoryRuntime::dirty_fixture(pane.id);
     let original = editor.descriptor.clone();
     pane.kind = CardKind::Repository(original.clone());
@@ -6738,6 +6739,35 @@ fn a_retained_editor_notice_stays_dismissed_until_the_shared_change_changes() {
         app.notice_stands(key.clone()),
         "the editor became dirty again"
     );
+
+    let prior_notice = app
+        .notices
+        .recent()
+        .find(|entry| entry.notice.key.as_ref() == Some(&key))
+        .unwrap()
+        .id;
+    drop(
+        app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
+            model: WorkspaceModel {
+                identity: uuid::Uuid::new_v4(),
+                ..WorkspaceModel::default()
+            },
+            closed: Vec::new(),
+            proof: None,
+        }),
+    );
+    assert!(!app.notice_stands(key.clone()));
+    assert!(
+        matches!(app.cards.get(&pane.id), Some(CardRuntime::Repository(editor)) if editor.is_dirty())
+    );
+    drop(app.project_shared_view(&view, &owned));
+    let new_notice = app
+        .notices
+        .recent()
+        .find(|entry| entry.notice.key.as_ref() == Some(&key))
+        .unwrap();
+    assert_ne!(new_notice.id, prior_notice);
+    assert_eq!(new_notice.repeats, 1);
 
     let _ = app.record_detached_close(pane.id);
     assert!(!app.notice_stands(key));
