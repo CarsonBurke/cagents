@@ -6677,9 +6677,12 @@ impl Cagents {
             _ => return Task::none(),
         };
         // Lightweight panes are ready immediately; terminal/browser engines
-        // continue through their deferred lifecycle hydration above.
-        self.lifecycle
-            .register(pane.id, Exposure::Offscreen, Residency::Hot, Instant::now());
+        // continue through their deferred lifecycle hydration above. A
+        // repository pane's attachment has already registered it.
+        if !matches!(pane.kind, CardKind::Repository(_)) {
+            self.lifecycle
+                .register(pane.id, Exposure::Offscreen, Residency::Hot, Instant::now());
+        }
         self.set_residency(pane.id, Residency::Hot);
         task
     }

@@ -550,6 +550,7 @@ impl Cagents {
                 channel.focused = Some(card);
             }
             self.set_presence(card, Exposure::Visible, Residency::Hot);
+            self.hold_repository_pane(card);
             self.workspace.add_card(
                 WorkspaceCard::new(card, title, CardWidth::Fraction(width))
                     .expect("file pane is valid"),

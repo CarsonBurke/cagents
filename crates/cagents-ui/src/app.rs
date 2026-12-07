@@ -7856,11 +7856,18 @@ impl Cagents {
         let load = repository_task(runtime.initial_load(card));
         self.cards
             .insert(card, CardRuntime::Repository(Box::new(runtime)));
-        // The pane holds no engine to start, but the lifecycle still decides
-        // when it is hidden long enough to release its language server.
-        let exposure = self.exposure(card);
-        self.register_presence(card, exposure, Residency::Hot);
+        self.hold_repository_pane(card);
         load
+    }
+
+    /// Hands an attached repository pane to the lifecycle, which decides when
+    /// it has been hidden long enough to release its language server. It has
+    /// no engine to start, so it takes no hot slot from panes that do.
+    fn hold_repository_pane(&mut self, card: CardId) {
+        let exposure = self.exposure(card);
+        self.set_presence(card, exposure, Residency::Hot);
+        self.lifecycle
+            .register_unbudgeted(card, exposure, Residency::Hot, Instant::now());
     }
 
     fn attach_pull_request_pane(

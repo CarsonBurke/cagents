@@ -52,6 +52,11 @@ pub struct LifecycleManager {
     cards: HashMap<CardId, RuntimeCard>,
     exposed: HashSet<CardId>,
     hot: HashSet<CardId>,
+    /// Cards that hold no engine worth budgeting, such as an editor's open
+    /// document. They hibernate after the same offscreen grace, but never
+    /// take a hot slot, so they neither keep a pane cold nor push another
+    /// into early hibernation.
+    unbudgeted: HashSet<CardId>,
 }
 
 impl LifecycleManager {
@@ -65,6 +70,7 @@ impl LifecycleManager {
             cards: HashMap::new(),
             exposed: HashSet::new(),
             hot: HashSet::new(),
+            unbudgeted: HashSet::new(),
         }
     }
 
@@ -81,6 +87,7 @@ impl LifecycleManager {
     pub fn next_offscreen_sweep_delay(&self, now: Instant) -> Option<Duration> {
         self.hot
             .iter()
+            .chain(&self.unbudgeted)
             .filter_map(|card| self.cards.get(card))
             .filter(|runtime| {
                 runtime.exposure == Exposure::Offscreen
@@ -101,12 +108,32 @@ impl LifecycleManager {
         residency: Residency,
         now: Instant,
     ) {
+        self.unbudgeted.remove(&card);
+        self.insert(card, exposure, residency, now);
+    }
+
+    /// Registers a card that hibernates after the offscreen grace but takes
+    /// no hot slot. See [`Self::unbudgeted`].
+    pub fn register_unbudgeted(
+        &mut self,
+        card: CardId,
+        exposure: Exposure,
+        residency: Residency,
+        now: Instant,
+    ) {
+        self.unbudgeted.insert(card);
+        self.insert(card, exposure, residency, now);
+    }
+
+    fn insert(&mut self, card: CardId, exposure: Exposure, residency: Residency, now: Instant) {
         if exposure == Exposure::Offscreen {
             self.exposed.remove(&card);
         } else {
             self.exposed.insert(card);
         }
-        if matches!(residency, Residency::Hot | Residency::Hydrating { .. }) {
+        if matches!(residency, Residency::Hot | Residency::Hydrating { .. })
+            && !self.unbudgeted.contains(&card)
+        {
             self.hot.insert(card);
         } else {
             self.hot.remove(&card);
@@ -127,6 +154,7 @@ impl LifecycleManager {
         self.cards.remove(&card);
         self.exposed.remove(&card);
         self.hot.remove(&card);
+        self.unbudgeted.remove(&card);
     }
 
     pub fn reconcile(
@@ -241,6 +269,10 @@ impl LifecycleManager {
             if !self.is_cold(card) {
                 continue;
             }
+            if self.unbudgeted.contains(card) {
+                self.hydrate(*card, &mut actions);
+                continue;
+            }
             if self.hot.len() >= self.budget.max_hot_cards {
                 // A pane the user is looking at does not wait out the grace of
                 // one they are not. Warming a neighbour is never worth a slot
@@ -278,6 +310,22 @@ impl LifecycleManager {
             }
             self.evict(card, &mut actions);
         }
+        let mut expired: Vec<_> = self
+            .unbudgeted
+            .iter()
+            .filter_map(|card| self.cards.get(card).map(|runtime| (*card, runtime)))
+            .filter(|(_, runtime)| {
+                runtime.exposure == Exposure::Offscreen
+                    && matches!(runtime.residency, Residency::Hot)
+                    && now.saturating_duration_since(runtime.last_visible)
+                        >= self.budget.offscreen_grace
+            })
+            .map(|(card, _)| card)
+            .collect();
+        expired.sort_unstable();
+        for card in expired {
+            self.evict(card, &mut actions);
+        }
 
         // Slots the grace just freed go to whoever was turned away above.
         // Nothing else would come back for them: the next sweep is the next
@@ -310,7 +358,9 @@ impl LifecycleManager {
             card,
             epoch: runtime.epoch,
         });
-        self.hot.insert(card);
+        if !self.unbudgeted.contains(&card) {
+            self.hot.insert(card);
+        }
     }
 
     /// The hot cards a visible one may take a slot from, in the order they
@@ -692,6 +742,53 @@ mod tests {
         assert_eq!(
             manager.next_offscreen_sweep_delay(swept),
             Some(Duration::from_secs(20))
+        );
+    }
+
+    /// An editor holds no engine, so a screenful of them must not keep a
+    /// terminal beside them cold or push a hidden one into early hibernation.
+    #[test]
+    fn unbudgeted_cards_take_no_hot_slot_but_hibernate_after_the_grace() {
+        let now = Instant::now();
+        let grace = Duration::from_secs(30);
+        let mut manager = LifecycleManager::new(LifecycleBudget {
+            max_hot_cards: 1,
+            offscreen_grace: grace,
+        });
+        let editors = [CardId::new(), CardId::new(), CardId::new()];
+        for editor in editors {
+            manager.register_unbudgeted(editor, Exposure::Visible, Residency::Hot, now);
+        }
+        let hidden = CardId::new();
+        manager.register(hidden, Exposure::Offscreen, Residency::Hot, now);
+        let terminal = CardId::new();
+        manager.register(terminal, Exposure::Visible, Residency::Hibernated, now);
+
+        let visible = HashSet::from([editors[0], editors[1], terminal]);
+        let actions = manager.reconcile(&visible, &HashSet::new(), now);
+        // The terminal takes the one slot from the hidden terminal, which
+        // gives it up because it was over budget, not because of editors.
+        assert_eq!(hydrated(&actions), [terminal]);
+        assert_eq!(hibernated(&actions), [hidden]);
+        assert_eq!(manager.next_offscreen_sweep_delay(now), Some(grace));
+
+        let later = now + grace;
+        let actions = manager.reconcile(&visible, &HashSet::new(), later);
+        assert_eq!(hibernated(&actions), [editors[2]]);
+        let epoch = match manager.state(editors[2]).unwrap().1 {
+            Residency::Evicting { epoch } => *epoch,
+            state => panic!("hidden editor was kept: {state:?}"),
+        };
+        assert!(manager.hibernation_finished(editors[2], epoch));
+
+        // Coming back needs no slot either.
+        let visible = HashSet::from([editors[0], editors[1], editors[2], terminal]);
+        let actions = manager.reconcile(&visible, &HashSet::new(), later);
+        assert_eq!(hydrated(&actions), [editors[2]]);
+        assert!(hibernated(&actions).is_empty());
+        assert_eq!(
+            manager.state(terminal).unwrap().1,
+            &Residency::Hydrating { epoch: 1 }
         );
     }
 
