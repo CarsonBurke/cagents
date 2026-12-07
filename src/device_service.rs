@@ -3602,9 +3602,8 @@ fn proof_failure_text(device: Option<&str>, detail: &str) -> String {
 #[cfg(feature = "ui")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReadFailure {
-    /// The connection to the device ended before it answered: SSH dropped
-    /// it, this computer could not keep it open, or the device's daemon went
-    /// away. A read may be sent again.
+    /// The device gave no answer before the connection ended or the read
+    /// reached its deadline. A new connection may be able to read it.
     Disconnected {
         device: String,
         /// What the transport reported, for a log rather than a person.
@@ -3634,11 +3633,15 @@ impl From<String> for ReadFailure {
     }
 }
 
-/// Whether `error` means the connection ended rather than the daemon
-/// answering: a closed or reset stream, or a bridge socket nothing accepts on.
+/// Whether the read reached no answer and another connection may succeed.
 #[cfg(feature = "ui")]
 fn connection_lost(error: &crate::control::ControlError) -> bool {
-    error.is_connection_closed() || matches!(error, crate::control::ControlError::Connect(_))
+    error.is_connection_closed()
+        || matches!(
+            error,
+            crate::control::ControlError::Connect(_)
+                | crate::control::ControlError::DeviceHistoryTimeout
+        )
 }
 
 #[cfg(feature = "ui")]
