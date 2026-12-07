@@ -2014,7 +2014,11 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                         ordinary_cleanup = None;
                         ordinary_cleanup_finished = finished;
                         if let Some(error) = result {
-                            runtime_error = Some(error);
+                            if finished {
+                                runtime_error = Some(error);
+                            } else {
+                                cleanup_retries.record_failure(&host, &error);
+                            }
                         }
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -2352,6 +2356,20 @@ fn finish_shutdown_owners(
             *runtime_error = Some(io::Error::other(format!(
                 "terminal shutdown left unconfirmed ownership: {error}"
             )));
+        }
+    }
+    if !close_deliveries {
+        let archive = Arc::clone(
+            &host
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .exited_queue_archive,
+        );
+        if let Err(error) = archive.preserve_on_exit() {
+            *runtime_error = Some(io::Error::other(format!(
+                "could not preserve queued chat input before shutdown: {error}"
+            )));
+            return false;
         }
     }
     true

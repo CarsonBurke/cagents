@@ -226,7 +226,12 @@ pub fn open_existing_private_file_readonly(path: &Path) -> io::Result<File> {
 }
 
 /// Validate a file opened through a retained directory without changing it.
-pub(crate) fn validate_private_open_file(path: &Path, file: &File) -> io::Result<()> {
+///
+/// # Errors
+///
+/// Returns an error if the open file is not owned, regular, private and
+/// singly linked, or its metadata cannot be read.
+pub fn validate_private_open_file(path: &Path, file: &File) -> io::Result<()> {
     let metadata = file.metadata()?;
     validate_owned_regular_file(path, &metadata)?;
     require_private_link(path, &metadata)
