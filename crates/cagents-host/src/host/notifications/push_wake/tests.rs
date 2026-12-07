@@ -711,3 +711,24 @@ fn the_push_services_answers_are_read_as_failures() {
         assert_eq!(result, Err(expected), "{status}");
     }
 }
+
+#[test]
+fn closing_an_agent_the_phone_was_woken_for_clears_it() {
+    let mut fixture = Fixture::new();
+    let mut wakes = Wakes::default();
+    let start = Instant::now();
+    fixture.poll(&mut wakes, start, false, ok);
+    let waiting = fixture.record(Kind::Waiting);
+    fixture.poll(&mut wakes, start, false, ok);
+    let woke = start + URGENT_COALESCE;
+    assert_eq!(fixture.poll(&mut wakes, woke, false, ok).0, [Wake::Needs]);
+
+    // Closing the agent retires its notice rather than reading it.
+    fixture.journal.retire(waiting.event.target()).unwrap();
+    let closed = woke + MIN_INTERVAL;
+    assert_eq!(fixture.poll(&mut wakes, closed, false, ok).0, []);
+    assert_eq!(
+        fixture.poll(&mut wakes, closed + QUIET_COALESCE, false, ok).0,
+        [Wake::Clear]
+    );
+}
