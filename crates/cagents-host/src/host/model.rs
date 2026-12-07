@@ -60,11 +60,15 @@ pub(super) use execution::{
 pub(crate) use mailbox::DeliveredFrames;
 pub(super) use mailbox::{ClaimOutcome, ConversationClaim, MESSAGE_RUN_KEY, MessageHandoff};
 mod native_actor;
+mod native_actor_collection;
 mod native_actor_retirement;
 mod pane_chat_starts;
 mod permission_review;
 pub(super) use native_actor::NativeActorEvent;
-pub(super) use native_actor_retirement::{NativeActorOwnership, NativeActorRetirement};
+pub(in crate::host) use native_actor_collection::collectable as collectable_native_actors;
+pub(super) use native_actor_retirement::{
+    ActorCensus, NativeActorOwnership, NativeActorRetirement,
+};
 pub(crate) use pane_chat_starts::Succession;
 pub(super) use pane_chat_starts::{
     Binding as PaneChatBinding, in_succession, is_saved_resume_source,
@@ -85,7 +89,7 @@ mod views;
 mod workspace_snapshot_tests;
 mod worktree_repair;
 
-const SCHEMA_VERSION: u32 = 49;
+const SCHEMA_VERSION: u32 = 50;
 #[cfg(test)]
 const COMMAND_RUNTIME_TABLES: &[&str] = &[
     "command_project_defaults",
@@ -1780,6 +1784,14 @@ fn migrate_through(
         )
         .map_err(|error| error.to_string())?;
         schema::migration_checkpoint(49)?;
+    }
+    // Index the actor census by allocation and boot, and pane changes by
+    // scope, so neither lookup reads the whole table.
+    if version < 50 && target >= 50 {
+        native_actor_retirement::migrate_census_columns(tx)?;
+        tx.execute_batch(views::store::OPERATIONS_BY_SCOPE)
+            .map_err(|error| error.to_string())?;
+        schema::migration_checkpoint(50)?;
     }
     Ok(())
 }

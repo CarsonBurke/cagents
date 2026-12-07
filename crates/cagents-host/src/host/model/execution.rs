@@ -1540,12 +1540,19 @@ impl Registry {
             return Err("Historical execution cleanup changed its exact actor registration".into());
         }
         // A reused allocation cannot let one helper retire a neighboring owner.
+        // Only this boot's owners count, so earlier boots' rows are not read
+        // and cannot exhaust the bound.
         let mut owners = 0;
         {
             let mut statement = tx
-                .prepare("SELECT actor,ownership FROM native_actor_ownerships LIMIT 4097")
+                .prepare(
+                    "SELECT actor,ownership FROM native_actor_ownerships
+                     WHERE boot=?1 OR boot IS NULL LIMIT 4097",
+                )
                 .map_err(|error| error.to_string())?;
-            let mut rows = statement.query([]).map_err(|error| error.to_string())?;
+            let mut rows = statement
+                .query([boot.as_str()])
+                .map_err(|error| error.to_string())?;
             let (mut count, mut bytes) = (0, 0usize);
             while let Some(row) = rows.next().map_err(|error| error.to_string())? {
                 count += 1;

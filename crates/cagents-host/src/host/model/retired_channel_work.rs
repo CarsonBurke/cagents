@@ -323,6 +323,11 @@ mod tests {
         for message in rows.get_mut("messages").unwrap() {
             assert_eq!(message.pop(), Some(Value::Null));
         }
+        // Schema 50's generated census columns; the fixture's ownership is
+        // not JSON, so it names no allocation or boot.
+        for ownership in rows.get_mut("native_actor_ownerships").unwrap() {
+            assert_eq!(ownership.split_off(2), [Value::Null, Value::Null]);
+        }
         rows.remove("project_close_sequences").unwrap();
         for table in [
             "local_pane_chat_drafts",

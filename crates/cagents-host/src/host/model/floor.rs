@@ -215,6 +215,14 @@ impl Registry {
         self.session_inventory(false)
     }
 
+    /// The saved session inventory with every window's closed conversations,
+    /// which can still be reopened under their original allocation.
+    pub(in crate::host) fn retained_session_inventory(
+        &self,
+    ) -> Result<BTreeSet<TerminalId>, String> {
+        self.session_inventory(true)
+    }
+
     fn session_inventory(
         &self,
         include_saved_conversations: bool,

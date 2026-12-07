@@ -76,22 +76,7 @@ pub(in crate::host) fn collect(
         return Ok(0);
     }
     let mut saved = model.saved_session_inventory()?;
-    saved.extend(evidence.unattached()?.into_iter().map(|entry| entry.id));
-    include_abandoned(&evidence, &mut saved)?;
-    let floor = crate::upgrade::floor::load()?;
-    for record in &floor.records {
-        saved.extend(record.terminals.iter().copied());
-        for session in record.chats.iter().chain(&record.aliases).chain(
-            record
-                .presentations
-                .iter()
-                .filter(|pane| !pane.restored)
-                .map(|pane| &pane.session),
-        ) {
-            saved.insert(session.id);
-            saved.extend(session.terminal.iter().map(|terminal| terminal.id));
-        }
-    }
+    include_update_records(&evidence, &mut saved)?;
 
     let terminals = holder_registry::directory(Kind::Terminal)?;
     let native = holder_registry::directory(Kind::Native)?;
@@ -120,6 +105,32 @@ pub(in crate::host) fn collect(
     }
     *scan = next;
     Ok(acknowledged)
+}
+
+/// Adds the sessions that update records can still bring back: unattached
+/// update work, abandoned checkpoints and stopped-update floors. The caller
+/// first checks that no update checkpoint is pending.
+pub(in crate::host) fn include_update_records(
+    evidence: &crate::upgrade::handoff::Store,
+    saved: &mut std::collections::BTreeSet<TerminalId>,
+) -> Result<(), String> {
+    saved.extend(evidence.unattached()?.into_iter().map(|entry| entry.id));
+    include_abandoned(evidence, saved)?;
+    let floor = crate::upgrade::floor::load()?;
+    for record in &floor.records {
+        saved.extend(record.terminals.iter().copied());
+        for session in record.chats.iter().chain(&record.aliases).chain(
+            record
+                .presentations
+                .iter()
+                .filter(|pane| !pane.restored)
+                .map(|pane| &pane.session),
+        ) {
+            saved.insert(session.id);
+            saved.extend(session.terminal.iter().map(|terminal| terminal.id));
+        }
+    }
+    Ok(())
 }
 
 fn include_abandoned(

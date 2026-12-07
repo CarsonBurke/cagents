@@ -690,6 +690,56 @@ pub(super) fn compact_retired(record: &Record, current: &HostSessionProof) -> Re
     Ok(before.saturating_sub(bytes.len() as u64))
 }
 
+/// Deletes the receipts of a retired actor once the daemon collects its
+/// ownership row, after which nothing reads them, and returns the bytes
+/// released. The retirement goes first, so no reader finds one without the
+/// final receipt it validates against; an actor whose retirement is already
+/// gone is finishing an interrupted removal. The caller must hold the actor's
+/// committed retirement and know that no saved pane names its allocation.
+pub(super) fn remove_retired(record: &Record, current: &HostSessionProof) -> Result<u64, String> {
+    let final_receipt = path(record)?;
+    let retirement = retirement_path(record)?;
+    let retirements = [
+        retirement.clone(),
+        retirement.with_extension("retired-spared"),
+    ];
+    let mut present = false;
+    for candidate in &retirements {
+        present |= published_size(candidate)?.is_some();
+    }
+    if present
+        && !matches!(
+            inspect_retirement(record, current)?,
+            RetirementInspection::Verified(_)
+        )
+    {
+        return Err("Retained receipts are removed only after a verified retirement".into());
+    }
+    let mut released = 0u64;
+    for candidate in retirements.into_iter().chain([
+        recovery_path(record)?,
+        final_receipt.with_extension("final-spared"),
+        final_receipt,
+    ]) {
+        if let Some(size) = published_size(&candidate)? {
+            match std::fs::remove_file(&candidate) {
+                Ok(()) => released = released.saturating_add(size),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+    }
+    Ok(released)
+}
+
+fn published_size(path: &std::path::Path) -> Result<Option<u64>, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(metadata.len())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 /// Runtime receipts of actors that no helper or provider backs, for the
 /// daemon's receipt collection tests. Each is published through the same
 /// writers a helper uses, so every reader validates it as it would a real one.

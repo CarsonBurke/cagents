@@ -449,7 +449,7 @@ files.
 | `.final` and `.retired` receipts | until their ownership row is collected | deleted, `.retired` first; ownership rows need their own lifecycle (below) |
 | Transcript cache, drained | until its store drops | deleted (today) |
 | Transcript cache, undrained, unleased | 24 hours after the newest write in the directory | deleted |
-| `native_actor_ownerships`, `native_actor_retirements` | not collected today | to be designed: collectable once the boot has changed, or the pane is permanently closed and its retirement committed |
+| `native_actor_ownerships`, `native_actor_retirements`, `native_actor_cursors` | while the actor may still run (this boot, no committed retirement), a console relaunch names it, or a saved pane, open agent, window card (closed conversations included, since they reopen under their allocation) or update record names its allocation | deleted by the runtime collector once two passes in a row find it unreferenced, at most 512 actors a pass, after removing a current-boot actor's receipts. Census reads narrow by indexed `allocation` and `boot` columns (schema 50), so earlier boots' rows no longer count toward this boot's 4096-row census bound |
 
 Collection runs in the daemon on a background thread every 10 minutes and
 once at start, each pass bounded in rows so a large backlog drains over a few
