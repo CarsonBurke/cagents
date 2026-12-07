@@ -430,6 +430,8 @@ enum NoticeKey {
     ChatReattach,
     /// A window whose first startup could not verify its recovered workspace.
     StartupRecovery,
+    /// Saved panes that still need attention after the window opens.
+    StartupPaneRecovery,
     ClipboardRead,
     /// A job whose update could not be verified.
     UpdateVerification(String),
@@ -18954,6 +18956,9 @@ impl Cagents {
                     tracing::enabled!(target: "cagents::terminal_pipeline", tracing::Level::DEBUG)
                         .then(Instant::now);
                 let (task, wake_projection) = self.drain_terminal_update(card, generation);
+                if wake_projection != Projection::Full {
+                    self.reconcile_startup_card_notice(card);
+                }
                 projection = wake_projection;
                 if let Some(started) = started {
                     let activity_sequence = match self.cards.get(&card) {
@@ -21136,9 +21141,20 @@ impl Cagents {
             }
             Message::NativeWindowAction(action) => Task::done(cosmic::Action::Cosmic(action)),
             Message::ChatUi(action) => {
+                let history_wake = match &action {
+                    chat_ui::Action::Wake(target, crate::chat::client::Wake::Changed) => {
+                        Some(target.card)
+                    }
+                    _ => None,
+                };
                 let (task, chat_projection) = self.update_chat_ui(action);
                 if let Some(chat_projection) = chat_projection {
                     projection = chat_projection;
+                }
+                if let Some(card) = history_wake
+                    && projection != Projection::Full
+                {
+                    self.reconcile_startup_card_notice(card);
                 }
                 task
             }
@@ -21475,6 +21491,9 @@ impl Cagents {
         self.sync_popup_keyboard_nav();
         self.report_status_notice();
         self.resolve_card_notices();
+        if projection == Projection::Full && !camera_only {
+            self.reconcile_startup_pane_notice();
+        }
         self.retire_pane_follow_notice();
         // A canonical save can arrive before the retry reply. Restore input
         // after either path retires the focused Retry save control.
