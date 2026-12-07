@@ -762,6 +762,15 @@ def sidebar_channel_ref(observation, title):
     return candidates[0]
 
 
+def repeated_fragment(fragment, previous, wanted):
+    """Whether OCR's second reading of a neighbor's letters explains FRAGMENT.
+
+    The second reading may misread its first letter ("Update jpdate to").
+    """
+    readings = (fragment, fragment[1:]) if len(fragment) >= 4 else (fragment,)
+    return any(reading in previous or reading in wanted for reading in readings)
+
+
 def visible_phrase(text, phrase):
     """Match OCR words in order, allowing repeated fragments between neighbors."""
     words = re.findall(r'[a-z]+',text.lower())
@@ -772,7 +781,7 @@ def visible_phrase(text, phrase):
         position = start
         for wanted in expected[1:]:
             following = next((index for index in range(position+1,min(position+4,len(words)))
-                              if words[index]==wanted and all(fragment in words[position] or fragment in wanted
+                              if words[index]==wanted and all(repeated_fragment(fragment, words[position], wanted)
                                   for fragment in words[position+1:index])),None)
             if following is None:
                 break

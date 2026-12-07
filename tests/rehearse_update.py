@@ -2059,6 +2059,11 @@ class ShownUpdateOutcome(unittest.TestCase):
             rehearsal = self.rehearsal(Path(directory), {"phase": "Starting", "version": "2.0.0"}, {})
             self.assertIsNone(rehearsal.header_offers_update("2.0.0"))
             self.assertIn("would prove nothing", rehearsal.errors[0])
+        with tempfile.TemporaryDirectory() as directory:
+            rehearsal = self.rehearsal(Path(directory), {"phase": "Starting", "version": "2.0.0"},
+                                       {1136: "Termin Update jpdate to 2.0.0 (saves and restarts application"})
+            self.assertIn("2.0.0", rehearsal.header_offers_update("2.0.0"))
+            self.assertEqual(rehearsal.errors, [])
 
     def test_header_scan_reuses_only_identical_ocr_frames_from_the_focused_window(self):
         import rehearse_update_run as run
