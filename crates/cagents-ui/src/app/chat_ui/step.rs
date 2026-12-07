@@ -814,16 +814,15 @@ impl Runtime {
             (Some(written), None) => Some(written.clone()),
         };
         let mut said = turn::command_said(reading, *status, &shown, moved.as_deref());
-        // What ran names its files as written; where they lie in the
+        // What ran names its files as written; where it ran in the
         // conversation's own directory, that much of each path says nothing.
+        // Elsewhere, a path made relative would read as relative to there.
         if !said.path
             && moved.is_none()
-            && let Some(prefix) = conversation.to_str().filter(|prefix| prefix.len() > 1)
+            && turn::command_directory(&ran_in.to_string_lossy(), conversation).is_none()
+            && let Some(label) = turn::relative_command(&said.label, conversation)
         {
-            let prefix = format!("{}/", prefix.trim_end_matches('/'));
-            if said.label.contains(&prefix) {
-                said.label = said.label.replace(&prefix, "");
-            }
+            said.label = label;
         }
         said
     }

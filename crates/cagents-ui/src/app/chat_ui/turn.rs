@@ -1345,6 +1345,40 @@ pub(super) fn shown_path<'a>(path: &'a str, working_directory: &std::path::Path)
     }
 }
 
+/// `command` with `directory/` taken off the paths it writes in full, where
+/// a path starts: at the start, after a space or a quote, or after `=`, so
+/// `/mnt/backup/home/me/repo/x` keeps its whole path. `None` when it names
+/// no path there.
+pub(super) fn relative_command(command: &str, directory: &std::path::Path) -> Option<String> {
+    let prefix = directory.to_str().filter(|prefix| prefix.len() > 1)?;
+    let prefix = format!("{}/", prefix.trim_end_matches('/'));
+    let mut shown = String::with_capacity(command.len());
+    let mut rest = command;
+    let mut changed = false;
+    while let Some(at) = rest.find(&prefix) {
+        let (before, after) = rest.split_at(at);
+        shown.push_str(before);
+        let path = &after[prefix.len()..];
+        let starts = shown.chars().next_back().is_none_or(|before| {
+            before.is_whitespace() || matches!(before, '\'' | '"' | '=' | '(')
+        });
+        // What follows is a path in the directory, not the directory itself
+        // or the quote that closes it.
+        let names = path
+            .chars()
+            .next()
+            .is_some_and(|next| !next.is_whitespace() && !matches!(next, '\'' | '"'));
+        if starts && names {
+            changed = true;
+        } else {
+            shown.push_str(&prefix);
+        }
+        rest = path;
+    }
+    shown.push_str(rest);
+    changed.then_some(shown)
+}
+
 /// Where a command ran, as its caption shows it, or `None` when it ran in the
 /// conversation's own directory, where commands run unless they say
 /// otherwise. Naming that directory on every command would repeat one long
@@ -3783,6 +3817,31 @@ mod tests {
         assert_eq!(shown_path("/home/user/project/src/../a.rs", root), "a.rs");
         // A relative path is the agent's own, shown as it gave it.
         assert_eq!(shown_path("../other/a.rs", root), "../other/a.rs");
+    }
+
+    #[test]
+    fn a_command_loses_its_directory_only_where_a_path_starts() {
+        let root = std::path::Path::new("/home/user/project");
+        assert_eq!(
+            relative_command("cargo fmt /home/user/project/src/a.rs", root).as_deref(),
+            Some("cargo fmt src/a.rs")
+        );
+        assert_eq!(
+            relative_command(
+                "cp '/home/user/project/a b' --target=/home/user/project/out",
+                root
+            )
+            .as_deref(),
+            Some("cp 'a b' --target=out")
+        );
+        // Another directory that only ends with it keeps its whole path.
+        assert_eq!(
+            relative_command("cp /mnt/backup/home/user/project/x y", root),
+            None
+        );
+        // The directory itself, with nothing after it, stays.
+        assert_eq!(relative_command("ls /home/user/project/ -la", root), None);
+        assert_eq!(relative_command("make", std::path::Path::new("/")), None);
     }
 
     #[test]

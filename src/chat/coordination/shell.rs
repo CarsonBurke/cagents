@@ -77,10 +77,16 @@ fn commands_at(line: &str, depth: usize) -> Option<Vec<Simple>> {
     let mut current = Simple::default();
     let mut assignments = true;
     let mut tokens = tokens.into_iter();
-    let finish = |current: &mut Simple, simples: &mut Vec<Simple>| {
+    // A redirection with no command, as `> out.txt`, still truncates or
+    // creates its file; no simple command records that, so such a line is
+    // one this does not read.
+    let mut bare_write = false;
+    let mut finish = |current: &mut Simple, simples: &mut Vec<Simple>| {
         let simple = std::mem::take(current);
         if !simple.argv.is_empty() {
             simples.push(simple);
+        } else if simple.writes {
+            bare_write = true;
         }
     };
     while let Some(token) = tokens.next() {
@@ -129,6 +135,9 @@ fn commands_at(line: &str, depth: usize) -> Option<Vec<Simple>> {
         }
     }
     finish(&mut current, &mut simples);
+    if bare_write {
+        return None;
+    }
     if simples
         .iter()
         .any(|simple| RESERVED.contains(&simple.argv[0].as_str()))
@@ -141,7 +150,22 @@ fn commands_at(line: &str, depth: usize) -> Option<Vec<Simple>> {
     let mut unwrapped = Vec::with_capacity(simples.len());
     for simple in simples {
         match script(&simple.argv) {
-            Some(script) => unwrapped.extend(commands_at(script, depth + 1)?),
+            Some(script) => {
+                let mut inner = commands_at(script, depth + 1)?;
+                // What the wrapper's own redirections, pipe and guard did
+                // applies to its script: `bash -c 'cat a' > b` writes `b`,
+                // and nothing after `make || bash -c '…'` surely ran.
+                for command in &mut inner {
+                    command.writes |= simple.writes;
+                    command.guarded |= simple.guarded;
+                }
+                if let Some(first) = inner.first_mut()
+                    && first.stdin == Stdin::Unknown
+                {
+                    first.stdin = simple.stdin.clone();
+                }
+                unwrapped.extend(inner);
+            }
             None => unwrapped.push(simple),
         }
     }
@@ -694,6 +718,35 @@ mod tests {
                 "hi".into()
             ]]
         );
+    }
+
+    #[test]
+    fn a_wrapper_lends_its_script_its_redirections_pipe_and_guard() {
+        let written = commands("bash -lc 'cat a.rs; head b.rs' > out.txt").unwrap();
+        assert!(written.iter().all(|simple| simple.writes));
+        let quiet = commands("bash -lc 'cat a.rs' 2>/dev/null").unwrap();
+        assert!(!quiet[0].writes);
+        let guarded = commands("make || sh -c 'cat log; tail err'").unwrap();
+        assert_eq!(
+            guarded
+                .iter()
+                .map(|simple| simple.guarded)
+                .collect::<Vec<_>>(),
+            [false, true, true]
+        );
+        let piped = commands("rg foo | bash -c 'cat; wc -l'").unwrap();
+        assert_eq!(piped[1].stdin, Stdin::Pipe);
+        assert_eq!(piped[2].stdin, Stdin::Unknown);
+        let fed = commands("bash -c 'cagents send x -' <<< hello").unwrap();
+        assert_eq!(fed[0].stdin, Stdin::Text("hello\n".into()));
+    }
+
+    /// A redirection with no command still creates or empties its file.
+    #[test]
+    fn a_bare_redirection_that_writes_is_not_read() {
+        assert_eq!(commands("> out.txt; cat a.rs"), None);
+        assert_eq!(commands("cat a.rs; >> log"), None);
+        assert!(commands("cat a.rs; < /dev/null").is_some());
     }
 
     #[test]

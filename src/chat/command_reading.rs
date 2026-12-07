@@ -238,10 +238,14 @@ fn part(simple: &Simple) -> Part {
         // `head -n 40 FILE`, `head -40 FILE`.
         "head" | "tail" => files(arguments, &["-n", "-c", "--lines", "--bytes"]),
         "nl" => files(arguments, &["-b", "-s", "-v", "-w", "-i"]),
-        // `sed -n 170,262p FILE` prints a range; any other script edits.
+        // `sed -n 170,262p FILE` prints a range; any other script edits,
+        // as does any other flag, such as `-i`, which rewrites the file.
         "sed" => match arguments {
             [flag, script, rest @ ..]
-                if flag == "-n" && is_print_range(script) && !rest.is_empty() =>
+                if flag == "-n"
+                    && is_print_range(script)
+                    && !rest.is_empty()
+                    && rest.iter().all(|argument| !argument.starts_with('-')) =>
             {
                 files(rest, &[])
             }
@@ -323,6 +327,41 @@ fn is_print_range(script: &str) -> bool {
         })
 }
 
+/// Whether `script` stops after a line, as `20q` does.
+fn is_quit(script: &str) -> bool {
+    script
+        .strip_suffix('q')
+        .is_some_and(|line| !line.is_empty() && line.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// Whether `script` is a single substitution, as `s/a/b/g`, that only
+/// rewrites the text passing through: without the `w` flag, which writes a
+/// file, or `e`, which runs the result as a command.
+fn is_substitution(script: &str) -> bool {
+    let mut characters = script.chars();
+    if characters.next() != Some('s') {
+        return false;
+    }
+    let Some(delimiter) = characters.next().filter(|delimiter| {
+        !delimiter.is_alphanumeric() && !matches!(delimiter, '\\' | '\n' | ' ')
+    }) else {
+        return false;
+    };
+    let mut parts = 0;
+    while parts < 2 {
+        match characters.next() {
+            Some('\\') => {
+                characters.next();
+            }
+            Some(character) if character == delimiter => parts += 1,
+            Some(_) => {}
+            None => return false,
+        }
+    }
+    characters
+        .all(|flag| matches!(flag, 'g' | 'p' | 'i' | 'I' | 'm' | 'M') || flag.is_ascii_digit())
+}
+
 /// The operands of `arguments`, past flags; `valued` flags take the
 /// argument after them. `None` where an operand is `-` (standard input).
 fn operands(arguments: &[String], valued: &[&str]) -> Option<Vec<String>> {
@@ -364,10 +403,7 @@ fn searched(program: &str, arguments: &[String]) -> Part {
         "-m",
         "-g",
         "-t",
-        "-T",
         "-f",
-        "-j",
-        "-M",
         "--glob",
         "--type",
         "--type-not",
@@ -380,18 +416,21 @@ fn searched(program: &str, arguments: &[String]) -> Part {
         "--exclude-dir",
         "--max-columns",
         "--threads",
-        "--color",
         "--sort",
         "--sortr",
-        "-r",
         "--replace",
         "--iglob",
-        "--pre",
         "--pre-glob",
         "--ignore-file",
         "--engine",
         "--encoding",
     ];
+    // Those of `rg` alone; to grep, `-r` and `-T` are flags of their own
+    // and `--color` takes its value only after `=`.
+    const RG_VALUED: &[&str] = &["-r", "-T", "-j", "-M", "--color"];
+    let rg = program == "rg";
+    let valued =
+        |argument: &str| VALUED.contains(&argument) || (rg && RG_VALUED.contains(&argument));
     let mut pattern = None;
     let mut operands = Vec::new();
     let mut arguments = arguments.iter();
@@ -399,17 +438,27 @@ fn searched(program: &str, arguments: &[String]) -> Part {
     while let Some(argument) = arguments.next() {
         if flags && argument == "--" {
             flags = false;
+        } else if flags && rg && (argument == "--pre" || argument.starts_with("--pre=")) {
+            // `rg --pre CMD` runs CMD on every file it searches.
+            return Part::Run;
         } else if flags && (argument == "-e" || argument == "--regexp") {
             pattern = arguments.next().cloned();
         } else if flags && argument == "--files" && program == "rg" {
             // `rg --files [PATH]` lists files rather than searching them.
             let rest: Vec<String> = arguments.cloned().collect();
-            return match self::operands(&rest, VALUED) {
+            if rest
+                .iter()
+                .any(|argument| argument == "--pre" || argument.starts_with("--pre="))
+            {
+                return Part::Run;
+            }
+            let valued: Vec<&str> = VALUED.iter().chain(RG_VALUED).copied().collect();
+            return match self::operands(&rest, &valued) {
                 Some(paths) if paths.len() <= 1 => Part::List(paths.into_iter().next()),
                 _ => Part::Run,
             };
         } else if flags && argument.starts_with('-') && argument.len() > 1 {
-            if VALUED.contains(&argument.as_str()) {
+            if valued(argument) {
                 arguments.next();
             }
         } else {
@@ -450,7 +499,14 @@ fn trims(simple: &Simple) -> bool {
             operands(&simple.argv[1..], &["-A", "-B", "-C", "-m", "-e"])
                 .is_some_and(|operands| operands.len() <= 1)
         }
-        "sed" => simple.argv.len() <= 3,
+        // A print range or a plain substitution; a script can also write a
+        // file or run a command.
+        "sed" => match &simple.argv[1..] {
+            [script] => is_print_range(script) || is_quit(script) || is_substitution(script),
+            [flag, script] if flag == "-n" => is_print_range(script),
+            [flag, script] if flag == "-E" || flag == "-r" => is_substitution(script),
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -595,6 +651,22 @@ mod tests {
             "rg foo | sort -o out",
             "rg foo | awk '{ print > \"f\" }'",
             "true && cd src && cat a.rs",
+            // A wrapper's redirection writes whatever its script prints.
+            "bash -lc 'cat a.rs' > out.txt",
+            "true || bash -c 'cat log'",
+            "> out.txt; cat a.rs",
+            // `-i` rewrites the file in place.
+            "sed -n 1p -i a.rs",
+            "sed -n 1,5p --in-place a.rs",
+            // A sed script can write a file or run what it made.
+            "rg foo | sed 'w hits'",
+            "rg foo | sed 's/a/b/w hits'",
+            "rg foo | sed 's/.*/rm &/e'",
+            "rg foo | sed -n '1p;w hits'",
+            // `--pre` runs a command on every file searched.
+            "rg --pre ./decode foo src",
+            "rg --pre=./decode foo",
+            "rg --files --pre ./decode",
         ] {
             assert_eq!(kind(line), Kind::Run, "{line}");
         }
@@ -610,6 +682,32 @@ mod tests {
             kind("rg --files -g '*.rs' src"),
             Kind::List(Some("src".into()))
         );
+        for line in [
+            "rg foo src | sed -n 1,20p",
+            "rg foo src | sed 20q",
+            "rg foo src | sed 's|/home/me/||g'",
+            "rg foo src | sed -E 's/[0-9]+/N/'",
+        ] {
+            assert_eq!(
+                kind(line),
+                Kind::Search {
+                    query: "foo".into(),
+                    path: Some("src".into())
+                },
+                "{line}"
+            );
+        }
+        // To grep, `-r` searches directories rather than taking a value.
+        for line in ["grep -r TODO src", "grep -R -T --color TODO src"] {
+            assert_eq!(
+                kind(line),
+                Kind::Search {
+                    query: "TODO".into(),
+                    path: Some("src".into())
+                },
+                "{line}"
+            );
+        }
         assert_eq!(
             kind("rg -r X foo src"),
             Kind::Search {
