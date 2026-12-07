@@ -14,7 +14,7 @@ use std::{
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use thiserror::Error;
 
@@ -22,7 +22,7 @@ use crate::{
     model::{
         BootId, BrowserRestoreFidelity, BrowserSession, CardId, CardKind, CardState, Cards,
         ChannelId, Existence, HostSessionProof, OperationId, ProjectChannel, ProjectId,
-        ProjectState, TerminalContinuity, TerminalId, TerminalSession, Tombstone,
+        ProjectState, SavedQueue, TerminalContinuity, TerminalId, TerminalSession, Tombstone,
         TranscriptMetadata, WorkspaceDestination, WorkspaceId, WorkspaceState, WorktreeId,
         WorktreeState, normalize_project_channels,
     },
@@ -302,6 +302,48 @@ pub struct WorkspaceManifest {
     pub pending_terminal_creations: HashSet<CardId>,
     pub cards: Vec<CardSummary>,
     pub updated_at_unix_ms: i64,
+}
+
+/// Older windows can still read the waiting-message row. They see an
+/// already-submitted steer as a read-only next-step preview, which their
+/// recovery path does not send again. Current windows recover its exact state.
+#[derive(Deserialize, Serialize)]
+struct StoredWaitingQueue {
+    #[serde(flatten)]
+    queue: SavedQueue,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    with_agent: BTreeMap<String, bool>,
+}
+
+impl StoredWaitingQueue {
+    fn for_save(mut queue: SavedQueue) -> Self {
+        use crate::chat::QueueDelivery;
+
+        let mut with_agent = BTreeMap::new();
+        for message in &mut queue.messages {
+            if message.delivery == QueueDelivery::WithAgent {
+                with_agent.insert(message.id.clone(), message.editable);
+                message.delivery = QueueDelivery::NextStep;
+                message.editable = false;
+            }
+        }
+        Self { queue, with_agent }
+    }
+
+    fn restore(mut self) -> SavedQueue {
+        use crate::chat::QueueDelivery;
+
+        for message in &mut self.queue.messages {
+            if message.delivery == QueueDelivery::NextStep
+                && !message.editable
+                && let Some(editable) = self.with_agent.remove(&message.id)
+            {
+                message.delivery = QueueDelivery::WithAgent;
+                message.editable = editable;
+            }
+        }
+        self.queue
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4745,7 +4787,7 @@ fn save_workspace_transaction(
             let mut queue = queue.clone();
             queue.messages.truncate(crate::chat::QueuedMessage::LIMIT);
             queue.restored = queue.restored.filter(|receipt| receipt.source == source.id);
-            (!queue.is_empty()).then_some((*id, queue))
+            (!queue.is_empty()).then(|| (*id, StoredWaitingQueue::for_save(queue)))
         })
         .collect::<HashMap<_, _>>();
     set_metadata(
@@ -7105,7 +7147,18 @@ fn load_workspace_manifest_connection(
             connection,
             &format!("workspace:{id}:navigation:chat_waiting_messages"),
         )?
-        .map(|value| from_json("workspace chat waiting messages", &value))
+        .map(|value| {
+            from_json::<HashMap<CardId, StoredWaitingQueue>>(
+                "workspace chat waiting messages",
+                &value,
+            )
+            .map(|queues| {
+                queues
+                    .into_iter()
+                    .map(|(card, queue)| (card, queue.restore()))
+                    .collect()
+            })
+        })
         .transpose()?
         .unwrap_or_default(),
         chat_update_held: metadata(
