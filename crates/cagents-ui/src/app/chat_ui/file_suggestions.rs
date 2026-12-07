@@ -1,3 +1,4 @@
+use cagents_source_control::DeviceMentionFailure;
 use std::cell::RefCell;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -8,8 +9,8 @@ use tokio::process::Command;
 
 use super::completion;
 use crate::repository::{
-    MentionFilesDigest, MentionFilesRead, MentionFilesUnavailable, RepositoryRequest,
-    mention_files_failure, mention_paths,
+    MentionFilesDigest, MentionFilesRead, MentionFilesUnavailable, mention_files_failure,
+    mention_paths,
 };
 
 /// What a device's answer means for the composer.
@@ -42,11 +43,6 @@ const DEVICE_MAX_AGE: Duration = Duration::from_secs(10);
 const INITIAL_RETRY_DELAY: Duration = Duration::from_millis(250);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
-/// Past the device's own deadline for an operation, so a read that times out
-/// here has ended there too.
-const DEVICE_READ_TIMEOUT: Duration =
-    crate::control::DEVICE_OPERATION_DEADLINE.saturating_add(Duration::from_secs(10));
-
 /// The allocation identifies one read, even across leaving and returning to
 /// the same checkout while its old read is still running. A device window's
 /// read carries the digest of the listing it holds.
@@ -119,33 +115,33 @@ impl Request {
     /// the device's Git lists it. The device answers why a listing can't be
     /// had as a value, and an idle checkout's listing as unchanged.
     async fn read_device(&self) -> Result<ReadResult, ReadError> {
-        let request = RepositoryRequest::MentionFiles {
-            worktree: (*self.0).clone(),
-            previous: self.1,
-        };
-        // The device answers within its own operation deadline, which this
-        // outlasts, so a read is never started while another still runs.
-        let read = tokio::task::spawn_blocking(move || {
-            cagents_source_control::answer_repository(
-                request,
-                &crate::process::CancellationToken::default(),
-            )?
-            .into_mention_files()
-        });
-        match tokio::time::timeout(DEVICE_READ_TIMEOUT, read).await {
-            Err(_) => Err(ReadError {
-                reason: Failure::TimedOut,
-                detail: "the device's file listing timed out".into(),
-            }),
-            Ok(Err(error)) => Err(ReadError {
+        let checkout = self.0.clone();
+        let previous = self.1;
+        let deadline = Instant::now() + crate::control::DEVICE_OPERATION_DEADLINE;
+        // Leave the read pending until its transport has returned and no
+        // longer holds a connection on which it could send this request.
+        match tokio::task::spawn_blocking(move || {
+            cagents_source_control::read_device_mention_files(
+                (*checkout).clone(),
+                previous,
+                deadline,
+            )
+        })
+        .await
+        {
+            Err(error) => Err(ReadError {
                 reason: Failure::ListingFailed,
                 detail: error.to_string(),
             }),
-            Ok(Ok(Err(error))) => Err(ReadError {
+            Ok(Err(DeviceMentionFailure::TimedOut)) => Err(ReadError {
+                reason: Failure::TimedOut,
+                detail: "the device's file listing timed out".into(),
+            }),
+            Ok(Err(DeviceMentionFailure::Failed(error))) => Err(ReadError {
                 reason: Failure::DeviceUnavailable,
                 detail: error,
             }),
-            Ok(Ok(Ok(read))) => device_result(read),
+            Ok(Ok(read)) => device_result(read),
         }
     }
 
@@ -600,6 +596,46 @@ mod tests {
                 .begin(checkout, now + INITIAL_RETRY_DELAY, true)
                 .is_some()
         );
+    }
+
+    #[test]
+    fn device_retry_waits_for_the_transport_result_and_keeps_the_previous_listing() {
+        let checkout = Path::new("/device/checkout");
+        let digest = MentionFilesDigest::of(b"src/a.rs\0");
+        let mut state = State::default();
+        let now = Instant::now();
+        let initial = state.begin(checkout, now, false).unwrap();
+        state.finish(
+            checkout,
+            initial,
+            device_result(MentionFilesRead::Listed {
+                paths: vec!["src/a.rs".into()],
+                digest,
+            }),
+            now,
+        );
+
+        let refresh = now + DEVICE_MAX_AGE;
+        let request = state.begin(checkout, refresh, false).unwrap();
+        let completed = refresh + crate::control::DEVICE_OPERATION_DEADLINE;
+        assert!(state.begin(checkout, completed, true).is_none());
+        assert_eq!(rows(&state, checkout, "a"), ["src/a.rs"]);
+
+        state.finish(
+            checkout,
+            request,
+            Err(ReadError {
+                reason: Failure::TimedOut,
+                detail: "the device's file listing timed out".into(),
+            }),
+            completed,
+        );
+        assert_eq!(rows(&state, checkout, "a"), ["src/a.rs"]);
+        assert!(state.begin(checkout, completed, true).is_none());
+        let retry = state
+            .begin(checkout, completed + INITIAL_RETRY_DELAY, true)
+            .unwrap();
+        assert_eq!(retry.1, Some(digest));
     }
 
     #[test]

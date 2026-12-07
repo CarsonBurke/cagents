@@ -211,13 +211,59 @@ pub fn answer_repository(
         )
         .map_err(|error| error.to_string());
     }
-    use cagents::device_service::{Operation, Reply, request_for_reader};
+    ask_device(request, cagents::device_service::request_for_reader)
+}
+
+#[cfg(feature = "ui")]
+pub enum DeviceMentionFailure {
+    TimedOut,
+    Failed(String),
+}
+
+#[cfg(feature = "ui")]
+impl From<String> for DeviceMentionFailure {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+/// Reads the file suggestions on the selected device before the transport
+/// deadline, including the connection's handshake and authentication.
+#[cfg(feature = "ui")]
+pub fn read_device_mention_files(
+    worktree: std::path::PathBuf,
+    previous: Option<cagents::repository::MentionFilesDigest>,
+    deadline: std::time::Instant,
+) -> Result<cagents::repository::MentionFilesRead, DeviceMentionFailure> {
+    use cagents::control::ControlError;
+
+    ask_device(
+        RepositoryRequest::MentionFiles { worktree, previous },
+        |operation| {
+            cagents::device_service::request_read_until(operation, deadline).map_err(|error| {
+                match error {
+                    ControlError::DeviceReadTimeout => DeviceMentionFailure::TimedOut,
+                    error => DeviceMentionFailure::Failed(error.reason()),
+                }
+            })
+        },
+    )?
+    .into_mention_files()
+    .map_err(DeviceMentionFailure::from)
+}
+
+#[cfg(feature = "ui")]
+fn ask_device<E: From<String>>(
+    request: RepositoryRequest,
+    send: impl FnOnce(cagents::device_service::Operation) -> Result<cagents::device_service::Reply, E>,
+) -> Result<RepositoryReply, E> {
+    use cagents::device_service::{Operation, Reply};
 
     let request = serde_json::to_string(&request).map_err(|error| error.to_string())?;
-    match request_for_reader(Operation::Repository(request))? {
+    match send(Operation::Repository(request))? {
         Reply::Repository(encoded) => serde_json::from_str(&encoded)
-            .map_err(|error| format!("The device's answer could not be read: {error}")),
-        _ => Err("Unexpected device response".into()),
+            .map_err(|error| format!("The device's answer could not be read: {error}").into()),
+        _ => Err("Unexpected device response".to_owned().into()),
     }
 }
 
