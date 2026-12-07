@@ -1700,17 +1700,40 @@ fn restore(
     cache: Option<&Cache>,
     now: Millis,
     installed: &BTreeMap<Provider, bool>,
+    provisional: bool,
 ) -> Vec<Restored> {
     let mut entries = cache.map(|cache| cache.load(now)).unwrap_or_default();
     accounts
         .iter()
-        .map(|account| Restored {
-            id: account.id(),
-            present: account.resolved_home().is_some_and(|home| home.is_dir())
-                && installed.get(&account.provider) == Some(&true),
-            entry: account.cache_key().and_then(|key| entries.remove(&key)),
+        .filter_map(|account| {
+            let installed = installed.get(&account.provider).copied();
+            let home = account.resolved_home();
+            let present = if account.is_system() {
+                let installed = installed.filter(|found| *found || !provisional);
+                system_discovery_presence(home.as_deref(), installed)?
+            } else {
+                home.is_some_and(|home| home.is_dir()) && installed == Some(true)
+            };
+            Some(Restored {
+                id: account.id(),
+                present,
+                entry: account.cache_key().and_then(|key| entries.remove(&key)),
+            })
         })
         .collect()
+}
+
+/// A path the window could not inspect has not been found missing.
+fn system_discovery_presence(home: Option<&Path>, installed: Option<bool>) -> Option<bool> {
+    if installed == Some(false) {
+        return Some(false);
+    }
+    match std::fs::metadata(home?) {
+        Ok(metadata) if metadata.is_dir() => installed,
+        Ok(_) => Some(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    }
 }
 
 fn is_stale(snapshot: &UsageSnapshot, now: Millis) -> bool {
@@ -3311,7 +3334,7 @@ impl Cagents {
                     .unwrap_or_else(|_| Account::system_accounts().into());
                 let now = now_ms();
                 let installed = probe::provider_installations(search_path.as_deref());
-                let restored = restore(&accounts, cache.as_ref(), now, &installed);
+                let restored = restore(&accounts, cache.as_ref(), now, &installed, provisional);
                 let catalogs = cache
                     .as_ref()
                     .map(|cache| cache.catalog_observations(now))
@@ -3383,7 +3406,7 @@ impl Cagents {
             let (restored, installed) = tokio::task::spawn_blocking(move || {
                 let installed = probe::provider_installations(search_path.as_deref());
                 (
-                    restore(&accounts, cache.as_ref(), now_ms(), &installed),
+                    restore(&accounts, cache.as_ref(), now_ms(), &installed, false),
                     installed,
                 )
             })
@@ -17476,6 +17499,86 @@ mod app_tests {
         let _ = app.locate_accounts();
         finish_discovery(&mut app, BTreeMap::from([(Provider::Claude, true)]));
         assert!(app.account_ui.account(&id).unwrap().usage().present);
+    }
+
+    #[test]
+    fn a_failed_system_check_cannot_keep_a_missing_account_in_the_table() {
+        let provider = Provider::Claude;
+        let id = Account::system(provider).id();
+        let mut app = context_inspector_test_app(false);
+        let managed = app.account_ui.add_managed_fixture(provider, 2226);
+        app.account_ui.set_cli_for_test(provider, true);
+        let listed = |app: &Cagents| table::row_ids_for_test(&app.account_ui, provider);
+        let fail = |ticket: Request| {
+            Message::AccountUi(Action::ProbeFinished(ticket.answered(
+                Outcome::Failed("The provider returned no usable quota".into()),
+                false,
+            )))
+        };
+        // The first failed check still gives the reader a row with a retry.
+        let before = now_ms().saturating_sub(60_000);
+        let initial = app
+            .account_ui
+            .begin_probe_for_test(&id, Trigger::Manual, before);
+        drop(app.update(fail(initial)));
+        assert!(listed(&app).contains(&id));
+
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join("claude-home");
+        let account = Account {
+            provider,
+            home: account::AccountHome::SystemAt { path: home.clone() },
+        };
+        let discover = |app: &mut Cagents| {
+            let installed = BTreeMap::from([(provider, true)]);
+            let restored = restore(
+                std::slice::from_ref(&account),
+                None,
+                now_ms(),
+                &installed,
+                false,
+            );
+            drop(app.locate_accounts());
+            drop(app.update(Message::AccountUi(Action::Located {
+                generation: app.account_ui.discovery_generation,
+                owners: app.account_ui.discovery_owners(),
+                restored,
+                installed,
+            })));
+        };
+        // A symlink loop deterministically represents a failed metadata
+        // inspection even when the tests run as root.
+        std::os::unix::fs::symlink("claude-home", &home).unwrap();
+        discover(&mut app);
+        assert!(listed(&app).contains(&id));
+        assert!(
+            app.account_ui
+                .account(&id)
+                .unwrap()
+                .usage()
+                .absent_since
+                .is_none()
+        );
+
+        let pending = app
+            .account_ui
+            .begin_probe_for_test(&id, Trigger::Manual, before + 1_000);
+        std::fs::remove_file(&home).unwrap();
+        discover(&mut app);
+        assert!(!listed(&app).contains(&id));
+        drop(app.update(fail(pending)));
+        assert!(!listed(&app).contains(&id));
+        assert!(listed(&app).contains(&managed));
+
+        std::fs::create_dir(&home).unwrap();
+        discover(&mut app);
+        assert!(listed(&app).contains(&id));
+
+        let incomplete = BTreeMap::from([(provider, false)]);
+        assert!(restore(&[account], None, now_ms(), &incomplete, true).is_empty());
+        app.account_ui.installed = incomplete;
+        app.account_ui.installed_provisional = true;
+        assert!(listed(&app).contains(&id));
     }
 
     #[test]

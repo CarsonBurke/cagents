@@ -14,17 +14,17 @@ use std::{
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use thiserror::Error;
 
 use crate::{
     model::{
         BootId, BrowserRestoreFidelity, BrowserSession, CardId, CardKind, CardState, Cards,
-        ChannelId, Existence, HostSessionProof, OperationId, ProjectChannel, ProjectId,
-        ProjectState, TerminalContinuity, TerminalId, TerminalSession, Tombstone,
-        TranscriptMetadata, WorkspaceDestination, WorkspaceId, WorkspaceState, WorktreeId,
-        WorktreeState, normalize_project_channels,
+        ChannelId, Existence, HostSessionProof, KeptChatDraft, OperationId, ProjectChannel,
+        ProjectId, ProjectState, SavedQueue, TerminalContinuity, TerminalId, TerminalSession,
+        Tombstone, TranscriptMetadata, WorkspaceDestination, WorkspaceId, WorkspaceState,
+        WorktreeId, WorktreeState, normalize_project_channels,
     },
     secure_file::{
         migrate_existing_private_file, prepare_private_directory, validate_and_privatize_open_file,
@@ -302,6 +302,81 @@ pub struct WorkspaceManifest {
     pub pending_terminal_creations: HashSet<CardId>,
     pub cards: Vec<CardSummary>,
     pub updated_at_unix_ms: i64,
+}
+
+/// Older windows can still read the waiting-message row. They see an
+/// already-submitted steer as a read-only next-step preview, which their
+/// recovery path does not send again. Current windows recover its exact state.
+#[derive(Deserialize, Serialize)]
+struct StoredWaitingQueue {
+    #[serde(flatten)]
+    queue: SavedQueue,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    with_agent: Vec<(usize, bool)>,
+}
+
+impl StoredWaitingQueue {
+    fn for_save(mut queue: SavedQueue) -> Self {
+        let with_agent = encode_submitted_queue(&mut queue.messages);
+        Self { queue, with_agent }
+    }
+
+    fn restore(mut self) -> SavedQueue {
+        decode_submitted_queue(&mut self.queue.messages, self.with_agent);
+        self.queue
+    }
+}
+
+/// Closing a chat uses the same compatible encoding for its archived queue.
+#[derive(Deserialize, Serialize)]
+struct StoredKeptChatDraft {
+    #[serde(flatten)]
+    draft: KeptChatDraft,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    with_agent: Vec<(usize, bool)>,
+}
+
+impl StoredKeptChatDraft {
+    fn for_save(mut draft: KeptChatDraft) -> Self {
+        let with_agent = encode_submitted_queue(&mut draft.waiting);
+        Self { draft, with_agent }
+    }
+
+    fn restore(mut self) -> KeptChatDraft {
+        decode_submitted_queue(&mut self.draft.waiting, self.with_agent);
+        self.draft
+    }
+}
+
+fn encode_submitted_queue(messages: &mut [crate::chat::QueuedMessage]) -> Vec<(usize, bool)> {
+    use crate::chat::QueueDelivery;
+
+    let mut with_agent = Vec::new();
+    for (index, message) in messages.iter_mut().enumerate() {
+        if message.delivery == QueueDelivery::WithAgent {
+            with_agent.push((index, message.editable));
+            message.delivery = QueueDelivery::NextStep;
+            message.editable = false;
+        }
+    }
+    with_agent
+}
+
+fn decode_submitted_queue(
+    messages: &mut [crate::chat::QueuedMessage],
+    with_agent: Vec<(usize, bool)>,
+) {
+    use crate::chat::QueueDelivery;
+
+    for (index, editable) in with_agent {
+        if let Some(message) = messages.get_mut(index)
+            && message.delivery == QueueDelivery::NextStep
+            && !message.editable
+        {
+            message.delivery = QueueDelivery::WithAgent;
+            message.editable = editable;
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4745,7 +4820,7 @@ fn save_workspace_transaction(
             let mut queue = queue.clone();
             queue.messages.truncate(crate::chat::QueuedMessage::LIMIT);
             queue.restored = queue.restored.filter(|receipt| receipt.source == source.id);
-            (!queue.is_empty()).then_some((*id, queue))
+            (!queue.is_empty()).then(|| (*id, StoredWaitingQueue::for_save(queue)))
         })
         .collect::<HashMap<_, _>>();
     set_metadata(
@@ -4776,6 +4851,10 @@ fn save_workspace_transaction(
         .map(|(id, draft)| (*id, draft.clone()))
         .collect::<HashMap<_, _>>();
     crate::model::KeptChatDraft::retain_recent(&mut kept_drafts, timestamp);
+    let kept_drafts: HashMap<_, _> = kept_drafts
+        .into_iter()
+        .map(|(card, draft)| (card, StoredKeptChatDraft::for_save(draft)))
+        .collect();
     set_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:kept_chat_drafts"),
@@ -4963,7 +5042,7 @@ fn save_workspace_transaction(
                         || state.chat_draft_attachments.contains_key(recipient)
                         || waiting
                             .get(recipient)
-                            .is_some_and(|queue| !queue.messages.is_empty()))
+                            .is_some_and(|queue| !queue.queue.messages.is_empty()))
                 {
                     changed |= checkpoint.execute(params![
                         origin.to_string(),
@@ -7105,7 +7184,18 @@ fn load_workspace_manifest_connection(
             connection,
             &format!("workspace:{id}:navigation:chat_waiting_messages"),
         )?
-        .map(|value| from_json("workspace chat waiting messages", &value))
+        .map(|value| {
+            from_json::<HashMap<CardId, StoredWaitingQueue>>(
+                "workspace chat waiting messages",
+                &value,
+            )
+            .map(|queues| {
+                queues
+                    .into_iter()
+                    .map(|(card, queue)| (card, queue.restore()))
+                    .collect()
+            })
+        })
         .transpose()?
         .unwrap_or_default(),
         chat_update_held: metadata(
@@ -7126,7 +7216,18 @@ fn load_workspace_manifest_connection(
             connection,
             &format!("workspace:{id}:navigation:kept_chat_drafts"),
         )?
-        .map(|value| from_json("workspace closed chat drafts", &value))
+        .map(|value| {
+            from_json::<HashMap<CardId, StoredKeptChatDraft>>(
+                "workspace closed chat drafts",
+                &value,
+            )
+            .map(|drafts| {
+                drafts
+                    .into_iter()
+                    .map(|(card, draft)| (card, draft.restore()))
+                    .collect()
+            })
+        })
         .transpose()?
         .unwrap_or_default(),
         stopping_chats: metadata(

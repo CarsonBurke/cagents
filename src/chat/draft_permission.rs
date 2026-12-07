@@ -228,6 +228,19 @@ pub fn draft(recipe: &LaunchRecipe, provider: Provider) -> Option<String> {
     }
 }
 
+/// Resolves an observed fallback that a Device window may pin into a launch.
+/// A display default cannot stand in for a Claude checkout's own policy.
+#[cfg(feature = "host")]
+pub fn verified_draft_mode(recipe: &LaunchRecipe, provider: Provider) -> Option<String> {
+    match recipe_permission_mode(recipe, provider) {
+        PermissionPreview::Known(mode) => mode,
+        PermissionPreview::ReadConfig if provider == Provider::Claude => {
+            super::claude_configured_default_mode(recipe)
+        }
+        PermissionPreview::ReadConfig => configured(recipe, provider),
+    }
+}
+
 /// What a launch's own command line and environment say of the permission
 /// mode its conversation starts in.
 #[derive(Debug, PartialEq)]

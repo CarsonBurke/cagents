@@ -4,6 +4,7 @@ import android.content.Context
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.security.MessageDigest
 
 /** Where the computer is and how to start the bridge there. */
 data class ConnectionSettings(
@@ -45,8 +46,17 @@ data class ConnectionSettings(
     /** Which computer and account these settings reach, whatever order its addresses are in. */
     val computer: String get() = (hostKeyIds.distinct().sorted() + user + command).joinToString("\u0000")
 
+    /** [computer] as a short name that fits in a notification tag, a link or a push registration. */
+    val computerId: String get() = idOf(computer)
+
     companion object {
         const val DEFAULT_COMMAND = "cagents daemon bridge --mobile"
+
+        /** A hash of [computer], a [ConnectionSettings.computer]. */
+        fun idOf(computer: String): String = MessageDigest.getInstance("SHA-256")
+            .digest(computer.toByteArray())
+            .joinToString("") { "%02x".format(it) }
+            .take(32)
 
         /**
          * The addresses as saved: [hosts], one per line, or, from before
