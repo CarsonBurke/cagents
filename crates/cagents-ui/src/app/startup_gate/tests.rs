@@ -1786,7 +1786,8 @@ fn the_warning_keeps_a_held_chat_after_another_pane_settles() {
 
 #[test]
 fn a_replacement_conversation_in_the_same_tab_does_not_inherit_the_warning() {
-    let (mut app, _) = waiting(0);
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.startup_gate = State::fixture_opened();
     let chat = connected_chat_with_history(&mut app, true);
     let pending = app.startup_pending().unwrap().unwrap();
     let outcome = app.reconnecting_report(&pending);
