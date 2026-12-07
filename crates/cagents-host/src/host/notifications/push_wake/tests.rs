@@ -473,6 +473,59 @@ fn a_refused_key_drops_the_wake_without_dropping_the_registration() {
     assert_eq!(fixture.poll(&mut wakes, due + HOUR, false, ok).0, []);
 }
 
+/// A journal whose checks for read notices fail, as a busy database can.
+struct UnreadChecksFail<'a>(&'a mut Journal);
+
+impl Attention for UnreadChecksFail<'_> {
+    fn latest_ordinal(&mut self) -> Result<i64, diesel::result::Error> {
+        self.0.latest_ordinal()
+    }
+
+    fn unread_notices_since(
+        &mut self,
+        after: i64,
+        through: i64,
+    ) -> Result<Vec<(i64, String)>, diesel::result::Error> {
+        self.0.unread_notices_since(after, through)
+    }
+
+    fn unread_among(&mut self, _: &BTreeSet<i64>) -> Result<BTreeSet<i64>, diesel::result::Error> {
+        Err(diesel::result::Error::NotFound)
+    }
+}
+
+#[test]
+fn a_pass_that_fails_partway_loses_no_wake() {
+    let mut fixture = Fixture::new();
+    let mut wakes = Wakes::default();
+    let start = Instant::now();
+    fixture.poll(&mut wakes, start, false, ok);
+    fixture.record(Kind::Waiting);
+    fixture.poll(&mut wakes, start, false, ok);
+    let (sent, _) = fixture.poll(&mut wakes, start + URGENT_COALESCE, false, ok);
+    assert_eq!(sent, [Wake::Needs]);
+
+    // A second request arrives, and the pass that reads it fails after
+    // seeing it.
+    fixture.record(Kind::Waiting);
+    let later = start + Duration::from_secs(60);
+    assert!(
+        wakes
+            .poll(
+                later,
+                &mut UnreadChecksFail(&mut fixture.journal),
+                std::slice::from_ref(&fixture.phone),
+                false,
+                |_, _, _| panic!("nothing is sent from a failed pass"),
+            )
+            .is_err()
+    );
+
+    fixture.poll(&mut wakes, later, false, ok);
+    let (sent, _) = fixture.poll(&mut wakes, later + URGENT_COALESCE, false, ok);
+    assert_eq!(sent, [Wake::Needs]);
+}
+
 #[test]
 fn the_worker_keeps_reading_after_the_journal_fails_to_open() {
     use crate::mobile::{pairing::PublicKey, push::enrol};

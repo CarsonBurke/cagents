@@ -256,11 +256,25 @@ fn run(
         )
     };
     let (mut watching, mut watch_retry) = watch();
+    let mut unreadable = false;
     loop {
         if watching.is_none() && Instant::now() >= watch_retry {
             (watching, watch_retry) = watch();
         }
-        let enrolments = Enrolments::load(&paths.enrolments).unwrap_or_default();
+        let enrolments = match Enrolments::load(&paths.enrolments) {
+            Ok(enrolments) => {
+                unreadable = false;
+                enrolments
+            }
+            Err(error) => {
+                // Wait for the file to change, as when nobody is enrolled.
+                if !unreadable {
+                    tracing::warn!(error, "Could not read phone push registrations");
+                }
+                unreadable = true;
+                Enrolments::default()
+            }
+        };
         let enrolled = !enrolments.phones.is_empty();
         if !enrolled {
             // Nothing to wake: forget the journal, so registering starts
@@ -392,13 +406,48 @@ impl Pending {
     }
 }
 
+/// What the wakes read of the attention journal.
+pub(super) trait Attention {
+    fn latest_ordinal(&mut self) -> Result<i64, diesel::result::Error>;
+    fn unread_notices_since(
+        &mut self,
+        after: i64,
+        through: i64,
+    ) -> Result<Vec<(i64, String)>, diesel::result::Error>;
+    fn unread_among(
+        &mut self,
+        ordinals: &BTreeSet<i64>,
+    ) -> Result<BTreeSet<i64>, diesel::result::Error>;
+}
+
+impl Attention for Journal {
+    fn latest_ordinal(&mut self) -> Result<i64, diesel::result::Error> {
+        Journal::latest_ordinal(self)
+    }
+
+    fn unread_notices_since(
+        &mut self,
+        after: i64,
+        through: i64,
+    ) -> Result<Vec<(i64, String)>, diesel::result::Error> {
+        Journal::unread_notices_since(self, after, through)
+    }
+
+    fn unread_among(
+        &mut self,
+        ordinals: &BTreeSet<i64>,
+    ) -> Result<BTreeSet<i64>, diesel::result::Error> {
+        Journal::unread_among(self, ordinals)
+    }
+}
+
 impl Wakes {
     /// Queues what changed since the last pass, then sends each phone's wake
     /// once it is due. Returns the registrations to drop.
     pub(super) fn poll(
         &mut self,
         now: Instant,
-        journal: &mut Journal,
+        journal: &mut impl Attention,
         phones: &[Enrolment],
         finished: bool,
         mut send: impl FnMut(&Enrolment, Wake, Urgency) -> Result<(), Failure>,
@@ -419,6 +468,8 @@ impl Wakes {
             self.through = Some(latest);
             return Ok(Vec::new());
         };
+        // Every journal read happens before any state changes, so a failed
+        // read leaves the next pass to see the same news and clears.
         let mut news = BTreeMap::new();
         if latest > through {
             for (ordinal, event) in journal.unread_notices_since(through, latest)? {
@@ -426,15 +477,30 @@ impl Wakes {
                     news.insert(ordinal, wake);
                 }
             }
-            self.through = Some(latest);
         }
-        let mut cleared = false;
-        if !self.woken.is_empty() {
-            let unread = journal.unread_among(&self.woken)?;
-            if unread.len() < self.woken.len() {
-                self.woken = unread;
-                cleared = true;
-            }
+        let woken_unread = if self.woken.is_empty() {
+            BTreeSet::new()
+        } else {
+            journal.unread_among(&self.woken)?
+        };
+        // A notice read while its wake waited needs no alert any more.
+        let waiting: BTreeSet<i64> = self
+            .phones
+            .values()
+            .filter_map(|lane| lane.pending.as_ref())
+            .flat_map(|pending| pending.notices.keys().copied())
+            .chain(news.keys().copied())
+            .collect();
+        let unread = if waiting.is_empty() {
+            BTreeSet::new()
+        } else {
+            journal.unread_among(&waiting)?
+        };
+
+        self.through = Some(latest);
+        let cleared = woken_unread.len() < self.woken.len();
+        if cleared {
+            self.woken = woken_unread;
         }
         let incoming = news
             .values()
@@ -463,6 +529,12 @@ impl Wakes {
                     notices: BTreeMap::new(),
                     clear: false,
                 });
+                if incoming == Wake::Needs && pending.wake() != Some(Wake::Needs) {
+                    // An urgent wake gets its own retry window, not the
+                    // remainder of a quieter one it joins.
+                    pending.since = now;
+                    pending.attempts = 0;
+                }
                 pending.due = pending.due.min(due);
                 pending.notices.extend(&news);
                 pending.clear |= cleared;
@@ -473,13 +545,9 @@ impl Wakes {
             if now < pending.due || lane.ready_at.is_some_and(|ready| now < ready) {
                 continue;
             }
-            // A notice read while its wake waited needs no alert any more.
-            if !pending.notices.is_empty() {
-                let unread = journal.unread_among(&pending.notices.keys().copied().collect())?;
-                pending
-                    .notices
-                    .retain(|ordinal, _| unread.contains(ordinal));
-            }
+            pending
+                .notices
+                .retain(|ordinal, _| unread.contains(ordinal));
             let Some(wake) = pending.wake() else {
                 lane.pending = None;
                 continue;
@@ -522,7 +590,9 @@ impl Wakes {
                             "A push service refused this computer's key; the phone must register again"
                         );
                     }
-                    tracing::warn!(kind = wake.kind(), "A push service refused a wake");
+                    if failure == Failure::Refused {
+                        tracing::warn!(kind = wake.kind(), "A push service refused a wake");
+                    }
                     lane.pending = None;
                     lane.ready_at = Some(now + MIN_INTERVAL);
                     continue;
