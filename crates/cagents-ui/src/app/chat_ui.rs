@@ -14671,6 +14671,7 @@ impl Cagents {
         // heard about, when the answer to an earlier return was lost; only
         // the daemon can say.
         let shared = retains_source_pty(&session);
+        self.chat_ui.deferred_pane_resumes.remove(&card);
         let target = self.chat_ui.next_target(card);
         self.chat_ui.phases.insert(
             card,
@@ -18245,6 +18246,7 @@ impl Cagents {
                         };
                         let target = runtime.target;
                         let _ = terminal;
+                        self.chat_ui.deferred_pane_resumes.remove(&card);
                         self.chat_ui.phases.insert(
                             target.card,
                             Phase::Returning {
@@ -20017,16 +20019,8 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
-                if runtime.choosing_attachments() {
-                    runtime.note_attempt(
-                        "Finish or cancel the file chooser before reconnecting the chat.",
-                    );
-                    return Task::none();
-                }
-                if runtime.attachment_inserts.count() > 0 {
-                    runtime.note_attempt(
-                        "Wait for the attachments to finish loading before reconnecting the chat.",
-                    );
+                if let Some(refusal) = runtime.reconnect_attachment_refusal() {
+                    runtime.note_attempt(refusal);
                     return Task::none();
                 }
                 let session = runtime.session.clone();

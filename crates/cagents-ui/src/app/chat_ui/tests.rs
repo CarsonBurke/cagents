@@ -15539,7 +15539,15 @@ fn resume_waits_for_the_exact_stopped_conversations_identity_to_publish() {
         views::Change,
     };
 
-    for outcome in ["confirmed", "replaced and returned", "refused", "closed"] {
+    for outcome in [
+        "confirmed",
+        "replaced and returned",
+        "refused",
+        "closed",
+        "attachment chooser",
+        "attachment load",
+        "fresh refusal",
+    ] {
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let card = live_chat_for_provider(&mut app, Provider::Claude, None);
         let channel = active_shared_channel(&mut app, card);
@@ -15604,6 +15612,46 @@ fn resume_waits_for_the_exact_stopped_conversations_identity_to_publish() {
         };
         match outcome {
             "confirmed" => drop(app.apply_workspace_model_update(acknowledge)),
+            "attachment chooser" => {
+                let work = chat_runtime_mut(&mut app, card)
+                    .begin_attachment_choice()
+                    .unwrap();
+                drop(app.apply_workspace_model_update(acknowledge));
+                let runtime = chat_runtime(&app, card);
+                assert_eq!(runtime.target, target);
+                assert!(runtime.choosing_attachments());
+                assert!(runtime.composer_note().unwrap().contains("file chooser"));
+                drop(work);
+            }
+            "attachment load" => {
+                let work = chat_runtime_mut(&mut app, card).begin_attachment_insert();
+                drop(app.apply_workspace_model_update(acknowledge));
+                let runtime = chat_runtime(&app, card);
+                assert_eq!(runtime.target, target);
+                assert_eq!(runtime.attachment_inserts.count(), 1);
+                assert!(
+                    runtime
+                        .composer_note()
+                        .unwrap()
+                        .contains("attachments to finish")
+                );
+                drop(work);
+            }
+            "fresh refusal" => {
+                // The final provider state can offer Fresh while the retained
+                // actor and published update still name the same saved thread.
+                Arc::make_mut(&mut chat_runtime_mut(&mut app, card).snapshot).session_id = None;
+                assert!(app.chat_offers_fresh_conversation(card));
+                drop(app.handle_chat_ui(Action::StartFresh(card)));
+                assert!(app.chat_ui.deferred_pane_resumes.is_empty());
+                let closing = fresh_close_request(&app, card);
+                drop(app.handle_chat_ui(fresh_close_answer(
+                    closing,
+                    Err("The previous conversation could not be closed.".into()),
+                )));
+                assert!(app.chat_ui.phases.get(&card).is_none());
+                drop(app.apply_workspace_model_update(acknowledge));
+            }
             "replaced and returned" => {
                 let mut replacement = previous.clone();
                 let CardKind::Chat(peer) = &mut replacement.kind else {

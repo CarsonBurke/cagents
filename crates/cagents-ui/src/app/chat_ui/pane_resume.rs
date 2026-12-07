@@ -103,6 +103,10 @@ impl Cagents {
     }
 
     pub(in crate::app) fn settle_pane_resumes(&mut self) -> Task<Message> {
+        if self.exit.is_some() {
+            self.chat_ui.deferred_pane_resumes.clear();
+            return Task::none();
+        }
         if self.chat_ui.deferred_pane_resumes.is_empty() || self.workspace_write_held() {
             return Task::none();
         }
@@ -124,6 +128,22 @@ impl Cagents {
             }
             let published = saved_kind(&self.workspace_model.views, card);
             if published.is_some_and(|(_, kind)| same_source_kind(kind, &resume.expected)) {
+                if self.chat_retry_blocked(card) || self.antigravity_account_recovery_required(card)
+                {
+                    continue;
+                }
+                let Some(runtime) = self.chat_runtime_mut(resume.target) else {
+                    continue;
+                };
+                // The user can start file input while publication is pending.
+                // Preserve that input on the same runtime until they finish.
+                if let Some(refusal) = runtime.reconnect_attachment_refusal() {
+                    runtime.note_attempt(refusal);
+                    continue;
+                }
+                if resume.intent != chat::Intent::Resume && !runtime.commands.is_idle() {
+                    continue;
+                }
                 tasks.push(self.start_chat(card, resume.session, resume.intent, None, false));
             } else if self.queued_view_update(resume.operation) {
                 self.chat_ui.deferred_pane_resumes.insert(card, resume);
