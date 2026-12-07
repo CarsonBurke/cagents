@@ -420,9 +420,9 @@ fn a_lost_save_the_device_hasnt_made_may_still_land() {
 #[test]
 fn a_save_too_large_to_send_is_refused_before_it_is_sent() {
     let device = FixtureDevice::with(&[("data.json", "{}\n")]);
-    // Quotes and newlines double in JSON, so this is too large once sent
-    // though its bytes alone would fit.
-    let text = "\"\n".repeat(super::MAX_SAVE_REQUEST_BYTES / 3);
+    // Control characters take six bytes in JSON, so this is too large once
+    // sent though its bytes alone would fit.
+    let text = "\u{1}".repeat(super::MAX_SAVE_REQUEST_BYTES / 3);
     assert!(text.len() < super::MAX_SAVE_REQUEST_BYTES);
     let refused = save(
         &device,
@@ -437,7 +437,7 @@ fn a_save_too_large_to_send_is_refused_before_it_is_sent() {
     );
     assert!(!refused.unconfirmed);
     assert!(
-        matches!(&refused.result, Err(FileIoError::Device(message)) if message.contains("too large to send")),
+        matches!(&refused.result, Err(FileIoError::Device(message)) if message.contains("too large to save")),
         "{:?}",
         refused.result
     );
@@ -517,4 +517,41 @@ fn a_device_folder_tab_lists_the_devices_folder() {
         [PathBuf::from("notes.md"), PathBuf::from("todo.md")]
     );
     assert_eq!(device.state().asked, ["List"]);
+}
+
+/// In a pane, a save the device may still make keeps the buffer unsaved,
+/// is remembered once however often it is retried, and is taken as what
+/// the file holds when it lands after all.
+#[tokio::test]
+async fn a_pane_accepts_its_own_save_that_lands_late() {
+    let device = FixtureDevice::with(&[("notes.md", "first\n")]);
+    let (mut runtime, card) = device_pane(&device);
+    open(&mut runtime, card, "notes.md").await;
+
+    drop(runtime.update(RepositoryAction::EditorAction {
+        card,
+        action: text_editor::Action::Edit(text_editor::Edit::Insert('!')),
+    }));
+    // Saved again while the first may still be waiting on the device.
+    for _ in 0..2 {
+        device.state().lose_next_answer = Some(false);
+        let task = runtime.request_save(card, false);
+        drop(super::super::test_support::finish(&mut runtime, task).await);
+    }
+    assert!(runtime.is_dirty());
+    assert!(
+        runtime
+            .save_error()
+            .is_some_and(|error| error.contains("hasn't saved notes.md yet")),
+        "{:?}",
+        runtime.save_error()
+    );
+    assert_eq!(runtime.device_unconfirmed, [blake3::hash(b"!first\n")]);
+
+    // The queued save lands; the next one is no conflict with it.
+    device.put("notes.md", "!first\n");
+    type_and_save(&mut runtime, card, false).await;
+    assert_eq!(device.file("notes.md"), "!!first\n");
+    assert!(!runtime.is_dirty());
+    assert_eq!(runtime.save_error(), None);
 }

@@ -8189,8 +8189,10 @@ impl RepositoryRuntime {
                 unconfirmed,
             } => {
                 if unconfirmed {
-                    self.device_unconfirmed
-                        .push(blake3::hash(saved_text.as_bytes()));
+                    let hash = blake3::hash(saved_text.as_bytes());
+                    if !self.device_unconfirmed.contains(&hash) {
+                        self.device_unconfirmed.push(hash);
+                    }
                 } else if result.is_ok() {
                     // The device said what the file holds now.
                     self.device_unconfirmed.clear();

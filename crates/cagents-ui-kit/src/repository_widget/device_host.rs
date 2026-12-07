@@ -34,9 +34,10 @@ use crate::{
     },
 };
 
-/// The most a save's request may take, with room for its paths and the
-/// rest of the request around the text: one frame to the device carries it.
-const MAX_SAVE_REQUEST_BYTES: usize = crate::device_service::MAX_DEVICE_IMAGE_BYTES;
+/// The most a save's request may take: the device's daemon reads a client
+/// frame of at most this, and one frame carries the whole save, less room
+/// for the frame's envelope.
+const MAX_SAVE_REQUEST_BYTES: usize = cagents::terminal::ipc::MAX_CLIENT_FRAME_BYTES - 4096;
 
 /// How many bytes `text` takes as a JSON string, escapes included.
 fn json_string_len(text: &str) -> usize {
@@ -497,14 +498,18 @@ pub(super) fn save(device: &dyn DeviceFiles, save: DeviceSave) -> DeviceSaved {
         )
     };
     let name = file_name(&save.destination);
-    let paths = save.worktree.as_os_str().len() + save.destination.as_os_str().len();
-    // Each expected hash is a JSON array of 32 numbers.
+    // Each path is a JSON string; each expected hash a JSON array of 32
+    // numbers.
+    let paths = [&save.worktree, &save.destination]
+        .into_iter()
+        .map(|path| json_string_len(&path.to_string_lossy()))
+        .sum::<usize>();
     if json_string_len(&save.text) + paths + 160 * (save.unconfirmed.len() + 1) + 1024
         > MAX_SAVE_REQUEST_BYTES
     {
         return DeviceSaved {
             result: Err(FileIoError::Device(format!(
-                "{name} is too large to send to the device in one save. Edit it in a terminal on the device."
+                "{name} is too large to save to the device from here. Edit it in a terminal on the device."
             ))),
             unconfirmed: false,
         };
