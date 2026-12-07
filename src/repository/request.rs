@@ -80,6 +80,27 @@ pub enum RepositoryRequest {
         worktree: PathBuf,
         request: crate::github::CreatePullRequestRequest,
     },
+    /// [`RepositoryService::file_inventory`]: the files an editor pane's
+    /// file list shows, with their status, unless unchanged since
+    /// `previous`. Appended.
+    FileInventory {
+        worktree: PathBuf,
+        previous: Option<FileInventoryDigest>,
+    },
+    /// One part of a worktree file an editor pane opens. Appended.
+    ReadFile(editor_file::FileReadRequest),
+    /// An editor pane's buffer saved over the file it was read from.
+    /// Appended.
+    WriteFile(editor_file::FileWriteRequest),
+}
+
+/// How a device's daemon begins its refusal of a request it can't read,
+/// which is how one from before a request was added answers it.
+pub const UNREADABLE_REQUEST: &str = "The device could not read this request";
+
+/// Whether `error`, a device's refusal, says it predates the request.
+pub fn predates_request(error: &str) -> bool {
+    error.starts_with(UNREADABLE_REQUEST)
 }
 
 /// The answer to a [`RepositoryRequest`], one variant for each kind of
@@ -105,6 +126,9 @@ pub enum RepositoryReply {
     GitHub(GitHubRead),
     /// What gh made of the request, or why it was not asked.
     PullRequestCreated(Result<crate::github::PullRequestCreationOutcome, String>),
+    FileInventory(FileInventoryRead),
+    File(editor_file::FileReadReply),
+    FileWritten(editor_file::FileWriteOutcome),
 }
 
 /// The answer to [`RepositoryRequest::GitHub`].
@@ -127,7 +151,10 @@ impl RepositoryRequest {
             | Self::Continue { worktree, .. }
             | Self::Skip { worktree, .. }
             | Self::GitHub { worktree, .. }
-            | Self::CreatePullRequest { worktree, .. } => worktree,
+            | Self::CreatePullRequest { worktree, .. }
+            | Self::FileInventory { worktree, .. } => worktree,
+            Self::ReadFile(request) => &request.worktree,
+            Self::WriteFile(request) => &request.worktree,
             Self::History(request) => &request.worktree,
             Self::Diff(request) => &request.worktree,
             Self::Stage(request) | Self::StageWithConflictMarkers(request) => &request.worktree,
@@ -153,6 +180,8 @@ impl RepositoryRequest {
                 // request changes only GitHub.
                 | Self::GitHub { .. }
                 | Self::CreatePullRequest { .. }
+                | Self::FileInventory { .. }
+                | Self::ReadFile(_)
         )
     }
 
@@ -167,6 +196,7 @@ impl RepositoryRequest {
             Self::Discard(request) if request.worktree.is_absolute() => &mut request.worktree,
             Self::Commit { request, .. } => &mut request.worktree,
             Self::Push(request) => &mut request.worktree,
+            Self::WriteFile(request) => &mut request.worktree,
             Self::Abort { worktree, .. }
             | Self::Continue { worktree, .. }
             | Self::Skip { worktree, .. } => worktree,
@@ -178,7 +208,9 @@ impl RepositoryRequest {
             | Self::BranchComparison { .. }
             | Self::Diff(_)
             | Self::GitHub { .. }
-            | Self::CreatePullRequest { .. } => return,
+            | Self::CreatePullRequest { .. }
+            | Self::FileInventory { .. }
+            | Self::ReadFile(_) => return,
         };
         *worktree = selected.to_path_buf();
     }
@@ -235,6 +267,27 @@ impl RepositoryReply {
         match self {
             Self::History(commits) => Ok(commits),
             _ => Err(unexpected("history")),
+        }
+    }
+
+    pub fn into_file_inventory(self) -> Result<FileInventoryRead, String> {
+        match self {
+            Self::FileInventory(read) => Ok(read),
+            _ => Err(unexpected("a file list")),
+        }
+    }
+
+    pub fn into_file_part(self) -> Result<editor_file::FileReadReply, String> {
+        match self {
+            Self::File(reply) => Ok(reply),
+            _ => Err(unexpected("a file")),
+        }
+    }
+
+    pub fn into_file_written(self) -> Result<editor_file::FileWriteOutcome, String> {
+        match self {
+            Self::FileWritten(outcome) => Ok(outcome),
+            _ => Err(unexpected("a save's outcome")),
         }
     }
 

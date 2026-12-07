@@ -4794,7 +4794,7 @@ mod tests {
             ]
         };
         let listed = |follow_links| {
-            source_control_ui::device_listing_files(Path::new("sub"), entries(), follow_links)
+            crate::device_folders::device_listing_files(Path::new("sub"), entries(), follow_links)
                 .into_iter()
                 .map(|file| (file.path, file.directory))
                 .collect::<Vec<_>>()

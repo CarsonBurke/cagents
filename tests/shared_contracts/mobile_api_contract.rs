@@ -109,6 +109,7 @@ fn state() -> ConversationState {
         queued: vec![QueuedMessage {
             id: "q1".into(),
             text: "Also run clippy".into(),
+            with_agent: false,
         }],
         plan: vec![PlanStep {
             text: "Reproduce".into(),
@@ -689,6 +690,26 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                         invocation: "/release".into(),
                     }],
                 }),
+            }))),
+        ),
+        (
+            "event conversation with agent",
+            event(Event::Conversation(Box::new(ConversationUpdate {
+                session: session(),
+                reset: false,
+                read_checkpoint: None,
+                state: ConversationState {
+                    queued: vec![QueuedMessage {
+                        id: "q2".into(),
+                        text: "Only the unit tests".into(),
+                        with_agent: true,
+                    }],
+                    ..state()
+                },
+                order: None,
+                items: Vec::new(),
+                appends: Vec::new(),
+                catalog: None,
             }))),
         ),
         (

@@ -385,7 +385,7 @@ impl Cagents {
             };
             // A sign-in's screen can hold a pasted authorization code, which
             // is why it keeps no saved output either; it stays gone.
-            if account_ui::is_sign_in(&session.launch) {
+            if crate::account::login::is_sign_in(&session.launch) {
                 self.retained_outputs
                     .entry(session.id)
                     .or_insert(RetainedOutput::Withheld);

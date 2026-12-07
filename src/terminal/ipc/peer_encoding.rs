@@ -11,6 +11,11 @@ pub const WAITING_TOOL_STATUS: u16 = 166;
 /// Earlier runs are shown as stopped to clients that cannot name Ended.
 pub const ENDED_TOOL_STATUS: u16 = 177;
 
+/// The first protocol whose queued messages can be already with the agent
+/// (`QueueDelivery::WithAgent`). An older client is told such a message goes
+/// in at the agent's next step, as it was before.
+pub const QUEUE_WITH_AGENT: u16 = 286;
+
 /// Earlier clients receive retryable Internal errors for store contention.
 pub(super) const STORE_BUSY_ERROR: u16 = 179;
 
@@ -592,6 +597,40 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<Snapshot>(json).unwrap().history,
             HistoryExtent::default()
+        );
+    }
+
+    /// A message already with the agent reaches a client that knows the
+    /// state, and an older one is told it goes at the agent's next step.
+    #[test]
+    fn a_message_with_the_agent_reaches_an_older_client_as_next_step() {
+        use crate::chat::QueueDelivery;
+        let encode = |delivery: QueueDelivery| postcard::to_stdvec(&delivery).unwrap();
+        for delivery in [
+            QueueDelivery::NextStep,
+            QueueDelivery::NextTurn,
+            QueueDelivery::WithAgent,
+        ] {
+            let encoded = encode(delivery);
+            assert_eq!(
+                postcard::from_bytes::<QueueDelivery>(&encoded).unwrap(),
+                delivery
+            );
+            let json = serde_json::to_string(&delivery).unwrap();
+            assert_eq!(json, format!("\"{delivery:?}\""));
+            assert_eq!(
+                serde_json::from_str::<QueueDelivery>(&json).unwrap(),
+                delivery
+            );
+        }
+        assert_eq!(encode(QueueDelivery::WithAgent), [2]);
+        assert_eq!(
+            encoding_for(CANDIDATE_LINE_PROTOCOL, || encode(QueueDelivery::WithAgent)),
+            encode(QueueDelivery::NextStep)
+        );
+        assert_eq!(
+            encoding_for(QUEUE_WITH_AGENT, || encode(QueueDelivery::WithAgent)),
+            [2]
         );
     }
 

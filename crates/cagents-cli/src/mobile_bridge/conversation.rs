@@ -1095,23 +1095,31 @@ pub(super) fn admissible(
             if !capabilities.queue_remove {
                 return refuse("This conversation can't take back a queued message.");
             }
-            if !snapshot
+            match snapshot
                 .queued_messages
                 .iter()
-                .any(|message| message.id == id)
+                .find(|message| message.id == id)
             {
-                return Err(api_error(
+                None => Err(api_error(
                     api::ErrorCode::NotFound,
                     "That message already left the queue.",
-                ));
+                )),
+                Some(message) if message.delivery == chat::QueueDelivery::WithAgent => {
+                    refuse("The agent already has that message; it reads it at its next step.")
+                }
+                Some(_) => Ok(Command::RemoveQueued { id }),
             }
-            Ok(Command::RemoveQueued { id })
         }
         Command::SendQueuedNow => {
             if !(capabilities.send_queued_now || capabilities.queue_holds) {
                 return refuse("This conversation can't send its queue early.");
             }
-            if snapshot.queued_messages.is_empty() {
+            // What is already with the agent has nowhere earlier to go.
+            if snapshot
+                .queued_messages
+                .iter()
+                .all(|message| message.delivery == chat::QueueDelivery::WithAgent)
+            {
                 return Err(api_error(api::ErrorCode::NotFound, "Nothing is queued."));
             }
             if !snapshot.send_now_askable() {

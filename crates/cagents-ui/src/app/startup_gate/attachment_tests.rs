@@ -325,6 +325,105 @@ fn oversized_terminal_refusal_fits_the_startup_handshake_without_losing_recovery
 }
 
 #[test]
+fn the_startup_warning_follows_each_saved_terminal_until_it_attaches() {
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("daemon.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let mut panes = Vec::new();
+    for (title, reason) in [
+        ("Build shell", "build shell was refused"),
+        ("Review shell", "review shell was refused"),
+    ] {
+        let session = session();
+        let mut card = crate::app::tests::terminal_card_state();
+        card.title = title.into();
+        card.kind = CardKind::Terminal(session.clone());
+        app.cards
+            .insert(card.id, CardRuntime::Failed(reason.into()));
+        let id = card.id;
+        Arc::make_mut(&mut app.durable).cards.push(card);
+        panes.push((id, session));
+    }
+    app.startup_gate = State::fixture_opened();
+    drop(app.update(Message::VerifyStartupPanes));
+    let key = NoticeKey::StartupPaneRecovery;
+    let notice = |app: &Cagents| {
+        app.notices
+            .entries
+            .iter()
+            .find(|entry| entry.notice.key.as_ref() == Some(&NoticeKey::StartupPaneRecovery))
+            .unwrap()
+            .notice
+            .clone()
+    };
+    let initial = notice(&app);
+    assert!(
+        initial
+            .message
+            .contains("2 saved panes could not reconnect")
+    );
+    assert!(initial.message.contains("Build shell") && initial.message.contains("Review shell"));
+    let launcher_report = app.startup_gate.reported_notice().unwrap().to_owned();
+    let unrelated = NoticeKey::UpdateVerification("update-fixture".into());
+    app.notices
+        .record(TransientNotice::warning("Update verification failed").with_key(unrelated.clone()));
+
+    let mut attached = Vec::new();
+    for (index, (card, session)) in panes.into_iter().enumerate() {
+        let handle =
+            HostedTerminalHandle::connect_at(&socket, session.id, Some(proof()), |_| {}).unwrap();
+        let surface = TerminalSurface::from(handle);
+        let mut stream = accept(&listener);
+        connect(&mut stream, Vec::new());
+        let request = attach(&mut stream, &session);
+        app.cards
+            .insert(card, CardRuntime::Terminal(surface.clone()));
+        let before_ack = notice(&app);
+        drop(app.update(Message::TerminalWake {
+            card,
+            generation: 0,
+        }));
+        assert_eq!(
+            notice(&app),
+            before_ack,
+            "connection alone does not qualify"
+        );
+        acknowledge(&mut stream, &request, &session);
+        wait_ready(&surface, &session);
+        drop(app.update(Message::TerminalWake {
+            card,
+            generation: 0,
+        }));
+        if index == 0 {
+            let remaining = notice(&app);
+            assert!(
+                remaining
+                    .message
+                    .contains("1 saved pane could not reconnect")
+            );
+            assert!(remaining.message.contains("Review shell"));
+            assert!(!remaining.message.contains("Build shell"));
+            assert_eq!(
+                remaining.details.as_deref(),
+                Some("review shell was refused")
+            );
+        } else {
+            assert!(!app.notices.has(key.clone()));
+        }
+        assert!(app.notices.has(unrelated.clone()));
+        assert_eq!(
+            app.startup_gate.reported_notice(),
+            Some(launcher_report.as_str())
+        );
+        attached.push((surface, stream));
+    }
+    for (surface, _) in &attached {
+        surface.stop_for_test();
+    }
+}
+
+#[test]
 fn the_window_notice_keeps_the_components_reason_as_details() {
     let reason = format!(
         "{}1 pane did not reconnect.{DETAILS_LABEL}os error 111.",

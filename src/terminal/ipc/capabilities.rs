@@ -16,6 +16,7 @@ pub enum Capability {
     WorkspaceSequenceNamed,
     ChatOpenHistory,
     ReopenObservedProject,
+    PrepareTerminalTranscript,
 }
 
 impl Capability {
@@ -24,6 +25,7 @@ impl Capability {
         Self::WorkspaceSequenceNamed,
         Self::ChatOpenHistory,
         Self::ReopenObservedProject,
+        Self::PrepareTerminalTranscript,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -32,6 +34,7 @@ impl Capability {
             Self::WorkspaceSequenceNamed => "workspace.sequence.named.v1",
             Self::ChatOpenHistory => "chat.open_history.v1",
             Self::ReopenObservedProject => "workspace.project.reopen_observed.v1",
+            Self::PrepareTerminalTranscript => "terminal.prepare_transcript.v1",
         }
     }
 
@@ -163,9 +166,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(hello.envelope, 283);
-        let offered =
-            Capability::WorkspaceSequence.bit() | Capability::WorkspaceSequenceNamed.bit();
-        assert_eq!(hello.capabilities.unwrap(), Some(Capabilities(offered)));
+        let names = hello.capabilities.unwrap().unwrap();
+        assert!(names.contains(Capability::WorkspaceSequence));
+        assert!(names.contains(Capability::WorkspaceSequenceNamed));
+        assert!(!names.contains(Capability::PrepareTerminalTranscript));
     }
 
     #[test]

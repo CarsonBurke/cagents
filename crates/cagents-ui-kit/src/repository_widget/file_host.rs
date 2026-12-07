@@ -2,18 +2,24 @@
 //!
 //! Every read, listing and comparison a [`super::RepositoryRuntime`] makes
 //! goes through its [`FileHost`], so the pane never decides by itself which
-//! computer's disk or Git answers it. Saves stay with the pane, which writes
-//! through the checkout it holds open and keeps recovery copies. Each method blocks and runs on a
+//! computer's disk or Git answers it. Each method blocks and runs on a
 //! worker thread, as the free functions it wraps always have.
+//!
+//! A save on this computer stays with the pane, which writes through the
+//! checkout it holds open and keeps recovery copies. A device's save goes to
+//! the device through [`DeviceFiles::save`].
 
 use std::{path::Path, sync::Arc};
 
+use super::device_host;
+pub use super::device_host::DeviceFiles;
 use super::{
     CommittedChoice, FileListRead, RepositoryFile, ResolvedBasis, load_directory_files,
     load_directory_listing, read_repository_files, resolve_basis, resolved_branch_basis,
     search_directory_files,
 };
 use crate::{
+    device_folders::DeviceSession,
     diff_view::{RenderedDiff, load_repository_diff},
     editor::{FileIoError, FileRead, PdfTone},
     repository::{CancellationToken, DiffBasis, FileInventoryDigest, ValidatedRefName},
@@ -26,9 +32,26 @@ pub enum FileHost {
     /// [`crate::fs_safety`], and its own Git.
     #[default]
     Local,
+    /// A device window's device, asked through its daemon.
+    Device(Arc<dyn DeviceFiles>),
 }
 
 impl FileHost {
+    /// Where this window's panes find their files: the device a device
+    /// window was opened for, or this computer.
+    pub fn for_this_window() -> Self {
+        if crate::device::is_remote() {
+            Self::Device(Arc::new(device_host::SelectedDevice))
+        } else {
+            Self::Local
+        }
+    }
+
+    /// One connection to the device, for a read's requests.
+    fn connect(device: &Arc<dyn DeviceFiles>) -> Result<Box<dyn DeviceSession>, String> {
+        device.connect().map_err(device_host::device_error)
+    }
+
     /// Whether the pane's files are on this computer, so that what only this
     /// computer has (a directory lease, a filesystem watch, crash-recovery
     /// custody, language servers, an external editor) applies to them.
@@ -48,6 +71,15 @@ impl FileHost {
     ) -> Result<FileRead, FileIoError> {
         match self {
             Self::Local => crate::editor::read_file_at(worktree, path, tone, original),
+            Self::Device(device) => {
+                let result =
+                    Self::connect(device)
+                        .map_err(FileIoError::Device)
+                        .and_then(|mut session| {
+                            device_host::read(session.as_mut(), worktree, path, tone)
+                        });
+                Ok(FileRead::from_device(worktree, result))
+            }
         }
     }
 
@@ -68,6 +100,9 @@ impl FileHost {
                     read_repository_files(worktree, previous, cancellation)
                 }
             }
+            Self::Device(device) => Self::connect(device).and_then(|mut session| {
+                device_host::list_files(session.as_mut(), worktree, directory_only, previous)
+            }),
         }
     }
 
@@ -79,6 +114,9 @@ impl FileHost {
     ) -> Result<Vec<RepositoryFile>, String> {
         match self {
             Self::Local => load_directory_listing(worktree, relative),
+            Self::Device(device) => Self::connect(device).and_then(|mut session| {
+                device_host::list_directory(session.as_mut(), worktree, relative)
+            }),
         }
     }
 
@@ -92,6 +130,9 @@ impl FileHost {
     ) -> Result<(Vec<RepositoryFile>, usize), String> {
         match self {
             Self::Local => search_directory_files(worktree, query, token),
+            Self::Device(device) => {
+                Self::connect(device).and_then(|mut session| session.search(worktree, query, token))
+            }
         }
     }
 
@@ -117,6 +158,19 @@ impl FileHost {
                 font,
                 cancellation,
             ),
+            Self::Device(device) => match Self::connect(device) {
+                Ok(mut session) => device_host::diff(
+                    session.as_mut(),
+                    worktree,
+                    pathspec,
+                    basis,
+                    old_path,
+                    syntax_theme,
+                    font,
+                    cancellation,
+                ),
+                Err(error) => RenderedDiff::Error(error),
+            },
         }
     }
 
@@ -128,6 +182,9 @@ impl FileHost {
     ) -> Result<ResolvedBasis, String> {
         match self {
             Self::Local => resolve_basis(worktree, choice),
+            Self::Device(device) => Self::connect(device).and_then(|mut session| {
+                device_host::resolve_basis(session.as_mut(), worktree, choice)
+            }),
         }
     }
 
@@ -139,6 +196,9 @@ impl FileHost {
     ) -> Result<ResolvedBasis, String> {
         match self {
             Self::Local => resolved_branch_basis(worktree, base_ref),
+            Self::Device(device) => Self::connect(device).and_then(|mut session| {
+                device_host::resolved_branch_basis(session.as_mut(), worktree, base_ref)
+            }),
         }
     }
 }
@@ -166,7 +226,9 @@ mod tests {
             .unwrap();
         assert_eq!(read.worktree(), worktree.path());
         let (origin, loaded) = read.into_parts();
-        let crate::editor::ReadOrigin::Local(root) = origin;
+        let crate::editor::ReadOrigin::Local(root) = origin else {
+            panic!("this computer's read names its root");
+        };
         assert_eq!(root.path(), worktree.path().canonicalize().unwrap());
         assert!(matches!(
             loaded.unwrap().content,

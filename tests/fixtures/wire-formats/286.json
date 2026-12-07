@@ -7248,6 +7248,10 @@
         [
           "NextTurn",
           "Unit"
+        ],
+        [
+          "WithAgent",
+          "Unit"
         ]
       ]
     },

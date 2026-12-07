@@ -684,6 +684,33 @@ fn a_control_acting_on_a_state_the_computer_moved_past_says_so() {
     );
 }
 
+/// A message already with the agent can't be removed from the phone, and
+/// Send now has nothing to send while it is all that waits.
+#[test]
+fn a_message_with_the_agent_cannot_be_removed_or_sent_early() {
+    use chat::Command;
+    let mut snapshot = capable();
+    let mut steered = chat::QueuedMessage::new("steered".into(), "Only the unit tests.".into());
+    steered.delivery = chat::QueueDelivery::WithAgent;
+    snapshot.queued_messages = vec![steered];
+    assert!(translate::conversation_state(&snapshot).queued[0].with_agent);
+    assert_eq!(
+        refusal(
+            &snapshot,
+            Command::RemoveQueued {
+                id: "steered".into()
+            }
+        )
+        .code,
+        api::ErrorCode::NotAllowed
+    );
+    assert!(!snapshot.send_now_askable());
+    assert_eq!(
+        refusal(&snapshot, Command::SendQueuedNow).code,
+        api::ErrorCode::NotFound
+    );
+}
+
 /// Fast mode the person has only to ask for can be turned on; one the
 /// provider keeps off says why in words, and can still be turned off.
 #[test]
