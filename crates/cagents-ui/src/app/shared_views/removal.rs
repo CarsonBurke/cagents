@@ -444,6 +444,15 @@ impl Cagents {
             });
             let refusal = if !still_at_source {
                 if !self.listed_in_registry(*card) {
+                    // The local pane can have been closed while its insertion
+                    // was still pending. An older view cannot settle that
+                    // close as absent before the insertion has an answer.
+                    if self.shared_views.pending.iter().any(|(_, scope, change)| {
+                        scope == &close.scope
+                            && matches!(change, Change::Insert { pane, .. } if pane.id == *card)
+                    }) {
+                        return true;
+                    }
                     // A scoped read can lose the source before the watcher
                     // delivers its replacement. Until the registry proves a
                     // close or shows a new placement, only a whole snapshot

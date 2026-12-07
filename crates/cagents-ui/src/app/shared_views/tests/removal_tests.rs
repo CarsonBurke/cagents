@@ -789,6 +789,76 @@ fn a_refused_close_keeps_the_pane_closed_and_says_other_windows_may_show_it() {
 }
 
 #[test]
+fn a_worktree_close_waits_for_its_panes_insertion_to_settle() {
+    let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+    for inserted in [false, true] {
+        let (mut app, pane) = close_fixture(directory.path(), false, true);
+        let scope = app
+            .workspace_model
+            .views
+            .iter_mut()
+            .find(|view| view.panes.contains(&pane))
+            .map(|view| {
+                view.panes.clear();
+                view.scope.clone()
+            })
+            .unwrap();
+        app.shared_views.initialize(scope.clone(), Vec::new());
+        let (tx, requests) = test_model_channel();
+        app.workspace_model_tx = tx;
+        app.publish_view_changes();
+        let insertion = std::iter::from_fn(|| requests.try_recv_request().ok())
+            .find(|request| {
+                matches!(
+                    &request.edit,
+                    ModelEdit::ChangeView { change: Change::Insert { pane: added, .. }, .. }
+                        if added.id == pane.id
+                )
+            })
+            .expect("the local pane's insertion is still awaiting a reply");
+        assert!(!app.listed_in_registry(pane.id));
+
+        assert!(app.capture_shared_removal(pane.id));
+        app.workspace.request_close(pane.id).unwrap();
+        drop(app.commit_card_removal(pane.id, None));
+        app.publish_view_changes();
+        let saved = app.durable.pending_pane_closes[&pane.id].clone();
+        assert_eq!(app.shared_views.detached_closes.get(&pane.id), Some(&saved));
+        assert_no_detached_close_publication(&requests, pane.id);
+
+        let mut registry = (*app.workspace_model).clone();
+        let answer = if inserted {
+            commit_fixture_view_edit(&mut registry, insertion)
+        } else {
+            let ModelEdit::ChangeView { operation, .. } = insertion.edit else {
+                unreachable!()
+            };
+            ModelUpdate::ViewRefused {
+                scope: scope.clone(),
+                operation,
+                error: "The registry did not insert this pane".into(),
+            }
+        };
+        drop(app.update(Message::WorkspaceModelObserved(answer)));
+        app.publish_view_changes();
+        assert!(!app.card_state(pane.id).unwrap().existence.is_open());
+        if inserted {
+            let removal = requests.try_recv_request().unwrap();
+            let revision = view_in(&registry, &scope).unwrap().revision;
+            assert!(matches!(&removal.edit,
+                ModelEdit::ChangeView { scope: source, expected_revision, operation, change }
+                    if source == &scope && *expected_revision == revision
+                        && *operation == saved.operation.as_uuid() && change == &saved.change
+            ));
+            let committed = commit_fixture_view_edit(&mut registry, removal);
+            drop(app.update(Message::WorkspaceModelObserved(committed)));
+        }
+        assert!(!app.durable.pending_pane_closes.contains_key(&pane.id));
+        assert_no_detached_close_publication(&requests, pane.id);
+    }
+}
+
+#[test]
 fn retrying_a_refused_worktree_close_keeps_the_tombstone_and_original_source() {
     let directory = tempfile::tempdir_in("/var/tmp").unwrap();
     for replacement in [false, true] {
