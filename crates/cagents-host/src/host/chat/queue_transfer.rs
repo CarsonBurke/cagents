@@ -914,6 +914,69 @@ mod tests {
     }
 
     #[test]
+    fn graceful_shutdown_preserves_unlinked_queues_without_another_publication() {
+        use crate::host::state::{HostLock, HostState};
+        use std::sync::Arc;
+
+        for remove_directory in [true, false] {
+            let root = tempfile::tempdir_in("/var/tmp").unwrap();
+            let source = archived_source();
+            let proof = source.proof.as_ref().unwrap().clone();
+            let execution = Uuid::new_v4();
+            let archive = Arc::new(Archive::new(root.path(), proof.boot_id.clone()));
+            archive
+                .retain(
+                    source.clone(),
+                    source.clone(),
+                    execution,
+                    [0; 32],
+                    b"return this after daemon replacement",
+                )
+                .unwrap();
+            let directory = &archive.storage.as_ref().unwrap().directory;
+            let path = directory.join(format!("{execution}.receipt"));
+            if remove_directory {
+                fs::remove_dir_all(directory).unwrap();
+            } else {
+                fs::remove_file(&path).unwrap();
+            }
+            let mut state = HostState::new(proof.clone());
+            state.exited_queue_archive = Arc::clone(&archive);
+            let host = Arc::new(HostLock::new(state));
+
+            if !remove_directory {
+                // An unrelated file at the receipt path cannot be overwritten
+                // or accepted as our durable copy. Closing the last descriptor
+                // now would leave the successor with neither copy.
+                fs::write(&path, b"unrelated file").unwrap();
+                let mut failure = None;
+                assert!(!crate::host::finish_shutdown_owners(
+                    &host,
+                    &mut failure,
+                    false
+                ));
+                assert!(failure.unwrap().to_string().contains("queued chat input"));
+                assert_eq!(fs::read(&path).unwrap(), b"unrelated file");
+                fs::remove_file(path).unwrap();
+            }
+            let mut failure = None;
+            assert!(crate::host::finish_shutdown_owners(
+                &host,
+                &mut failure,
+                false
+            ));
+            assert!(failure.is_none());
+            drop((host, archive));
+
+            let successor = Archive::new(root.path(), proof.boot_id);
+            assert_eq!(
+                successor.read(&source, Some(execution)).unwrap(),
+                ReceiptLookup::Found(b"return this after daemon replacement".to_vec())
+            );
+        }
+    }
+
+    #[test]
     fn archive_evicts_returned_receipts_then_its_oldest_at_capacity() {
         let root = tempfile::tempdir_in("/var/tmp").unwrap();
         let archive = Archive::new(root.path(), "b".into());
@@ -1496,7 +1559,22 @@ impl Archive {
             .is_some()
     }
 
-    fn recover_directory(&self, storage: &Storage) -> io::Result<()> {
+    /// Restore checked receipt names before the last open descriptors go away.
+    pub(in crate::host) fn preserve_on_exit(&self) -> io::Result<()> {
+        let _writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let has_entries = !self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .is_empty();
+        if has_entries && let Some(storage) = &self.storage {
+            self.recover_directory(storage, true)?;
+        }
+        Ok(())
+    }
+
+    fn recover_directory(&self, storage: &Storage, verify_names: bool) -> io::Result<()> {
         let current = crate::secure_file::reject_symlink_components(&storage.directory)
             .and_then(|()| crate::secure_file::validate_owned_directory(&storage.directory));
         match current {
@@ -1516,7 +1594,8 @@ impl Archive {
             .as_ref()
             .expect("archive was loaded")
             .try_clone()?;
-        if same_inode(&named, &previous.metadata()?) {
+        let replaced = !same_inode(&named, &previous.metadata()?);
+        if !replaced && !verify_names {
             return Ok(());
         }
 
@@ -1562,6 +1641,15 @@ impl Archive {
         if let Some(error) = failure {
             return Err(error);
         }
+        if !same_inode(&named, &fs::symlink_metadata(&storage.directory)?) {
+            return Err(io::Error::other(
+                "completed queue archive changed during recovery",
+            ));
+        }
+        directory.sync_all()?;
+        if replaced && let Some(parent) = storage.directory.parent() {
+            File::open(parent)?.sync_all()?;
+        }
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1586,7 +1674,8 @@ impl Archive {
             .as_ref()
             .ok_or_else(|| unavailable(io::Error::other("no daemon runtime directory")))?;
         self.load().map_err(unavailable)?;
-        self.recover_directory(storage).map_err(unavailable)?;
+        self.recover_directory(storage, false)
+            .map_err(unavailable)?;
         {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.returned.contains(&execution)
@@ -1621,7 +1710,8 @@ impl Archive {
         self.trim(MAX_PENDING_BYTES).map_err(unavailable)?;
         let (staged, offset) = match storage.stage(&receipt, bytes) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                self.recover_directory(storage).map_err(unavailable)?;
+                self.recover_directory(storage, false)
+                    .map_err(unavailable)?;
                 storage.stage(&receipt, bytes)
             }
             result => result,
