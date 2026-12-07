@@ -674,13 +674,16 @@ fn a_reviews_commands_are_confined() {
             .iter()
             .any(|(set, to)| set == name && to == value)
     };
-    for (name, value) in [
-        ("GIT_CONFIG_NOSYSTEM", "1"),
-        ("GIT_PAGER", "cat"),
-        ("GIT_TERMINAL_PROMPT", "0"),
-    ] {
+    for (name, value) in [("GIT_PAGER", "cat"), ("GIT_TERMINAL_PROMPT", "0")] {
         assert!(set(&git, name, value), "{name}");
     }
+    // The system's configuration is the administrator's: its credential
+    // helpers, proxies and certificates still apply.
+    assert!(
+        !git.environment
+            .iter()
+            .any(|(name, _)| name == "GIT_CONFIG_NOSYSTEM")
+    );
     let gh = confined(&CommandSpec::new("gh").args(["api", "graphql"]));
     for (name, value) in [("GH_PAGER", "cat"), ("GH_PROMPT_DISABLED", "1")] {
         assert!(set(&gh, name, value), "{name}");
