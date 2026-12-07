@@ -4728,12 +4728,16 @@ impl Runtime {
         request: file_suggestions::Request,
         result: Result<file_suggestions::ReadResult, file_suggestions::ReadError>,
     ) -> Option<f32> {
+        if !self.is_visible() {
+            self.file_suggestions.discard_answer(&request);
+            return None;
+        }
         let checkout = &self.session.launch.recipe.working_directory;
-        let token = if matches!(&result, Ok(file_suggestions::ReadResult::Listed(..))) {
-            self.completion_token().filter(|token| token.sigil == '@')
-        } else {
-            None
-        };
+        let token = result
+            .is_ok()
+            .then(|| self.completion_token())
+            .flatten()
+            .filter(|token| token.sigil == '@');
         let highlighted = token.as_ref().and_then(|token| {
             let rows = self.file_suggestions.candidates(checkout, &token.query);
             let index = self
@@ -8505,7 +8509,7 @@ impl Runtime {
 
     pub(super) fn set_visible(&mut self, visible: bool) -> Result<(), String> {
         if !visible {
-            self.file_suggestions.clear();
+            self.file_suggestions.hide();
             // A strip that is no longer drawn hears no pointer leave it, so
             // the hold the pointer took on it ends here instead.
             self.child_strip_hold = None;

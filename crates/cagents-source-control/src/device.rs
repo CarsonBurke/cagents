@@ -15,7 +15,7 @@ use std::path::PathBuf;
 pub fn execute(request: String) -> Result<Reply, String> {
     serde_json::from_str(&request)
         .map_err(|error| format!("{UNREADABLE_REQUEST}: {error}"))
-        .and_then(repository)
+        .and_then(|request| repository(request, MAX_DEVICE_IMAGE_BYTES))
         .map(Reply::Repository)
 }
 
@@ -44,7 +44,7 @@ fn select_repository_worktree(request: &mut RepositoryRequest) -> Result<PathBuf
 }
 
 /// Answers a device window's source-control request, as JSON text.
-fn repository(mut request: RepositoryRequest) -> Result<String, String> {
+fn repository(mut request: RepositoryRequest, reply_limit: usize) -> Result<String, String> {
     // A mention's listing names why it can't be had as a value, so the
     // window can tell a missing folder or an outsized listing from a failure.
     let mention = matches!(request, RepositoryRequest::MentionFiles { .. });
@@ -102,7 +102,7 @@ fn repository(mut request: RepositoryRequest) -> Result<String, String> {
     .map_err(|error| error.to_string())?
     .bounded(MAX_REMOTE_DIFF_SIDE_BYTES);
     let encoded = serde_json::to_string(&reply).map_err(|error| error.to_string())?;
-    if encoded.len() > MAX_DEVICE_IMAGE_BYTES {
+    if encoded.len() > reply_limit {
         if mention {
             return unavailable(MentionFilesUnavailable::TooLarge);
         }
