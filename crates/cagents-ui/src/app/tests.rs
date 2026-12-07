@@ -6973,7 +6973,10 @@ fn an_older_device_can_only_attach_an_exact_live_terminal_on_its_original_daemon
             );
             if original_daemon {
                 let list: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
-                assert!(matches!(list.request, ClientRequest::ListPage { after: None }));
+                assert!(matches!(
+                    list.request,
+                    ClientRequest::ListPage { after: None }
+                ));
                 respond(
                     &mut peer,
                     list.request_id,
