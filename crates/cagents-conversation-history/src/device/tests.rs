@@ -303,7 +303,10 @@ fn a_device_reads_a_conversations_opening_and_checks_from_its_own_history() {
         },
     });
     std::fs::write(&path, format!("{record}\n")).unwrap();
-    assert_eq!(crate::agent::native_history_path(&launch), Some(path));
+    assert_eq!(
+        crate::agent::native_history_path(&launch).as_deref(),
+        Some(path.as_path())
+    );
 
     let named = crate::opening_name(&launch);
     assert_eq!(named.as_deref(), Some("steward-pr #15504"));
@@ -313,6 +316,19 @@ fn a_device_reads_a_conversations_opening_and_checks_from_its_own_history() {
         Ok(Reply::OpeningName(name)) => assert_eq!(name, named),
         reply => panic!("unexpected reply {reply:?}"),
     }
+    let mut image_prompt = record;
+    image_prompt["message"]["content"] = json!([
+        {"type": "text", "text": "status?"},
+        {"type": "image", "source": {"type": "base64", "data": "AGg="}},
+    ]);
+    std::fs::write(&path, format!("{image_prompt}\n")).unwrap();
+    match ask(&Request::OpeningName {
+        launch: launch.clone(),
+    }) {
+        Ok(Reply::OpeningName(name)) => assert_eq!(name.as_deref(), Some("status?")),
+        reply => panic!("unexpected reply {reply:?}"),
+    }
+
     let mut unknown = launch.clone();
     unknown.session_id = Some(uuid::Uuid::new_v4().to_string());
     assert!(matches!(

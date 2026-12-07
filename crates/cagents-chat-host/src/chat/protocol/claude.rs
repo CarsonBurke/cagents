@@ -7751,8 +7751,8 @@ fn actual_user_prompt(frame: &Value) -> bool {
     prompt && delivery(frame).is_empty()
 }
 
-/// Project just the human text for naming an opening on the saved chain.
-/// Image and document blocks do not contribute a title.
+/// Name the opening from human text on the saved chain, using images
+/// from the same submission to recognize a short attachment question.
 fn opening_title(frame: &Value) -> Option<crate::chat::OpeningTitle> {
     if !actual_user_prompt(frame)
         || frame["isSidechain"] == true
@@ -7769,6 +7769,10 @@ fn opening_title(frame: &Value) -> Option<crate::chat::OpeningTitle> {
     {
         return None;
     }
+    let content = &frame["message"]["content"];
+    let has_image = content
+        .as_array()
+        .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "image"));
     let title = |text: &str| {
         let text = text.trim();
         if model_only_note(text)
@@ -7778,9 +7782,11 @@ fn opening_title(frame: &Value) -> Option<crate::chat::OpeningTitle> {
         {
             return None;
         }
-        crate::chat::OpeningTitle::from_text(slash_command_prompt(text).as_deref().unwrap_or(text))
+        crate::chat::OpeningTitle::from_text_with_images(
+            slash_command_prompt(text).as_deref().unwrap_or(text),
+            has_image,
+        )
     };
-    let content = &frame["message"]["content"];
     if let Some(text) = content.as_str() {
         return title(text);
     }

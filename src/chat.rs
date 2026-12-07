@@ -5491,6 +5491,7 @@ pub fn claude_command_parts(content: &str) -> Option<(&str, &str, &str)> {
         let message = element("<command-message>", "</command-message>")?;
         (element("<command-name>", "</command-name>")?, message)
     };
+    let message = message.strip_prefix('/').unwrap_or(message);
     if message.is_empty() || name.strip_prefix('/')? != message {
         return None;
     }
@@ -5522,12 +5523,16 @@ impl OpeningTitle {
     }
 
     pub fn from_text(text: &str) -> Option<Self> {
+        Self::from_text_with_images(text, false)
+    }
+
+    pub fn from_text_with_images(text: &str, has_image: bool) -> Option<Self> {
         let text = text.trim();
         // What cagents or another agent sent names nothing the person asked.
         if text.is_empty() || mailbox_prompt(text) || text == CONTINUE_AFTER_UPDATE {
             return None;
         }
-        let title = crate::workspace_model::channel_title_from_prompt(text)
+        let title = crate::workspace_model::channel_title_from_prompt_with_images(text, has_image)
             .map(Self::Prompt)
             .unwrap_or_else(|| {
                 if crate::workspace_model::image_placeholder_prompt(text) {

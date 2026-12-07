@@ -29,8 +29,13 @@ pub fn channel_title(text: &str) -> Option<String> {
 /// Prefer a task-bearing instruction to greetings, quoted context, commands
 /// and pasted scaffolding. Equal candidates retain their original order.
 pub fn channel_title_from_prompt(prompt: &str) -> Option<String> {
+    channel_title_from_prompt_with_images(prompt, false)
+}
+
+/// Name a submitted or saved prompt with independently known image attachments.
+pub fn channel_title_from_prompt_with_images(prompt: &str, has_image: bool) -> Option<String> {
     let mut best: Option<(usize, String)> = None;
-    for (score, title) in candidates(prompt) {
+    for (score, title) in candidates(prompt, has_image) {
         if best.as_ref().is_none_or(|(previous, _)| score > *previous) {
             best = Some((score, title));
         }
@@ -42,16 +47,17 @@ pub fn channel_title_from_prompt(prompt: &str) -> Option<String> {
 /// [`channel_title_from_prompt`] passes over, such as headings of one word,
 /// greetings, commands and fenced or attached context.
 pub fn first_title_line(prompt: &str) -> Option<String> {
-    candidates(prompt).next().map(|(_, title)| title)
+    candidates(prompt, false).next().map(|(_, title)| title)
 }
 
 /// Each line that could title the prompt, scored, in order.
-fn candidates(prompt: &str) -> impl Iterator<Item = (usize, String)> + '_ {
+fn candidates(prompt: &str, mut has_image: bool) -> impl Iterator<Item = (usize, String)> + '_ {
     let limit = prompt.floor_char_boundary(prompt.len().min(INPUT_BYTES));
     let prompt = &prompt[..limit];
     let command = crate::chat::claude_command_parts(prompt);
-    let command_title = command
-        .and_then(|(name, arguments, _)| candidate(&format!("{name} {arguments}"), false, false));
+    let command_title = command.and_then(|(name, arguments, _)| {
+        candidate(&format!("{name} {arguments}"), false, has_image)
+    });
     let mut fence = None;
     let mut context_depth = 0usize;
     let lines = prompt
@@ -93,7 +99,10 @@ fn candidates(prompt: &str) -> impl Iterator<Item = (usize, String)> + '_ {
             if context_depth != 0 || line.starts_with("# AGENTS.md") || line.starts_with('<') {
                 return None;
             }
-            candidate(line, quoted, with_image)
+            if !quoted && with_image {
+                has_image = true;
+            }
+            candidate(line, quoted, has_image || with_image)
         });
     command_title.into_iter().chain(lines)
 }
@@ -262,7 +271,27 @@ fn leading_pull_request(line: &str) -> Option<(u64, &str)> {
     // its validated number goes into the title.
     let base = url.split(['?', '#']).next()?.trim_end_matches(['.', ',']);
     let key = PullRequestKey::from_url(base).ok()?;
-    Some((key.number, prose.trim()))
+    let prose = prose.trim();
+    let prose = if has_task_words(prose) { prose } else { "" };
+    Some((key.number, prose))
+}
+
+/// A sequence of references is no more of a request than one link. A skill
+/// can still name the work through its command and pull request alone.
+fn has_task_words(text: &str) -> bool {
+    text.split_whitespace().take(48).any(|token| {
+        if token.contains(['/', '\\']) {
+            return false;
+        }
+        let word = token.trim_matches(|character: char| !character.is_alphabetic());
+        !word.is_empty()
+            && word
+                .chars()
+                .all(|character| character.is_alphabetic() || matches!(character, '-' | '\'' | '’'))
+            && !["and", "or", "with", "vs", "via", "see", "then", "plus"]
+                .iter()
+                .any(|connector| word.eq_ignore_ascii_case(connector))
+    })
 }
 
 /// The caption Claude and Codex add for an attachment does not describe the
@@ -535,6 +564,32 @@ mod tests {
     }
 
     #[test]
+    fn additional_references_do_not_title_a_pull_request_prompt() {
+        let pull = "https://github.com/owner/repo/pull/15504";
+        for references in [
+            "https://example.org/build/log",
+            "`./reports/build.txt` and tests/output.log",
+            "../../logs/build.log https://example.org/build/details",
+        ] {
+            assert_eq!(
+                channel_title_from_prompt(&format!("{pull} {references}")),
+                None
+            );
+            assert_eq!(
+                channel_title_from_prompt(&format!("/steward-pr {pull} {references}")).as_deref(),
+                Some("steward-pr #15504")
+            );
+        }
+        assert_eq!(
+            channel_title_from_prompt(&format!(
+                "{pull} https://example.org/build/log review the logs"
+            ))
+            .as_deref(),
+            Some("#15504 https://example.org/build/log review the logs")
+        );
+    }
+
+    #[test]
     fn a_claude_command_titles_its_request_instead_of_its_expanded_skill() {
         let command = "<command-message>steward-pr</command-message>
 <command-name>/steward-pr</command-name>
@@ -546,6 +601,14 @@ Review every requirement in this unrelated skill body";
         );
         assert_eq!(
             first_title_line(command).as_deref(),
+            Some("steward-pr #15504")
+        );
+        let older_command = command.replace(
+            "<command-message>steward-pr",
+            "<command-message>/steward-pr",
+        );
+        assert_eq!(
+            channel_title_from_prompt(&older_command).as_deref(),
             Some("steward-pr #15504")
         );
         let bare = "<command-name>/clear</command-name>
@@ -563,6 +626,18 @@ Review irrelevant expanded context";
         );
         assert_eq!(channel_title_from_prompt("status?"), None);
         assert_eq!(channel_title_from_prompt("[Image 86] ?"), None);
+        assert_eq!(
+            channel_title_from_prompt("[Image 86]\nstatus?").as_deref(),
+            Some("status?")
+        );
+        assert_eq!(
+            channel_title_from_prompt("~~~\n[Image 86]\n~~~\nstatus?"),
+            None
+        );
+        assert_eq!(
+            channel_title_from_prompt_with_images("status?", true).as_deref(),
+            Some("status?")
+        );
     }
 
     #[test]
