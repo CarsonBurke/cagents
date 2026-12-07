@@ -198,7 +198,7 @@ fn refused_seed_is_reported_to_the_window() {
 fn an_empty_presentation_receipt_reads_the_new_owner_only_if_the_source_lost_the_pane() {
     use crate::workspace_model::views::{Change, Pane, Scope, View};
 
-    for moved in [false, true] {
+    for (moved, prior_send) in [(false, false), (true, false), (true, true)] {
         let app = super::super::tests::context_inspector_test_app(true);
         let before = Pane::from_card(&app.durable.cards[0], None).unwrap();
         let mut desired = before.clone();
@@ -259,7 +259,7 @@ fn an_empty_presentation_receipt_reads_the_new_owner_only_if_the_source_lost_the
                     },
                 },
             );
-            if moved {
+            if moved && !prior_send {
                 let read: ClientEnvelope = read_frame(peer).unwrap().unwrap();
                 assert_eq!(read.request, ClientRequest::ReadWorkspaceModel);
                 let mut successor = View::empty(Scope::Channel(ChannelId::new()));
@@ -282,17 +282,32 @@ fn an_empty_presentation_receipt_reads_the_new_owner_only_if_the_source_lost_the
             }
         });
         let (send_updates, updates) = async_channel::unbounded();
-        send(&mut client, edit.clone(), None, &send_updates).unwrap();
-        if moved {
+        let publication = ModelRequest {
+            may_have_been_sent: prior_send,
+            ..edit.clone().into()
+        };
+        send_with_mirror(
+            &mut client,
+            &publication,
+            &send_updates,
+            &mut Mirror::default(),
+        )
+        .unwrap();
+        if moved && !prior_send {
             assert!(matches!(
                 updates.try_recv().unwrap(),
                 ModelUpdate::Read(model) if model.identity == identity && model.views.len() == 2
             ));
+            assert!(matches!(
+                updates.try_recv().unwrap(),
+                ModelUpdate::MovedPresentationNoop { edit: committed, .. } if committed == edit
+            ));
+        } else {
+            assert!(matches!(
+                updates.try_recv().unwrap(),
+                ModelUpdate::Committed { edit: committed, .. } if committed == edit
+            ));
         }
-        assert!(matches!(
-            updates.try_recv().unwrap(),
-            ModelUpdate::Committed { edit: committed, .. } if committed == edit
-        ));
         assert!(updates.try_recv().is_err());
         drop(client);
         server.join().unwrap();
@@ -1659,7 +1674,7 @@ fn a_source_conflict_drains_the_stale_request_without_an_applied_receipt() {
     let mut client = ControlClient::from_stream(client_stream).unwrap();
     let (tx, rx) = async_channel::unbounded();
     let mut mirror = Mirror::default();
-    send_with_mirror(&mut client, first_edit, None, None, &tx, &mut mirror, None).unwrap();
+    send_with_mirror(&mut client, &first_edit.into(), &tx, &mut mirror).unwrap();
     assert!(
         matches!(rx.try_recv().unwrap(), ModelUpdate::ScopeConflicted {
         operation, change: actual, views, ..
@@ -1669,7 +1684,7 @@ fn a_source_conflict_drains_the_stale_request_without_an_applied_receipt() {
         rx.try_recv().is_err(),
         "a refused source edit has no commit receipt"
     );
-    send_with_mirror(&mut client, next_edit, None, None, &tx, &mut mirror, None).unwrap();
+    send_with_mirror(&mut client, &next_edit.into(), &tx, &mut mirror).unwrap();
     assert!(matches!(rx.try_recv().unwrap(), ModelUpdate::Committed {
         edit: ModelEdit::ChangeView { operation, .. }, ..
     } if operation == next));
@@ -10526,16 +10541,9 @@ fn source_bound_closes_settle_on_replacement_or_retry_exhaustion() {
         let mut mirror = Mirror::default();
         mirror.install_at(scope, Some(current.clone()), 2);
         let (updates, received) = async_channel::unbounded();
-        send_with_mirror(
-            &mut client,
-            edit,
-            None,
-            None,
-            &updates,
-            &mut mirror,
-            placement.as_ref(),
-        )
-        .unwrap();
+        let mut request = ModelRequest::from(edit);
+        request.placement_close = placement.map(|pane| (uuid::Uuid::nil(), Box::new(pane)));
+        send_with_mirror(&mut client, &request, &updates, &mut mirror).unwrap();
         drop(client);
         server.join().unwrap();
         if !placement_only {

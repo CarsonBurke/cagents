@@ -387,16 +387,7 @@ pub(in crate::app) fn published_events(
         identity,
         ..Default::default()
     });
-    send_with_mirror(
-        &mut client,
-        request.edit,
-        request.seed_attempt,
-        request.reopen,
-        &updates,
-        &mut mirror,
-        None,
-    )
-    .unwrap();
+    send_with_mirror(&mut client, &request, &updates, &mut mirror).unwrap();
     drop(client);
     server.join().unwrap();
     std::iter::from_fn(|| received.try_recv().ok()).collect()
@@ -527,7 +518,7 @@ pub(in crate::app) fn publish_view_conflict(
         identity,
         ..Default::default()
     });
-    send_with_mirror(&mut client, edit, None, None, &updates, &mut mirror, None).unwrap();
+    send_with_mirror(&mut client, &edit.into(), &updates, &mut mirror).unwrap();
     drop(client);
     server.join().unwrap();
     let update = received.try_recv().unwrap();

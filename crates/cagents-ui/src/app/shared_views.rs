@@ -325,6 +325,21 @@ pub(super) fn peer_transfer_presentation(change: &Change) -> Option<CardId> {
         .then_some(pane.id)
 }
 
+/// Carry only the editable fields whose original value still matches the pane.
+pub(super) fn moved_presentation(before: &Pane, wanted: &Pane, current: &Pane) -> Pane {
+    let mut pane = current.clone();
+    if before.user_title != wanted.user_title && before.user_title == current.user_title {
+        pane.user_title.clone_from(&wanted.user_title);
+        pane.title.clone_from(&wanted.title);
+    }
+    if before.width_fraction != wanted.width_fraction
+        && before.width_fraction == current.width_fraction
+    {
+        pane.width_fraction = wanted.width_fraction;
+    }
+    pane
+}
+
 /// Whole descriptors can contain concurrently changed metadata even for the
 /// same process. Retry only while the complete base is still authoritative;
 /// the daemon must also enforce this fence when it applies the operation.
@@ -612,6 +627,8 @@ pub(super) struct State {
     deferred_transfer_updates: HashSet<CardId>,
     /// Old-scope receipts that cannot settle a retry against the destination.
     deferred_transfer_receipts: HashSet<uuid::Uuid>,
+    /// An exact first-write receipt proved these edits did not apply before the move.
+    peer_presentation_noops: HashSet<uuid::Uuid>,
     deferred_view_conflicts: Vec<DeferredViewConflict>,
     pub attached: Revisioned<HashSet<CardId>>,
     /// New terminals whose Insert has been published, until the view accepts
@@ -978,6 +995,7 @@ impl State {
             moves_awaiting_channel,
             deferred_transfer_updates,
             deferred_transfer_receipts,
+            peer_presentation_noops,
             deferred_view_conflicts,
             attached,
             sent_creations,
@@ -1039,6 +1057,7 @@ impl State {
             moves_awaiting_channel: moves_awaiting_channel.clone(),
             deferred_transfer_updates: deferred_transfer_updates.clone(),
             deferred_transfer_receipts: deferred_transfer_receipts.clone(),
+            peer_presentation_noops: peer_presentation_noops.clone(),
             deferred_view_conflicts: deferred_view_conflicts.clone(),
             attached: attached.clone(),
             sent_creations: sent_creations.clone(),
@@ -3809,16 +3828,18 @@ impl Cagents {
                         && (matches!(change, Change::Update { pane, .. } | Change::UpdateTerminalSource { pane, .. }
                             if self.shared_views.deferred_transfer_updates.contains(&pane.id)
                                 || self.shared_views.requested_transfers.values().any(|transfer| transfer.card == pane.id))
-                            || peer_transfer_presentation(change).is_some_and(|card| {
+                            || (self.shared_views.peer_presentation_noops.contains(&operation)
+                                && peer_transfer_presentation(change).is_some_and(|card| {
                                 self.workspace_model.views.iter().any(|view| {
                                     view.scope != scope && view.panes.iter().any(|pane| pane.id == card)
                                 })
-                            }))
+                            })))
                 })
             {
                 self.shared_views.deferred_transfer_receipts.insert(operation);
                 return;
             }
+            self.shared_views.peer_presentation_noops.remove(&operation);
             self.shared_views.source_bases.remove(&operation);
             self.shared_views
                 .pending
@@ -4041,9 +4062,20 @@ impl Cagents {
             .collect()
     }
 
-    /// A transfer can commit before a later metadata edit reaches the daemon.
-    /// Keep that edit over the new owner and give its retry a distinct receipt:
-    /// the original old-scope operation can still acknowledge a harmless no-op.
+    /// A peer move may inherit only the exact edit the publisher proved did not apply.
+    pub(super) fn allow_peer_presentation_retry(&mut self, operation: uuid::Uuid) {
+        if self
+            .shared_views
+            .pending
+            .iter()
+            .any(|(id, _, change)| *id == operation && peer_transfer_presentation(change).is_some())
+        {
+            self.shared_views.peer_presentation_noops.insert(operation);
+            self.retarget_transferred_pane_updates(None);
+        }
+    }
+
+    /// Move queued metadata to its proved owner and give the retry a new identity.
     pub(super) fn retarget_transferred_pane_updates(&mut self, acknowledged: Option<CardId>) {
         if self.workspace_write_held() {
             self.shared_views
@@ -4063,13 +4095,20 @@ impl Cagents {
             .shared_views
             .pending
             .iter()
-            .filter_map(|(_, _, change)| match change {
+            .filter_map(|(operation, _, change)| match change {
                 Change::Update { pane, .. } | Change::UpdateTerminalSource { pane, .. }
                     if moving.contains(&pane.id) =>
                 {
                     Some(pane.id)
                 }
-                _ => peer_transfer_presentation(change),
+                _ if self
+                    .shared_views
+                    .peer_presentation_noops
+                    .contains(operation) =>
+                {
+                    peer_transfer_presentation(change)
+                }
+                _ => None,
             })
             .collect();
         let mut owners = HashMap::new();
@@ -4101,7 +4140,10 @@ impl Cagents {
             })
             .collect();
         for (operation, scope, change) in &mut self.shared_views.pending {
-            let peer_edit = peer_transfer_presentation(change).is_some();
+            let peer_edit = self
+                .shared_views
+                .peer_presentation_noops
+                .contains(operation);
             let (Change::Update { before, pane }
             | Change::UpdateTerminalSource { before, pane, .. }) = change
             else {
@@ -4149,7 +4191,11 @@ impl Cagents {
                 stale_actor = true;
                 continue;
             }
-            if crate::workspace_model::views::updates_source(before, pane)
+            let retry_peer = peer_edit && !moving.contains(&card);
+            if retry_peer {
+                *pane = moved_presentation(before, pane, current);
+                *before = current.clone();
+            } else if crate::workspace_model::views::updates_source(before, pane)
                 && !can_retry_source_fields(before, current)
             {
                 before.kind = current.kind.clone();
@@ -4165,6 +4211,7 @@ impl Cagents {
                 continue;
             }
             let source_basis = self.shared_views.source_bases.remove(operation);
+            self.shared_views.peer_presentation_noops.remove(operation);
             *operation = uuid::Uuid::new_v4();
             if let Some(source_basis) = source_basis {
                 self.shared_views
@@ -4180,12 +4227,15 @@ impl Cagents {
                     pane: pane.clone(),
                 };
             }
-            edits.push(ModelEdit::ChangeView {
-                scope: scope.clone(),
-                expected_revision: owner.revision,
-                operation: *operation,
-                change: change.clone(),
-            });
+            edits.push((
+                ModelEdit::ChangeView {
+                    scope: scope.clone(),
+                    expected_revision: owner.revision,
+                    operation: *operation,
+                    change: change.clone(),
+                },
+                retry_peer,
+            ));
         }
         self.shared_views
             .pending
@@ -4193,8 +4243,15 @@ impl Cagents {
         self.shared_views
             .source_bases
             .retain(|operation, _| !discarded.contains(operation));
-        for edit in edits {
-            self.publish_model_edit(edit);
+        self.shared_views
+            .peer_presentation_noops
+            .retain(|operation| !discarded.contains(operation));
+        for (edit, retry_peer) in edits {
+            if retry_peer {
+                self.publish_peer_presentation_retry(edit);
+            } else {
+                self.publish_model_edit(edit);
+            }
         }
         if stale_actor {
             self.notices.record(TransientNotice::warning(
@@ -4631,6 +4688,9 @@ impl Cagents {
         settle(self, true);
         let receipts = std::mem::take(&mut self.shared_views.deferred_transfer_receipts);
         if !receipts.is_empty() {
+            self.shared_views
+                .peer_presentation_noops
+                .retain(|id| !receipts.contains(id));
             self.shared_views
                 .pending
                 .retain(|(id, _, _)| !receipts.contains(id));

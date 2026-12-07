@@ -684,7 +684,10 @@ fn a_pending_title_or_width_follows_two_peer_moves_and_ignores_old_receipts() {
         );
         assert!(matches!(
             events.as_slice(),
-            [ModelUpdate::Read(_), ModelUpdate::Committed { .. }]
+            [
+                ModelUpdate::Read(_),
+                ModelUpdate::MovedPresentationNoop { .. }
+            ]
         ));
         for event in events {
             drop(app.update(Message::WorkspaceModelObserved(event)));
@@ -715,12 +718,20 @@ fn a_pending_title_or_width_follows_two_peer_moves_and_ignores_old_receipts() {
             view_effects(&before, &model, &scopes),
         );
         drop(app.update(Message::WorkspaceModelObserved(peer_change)));
-        drop(
-            app.update(Message::WorkspaceModelObserved(commit_fixture_view_edit(
-                &mut model,
-                first_retry,
-            ))),
+        assert!(rx.try_recv_request().is_err());
+        let events = test_server::published_events(
+            first_retry,
+            EditReceipt {
+                identity: model.identity,
+                sequence: model.sequence,
+                effects: EditEffects::default(),
+            },
+            vec![view_in(&model, &scopes[1]).unwrap().clone()],
+            model.clone(),
         );
+        for event in events {
+            drop(app.update(Message::WorkspaceModelObserved(event)));
+        }
         assert_moving_metadata(&app, &wanted);
         let final_retry = rx.try_recv_request().unwrap();
         assert!(
@@ -739,6 +750,95 @@ fn a_pending_title_or_width_follows_two_peer_moves_and_ignores_old_receipts() {
         let committed = &view_in(&model, &scopes[0]).unwrap().panes[0];
         assert_eq!(committed.user_title, wanted.user_title);
         assert_eq!(committed.width_fraction, wanted.width_fraction);
+    }
+}
+
+#[test]
+fn a_delayed_success_cannot_replay_over_a_peers_newer_destination_title() {
+    use super::super::chrome_ui::Action;
+
+    for watcher_saw_source in [false, true] {
+        let (mut app, source, destination, pane) = channel_move_fixture();
+        let (tx, rx) = test_model_channel();
+        app.workspace_model_tx = tx;
+        let scopes = [Scope::Channel(source), Scope::Channel(destination)];
+        let mut model = app.workspace_model.clone();
+        drop(app.update(Message::FocusCard(pane.id)));
+        drop(app.update(Message::ChromeUi(Action::Rename(pane.id))));
+        drop(app.update(Message::ChromeUi(Action::RenameChanged(
+            "Source rename".into(),
+        ))));
+        drop(app.update(Message::ChromeUi(Action::RenameSubmit)));
+        let request = rx.try_recv_request().unwrap();
+        let before = model.clone();
+        let receipt = commit_fixture_view_edit(&mut model, request.clone());
+        if watcher_saw_source {
+            let observed = observe_views(
+                &before,
+                &model,
+                request.edit.clone(),
+                view_effects(&before, &model, &scopes),
+            );
+            drop(app.update(Message::WorkspaceModelObserved(observed)));
+        }
+
+        let before_move = model.clone();
+        let move_pane = Change::Transfer {
+            id: pane.id,
+            destination: scopes[1].clone(),
+            before: None,
+        };
+        views::transfer(&mut model.views, &scopes[0], pane.id, &scopes[1], None).unwrap();
+        advance_views(&mut model, &scopes);
+        let moved = observe_views(
+            &before_move,
+            &model,
+            change_view(
+                scopes[0].clone(),
+                view_in(&before_move, &scopes[0]).unwrap().revision,
+                uuid::Uuid::new_v4(),
+                move_pane,
+            ),
+            view_effects(&before_move, &model, &scopes),
+        );
+        drop(app.update(Message::WorkspaceModelObserved(moved)));
+
+        let before_peer_rename = model.clone();
+        let view = model
+            .views
+            .iter_mut()
+            .find(|view| view.scope == scopes[1])
+            .unwrap();
+        let previous = view.panes[0].clone();
+        let mut renamed = previous.clone();
+        renamed.title = "Destination rename".into();
+        renamed.user_title = Some(renamed.title.clone());
+        let rename = Change::Update {
+            before: previous,
+            pane: renamed.clone(),
+        };
+        assert!(view.apply(&rename).unwrap());
+        advance_views(&mut model, &scopes[1..]);
+        let renamed_edge = observe_views(
+            &before_peer_rename,
+            &model,
+            change_view(
+                scopes[1].clone(),
+                view_in(&before_peer_rename, &scopes[1]).unwrap().revision,
+                uuid::Uuid::new_v4(),
+                rename,
+            ),
+            view_effects(&before_peer_rename, &model, &scopes[1..]),
+        );
+        drop(app.update(Message::WorkspaceModelObserved(renamed_edge)));
+        drop(app.update(Message::WorkspaceModelObserved(receipt)));
+
+        assert!(
+            rx.try_recv_request().is_err(),
+            "a successful source edit needs no retry"
+        );
+        assert!(app.shared_views.pending.is_empty());
+        assert_moving_metadata(&app, &renamed);
     }
 }
 
