@@ -345,11 +345,18 @@ fn large_literal_pathspec_mutations_roundtrip_without_argv_limits() {
             ));
             drop(current);
             let current = phase("large untracked verify");
-            let remaining: Vec<_> = fs::read_dir(&generated)
+            let mut remaining = fs::read_dir(&generated)
                 .unwrap()
-                .map(|entry| entry.unwrap().path())
-                .collect();
-            assert_eq!(remaining.as_slice(), std::slice::from_ref(&neighbor));
+                .map(|entry| entry.unwrap().path());
+            assert_eq!(
+                remaining.next().as_deref(),
+                Some(neighbor.as_path()),
+                "discard must leave the unselected neighbor"
+            );
+            assert!(
+                remaining.next().is_none(),
+                "a selected file survived discard"
+            );
             drop(current);
             // Exercise the >ARG_MAX tracked restore path as well as unlinking
             // untracked files: all three Git mutation operations use stdin.
