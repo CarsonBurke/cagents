@@ -3593,14 +3593,20 @@ impl Cagents {
                 if entry.symlink && !entry.directory {
                     crate::interaction::disabled_tooltip(
                         row,
-                        format!("{} is a link outside this folder's files", entry.name),
+                        format!(
+                            "{} is a linked file, which can't be opened here. Open the folder it points to.",
+                            entry.name
+                        ),
                     )
                 } else {
                     crate::interaction::tooltip(row, entry.name.as_str())
                 }
             })
             .collect();
-        let list: Element<'_, Message> = if rows.is_empty() && !state.busy {
+        // Only a listing that arrived can say the folder is empty: before
+        // the first one, or when it failed, the notice says what happened.
+        let listed = !state.directory.as_os_str().is_empty();
+        let list: Element<'_, Message> = if rows.is_empty() && listed && !state.busy {
             widget::container(design::caption("This folder is empty"))
                 .center_x(Length::Fill)
                 .padding([space::L, 0.0])
@@ -3620,7 +3626,9 @@ impl Cagents {
             )
         };
         widget::container(list)
-            .width(if narrow { 176 } else { 224 })
+            // About a quarter of a full-size dialog, so most names fit
+            // whole and the file keeps the rest.
+            .width(if narrow { 200 } else { 288 })
             .height(Length::Fill)
             .into()
     }
