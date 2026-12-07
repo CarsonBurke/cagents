@@ -9,22 +9,29 @@ use crate::control::ControlError;
 #[derive(Default)]
 pub(super) struct State {
     proposal: Option<Proposal>,
-    available: Option<Proposal>,
+    /// The pending requests of every project this window lists, as last
+    /// read, oldest first.
+    available: Vec<Proposal>,
+    /// The pane each offered request shows in: the one holding the
+    /// conversation that asked for it. A request whose conversation no pane
+    /// here holds has none.
+    request_cards: HashMap<uuid::Uuid, CardId>,
     reading: bool,
     /// The daemon connection every read of pending requests reuses, rather
     /// than having the daemon accept and authenticate one per read.
     reader: Arc<std::sync::Mutex<Option<transport::Connection>>>,
-    /// How many times the daemon has said this window's project's pending
-    /// requests changed, or that it may have missed saying so.
+    /// How many times the daemon has said the pending requests of a project
+    /// this window lists changed, or that it may have missed saying so.
     changes: u64,
-    /// The project the read in flight is for, and `changes` when it began.
-    reading_for: Option<(PathBuf, u64)>,
-    /// The project the offered request was last read for, and `changes` then.
-    /// A read is owed until it matches the project shown and `changes`.
-    read_for: Option<(PathBuf, u64)>,
-    /// The project whose reads have failed, and how many times in a row,
-    /// which spaces its next attempts out; see [`State::retry_interval`].
-    failed_reads: Option<(PathBuf, u32)>,
+    /// The projects the read in flight is for, and `changes` when it began.
+    reading_for: Option<(Vec<PathBuf>, u64)>,
+    /// The projects the offered requests were last read for, and `changes`
+    /// then. A read is owed until it matches the projects listed and
+    /// `changes`.
+    read_for: Option<(Vec<PathBuf>, u64)>,
+    /// The projects whose reads have failed, and how many times in a row,
+    /// which spaces the next attempts out; see [`State::retry_interval`].
+    failed_reads: Option<(Vec<PathBuf>, u32)>,
     deciding: bool,
     generation: u64,
     focus: usize,
@@ -59,22 +66,33 @@ const READ_INTERVAL: Duration = Duration::from_secs(2);
 const RETRY_INTERVAL: Duration = Duration::from_secs(16);
 
 impl State {
-    /// Reads of `repository` in a row that failed.
-    fn failed_reads(&self, repository: Option<&Path>) -> u32 {
+    /// Reads of `repositories` in a row that failed.
+    fn failed_reads(&self, repositories: &[PathBuf]) -> u32 {
         match &self.failed_reads {
-            Some((failed, count)) if Some(failed.as_path()) == repository => *count,
+            Some((failed, count)) if failed == repositories => *count,
             _ => 0,
         }
     }
 
-    /// [`READ_INTERVAL`], doubling with each read of `repository` that could
-    /// not reach the daemon up to [`RETRY_INTERVAL`].
-    fn retry_interval(&self, repository: Option<&Path>) -> Duration {
+    /// [`READ_INTERVAL`], doubling with each read of `repositories` that
+    /// could not reach the daemon up to [`RETRY_INTERVAL`].
+    fn retry_interval(&self, repositories: &[PathBuf]) -> Duration {
         READ_INTERVAL
-            .saturating_mul(1 << self.failed_reads(repository).min(8))
+            .saturating_mul(1 << self.failed_reads(repositories).min(8))
             .min(RETRY_INTERVAL)
     }
+
+    /// The offered requests the pane `card` shows, oldest first.
+    fn requests_in(&self, card: CardId) -> impl Iterator<Item = &Proposal> {
+        self.available
+            .iter()
+            .filter(move |proposal| self.request_cards.get(&proposal.id) == Some(&card))
+    }
 }
+
+/// The most pending requests of one project a window reads. An agent asks
+/// for scheduled work rarely, and each is reviewed on its own.
+const PER_PROJECT: usize = 8;
 
 #[derive(Debug, Clone)]
 pub enum Action {
@@ -104,30 +122,35 @@ pub enum Action {
     },
 }
 
-/// The pending request for `repository` a window offers for review, if any.
-fn pending_proposal(
+/// The pending requests of `repositories` a window offers for review.
+fn pending_proposals(
     client: &mut transport::Connection,
-    repository: &Path,
+    repositories: &[PathBuf],
 ) -> Result<Vec<Proposal>, ControlError> {
     let unexpected = |actual| ControlError::UnexpectedResponse {
         expected: "automation approval listing",
         actual,
     };
-    let Response::Proposals(proposals) = client.request(Request::PendingProposals {
-        repository: repository.to_path_buf(),
-        after: None,
-        limit: 1,
-    })?
-    else {
-        return Err(unexpected("another automation response"));
-    };
-    let Some(visible) = proposals.first() else {
-        return Ok(Vec::new());
-    };
-    let Response::Proposal(proposal) = client.request(Request::Proposal { id: visible.id })? else {
-        return Err(unexpected("another automation response"));
-    };
-    Ok(vec![*proposal])
+    let mut pending = Vec::new();
+    for repository in repositories {
+        let Response::Proposals(proposals) = client.request(Request::PendingProposals {
+            repository: repository.clone(),
+            after: None,
+            limit: PER_PROJECT,
+        })?
+        else {
+            return Err(unexpected("another automation response"));
+        };
+        for visible in proposals {
+            let Response::Proposal(proposal) =
+                client.request(Request::Proposal { id: visible.id })?
+            else {
+                return Err(unexpected("another automation response"));
+            };
+            pending.push(*proposal);
+        }
+    }
+    Ok(pending)
 }
 
 /// Runs `read` on the connection `slot` holds, connecting first when it holds
@@ -252,6 +275,33 @@ fn placement_description(proposal: &Proposal) -> String {
     }
 }
 
+/// When a request's work would run, as its card says it.
+fn request_schedule(proposal: &Proposal) -> String {
+    let schedule = &proposal.definition.schedule;
+    format!(
+        "Schedule: {}",
+        crate::automation_ui::schedule_description(
+            schedule,
+            jiff::tz::db().get(&schedule.timezone).ok().as_ref(),
+            &crate::ui_controls::Calendar::now(),
+        )
+    )
+}
+
+/// What a request's work would run as, and where, as its card says it.
+fn request_runs(proposal: &Proposal) -> String {
+    let agent = &proposal.definition.agent;
+    format!(
+        "{} {} · {}",
+        agent.provider.label(),
+        match agent.surface {
+            crate::agent_execution::Surface::Chat => "chat",
+            crate::agent_execution::Surface::Terminal => "terminal",
+        },
+        placement_description(proposal),
+    )
+}
+
 impl Cagents {
     fn approval_repository(&self) -> Option<&Path> {
         match self.active_workspace_destination()? {
@@ -275,43 +325,176 @@ impl Cagents {
         }
     }
 
-    pub(super) fn automation_approval_banner(&self) -> Element<'_, Message> {
-        let Some(proposal) = self
-            .automation_approval
-            .available
-            .as_ref()
-            .filter(|proposal| {
-                self.approval_repository()
-                    == Some(proposal.definition.agent.target.repository.as_path())
-            })
-        else {
-            return iced::widget::Space::new().height(Length::Shrink).into();
-        };
-        widget::container(
-            widget::row::with_children(vec![
-                design::body(format!(
-                    "Scheduled work requested: {}",
-                    proposal.definition.name
-                ))
+    /// The repositories of every project this window lists, whose pending
+    /// requests it reads: a request is found from the sidebar whichever
+    /// project the workspace shows.
+    fn approval_repositories(&self) -> Vec<PathBuf> {
+        let mut repositories: Vec<PathBuf> = self
+            .sidebar_model
+            .projects
+            .iter()
+            .map(|project| project.repository.clone())
+            .collect();
+        repositories.sort_unstable();
+        repositories.dedup();
+        repositories
+    }
+
+    /// Whether `proposal` may be reviewed from this window: it is still
+    /// pending, and for a project the window lists.
+    fn offers(&self, proposal: &Proposal) -> bool {
+        proposal.state == ProposalState::Pending
+            && self
+                .sidebar_model
+                .projects
+                .iter()
+                .any(|project| project.repository == proposal.definition.agent.target.repository)
+    }
+
+    /// Finds the pane each offered request shows in, the one holding the
+    /// conversation that asked for it, and marks those panes in the sidebar
+    /// as waiting for the user's approval. Called after each read and after
+    /// the workspace's panes or their conversations change.
+    pub(super) fn reproject_automation_requests(&mut self) {
+        let request_cards: HashMap<uuid::Uuid, CardId> =
+            if self.automation_approval.available.is_empty() {
+                HashMap::new()
+            } else {
+                let cards = self.notification_attention_cards();
+                self.automation_approval
+                    .available
+                    .iter()
+                    .filter_map(|proposal| match &proposal.owner {
+                        crate::agent_execution::Origin::Child { parent } => cards
+                            .get(&parent.0)
+                            .copied()
+                            .flatten()
+                            .map(|card| (proposal.id, card)),
+                        _ => None,
+                    })
+                    .collect()
+            };
+        let marked = request_cards.values().copied().collect();
+        self.automation_approval.request_cards = request_cards;
+        if self.sidebar_state.set_approval_requests(marked) {
+            self.refresh_sidebar_channels();
+        }
+    }
+
+    /// The requests the pane `card` shows, as cards beside its agent's other
+    /// requests: what would run, when and where, and the way to review it.
+    pub(super) fn automation_request_cards<'a>(&self, card: CardId) -> Vec<Element<'a, Message>> {
+        self.automation_approval
+            .requests_in(card)
+            .map(|proposal| self.automation_request_card(proposal))
+            .collect()
+    }
+
+    fn automation_request_card<'a>(&self, proposal: &Proposal) -> Element<'a, Message> {
+        let definition = &proposal.definition;
+        let heading = widget::row::with_children(vec![
+            // The mark the sidebar shows on this conversation while the
+            // request waits, so the two read as the same thing.
+            crate::sidebar::attention_mark(
+                crate::sidebar::AttentionState::Approval,
+                design::ROW_ICON_SIZE,
+            ),
+            design::heading(format!("Approve scheduled work: {}", definition.name))
                 .width(Length::Fill)
                 .into(),
-                crate::ui_controls::button::secondary("Review request")
-                    .on_press_maybe(
-                        (!self.modal_is_open()).then_some(Message::AutomationApproval(
-                            Action::Open {
-                                id: proposal.id,
-                                revision: proposal.revision,
-                            },
-                        )),
-                    )
+        ])
+        .spacing(space::S)
+        .align_y(Alignment::Center);
+        let review = crate::ui_controls::button::primary("Review request")
+            .name(format!(
+                "Review the request to schedule {}",
+                definition.name
+            ))
+            .on_press_maybe(self.review_message(proposal));
+        widget::container(
+            widget::column::with_children(vec![
+                heading.into(),
+                design::body(request_schedule(proposal)).into(),
+                design::caption(request_runs(proposal))
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
                     .into(),
+                review.into(),
             ])
-            .spacing(space::M)
-            .align_y(Alignment::Center),
+            .spacing(space::S)
+            .width(Length::Fill),
         )
+        .class(design::surface(
+            Some(design::raised),
+            [design::RADIUS_M; 4],
+            true,
+        ))
         .padding(space::M)
         .width(Length::Fill)
         .into()
+    }
+
+    /// What opens the review of `proposal`, while one may open.
+    fn review_message(&self, proposal: &Proposal) -> Option<Message> {
+        (!self.modal_is_open() && !self.update_prepared).then_some(Message::AutomationApproval(
+            Action::Open {
+                id: proposal.id,
+                revision: proposal.revision,
+            },
+        ))
+    }
+
+    /// A request of the project the workspace shows whose conversation no
+    /// pane here holds, such as one closed since it asked: a notice heading
+    /// the workspace, since there is no conversation to show it in.
+    pub(super) fn automation_request_notice(&self) -> Element<'_, Message> {
+        let Some(proposal) = self.unplaced_automation_request() else {
+            return iced::widget::Space::new().height(Length::Shrink).into();
+        };
+        let severity = NoticeSeverity::Warning;
+        notice_surface(
+            severity,
+            widget::column::with_children(vec![
+                notice_body(format!(
+                    "Scheduled work requested: {}",
+                    proposal.definition.name
+                )),
+                notice_surface_details(
+                    severity,
+                    format!(
+                        "Asked by a conversation that isn't open here. {}",
+                        request_schedule(proposal)
+                    ),
+                ),
+            ])
+            .spacing(space::XXS)
+            .width(Length::Fill)
+            .into(),
+            Some(
+                widget::button::text("Review request")
+                    .id(widget::Id::new("automation-request.review"))
+                    .name(format!(
+                        "Review the request to schedule {}",
+                        proposal.definition.name
+                    ))
+                    .class(notice_surface_button(severity))
+                    .on_press_maybe(self.review_message(proposal))
+                    .into(),
+            ),
+            true,
+        )
+    }
+
+    /// The oldest request of the project the workspace shows that no pane
+    /// here shows.
+    fn unplaced_automation_request(&self) -> Option<&Proposal> {
+        let repository = self.approval_repository()?;
+        self.automation_approval.available.iter().find(|proposal| {
+            !self
+                .automation_approval
+                .request_cards
+                .contains_key(&proposal.id)
+                && proposal.definition.agent.target.repository == repository
+        })
     }
 
     /// A timer runs only while a focused window owes a read it could not
@@ -320,7 +503,7 @@ impl Cagents {
         if self.refresh_ui.focused && self.automation_approval_read_owed() {
             cosmic::iced::time::every(
                 self.automation_approval
-                    .retry_interval(self.approval_repository()),
+                    .retry_interval(&self.approval_repositories()),
             )
             .map(|_| Message::AutomationApproval(Action::Tick))
         } else {
@@ -329,36 +512,44 @@ impl Cagents {
     }
 
     /// Whether what this window offers may be out of date: it has not read
-    /// the project it shows since the daemon last said its requests changed.
+    /// the projects it lists since the daemon last said their requests
+    /// changed.
     fn automation_approval_read_owed(&self) -> bool {
         let state = &self.automation_approval;
-        self.approval_repository().is_some_and(|repository| {
-            !state
-                .read_for
-                .as_ref()
-                .is_some_and(|(read, changes)| read == repository && *changes == state.changes)
-        })
+        // Runs after every update, so it compares in place rather than
+        // gathering the listed projects again.
+        let projects = &self.sidebar_model.projects;
+        !projects.is_empty()
+            && !state.read_for.as_ref().is_some_and(|(read, changes)| {
+                *changes == state.changes
+                    && projects
+                        .iter()
+                        .all(|project| read.binary_search(&project.repository).is_ok())
+                    && read.iter().all(|repository| {
+                        projects
+                            .iter()
+                            .any(|project| project.repository == *repository)
+                    })
+            })
     }
 
     /// The daemon said the pending requests of the project at `repository`
     /// changed, or, with none, that it may have missed saying so for any
     /// project, as when this window began watching or could not. A focused
-    /// window that shows that project reads them at once, unless reads keep
+    /// window that lists that project reads them at once, unless reads keep
     /// failing and the daemon has not been heard from since.
     pub(super) fn automation_requests_changed(
         &mut self,
         repository: Option<&Path>,
     ) -> Task<Message> {
-        let state = &self.automation_approval;
-        let shown = |path: &Path| {
-            self.approval_repository() == Some(path)
-                || state
-                    .read_for
-                    .as_ref()
-                    .is_some_and(|(read, _)| read == path)
-        };
-        if repository.is_some_and(|repository| !shown(repository)) {
-            // Another project's: showing that one reads it anyway.
+        if repository.is_some_and(|repository| {
+            !self
+                .sidebar_model
+                .projects
+                .iter()
+                .any(|project| project.repository == repository)
+        }) {
+            // A project this window does not list: listing it reads it.
             return Task::none();
         }
         if repository.is_some() {
@@ -370,15 +561,15 @@ impl Cagents {
     }
 
     /// Reads pending requests now if this window owes a read and can make it:
-    /// after anything that could have shown another project, ended what held
-    /// a read off, or made one owed. Reads that keep failing are left to the
-    /// subscription's slower retries.
+    /// after anything that could have changed the projects it lists, ended
+    /// what held a read off, or made one owed. Reads that keep failing are
+    /// left to the subscription's slower retries.
     pub(super) fn read_owed_automation_requests(&mut self) -> Task<Message> {
         if self.refresh_ui.focused
             && self.automation_approval_read_owed()
             && self
                 .automation_approval
-                .failed_reads(self.approval_repository())
+                .failed_reads(&self.approval_repositories())
                 == 0
         {
             self.update_automation_approval(Action::Tick)
@@ -451,11 +642,12 @@ impl Cagents {
                 {
                     return Task::none();
                 }
-                let Some(repository) = self.approval_repository().map(Path::to_path_buf) else {
+                let repositories = self.approval_repositories();
+                if repositories.is_empty() {
                     return Task::none();
-                };
+                }
                 self.automation_approval.reading_for =
-                    Some((repository.clone(), self.automation_approval.changes));
+                    Some((repositories.clone(), self.automation_approval.changes));
                 self.automation_approval.reading = true;
                 self.automation_approval.generation =
                     self.automation_approval.generation.wrapping_add(1);
@@ -474,7 +666,7 @@ impl Cagents {
                         with_connection(
                             &mut reader,
                             || context.connect(Activity::ViewApprovals),
-                            |client| pending_proposal(client, &repository),
+                            |client| pending_proposals(client, &repositories),
                             |error| {
                                 request_failure::message(error, Activity::ViewApprovals, scoped)
                             },
@@ -496,12 +688,12 @@ impl Cagents {
                 let read_for = self.automation_approval.reading_for.take();
                 let Ok(proposals) = result.as_ref() else {
                     // The read stays owed, and is tried again less often.
-                    if let Some((repository, _)) = read_for {
+                    if let Some((repositories, _)) = read_for {
                         let failed = self
                             .automation_approval
-                            .failed_reads(Some(&repository))
+                            .failed_reads(&repositories)
                             .saturating_add(1);
-                        self.automation_approval.failed_reads = Some((repository, failed));
+                        self.automation_approval.failed_reads = Some((repositories, failed));
                     }
                     return Task::none();
                 };
@@ -514,15 +706,15 @@ impl Cagents {
                     return Task::none();
                 }
                 self.automation_approval.read_for = read_for;
-                self.automation_approval.available = proposals
+                let mut available: Vec<Proposal> = proposals
                     .iter()
-                    .find(|proposal| {
-                        proposal.state == ProposalState::Pending
-                            && self.approval_repository()
-                                == Some(proposal.definition.agent.target.repository.as_path())
-                    })
-                    .cloned();
-                // Requests changed during the read, or another project shows.
+                    .filter(|proposal| self.offers(proposal))
+                    .cloned()
+                    .collect();
+                available.sort_by_key(|proposal| (proposal.created_ms, proposal.id));
+                self.automation_approval.available = available;
+                self.reproject_automation_requests();
+                // Requests changed during the read, or another project is listed.
                 self.read_owed_automation_requests()
             }
             Action::Open { id, revision } => {
@@ -535,12 +727,9 @@ impl Cagents {
                 let Some(proposal) = self
                     .automation_approval
                     .available
-                    .as_ref()
-                    .filter(|proposal| {
-                        proposal.id == id
-                            && proposal.revision == revision
-                            && self.approval_repository()
-                                == Some(proposal.definition.agent.target.repository.as_path())
+                    .iter()
+                    .find(|proposal| {
+                        proposal.id == id && proposal.revision == revision && self.offers(proposal)
                     })
                     .cloned()
                 else {
@@ -566,8 +755,18 @@ impl Cagents {
                 }
                 // Dismissal is local navigation. The immutable pending proposal
                 // stays available for another review; no daemon decision runs.
-                self.automation_approval.available = self.automation_approval.proposal.clone();
+                if let Some(proposal) = self.automation_approval.proposal.clone() {
+                    let available = &mut self.automation_approval.available;
+                    match available
+                        .iter_mut()
+                        .find(|offered| offered.id == proposal.id)
+                    {
+                        Some(offered) => *offered = proposal,
+                        None => available.push(proposal),
+                    }
+                }
                 self.automation_approval.error = None;
+                self.reproject_automation_requests();
                 self.close_automation_approval()
             }
             Action::Decide {
@@ -639,7 +838,9 @@ impl Cagents {
                                 "Automation request declined; no schedule was created",
                             ),
                         });
-                        state.available = None;
+                        let id = receipt.id;
+                        state.available.retain(|offered| offered.id != id);
+                        self.reproject_automation_requests();
                         self.close_automation_approval()
                     }
                     Err(error) => {
@@ -993,24 +1194,29 @@ mod tests {
         assert_eq!(connects, 3);
     }
 
-    /// A window reads a project's pending requests when it shows that project
-    /// and when the daemon says they changed, never on a timer that runs
-    /// while nothing does. A read it could not make or apply stays owed.
+    fn list_project(app: &mut Cagents, repository: &str) {
+        app.sidebar_model.projects.push(
+            SidebarProject::new(
+                ProjectId::new(),
+                RepositoryId::new(),
+                repository.into(),
+                repository.into(),
+                Vec::new(),
+                Vec::new(),
+            )
+            .with_kind(ProjectKind::Folder),
+        );
+    }
+
+    /// A window reads the pending requests of every project it lists, when
+    /// it starts listing one and when the daemon says they changed, never on
+    /// a timer that runs while nothing does. A read it could not make or
+    /// apply stays owed.
     #[test]
     fn approval_reads_follow_the_daemon_instead_of_polling() {
         let mut app = super::super::tests::context_inspector_test_app(false);
         for repository in ["/fixture", "/second"] {
-            app.sidebar_model.projects.push(
-                SidebarProject::new(
-                    ProjectId::new(),
-                    RepositoryId::new(),
-                    repository.into(),
-                    repository.into(),
-                    Vec::new(),
-                    Vec::new(),
-                )
-                .with_kind(ProjectKind::Folder),
-            );
+            list_project(&mut app, repository);
         }
         app.active_workspace = Some("/fixture".into());
         app.refresh_ui.focused = true;
@@ -1028,22 +1234,29 @@ mod tests {
             app.automation_approval.generation != generation
         };
 
-        // Nothing read yet: the project shown is read.
+        // Nothing read yet: every project listed is read.
         assert!(app.automation_approval_read_owed());
         assert!(reads(&mut app));
+        assert_eq!(
+            app.automation_approval.reading_for.as_ref().unwrap().0,
+            [PathBuf::from("/fixture"), PathBuf::from("/second")]
+        );
         finish(&mut app, Ok(Vec::new()));
         assert!(!app.automation_approval_read_owed());
         assert!(!reads(&mut app), "nothing changed, so nothing is read");
 
-        // Another project's change is read only on showing that project.
-        drop(app.automation_requests_changed(Some(Path::new("/second"))));
+        // A project this window does not list is not read.
+        drop(app.automation_requests_changed(Some(Path::new("/elsewhere"))));
         assert!(!app.automation_approval.reading);
         assert!(!app.automation_approval_read_owed());
 
-        // This project's change is read at once and offered.
-        drop(app.automation_requests_changed(Some(Path::new("/fixture"))));
-        finish(&mut app, Ok(vec![proposal()]));
-        assert!(app.automation_approval.available.is_some());
+        // Another listed project's change is read at once and offered,
+        // though the workspace shows a different one.
+        drop(app.automation_requests_changed(Some(Path::new("/second"))));
+        let mut second = proposal();
+        second.definition.agent.target.repository = "/second".into();
+        finish(&mut app, Ok(vec![second.clone()]));
+        assert_eq!(app.automation_approval.available, vec![second]);
         assert!(!app.automation_approval_read_owed());
 
         // A change during a read is read again as soon as it lands.
@@ -1052,14 +1265,14 @@ mod tests {
         finish(&mut app, Ok(vec![proposal()]));
         assert!(app.automation_approval_read_owed());
         finish(&mut app, Ok(Vec::new()));
-        assert!(app.automation_approval.available.is_none());
+        assert!(app.automation_approval.available.is_empty());
         assert!(!app.automation_approval_read_owed());
 
         // A daemon that cannot be reached is tried less and less often, on
         // the subscription's timer rather than at every chance.
-        let interval = |app: &Cagents, repository: &str| {
+        let interval = |app: &Cagents| {
             app.automation_approval
-                .retry_interval(Some(Path::new(repository)))
+                .retry_interval(&app.approval_repositories())
                 .as_secs()
         };
         drop(app.automation_requests_changed(Some(Path::new("/fixture"))));
@@ -1067,7 +1280,7 @@ mod tests {
         for _ in 0..4 {
             finish(&mut app, Err("no daemon".into()));
             assert!(app.automation_approval_read_owed());
-            intervals.push(interval(&app, "/fixture"));
+            intervals.push(interval(&app));
             assert!(!reads(&mut app), "a failing read waits for its retry");
             drop(app.automation_requests_changed(None));
             assert!(!app.automation_approval.reading, "so does watching again");
@@ -1076,21 +1289,20 @@ mod tests {
         assert_eq!(intervals, [4, 8, 16, 16]);
         finish(&mut app, Err("no daemon".into()));
 
-        // Another project shown is read at once, its own reads not having
-        // failed, and the daemon telling of a change shows it is back.
-        app.active_workspace = Some("/second".into());
-        assert_eq!(interval(&app, "/second"), 2);
+        // Listing another project is read at once, and the daemon telling of
+        // a change shows it is back.
+        list_project(&mut app, "/third");
+        assert_eq!(interval(&app), 2);
         assert!(reads(&mut app));
-        finish(&mut app, Ok(Vec::new()));
-        assert!(!app.automation_approval_read_owed());
-        app.active_workspace = Some("/fixture".into());
-        assert!(app.automation_approval_read_owed());
-        assert!(reads(&mut app), "the earlier failure was cleared by a read");
         finish(&mut app, Err("no daemon".into()));
-        drop(app.automation_requests_changed(Some(Path::new("/fixture"))));
+        drop(app.automation_requests_changed(Some(Path::new("/third"))));
         assert!(app.automation_approval.reading);
         finish(&mut app, Ok(Vec::new()));
-        assert_eq!(interval(&app, "/fixture"), 2);
+        assert_eq!(interval(&app), 2);
+        assert!(!app.automation_approval_read_owed());
+
+        // Switching the project shown reads nothing: every one is read.
+        app.active_workspace = Some("/second".into());
         assert!(!app.automation_approval_read_owed());
 
         // A read that lands while the window is away stays owed, and is
@@ -1098,7 +1310,7 @@ mod tests {
         drop(app.automation_requests_changed(Some(Path::new("/fixture"))));
         app.refresh_ui.focused = false;
         finish(&mut app, Ok(vec![proposal()]));
-        assert!(app.automation_approval.available.is_none());
+        assert!(app.automation_approval.available.is_empty());
         assert!(!reads(&mut app), "an unfocused window waits");
         let window = cosmic::iced::window::Id::RESERVED;
         app.core.set_main_window_id(Some(window));
@@ -1107,7 +1319,7 @@ mod tests {
         )));
         assert!(app.automation_approval.reading, "focus returning reads");
         finish(&mut app, Ok(vec![proposal()]));
-        assert!(app.automation_approval.available.is_some());
+        assert!(!app.automation_approval.available.is_empty());
         assert!(!app.automation_approval_read_owed());
 
         // Watching again after missing what the daemon said owes a read.
@@ -1141,7 +1353,7 @@ mod tests {
             generation,
             result: Arc::new(Ok(vec![offered.clone()])),
         }));
-        assert!(app.automation_approval.available.is_some());
+        assert!(!app.automation_approval.available.is_empty());
 
         drop(app.automation_requests_changed(Some(Path::new("/fixture"))));
         let in_flight = app.automation_approval.generation;
@@ -1229,7 +1441,7 @@ mod tests {
             generation: app.automation_approval.generation,
             result: Arc::new(Ok(vec![unrelated])),
         }));
-        assert!(app.automation_approval.available.is_none());
+        assert!(app.automation_approval.available.is_empty());
         drop(app.automation_requests_changed(Some(Path::new("/fixture"))));
         let task = app.update_automation_approval(Action::Read {
             generation: app.automation_approval.generation,
@@ -1241,7 +1453,7 @@ mod tests {
         );
         assert!(!app.modal_is_open());
         assert!(app.core.keyboard_nav());
-        assert_eq!(app.automation_approval.available, Some(proposal.clone()));
+        assert_eq!(app.automation_approval.available, vec![proposal.clone()]);
         drop(app.update_automation_approval(Action::Open {
             id: uuid::Uuid::new_v4(),
             revision: 1,
@@ -1275,7 +1487,80 @@ mod tests {
             result: Arc::new(Ok(vec![proposal])),
         }));
         assert!(!app.automation_approval_open());
-        assert!(app.automation_approval.available.is_none());
+        assert!(app.automation_approval.available.is_empty());
+    }
+
+    /// A request shows in the pane of the conversation that asked for it,
+    /// which the sidebar marks as waiting for approval until it is decided;
+    /// one whose conversation no pane holds heads the workspace instead.
+    #[test]
+    fn a_request_shows_in_the_conversation_that_asked_and_marks_it_in_the_sidebar() {
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        list_project(&mut app, "/fixture");
+        app.active_workspace = Some("/fixture".into());
+        app.refresh_ui.focused = true;
+        let card = app.durable.cards[0].id;
+        let session = super::super::notification_ui::card_session(&app.durable.cards[0]).unwrap();
+        let mut asked = proposal();
+        asked.owner = Origin::Child {
+            parent: crate::agent_execution::Lineage(session),
+        };
+        let mut unplaced = proposal();
+        unplaced.created_ms = 2;
+        unplaced.owner = Origin::Child {
+            parent: crate::agent_execution::Lineage(crate::model::TerminalId::new()),
+        };
+        drop(app.read_owed_automation_requests());
+        drop(app.update_automation_approval(Action::Read {
+            generation: app.automation_approval.generation,
+            result: Arc::new(Ok(vec![unplaced.clone(), asked.clone()])),
+        }));
+        assert_eq!(
+            app.automation_approval
+                .requests_in(card)
+                .map(|proposal| proposal.id)
+                .collect::<Vec<_>>(),
+            [asked.id]
+        );
+        assert_eq!(app.automation_request_cards(card).len(), 1);
+        assert_eq!(
+            app.sidebar_state.card_attention(card).state(),
+            Some(crate::sidebar::AttentionState::Approval)
+        );
+        assert_eq!(
+            app.unplaced_automation_request()
+                .map(|proposal| proposal.id),
+            Some(unplaced.id)
+        );
+        // Another project shown: its unplaced request does not head it.
+        list_project(&mut app, "/second");
+        app.active_workspace = Some("/second".into());
+        assert!(app.unplaced_automation_request().is_none());
+        app.active_workspace = Some("/fixture".into());
+
+        // Deciding the request takes it and its mark away.
+        drop(app.update_automation_approval(Action::Open {
+            id: asked.id,
+            revision: asked.revision,
+        }));
+        assert!(app.automation_approval_open());
+        app.automation_approval.deciding = true;
+        let mut approved = asked.clone();
+        approved.state = ProposalState::Approved {
+            automation: uuid::Uuid::new_v4(),
+            execution_revision: 1,
+        };
+        drop(app.update_automation_approval(Action::Finished {
+            generation: app.automation_approval.generation,
+            result: Arc::new(Ok(approved)),
+        }));
+        assert!(!app.automation_approval_open());
+        assert!(app.automation_request_cards(card).is_empty());
+        assert_ne!(
+            app.sidebar_state.card_attention(card).state(),
+            Some(crate::sidebar::AttentionState::Approval)
+        );
+        assert_eq!(app.automation_approval.available, vec![unplaced]);
     }
 
     fn reviewing() -> (Cagents, Proposal) {
@@ -1295,7 +1580,7 @@ mod tests {
         app.refresh_ui.focused = true;
         app.core.set_keyboard_nav(true);
         let proposal = proposal();
-        app.automation_approval.available = Some(proposal.clone());
+        app.automation_approval.available = vec![proposal.clone()];
         drop(app.update(Message::AutomationApproval(Action::Open {
             id: proposal.id,
             revision: proposal.revision,
@@ -1472,7 +1757,7 @@ mod tests {
                 captured: false,
             }));
             assert!(!app.automation_approval_open());
-            assert_eq!(app.automation_approval.available, Some(proposal.clone()));
+            assert_eq!(app.automation_approval.available, vec![proposal.clone()]);
             drop(app.update(Message::AutomationApproval(Action::Open {
                 id: proposal.id,
                 revision: proposal.revision,
@@ -1567,7 +1852,7 @@ mod tests {
             }));
             assert!(!app.automation_approval_open());
             assert!(!app.automation_approval.deciding);
-            assert_eq!(app.automation_approval.available, Some(proposal.clone()));
+            assert_eq!(app.automation_approval.available, vec![proposal.clone()]);
             assert!(app.core.keyboard_nav());
             drop(app.update(Message::AutomationApproval(Action::Open {
                 id: proposal.id,
@@ -1594,7 +1879,7 @@ mod tests {
             }
             assert!(!app.automation_approval_open());
             assert!(!app.automation_approval.deciding);
-            assert_eq!(app.automation_approval.available, Some(proposal));
+            assert_eq!(app.automation_approval.available, vec![proposal]);
         }
     }
 
@@ -1647,7 +1932,7 @@ mod tests {
                     result: Arc::new(Ok(receipt)),
                 })));
                 assert!(!app.automation_approval_open());
-                assert!(app.automation_approval.available.is_none());
+                assert!(app.automation_approval.available.is_empty());
             }
         }
     }
@@ -1657,7 +1942,7 @@ mod tests {
         let (mut app, proposal) = reviewing();
         let old = app.automation_approval.generation;
         drop(app.update(Message::CancelDialog));
-        assert_eq!(app.automation_approval.available, Some(proposal.clone()));
+        assert_eq!(app.automation_approval.available, vec![proposal.clone()]);
         drop(app.update(Message::AutomationApproval(Action::Open {
             id: proposal.id,
             revision: proposal.revision,

@@ -5094,6 +5094,7 @@ impl Cagents {
         if !presentation {
             phase.mark("shared_deferred");
             self.reproject_notification_unread();
+            self.reproject_automation_requests();
             phase.mark("shared_unread");
         }
         tasks.push(self.release_held_terminals_with_topology(topology));

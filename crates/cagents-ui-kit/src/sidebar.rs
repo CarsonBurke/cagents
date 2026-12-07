@@ -3821,6 +3821,8 @@ pub struct SidebarState {
     hide_worktree_changes_icons: bool,
     agent_updates: BTreeMap<CardId, Option<(ProjectId, WorktreeId)>>,
     failed_updates: BTreeSet<CardId>,
+    /// Cards whose agent asked for scheduled work the user has not decided.
+    approval_requests: BTreeSet<CardId>,
     worktree_attention: BTreeMap<(ProjectId, WorktreeId), AttentionSummary>,
     raw_project_attention: BTreeMap<ProjectId, AttentionSummary>,
     attention_projection: Option<AttentionProjection>,
@@ -4496,6 +4498,7 @@ impl SidebarState {
         self.change_attention(card, |state| {
             state.agent_updates.remove(&card);
             state.failed_updates.remove(&card);
+            state.approval_requests.remove(&card);
             state.agent_activity.remove(&card);
         });
     }
@@ -4646,6 +4649,29 @@ impl SidebarState {
             self.failed_updates.contains(&card),
         )
         .limited(activity.is_some_and(|entry| entry.limited))
+        .requesting(self.approval_requests.contains(&card))
+    }
+
+    /// Replaces the cards whose agent waits on the user to review a request
+    /// outside its provider's prompts, such as scheduled work. Returns
+    /// whether any card's attention changed.
+    pub fn set_approval_requests(&mut self, cards: BTreeSet<CardId>) -> bool {
+        let changed: Vec<_> = self
+            .approval_requests
+            .symmetric_difference(&cards)
+            .copied()
+            .collect();
+        for card in &changed {
+            let card = *card;
+            self.change_attention(card, |state| {
+                if cards.contains(&card) {
+                    state.approval_requests.insert(card);
+                } else {
+                    state.approval_requests.remove(&card);
+                }
+            });
+        }
+        !changed.is_empty()
     }
 
     /// Whether a usage limit stops `card`'s agent. A pane reporting no

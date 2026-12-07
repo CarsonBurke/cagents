@@ -206,6 +206,20 @@ impl Summary {
         self
     }
 
+    /// A card whose agent asked for something only the user can grant
+    /// outside its provider's own prompts, such as scheduled work: whatever
+    /// it reports, it waits on the user's approval, and counts once.
+    pub fn requesting(mut self, requesting: bool) -> Self {
+        if requesting {
+            self.working = 0;
+            self.waiting = 1;
+            self.approval = 1;
+            self.plan = 0;
+            self.question = 0;
+        }
+        self
+    }
+
     pub fn state(self) -> Option<State> {
         if self.approval != 0 {
             Some(State::Approval)

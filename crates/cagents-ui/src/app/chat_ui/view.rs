@@ -2287,6 +2287,7 @@ impl Cagents {
                     self.card_state(card)
                         .map(|state| self.card_display_title(state)),
                     self.permission_reviewer_for(runtime.session.id),
+                    self.automation_request_cards(card),
                 );
                 if !runtime.closed_elsewhere
                     && let Some(recovery) = self.account_recovery_controls(card)
@@ -4045,6 +4046,7 @@ impl Runtime {
             true,
             None,
             None,
+            Vec::new(),
         )
     }
 
@@ -4071,6 +4073,10 @@ impl Runtime {
         provider_available: bool,
         pane_title: Option<&str>,
         permission_reviewer: Option<crate::permission_review_ui::SessionReview>,
+        // Requests this conversation's agent made of the person outside its
+        // provider's prompts, such as for scheduled work, drawn by the
+        // application beside the provider's own.
+        app_requests: Vec<Element<'a, Message>>,
     ) -> Element<'a, Message> {
         let transition = transition.into();
         let transitioning = !matches!(transition, ViewTransition::Idle);
@@ -4934,6 +4940,16 @@ impl Runtime {
                     },
                 )
                 .into(),
+            );
+        }
+        // The agent's requests of the application wait in the same place as
+        // its provider's: between the conversation and the composer.
+        if !app_requests.is_empty() {
+            content.push(
+                widget::column::with_children(app_requests)
+                    .spacing(step::GAP_M)
+                    .padding(design::with_vertical_rail(iced::Padding::ZERO))
+                    .into(),
             );
         }
         if !snapshot.subagents.is_empty() {

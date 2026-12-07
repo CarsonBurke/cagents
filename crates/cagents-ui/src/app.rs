@@ -12886,13 +12886,22 @@ impl Cagents {
                         },
                     ),
                 );
-                let mut content = Vec::new();
+                let mut heads = Vec::new();
                 if let Some(notice) = self.terminal_save_notice(id, false) {
-                    content.push(notice);
+                    heads.push(notice);
                 }
                 if let Some(strip) = self.terminal_find_view(id) {
-                    content.push(strip);
+                    heads.push(strip);
                 }
+                // What the agent in this terminal asked the person for
+                // outside the terminal, such as scheduled work, heads it.
+                for request in self.automation_request_cards(id) {
+                    heads.push(widget::container(request).padding(space::S).into());
+                }
+                // The heads share one place, so their coming and going does
+                // not move the terminal to another place in the tree, which
+                // would reset its widget state.
+                let mut content = vec![widget::column::with_children(heads).into()];
                 // Laid over the terminal rather than above it, so waiting
                 // does not resize the agent that is still running in it. The
                 // stack is there either way, so the terminal's widget keeps
@@ -18380,13 +18389,18 @@ impl Application for Cagents {
             .height(Length::Fill)
             .into();
         // The notice about the shown channel's removed worktree heads the
-        // panes it concerns. Always present, as the bars below are, so its
-        // coming and going does not shift the strip's widget state.
-        let workspace: Element<'_, Message> =
-            widget::column::with_children(vec![self.missing_checkout_banner(), workspace])
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into();
+        // panes it concerns, as does a request for scheduled work in the
+        // shown project whose conversation no pane holds. Always present, as
+        // the bars below are, so their coming and going does not shift the
+        // strip's widget state.
+        let workspace: Element<'_, Message> = widget::column::with_children(vec![
+            self.missing_checkout_banner(),
+            self.automation_request_notice(),
+            workspace,
+        ])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into();
         drop(workspace_part);
         let workspace = crate::performance::ui_trace::region("workspace", workspace);
         let chrome_part =
@@ -18418,7 +18432,6 @@ impl Application for Cagents {
             self.device_switch_banner(),
             self.update_resume_banner(),
             self.pane_follow_banner(),
-            self.automation_approval_banner(),
             self.dictation_banner(),
             self.clipboard_read_banner(),
             bar,
