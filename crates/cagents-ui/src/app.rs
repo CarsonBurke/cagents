@@ -18944,7 +18944,7 @@ impl Cagents {
                         .then(Instant::now);
                 let (task, wake_projection) = self.drain_terminal_update(card, generation);
                 if wake_projection != Projection::Full {
-                    self.reconcile_startup_terminal_notice(card);
+                    self.reconcile_startup_card_notice(card);
                 }
                 projection = wake_projection;
                 if let Some(started) = started {
@@ -21128,9 +21128,20 @@ impl Cagents {
             }
             Message::NativeWindowAction(action) => Task::done(cosmic::Action::Cosmic(action)),
             Message::ChatUi(action) => {
+                let history_wake = match &action {
+                    chat_ui::Action::Wake(target, crate::chat::client::Wake::Changed) => {
+                        Some(target.card)
+                    }
+                    _ => None,
+                };
                 let (task, chat_projection) = self.update_chat_ui(action);
                 if let Some(chat_projection) = chat_projection {
                     projection = chat_projection;
+                }
+                if let Some(card) = history_wake
+                    && projection != Projection::Full
+                {
+                    self.reconcile_startup_card_notice(card);
                 }
                 task
             }

@@ -373,6 +373,35 @@ fn connected_chat_with_history(app: &mut Cagents, history_loading: bool) -> Card
     id
 }
 
+#[test]
+fn a_chat_history_wake_clears_its_startup_warning() {
+    let (mut app, terminals) = waiting(1);
+    let card = connected_chat_with_history(&mut app, true);
+    end_terminals(&mut app, &terminals);
+    let pending = app.startup_pending().unwrap().unwrap();
+    assert_eq!(pending.panes, [card]);
+    let outcome = app.reconnecting_report(&pending);
+    drop(app.finish_startup_with_notice(outcome));
+    assert!(app.notice_stands(NoticeKey::StartupPaneRecovery));
+    assert_eq!(app.startup_gate.pane_notice.len(), 1);
+
+    let Some(CardRuntime::Chat(runtime)) = app.cards.get(&card) else {
+        panic!("expected a chat waiting for history");
+    };
+    let target = runtime.target;
+    let handle = runtime.handle().unwrap();
+    let mut next = (*handle.snapshot()).clone();
+    next.history_loading = false;
+    handle.publish_snapshot_for_test(next);
+    drop(app.update(Message::ChatUi(chat_ui::Action::Wake(
+        target,
+        crate::chat::client::Wake::Changed,
+    ))));
+
+    assert!(!app.notice_stands(NoticeKey::StartupPaneRecovery));
+    assert!(app.startup_gate.pane_notice.is_empty());
+}
+
 fn old_proof() -> crate::model::HostSessionProof {
     let mut proof = fixture_proof();
     proof.host_incarnation = "previous-incarnation".into();

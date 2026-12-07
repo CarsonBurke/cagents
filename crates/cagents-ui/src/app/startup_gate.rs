@@ -1503,7 +1503,7 @@ impl Cagents {
         incomplete_notice(&notes.message).with_key(NoticeKey::StartupPaneRecovery)
     }
 
-    pub(super) fn reconcile_startup_terminal_notice(&mut self, card: CardId) {
+    pub(super) fn reconcile_startup_card_notice(&mut self, card: CardId) {
         if self
             .startup_gate
             .pane_notice
