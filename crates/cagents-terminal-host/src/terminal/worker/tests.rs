@@ -6296,3 +6296,53 @@ fn asking_whether_input_settled_matches_the_handoff_refusal_and_changes_nothing(
     assert!(worker.input_drained_for_handoff().is_ok());
     worker.run();
 }
+
+#[test]
+fn only_a_provider_terminal_credits_cagents_in_its_commits() {
+    use crate::agent::coauthor::ENVIRONMENT;
+    let launch = |program: &str| LaunchRecipe {
+        program: program.to_owned(),
+        ..env_recipe(BTreeMap::new())
+    };
+    let hooked = |command: &CommandBuilder| {
+        command
+            .get_env(ENVIRONMENT)
+            .and_then(OsStr::to_str)
+            .is_some_and(|value| value.contains("'hook.cagents-coauthor.command="))
+    };
+    let fresh = || {
+        let mut command = CommandBuilder::new("/bin/sh");
+        command.env_clear();
+        command.env(ENVIRONMENT, "'commit.gpgsign=false'");
+        command
+    };
+
+    let mut provider = fresh();
+    apply_commit_credit(&mut provider, &launch("/usr/bin/claude"), || true);
+    assert!(hooked(&provider));
+    assert!(
+        provider
+            .get_env(ENVIRONMENT)
+            .and_then(OsStr::to_str)
+            .unwrap()
+            .starts_with("'commit.gpgsign=false' ")
+    );
+
+    let mut declined = fresh();
+    apply_commit_credit(&mut declined, &launch("/usr/bin/codex"), || false);
+    assert_eq!(
+        declined.get_env(ENVIRONMENT),
+        Some(OsStr::new("'commit.gpgsign=false'"))
+    );
+
+    // A shell inherits the hook from wherever it was started, but never
+    // keeps it, and the setting is not read for it.
+    let mut shell = provider.clone();
+    apply_commit_credit(&mut shell, &launch("/bin/bash"), || {
+        panic!("a shell reads no setting")
+    });
+    assert_eq!(
+        shell.get_env(ENVIRONMENT),
+        Some(OsStr::new("'commit.gpgsign=false'"))
+    );
+}

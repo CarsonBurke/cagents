@@ -3755,6 +3755,13 @@ fn start_publishing(
             {
                 spec.environment.insert("PATH".into(), path);
             }
+            // Transient like the capability: a later start reads the setting
+            // again, and removes the hook an earlier start registered when it
+            // has been turned off since.
+            crate::agent::coauthor::apply_to_map(
+                crate::agent::coauthor::enabled(),
+                &mut spec.environment,
+            );
         }
         // Installation and process creation each validate the selected account
         // under their own lease. Release the installation lease before startup:

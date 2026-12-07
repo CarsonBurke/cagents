@@ -1544,6 +1544,17 @@ fn preserved_native_environment(
             .map_err(|_| "The source environment contains an unsupported variable name")?;
         let value = std::str::from_utf8(&entry[index + 1..])
             .map_err(|_| "The source environment contains a non-UTF-8 value")?;
+        // The commit credit is not the source's configuration: the chat's
+        // start registers it again from the setting.
+        let value = if name == crate::agent::coauthor::ENVIRONMENT {
+            match crate::agent::coauthor::without_hook(value) {
+                Some(value) => value,
+                None => continue,
+            }
+        } else {
+            value.into()
+        };
+        let value = value.as_ref();
         if environment
             .get(name)
             .is_some_and(|previous| previous != value)
@@ -1558,13 +1569,20 @@ fn preserved_native_environment(
         }
         if native_runtime_environment_key(name) {
             environment.insert(name.to_owned(), value.to_owned());
-        } else if let Some(original) = explicit.get(name) {
+        } else if let Some(original) = explicit.get(name).and_then(|original| {
+            // A chat handed to this terminal launched it with the credit too.
+            if name == crate::agent::coauthor::ENVIRONMENT {
+                crate::agent::coauthor::without_hook(original).map(|rest| rest.into_owned())
+            } else {
+                Some(original.clone())
+            }
+        }) {
             if original != value {
                 return Err(format!(
                     "Source environment variable {name} changed after its explicit launch. Update the explicit launch configuration before converting; the source has not been stopped."
                 ));
             }
-            environment.insert(name.to_owned(), original.clone());
+            environment.insert(name.to_owned(), original);
         } else if provider_setting_environment_key(provider, name) {
             if sensitive_environment_key(name)
                 || matches!(name, "NODE_OPTIONS" | "BUN_OPTIONS" | "LD_PRELOAD")
@@ -2512,6 +2530,46 @@ mod tests {
             assert_eq!(environment["TMP"], base.to_str().unwrap());
             assert_eq!(environment["TEMP"], "/other/temp");
         }
+    }
+
+    /// A terminal that credits cagents in its commits still switches to
+    /// chat; the chat's start registers the credit again from the setting.
+    #[cfg(feature = "host")]
+    #[test]
+    fn native_environment_drops_the_commit_credit_and_keeps_what_else_is_there() {
+        use crate::agent::coauthor;
+        let mut credited = BTreeMap::new();
+        coauthor::apply_to_map(true, &mut credited);
+        let hook = &credited[coauthor::ENVIRONMENT];
+        for provider in [Provider::Claude, Provider::Omp] {
+            let observed = format!("HOME=/source\0{}={hook}\0", coauthor::ENVIRONMENT);
+            let environment =
+                preserved_native_environment(observed.as_bytes(), provider, &BTreeMap::new())
+                    .unwrap();
+            assert!(!environment.contains_key(coauthor::ENVIRONMENT));
+        }
+        // The person's own setting there still needs its explicit launch.
+        let explicit = BTreeMap::from([(
+            coauthor::ENVIRONMENT.to_owned(),
+            "'commit.gpgsign=false'".to_owned(),
+        )]);
+        let observed = format!(
+            "HOME=/source\0{}='commit.gpgsign=false' {hook}\0",
+            coauthor::ENVIRONMENT
+        );
+        let environment =
+            preserved_native_environment(observed.as_bytes(), Provider::Claude, &explicit).unwrap();
+        assert_eq!(environment[coauthor::ENVIRONMENT], "'commit.gpgsign=false'");
+        assert!(
+            preserved_native_environment(observed.as_bytes(), Provider::Claude, &BTreeMap::new())
+                .is_err()
+        );
+        // A chat handed to this terminal launched it with the credit too.
+        let mut handed = explicit.clone();
+        coauthor::apply_to_map(true, &mut handed);
+        let environment =
+            preserved_native_environment(observed.as_bytes(), Provider::Claude, &handed).unwrap();
+        assert_eq!(environment[coauthor::ENVIRONMENT], "'commit.gpgsign=false'");
     }
 
     #[cfg(feature = "host")]
