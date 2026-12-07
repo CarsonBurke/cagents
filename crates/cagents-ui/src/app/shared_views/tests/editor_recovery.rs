@@ -172,11 +172,11 @@ async fn completing_file_recovery_releases_the_peer_replacement_notice() {
     view.panes[0].kind = CardKind::Repository(replacement.clone());
     let owned = HashSet::from([pane.id]);
     let _ = app.project_shared_view(&view, &owned);
-    let notice = NoticeKey::SharedEditorChange(pane.id);
-    assert!(app.notice_stands(notice));
+    let notice = || NoticeKey::SharedEditorChange(pane.id);
+    assert!(app.notice_stands(notice()));
 
     let retry = app.update(Message::OperationRecovery(Action::Retry(authority)));
-    assert!(app.notice_stands(notice));
+    assert!(app.notice_stands(notice()));
     let mut stream = iced::runtime::task::into_stream(retry).unwrap();
     let finished = tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(action) = stream.next().await {
@@ -193,7 +193,7 @@ async fn completing_file_recovery_releases_the_peer_replacement_notice() {
     .unwrap();
     let _ = app.update(finished);
     assert!(!editor(&app, pane.id).blocks_navigation());
-    assert!(!app.notice_stands(notice));
+    assert!(!app.notice_stands(notice()));
     assert!(
         !app.shared_views
             .retained_editor_changes
