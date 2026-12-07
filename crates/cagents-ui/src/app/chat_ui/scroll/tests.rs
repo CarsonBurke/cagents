@@ -3219,7 +3219,7 @@ fn a_replaced_history_window_wakes_a_deferred_hold_once_without_a_scroll() {
         let mut messages = Vec::new();
         let _ = ui.update(
             &[Event::Window(iced::window::Event::RedrawRequested(
-                Instant::now(),
+                iced::time::Instant::now(),
             ))],
             mouse::Cursor::Unavailable,
             &mut renderer,
