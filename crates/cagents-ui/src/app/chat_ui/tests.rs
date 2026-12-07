@@ -5491,6 +5491,13 @@ fn automatic_draft_routing_keeps_launch_choices_or_leaves_the_draft_unsent() {
         let target = chat_runtime(&app, card).target;
         if inherited_claude {
             let runtime = chat_runtime(&app, card);
+            // Claude can leave Manual to its own configuration, which the
+            // window reads asynchronously before displaying its effective mode.
+            if let Some(read) = runtime.draft_permission.pending {
+                let mode = draft_permission_mode(&runtime.session.launch.recipe, provider);
+                drop(app.handle_chat_ui(Action::DraftPermissionResolved(target, read, mode)));
+            }
+            let runtime = chat_runtime(&app, card);
             assert_eq!(runtime.chosen_permission_mode(), Some(mode));
             assert_eq!(
                 draft_permission_mode(&runtime.session.launch.recipe, provider).as_deref(),
