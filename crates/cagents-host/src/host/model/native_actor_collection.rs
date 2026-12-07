@@ -83,15 +83,15 @@ impl Registry {
     /// one transaction, unless the model changed since `sequence`, when the
     /// caller read the saved session inventory that cleared them. Each row is
     /// checked again here, so a row that gained a console relaunch, or one
-    /// that never ended, stays. Returns how many ownership rows it removed.
+    /// that never ended, stays. Returns the actors whose rows it removed.
     pub(in crate::host) fn collect_native_actors(
         &self,
         boot: &BootId,
         sequence: u64,
         actors: &[Uuid],
-    ) -> Result<usize, String> {
+    ) -> Result<Vec<Uuid>, String> {
         if actors.is_empty() {
-            return Ok(0);
+            return Ok(Vec::new());
         }
         let tx = rusqlite::Transaction::new_unchecked(
             &self.db,
@@ -100,9 +100,9 @@ impl Registry {
         .map_err(|error| error.to_string())?;
         schema::require_current(&tx)?;
         if self.saved_session_inventory_sequence()? != sequence {
-            return Ok(0);
+            return Ok(Vec::new());
         }
-        let mut removed = 0;
+        let mut removed = Vec::new();
         {
             let mut ended = tx
                 .prepare_cached(
@@ -113,8 +113,8 @@ impl Registry {
                        AND NOT EXISTS(SELECT 1 FROM console_relaunches c WHERE c.actor = o.actor))",
                 )
                 .map_err(|error| error.to_string())?;
-            for actor in actors.iter().take(BATCH) {
-                let actor = actor.to_string();
+            for &id in actors.iter().take(BATCH) {
+                let actor = id.to_string();
                 if !ended
                     .query_row(params![actor, boot.as_str()], |row| row.get::<_, bool>(0))
                     .map_err(|error| error.to_string())?
@@ -131,12 +131,16 @@ impl Registry {
                     [&actor],
                 )
                 .map_err(|error| error.to_string())?;
-                removed += tx
+                if tx
                     .execute(
                         "DELETE FROM native_actor_ownerships WHERE actor = ?1",
                         [&actor],
                     )
-                    .map_err(|error| error.to_string())?;
+                    .map_err(|error| error.to_string())?
+                    == 1
+                {
+                    removed.push(id);
+                }
             }
         }
         tx.commit().map_err(|error| error.to_string())?;
@@ -148,6 +152,7 @@ impl Registry {
 /// does not contain, and that an earlier pass also found unreferenced, so an
 /// allocation a window has only just stopped naming is not collected in the
 /// same pass. `unreferenced` carries those actors from one pass to the next.
+/// At most [`BATCH`] are returned; the rest wait in `unreferenced`.
 pub(in crate::host) fn collectable(
     ended: Vec<Ended>,
     referenced: &BTreeSet<TerminalId>,
@@ -160,7 +165,7 @@ pub(in crate::host) fn collectable(
             continue;
         }
         unreferenced.insert(actor.actor);
-        if earlier.contains(&actor.actor) {
+        if earlier.contains(&actor.actor) && collectable.len() < BATCH {
             collectable.push(actor);
         }
     }
@@ -273,6 +278,17 @@ mod tests {
         let referenced = BTreeSet::from([saved, unsaved]);
         assert!(collectable(pass(), &referenced, &mut unreferenced).is_empty());
         assert!(unreferenced.is_empty());
+        // A backlog is collected a batch at a time; the rest stay remembered.
+        let backlog = (0..BATCH + 3)
+            .map(|_| ended(Uuid::new_v4(), TerminalId::new()))
+            .collect::<Vec<_>>();
+        let mut unreferenced = BTreeSet::new();
+        collectable(backlog.clone(), &BTreeSet::new(), &mut unreferenced);
+        assert_eq!(
+            collectable(backlog, &BTreeSet::new(), &mut unreferenced).len(),
+            BATCH
+        );
+        assert_eq!(unreferenced.len(), BATCH + 3);
     }
 
     #[test]
@@ -303,7 +319,7 @@ mod tests {
             registry
                 .collect_native_actors(&boot, sequence, &all)
                 .unwrap(),
-            0
+            Vec::<Uuid>::new()
         );
         assert_eq!(count(&registry, "native_actor_ownerships", earlier), 1);
 
@@ -314,7 +330,7 @@ mod tests {
             registry
                 .collect_native_actors(&boot, sequence, &all)
                 .unwrap(),
-            2
+            [earlier, retired]
         );
         for gone in [earlier, retired] {
             for table in [
@@ -344,21 +360,23 @@ mod tests {
                 .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
                 .unwrap();
             statement
-                .query_map(["key"], |row| row.get::<_, String>(3))
+                .query_map(params!["", 128, "key"], |row| row.get::<_, String>(3))
                 .unwrap()
                 .map(Result::unwrap)
                 .collect::<Vec<_>>()
                 .join("; ")
         };
+        // The pages, not a simpler query: ordering by actor must not lead
+        // SQLite to walk the primary key and evaluate every row's JSON.
+        use super::super::native_actor_retirement::{
+            CENSUS_PAGE_BY_ALLOCATION, CENSUS_PAGE_BY_BOOT,
+        };
         for (sql, index) in [
             (
-                "SELECT actor FROM native_actor_ownerships WHERE allocation=?1 OR allocation IS NULL",
+                CENSUS_PAGE_BY_ALLOCATION,
                 "native_actor_ownerships_by_allocation",
             ),
-            (
-                "SELECT actor FROM native_actor_ownerships WHERE boot=?1 OR boot IS NULL",
-                "native_actor_ownerships_by_boot",
-            ),
+            (CENSUS_PAGE_BY_BOOT, "native_actor_ownerships_by_boot"),
         ] {
             let plan = plan(sql);
             assert!(plan.contains(index), "{plan}");

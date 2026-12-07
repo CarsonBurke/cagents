@@ -4440,25 +4440,31 @@ pub(in crate::host) fn collect_ended_actors(
     pass.read_at = Some(Instant::now());
     let collectable =
         crate::host::model::collectable_native_actors(ended, &saved, &mut pass.unreferenced);
+    // Receipts go before their rows, so a model that changed meanwhile must
+    // not lose a receipt whose row it then keeps.
+    if collectable.is_empty() || model.saved_session_inventory_sequence()? != sequence {
+        return Ok(0);
+    }
     let mut actors = Vec::new();
     for actor in collectable {
         if let Some(ownership) = &actor.owner {
-            // A receipt that cannot be removed keeps its row, and the next
-            // pass tries again.
+            // A receipt that cannot be removed keeps its row. It is tried
+            // again only with the next full inventory, so one such actor does
+            // not make every pass read every window store.
             if let Err(error) = Handle::remove_retired_receipts(ownership.owner(), &proof) {
                 tracing::debug!(actor = %actor.actor, %error, "retired actor receipts kept");
+                pass.unreferenced.remove(&actor.actor);
+                pass.referenced.insert(actor.actor);
                 continue;
             }
         }
         actors.push(actor.actor);
     }
     let removed = model.collect_native_actors(&proof.boot_id, sequence, &actors)?;
-    if removed > 0 {
-        for actor in &actors {
-            pass.unreferenced.remove(actor);
-        }
+    for actor in &removed {
+        pass.unreferenced.remove(actor);
     }
-    Ok(removed)
+    Ok(removed.len())
 }
 
 /// Release the transcripts that this boot's retired actors keep in their final

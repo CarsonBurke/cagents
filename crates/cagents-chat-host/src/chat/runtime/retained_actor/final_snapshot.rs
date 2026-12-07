@@ -707,13 +707,23 @@ pub(super) fn remove_retired(record: &Record, current: &HostSessionProof) -> Res
     for candidate in &retirements {
         present |= published_size(candidate)?.is_some();
     }
-    if present
-        && !matches!(
+    if present {
+        if !matches!(
             inspect_retirement(record, current)?,
             RetirementInspection::Verified(_)
+        ) {
+            return Err("Retained receipts are removed only after a verified retirement".into());
+        }
+    } else if record.boot != current.boot_id
+        || matches!(
+            execution_exit::observe(&record.holder)?,
+            execution_exit::Observation::Running { .. }
         )
+        || !execution_exit::identity_absent(&record.root)?
     {
-        return Err("Retained receipts are removed only after a verified retirement".into());
+        // Without its retirement, only the processes themselves show the
+        // actor ended; one that may still run keeps what it published.
+        return Err("Retained receipts are removed only after the actor ended".into());
     }
     let mut released = 0u64;
     for candidate in retirements.into_iter().chain([

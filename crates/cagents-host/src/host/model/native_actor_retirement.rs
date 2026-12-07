@@ -366,6 +366,14 @@ pub(super) const DOWNGRADE_CENSUS_COLUMNS: &str = "DROP INDEX native_actor_owner
      ALTER TABLE native_actor_ownerships DROP COLUMN boot;
      ALTER TABLE native_actor_ownerships DROP COLUMN allocation;";
 
+pub(super) const CENSUS_PAGE_BY_ALLOCATION: &str =
+    "SELECT actor,ownership FROM native_actor_ownerships
+     WHERE actor>?1 AND (allocation=?3 OR allocation IS NULL)
+     ORDER BY actor LIMIT ?2";
+pub(super) const CENSUS_PAGE_BY_BOOT: &str = "SELECT actor,ownership FROM native_actor_ownerships
+     WHERE actor>?1 AND (boot=?3 OR boot IS NULL)
+     ORDER BY actor LIMIT ?2";
+
 /// Which ownership rows a census page reads. Every filter also returns rows
 /// whose ownership is not JSON, which decoding then refuses.
 #[derive(Clone, Copy, Debug)]
@@ -724,18 +732,10 @@ impl Registry {
                  WHERE actor>?1 AND ?3 IS NULL ORDER BY actor LIMIT ?2",
                 None,
             ),
-            ActorCensus::Allocation(allocation) => (
-                "SELECT actor,ownership FROM native_actor_ownerships
-                 WHERE actor>?1 AND (allocation=?3 OR allocation IS NULL)
-                 ORDER BY actor LIMIT ?2",
-                Some(allocation.to_string()),
-            ),
-            ActorCensus::Boot(boot) => (
-                "SELECT actor,ownership FROM native_actor_ownerships
-                 WHERE actor>?1 AND (boot=?3 OR boot IS NULL)
-                 ORDER BY actor LIMIT ?2",
-                Some(boot.to_string()),
-            ),
+            ActorCensus::Allocation(allocation) => {
+                (CENSUS_PAGE_BY_ALLOCATION, Some(allocation.to_string()))
+            }
+            ActorCensus::Boot(boot) => (CENSUS_PAGE_BY_BOOT, Some(boot.to_string())),
         };
         let mut statement = self.db.prepare_cached(sql).map_err(read_error)?;
         let rows = statement

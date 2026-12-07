@@ -594,7 +594,9 @@ const UNRECORDED: &str = "The saved Claude actor ended without a retirement that
 /// proves that none confirmed one, so the pane starts a conversation in
 /// place: Claude names a conversation it was given before it answers
 /// anything, so an actor that never confirmed one never had a prompt
-/// accepted.
+/// accepted. The census rows this reads are collected only once no saved
+/// pane or window card names the allocation, closed ones included, so a
+/// pane that can still ask has kept them.
 pub(super) fn unnamed_conversation_for_start(
     host: &SharedHost,
     source: &Session,
