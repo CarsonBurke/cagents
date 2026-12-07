@@ -21,10 +21,10 @@ use thiserror::Error;
 use crate::{
     model::{
         BootId, BrowserRestoreFidelity, BrowserSession, CardId, CardKind, CardState, Cards,
-        ChannelId, Existence, HostSessionProof, OperationId, ProjectChannel, ProjectId,
-        ProjectState, SavedQueue, TerminalContinuity, TerminalId, TerminalSession, Tombstone,
-        TranscriptMetadata, WorkspaceDestination, WorkspaceId, WorkspaceState, WorktreeId,
-        WorktreeState, normalize_project_channels,
+        ChannelId, Existence, HostSessionProof, KeptChatDraft, OperationId, ProjectChannel,
+        ProjectId, ProjectState, SavedQueue, TerminalContinuity, TerminalId, TerminalSession,
+        Tombstone, TranscriptMetadata, WorkspaceDestination, WorkspaceId, WorkspaceState,
+        WorktreeId, WorktreeState, normalize_project_channels,
     },
     secure_file::{
         migrate_existing_private_file, prepare_private_directory, validate_and_privatize_open_file,
@@ -311,38 +311,71 @@ pub struct WorkspaceManifest {
 struct StoredWaitingQueue {
     #[serde(flatten)]
     queue: SavedQueue,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    with_agent: BTreeMap<String, bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    with_agent: Vec<(usize, bool)>,
 }
 
 impl StoredWaitingQueue {
     fn for_save(mut queue: SavedQueue) -> Self {
-        use crate::chat::QueueDelivery;
-
-        let mut with_agent = BTreeMap::new();
-        for message in &mut queue.messages {
-            if message.delivery == QueueDelivery::WithAgent {
-                with_agent.insert(message.id.clone(), message.editable);
-                message.delivery = QueueDelivery::NextStep;
-                message.editable = false;
-            }
-        }
+        let with_agent = encode_submitted_queue(&mut queue.messages);
         Self { queue, with_agent }
     }
 
     fn restore(mut self) -> SavedQueue {
-        use crate::chat::QueueDelivery;
-
-        for message in &mut self.queue.messages {
-            if message.delivery == QueueDelivery::NextStep
-                && !message.editable
-                && let Some(editable) = self.with_agent.remove(&message.id)
-            {
-                message.delivery = QueueDelivery::WithAgent;
-                message.editable = editable;
-            }
-        }
+        decode_submitted_queue(&mut self.queue.messages, self.with_agent);
         self.queue
+    }
+}
+
+/// Closing a chat uses the same compatible encoding for its archived queue.
+#[derive(Deserialize, Serialize)]
+struct StoredKeptChatDraft {
+    #[serde(flatten)]
+    draft: KeptChatDraft,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    with_agent: Vec<(usize, bool)>,
+}
+
+impl StoredKeptChatDraft {
+    fn for_save(mut draft: KeptChatDraft) -> Self {
+        let with_agent = encode_submitted_queue(&mut draft.waiting);
+        Self { draft, with_agent }
+    }
+
+    fn restore(mut self) -> KeptChatDraft {
+        decode_submitted_queue(&mut self.draft.waiting, self.with_agent);
+        self.draft
+    }
+}
+
+fn encode_submitted_queue(messages: &mut [crate::chat::QueuedMessage]) -> Vec<(usize, bool)> {
+    use crate::chat::QueueDelivery;
+
+    let mut with_agent = Vec::new();
+    for (index, message) in messages.iter_mut().enumerate() {
+        if message.delivery == QueueDelivery::WithAgent {
+            with_agent.push((index, message.editable));
+            message.delivery = QueueDelivery::NextStep;
+            message.editable = false;
+        }
+    }
+    with_agent
+}
+
+fn decode_submitted_queue(
+    messages: &mut [crate::chat::QueuedMessage],
+    with_agent: Vec<(usize, bool)>,
+) {
+    use crate::chat::QueueDelivery;
+
+    for (index, editable) in with_agent {
+        if let Some(message) = messages.get_mut(index)
+            && message.delivery == QueueDelivery::NextStep
+            && !message.editable
+        {
+            message.delivery = QueueDelivery::WithAgent;
+            message.editable = editable;
+        }
     }
 }
 
@@ -4818,6 +4851,10 @@ fn save_workspace_transaction(
         .map(|(id, draft)| (*id, draft.clone()))
         .collect::<HashMap<_, _>>();
     crate::model::KeptChatDraft::retain_recent(&mut kept_drafts, timestamp);
+    let kept_drafts: HashMap<_, _> = kept_drafts
+        .into_iter()
+        .map(|(card, draft)| (card, StoredKeptChatDraft::for_save(draft)))
+        .collect();
     set_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:kept_chat_drafts"),
@@ -7179,7 +7216,18 @@ fn load_workspace_manifest_connection(
             connection,
             &format!("workspace:{id}:navigation:kept_chat_drafts"),
         )?
-        .map(|value| from_json("workspace closed chat drafts", &value))
+        .map(|value| {
+            from_json::<HashMap<CardId, StoredKeptChatDraft>>(
+                "workspace closed chat drafts",
+                &value,
+            )
+            .map(|drafts| {
+                drafts
+                    .into_iter()
+                    .map(|(card, draft)| (card, draft.restore()))
+                    .collect()
+            })
+        })
         .transpose()?
         .unwrap_or_default(),
         stopping_chats: metadata(
