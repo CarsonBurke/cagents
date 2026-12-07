@@ -5498,6 +5498,38 @@ pub enum ToolSettlementDetail {
     },
 }
 
+/// The invocation, its arguments, and any expanded body in a Claude command record.
+pub fn claude_command_parts(content: &str) -> Option<(&str, &str, &str)> {
+    let mut rest = content.trim_start();
+    let name_first = if rest.starts_with("<command-name>") {
+        true
+    } else if rest.starts_with("<command-message>") {
+        false
+    } else {
+        return None;
+    };
+    let mut element = |open: &str, close: &str| {
+        let (value, after) = rest.trim_start().strip_prefix(open)?.split_once(close)?;
+        rest = after;
+        Some(value)
+    };
+    let (name, message) = if name_first {
+        (
+            element("<command-name>", "</command-name>")?,
+            element("<command-message>", "</command-message>")?,
+        )
+    } else {
+        let message = element("<command-message>", "</command-message>")?;
+        (element("<command-name>", "</command-name>")?, message)
+    };
+    let message = message.strip_prefix('/').unwrap_or(message);
+    if message.is_empty() || name.strip_prefix('/')? != message {
+        return None;
+    }
+    let arguments = element("<command-args>", "</command-args>")?;
+    Some((name, arguments, rest))
+}
+
 #[cfg(feature = "host")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 /// A provider-independent title inferred from user content on the daemon.
@@ -5522,12 +5554,16 @@ impl OpeningTitle {
     }
 
     pub fn from_text(text: &str) -> Option<Self> {
+        Self::from_text_with_images(text, false)
+    }
+
+    pub fn from_text_with_images(text: &str, has_image: bool) -> Option<Self> {
         let text = text.trim();
         // What cagents or another agent sent names nothing the person asked.
         if text.is_empty() || mailbox_prompt(text) || text == CONTINUE_AFTER_UPDATE {
             return None;
         }
-        let title = crate::workspace_model::channel_title_from_prompt(text)
+        let title = crate::workspace_model::channel_title_from_prompt_with_images(text, has_image)
             .map(Self::Prompt)
             .unwrap_or_else(|| {
                 if crate::workspace_model::image_placeholder_prompt(text) {
@@ -5834,6 +5870,27 @@ mod tests {
     fn the_prompt_cagents_sent_never_names_its_conversation() {
         assert_eq!(super::OpeningTitle::from_text(CONTINUE_AFTER_UPDATE), None);
         assert!(super::OpeningTitle::from_text("Tidy the settings loader").is_some());
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_better_user_prompt_replaces_an_automatic_conversation_placeholder() {
+        use super::{Item, ItemContent, OpeningTitle, Role};
+
+        let mut current = Some(OpeningTitle::Conversation);
+        let prompt = Item {
+            id: "fixture".into(),
+            role: Role::User,
+            content: ItemContent::Text {
+                text: "[Image 86] status?".into(),
+                thinking: false,
+                phase: Default::default(),
+            },
+            started_at: None,
+            at: None,
+        };
+        OpeningTitle::observe(&mut current, &prompt);
+        assert_eq!(current, Some(OpeningTitle::Prompt("status?".into())));
     }
 
     /// The prompt the daemon sends to carry on a turn an update stopped

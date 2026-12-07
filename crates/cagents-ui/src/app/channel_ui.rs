@@ -4077,13 +4077,13 @@ pub(in crate::app) mod tests {
         let prompt = format!("Explain the parser {}", "with detailed context ".repeat(12));
         let expected =
             crate::workspace_model::channel_title_from_prompt(&prompt).expect("prompt has a title");
-        app.name_channel_from_prompt(target, &prompt);
+        app.name_channel_from_prompt(target, &prompt, false);
         assert_eq!(app.durable.channels[0].title, expected);
         assert_eq!(app.sidebar_model.projects[0].channels[0].title, expected);
 
         let durable = Arc::make_mut(&mut app.durable);
         durable.cards[0].title = "A later conversation title".into();
-        app.name_channel_from_prompt(target, "A later prompt must not replace it");
+        app.name_channel_from_prompt(target, "A later prompt must not replace it", false);
         app.refresh_sidebar_channels();
         assert_eq!(app.sidebar_model.projects[0].channels[0].title, expected);
         assert_eq!(app.durable.channels[0].title, expected);
