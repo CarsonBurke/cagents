@@ -10687,6 +10687,21 @@ impl Cagents {
         }
     }
 
+    /// The pane to come back to in the strip shown now: the one last
+    /// clicked, typed in or focused by a command. A pane the pointer only
+    /// crossed, such as on its way to the sidebar, is not where the person
+    /// was. With no chosen pane still on the strip, the focused one.
+    pub(super) fn remembered_focus(&self) -> Option<CardId> {
+        let focused = self.workspace.focused();
+        match self.hover_focus {
+            Some(hover) if Some(hover.card) == focused => hover
+                .explicit
+                .filter(|&card| self.workspace.card(card).is_some())
+                .or(focused),
+            _ => focused,
+        }
+    }
+
     /// Answers a key, with the projection its answer needs. A key that
     /// does something projects everything, as the rest of `update` does:
     /// what it did may move the focus, close a surface or change what any
