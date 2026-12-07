@@ -321,6 +321,23 @@ class LandTests(unittest.TestCase):
         self.assertEqual(self.run_land(), land.REFUSED, self.output)
         self.assertIn("long.txt lacks", self.output)
 
+    def test_a_single_replacement_is_detected_after_main_changes_its_context(self):
+        self.squash_stale("long.txt", self.lines(), self.lines({2: "main's line 2\n"}),
+                          self.lines({1: "feature heading\n", 3: "main's line 3\n"}),
+                          later=self.lines({2: "main's line 2\n", 3: "main's line 3\n"}))
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertIn("long.txt lacks", self.output)
+        self.assertIsNone(self.merged())
+
+    def test_removing_a_single_replacement_and_reusing_its_old_text_elsewhere_lands(self):
+        before = self.lines()
+        after = self.lines({2: "main's line 2\n"})
+        later = self.lines({2: "main's line 2\n", 3: "main's line 3\n"})
+        branch = self.lines({2: "feature's line 2\n", 3: "main's line 3\n",
+                             10: "line 2\n"})
+        self.squash_stale("long.txt", before, after, branch, later=later)
+        self.assertEqual(self.run_land(), 0, self.output)
+
     def test_a_later_edit_does_not_hide_a_dropped_replacement_hunk(self):
         self.squash_stale("long.txt", self.lines(), self.lines({2: "first replacement\n", 11: "retained\n"}),
                           self.lines({10: "feature edit\n", 11: "retained\n"}),

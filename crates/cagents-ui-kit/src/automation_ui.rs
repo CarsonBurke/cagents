@@ -2341,9 +2341,9 @@ impl State {
             "Refresh automations"
         });
         let control = match progress {
-            Some(_) => crate::ui_controls::activity_button(crate::design::muted_color, label)
-                .focus_stop()
-                .disabled_reason(label),
+            Some(_) => {
+                crate::ui_controls::activity_button(crate::design::muted_color, label).focus_stop()
+            }
             None => crate::ui_controls::icon_button(crate::ui_controls::Icon::Refresh, label)
                 .on_press(Action::Refresh),
         };

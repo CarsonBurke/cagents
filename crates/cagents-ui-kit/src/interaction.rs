@@ -788,13 +788,13 @@ pub fn tooltip_beside<'a, Message: 'a>(
 /// otherwise; give the control the reason as its accessible description too.
 pub fn disabled_tooltip<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
-    reason: impl Into<Cow<'a, str>>,
+    reason: impl Into<TipBody<'a>>,
 ) -> Element<'a, Message> {
     Effect {
         content: content.into(),
         kind: Kind::Tooltip,
         tip: Some(Tip {
-            label: TipBody::Text(reason.into()),
+            label: reason.into(),
             placement: TipPlacement::Below,
             explains_disabled: true,
             content: None,
@@ -5776,6 +5776,29 @@ mod tests {
                 "disabled with a reason (pressed: {press})"
             );
         }
+    }
+
+    /// An icon button kept a Tab stop while disabled says why on its tooltip,
+    /// so that tooltip opens to the pointer; a plain disabled icon button's
+    /// tooltip only names what it can't do now, and stays away.
+    #[test]
+    fn a_disabled_focus_stop_icon_button_shows_its_reason() {
+        use crate::ui_controls::{Icon, icon_button};
+        let reason = || RichTip::new("Can’t push").note("This branch’s upstream couldn’t be read.");
+        for press in [false, true] {
+            assert!(
+                tip_opens(icon_button(Icon::Push, reason()).focus_stop().into(), press),
+                "pressed: {press}"
+            );
+        }
+        assert!(!tip_opens(icon_button(Icon::Push, reason()).into(), false));
+        assert!(tip_opens(
+            icon_button(Icon::Push, "Push")
+                .focus_stop()
+                .on_press(1)
+                .into(),
+            false
+        ));
     }
 
     /// A Work list row is a `button::custom` holding tooltip-bearing

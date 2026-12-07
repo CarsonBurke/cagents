@@ -23,7 +23,39 @@ pub(crate) struct Simple {
     /// Whether it runs only if the command before it failed, as after `||`,
     /// so the line does not say that it ran.
     pub(crate) guarded: bool,
+    /// Whether it sends output into a file, which no other field records:
+    /// a redirection that writes, past `/dev/null` and a descriptor, its own
+    /// or that of a bare redirection beside it, as in `> f; cat a`.
+    pub(crate) writes: bool,
+    /// Whether something besides its words runs another program: a
+    /// substitution in a `NAME=value` prefix, a redirection's target or a
+    /// heredoc, or a prefix naming a program the command will start, such
+    /// as `LESSOPEN` or `PAGER`; or a bare assignment beside it that
+    /// substitutes, as in `X=$(make); cat a`.
+    pub(crate) runs_hidden: bool,
 }
+
+/// Whether `word` holds a substitution, which runs a command the line names
+/// only as text: `$(…)`, backticks, `<(…)` or `>(…)`.
+pub(crate) fn substitutes(word: &str) -> bool {
+    word.contains("$(") || word.contains('`') || word.contains("<(") || word.contains(">(")
+}
+
+/// The variables a command reads as a program to start.
+const PROGRAM_VARIABLES: &[&str] = &[
+    "LESSOPEN",
+    "LESSCLOSE",
+    "PAGER",
+    "GIT_PAGER",
+    "BAT_PAGER",
+    "MANPAGER",
+    "EDITOR",
+    "VISUAL",
+    "GIT_EXTERNAL_DIFF",
+    "BASH_ENV",
+    "ENV",
+    "LD_PRELOAD",
+];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) enum Stdin {
@@ -74,9 +106,19 @@ fn commands_at(line: &str, depth: usize) -> Option<Vec<Simple>> {
     let mut current = Simple::default();
     let mut assignments = true;
     let mut tokens = tokens.into_iter();
-    let finish = |current: &mut Simple, simples: &mut Vec<Simple>| {
-        let simple = std::mem::take(current);
-        if !simple.argv.is_empty() {
+    // A redirection with no command, as `> out.txt`, still truncates or
+    // creates its file, and `X=$(make)` alone still runs `make`. Neither is
+    // a command of its own, so what it did is told on the command after it,
+    // or on the one before where it ends the line.
+    let mut bare = (false, false);
+    let mut finish = |current: &mut Simple, simples: &mut Vec<Simple>| {
+        let mut simple = std::mem::take(current);
+        if simple.argv.is_empty() {
+            bare.0 |= simple.writes;
+            bare.1 |= simple.runs_hidden;
+        } else {
+            simple.writes |= std::mem::take(&mut bare.0);
+            simple.runs_hidden |= std::mem::take(&mut bare.1);
             simples.push(simple);
         }
     };
@@ -84,6 +126,10 @@ fn commands_at(line: &str, depth: usize) -> Option<Vec<Simple>> {
         match token {
             Token::Word(word) => {
                 if assignments && is_assignment(&word) {
+                    let name = word.split_once('=').map_or("", |(name, _)| name);
+                    if substitutes(&word) || PROGRAM_VARIABLES.contains(&name) {
+                        current.runs_hidden = true;
+                    }
                     continue;
                 }
                 assignments = false;
@@ -94,6 +140,9 @@ fn commands_at(line: &str, depth: usize) -> Option<Vec<Simple>> {
                     Some(Token::Word(word)) => word,
                     _ => return None,
                 };
+                if substitutes(&target) {
+                    current.runs_hidden = true;
+                }
                 match operator {
                     "<<" | "<<-" => {
                         // `lex` gives every heredoc operator a body.
@@ -102,10 +151,19 @@ fn commands_at(line: &str, depth: usize) -> Option<Vec<Simple>> {
                         } else {
                             heredocs.remove(0)
                         };
+                        // Whether the delimiter was quoted, which keeps the
+                        // body literal, is not kept; a substitution in it is
+                        // taken to run.
+                        if substitutes(&body) {
+                            current.runs_hidden = true;
+                        }
                         current.stdin = Stdin::Text(body);
                     }
                     "<<<" => current.stdin = Stdin::Text(format!("{target}\n")),
                     "<" => current.stdin = Stdin::File(target),
+                    ">" | ">>" | ">|" | "<>" | ">&" if target != "/dev/null" => {
+                        current.writes = true
+                    }
                     _ => {}
                 }
             }
@@ -123,6 +181,10 @@ fn commands_at(line: &str, depth: usize) -> Option<Vec<Simple>> {
         }
     }
     finish(&mut current, &mut simples);
+    if let Some(last) = simples.last_mut() {
+        last.writes |= bare.0;
+        last.runs_hidden |= bare.1;
+    }
     if simples
         .iter()
         .any(|simple| RESERVED.contains(&simple.argv[0].as_str()))
@@ -135,7 +197,23 @@ fn commands_at(line: &str, depth: usize) -> Option<Vec<Simple>> {
     let mut unwrapped = Vec::with_capacity(simples.len());
     for simple in simples {
         match script(&simple.argv) {
-            Some(script) => unwrapped.extend(commands_at(script, depth + 1)?),
+            Some(script) => {
+                let mut inner = commands_at(script, depth + 1)?;
+                // What the wrapper's own redirections, pipe and guard did
+                // applies to its script: `bash -c 'cat a' > b` writes `b`,
+                // and nothing after `make || bash -c '…'` surely ran.
+                for command in &mut inner {
+                    command.writes |= simple.writes;
+                    command.guarded |= simple.guarded;
+                    command.runs_hidden |= simple.runs_hidden;
+                }
+                if let Some(first) = inner.first_mut()
+                    && first.stdin == Stdin::Unknown
+                {
+                    first.stdin = simple.stdin.clone();
+                }
+                unwrapped.extend(inner);
+            }
             None => unwrapped.push(simple),
         }
     }
@@ -688,6 +766,65 @@ mod tests {
                 "hi".into()
             ]]
         );
+    }
+
+    #[test]
+    fn a_wrapper_lends_its_script_its_redirections_pipe_and_guard() {
+        let written = commands("bash -lc 'cat a.rs; head b.rs' > out.txt").unwrap();
+        assert!(written.iter().all(|simple| simple.writes));
+        let quiet = commands("bash -lc 'cat a.rs' 2>/dev/null").unwrap();
+        assert!(!quiet[0].writes);
+        let guarded = commands("make || sh -c 'cat log; tail err'").unwrap();
+        assert_eq!(
+            guarded
+                .iter()
+                .map(|simple| simple.guarded)
+                .collect::<Vec<_>>(),
+            [false, true, true]
+        );
+        let piped = commands("rg foo | bash -c 'cat; wc -l'").unwrap();
+        assert_eq!(piped[1].stdin, Stdin::Pipe);
+        assert_eq!(piped[2].stdin, Stdin::Unknown);
+        let fed = commands("bash -c 'cagents send x -' <<< hello").unwrap();
+        assert_eq!(fed[0].stdin, Stdin::Text("hello\n".into()));
+    }
+
+    /// A redirection with no command still creates or empties its file,
+    /// and an assignment alone still runs what it substitutes.
+    #[test]
+    fn a_bare_redirection_or_assignment_is_told_beside_it() {
+        let first = commands("> out.txt; cat a.rs").unwrap();
+        assert_eq!(first.len(), 1);
+        assert!(first[0].writes);
+        assert!(commands("cat a.rs; >> log").unwrap()[0].writes);
+        assert!(!commands("cat a.rs; < /dev/null").unwrap()[0].writes);
+        let assigned = commands("SHA=$(git rev-parse HEAD); cagents send x \"$SHA\"").unwrap();
+        assert_eq!(assigned[0].argv, ["cagents", "send", "x", "$SHA"]);
+        assert!(assigned[0].runs_hidden);
+        assert!(
+            commands("X=1; cat a.rs")
+                .unwrap()
+                .iter()
+                .all(|simple| !simple.runs_hidden)
+        );
+    }
+
+    /// A substitution outside the command's words still runs.
+    #[test]
+    fn what_runs_outside_the_words_is_noted() {
+        for line in [
+            "X=$(touch f) cat a.rs",
+            "cat a.rs < <(make)",
+            "cat a.rs <<< \"$(rm x)\"",
+            "cat <<EOF\n$(rm x)\nEOF",
+            "LESSOPEN='|lesspipe %s' less a.rs",
+            "bash -c 'cat a.rs' < <(make)",
+        ] {
+            let commands = commands(line).expect("lexes");
+            assert!(commands.iter().any(|simple| simple.runs_hidden), "{line:?}");
+        }
+        let plain = commands("LC_ALL=C grep -n x a.rs < a.rs").unwrap();
+        assert!(!plain[0].runs_hidden);
     }
 
     #[test]

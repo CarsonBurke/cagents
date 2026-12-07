@@ -123,11 +123,14 @@ impl Cagents {
         let basis_resolved = matches!(action, RepositoryAction::DiffBasisResolved { .. });
         let save_finished = matches!(
             action,
-            RepositoryAction::SaveFinished { .. } | RepositoryAction::RetainedSaveFinished { .. }
+            RepositoryAction::SaveFinished { .. }
+                | RepositoryAction::DeviceSaveFinished { .. }
+                | RepositoryAction::RetainedSaveFinished { .. }
         );
         let saved = matches!(
             &action,
             RepositoryAction::SaveFinished { result: Ok(_), .. }
+                | RepositoryAction::DeviceSaveFinished { result: Ok(_), .. }
                 | RepositoryAction::RetainedSaveFinished { result: Ok(_), .. }
         );
         // A parked source-control navigation is answered by the very
@@ -220,6 +223,7 @@ impl Cagents {
             self.persist();
         }
         if let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) {
+            let settled = !runtime.is_dirty() && !runtime.is_saving();
             let navigation = runtime.navigation();
             let stored = self.durable.repository_navigation.get(&card);
             if stored != navigation.as_ref() {
@@ -231,6 +235,9 @@ impl Cagents {
                 }
                 // No view reads where an editor is.
                 tasks.push(self.save_snapshot_soon());
+            }
+            if settled {
+                self.clear_retained_editor_change(card);
             }
         }
         // A queued refresh discards this result and advances the list

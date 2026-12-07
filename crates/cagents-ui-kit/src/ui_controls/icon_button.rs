@@ -10,7 +10,7 @@ use cosmic::{
 
 use crate::{
     design::{self, Tone, space},
-    interaction::{TipBody, tooltip},
+    interaction::{TipBody, disabled_tooltip, tooltip},
 };
 
 /// How large an icon target is.
@@ -126,6 +126,8 @@ impl<'a, Message> IconButton<'a, Message> {
     /// Keeps the control a Tab stop while it has no press message, for one
     /// disabled for a moment, such as while its action runs: the keyboard
     /// can land on it, read why from its tooltip, and stay until it is back.
+    /// While disabled, its tooltip opens to the pointer and to focus, so its
+    /// label should say why it is disabled then.
     pub fn focus_stop(mut self) -> Self {
         self.focus_stop = true;
         self
@@ -269,8 +271,11 @@ impl<'a, Message: Clone + 'a> From<IconButton<'a, Message>> for Element<'a, Mess
         // The style answers the pointer by itself. A hover overlay around it
         // would lay a second tint on that one, and a hovered peer would read
         // as more chosen than the selected control.
+        // A reason given for a disabled control is what its tooltip says
+        // then; one kept a Tab stop says why through its label.
         match disabled_reason {
-            Some(reason) => crate::interaction::disabled_tooltip(button, reason),
+            Some(reason) => disabled_tooltip(button, reason),
+            None if focus_stop && !enabled => disabled_tooltip(button, label),
             None => tooltip(button, label),
         }
     }

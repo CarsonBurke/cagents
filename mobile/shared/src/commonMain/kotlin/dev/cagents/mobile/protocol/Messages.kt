@@ -336,7 +336,12 @@ enum class FastModeState(override val wire: String) : WireEnum {
 }
 
 @Serializable
-data class QueuedMessage(val id: String, val text: String = "")
+data class QueuedMessage(
+    val id: String,
+    val text: String = "",
+    /** Already sent into the running turn, for the agent to read at its next step: it can't be removed. */
+    @SerialName("with_agent") val withAgent: Boolean = false,
+)
 
 @Serializable
 data class PlanStep(val text: String = "", val status: PlanStatus = PlanStatus.Unknown)

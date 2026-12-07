@@ -14316,9 +14316,11 @@ fn the_files_view_draws_no_push() {
 }
 
 /// A branch that cannot be pushed for a reason the panel would not
-/// otherwise show says why, in place of a control that can't be pressed.
+/// otherwise show says why on its push control, which is drawn disabled in
+/// the Git views' header; no paragraph above the rows answers a question
+/// about pushing nobody asked.
 #[test]
-fn an_unpushable_branch_says_why() {
+fn an_unpushable_branch_says_why_on_its_push_control() {
     let mut source = source_control();
     assert_eq!(source.unpushable_reason(), None);
     source.branch = None;
@@ -14328,11 +14330,11 @@ fn an_unpushable_branch_says_why() {
             .is_some_and(|reason| reason.contains("name"))
     );
     source.head_oid = None;
-    assert!(
-        source
-            .unpushable_reason()
-            .is_some_and(|reason| reason.starts_with("HEAD"))
+    assert_eq!(
+        source.unpushable_reason(),
+        Some("Couldn’t tell which branch is checked out.")
     );
+    assert!(upload_control(&source, false, false).is_some());
     source.detached = true;
     assert_eq!(source.unpushable_reason(), None);
     assert!(upload_control(&source, false, false).is_none());
@@ -14345,21 +14347,122 @@ fn an_unpushable_branch_says_why() {
             .unpushable_reason()
             .is_some_and(|reason| reason.contains("upstream"))
     );
-    assert!(upload_control(&unnamed, false, false).is_none());
 
-    // With no remote there is nowhere to publish, and nothing to explain.
+    // Drawn: a disabled control whose description is the reason, and no
+    // standing text in either view.
+    let renderer = headless_renderer();
+    let reason = unnamed.unpushable_reason().unwrap();
+    let model = panel_model().with_source_control(Some(unnamed.clone()));
+    let state = panel_state(&model);
+    let described = accessible_descriptions(&renderer, git_panel(&model, &state, 380.0, false));
+    assert!(
+        described
+            .iter()
+            .any(|(name, description)| name == "Can’t push" && description.contains(reason)),
+        "{described:?}"
+    );
+    assert!(
+        !frame_enter_presses_at_width(&renderer, git_panel(&model, &state, 380.0, false), 380.0)
+            .iter()
+            .any(|action| matches!(action, SidebarAction::Push { .. })),
+    );
+    for panel in [WorktreePanel::Files, WorktreePanel::Changes] {
+        let names = accessible_names(
+            &renderer,
+            worktree_sidebar(&model, &state, 380.0, false, panel, true),
+        );
+        assert!(!names.iter().any(|name| name.contains(reason)), "{names:?}");
+    }
+    let files = accessible_names(
+        &renderer,
+        worktree_sidebar(&model, &state, 380.0, false, WorktreePanel::Files, true),
+    );
+    assert!(!files.iter().any(|name| name == "Can’t push"), "{files:?}");
+
+    // With no remote there is nowhere to publish, and nothing to explain,
+    // whether or not Git could name the branch.
     let mut local = source_control();
     local.upstream = None;
     local.tracking = TrackingState::NoUpstream;
     local.remotes.clear();
     assert!(upload_control(&local, false, false).is_none());
     assert_eq!(local.unpushable_reason(), None);
+    local.branch = None;
+    assert_eq!(local.unpushable_reason(), None);
+    local.head_oid = None;
+    assert_eq!(local.unpushable_reason(), None);
+    assert!(upload_control(&local, false, false).is_none());
+}
+
+/// A new repository with no commits yet is a legitimate state, not a
+/// failure: it has no push to explain, is not called detached, and its
+/// panel says nothing about `HEAD`.
+#[test]
+fn an_unborn_branch_reads_as_a_new_repository() {
+    // `git init`, then optionally `git remote add`: no ref exists yet, so
+    // there is no branch ref, remote ref or remote head to read.
+    for (branch, remote) in [
+        (Some("main".to_owned()), false),
+        (Some("main".to_owned()), true),
+        (None, false),
+        (None, true),
+    ] {
+        let mut fresh = snapshot();
+        fresh.status.head = HeadState::Unborn {
+            branch: branch.clone(),
+        };
+        fresh.status.tracking = TrackingState::NoUpstream;
+        fresh.local_refs.clear();
+        fresh.remote_refs.clear();
+        fresh.remote_heads.clear();
+        if !remote {
+            fresh.remotes.clear();
+        }
+        let source = SourceControlModel::ready(main_key(), &fresh);
+        assert!(source.unborn && !source.is_folder());
+        assert_eq!(source.unpushable_reason(), None);
+        assert!(upload_control(&source, false, false).is_none());
+        let unbound = SidebarState::default();
+        let title = source_control_header_parts(
+            &unbound,
+            &source,
+            None,
+            false,
+            PanelView::Git(ChangesTab::Changes),
+            false,
+        )
+        .title;
+        assert_eq!(title, branch.as_deref().unwrap_or("main"));
+        assert!(!title.contains("detached"));
+
+        let renderer = headless_renderer();
+        let model = panel_model().with_source_control(Some(source.clone()));
+        let state = panel_state(&model);
+        for panel in [WorktreePanel::Files, WorktreePanel::Changes] {
+            let names = accessible_names(
+                &renderer,
+                worktree_sidebar(&model, &state, 380.0, false, panel, true),
+            );
+            assert!(
+                !names.iter().any(|name| name.contains("HEAD")
+                    || name.contains("branch is checked out")
+                    || name == "Can’t push"),
+                "{names:?}"
+            );
+        }
+    }
+    // A `HEAD` that could not be read is not called detached either.
+    let mut unknown = snapshot();
+    unknown.status.head = HeadState::Unknown;
+    let source = SourceControlModel::ready(main_key(), &unknown);
+    assert!(!source.chrome.subheading.contains("detached"));
 }
 
 /// A folder project's listing has no checkout behind it, so it has no
-/// branch whose `HEAD` could have failed to read.
+/// branch whose `HEAD` could have failed to read, and its header shows a
+/// folder by its own name and path, from its first frame to a failed read.
 #[test]
-fn a_folder_listing_has_no_branch_to_explain() {
+fn a_folder_has_no_git_chrome() {
     let folder = SourceControlModel::directory_listing(
         source_control().key,
         Arc::new(FolderListing {
@@ -14370,8 +14473,67 @@ fn a_folder_listing_has_no_branch_to_explain() {
             ..FolderListing::default()
         }),
     );
+    assert!(folder.is_folder());
     assert_eq!(folder.unpushable_reason(), None);
     assert!(upload_control(&folder, false, false).is_none());
+
+    // A worktree row an application keeps for the folder says nothing
+    // true of it; the folder's header takes its own name and path instead.
+    let row = panel_worktree(&main_key(), "feature");
+    let state = SidebarState::default();
+    let header = |source: &SourceControlModel| {
+        let parts =
+            source_control_header_parts(&state, source, Some(&row), false, PanelView::Files, false);
+        (
+            parts.title.to_owned(),
+            parts.tooltip.to_owned(),
+            parts.activity,
+        )
+    };
+    let path = main_key().canonical_path.display().to_string();
+    let (title, tooltip, _) = header(&folder);
+    assert_eq!(title, "main");
+    assert_eq!(tooltip, path);
+    assert!(!tooltip.contains("Branch"));
+    // The same row heads a Git worktree's panel.
+    assert_eq!(header(&source_control()).0, "feature");
+
+    let titled = folder.clone().with_folder_title("Untitled notes");
+    assert_eq!(header(&titled).0, "Untitled notes");
+    // A Git worktree keeps its branch.
+    assert_eq!(
+        source_control()
+            .with_folder_title("Untitled notes")
+            .chrome
+            .subheading
+            .as_ref(),
+        "main"
+    );
+
+    let loading = SourceControlModel::loading_folder(main_key());
+    assert!(loading.is_folder());
+    assert_eq!(header(&loading).2, Some("Loading folder…"));
+
+    let renderer = headless_renderer();
+    let failed = SourceControlModel::failed_folder(main_key(), "Permission denied");
+    let model = panel_model().with_source_control(Some(failed));
+    let state = panel_state(&model);
+    let names = accessible_names(
+        &renderer,
+        worktree_sidebar(&model, &state, 380.0, false, WorktreePanel::Files, false),
+    );
+    assert!(
+        names
+            .iter()
+            .any(|name| name.starts_with("Couldn’t read this folder.")),
+        "{names:?}"
+    );
+    assert!(
+        !names
+            .iter()
+            .any(|name| name.starts_with("Couldn’t read this worktree")),
+        "{names:?}"
+    );
 }
 
 /// A folder project's filter is answered by reading the folder again, so
