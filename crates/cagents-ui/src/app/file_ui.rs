@@ -38,7 +38,7 @@ fn file_in_home(relative: &str, home: Option<&Path>, remote: bool) -> Result<Doc
 
 /// A device file being copied here to open in this computer's app.
 pub(super) struct DeviceFileOpen {
-    path: PathBuf,
+    pub(super) path: PathBuf,
     name: String,
     device: String,
     /// How far its notice last said the copy had come, in tenths.
@@ -212,6 +212,13 @@ impl Cagents {
         if self.workspace_inputs_blocked() {
             return Task::none();
         }
+        self.copy_device_file_to_system(path)
+    }
+
+    /// [`Self::open_device_file_in_system`] for a control in the dialog that
+    /// covers the workspace, such as the device dialog's Files, which the
+    /// workspace's input guard would refuse.
+    pub(super) fn copy_device_file_to_system(&mut self, path: PathBuf) -> Task<Message> {
         if let Some((id, open)) = self
             .device_file_opens
             .iter()

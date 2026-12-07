@@ -265,6 +265,8 @@ pub enum Action {
     BackToFile,
     Panel(Panel),
     DiscardChanges,
+    /// Opens the open file's saved copy with this computer's app.
+    OpenInSystemApp,
     Path(String),
     Browse,
     Visit(PathBuf),
@@ -2216,6 +2218,27 @@ impl Cagents {
                 self.device_ui.notice = Some("Unsaved changes discarded".into());
                 return Task::none();
             }
+            Action::OpenInSystemApp => {
+                let Some(file) = &self.device_ui.file else {
+                    return Task::none();
+                };
+                let path = self.device_ui.directory.join(file);
+                let device =
+                    crate::device::selected().map_or("the device", |device| device.name.as_str());
+                self.device_ui.notice = Some(if self.device_ui.dirty() {
+                    format!(
+                        "The copy is what's saved on {device}, without your unsaved edits here; \
+                         save first to include them. It's read-only: edits in this computer's \
+                         app don't go back to {device}."
+                    )
+                } else {
+                    format!(
+                        "The copy is read-only: edits in this computer's app don't go back to \
+                         {device}. To save on {device}, edit here in Files."
+                    )
+                });
+                return self.copy_device_file_to_system(path);
+            }
             Action::Close => {
                 let was_open = self.device_ui.open;
                 self.device_ui.choosing = false;
@@ -3728,6 +3751,16 @@ impl Cagents {
                 Action::DiscardChanges,
             ),
             file_action(Icon::Save, "Save on device", Action::Save),
+            {
+                let control =
+                    crate::ui_controls::icon_button(Icon::PopOut, "Open in this computer's app")
+                        .on_press_maybe((!state.busy).then(|| action(Action::OpenInSystemApp)));
+                if state.busy {
+                    crate::interaction::disabled_tooltip(control, "Waiting for the device")
+                } else {
+                    control.into()
+                }
+            },
         ]));
         let content: Element<'_, Message> = match &state.preview {
             Some(preview) => {
@@ -7307,6 +7340,62 @@ mod tests {
             assert_eq!(app.device_ui.content.text(), "unsaved draft!");
             assert!(!app.device_ui.dirty());
         }
+    }
+
+    /// Files opens the open file in this computer's app from the device's
+    /// path while its dialog covers the workspace, says the copy is
+    /// read-only, and with unsaved edits says the copy leaves them out.
+    #[test]
+    fn files_opens_the_saved_file_in_this_computers_app() {
+        let opening = |app: &Cagents| {
+            app.device_file_opens
+                .values()
+                .map(|open| open.path.clone())
+                .collect::<Vec<_>>()
+        };
+        let mut app = loaded_file();
+        drop(app.update_device(Action::OpenInSystemApp));
+        assert_eq!(opening(&app), [PathBuf::from("/remote/project/first")]);
+        assert_eq!(
+            app.status.as_ref().map(|notice| notice.message.as_str()),
+            Some("Opening first from the device…")
+        );
+        assert_eq!(
+            app.device_ui.notice.as_deref(),
+            Some(
+                "The copy is what's saved on the device, without your unsaved edits here; \
+                 save first to include them. It's read-only: edits in this computer's app \
+                 don't go back to the device."
+            )
+        );
+        assert!(app.device_ui.open && !app.device_ui.busy);
+        assert_eq!(app.device_ui.content.text(), "unsaved draft");
+        drop(app.update_device(Action::OpenInSystemApp));
+        assert_eq!(
+            opening(&app).len(),
+            1,
+            "a copy under way isn't started twice"
+        );
+
+        let mut app = loaded_file();
+        drop(app.update_device(Action::DiscardChanges));
+        drop(app.update_device(Action::OpenInSystemApp));
+        assert_eq!(opening(&app), [PathBuf::from("/remote/project/first")]);
+        assert_eq!(
+            app.device_ui.notice.as_deref(),
+            Some(
+                "The copy is read-only: edits in this computer's app don't go back to \
+                 the device. To save on the device, edit here in Files."
+            )
+        );
+
+        let mut app = loaded_file();
+        app.device_ui.busy = true;
+        drop(app.update_device(Action::OpenInSystemApp));
+        assert!(
+            opening(&app).is_empty(),
+            "nothing opens while the dialog is busy"
+        );
     }
 
     fn fail_device_save(app: &mut Cagents, message: &str, outcome_unknown: bool) {
