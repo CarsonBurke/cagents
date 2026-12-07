@@ -44,6 +44,7 @@ pub use resets::{ResetKind, ResetScope, UsageReset};
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod probe;
 pub mod provider_install;
+pub mod reference;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod registry;
 pub mod remote;

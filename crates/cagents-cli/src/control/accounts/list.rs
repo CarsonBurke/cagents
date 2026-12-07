@@ -15,6 +15,8 @@ struct Entry<'a> {
     id: &'a cagents::account::AccountId,
     provider: &'static str,
     name: Option<&'a str>,
+    /// What names this account alone on `--account` and `account default`.
+    reference: String,
     default: bool,
     current: bool,
     archived: bool,
@@ -41,12 +43,13 @@ struct Left<'a> {
     resets_at: Option<i64>,
 }
 
-fn entry(account: &AccountInfo) -> Entry<'_> {
+fn entry<'a>(account: &'a AccountInfo, report: &'a Report, limited: Option<Provider>) -> Entry<'a> {
     let usage = account.usage.as_ref();
     Entry {
         id: &account.id,
         provider: account.provider.executable(),
         name: super::raw_name(account),
+        reference: super::reference::typeable(account, &report.accounts, limited),
         default: account.default_for_new_chats,
         current: account.selected_by_caller,
         archived: account.archived,
@@ -66,8 +69,14 @@ fn entry(account: &AccountInfo) -> Entry<'_> {
     }
 }
 
-pub(super) fn output(report: &Report) -> CommandOutput {
-    let accounts = report.accounts.iter().map(entry).collect::<Vec<_>>();
+/// The listing of `report`, read for `limited` to one provider where it
+/// was, with each account's ID beside its name when `ids` asks.
+pub(super) fn output(report: &Report, limited: Option<Provider>, ids: bool) -> CommandOutput {
+    let accounts = report
+        .accounts
+        .iter()
+        .map(|account| entry(account, report, limited))
+        .collect::<Vec<_>>();
     let yes_no = |value| {
         if value {
             "yes".to_owned()
@@ -89,19 +98,17 @@ pub(super) fn output(report: &Report) -> CommandOutput {
                 left.push_str(" (stale)");
             }
             [
-                account.id.to_string(),
                 account.provider.into(),
                 format!(
                     "{}{}",
-                    super::display_name(info)
-                        .as_deref()
-                        .unwrap_or("identity unknown"),
+                    super::reference::called(info, &report.accounts),
                     if account.identity_conflict {
                         " (identity conflict)"
                     } else {
                         ""
                     }
                 ),
+                account.id.to_string(),
                 yes_no(account.default),
                 yes_no(account.current),
                 yes_no(account.archived),
@@ -120,13 +127,27 @@ pub(super) fn output(report: &Report) -> CommandOutput {
     let archived = accounts.iter().any(|account| account.archived);
     let mut human = super::super::format::table_of(
         [
-            "ACCOUNT", "PROVIDER", "NAME", "DEFAULT", "CURRENT", "ARCHIVED", "PLAN", "LEFT",
-            "RESETS",
+            "PROVIDER", "ACCOUNT", "ID", "DEFAULT", "CURRENT", "ARCHIVED", "PLAN", "LEFT", "RESETS",
         ],
         rows,
-        [true, true, true, true, true, archived, true, true, true],
+        [true, true, ids, true, true, archived, true, true, true],
         "No accounts",
     );
+    if let Some(example) = accounts
+        .iter()
+        .map(|account| account.reference.as_str())
+        .find(|reference| {
+            matches!(
+                reference.parse::<cagents::account::reference::AccountRef>(),
+                Ok(cagents::account::reference::AccountRef::Name { .. })
+            )
+        })
+    {
+        human.push_str(&format!(
+            "\n\nhint: --account and `account default` take an account by the email or label shown, or the part of an email before @, such as --account {}",
+            super::super::format::shell_word(example)
+        ));
+    }
     if !report.diagnostics.is_empty() {
         human.push_str("\n\nAccount metadata notes:\n");
         human.push_str(
@@ -237,7 +258,7 @@ mod tests {
         let settled = server.join();
         settled.unwrap();
         let report = result.unwrap();
-        assert_eq!(output(&report).data["sampled_at"], 456);
+        assert_eq!(output(&report, None, false).data["sampled_at"], 456);
     }
 
     #[test]
@@ -253,7 +274,7 @@ mod tests {
         .unwrap();
         assert!(parsed.global.json);
         let TopCommand::Account {
-            command: AccountCommand::List { provider },
+            command: AccountCommand::List { provider, .. },
         } = parsed.command
         else {
             panic!("account list")
@@ -280,7 +301,7 @@ mod tests {
             accounts: vec![],
             diagnostics: vec!["Retained account metadata is unavailable".into()],
         };
-        let output = output(&report);
+        let output = output(&report, None, false);
         assert!(
             output
                 .human
@@ -313,25 +334,43 @@ mod tests {
             stale: true,
             detail: Some("plan detail is not an account listing field".into()),
         };
-        let output = output(&Report {
-            sampled_at: 123,
-            caller: None,
-            accounts: vec![account],
-            diagnostics: vec![],
-        });
+        let output = output(
+            &Report {
+                sampled_at: 123,
+                caller: None,
+                accounts: vec![account],
+                diagnostics: vec![],
+            },
+            None,
+            false,
+        );
         assert_eq!(
             output.data["accounts"][0],
             json!({
                 "id": "claude/system", "provider": "claude", "name": "My account",
+                "reference": "My account",
                 "default": true, "current": true, "archived": true, "identity_conflict": true,
                 "plan": null, "rate_limit_tier": null, "status": null, "left": null,
                 "observed_at": null, "stale": false,
             })
         );
-        assert!(output.human.starts_with("ACCOUNT"));
+        assert!(output.human.starts_with("PROVIDER"));
         // An archived row keeps the column that says so.
         assert!(output.human.lines().next().unwrap().contains("ARCHIVED"));
-        assert!(output.human.contains("My account (identity conflict)"));
+        assert!(
+            output
+                .human
+                .contains("  My account (system login) (identity conflict)  ")
+        );
+        assert!(
+            !output.human.contains("claude/system"),
+            "no ID without --ids"
+        );
+        assert!(
+            output.human.contains("--account 'My account'"),
+            "{}",
+            output.human
+        );
         assert!(!output.human.contains("plan detail"));
         assert!(output.data.get("caller").is_none());
         assert!(output.data["accounts"][0].get("usage").is_none());
@@ -450,7 +489,7 @@ mod tests {
             accounts: vec![max, ultra, signed_out, never_read, codex, reset],
             diagnostics: vec![],
         };
-        let output = output(&report);
+        let output = output(&report, None, false);
         let accounts = &output.data["accounts"];
         assert_eq!(accounts[0]["plan"], "Max 20x");
         assert_eq!(accounts[0]["rate_limit_tier"], "default_claude_max_20x");
@@ -482,7 +521,7 @@ mod tests {
         assert_eq!(
             rows[0].split_whitespace().collect::<Vec<_>>(),
             [
-                "ACCOUNT", "PROVIDER", "NAME", "DEFAULT", "CURRENT", "PLAN", "LEFT", "RESETS"
+                "PROVIDER", "ACCOUNT", "DEFAULT", "CURRENT", "PLAN", "LEFT", "RESETS"
             ],
             "no row is archived, so that column is left out: {}",
             output.human
@@ -495,19 +534,39 @@ mod tests {
                 .collect()
         };
         assert_eq!(
-            cells(rows[1])[5..],
-            ["Max 20x", "50% of Weekly", "in 2 days"],
+            cells(rows[1]),
+            [
+                "claude",
+                "system login",
+                "no",
+                "no",
+                "Max 20x",
+                "50% of Weekly",
+                "in 2 days"
+            ],
             "{}",
             output.human
         );
-        assert_eq!(cells(rows[2])[5..], ["Ultra", "0% of Weekly", "in 1 day"]);
-        assert_eq!(cells(rows[3])[5..], ["unknown", "needs sign-in", "-"]);
-        assert_eq!(cells(rows[4])[5..], ["unknown", "allowance unknown", "-"]);
+        // An account nothing names is called by its ID, which is then all
+        // that names it.
         assert_eq!(
-            cells(rows[5])[1..],
+            cells(rows[2])[1..],
+            [
+                "claude/a84362d7-c93d-4130-af49-34e6fd23b531",
+                "no",
+                "no",
+                "Ultra",
+                "0% of Weekly",
+                "in 1 day"
+            ]
+        );
+        assert_eq!(cells(rows[3])[4..], ["unknown", "needs sign-in", "-"]);
+        assert_eq!(cells(rows[4])[4..], ["unknown", "allowance unknown", "-"]);
+        assert_eq!(
+            cells(rows[5]),
             [
                 "codex",
-                "identity unknown",
+                "system login",
                 "no",
                 "no",
                 "Pro Lite",
@@ -516,13 +575,13 @@ mod tests {
             ]
         );
 
-        assert_eq!(cells(rows[6])[5..], ["Pro", "reset since last read", "-"]);
+        assert_eq!(cells(rows[6])[4..], ["Pro", "reset since last read", "-"]);
         assert_eq!(accounts[5]["left"], Value::Null);
 
         // `account info` names the same plans, in its text and its JSON.
-        let info = super::super::human(&report);
+        let info = super::super::human(&report, false, None, None, None);
         assert!(
-            info.contains("\nclaude/system  identity unknown\n  Plan: Max 20x (reported tier default_claude_max_20x)\n  Usage: ok, as of 1 min ago (from a usage probe)\n  Session: 75% left; resets in 3 hr ("),
+            info.contains("\nclaude  system login\n  Plan: Max 20x (reported tier default_claude_max_20x)\n  Usage: ok, as of 1 min ago (from a usage probe)\n  Session: 75% left; resets in 3 hr ("),
             "{info}"
         );
         assert!(
@@ -536,7 +595,7 @@ mod tests {
             ),
             "{info}"
         );
-        assert!(info.contains("claude/c1d2e3f4-0d3c-4b5e-9d6f-2f0c3f0e9a11  identity unknown\n  Plan: unknown\n  Usage: unknown (no cached reading)"), "{info}");
+        assert!(info.contains("\nclaude  claude/c1d2e3f4-0d3c-4b5e-9d6f-2f0c3f0e9a11\n  Plan: unknown\n  Usage: unknown (no cached reading)"), "{info}");
         // Times read relative to now, never as Unix timestamps.
         for text in [&info, &output.human] {
             let longest_number = text
