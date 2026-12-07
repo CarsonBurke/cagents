@@ -96,9 +96,9 @@ fn dispatch(
             let request = ClientRequest::ReadWorkspaceMetadata {
                 query: metadata::Query::Sequence,
             };
-            let (reply, _, _) = process_wire_request(host, client_id, request, Some(stream))
+            let (response, _, _) = process_wire_request(host, client_id, request, Some(stream))
                 .map_err(WireFailure::reply)?;
-            match reply {
+            match response {
                 crate::terminal_ipc::PreparedResponse::Decoded(
                     ServerResponse::WorkspaceMetadata(metadata::Reply::Sequence {
                         identity,
