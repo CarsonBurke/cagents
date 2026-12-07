@@ -482,6 +482,9 @@ fn large_window_output() -> String {
     )
 }
 fn assert_window_accounting(adapter: &Codex, source: &str) {
+    assert_window_accounting_from(adapter, source, "first🦀\n");
+}
+fn assert_window_accounting_from(adapter: &Codex, source: &str, first: &str) {
     let key = item_key("window-turn", "window-cmd");
     let item = adapter.active_items.get(&key).unwrap();
     let ItemContent::Command { output, .. } = &item.content else {
@@ -491,7 +494,7 @@ fn assert_window_accounting(adapter: &Codex, source: &str) {
     assert!(window.omitted > 0);
     let marker = format!("\n[... {} bytes omitted ...]\n", window.omitted);
     assert!(output.contains(&marker));
-    assert!(output.starts_with("first🦀\n"));
+    assert!(output.starts_with(first));
     assert!(source.ends_with(output.rsplit_once(&marker).unwrap().1));
     assert_eq!(source.len(), output.len() - marker.len() + window.omitted);
     assert!(item.content.byte_len() <= MAX_ITEM_BYTES);
@@ -548,7 +551,7 @@ fn small_marker_budgets_still_retain_the_latest_complete_utf8_tail() {
     for limit in 64..=96 {
         let mut output = String::new();
         let mut window = OutputWindow::default();
-        append_display_output(&mut output, &source, limit, &mut window);
+        clip_display_output(&mut output, &source, limit, &mut window);
         assert!(output.len() <= limit);
         assert!(
             output.ends_with("LAST🦀\n"),
@@ -649,6 +652,56 @@ fn rolling_output_preserves_first_last_lines_and_exact_omission_bytes() {
     let marker = format!("\n[... {} bytes omitted ...]\n", window.omitted);
     assert!(output.contains(&marker));
     assert_eq!(source.len(), output.len() - marker.len() + window.omitted);
+}
+
+/// Clipping rewrites the whole window, and the store rewrites every chunk of
+/// it, so a command that keeps writing past the limit must not republish the
+/// whole item on every delta.
+#[test]
+fn output_past_the_window_mostly_appends_instead_of_republishing_the_item() {
+    let mut adapter = adapter();
+    adapter.observe_scalar_busy(true);
+    adapter.receive(output_window_started("")).unwrap();
+    let line = "a test runner reports another passing case 🦀\n";
+    let delta = line.repeat(4096 / line.len());
+    let deltas = (2 << 20) / delta.len();
+    let mut source = String::new();
+    // What a store holding these events has, applied as the store applies them.
+    let mut stored = String::new();
+    let (mut appends, mut rewrites, mut published) = (0, 0, 0);
+    for _ in 0..deltas {
+        source.push_str(&delta);
+        for event in adapter.receive(output_window_delta(&delta)).unwrap().events {
+            match event {
+                Event::OutputDelta { offset, delta, .. } => {
+                    assert_eq!(offset, stored.len());
+                    stored.push_str(&delta);
+                    appends += 1;
+                    published += delta.len();
+                }
+                Event::Item(item) => {
+                    let ItemContent::Command { output, .. } = &item.content else {
+                        panic!("command output");
+                    };
+                    stored.clone_from(output);
+                    rewrites += 1;
+                    published += item.content.byte_len();
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(appends + rewrites, deltas);
+    let key = item_key("window-turn", "window-cmd");
+    assert!(
+        matches!(&adapter.active_items[&key].content, ItemContent::Command { output, .. } if *output == stored)
+    );
+    assert_window_accounting_from(&adapter, &source, line);
+    // Before headroom every delta past the first clip republished the item:
+    // about 380 rewrites and 190 MiB here. A clip now frees a quarter of the
+    // tail, so one rewrite covers about 24 deltas.
+    assert!(rewrites <= 20, "{rewrites} rewrites");
+    assert!(published < 16 << 20, "{published} bytes published");
 }
 
 #[test]

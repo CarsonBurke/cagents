@@ -81,14 +81,56 @@ struct OutputWindow {
     head: usize,
 }
 
+/// What a delta did to the displayed output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputChange {
+    Unchanged,
+    /// The delta was appended in place, so the prefix is unchanged.
+    Appended,
+    /// The output was clipped, so it must be republished whole.
+    Rewritten,
+}
+
+/// The share of the tail budget a streamed window leaves free when it clips.
+///
+/// Clipping rewrites the whole window, and the store rewrites every cached
+/// chunk of it. With no headroom, each delta after the first clip triggers
+/// another clip, so a command that keeps writing past the limit pays for the
+/// whole window on every delta. Leaving a quarter of the tail free means a
+/// clip happens once per quarter of the tail, and the deltas in between are
+/// appended in place.
+const OUTPUT_TAIL_HEADROOM: usize = 4;
+
+/// Appends a streamed delta, leaving headroom whenever it has to clip.
 fn append_display_output(
     output: &mut String,
     delta: &str,
     limit: usize,
     window: &mut OutputWindow,
-) -> bool {
+) -> OutputChange {
+    window_display_output(output, delta, limit, window, OUTPUT_TAIL_HEADROOM)
+}
+
+/// Clips complete output, keeping as much of its tail as fits.
+fn clip_display_output(output: &mut String, full: &str, limit: usize, window: &mut OutputWindow) {
+    window_display_output(output, full, limit, window, 0);
+}
+
+fn window_display_output(
+    output: &mut String,
+    delta: &str,
+    limit: usize,
+    window: &mut OutputWindow,
+    headroom: usize,
+) -> OutputChange {
     if delta.is_empty() {
-        return false;
+        return OutputChange::Unchanged;
+    }
+    // Text after the marker is the tail, so a delta that fits extends it
+    // without changing the head, the marker or how much was omitted.
+    if output.len().saturating_add(delta.len()) <= limit {
+        output.push_str(delta);
+        return OutputChange::Appended;
     }
     if limit < OUTPUT_MARKER_BYTES + 4 {
         // Large command identity fields can leave very little output budget.
@@ -103,11 +145,7 @@ fn append_display_output(
         }
         window.omitted = 0;
         window.head = 0;
-        return true;
-    }
-    if window.omitted == 0 && output.len().saturating_add(delta.len()) <= limit {
-        output.push_str(delta);
-        return true;
+        return OutputChange::Rewritten;
     }
     // Reserve enough space for the largest usize count and marker punctuation.
     let budget = limit.saturating_sub(OUTPUT_MARKER_BYTES);
@@ -126,6 +164,7 @@ fn append_display_output(
         (output[..window.head].to_owned(), tail)
     };
     let tail_budget = budget.saturating_sub(head.len());
+    let tail_budget = tail_budget - tail_budget.checked_div(headroom).unwrap_or(0);
     let mut start = tail.ceil_char_boundary(tail.len().saturating_sub(tail_budget));
     // A rolling tail begins on a complete line where possible. For long
     // single-line output preserve a UTF-8-safe suffix instead.
@@ -145,7 +184,7 @@ fn append_display_output(
     } else {
         output.truncate(output.floor_char_boundary(limit));
     }
-    true
+    OutputChange::Rewritten
 }
 /// How many skills one conversation will carry into the composer's completion
 /// list. A directory tree with a pathological number of skill files must not
@@ -5418,16 +5457,14 @@ impl Codex {
                             MAX_ITEM_BYTES.saturating_sub(bytes.saturating_sub(output.len()));
                         let offset = output.len();
                         let window = self.output_windows.entry(id.clone()).or_default();
-                        let preserves_prefix =
-                            window.omitted == 0 && offset.saturating_add(delta.len()) <= limit;
-                        if append_display_output(output, delta, limit, window) {
-                            if preserves_prefix {
-                                step.events.push(Event::OutputDelta {
-                                    id,
-                                    offset,
-                                    delta: output[offset..].to_owned(),
-                                });
-                            } else {
+                        match append_display_output(output, delta, limit, window) {
+                            OutputChange::Unchanged => {}
+                            OutputChange::Appended => step.events.push(Event::OutputDelta {
+                                id,
+                                offset,
+                                delta: output[offset..].to_owned(),
+                            }),
+                            OutputChange::Rewritten => {
                                 step.events.push(Event::Item(item.clone()));
                             }
                         }
@@ -6686,7 +6723,12 @@ fn parse_item_with_windows(
             let limit = MAX_ITEM_BYTES.saturating_sub(bytes.saturating_sub(output.len()));
             // Completed items replace streamed items, so apply the same bound.
             let full = std::mem::take(output);
-            append_display_output(output, &full, limit, &mut window);
+            if done {
+                clip_display_output(output, &full, limit, &mut window);
+            } else {
+                // A running item keeps streaming, so it leaves room to append.
+                append_display_output(output, &full, limit, &mut window);
+            }
         }
         if item.content.byte_len() > limit {
             return Err("Codex item exceeds native client size bound".into());
