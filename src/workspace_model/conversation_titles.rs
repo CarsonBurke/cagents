@@ -56,7 +56,7 @@ fn candidates(prompt: &str, mut has_image: bool) -> impl Iterator<Item = (usize,
     let prompt = &prompt[..limit];
     let command = crate::chat::claude_command_parts(prompt);
     let command_title = command.and_then(|(name, arguments, _)| {
-        candidate(&format!("{name} {arguments}"), false, has_image)
+        candidate(&format!("{name} {arguments}"), false, has_image, None)
     });
     let mut fence = None;
     let mut context_depth = 0usize;
@@ -67,7 +67,7 @@ fn candidates(prompt: &str, mut has_image: bool) -> impl Iterator<Item = (usize,
             let text = without_image_placeholders(line);
             let with_image = matches!(text, Cow::Owned(_));
             let text = without_markdown_links(&text);
-            let line = text.trim();
+            let line = text.display.trim();
             let quoted = line.starts_with('>');
             let line = line.trim_start_matches(['>', ' ']);
             if line.starts_with("```") || line.starts_with("~~~") {
@@ -102,18 +102,23 @@ fn candidates(prompt: &str, mut has_image: bool) -> impl Iterator<Item = (usize,
             if !quoted && with_image {
                 has_image = true;
             }
-            candidate(line, quoted, has_image || with_image)
+            candidate(
+                line,
+                quoted,
+                has_image || with_image,
+                text.unlinked.as_deref(),
+            )
         });
     command_title.into_iter().chain(lines)
 }
 
-fn candidate(line: &str, quoted: bool, with_image: bool) -> Option<(usize, String)> {
+fn strip_task_preamble(line: &str) -> &str {
     let line = line.trim_start_matches(['#', '*', '-', ' ', '"', '“', '”']);
     let line = line
         .split_once(". ")
         .filter(|(prefix, _)| !prefix.is_empty() && prefix.chars().all(|c| c.is_ascii_digit()))
         .map_or(line, |(_, rest)| rest.trim_start_matches(['*', ' ']));
-    let line = strip_prefix(
+    strip_prefix(
         line,
         &[
             "task:",
@@ -125,7 +130,16 @@ fn candidate(line: &str, quoted: bool, with_image: bool) -> Option<(usize, Strin
             "i'd like you to ",
             "help me ",
         ],
-    );
+    )
+}
+
+fn candidate(
+    line: &str,
+    quoted: bool,
+    with_image: bool,
+    unlinked: Option<&str>,
+) -> Option<(usize, String)> {
+    let line = strip_task_preamble(line);
     if line.is_empty() || line.starts_with(['$', '@']) {
         return None;
     }
@@ -154,20 +168,34 @@ fn candidate(line: &str, quoted: bool, with_image: bool) -> Option<(usize, Strin
     }
     // A skill's prose arguments can title the work. When its argument is
     // a pull request, the command and PR together say what was requested.
+    let unlinked = unlinked.map(|text| strip_task_preamble(text.trim_start_matches(['>', ' '])));
     let mut command = None;
     let line = if let Some(invocation) = line.strip_prefix('/') {
         let (name, arguments) = invocation.split_once(char::is_whitespace)?;
-        if !name.is_empty()
-            && name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:".contains(&byte))
-        {
-            command = Some(name);
+        let from_source = unlinked.is_none_or(|source| {
+            source
+                .strip_prefix('/')
+                .and_then(|invocation| invocation.split_whitespace().next())
+                == Some(name)
+        });
+        if from_source {
+            if !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:".contains(&byte))
+            {
+                command = Some(name);
+            }
+            arguments.trim()
+        } else {
+            line
         }
-        arguments.trim()
     } else {
         line
     };
+    if command.is_none() && unlinked.is_some_and(|text| !has_task_words(text)) {
+        return None;
+    }
     let pull = leading_pull_request(line);
     let pull_title = pull
         .as_ref()
@@ -330,17 +358,27 @@ fn without_image_placeholders(text: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+struct MarkdownTitleLine<'a> {
+    display: Cow<'a, str>,
+    /// The words eligible to establish a task independently of link labels.
+    unlinked: Option<String>,
+}
+
 /// A Markdown link, such as the `[$solve-task](/home/me/.codex/skills/…)`
 /// Codex writes for a skill mention, reads as its text, as does a link in
 /// another link's text. An image reads as its alternative text. Anything
 /// that only resembles a link stays as written: a bracket with no target
 /// after it, an escaped bracket, or a link quoted in a code span.
 ///
-/// One pass over the text, whatever it holds: titles are read from prompts
-/// as they arrive, and a pasted log of brackets must cost no more than prose.
-fn without_markdown_links(text: &str) -> std::borrow::Cow<'_, str> {
+/// Find each link once so the displayed title can keep its label while
+/// task detection uses only text outside links.
+fn without_markdown_links(text: &str) -> MarkdownTitleLine<'_> {
+    let plain = || MarkdownTitleLine {
+        display: Cow::Borrowed(text),
+        unlinked: None,
+    };
     if !text.contains("](") {
-        return std::borrow::Cow::Borrowed(text);
+        return plain();
     }
     let bytes = text.as_bytes();
     let parens = matching_parens(bytes);
@@ -348,8 +386,9 @@ fn without_markdown_links(text: &str) -> std::borrow::Cow<'_, str> {
     // What is kept, and the spans of it that open links found later, which
     // are left out once every link is known.
     let mut kept = Vec::with_capacity(bytes.len());
-    let mut openers: Vec<usize> = Vec::new();
+    let mut openers = Vec::new();
     let mut cuts: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut links: Vec<std::ops::Range<usize>> = Vec::new();
     let mut index = 0;
     while index < bytes.len() {
         let next = match bytes[index] {
@@ -365,7 +404,8 @@ fn without_markdown_links(text: &str) -> std::borrow::Cow<'_, str> {
             }
             b'[' => {
                 let image = index > 0 && bytes[index - 1] == b'!' && !escaped(bytes, index - 1);
-                openers.push(kept.len() - usize::from(image));
+                let offset = usize::from(image);
+                openers.push((kept.len() - offset, index - offset));
                 index + 1
             }
             b']' => {
@@ -374,9 +414,14 @@ fn without_markdown_links(text: &str) -> std::borrow::Cow<'_, str> {
                     .flatten()
                     .filter(|&end| !text[index + 2..end].trim().is_empty());
                 match (openers.pop(), target) {
-                    (Some(opener), Some(end)) => {
+                    (Some((opener, source)), Some(end)) => {
                         let start = opener + usize::from(kept[opener] == b'!');
                         cuts.push(opener..start + 1);
+                        // A closing outer link owns the labels of links nested in it.
+                        while links.last().is_some_and(|link| link.start > source) {
+                            links.pop();
+                        }
+                        links.push(source..end + 1);
                         index = end + 1;
                         continue;
                     }
@@ -388,6 +433,9 @@ fn without_markdown_links(text: &str) -> std::borrow::Cow<'_, str> {
         kept.extend_from_slice(&bytes[index..next]);
         index = next;
     }
+    if links.is_empty() {
+        return plain();
+    }
     cuts.sort_unstable_by_key(|cut| cut.start);
     let mut out = Vec::with_capacity(kept.len());
     let mut from = 0;
@@ -396,8 +444,19 @@ fn without_markdown_links(text: &str) -> std::borrow::Cow<'_, str> {
         from = cut.end;
     }
     out.extend_from_slice(&kept[from..]);
+    let mut unlinked = String::new();
+    let mut from = 0;
+    for link in links {
+        unlinked.push_str(&text[from..link.start]);
+        unlinked.push(' ');
+        from = link.end;
+    }
+    unlinked.push_str(&text[from..]);
     // Only whole ASCII brackets and exclamation marks were cut.
-    std::borrow::Cow::Owned(String::from_utf8(out).expect("cut at ASCII"))
+    MarkdownTitleLine {
+        display: Cow::Owned(String::from_utf8(out).expect("cut at ASCII")),
+        unlinked: Some(unlinked),
+    }
 }
 
 /// Whether the byte at `index` follows an unescaped backslash.
@@ -545,6 +604,25 @@ mod tests {
     }
 
     #[test]
+    fn markdown_link_labels_cannot_supply_the_only_task_words() {
+        for prompt in [
+            "https://github.com/o/r/pull/42 [build log](https://example.org/log)",
+            "[build log](https://example.org/log) and [latest run](https://example.org/run)",
+            "Please [the [build log](https://example.org/log) here](https://example.org/)",
+            "![pipeline screenshot](https://example.org/pipeline.png)",
+        ] {
+            assert_eq!(channel_title_from_prompt(prompt), None, "{prompt}");
+        }
+        assert_eq!(
+            channel_title_from_prompt(
+                "https://github.com/o/r/pull/42 compare it with the [build log](https://example.org/log)"
+            )
+            .as_deref(),
+            Some("#42 compare it with the build log"),
+        );
+    }
+
+    #[test]
     fn a_leading_pull_request_names_a_skill_or_prose_request() {
         let pull = "https://github.com/owner/repo/pull/15504";
         assert_eq!(
@@ -668,6 +746,26 @@ Review irrelevant expanded context";
     }
 
     #[test]
+    fn only_a_slash_command_from_the_request_can_title_a_pull_request() {
+        let pull = "https://github.com/o/r/pull/42";
+        for prompt in [
+            format!("[/review](https://example.org/guide) {pull}"),
+            format!("[/review {pull}](https://example.org/guide)"),
+        ] {
+            assert_eq!(channel_title_from_prompt(&prompt), None, "{prompt}");
+        }
+        assert_eq!(
+            channel_title_from_prompt(&format!("/review {pull}")).as_deref(),
+            Some("review #42")
+        );
+        assert_eq!(
+            channel_title_from_prompt(&format!("/review {pull} [logs](https://example.org/logs)"))
+                .as_deref(),
+            Some("review #42 logs")
+        );
+    }
+
+    #[test]
     fn markdown_links_read_as_their_text() {
         assert_eq!(
             channel_title_from_prompt(
@@ -689,26 +787,32 @@ Review irrelevant expanded context";
             Some("Fix the [draft] label (again)")
         );
         assert_eq!(
-            without_markdown_links("Compare [a](b) with [c]()"),
+            without_markdown_links("Compare [a](b) with [c]()").display,
             "Compare a with [c]()"
         );
         // A link in another's text reads as text too.
         assert_eq!(
-            without_markdown_links("See [the [notes](n.md) here](i.md)"),
+            without_markdown_links("See [the [notes](n.md) here](i.md)").display,
             "See the notes here"
         );
         // Escaped brackets and quoted links stay as written.
         assert_eq!(
-            without_markdown_links(r"Keep \[a](b), `[c](d)` and ``e`[f](g)``"),
+            without_markdown_links(r"Keep \[a](b), `[c](d)` and ``e`[f](g)``").display,
             r"Keep \[a](b), `[c](d)` and ``e`[f](g)``"
         );
-        assert_eq!(without_markdown_links("`x [a](b)"), "`x a");
+        assert_eq!(without_markdown_links("`x [a](b)").display, "`x a");
         // A code span is paired as the text is read, past link targets and
         // escapes.
-        assert_eq!(without_markdown_links("[a](b`c) `d` [e](f)"), "a `d` e");
-        assert_eq!(without_markdown_links(r"\`a` [b](c)`"), r"\`a` [b](c)`");
-        assert_eq!(without_markdown_links(r"\``[a](b)`"), r"\``[a](b)`");
-        assert_eq!(without_markdown_links(r"[a](b\)c)"), "a");
+        assert_eq!(
+            without_markdown_links("[a](b`c) `d` [e](f)").display,
+            "a `d` e"
+        );
+        assert_eq!(
+            without_markdown_links(r"\`a` [b](c)`").display,
+            r"\`a` [b](c)`"
+        );
+        assert_eq!(without_markdown_links(r"\``[a](b)`").display, r"\``[a](b)`");
+        assert_eq!(without_markdown_links(r"[a](b\)c)").display, "a");
     }
 
     /// Text full of what never closes into a link stays as written.
@@ -716,7 +820,7 @@ Review irrelevant expanded context";
     fn unclosed_links_stay_as_written() {
         for unit in ["[", "[a](", "](", "(", "`", "![x]"] {
             let text = format!("{}](", unit.repeat(64));
-            assert_eq!(without_markdown_links(&text), text);
+            assert_eq!(without_markdown_links(&text).display, text);
         }
     }
 

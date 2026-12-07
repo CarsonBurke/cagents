@@ -1,0 +1,209 @@
+use super::*;
+
+pub(in crate::app) fn attach_writer(app: &mut Cagents, root: &Path) {
+    let (writer, _) = SessionRuntime::open(
+        root.join("window.sqlite3"),
+        crate::model::BootId::new("window-close-save"),
+    )
+    .unwrap();
+    writable_settings(app, root);
+    app.session = Some(writer);
+}
+
+pub(in crate::app) async fn close_save_reply(task: Task<Message>) -> Message {
+    let mut stream = iced::runtime::task::into_stream(task).expect("window save task");
+    while let Some(action) = stream.next().await {
+        if let iced::runtime::Action::Output(cosmic::Action::App(
+            message @ Message::WindowCloseSaved { .. },
+        )) = action
+        {
+            return message;
+        }
+    }
+    panic!("window save did not answer");
+}
+
+fn chat_window() -> (Cagents, window::Id, CardId, tempfile::TempDir) {
+    let mut app = context_inspector_test_app(true);
+    let window = window::Id::unique();
+    app.core.set_main_window_id(Some(window));
+    let directory = tempfile::tempdir().unwrap();
+    attach_writer(&mut app, directory.path());
+    let card = app.workspace.focused().unwrap();
+    let mut recipe = launch_recipe(directory.path().to_str().unwrap());
+    recipe.program = "claude".into();
+    app.card_state_mut(card).unwrap().kind = CardKind::Chat(crate::chat::Session {
+        id: TerminalId::new(),
+        launch: crate::chat::Launch {
+            provider: crate::agent::Provider::Claude,
+            recipe,
+            session_id: None,
+            draft_model: None,
+        },
+        native_continuity: crate::chat::NativeContinuity::ReconnectOnly,
+        proof: None,
+        owned_codex_listener: None,
+        terminal: None,
+    });
+    app.persist();
+    app.session
+        .as_ref()
+        .unwrap()
+        .flush(Duration::from_secs(5))
+        .unwrap();
+    (app, window, card, directory)
+}
+
+fn set_composer(app: &mut Cagents, card: CardId, text: &str) {
+    app.chat_ui = chat_ui::State::with_drafts(HashMap::from([(card, text.to_owned())]));
+}
+
+#[tokio::test]
+async fn refused_window_save_keeps_the_draft_and_retry_saves_before_exit() {
+    let (mut app, window, card, _directory) = chat_window();
+    let (activation, receiver) = async_channel::unbounded();
+    app.activation_rx = receiver;
+    let CardKind::Chat(chat) = &mut app.card_state_mut(card).unwrap().kind else {
+        panic!("chat card");
+    };
+    let original = std::mem::replace(&mut chat.id, TerminalId::new());
+    let draft = "Keep this unsent draft";
+    set_composer(&mut app, card, draft);
+
+    let close = app.update(Message::WindowCloseRequested(window));
+    let attempt = app.window_close_attempt;
+    drop(app.update(Message::WindowCloseRequested(window)));
+    assert_eq!(app.window_close_attempt, attempt);
+    assert!(app.exit.is_none());
+    assert!(!activation.is_closed());
+
+    let refusal = close_save_reply(close).await;
+    assert!(
+        matches!(&refusal, Message::WindowCloseSaved { result: Err(error), .. }
+            if error.contains("changed conversation identity"))
+    );
+    drop(app.update(refusal));
+    assert!(app.window_close_save.is_none());
+    assert!(app.exit.is_none());
+    assert_eq!(app.core.main_window_id(), Some(window));
+    assert!(!activation.is_closed());
+    assert_eq!(app.persistent_workspace().chat_drafts[&card], draft);
+    let notice = app
+        .notices
+        .entries
+        .iter()
+        .find(|entry| entry.notice.key == Some(NoticeKey::WindowCloseSave))
+        .unwrap();
+    assert!(
+        notice
+            .notice
+            .details
+            .as_ref()
+            .unwrap()
+            .contains("Close the window again to retry")
+    );
+
+    let CardKind::Chat(chat) = &mut app.card_state_mut(card).unwrap().kind else {
+        panic!("chat card");
+    };
+    chat.id = original;
+    let retry = app.update(Message::WindowCloseRequested(window));
+    drop(app.update(Message::WindowCloseSaved {
+        attempt,
+        result: Ok(()),
+    }));
+    assert!(
+        app.exit.is_none(),
+        "the old attempt cannot authorize the retry"
+    );
+    assert_eq!(app.core.main_window_id(), Some(window));
+    let reply = close_save_reply(retry).await;
+    assert!(matches!(
+        &reply,
+        Message::WindowCloseSaved { result: Ok(()), .. }
+    ));
+    let store = app.session.as_ref().unwrap().operation_store();
+    let stored = store.load_workspace(app.durable.id, None).unwrap().unwrap();
+    assert_eq!(stored.chat_drafts[&card], draft);
+    drop(app.update(reply));
+    assert_eq!(app.exit.unwrap().closing, Some(window));
+    assert!(activation.is_closed());
+}
+
+#[tokio::test]
+async fn window_close_flushes_a_draft_edited_after_the_first_offer() {
+    let (mut app, window, card, _directory) = chat_window();
+    set_composer(&mut app, card, "First draft");
+    let first = close_save_reply(app.update(Message::WindowCloseRequested(window))).await;
+    let attempt = app.window_close_attempt;
+    set_composer(&mut app, card, "Edited while saving");
+    let latest = app.update(first);
+    assert_eq!(app.window_close_attempt, attempt + 1);
+    assert!(app.exit.is_none());
+    drop(app.update(close_save_reply(latest).await));
+    assert_eq!(app.exit.unwrap().closing, Some(window));
+    let store = app.session.as_ref().unwrap().operation_store();
+    let stored = store.load_workspace(app.durable.id, None).unwrap().unwrap();
+    assert_eq!(stored.chat_drafts[&card], "Edited while saving");
+}
+
+#[tokio::test]
+async fn final_save_replaces_an_intervening_offer_even_when_the_draft_matches_close() {
+    let (mut app, window, card, directory) = chat_window();
+    let original = "Save this final draft";
+    set_composer(&mut app, card, original);
+    let close = close_save_reply(app.update(Message::WindowCloseRequested(window))).await;
+    drop(app.update(close));
+    assert_eq!(app.exit.unwrap().closing, Some(window));
+
+    // Background work can finish while the app waits for teardown. Its
+    // snapshot must not become the last save after the composer changes again.
+    let intervening = "An intervening draft";
+    set_composer(&mut app, card, intervening);
+    app.persist();
+    let writer = app.session.as_ref().unwrap();
+    writer.flush(Duration::from_secs(5)).unwrap();
+    let store = writer.operation_store();
+    let workspace = app.durable.id;
+    let stored = store.load_workspace(workspace, None).unwrap().unwrap();
+    assert_eq!(stored.chat_drafts[&card], intervening);
+    set_composer(&mut app, card, original);
+    drop(app);
+
+    let store = crate::persistence::StateStore::open(
+        directory.path().join("window.sqlite3"),
+        crate::model::BootId::new("window-close-save"),
+    )
+    .unwrap();
+    let stored = store.load_workspace(workspace, None).unwrap().unwrap();
+    assert_eq!(stored.chat_drafts[&card], original);
+}
+
+#[test]
+fn an_empty_window_can_close_when_startup_could_not_open_storage() {
+    let mut app = context_inspector_test_app(false);
+    app.save_health = Some(SaveHealthState::writer_unavailable(None));
+    let window = window::Id::unique();
+    app.core.set_main_window_id(Some(window));
+
+    drop(app.update(Message::WindowCloseRequested(window)));
+
+    assert_eq!(app.exit.unwrap().closing, Some(window));
+    assert!(app.verified_exit_snapshot.is_none());
+}
+
+#[test]
+fn window_close_keeps_the_window_if_the_writer_is_unavailable() {
+    let mut app = context_inspector_test_app(true);
+    let window = window::Id::unique();
+    app.core.set_main_window_id(Some(window));
+    drop(app.update(Message::WindowCloseRequested(window)));
+    assert!(app.exit.is_none());
+    assert_eq!(app.core.main_window_id(), Some(window));
+    assert!(
+        app.notices
+            .entries
+            .iter()
+            .any(|entry| { entry.notice.key == Some(NoticeKey::WindowCloseSave) })
+    );
+}

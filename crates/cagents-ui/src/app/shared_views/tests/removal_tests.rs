@@ -754,11 +754,21 @@ fn a_refused_close_keeps_the_pane_closed_and_says_other_windows_may_show_it() {
         let held = view_holding(&app, &scope);
         assert!(held.panes.contains(&original), "{name}");
         registry_refuses(&mut app, operation, change, held);
-        assert_eq!(
-            notices(&app),
-            [closed_here_notice(&app, original.id)],
-            "{name}"
-        );
+        if worktree {
+            assert!(
+                app.notices
+                    .recent()
+                    .any(|entry| entry.worktree_close_retry() == Some(original.id)
+                        && entry.notice.message.contains("closed here")),
+                "{name}"
+            );
+        } else {
+            assert_eq!(
+                notices(&app),
+                [closed_here_notice(&app, original.id)],
+                "{name}"
+            );
+        }
         assert!(!app.workspace.order().any(|id| id == original.id), "{name}");
         assert!(
             !app.card_state(original.id)
@@ -775,6 +785,271 @@ fn a_refused_close_keeps_the_pane_closed_and_says_other_windows_may_show_it() {
         drop(app.reconcile_shared_views());
         assert_eq!(resent_close(&app, original.id, operation), None, "{name}");
         assert!(!app.workspace.order().any(|id| id == original.id), "{name}");
+    }
+}
+
+#[test]
+fn a_worktree_close_waits_for_its_panes_insertion_to_settle() {
+    let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+    for inserted in [false, true] {
+        let (mut app, pane) = close_fixture(directory.path(), false, true);
+        let scope = app
+            .workspace_model
+            .views
+            .iter_mut()
+            .find(|view| view.panes.contains(&pane))
+            .map(|view| {
+                view.panes.clear();
+                view.scope.clone()
+            })
+            .unwrap();
+        app.shared_views.initialize(scope.clone(), Vec::new());
+        let (tx, requests) = test_model_channel();
+        app.workspace_model_tx = tx;
+        app.publish_view_changes();
+        let insertion = std::iter::from_fn(|| requests.try_recv_request().ok())
+            .find(|request| {
+                matches!(
+                    &request.edit,
+                    ModelEdit::ChangeView { change: Change::Insert { pane: added, .. }, .. }
+                        if added.id == pane.id
+                )
+            })
+            .expect("the local pane's insertion is still awaiting a reply");
+        assert!(!app.listed_in_registry(pane.id));
+
+        assert!(app.capture_shared_removal(pane.id));
+        app.workspace.request_close(pane.id).unwrap();
+        drop(app.commit_card_removal(pane.id, None));
+        app.publish_view_changes();
+        let saved = app.durable.pending_pane_closes[&pane.id].clone();
+        assert_eq!(app.shared_views.detached_closes.get(&pane.id), Some(&saved));
+        assert_no_detached_close_publication(&requests, pane.id);
+
+        let mut registry = (*app.workspace_model).clone();
+        let answer = if inserted {
+            commit_fixture_view_edit(&mut registry, insertion)
+        } else {
+            let ModelEdit::ChangeView { operation, .. } = insertion.edit else {
+                unreachable!()
+            };
+            ModelUpdate::ViewRefused {
+                scope: scope.clone(),
+                operation,
+                error: "The registry did not insert this pane".into(),
+            }
+        };
+        drop(app.update(Message::WorkspaceModelObserved(answer)));
+        app.publish_view_changes();
+        assert!(!app.card_state(pane.id).unwrap().existence.is_open());
+        if inserted {
+            let removal = requests.try_recv_request().unwrap();
+            assert!(matches!(&removal.edit,
+                ModelEdit::ChangeView { scope: source, expected_revision, operation, change }
+                    if source == &scope && *expected_revision == saved.revision
+                        && *operation == saved.operation.as_uuid() && change == &saved.change
+            ));
+            let committed = commit_fixture_view_edit(&mut registry, removal);
+            drop(app.update(Message::WorkspaceModelObserved(committed)));
+        }
+        assert!(!app.durable.pending_pane_closes.contains_key(&pane.id));
+        assert_no_detached_close_publication(&requests, pane.id);
+    }
+}
+
+#[test]
+fn retrying_a_refused_worktree_close_keeps_the_tombstone_and_original_source() {
+    let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+    for replacement in [false, true] {
+        let (mut app, original) = close_fixture(directory.path(), false, true);
+        let card = original.id;
+        let (first, scope, change) = published_close(&mut app, "worktree", &original);
+        let tombstone = app.card_state(card).unwrap().existence.clone();
+        assert!(matches!(tombstone, Existence::Closed { .. }));
+        let held = view_holding(&app, &scope);
+        registry_refuses(&mut app, first, change.clone(), held);
+
+        let (tx, requests) = test_model_channel();
+        app.workspace_model_tx = tx;
+        let retry_notice = |app: &Cagents| {
+            app.notices
+                .recent()
+                .find(|entry| entry.worktree_close_retry() == Some(card))
+                .expect("the originating window offers Retry close")
+                .id
+        };
+        let notice = retry_notice(&app);
+        // Changing other durable cards can invalidate the cached positions
+        // before the update tail looks for obsolete notices.
+        let mut other = app.card_state(card).unwrap().clone();
+        other.id = CardId::new();
+        other.kind = CardKind::Settings;
+        Arc::make_mut(&mut app.durable).cards.insert(0, other);
+        assert_ne!(
+            app.card_indices.positions.get(&card).copied(),
+            app.card_index(card)
+        );
+        app.resolve_worktree_close_notices();
+        assert_eq!(retry_notice(&app), notice);
+        drop(app.update(Message::RetrySharedWorktreeClose(notice)));
+        drop(app.update(Message::RetrySharedWorktreeClose(notice)));
+        let retry = requests.try_recv_request().unwrap();
+        let ModelEdit::ChangeView {
+            operation,
+            scope: actual_scope,
+            change: actual_change,
+            ..
+        } = &retry.edit
+        else {
+            panic!("Retry close publishes a scoped removal");
+        };
+        assert_ne!(*operation, first);
+        assert_eq!(actual_scope, &scope);
+        assert_eq!(actual_change, &change);
+        let operation = *operation;
+        assert!(requests.try_recv_request().is_err());
+        assert_eq!(app.card_state(card).unwrap().existence, tombstone);
+        assert!(!app.workspace.order().any(|id| id == card));
+
+        // Repeating the refusal can be retried again, from a notice with its own ID.
+        drop(
+            app.update(Message::WorkspaceModelObserved(ModelUpdate::ViewRefused {
+                scope: scope.clone(),
+                operation,
+                error: "still held".into(),
+            })),
+        );
+        let next = retry_notice(&app);
+        assert_ne!(next, notice);
+        drop(app.update(Message::RetrySharedWorktreeClose(notice)));
+        assert!(requests.try_recv_request().is_err());
+
+        if replacement {
+            let mut after = (*app.workspace_model).clone();
+            let before = after.clone();
+            let held = after
+                .views
+                .iter_mut()
+                .find(|view| view.scope == scope)
+                .unwrap();
+            let pane = &mut held.panes[0];
+            let original = pane.clone();
+            let CardKind::Browser(source) = &mut pane.kind else {
+                panic!("browser fixture")
+            };
+            source.id = BrowserId::new();
+            let successor = pane.clone();
+            let update = Change::Update {
+                before: original,
+                pane: successor.clone(),
+            };
+            advance_views(&mut after, std::slice::from_ref(&scope));
+            let effects = view_effects(&before, &after, std::slice::from_ref(&scope));
+            let edit = change_view(
+                scope.clone(),
+                view_holding(&app, &scope).revision,
+                uuid::Uuid::new_v4(),
+                update,
+            );
+            drop(app.update(Message::WorkspaceModelObserved(observe_views(
+                &before, &after, edit, effects,
+            ))));
+            drop(app.update(Message::RetrySharedWorktreeClose(next)));
+            assert!(requests.try_recv_request().is_err());
+            assert!(view_holding(&app, &scope).panes.contains(&successor));
+        } else {
+            drop(app.update(Message::RetrySharedWorktreeClose(next)));
+            let final_retry = requests.try_recv_request().unwrap();
+            let before = (*app.workspace_model).clone();
+            let mut after = before.clone();
+            let held = after
+                .views
+                .iter_mut()
+                .find(|view| view.scope == scope)
+                .unwrap();
+            held.apply(&change).unwrap();
+            advance_views(&mut after, std::slice::from_ref(&scope));
+            let effects = view_effects(&before, &after, std::slice::from_ref(&scope));
+            drop(app.update(Message::WorkspaceModelObserved(commit_view_edit(
+                &before,
+                &after,
+                final_retry,
+                effects,
+            ))));
+            assert!(view_holding(&app, &scope).panes.is_empty());
+        }
+        assert!(!app.notice_stands(NoticeKey::SharedWorktreeClose(card)));
+        assert_eq!(app.card_state(card).unwrap().existence, tombstone);
+        assert!(!app.workspace.order().any(|id| id == card));
+    }
+}
+
+#[test]
+fn a_replacement_registry_clears_refused_and_retrying_worktree_close_notices() {
+    let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+    for retry in [false, true] {
+        let (mut app, pane) = close_fixture(directory.path(), false, true);
+        Arc::make_mut(&mut app.durable).workspace_model_identity =
+            Some(app.workspace_model.identity);
+        let (operation, scope, change) = published_close(&mut app, "worktree", &pane);
+        assert_eq!(
+            app.durable.pending_pane_closes[&pane.id]
+                .operation
+                .as_uuid(),
+            operation
+        );
+        let Existence::Closed { tombstone } = &app.card_state(pane.id).unwrap().existence else {
+            panic!("the source-bound close must have a local tombstone");
+        };
+        assert_eq!(
+            tombstone.operation_id.map(|id| id.as_uuid()),
+            Some(operation)
+        );
+        let held = view_holding(&app, &scope);
+        registry_refuses(&mut app, operation, change, held);
+        let notice = app
+            .notices
+            .recent()
+            .find(|entry| entry.worktree_close_retry() == Some(pane.id))
+            .unwrap()
+            .id;
+        let (tx, requests) = test_model_channel();
+        app.workspace_model_tx = tx;
+        let mut operation = operation;
+        if retry {
+            drop(app.update(Message::RetrySharedWorktreeClose(notice)));
+            let ModelEdit::ChangeView {
+                operation: sent, ..
+            } = requests.try_recv().unwrap()
+            else {
+                panic!("expected a shared close retry");
+            };
+            operation = sent;
+        }
+        assert!(app.notice_stands(NoticeKey::SharedWorktreeClose(pane.id)));
+
+        let mut replacement = (*app.workspace_model).clone();
+        replacement.identity = uuid::Uuid::new_v4();
+        let identity = replacement.identity;
+        drop(
+            app.update(Message::WorkspaceModelObserved(test_server::connected(
+                replacement,
+            ))),
+        );
+        assert_eq!(app.workspace_model.identity, identity);
+        assert!(!app.notice_stands(NoticeKey::SharedWorktreeClose(pane.id)));
+
+        drop(app.update(Message::RetrySharedWorktreeClose(notice)));
+        drop(
+            app.update(Message::WorkspaceModelObserved(ModelUpdate::ViewRefused {
+                scope,
+                operation,
+                error: "Refused by the old registry".into(),
+            })),
+        );
+        assert!(!app.notice_stands(NoticeKey::SharedWorktreeClose(pane.id)));
+        assert!(!app.card_state(pane.id).unwrap().existence.is_open());
+        assert_no_detached_close_publication(&requests, pane.id);
     }
 }
 

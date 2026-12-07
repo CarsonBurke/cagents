@@ -15,8 +15,9 @@
 #       those whose url is under https://github.com/OWNER/NAME/pull/, in file
 #       order. An optional fixtureReviewRequests counts the times the viewer
 #       was asked to review it. A fixtureReviewFiles array enables that PR's
-#       review context, file, discussion and checkout reads. fixtureReviewThreads
-#       supplies the review threads, when present.
+#       review context, file, discussion and checkout reads, and marking its
+#       files viewed or not, which rewrites their viewerViewedState here.
+#       fixtureReviewThreads supplies the review threads, when present.
 #   home/.config/fixture-forge-canonical-repository  The canonical OWNER/NAME
 #       to return for case-insensitive matches in repo view.
 #   home/.config/fixture-forge-delay  Seconds every answer waits first.
@@ -511,6 +512,49 @@ review_read() {
           end'
 }
 
+# markFileAsViewed and unmarkFileAsViewed on a seed's fixtureReviewFiles,
+# found by the pull request's node id, as the review's viewed marks send them:
+# one file by variables, or several as aliases f0, f1, ... of one mutation.
+# Each field answers for its own file; one naming a file the pull request
+# lacks is null with a NOT_FOUND error at its alias, as GitHub answers.
+set_viewed() {
+    check_seed
+    viewed=VIEWED
+    case $query in *unmarkFileAsViewed*) viewed=UNVIEWED ;; esac
+    if [ -n "$review_path" ]; then
+        marks=$(jq -nc --arg field "$(printf '%s' "$query" | sed -nE 's/.*\{((un)?markFileAsViewed)\(.*/\1/p')" \
+            --arg path "$review_path" '[{field: $field, path: $path}]')
+    else
+        marks=$(jq -nc --arg query "$query" '[$query
+            | scan("(f[0-9]+):(?:un)?markFileAsViewed\\(input:\\{pullRequestId:\\$pr,path:(\"(?:[^\"\\\\]|\\\\.)*\")\\}\\)")
+            | {field: .[0], path: (.[1] | fromjson)}]')
+    fi
+    exec 9>>"$config/fixture-forge-create.lock"
+    flock 9
+    next=$(mktemp "$pull_requests.XXXXXX")
+    jq --arg id "$node" --argjson marks "$marks" --arg viewed "$viewed" '
+        map(if .id == $id then .fixtureReviewFiles |= map(
+            .path as $path
+            | if any($marks[]; .path == $path) then .viewerViewedState = $viewed else . end)
+        else . end)' "$pull_requests" > "$next"
+    mv -- "$next" "$pull_requests"
+    answer=$(jq -c --arg id "$node" --argjson marks "$marks" '
+        ([.[] | select(.id == $id) | .fixtureReviewFiles // [] | .[].path]) as $files
+        | [$marks[] | . + {found: (.path as $path | any($files[]; . == $path))}] as $marks
+        | {data: ($marks | map({(.field): (if .found then {clientMutationId: null} else null end)}) | add)}
+        + ([$marks[] | select(.found | not)
+            | {type: "NOT_FOUND", path: [.field],
+               message: "Could not resolve to a node with the global id of \($id)"}]
+           | if length > 0 then {errors: .} else {} end)' "$pull_requests")
+    ! "$include" || headers '200 OK' graphql
+    printf '%s\n' "$answer"
+    # gh prints a body with errors, then fails.
+    if printf '%s' "$answer" | jq -e 'has("errors")' >/dev/null; then
+        printf 'gh: Could not resolve to a node with the global id of %s\n' "$node" >&2
+        exit 1
+    fi
+}
+
 review_not_found() {
     # GitHub answers 200 with an error; gh prints it and fails.
     message="Could not resolve to a PullRequest with the number of ${number:-0}."
@@ -522,6 +566,7 @@ review_not_found() {
 
 api() {
     include=false method= endpoint= query= number= cursor= fields=false owner= name= limit=50
+    node= review_path=
     search_open= search_all= open_cursor= open_limit=50 all_limit=100 if_none_match=
     while [ "$#" -gt 0 ]; do
         case $1 in
@@ -550,6 +595,9 @@ api() {
                     openLimit=*) open_limit=${1#openLimit=} ;;
                     openCursor=*) open_cursor=${1#openCursor=} ;;
                     allLimit=*) all_limit=${1#allLimit=} ;;
+                    pullRequest=*) node=${1#pullRequest=} ;;
+                    pr=*) node=${1#pr=} ;;
+                    path=*) review_path=${1#path=} ;;
                 esac
                 fields=true
                 ;;
@@ -702,6 +750,10 @@ api() {
             'query('*'pullRequest(number:$number){reviewThreads(first:50,'*) review_read reviewThreads ;;
             'query('*'pullRequest(number:$number){comments(first:50,'*) review_read comments ;;
             'query('*'pullRequest(number:$number){reviews(first:50,'*) review_read reviews ;;
+            'mutation($pullRequest:ID!,$path:String!){markFileAsViewed('* \
+                | 'mutation($pullRequest:ID!,$path:String!){unmarkFileAsViewed('* \
+                | 'mutation($pr:ID!){f0:markFileAsViewed('* \
+                | 'mutation($pr:ID!){f0:unmarkFileAsViewed('*) set_viewed ;;
             *'pullRequest(number:'*) review_not_found ;;
             *) unsupported api graphql ;;
         esac

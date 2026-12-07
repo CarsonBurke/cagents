@@ -10,6 +10,11 @@ Add --website, with --live in a fresh fixture, for the website's review: the
 pull request also keys src/handler.rs and adds tests/cache.rs, and GitHub
 reports docs/caching.md and src/handler.rs as already viewed.
 
+Add --device NAME, with --live, to review it in a window on the fixture
+device NAME instead: the project is devices/NAME/home/project, made if
+missing, and the device's gh and Git load the review there. The forge is the
+fixture's one, which answers the device too.
+
 It commits a base and a pull request head to the fixture project, checks the
 head out as the worktree .worktrees/cache-key on fix/cache-key, gives the
 project a github.com remote, and seeds the offline forge with #57 "Key the
@@ -30,6 +35,7 @@ it is here, and keeps the commits. Nothing here reaches the network.
 """
 import json
 import os
+import re
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -364,11 +370,24 @@ def write(path, content):
     partial.replace(path)
 
 
+def arguments(given):
+    """(live, website, device) from the command line, or a usage failure."""
+    usage = f"usage: scripts/native-evidence env python3 {sys.argv[0]} [--live [--website] [--device NAME]]"
+    device = None
+    if "--device" in given:
+        at = given.index("--device")
+        # A name fixture-ssh.sh resolves, so never `..` or a path.
+        if at + 1 >= len(given) or not re.fullmatch(r"[A-Za-z0-9_-]+", given[at + 1]):
+            fail(usage)
+        device = given[at + 1]
+        given = given[:at] + given[at + 2:]
+    if given not in ([], ["--live"], ["--live", "--website"]) or (device and not given):
+        fail(usage)
+    return bool(given), "--website" in given, device
+
+
 def main():
-    if sys.argv[1:] not in ([], ["--live"], ["--live", "--website"]):
-        fail(f"usage: scripts/native-evidence env python3 {sys.argv[0]} [--live [--website]]")
-    live = bool(sys.argv[1:])
-    website = "--website" in sys.argv[2:]
+    live, website, device = arguments(sys.argv[1:])
     fixture = os.environ.get("CAGENTS_EVIDENCE_FIXTURE")
     if not fixture:
         fail("run it in a native-evidence fixture: scripts/native-evidence env python3 " + sys.argv[0])
@@ -379,6 +398,17 @@ def main():
     if not ((fixture / "bin").is_dir() and (project / ".git").exists() and home.is_dir()
             and Path.home().resolve() == home):
         fail(f"{fixture} is not a native-evidence fixture whose HOME is this one; start a session first")
+    if device is not None:
+        # The device's own home, as fixture-ssh.sh gives its daemon.
+        device_home = fixture / "devices" / device / "home"
+        if not device_home.is_dir():
+            fail(f"{device_home} is not a fixture device's home")
+        project = device_home / "project"
+        if not (project / ".git").exists():
+            project.mkdir(exist_ok=True)
+            git(project, "init", "--quiet", "--initial-branch=main")
+            git(project, "commit", "--quiet", "--allow-empty", "--message", "Fixture project",
+                date="2026-11-17T13:00:00Z")
     project = require_fixture_home("fixture repository", project)
     config = require_fixture_home("XDG_CONFIG_HOME", home / ".config")
     has_origin = "origin" in git(project, "remote").split()
