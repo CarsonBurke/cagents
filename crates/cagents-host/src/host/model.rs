@@ -29,6 +29,7 @@ use crate::{
     workspace_model::{ModelChannel, ModelEdit, ModelProject, WorkspaceModel},
 };
 
+mod agent_run_retention;
 mod archived_history;
 mod automation_attention;
 mod automation_audit;

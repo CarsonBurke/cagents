@@ -692,10 +692,22 @@ fn start_runtime_collection(
     recovered_archives: Option<Arc<Mutex<bool>>>,
 ) -> io::Result<()> {
     let mut next_daily_collection = std::time::Instant::now();
+    let mut next_run_expiry = next_daily_collection;
     let mut closed_session_attention = notifications::orphaned::Scan::default();
     let mut ended_actors = chat::retained_actor::EndedActorCollection::default();
     let mut model = None;
     runtime_collector(host, RUNTIME_COLLECT_INTERVAL, move |host, first| {
+        if model.is_none() {
+            let writer = host.lock().unwrap_or_else(|p| p.into_inner()).workspace_registry.clone();
+            if let Some(writer) = writer {
+                model = writer
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .execution_connection()
+                    .inspect_err(|error| tracing::warn!(%error, "cannot open workspace maintenance connection"))
+                    .ok();
+            }
+        }
         let now = std::time::Instant::now();
         if now >= next_daily_collection {
             next_daily_collection = now + DAILY_COLLECTION_INTERVAL;
@@ -735,15 +747,18 @@ fn start_runtime_collection(
                 tracing::warn!(%error, "abandoned Codex account history copies were not fully swept");
             }
         }
-        if model.is_none() {
-            let writer = host.lock().unwrap_or_else(|p| p.into_inner()).workspace_registry.clone();
-            if let Some(writer) = writer {
-                model = writer
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .execution_connection()
-                    .inspect_err(|error| tracing::warn!(%error, "cannot open workspace maintenance connection"))
-                    .ok();
+        // On its own deadline, so a pass before the model opens does not
+        // put it off a day.
+        if let Some(model) = &model
+            && now >= next_run_expiry
+        {
+            next_run_expiry = now + DAILY_COLLECTION_INTERVAL;
+            match service::attempt("closed agent run expiry", || {
+                model.expire_closed_agent_runs(crate::chat::now_ms().unwrap_or(0))
+            }) {
+                Ok(0) => {}
+                Ok(runs) => tracing::info!(runs, "forgot closed agents' runs past their retention"),
+                Err(error) => tracing::warn!(%error, "closed agents' runs were not expired"),
             }
         }
         collect_runtime_directory(
