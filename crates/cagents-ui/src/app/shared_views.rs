@@ -314,6 +314,40 @@ fn unowned_aliases<'a>(
     aliases
 }
 
+/// A user title or width edit may follow a pane moved by another window.
+pub(super) fn peer_transfer_presentation(change: &Change) -> Option<CardId> {
+    let Change::Update { before, pane } = change else {
+        return None;
+    };
+    (before.kind == pane.kind
+        && !views::updates_source(before, pane)
+        && (before.user_title != pane.user_title || before.width_fraction != pane.width_fraction))
+        .then_some(pane.id)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PeerPresentation {
+    /// A first-write receipt proved the former owner never applied the edit.
+    Unapplied,
+    /// A conditional presentation retry was queued for the new owner.
+    Retargeted,
+}
+
+/// Carry only the editable fields whose original value still matches the pane.
+pub(super) fn moved_presentation(before: &Pane, wanted: &Pane, current: &Pane) -> Pane {
+    let mut pane = current.clone();
+    if before.user_title != wanted.user_title && before.user_title == current.user_title {
+        pane.user_title.clone_from(&wanted.user_title);
+        pane.title.clone_from(&wanted.title);
+    }
+    if before.width_fraction != wanted.width_fraction
+        && before.width_fraction == current.width_fraction
+    {
+        pane.width_fraction = wanted.width_fraction;
+    }
+    pane
+}
+
 /// Whole descriptors can contain concurrently changed metadata even for the
 /// same process. Retry only while the complete base is still authoritative;
 /// the daemon must also enforce this fence when it applies the operation.
@@ -469,6 +503,39 @@ pub(super) struct TerminalRetirement {
     pub(super) sequence: u64,
 }
 
+#[derive(Clone)]
+struct RetainedEditorChange {
+    source: RetainedEditorChangeSource,
+    blocker: RetainedEditorBlocker,
+}
+
+#[derive(Clone)]
+enum RetainedEditorChangeSource {
+    Replacement(Box<(CardKind, CardKind)>),
+    Removal { retired: bool },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RetainedEditorBlocker {
+    Saving,
+    Recovery,
+    Durability,
+    UnsavedEdits,
+    PendingWork,
+}
+
+impl RetainedEditorBlocker {
+    fn guidance(self) -> &'static str {
+        match self {
+            Self::Saving => "Wait for the editor's save to finish.",
+            Self::Recovery => "Choose Retry file recovery in this window.",
+            Self::Durability => "Resolve the save warning in the editor.",
+            Self::UnsavedEdits => "Save or discard its unsaved edits here first.",
+            Self::PendingWork => "Finish the editor's pending work here first.",
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct State {
     /// Panes going back to the project they work in, each waiting for the
@@ -568,6 +635,7 @@ pub(super) struct State {
     deferred_transfer_updates: HashSet<CardId>,
     /// Old-scope receipts that cannot settle a retry against the destination.
     deferred_transfer_receipts: HashSet<uuid::Uuid>,
+    peer_presentation: HashMap<uuid::Uuid, PeerPresentation>,
     deferred_view_conflicts: Vec<DeferredViewConflict>,
     pub attached: Revisioned<HashSet<CardId>>,
     /// New terminals whose Insert has been published, until the view accepts
@@ -583,6 +651,8 @@ pub(super) struct State {
     /// nothing publishes it or closes it for being absent meanwhile.
     pub(super) refused_creations: Revisioned<HashMap<CardId, String>>,
     retained: Revisioned<HashSet<CardId>>,
+    retained_editor_changes: HashMap<CardId, RetainedEditorChange>,
+    held_editor_placements: HashSet<CardId>,
     /// Exact chat identity retired by an authoritative view, never inferred from EOF.
     pub closed_chats: HashMap<CardId, crate::chat::Session>,
     /// Last actual canonical descriptors, before optimistic local edits.
@@ -615,6 +685,8 @@ pub(super) struct State {
     pub quarantined: HashSet<CardId>,
     /// Fenced and unstarted panes whose close has yet to enter the publisher.
     pub(super) detached_closes: HashMap<CardId, PendingPaneClose>,
+    /// Worktree closes that can be published again using their original source.
+    worktree_close_retries: HashMap<CardId, PendingPaneClose>,
     pub adoptions: Vec<crate::persistence::TerminalPaneAdoption>,
     /// Chat cards whose shared view re-pointed them since this window last
     /// saved, which its own store must be told explicitly.
@@ -932,12 +1004,15 @@ impl State {
             moves_awaiting_channel,
             deferred_transfer_updates,
             deferred_transfer_receipts,
+            peer_presentation,
             deferred_view_conflicts,
             attached,
             sent_creations,
             unqueued_creations,
             refused_creations,
             retained,
+            retained_editor_changes,
+            held_editor_placements,
             closed_chats,
             observed_chats,
             observed_terminals,
@@ -953,6 +1028,7 @@ impl State {
             blocked,
             quarantined,
             detached_closes,
+            worktree_close_retries,
             adoptions,
             chat_adoptions,
             restorations,
@@ -991,12 +1067,15 @@ impl State {
             moves_awaiting_channel: moves_awaiting_channel.clone(),
             deferred_transfer_updates: deferred_transfer_updates.clone(),
             deferred_transfer_receipts: deferred_transfer_receipts.clone(),
+            peer_presentation: peer_presentation.clone(),
             deferred_view_conflicts: deferred_view_conflicts.clone(),
             attached: attached.clone(),
             sent_creations: sent_creations.clone(),
             unqueued_creations: unqueued_creations.clone(),
             refused_creations: refused_creations.clone(),
             retained: retained.clone(),
+            retained_editor_changes: retained_editor_changes.clone(),
+            held_editor_placements: held_editor_placements.clone(),
             closed_chats: closed_chats.clone(),
             observed_chats: observed_chats.clone(),
             observed_terminals: observed_terminals.clone(),
@@ -1012,6 +1091,7 @@ impl State {
             blocked: blocked.clone(),
             quarantined: quarantined.clone(),
             detached_closes: detached_closes.clone(),
+            worktree_close_retries: worktree_close_retries.clone(),
             adoptions: adoptions.clone(),
             chat_adoptions: chat_adoptions.clone(),
             restorations: restorations.clone(),
@@ -1146,11 +1226,12 @@ impl Cagents {
             {
                 return self.reconcile_workspace_model();
             }
+            let close_retry = self.capture_worktree_close_retry(&scope, operation, &change);
             self.shared_views.refused(operation);
             self.settle_detached_close(&scope, operation);
             let card = change.pane_id();
             let projected = self.reconcile_workspace_model();
-            self.report_refused_close(&scope, operation, card, &error);
+            self.report_refused_close(&scope, operation, card, close_retry, &error);
             return projected;
         }
         if self.workspace_write_held()
@@ -1364,6 +1445,7 @@ impl Cagents {
         scope: &Scope,
         operation: uuid::Uuid,
         card: CardId,
+        close_retry: Option<PendingPaneClose>,
         error: &str,
     ) {
         let Some(kept) = self
@@ -1399,10 +1481,15 @@ impl Cagents {
             // The pane stays closed here whatever the registry kept: storage
             // holds its tombstone, and the view does not bring it back.
             tracing::warn!(?scope, %operation, %error, %card, "the registry kept a pane closed here");
-            let notice = pane_closed_here_kept_elsewhere(
-                self.closed_pane_notice_title(card, scope).as_deref(),
-            );
-            self.notices.record(TransientNotice::warning(notice));
+            let title = self.closed_pane_notice_title(card, scope);
+            if let Some(close) = close_retry
+                && self.worktree_close_retry_revision(&close).is_some()
+            {
+                self.report_worktree_close_retry(card, close, title.as_deref(), error);
+            } else {
+                let notice = pane_closed_here_kept_elsewhere(title.as_deref());
+                self.notices.record(TransientNotice::warning(notice));
+            }
         } else {
             tracing::warn!(?scope, %operation, %error, %card, "the registry refused a close and kept its pane");
             let shown = self.workspace.order().any(|id| id == card);
@@ -3502,10 +3589,10 @@ impl Cagents {
             }
         }
         phase.mark("publish_indices");
-        // A quarantined pane keeps its canonical descriptor and placement:
+        // A fenced pane keeps its canonical descriptor and placement:
         // this client neither seeds, moves nor rewrites it. Closing it is the
         // one change it publishes, so it leaves the view like any closed pane.
-        let quarantined = self.fenced_panes();
+        let fenced = self.fenced_panes();
         for (destination, desired) in &panes {
             for (index, pane) in desired.iter().enumerate() {
                 if let Some(source) = previous_owners
@@ -3514,7 +3601,7 @@ impl Cagents {
                     .filter(|source| source != destination)
                 {
                     if !self.shared_views.initialized.contains(&source)
-                        || quarantined.contains(&pane.id)
+                        || fenced.contains(&pane.id)
                         || self.shared_views.blocked.contains(&source)
                         || self.shared_views.blocked.contains(destination)
                         || self.shared_views.seed_failures.contains_key(&source)
@@ -3605,7 +3692,7 @@ impl Cagents {
                     let legacy = panes
                         .into_iter()
                         .filter(|pane| {
-                            !quarantined.contains(&pane.id)
+                            !fenced.contains(&pane.id)
                                 && !self.durable.pending_terminal_creations.contains(&pane.id)
                         })
                         .collect::<Vec<_>>();
@@ -3647,13 +3734,13 @@ impl Cagents {
                     .baseline
                     .get(&scope)
                     .map_or(&[][..], Vec::as_slice);
-                if quarantined.is_empty() {
+                if fenced.is_empty() {
                     views::changes(previous, &panes)
                 } else {
                     let unfenced = |panes: &[Pane]| {
                         panes
                             .iter()
-                            .filter(|pane| !quarantined.contains(&pane.id))
+                            .filter(|pane| !fenced.contains(&pane.id))
                             .cloned()
                             .collect::<Vec<_>>()
                     };
@@ -3756,14 +3843,21 @@ impl Cagents {
             if self.workspace_write_held()
                 && self.shared_views.pending.iter().any(|(id, _, change)| {
                     *id == operation
-                        && matches!(change, Change::Update { pane, .. } | Change::UpdateTerminalSource { pane, .. }
+                        && (matches!(change, Change::Update { pane, .. } | Change::UpdateTerminalSource { pane, .. }
                             if self.shared_views.deferred_transfer_updates.contains(&pane.id)
                                 || self.shared_views.requested_transfers.values().any(|transfer| transfer.card == pane.id))
+                            || (self.shared_views.peer_presentation.get(&operation) == Some(&PeerPresentation::Unapplied)
+                                && peer_transfer_presentation(change).is_some_and(|card| {
+                                self.workspace_model.views.iter().any(|view| {
+                                    view.scope != scope && view.panes.iter().any(|pane| pane.id == card)
+                                })
+                            })))
                 })
             {
                 self.shared_views.deferred_transfer_receipts.insert(operation);
                 return;
             }
+            self.shared_views.peer_presentation.remove(&operation);
             self.shared_views.source_bases.remove(&operation);
             self.shared_views
                 .pending
@@ -3979,12 +4073,29 @@ impl Cagents {
     /// snapshot adds the panes it fences; projection recomputes the set with
     /// their local aliases.
     fn fenced_panes(&self) -> HashSet<CardId> {
-        self.shared_views.quarantined.clone()
+        self.shared_views
+            .quarantined
+            .union(&self.shared_views.held_editor_placements)
+            .copied()
+            .collect()
     }
 
-    /// A transfer can commit before a later metadata edit reaches the daemon.
-    /// Keep that edit over the new owner and give its retry a distinct receipt:
-    /// the original old-scope operation can still acknowledge a harmless no-op.
+    /// A peer move may inherit only the exact edit the publisher proved did not apply.
+    pub(super) fn allow_peer_presentation_retry(&mut self, operation: uuid::Uuid) {
+        if self
+            .shared_views
+            .pending
+            .iter()
+            .any(|(id, _, change)| *id == operation && peer_transfer_presentation(change).is_some())
+        {
+            self.shared_views
+                .peer_presentation
+                .insert(operation, PeerPresentation::Unapplied);
+            self.retarget_transferred_pane_updates(None);
+        }
+    }
+
+    /// Move queued metadata to its proved owner and give the retry a new identity.
     pub(super) fn retarget_transferred_pane_updates(&mut self, acknowledged: Option<CardId>) {
         if self.workspace_write_held() {
             self.shared_views
@@ -3998,11 +4109,39 @@ impl Cagents {
             .values()
             .map(|transfer| transfer.card)
             .chain(acknowledged)
-            .chain(std::mem::take(
-                &mut self.shared_views.deferred_transfer_updates,
-            ))
+            .chain(self.shared_views.deferred_transfer_updates.iter().copied())
             .collect();
-        if moving.is_empty() {
+        let pending: HashSet<_> = self
+            .shared_views
+            .pending
+            .iter()
+            .filter_map(|(operation, _, change)| match change {
+                Change::Update { pane, .. } | Change::UpdateTerminalSource { pane, .. }
+                    if moving.contains(&pane.id) =>
+                {
+                    Some(pane.id)
+                }
+                _ if self.shared_views.peer_presentation.get(operation)
+                    == Some(&PeerPresentation::Unapplied) =>
+                {
+                    peer_transfer_presentation(change)
+                }
+                _ => None,
+            })
+            .collect();
+        let mut owners = HashMap::new();
+        if !pending.is_empty() {
+            for view in &self.workspace_model.views {
+                for pane in view.panes.iter().filter(|pane| pending.contains(&pane.id)) {
+                    owners
+                        .entry(pane.id)
+                        .and_modify(|owner| *owner = None)
+                        .or_insert(Some((view, pane)));
+                }
+            }
+        }
+        self.shared_views.deferred_transfer_updates.clear();
+        if owners.is_empty() {
             return;
         }
         let mut edits = Vec::new();
@@ -4018,32 +4157,42 @@ impl Cagents {
                     .then_some(*operation)
             })
             .collect();
+        // The publisher can still be consuming old-scope writes while
+        // earlier retries wait at the destination. Walk the local queue in
+        // order and account only for already queued, conditional retries.
+        let mut projected = HashMap::<CardId, Pane>::new();
         for (operation, scope, change) in &mut self.shared_views.pending {
+            let presentation = self.shared_views.peer_presentation.get(operation).copied();
+            let peer_edit = presentation == Some(PeerPresentation::Unapplied);
             let (Change::Update { before, pane }
             | Change::UpdateTerminalSource { before, pane, .. }) = change
             else {
                 continue;
             };
             let card = pane.id;
+            let owner = owners.get(&card).copied().flatten();
+            if presentation == Some(PeerPresentation::Retargeted)
+                && !fenced.contains(&card)
+                && let Some((owner, current)) = owner
+                && owner.scope == *scope
+            {
+                let projected = projected.entry(card).or_insert_with(|| current.clone());
+                *projected = moved_presentation(before, pane, projected);
+            }
             // Fresh is a checked replacement of this exact shared source.
             // Let its original receipt settle if the pane moves meanwhile.
-            if !moving.contains(&card) || fresh_operations.contains(operation) {
+            if (!moving.contains(&card) && !peer_edit) || fresh_operations.contains(operation) {
                 continue;
             }
             if fenced.contains(&card) {
-                // A fenced pane's owner cannot be verified; nothing retries.
+                // A fenced pane cannot replay this local descriptor.
                 discarded.insert(*operation);
                 continue;
             }
-            let mut owners = self
-                .workspace_model
-                .views
-                .iter()
-                .filter(|view| view.panes.iter().any(|candidate| candidate.id == card));
-            let Some(owner) = owners.next() else {
+            let Some((owner, current)) = owner else {
                 continue;
             };
-            if owners.next().is_some() || owner.scope == *scope {
+            if owner.scope == *scope {
                 continue;
             }
             let repository_for = |scope: &Scope| match scope {
@@ -4059,7 +4208,7 @@ impl Cagents {
                         && repository_for(scope).as_deref() == Some(repository.as_path())
                         // A session or page may have moved to another
                         // project's channel (#6630) and is still this pane.
-                        && (pane.kind.moves_across_projects()
+                        && ((moving.contains(&card) && pane.kind.moves_across_projects())
                             || repository_for(&owner.scope).as_deref()
                                 == Some(repository.as_path()))
                 },
@@ -4071,8 +4220,13 @@ impl Cagents {
                 stale_actor = true;
                 continue;
             }
-            let current = owner.panes.iter().find(|pane| pane.id == card).unwrap();
-            if crate::workspace_model::views::updates_source(before, pane)
+            let retry_peer = peer_edit && !moving.contains(&card);
+            if retry_peer {
+                let current = projected.entry(card).or_insert_with(|| current.clone());
+                *pane = moved_presentation(before, pane, current);
+                *before = current.clone();
+                *current = pane.clone();
+            } else if crate::workspace_model::views::updates_source(before, pane)
                 && !can_retry_source_fields(before, current)
             {
                 before.kind = current.kind.clone();
@@ -4088,7 +4242,13 @@ impl Cagents {
                 continue;
             }
             let source_basis = self.shared_views.source_bases.remove(operation);
+            self.shared_views.peer_presentation.remove(operation);
             *operation = uuid::Uuid::new_v4();
+            if retry_peer {
+                self.shared_views
+                    .peer_presentation
+                    .insert(*operation, PeerPresentation::Retargeted);
+            }
             if let Some(source_basis) = source_basis {
                 self.shared_views
                     .source_bases
@@ -4103,12 +4263,15 @@ impl Cagents {
                     pane: pane.clone(),
                 };
             }
-            edits.push(ModelEdit::ChangeView {
-                scope: scope.clone(),
-                expected_revision: owner.revision,
-                operation: *operation,
-                change: change.clone(),
-            });
+            edits.push((
+                ModelEdit::ChangeView {
+                    scope: scope.clone(),
+                    expected_revision: owner.revision,
+                    operation: *operation,
+                    change: change.clone(),
+                },
+                retry_peer,
+            ));
         }
         self.shared_views
             .pending
@@ -4116,8 +4279,15 @@ impl Cagents {
         self.shared_views
             .source_bases
             .retain(|operation, _| !discarded.contains(operation));
-        for edit in edits {
-            self.publish_model_edit(edit);
+        self.shared_views
+            .peer_presentation
+            .retain(|operation, _| !discarded.contains(operation));
+        for (edit, retry_peer) in edits {
+            if retry_peer {
+                self.publish_peer_presentation_retry(edit);
+            } else {
+                self.publish_model_edit(edit);
+            }
         }
         if stale_actor {
             self.notices.record(TransientNotice::warning(
@@ -4555,6 +4725,9 @@ impl Cagents {
         let receipts = std::mem::take(&mut self.shared_views.deferred_transfer_receipts);
         if !receipts.is_empty() {
             self.shared_views
+                .peer_presentation
+                .retain(|id, _| !receipts.contains(id));
+            self.shared_views
                 .pending
                 .retain(|(id, _, _)| !receipts.contains(id));
             self.shared_views
@@ -4846,6 +5019,9 @@ impl Cagents {
         self.startup_gate
             .initial_panes
             .observe_initial_views(&views, &self.durable.cards);
+        if let Some(topology) = topology {
+            self.refresh_held_editor_placements(&views, topology);
+        }
         for (_, source, change) in &self.shared_views.pending {
             if let Change::Transfer {
                 id,
@@ -5067,7 +5243,7 @@ impl Cagents {
         // Held reported titles stay held: publishing them on every view
         // acknowledgment would publish each title again as its own echo.
         let save_timing = measure(Stage::Save);
-        self.save_projected_workspace(presentation, |app| {
+        let _ = self.save_projected_workspace(presentation, |app| {
             let revision =
                 matches!(projection, ViewProjection::All).then(|| app.view_topology_revision());
             if revision.is_some_and(|revision| app.reconciled_publication_still_holds(revision)) {
@@ -5610,6 +5786,224 @@ impl Cagents {
         members.into_iter().map(|(_, card)| card).collect()
     }
 
+    /// Decide both sides before projecting either scope. While a replacement
+    /// would discard editor work, its old local scope keeps that editor.
+    fn refresh_held_editor_placements(&mut self, views: &[View], topology: &ViewScopeTopology<'_>) {
+        let editors: HashSet<_> = self
+            .cards
+            .iter()
+            .filter_map(|(card, runtime)| match runtime {
+                CardRuntime::Repository(editor) if editor.blocks_navigation() => Some(*card),
+                _ => None,
+            })
+            .collect();
+        let mut held = HashSet::new();
+        if !editors.is_empty() {
+            for view in views {
+                for incoming in view.panes.iter().filter(|pane| editors.contains(&pane.id)) {
+                    let Some(original) = self
+                        .card_state(incoming.id)
+                        .filter(|card| card.existence.is_open())
+                        .map(|card| &card.kind)
+                    else {
+                        continue;
+                    };
+                    if views::is_shared_kind(original, &incoming.kind) {
+                        continue;
+                    }
+                    let local = self.local_scopes_listing_with_topology(incoming.id, topology);
+                    if matches!(&local[..], [scope] if scope != &view.scope)
+                        && held.insert(incoming.id)
+                    {
+                        let original = original.clone();
+                        self.report_retained_editor_replacement(
+                            incoming.id,
+                            &original,
+                            &incoming.kind,
+                        );
+                    }
+                }
+            }
+        }
+        if self.shared_views.held_editor_placements != held {
+            self.shared_views.held_editor_placements = held;
+            self.shared_views.settled_publication = None;
+        }
+    }
+
+    pub(super) fn reconcile_released_editor_placement(&mut self, card: CardId) -> Task<Message> {
+        if !self.shared_views.held_editor_placements.contains(&card) {
+            return Task::none();
+        }
+        self.shared_views.settled_publication = None;
+        self.reconcile_shared_views()
+    }
+
+    pub(super) fn reconcile_released_editor_placements(&mut self) -> Task<Message> {
+        let released = self
+            .shared_views
+            .held_editor_placements
+            .iter()
+            .copied()
+            .find(|card| !self.editor_holds_unsaved_work(*card));
+        released.map_or_else(Task::none, |card| {
+            self.reconcile_released_editor_placement(card)
+        })
+    }
+
+    fn keeps_local_projection(&self, card: CardId) -> bool {
+        self.shared_views.quarantined.contains(&card)
+            || self.shared_views.held_editor_placements.contains(&card)
+    }
+
+    fn report_retained_editor_replacement(
+        &mut self,
+        card: CardId,
+        original: &CardKind,
+        incoming: &CardKind,
+    ) {
+        let same_replacement = self
+            .shared_views
+            .retained_editor_changes
+            .get(&card)
+            .is_some_and(|change| {
+                matches!(&change.source, RetainedEditorChangeSource::Replacement(kinds)
+                if &kinds.0 == original && &kinds.1 == incoming)
+            });
+        if same_replacement {
+            self.refresh_retained_editor_change(card);
+        } else {
+            self.report_retained_editor_change(
+                card,
+                RetainedEditorChangeSource::Replacement(Box::new((
+                    original.clone(),
+                    incoming.clone(),
+                ))),
+            );
+        }
+    }
+
+    fn report_retained_editor_removal(&mut self, card: CardId, retired: bool) {
+        let same_removal = self
+            .shared_views
+            .retained_editor_changes
+            .get(&card)
+            .is_some_and(|change| {
+                matches!(&change.source, RetainedEditorChangeSource::Removal { retired: known }
+                if *known == retired)
+            });
+        if same_removal {
+            self.refresh_retained_editor_change(card);
+        } else {
+            self.report_retained_editor_change(
+                card,
+                RetainedEditorChangeSource::Removal { retired },
+            );
+        }
+    }
+
+    fn report_retained_editor_change(&mut self, card: CardId, source: RetainedEditorChangeSource) {
+        let Some(blocker) = self.retained_editor_blocker(card) else {
+            return;
+        };
+        self.shared_views
+            .retained_editor_changes
+            .insert(card, RetainedEditorChange { source, blocker });
+        self.publish_retained_editor_notice(card);
+    }
+
+    fn publish_retained_editor_notice(&mut self, card: CardId) {
+        let change = &self.shared_views.retained_editor_changes[&card];
+        let guidance = change.blocker.guidance();
+        let message = match change.source {
+            RetainedEditorChangeSource::Replacement(_) => {
+                format!("Another client changed this pane. {guidance}")
+            }
+            RetainedEditorChangeSource::Removal { retired: true } => {
+                format!(
+                    "A pane was closed in another client. The editor stays open here. {guidance}"
+                )
+            }
+            RetainedEditorChangeSource::Removal { retired: false } => {
+                self.kept_here_notice(card, guidance)
+            }
+        };
+        self.report_notice(
+            TransientNotice::warning(message).with_key(NoticeKey::SharedEditorChange(card)),
+        );
+    }
+
+    pub(super) fn clear_retained_editor_change(&mut self, card: CardId) {
+        if self
+            .shared_views
+            .retained_editor_changes
+            .remove(&card)
+            .is_some()
+        {
+            self.resolve_notice(NoticeKey::SharedEditorChange(card));
+        }
+    }
+
+    pub(super) fn clear_retained_editor_changes(&mut self) {
+        self.shared_views.held_editor_placements.clear();
+        for card in std::mem::take(&mut self.shared_views.retained_editor_changes).into_keys() {
+            self.resolve_notice(NoticeKey::SharedEditorChange(card));
+        }
+    }
+
+    pub(super) fn refresh_retained_editor_changes(&mut self) {
+        let cards: Vec<_> = self
+            .shared_views
+            .retained_editor_changes
+            .keys()
+            .copied()
+            .collect();
+        for card in cards {
+            self.refresh_retained_editor_change(card);
+        }
+    }
+
+    pub(super) fn refresh_retained_editor_change(&mut self, card: CardId) {
+        if !self
+            .shared_views
+            .retained_editor_changes
+            .contains_key(&card)
+        {
+            return;
+        }
+        let Some(blocker) = self.retained_editor_blocker(card) else {
+            self.clear_retained_editor_change(card);
+            return;
+        };
+        if let Some(change) = self.shared_views.retained_editor_changes.get_mut(&card)
+            && change.blocker != blocker
+        {
+            change.blocker = blocker;
+            if self.notice_stands(NoticeKey::SharedEditorChange(card)) {
+                self.publish_retained_editor_notice(card);
+            }
+        }
+    }
+
+    fn retained_editor_blocker(&self, card: CardId) -> Option<RetainedEditorBlocker> {
+        let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
+            return None;
+        };
+        if runtime.is_saving() {
+            Some(RetainedEditorBlocker::Saving)
+        } else if runtime.has_editor_recovery() {
+            Some(RetainedEditorBlocker::Recovery)
+        } else if runtime.has_durability_warning() {
+            Some(RetainedEditorBlocker::Durability)
+        } else if runtime.is_dirty() {
+            Some(RetainedEditorBlocker::UnsavedEdits)
+        } else {
+            runtime
+                .blocks_navigation()
+                .then_some(RetainedEditorBlocker::PendingWork)
+        }
+    }
+
     /// `listed` holds every pane the registry's raw views list, which
     /// projecting a view leaves as it is.
     fn project_shared_view_with_cards(
@@ -5697,9 +6091,8 @@ impl Cagents {
             let (pending, saved_copy) = self.preserve_pending_shared_upgrade(id);
             tasks.push(pending);
             retained_upgrades.extend(saved_copy);
-            if matches!(self.cards.get(&id), Some(CardRuntime::Repository(runtime)) if runtime.is_dirty() || runtime.is_saving())
-                || self.shared_chat_has_local_work(id)
-            {
+            let keeps_editor = self.editor_holds_unsaved_work(id);
+            if keeps_editor || self.shared_chat_has_local_work(id) {
                 // Each later read finds the same local pane absent again;
                 // only the read that first kept it here reports a close.
                 let newly_local = !self.shared_views.retained.contains(&id);
@@ -5717,15 +6110,20 @@ impl Cagents {
                 }
                 // Only a canonical removal retires a pane. One merely absent
                 // was never shared, so nothing else closed it.
-                if newly_local {
+                if keeps_editor
+                    && (newly_local || self.shared_views.retained_editor_changes.contains_key(&id))
+                {
+                    self.report_retained_editor_removal(id, view.retired.contains(&id));
+                } else if newly_local {
                     self.status = Some(TransientNotice::warning(if view.retired.contains(&id) {
-                        "A pane was closed in another client. Its unsaved edits are retained here; save or discard them before closing it.".to_string()
+                        "A pane was closed in another client. Its unsaved edits are retained here; save or discard them before closing it.".to_owned()
                     } else {
                         self.kept_here_notice(id, "Its unsaved edits stay here.")
                     }));
                 }
                 continue;
             }
+            self.clear_retained_editor_change(id);
             if self.absence_closes_pane(id, view) {
                 // A new terminal closed this way disappears without a word
                 // (#4380, #4400); leave a trace of which view dropped it.
@@ -5766,6 +6164,13 @@ impl Cagents {
                 {
                     continue;
                 }
+            }
+            if self
+                .shared_views
+                .held_editor_placements
+                .contains(&shared.id)
+            {
+                continue;
             }
             if self.shared_views.quarantined.contains(&shared.id) {
                 // A new terminal its view accepted and fences waits for no
@@ -5965,6 +6370,14 @@ impl Cagents {
                 let exposure = self.exposure(pane.id);
                 self.readmit_held_terminal(pane.id, exposure);
             }
+            if let Some((true, saved)) = &existing
+                && **saved != pane.kind
+                && self.editor_holds_unsaved_work(pane.id)
+            {
+                self.report_retained_editor_replacement(pane.id, saved, &pane.kind);
+                continue;
+            }
+            self.clear_retained_editor_change(pane.id);
             match existing {
                 Some((true, saved)) => {
                     // A resume can be published before its reply. A first send
@@ -5978,14 +6391,6 @@ impl Cagents {
                             || (session.is_unstarted()
                                 && matches!(self.card_state(pane.id).and_then(|card| self.shared_first_send_source(card)),
                                     Some(CardKind::Chat(source)) if source.id == session.id)));
-                    if *saved != pane.kind
-                        && matches!(self.cards.get(&pane.id), Some(CardRuntime::Repository(runtime)) if runtime.is_dirty() || runtime.is_saving())
-                    {
-                        self.status = Some(TransientNotice::warning(
-                            "Another client changed this pane. Save or discard its unsaved edits before adopting that change.",
-                        ));
-                        continue;
-                    }
                     // Start a new conversation keeps the pane's allocation, so
                     // a window still showing the stopped conversation it
                     // replaced would otherwise keep showing it, with actions
@@ -6145,7 +6550,7 @@ impl Cagents {
                 }
             }
         }
-        // A quarantined pane stays where and as this client shows it; without
+        // A held pane stays where and as this client shows it; without
         // a local card here, there is nothing this client may show for it.
         let local_pane = |id: CardId| {
             let card = self.card_state(id)?;
@@ -6157,7 +6562,7 @@ impl Cagents {
             .panes
             .iter()
             .filter_map(|pane| {
-                if !self.shared_views.quarantined.contains(&pane.id) {
+                if !self.keeps_local_projection(pane.id) {
                     Some(Cow::Borrowed(pane))
                 } else if local_members.contains(&pane.id) {
                     local_pane(pane.id).map(Cow::Owned)
@@ -6170,7 +6575,7 @@ impl Cagents {
         let retained = current
             .into_iter()
             .filter(|id| {
-                (self.shared_views.quarantined.contains(id) && !shared.contains(id))
+                (self.keeps_local_projection(*id) && !shared.contains(id))
                     || self.shared_views.retained.contains(id)
                     || self.reopen_pending(*id)
                     || self.awaits_first_publication(*id, view)
@@ -6189,7 +6594,7 @@ impl Cagents {
             // to be published, rather than jumping to the end of the strip
             // meanwhile.
             if shared.contains(&id)
-                || !(self.shared_views.quarantined.contains(&id)
+                || !(self.keeps_local_projection(id)
                     || self.reopen_pending(id)
                     || self.awaits_first_publication(id, view))
             {
@@ -6414,20 +6819,13 @@ impl Cagents {
     /// lists: storage holds its tombstone, and an identity is never reopened.
     /// A fenced pane has a close of its own, and so does a chat whose
     /// started conversation is stopping, or that the daemon refused to stop.
-    ///
-    /// Reads `card_indices`, so a caller first brings them up to date.
     fn closed_here(&self, id: CardId) -> bool {
-        self.card_indices
-            .positions
-            .get(&id)
-            .and_then(|index| self.durable.cards.get(*index))
-            .is_some_and(|card| {
-                card.id == id
-                    && matches!(&card.existence, Existence::Closed { tombstone }
-                        if tombstone.operation_id.is_some()
-                            || (!self.shared_views.quarantined.contains(&id)
-                                && !self.chat_close_returns_through_stop(id)))
-            })
+        self.card_state(id).is_some_and(|card| {
+            matches!(&card.existence, Existence::Closed { tombstone }
+                if tombstone.operation_id.is_some()
+                    || (!self.shared_views.quarantined.contains(&id)
+                        && !self.chat_close_returns_through_stop(id)))
+        })
     }
 
     /// The title a notice names `card` by, open or closed, when it has one.
@@ -6496,6 +6894,7 @@ impl Cagents {
     /// The pane leaves the strip later, in one edit with everything else the
     /// projection changes there: see `SharedViews::strip_detached`.
     fn detach_shared_pane(&mut self, id: CardId) {
+        self.clear_retained_editor_change(id);
         self.shared_views.defaults.remove(&id);
         Arc::make_mut(&mut self.durable)
             .pending_terminal_creations

@@ -3,16 +3,21 @@ package dev.cagents.mobile.android
 import java.io.File
 import javax.xml.parsers.DocumentBuilderFactory
 import kotlin.test.Test
+import dev.cagents.mobile.android.data.ConnectionSettings
 import kotlin.test.assertEquals
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import org.w3c.dom.Element
 
 class ConversationLinksTest {
+    private var paired = "workstation"
+    private fun links() = ConversationLinks { paired }
+
     @Test
     fun aRequestWaitsUntilItsConversationShows() {
-        val links = ConversationLinks()
-        links.request("a")
+        val links = links()
+        links.request("workstation", "a")
         assertEquals("a", links.requested.value)
         links.opened("a")
         assertNull(links.requested.value)
@@ -20,18 +25,45 @@ class ConversationLinksTest {
 
     @Test
     fun showingAnOlderRequestKeepsANewerOne() {
-        val links = ConversationLinks()
-        links.request("a")
-        links.request("b")
+        val links = links()
+        links.request("workstation", "a")
+        links.request("workstation", "b")
         links.opened("a")
         assertEquals("b", links.requested.value)
     }
 
     @Test
     fun aBlankSessionAsksForNothing() {
-        val links = ConversationLinks()
-        links.request(" ")
+        val links = links()
+        links.request("workstation", " ")
         assertNull(links.requested.value)
+    }
+
+    /** A notification left from the computer the phone was paired with before opens nothing: its sessions aren't this one's. */
+    @Test
+    fun aLinkToAnotherComputerOpensNothing() {
+        val links = links()
+        links.request("laptop", "a")
+        assertNull(links.requested.value)
+        paired = "laptop"
+        links.request("laptop", "a")
+        assertEquals("a", links.requested.value)
+    }
+
+    @Test
+    fun eachSessionsLinkHasItsOwnRequestCode() {
+        val codes = listOf("workstation" to "a", "workstation" to "b", "laptop" to "a")
+            .map { (computer, session) -> ConversationLinks.requestCode(computer, session) }
+        assertEquals(codes.size, codes.toSet().size)
+        assertTrue(0 !in codes)
+    }
+
+    @Test
+    fun aComputerIdIsStableAndTellsComputersApart() {
+        val computer = ConnectionSettings(hosts = listOf("workstation.local"), user = "person")
+        assertEquals(computer.computerId, computer.copy(name = "workstation").computerId)
+        assertNotEquals(computer.computerId, computer.copy(user = "other").computerId)
+        assertEquals(32, computer.computerId.length)
     }
 
     private val android = "http://schemas.android.com/apk/res/android"

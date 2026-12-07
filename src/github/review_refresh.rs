@@ -1,7 +1,7 @@
 //! One small request detects revision/conversation changes and refreshes viewed marks.
 use super::*;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewRefresh {
     pub context: ReviewContext,
     pub files: PullRequestFilePage,

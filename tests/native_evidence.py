@@ -224,7 +224,6 @@ STUBS = {
                 esac
             done
             # Publish this launch's diagnostics before the harness can see its window.
-            printf '%s\\n' "${CAGENTS_UI_TRACE:-unset}" > "$STUB_LOG/ui-trace"
             env > "$STUB_LOG/ui-env"
             printf '%s\\n' "${RUST_LOG:-unset}" > "$STUB_LOG/ui-rust-log"
             # Replace atomically: a polling reader must never see it empty.
@@ -1252,33 +1251,40 @@ class Evidence(unittest.TestCase):
                 self.assertTrue((self.logs / "ui-ran").is_file())
                 self.run_tool("stop")
 
-    def test_ui_trace_reaches_only_the_session_that_asked_for_it(self) -> None:
+    def test_diagnostics_are_scoped_to_the_session_that_enabled_them(self) -> None:
         self.built()
-        for options, expected in (([], "unset"), (["--ui-trace"], "1"), ([], "unset")):
-            with self.subTest(options=options):
+        workspace_filter = (
+            "cagents=debug,cagentsd=debug,cagents::workspace_pipeline=debug,"
+            "cagents::workspace_projection=trace,warn"
+        )
+        daemon_filter = "cagents_chat_host::chat::runtime=debug,warn"
+        names = {"CAGENTS_UI_TRACE", "CAGENTS_UI_LAUNCH_HANDSHAKE", "CAGENTS_PROJECTION_ORACLE", "RUST_LOG"}
+        cases = (
+            ("default", [], {}),
+            ("UI trace", ["--ui-trace"], {"CAGENTS_UI_TRACE": "1"}),
+            ("launch handshake", ["--launch-handshake"], {"CAGENTS_UI_LAUNCH_HANDSHAKE": "1"}),
+            ("projection oracle", ["--projection-oracle"], {"CAGENTS_PROJECTION_ORACLE": "1"}),
+            ("daemon trace", ["--daemon-trace", daemon_filter], {"RUST_LOG": daemon_filter}),
+            ("workspace trace", ["--workspace-trace"], {"RUST_LOG": workspace_filter}),
+            ("reset", [], {}),
+        )
+        # Every launch verifies all these flags, including the previous
+        # launch's flag even when the next launch enables another one.
+        for mode, options, expected in cases:
+            with self.subTest(mode=mode):
                 (self.logs / "ui-ran").unlink(missing_ok=True)
                 self.run_tool("start", "after", *options)
-                self.assertEqual((self.logs / "ui-trace").read_text(), f"{expected}\n")
-                self.run_tool("stop")
-
-    def test_launch_handshake_reaches_only_the_session_that_asked_for_it(self) -> None:
-        self.built()
-        for options, expected in (([], False), (["--launch-handshake"], True), ([], False)):
-            with self.subTest(options=options):
-                (self.logs / "ui-ran").unlink(missing_ok=True)
-                self.run_tool("start", "after", *options)
-                environment = (self.logs / "ui-env").read_text().splitlines()
-                self.assertEqual("CAGENTS_UI_LAUNCH_HANDSHAKE=1" in environment, expected)
-                self.run_tool("stop")
-
-    def test_projection_oracle_reaches_only_the_session_that_asked_for_it(self) -> None:
-        self.built()
-        for options, expected in (([], False), (["--projection-oracle"], True), ([], False)):
-            with self.subTest(options=options):
-                (self.logs / "ui-ran").unlink(missing_ok=True)
-                self.run_tool("start", "after", *options)
-                environment = (self.logs / "ui-env").read_text().splitlines()
-                self.assertEqual("CAGENTS_PROJECTION_ORACLE=1" in environment, expected)
+                lines = (self.logs / "ui-env").read_text().splitlines()
+                actual = {name: value for name, _, value in (line.partition("=") for line in lines)
+                          if name in names}
+                self.assertEqual(actual, expected)
+                arguments = shlex.split((self.logs / "runner").read_text().splitlines()[-1])
+                if "--daemon-trace" in options:
+                    log = str(self.task / "logs/daemon-after.log")
+                    self.assertEqual(arguments[arguments.index("--daemon-log") + 1], log)
+                else:
+                    self.assertNotIn("--daemon-log", arguments)
+                self.assertNotIn("RUST_LOG=", self.run_tool("cli", "print-env").stdout)
                 self.run_tool("stop")
 
     def test_scoped_ui_fixture_leaves_daemon_env_and_cli_as_user_and_resets_on_next_start(self) -> None:
@@ -1325,32 +1331,7 @@ class Evidence(unittest.TestCase):
         self.assertFalse((self.logs / "runner").exists())
         self.assertTrue(self.lock_is_free(self.native_lock))
 
-    def test_workspace_trace_reaches_only_the_session_that_asked_for_it(self) -> None:
-        self.built()
-        tracing = "cagents=debug,cagentsd=debug,cagents::workspace_pipeline=debug,cagents::workspace_projection=trace,warn"
-        for options, expected in (([], "unset"), (["--workspace-trace"], tracing), ([], "unset")):
-            with self.subTest(options=options):
-                (self.logs / "ui-ran").unlink(missing_ok=True)
-                self.run_tool("start", "after", *options)
-                self.assertEqual((self.logs / "ui-rust-log").read_text(), f"{expected}\n")
-                self.assertNotIn("RUST_LOG=", self.run_tool("cli", "print-env").stdout)
-                self.run_tool("stop")
-
-    def test_daemon_trace_logs_the_daemon_of_only_the_session_that_asked_for_it(self) -> None:
-        self.built()
-        log = str(self.task / "logs/daemon-after.log")
-        for options, expected in (([], None), (["--daemon-trace", "cagents_chat_host::chat::runtime=debug,warn"], log), ([], None)):
-            with self.subTest(options=options):
-                (self.logs / "ui-ran").unlink(missing_ok=True)
-                self.run_tool("start", "after", *options)
-                arguments = shlex.split((self.logs / "runner").read_text().splitlines()[-1])
-                if expected is None:
-                    self.assertNotIn("--daemon-log", arguments)
-                    self.assertEqual((self.logs / "ui-rust-log").read_text(), "unset\n")
-                else:
-                    self.assertEqual(arguments[arguments.index("--daemon-log") + 1], expected)
-                    self.assertEqual((self.logs / "ui-rust-log").read_text(), "cagents_chat_host::chat::runtime=debug,warn\n")
-                self.run_tool("stop")
+    def test_daemon_trace_requires_its_log_filter(self) -> None:
         missing = self.run_tool("start", "after", "--daemon-trace", check=False)
         self.assertEqual(missing.returncode, 2)
         self.assertIn("--daemon-trace needs a RUST_LOG filter", missing.stderr)
@@ -3368,7 +3349,10 @@ class RemoteEvidence(unittest.TestCase):
                 sys.exit(128 + number)
             for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
                 signal.signal(number, stop)
-            (root / "ssh-pid").write_text(str(os.getpid()))
+            # Publish readiness only after the PID can be read in full.
+            ready = root / "ssh-pid.ready"
+            ready.write_text(str(os.getpid()))
+            ready.replace(root / "ssh-pid")
             signal.pause()
         """))
         # Each connection the wrapper makes, held open where it is made, the
@@ -3417,11 +3401,13 @@ class RemoteEvidence(unittest.TestCase):
                     signal_file = self.logs / "ssh-signal"
                     pid_file.unlink(missing_ok=True)
                     signal_file.unlink(missing_ok=True)
-                    # A tool that changed since the last build makes the
-                    # wrapper send it again, and a new source state builds.
-                    (self.tool / "scripts/stamp").write_text(f"{stage} {number}\n")
-                    (checkout / "src.rs").write_text(f"{stage} {number}\n")
-                    arguments = ["shot", "home"] if stage == "status" else ["build", "before", str(checkout)]
+                    arguments = ["build", "before", str(checkout)]
+                    if stage == "status":
+                        arguments = ["shot", "home"]
+                    elif stage in ("checkout", "build", "stopped", "stopped-wrapper"):
+                        # These holds address a host build. Use the route that
+                        # builds there without staging local executables first.
+                        arguments.append("--integrated")
                     with (self.logs / "cancel-output").open("w") as output:
                         process = subprocess.Popen(
                             [str(SCRIPT), "--remote", "buildhost", "--task", str(self.task), *arguments],
@@ -3467,7 +3453,13 @@ class RemoteEvidence(unittest.TestCase):
                             except ProcessLookupError:
                                 pass
                         if process.poll() is None:
-                            process.kill()
+                            # Let the supervisor drain its connections even if
+                            # an assertion failed before the PID was captured.
+                            process.terminate()
+                            try:
+                                process.wait(timeout=HANG_GUARD)
+                            except subprocess.TimeoutExpired:
+                                process.kill()
                         process.wait(timeout=HANG_GUARD)
 
     def test_a_lost_connection_ends_what_it_started_on_the_host(self) -> None:
@@ -3478,10 +3470,17 @@ class RemoteEvidence(unittest.TestCase):
             import signal
             from pathlib import Path
             root = Path(os.environ["STUB_LOG"])
+
+            def publish(name, pid):
+                receipt = root / name
+                pending = receipt.with_suffix(".pending")
+                pending.write_text(str(pid))
+                pending.replace(receipt)
+
             signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
-            (root / "held").write_text(str(os.getpid()))
+            publish("held", os.getpid())
             sent = signal.sigwaitinfo({signal.SIGTERM})
-            (root / "held-ended").write_text(str(sent.si_pid))
+            publish("held-ended", sent.si_pid)
             raise SystemExit(128 + signal.SIGTERM)
         """))
         checkout = self.checkout("after", {"src.rs": "fn main() {}\n"})
@@ -3503,9 +3502,12 @@ class RemoteEvidence(unittest.TestCase):
             with process.stdin:
                 process.stdin.write(script)
 
-        def wait_for(condition) -> None:
+        def wait_for(observe):
             deadline = time.monotonic() + HANG_GUARD
-            while not condition() and time.monotonic() < deadline:
+            while True:
+                observed = observe()
+                if observed or time.monotonic() >= deadline:
+                    return observed
                 time.sleep(0.02)
 
         held = None
@@ -3526,36 +3528,42 @@ class RemoteEvidence(unittest.TestCase):
             def children(pid: int) -> set[int]:
                 try:
                     return set(map(int, Path(f"/proc/{pid}/task/{pid}/children").read_text().split()))
-                except FileNotFoundError:
+                except (FileNotFoundError, ProcessLookupError):
                     return set()
 
             def comm(pid: int) -> str:
                 try:
                     return Path(f"/proc/{pid}/comm").read_text().strip()
-                except FileNotFoundError:
+                except (FileNotFoundError, ProcessLookupError):
                     return ""
 
             def watchers() -> list[int]:
                 return [pid for pid in children(host) - {main}
                         if any(comm(nap) == "sleep" for nap in children(pid))]
 
-            wait_for(lambda: len(watchers()) == 1)
-            self.assertEqual(len(watchers()), 1, children(host))
-            watcher = watchers()[0]
+            observed_watchers = wait_for(watchers)
+            self.assertEqual(len(observed_watchers), 1, children(host))
+            (watcher,) = observed_watchers
             # The connection is the stand-in sshd above it; its client, the
             # ssh this machine runs, goes as if the network had.
             connection = host
             while Path(f"/proc/{connection}/comm").read_text().strip() != "sshd-session":
                 connection = parent(connection)
                 self.assertGreater(connection, 1, "no stand-in sshd above the host's work")
-            os.kill(parent(connection), signal.SIGKILL)
-            self.assertNotEqual(process.wait(timeout=HANG_GUARD), 0)
-            wait_for(lambda: (self.logs / "held-ended").exists())
-            self.assertTrue((self.logs / "held-ended").exists(), "the host's work outlived its connection")
-            # Ended by the watcher, for its connection's end, not by anything here.
-            self.assertEqual(int((self.logs / "held-ended").read_text()), watcher)
-            self.assertFalse(Path(f"/proc/{connection}").exists() and
-                             Path(f"/proc/{connection}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z")
+            self.assertEqual(parent(connection), process.pid)
+            connection_exit = os.pidfd_open(connection)
+            try:
+                watch = select.poll()
+                watch.register(connection_exit, select.POLLIN)
+                process.kill()
+                self.assertNotEqual(process.wait(timeout=HANG_GUARD), 0)
+                wait_for(lambda: (self.logs / "held-ended").exists())
+                self.assertTrue((self.logs / "held-ended").exists(), "the host's work outlived its connection")
+                # The recorded signal came from the watcher after the connection ended.
+                self.assertEqual(int((self.logs / "held-ended").read_text()), watcher)
+                self.assertTrue(watch.poll(0), "the watched connection did not exit")
+            finally:
+                os.close(connection_exit)
         finally:
             if process.poll() is None:
                 process.kill()

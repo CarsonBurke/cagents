@@ -788,13 +788,13 @@ pub fn tooltip_beside<'a, Message: 'a>(
 /// otherwise; give the control the reason as its accessible description too.
 pub fn disabled_tooltip<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
-    reason: impl Into<Cow<'a, str>>,
+    reason: impl Into<TipBody<'a>>,
 ) -> Element<'a, Message> {
     Effect {
         content: content.into(),
         kind: Kind::Tooltip,
         tip: Some(Tip {
-            label: TipBody::Text(reason.into()),
+            label: reason.into(),
             placement: TipPlacement::Below,
             explains_disabled: true,
             content: None,
@@ -2824,12 +2824,17 @@ fn tip_label_surface<'a, Message: 'a>(label: Cow<'a, str>) -> Element<'a, Messag
     // The shell's type scale owns this size. Tooltip text is the whole
     // content of its surface rather than secondary metadata beside something
     // else, so it takes the body role; `design::caption` also mutes its
-    // color, which an overlay with its own background must not do.
-    cosmic::widget::container(crate::design::body(label))
-        .class(crate::design::transparent())
-        .padding([space::XS, space::S])
-        .max_width(TIP_MAX_WIDTH)
-        .into()
+    // color, which an overlay with its own background must not do. A label
+    // is often one long name, such as a file's or a path, which has no word
+    // break to wrap at: it breaks between glyphs rather than running past
+    // the tip's edge, where it would be cut off.
+    cosmic::widget::container(
+        crate::design::body(label).wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph),
+    )
+    .class(crate::design::transparent())
+    .padding([space::XS, space::S])
+    .max_width(TIP_MAX_WIDTH)
+    .into()
 }
 
 // Distinct tags prevent a positional diff from reusing a tooltip's clock as a
@@ -5741,6 +5746,63 @@ mod tests {
         assert!(tip_opens(
             disabled_tooltip(button(), "Opening agent…"),
             true
+        ));
+    }
+
+    /// A disabled icon button hides the tooltip that names it, unless it was
+    /// given a reason, which shows on it while disabled and gives way to the
+    /// name once it can be pressed again.
+    #[test]
+    fn a_disabled_icon_button_shows_its_reason_rather_than_its_name() {
+        use crate::ui_controls::{Icon, icon_button};
+        let control = |enabled: bool, reason: bool| -> Element<'static, u8> {
+            let mut control =
+                icon_button(Icon::Edit, "Edit draft comment").on_press_maybe(enabled.then_some(1));
+            if reason {
+                control = control.disabled_reason("Wait for the GitHub write to finish");
+            }
+            control.into()
+        };
+        assert!(
+            tip_opens(control(true, false), false),
+            "enabled, it is named"
+        );
+        assert!(
+            tip_opens(control(true, true), false),
+            "a reason doesn't hide the name"
+        );
+        assert!(
+            !tip_opens(control(false, false), false),
+            "disabled without a reason"
+        );
+        for press in [false, true] {
+            assert!(
+                tip_opens(control(false, true), press),
+                "disabled with a reason (pressed: {press})"
+            );
+        }
+    }
+
+    /// An icon button kept a Tab stop while disabled says why on its tooltip,
+    /// so that tooltip opens to the pointer; a plain disabled icon button's
+    /// tooltip only names what it can't do now, and stays away.
+    #[test]
+    fn a_disabled_focus_stop_icon_button_shows_its_reason() {
+        use crate::ui_controls::{Icon, icon_button};
+        let reason = || RichTip::new("Can’t push").note("This branch’s upstream couldn’t be read.");
+        for press in [false, true] {
+            assert!(
+                tip_opens(icon_button(Icon::Push, reason()).focus_stop().into(), press),
+                "pressed: {press}"
+            );
+        }
+        assert!(!tip_opens(icon_button(Icon::Push, reason()).into(), false));
+        assert!(tip_opens(
+            icon_button(Icon::Push, "Push")
+                .focus_stop()
+                .on_press(1)
+                .into(),
+            false
         ));
     }
 

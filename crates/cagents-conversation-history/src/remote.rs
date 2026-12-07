@@ -6,7 +6,10 @@ use crate::account::{
 };
 use crate::device_service::{Operation, ReadConnection, ReadFailure, Reply as DeviceReply};
 use crate::wire::{Reply, Request};
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 /// What a device too old to list its conversations is told to do. Without
 /// one, the daemon is this computer's, older than this window.
@@ -38,20 +41,36 @@ fn failure(failure: ReadFailure) -> String {
 
 /// A connection to ask on; one that can't be made has listed nothing yet.
 fn connect() -> Result<ReadConnection, String> {
-    open_connection().map_err(|failure| match failure {
-        ReadFailure::Disconnected { device, detail } => {
-            tracing::warn!(%detail, "could not reach the device to list its conversations");
-            format!(
-                "Couldn't reach {device} to list its conversations. Open Resume again once \
-                     {device} is back."
-            )
-        }
-        ReadFailure::Failed(message) => message,
-    })
+    open_connection().map_err(connection_failure)
 }
 
 fn open_connection() -> Result<ReadConnection, ReadFailure> {
     ReadConnection::open(crate::terminal_ipc::CONVERSATION_HISTORY_PROTOCOL, outdated)
+}
+
+/// A restore can proceed through its existing fallback if the saved history
+/// cannot confirm a held message or resume point promptly.
+fn connect_for_history_check() -> Result<ReadConnection, String> {
+    const HISTORY_CHECK_BUDGET: Duration = Duration::from_secs(5);
+    ReadConnection::open_until(
+        crate::terminal_ipc::CONVERSATION_HISTORY_PROTOCOL,
+        outdated,
+        Instant::now() + HISTORY_CHECK_BUDGET,
+    )
+    .map_err(connection_failure)
+}
+
+fn connection_failure(failure: ReadFailure) -> String {
+    match failure {
+        ReadFailure::Disconnected { device, detail } => {
+            tracing::warn!(%detail, "could not reach the device to list its conversations");
+            format!(
+                "Couldn't reach {device} to list its conversations. Open Resume again once \
+                 {device} is back."
+            )
+        }
+        ReadFailure::Failed(message) => message,
+    }
 }
 
 fn ask(connection: &mut ReadConnection, request: &Request) -> Result<Reply, String> {
@@ -198,38 +217,97 @@ pub fn delivered(
         anchors,
         prompt,
     };
-    match ask(&mut connect()?, &request)? {
+    match ask(&mut connect_for_history_check()?, &request)? {
         Reply::Delivered(delivered) => Ok(delivered),
         _ => Err(unexpected()),
     }
 }
 
 /// For each of `checks`, whether the device's saved history has moved on
-/// past the turn, in order, asked at most [`crate::wire::MAX_CHECKS`] at a
-/// time on one connection.
+/// past the turn, in order. Confirmed batches survive a later refusal or an
+/// exhausted deadline. An unanswered check leaves its conversation on offer.
 pub fn advanced(
     checks: Vec<(crate::chat::Launch, crate::update::in_flight::ResumePoint)>,
-) -> Result<Vec<bool>, String> {
-    let mut connection = connect()?;
-    let mut answers = Vec::with_capacity(checks.len());
-    for chunk in checks.chunks(crate::wire::MAX_CHECKS) {
+) -> Vec<bool> {
+    if checks.is_empty() {
+        return Vec::new();
+    }
+    let mut answers = vec![false; checks.len()];
+    let result = connect_for_history_check().and_then(|mut connection| {
+        read_advanced_batches(&checks, &mut answers, |request| {
+            ask(&mut connection, request)
+        })
+    });
+    if let Err(error) = result {
+        tracing::warn!(%error, "the device couldn't say whether some interrupted conversations moved on");
+    }
+    answers
+}
+
+fn read_advanced_batches(
+    checks: &[(crate::chat::Launch, crate::update::in_flight::ResumePoint)],
+    answers: &mut [bool],
+    mut ask: impl FnMut(&Request) -> Result<Reply, String>,
+) -> Result<(), String> {
+    use crate::wire::MAX_CHECKS;
+
+    for (checks, answers) in checks
+        .chunks(MAX_CHECKS)
+        .zip(answers.chunks_mut(MAX_CHECKS))
+    {
         let request = Request::Advanced {
-            checks: chunk.to_vec(),
+            checks: checks.to_vec(),
         };
-        match ask(&mut connection, &request)? {
-            Reply::Advanced(found) if found.len() == chunk.len() => answers.extend(found),
+        match ask(&request)? {
+            Reply::Advanced(found) if found.len() == checks.len() => {
+                answers.copy_from_slice(&found)
+            }
             _ => return Err(unexpected()),
         }
     }
-    Ok(answers)
+    Ok(())
 }
 
 /// The permission mode a draft of the device's `launch` starts in, read from
 /// the device's provider configuration as
 /// [`crate::chat::draft_permission::draft`] reads this computer's.
 pub fn draft_permission(launch: crate::chat::Launch) -> Result<Option<String>, String> {
-    match ask(&mut connect()?, &Request::DraftPermission { launch })? {
+    match ask(
+        &mut connect()?,
+        &Request::DraftPermission {
+            launch,
+            remembered: None,
+        },
+    )? {
         Reply::DraftPermission(mode) => Ok(mode),
+        _ => Err(unexpected()),
+    }
+}
+
+/// Resolve an inherited permission against policy on the selected device.
+/// A daemon that supplies only the ordinary preview has approved no override.
+pub fn remembered_draft_permission(
+    launch: crate::chat::Launch,
+    remembered: String,
+) -> Result<crate::wire::DraftPermissionResolution, String> {
+    let reply = ask(
+        &mut connect()?,
+        &Request::DraftPermission {
+            launch,
+            remembered: Some(remembered),
+        },
+    )?;
+    checked_draft_permission(reply)
+}
+
+fn checked_draft_permission(
+    reply: Reply,
+) -> Result<crate::wire::DraftPermissionResolution, String> {
+    match reply {
+        Reply::DraftPermissionResolved(resolution) => Ok(resolution),
+        Reply::DraftPermission(_) => {
+            Err("Update the device to verify a remembered permission mode.".into())
+        }
         _ => Err(unexpected()),
     }
 }
@@ -273,5 +351,76 @@ pub fn agent(
             missing,
         }),
         _ => Err(unexpected()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::MAX_CHECKS;
+
+    #[test]
+    fn a_legacy_draft_preview_cannot_authorize_a_launch_mode() {
+        let legacy = Reply::DraftPermission(Some("bypassPermissions".into()));
+        assert!(checked_draft_permission(legacy).is_err());
+        let verified = crate::wire::DraftPermissionResolution {
+            mode: Some("acceptEdits".into()),
+            apply_remembered: false,
+        };
+        assert_eq!(
+            checked_draft_permission(Reply::DraftPermissionResolved(verified.clone())),
+            Ok(verified)
+        );
+    }
+
+    #[test]
+    fn answered_advancement_checks_survive_a_failed_later_batch() {
+        let launch = crate::chat::Launch {
+            provider: crate::agent::Provider::Codex,
+            recipe: crate::model::LaunchRecipe {
+                program: "codex".into(),
+                arguments: Vec::new(),
+                working_directory: "/fixture".into(),
+                environment: Default::default(),
+                unset_environment: Default::default(),
+            },
+            session_id: Some("fixture-thread".into()),
+            draft_model: None,
+        };
+        let point: crate::update::in_flight::ResumePoint =
+            serde_json::from_value(serde_json::json!({
+                "provider": "Codex",
+                "session": "fixture-thread",
+                "turn": "fixture-turn",
+            }))
+            .unwrap();
+        let checks = vec![(launch, point); MAX_CHECKS + 2];
+        let mut answered = vec![false; checks.len()];
+        let mut calls = 0;
+        let outcome = read_advanced_batches(&checks, &mut answered, |request| {
+            let Request::Advanced { checks } = request else {
+                panic!("the read must request advancement");
+            };
+            calls += 1;
+            match calls {
+                1 => {
+                    assert_eq!(checks.len(), MAX_CHECKS);
+                    let mut found = vec![false; MAX_CHECKS];
+                    found[0] = true;
+                    found[MAX_CHECKS - 1] = true;
+                    Ok(Reply::Advanced(found))
+                }
+                2 => {
+                    assert_eq!(checks.len(), 2);
+                    Err("the fixture withheld this reply until the deadline".into())
+                }
+                _ => panic!("a failed batch uses the remaining fallback"),
+            }
+        });
+        assert!(outcome.is_err());
+        assert_eq!(calls, 2);
+        assert!(answered[0] && answered[MAX_CHECKS - 1]);
+        assert_eq!(answered.iter().filter(|&&answer| answer).count(), 2);
+        assert_eq!(&answered[MAX_CHECKS..], &[false, false]);
     }
 }

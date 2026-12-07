@@ -3,6 +3,9 @@
 
 #[cfg(feature = "host")]
 pub mod device;
+#[cfg(feature = "ui")]
+mod device_review;
+mod files;
 mod history_mutations;
 mod index;
 
@@ -15,6 +18,8 @@ mod isolated_git;
 #[path = "../../../tests/support/repository_scale.rs"]
 mod scale_support;
 
+#[cfg(feature = "ui")]
+pub use device_review::{DeviceReview, review_outdated, window_review};
 pub use history_mutations::HistoryMutations;
 pub use index::Index;
 
@@ -26,14 +31,7 @@ use cagents::repository::{
 
 const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
 
-/// How a device's daemon begins its refusal of a request it can't read,
-/// which is how one from before a request was added answers it.
-pub const UNREADABLE_REQUEST: &str = "The device could not read this request";
-
-/// Whether `error`, a device's refusal, says it predates the request.
-pub fn predates_request(error: &str) -> bool {
-    error.starts_with(UNREADABLE_REQUEST)
-}
+pub use cagents::repository::{UNREADABLE_REQUEST, predates_request};
 
 /// Answers the request against the worktree it names. A device mutation carries
 /// the checkout it selected before acquiring the device lock.
@@ -147,6 +145,15 @@ fn run<E: ProcessExecutor>(
             &branches,
             cancellation,
         )),
+        RepositoryRequest::FileInventory { worktree, previous } => RepositoryReply::FileInventory(
+            service.file_inventory(&worktree, previous, cancellation)?,
+        ),
+        RepositoryRequest::ReadFile(request) => RepositoryReply::File(files::read(&request)?),
+        RepositoryRequest::WriteFile(request) => RepositoryReply::FileWritten(files::write(
+            &request,
+            checkout,
+            cagents::fs_safety::sync_directory,
+        )?),
         RepositoryRequest::CreatePullRequest { request, .. } => {
             RepositoryReply::PullRequestCreated(
                 service
@@ -155,6 +162,11 @@ fn run<E: ProcessExecutor>(
                     .map_err(|error| error.to_string()),
             )
         }
+        // The daemon builds each of its commands; the window sends values.
+        RepositoryRequest::Review {
+            worktree,
+            operation,
+        } => RepositoryReply::Review(operation.answer(service, &worktree, cancellation)),
     })
 }
 
@@ -208,13 +220,59 @@ pub fn answer_repository(
         )
         .map_err(|error| error.to_string());
     }
-    use cagents::device_service::{Operation, Reply, request_for_reader};
+    ask_device(request, cagents::device_service::request_for_reader)
+}
+
+#[cfg(feature = "ui")]
+pub enum DeviceMentionFailure {
+    TimedOut,
+    Failed(String),
+}
+
+#[cfg(feature = "ui")]
+impl From<String> for DeviceMentionFailure {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+/// Reads the file suggestions on the selected device before the transport
+/// deadline, including the connection's handshake and authentication.
+#[cfg(feature = "ui")]
+pub fn read_device_mention_files(
+    worktree: std::path::PathBuf,
+    previous: Option<cagents::repository::MentionFilesDigest>,
+    deadline: std::time::Instant,
+) -> Result<cagents::repository::MentionFilesRead, DeviceMentionFailure> {
+    use cagents::control::ControlError;
+
+    ask_device(
+        RepositoryRequest::MentionFiles { worktree, previous },
+        |operation| {
+            cagents::device_service::request_read_until(operation, deadline).map_err(|error| {
+                match error {
+                    ControlError::DeviceReadTimeout => DeviceMentionFailure::TimedOut,
+                    error => DeviceMentionFailure::Failed(error.reason()),
+                }
+            })
+        },
+    )?
+    .into_mention_files()
+    .map_err(DeviceMentionFailure::from)
+}
+
+#[cfg(feature = "ui")]
+fn ask_device<E: From<String>>(
+    request: RepositoryRequest,
+    send: impl FnOnce(cagents::device_service::Operation) -> Result<cagents::device_service::Reply, E>,
+) -> Result<RepositoryReply, E> {
+    use cagents::device_service::{Operation, Reply};
 
     let request = serde_json::to_string(&request).map_err(|error| error.to_string())?;
-    match request_for_reader(Operation::Repository(request))? {
+    match send(Operation::Repository(request))? {
         Reply::Repository(encoded) => serde_json::from_str(&encoded)
-            .map_err(|error| format!("The device's answer could not be read: {error}")),
-        _ => Err("Unexpected device response".into()),
+            .map_err(|error| format!("The device's answer could not be read: {error}").into()),
+        _ => Err("Unexpected device response".to_owned().into()),
     }
 }
 

@@ -158,17 +158,22 @@ mod tests {
     use super::*;
     #[test]
     fn partial_frame_progress_does_not_extend_the_absolute_deadline() {
-        // The peer announces a frame and then trickles its body a byte at a
-        // time without end. A deadline that each byte renewed would never
-        // expire, so returning at all proves it is absolute.
+        // Queue the header and some of the body before the receiver's
+        // deadline starts. The peer can then keep trickling bytes without
+        // putting fixture setup in a race with that deadline.
         let (reader, mut writer) = UnixStream::pair().unwrap();
+        writer
+            .write_all(&(super::super::MAX_FRAME as u32).to_le_bytes())
+            .unwrap();
+        writer.write_all(b" ").unwrap();
         let (release, wait) = crossbeam_channel::bounded(1);
         let peer = std::thread::spawn(move || {
-            writer
-                .write_all(&(super::super::MAX_FRAME as u32).to_le_bytes())
-                .unwrap();
-            while writer.write_all(b" ").is_ok() {
-                if wait.recv_timeout(Duration::from_millis(5)).is_ok() {
+            while matches!(
+                wait.recv_timeout(Duration::from_millis(5)),
+                Err(crossbeam_channel::RecvTimeoutError::Timeout)
+            ) {
+                if let Err(error) = writer.write_all(b" ") {
+                    assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
                     break;
                 }
             }
@@ -181,6 +186,24 @@ mod tests {
         peer.join().unwrap();
         assert!(error.contains("deadline"), "{error}");
     }
+    #[test]
+    fn an_expired_receive_leaves_a_buffered_frame_unread() {
+        let (mut reader, mut writer) = UnixStream::pair().unwrap();
+        // A complete JSON frame is readable immediately even though its
+        // original deadline has already expired.
+        let frame = b"\x04\0\0\0null";
+        writer.write_all(frame).unwrap();
+        let deadline = Instant::now();
+        assert_eq!(
+            receive_until::<serde_json::Value>(&reader, deadline),
+            Err(actor_transport::DEADLINE.into())
+        );
+        let mut buffered = [0; 8];
+        reader.set_nonblocking(true).unwrap();
+        reader.read_exact(&mut buffered).unwrap();
+        assert_eq!(&buffered, frame);
+    }
+
     #[test]
     fn stalled_frame_write_is_bounded_and_oversized_response_is_refused_before_body_read() {
         let (writer, reader) = UnixStream::pair().unwrap();

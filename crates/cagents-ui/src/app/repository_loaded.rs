@@ -89,9 +89,8 @@ impl Cagents {
         if self.project_ui.resolving_picks.contains_key(&project_id) {
             return Task::none();
         }
-        self.project_ui
-            .resolving_picks
-            .insert(project_id, self.project_ui.closed.clone());
+        let closed = self.project_close_observations();
+        self.project_ui.resolving_picks.insert(project_id, closed);
         let known = self
             .sidebar_model
             .projects
@@ -181,16 +180,20 @@ impl Cagents {
             return Task::none();
         }
         if self.project_ui.closed.contains(&repository) {
-            if !closed_at_selection.contains(&repository) {
+            let Some(&observed) = closed_at_selection.get(&repository) else {
                 self.status = Some(TransientNotice::warning(
                     "The project closed while it was opening. Open it again.",
                 ));
                 return Task::none();
-            }
+            };
             self.cancel_published_project_reopen(&repository);
-            self.project_ui
-                .reopening
-                .insert(project_id, repository.clone());
+            self.project_ui.reopening.insert(
+                project_id,
+                super::project_ui::ProjectReopenTarget {
+                    repository: repository.clone(),
+                    observed,
+                },
+            );
         }
 
         if self.sidebar_model.projects.is_empty() {
@@ -217,9 +220,20 @@ impl Cagents {
                 if *key != loaded.project.repository {
                     return Err("The selected folder changed projects. Open it again.".into());
                 }
+                let target = self
+                    .project_ui
+                    .reopening
+                    .get(&project_id)
+                    .filter(|target| target.repository == *key);
+                let shared_closed = self.workspace_model.closed_projects.contains(key);
                 if self.project_ui.removing.contains_key(key)
-                    || (self.project_ui.closed.contains(key)
-                        && self.project_ui.reopening.get(&project_id) != Some(key))
+                    || (self.project_ui.closed.contains(key) && target.is_none())
+                    || (shared_closed
+                        && !target
+                            .and_then(|target| target.observed)
+                            .is_some_and(|observed| {
+                                observed.registry == self.workspace_model.identity
+                            }))
                 {
                     return Err("The project closed while it was opening. Open it again.".into());
                 }
@@ -275,7 +289,13 @@ impl Cagents {
         match result {
             Ok(loaded) => 'loaded: {
                 let repository = &loaded.project.repository;
-                if open_cards && self.project_ui.reopening.get(&project_id) == Some(repository) {
+                if open_cards
+                    && self
+                        .project_ui
+                        .reopening
+                        .get(&project_id)
+                        .is_some_and(|target| target.repository == *repository)
+                {
                     // Only the validated picker load may lift the tombstone.
                     // Background reads still see the project as closed.
                     self.project_ui.closed.remove(repository);
@@ -387,6 +407,7 @@ impl Cagents {
                     self.github_availability.remove(&project_id);
                     self.review_repositories.remove(&project_id);
                     self.review_watches.remove(&project_id);
+                    self.sync_review_request_tracking();
                     self.sync_worktree_operation_rows();
                     self.sidebar_model.data_state = SidebarDataState::Ready;
                     if open_cards && !self.refuse_in_deleting_worktree(&worktree) {
@@ -590,8 +611,8 @@ impl Cagents {
                 ]);
             }
             Err(error) => {
-                if let Some(repository) = self.project_ui.reopening.remove(&project_id) {
-                    self.cancel_published_project_reopen(&repository);
+                if let Some(target) = self.project_ui.reopening.remove(&project_id) {
+                    self.cancel_published_project_reopen(&target.repository);
                 }
                 let unavailable = GitHubAvailability::Failed {
                     detail: error.clone(),

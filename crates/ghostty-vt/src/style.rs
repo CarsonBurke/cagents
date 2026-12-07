@@ -3,7 +3,10 @@
 use crate::ffi;
 
 /// A cell's colors and text attributes.
-#[expect(clippy::struct_excessive_bools, reason = "SGR attributes are independent switches")]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "SGR attributes are independent switches"
+)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Style {
     /// The text color.
@@ -138,8 +141,8 @@ impl From<Palette> for RawPalette {
 impl From<ffi::Style> for Style {
     fn from(value: ffi::Style) -> Self {
         let flag = |mask: u32| u32::from(value.flags) & mask != 0;
-        let underline = (u32::from(value.flags) & ffi::STYLE_UNDERLINE_MASK)
-            >> ffi::STYLE_UNDERLINE_SHIFT;
+        let underline =
+            (u32::from(value.flags) & ffi::STYLE_UNDERLINE_MASK) >> ffi::STYLE_UNDERLINE_SHIFT;
         Self {
             fg_color: value.fg_color.into(),
             bg_color: value.bg_color.into(),
@@ -161,7 +164,9 @@ impl From<ffi::StyleColor> for StyleColor {
     fn from(value: ffi::StyleColor) -> Self {
         // SAFETY: the tag names the union's valid field.
         match u32::from(value.tag) {
-            ffi::StyleColorTag::PALETTE => Self::Palette(PaletteIndex(unsafe { value.value.palette })),
+            ffi::StyleColorTag::PALETTE => {
+                Self::Palette(PaletteIndex(unsafe { value.value.palette }))
+            }
             ffi::StyleColorTag::RGB => Self::Rgb(unsafe { value.value.rgb }.into()),
             _ => Self::None,
         }

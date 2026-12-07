@@ -28,6 +28,7 @@ pub mod code_fence;
 pub mod command_ui;
 #[doc(hidden)]
 pub mod desktop_cursor_blink;
+pub mod device_folders;
 pub mod dialog_ui;
 pub mod dictation;
 pub mod diff_view;
@@ -69,6 +70,7 @@ pub mod startup_window;
 mod sticky_tree;
 pub mod tab_history;
 pub mod tab_strip;
+pub mod text_selection;
 #[cfg(test)]
 mod tooltip_audit;
 pub mod ui_controls;

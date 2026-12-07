@@ -5,7 +5,8 @@ use std::ops::ControlFlow;
 
 /// What the workspace projection reads of one editor pane, captured on
 /// either side of an action that confines itself to the pane: typing, caret
-/// and selection moves, scrolling and the diff and preview viewports.
+/// and selection moves, scrolling and the diff, preview and disk comparison
+/// viewports.
 ///
 /// The projection reads the pane's card, the file it shows (its chrome
 /// title and caption, the source control's selected file, and the worktree
@@ -34,6 +35,7 @@ impl EditorProjectionInputs {
                 | RepositoryAction::ClipboardPasteRead { .. }
                 | RepositoryAction::DiffViewport { .. }
                 | RepositoryAction::PreviewViewport { .. }
+                | RepositoryAction::DiskComparisonViewport { .. }
         )
         .then(|| action.card())
     }
@@ -123,11 +125,14 @@ impl Cagents {
         let basis_resolved = matches!(action, RepositoryAction::DiffBasisResolved { .. });
         let save_finished = matches!(
             action,
-            RepositoryAction::SaveFinished { .. } | RepositoryAction::RetainedSaveFinished { .. }
+            RepositoryAction::SaveFinished { .. }
+                | RepositoryAction::DeviceSaveFinished { .. }
+                | RepositoryAction::RetainedSaveFinished { .. }
         );
         let saved = matches!(
             &action,
             RepositoryAction::SaveFinished { result: Ok(_), .. }
+                | RepositoryAction::DeviceSaveFinished { result: Ok(_), .. }
                 | RepositoryAction::RetainedSaveFinished { result: Ok(_), .. }
         );
         // A parked source-control navigation is answered by the very
@@ -220,6 +225,7 @@ impl Cagents {
             self.persist();
         }
         if let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) {
+            let settled = !runtime.blocks_navigation();
             let navigation = runtime.navigation();
             let stored = self.durable.repository_navigation.get(&card);
             if stored != navigation.as_ref() {
@@ -232,7 +238,11 @@ impl Cagents {
                 // No view reads where an editor is.
                 tasks.push(self.save_snapshot_soon());
             }
+            if settled {
+                tasks.push(self.reconcile_released_editor_placement(card));
+            }
         }
+        self.refresh_retained_editor_change(card);
         // A queued refresh discards this result and advances the list
         // generation. Keep navigation parked until its replacement
         // lands, rather than opening a file without its Git status.

@@ -263,12 +263,6 @@ pub fn held<'a>(
     root: &Path,
     ids: impl IntoIterator<Item = &'a str>,
 ) -> HashSet<String> {
-    #[cfg(target_os = "linux")]
-    let locked = locked_inodes(&std::fs::read_to_string("/proc/locks").unwrap_or_default());
-    #[cfg(target_os = "linux")]
-    if locked.is_empty() {
-        return HashSet::new();
-    }
     let ids = ids
         .into_iter()
         .filter(|id| {
@@ -291,32 +285,89 @@ pub fn held<'a>(
         Provider::Muse => muse_session_locks(&root.join("sessions"), &ids),
         Provider::Claude | Provider::Codex | Provider::Omp => Vec::new(),
     };
+    #[cfg(target_os = "linux")]
+    return held_linux(
+        locks,
+        std::process::id(),
+        || std::fs::read_to_string("/proc/locks"),
+        |pid| descriptor_locks(&Path::new("/proc").join(pid.to_string())),
+    );
+    #[cfg(target_os = "macos")]
     locks
         .into_iter()
-        .filter(|(_, lock)| {
-            #[cfg(target_os = "linux")]
-            return is_locked(lock, &locked);
-            #[cfg(target_os = "macos")]
-            return is_locked(lock);
-        })
+        .filter(|(_, lock)| is_locked(lock))
         .map(|(id, _)| id)
         .collect()
 }
 
 #[cfg(target_os = "linux")]
-fn is_locked(lock: &Path, locked: &HashMap<u64, Vec<u32>>) -> bool {
+type FileIdentity = (u64, u64);
+
+#[cfg(target_os = "linux")]
+fn file_identity(metadata: &std::fs::Metadata) -> Option<FileIdentity> {
     use std::os::unix::fs::MetadataExt;
-    let Ok(metadata) = std::fs::symlink_metadata(lock) else {
-        return false;
-    };
-    // The lock table names a file by its inode alone, which another
-    // file system can share, so a holder must have this file open.
-    metadata.is_file()
-        && locked.get(&metadata.ino()).is_some_and(|holders| {
-            holders
-                .iter()
-                .any(|&pid| holds_open(pid, (metadata.dev(), metadata.ino())))
+    metadata.is_file().then(|| (metadata.dev(), metadata.ino()))
+}
+
+#[cfg(target_os = "linux")]
+fn named_lock(path: &Path) -> Option<FileIdentity> {
+    file_identity(&std::fs::symlink_metadata(path).ok()?)
+}
+
+#[cfg(target_os = "linux")]
+fn held_linux(
+    locks: Vec<(String, PathBuf)>,
+    own_pid: u32,
+    mut read_index: impl FnMut() -> std::io::Result<String>,
+    mut confirmed_locks: impl FnMut(u32) -> HashSet<FileIdentity>,
+) -> HashSet<String> {
+    let mut pending: Vec<_> = locks
+        .into_iter()
+        .filter_map(|(id, path)| Some((id, named_lock(&path)?, path)))
+        .collect();
+    if pending.is_empty() {
+        return HashSet::new();
+    }
+    // A lock on one of our own descriptions can be seen without the global
+    // index. Inspecting fdinfo does not open or change the provider's lock.
+    let own = confirmed_locks(own_pid);
+    let mut held: HashSet<_> = pending
+        .extract_if(.., |(_, identity, path)| {
+            own.contains(identity) && named_lock(path) == Some(*identity)
         })
+        .map(|(id, _, _)| id)
+        .collect();
+    // The kernel can skip a row when unrelated locks change between pages.
+    // Keep proven results and read again only while some remain unproven.
+    for _ in 0..crate::flock::INDEX_READS {
+        if pending.is_empty() {
+            break;
+        }
+        let Ok(table) = read_index() else {
+            continue;
+        };
+        let indexed = locked_inodes(&table);
+        let mut confirmed = HashMap::new();
+        held.extend(
+            pending
+                .extract_if(.., |(_, identity, path)| {
+                    indexed.get(&identity.1).is_some_and(|owners| {
+                        owners
+                            .iter()
+                            .copied()
+                            .filter(|pid| *pid != own_pid)
+                            .any(|pid| {
+                                confirmed
+                                    .entry(pid)
+                                    .or_insert_with(|| confirmed_locks(pid))
+                                    .contains(identity)
+                            })
+                    }) && named_lock(path) == Some(*identity)
+                })
+                .map(|(id, _, _)| id),
+        );
+    }
+    held
 }
 
 #[cfg(target_os = "macos")]
@@ -358,17 +409,32 @@ fn is_locked(lock: &Path) -> bool {
         && query.l_type != libc::F_UNLCK as libc::c_short
 }
 
-/// Whether process `pid` has the file `(device, inode)` open.
+/// Exact files this process has locked, authenticated against its descriptors.
 #[cfg(target_os = "linux")]
-fn holds_open(pid: u32, file: (u64, u64)) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let Ok(descriptors) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
-        return false;
+fn descriptor_locks(process: &Path) -> HashSet<FileIdentity> {
+    let Ok(descriptors) = std::fs::read_dir(process.join("fdinfo")) else {
+        return HashSet::new();
     };
-    descriptors.flatten().any(|descriptor| {
-        std::fs::metadata(descriptor.path())
-            .is_ok_and(|metadata| (metadata.dev(), metadata.ino()) == file)
-    })
+    let fd = process.join("fd");
+    descriptors
+        .flatten()
+        .filter_map(|entry| {
+            let descriptor = fd.join(entry.file_name());
+            let expected = file_identity(&std::fs::metadata(&descriptor).ok()?)?;
+            let info = std::fs::read_to_string(entry.path()).ok()?;
+            if !info
+                .lines()
+                .filter_map(|line| line.strip_prefix("lock:"))
+                .filter_map(lock_record)
+                .any(|(_, inode)| inode == expected.1)
+            {
+                return None;
+            }
+            // A descriptor number can be reused while its fdinfo is read.
+            let after = file_identity(&std::fs::metadata(descriptor).ok()?)?;
+            (after == expected).then_some(expected)
+        })
+        .collect()
 }
 
 /// The `.session.lock` of each of `ids` Muse keeps under `sessions`, by its
@@ -402,37 +468,45 @@ fn muse_session_locks(sessions: &Path, ids: &HashSet<&str>) -> Vec<(String, Path
     found
 }
 
-/// The inode of every file `/proc/locks` says is locked, whatever kind of
-/// lock, by its `MAJOR:MINOR:INODE` field, with the processes holding it,
-/// by the field before. The device is not compared: a Btrfs subvolume's
-/// files report another device than the lock table does.
+/// The inode index finds candidate owners. The device in the lock table can
+/// differ from the device a Btrfs subvolume reports, so descriptors prove
+/// the complete identity separately.
 #[cfg(any(target_os = "linux", test))]
 fn locked_inodes(table: &str) -> HashMap<u64, Vec<u32>> {
-    let mut locked = HashMap::<u64, Vec<u32>>::new();
-    for line in table.lines() {
-        let fields = line.split_whitespace().collect::<Vec<_>>();
-        let Some((at, inode)) = fields.iter().enumerate().find_map(|(at, field)| {
-            let mut parts = field.split(':');
-            let (major, minor, inode) = (parts.next()?, parts.next()?, parts.next()?);
-            (parts.next().is_none()
-                && [major, minor]
-                    .iter()
-                    .all(|part| !part.is_empty() && u32::from_str_radix(part, 16).is_ok()))
-            .then(|| inode.parse::<u64>().ok().map(|inode| (at, inode)))
-            .flatten()
-        }) else {
-            continue;
-        };
-        let holders = locked.entry(inode).or_default();
+    let mut locked = HashMap::<_, Vec<_>>::new();
+    for (pid, inode) in table.lines().filter_map(lock_record) {
         // An open file description's lock names no process (-1).
-        if let Some(pid) = at
-            .checked_sub(1)
-            .and_then(|before| fields[before].parse::<u32>().ok())
-        {
-            holders.push(pid);
+        if pid > 0 {
+            locked.entry(inode).or_default().push(pid as u32);
         }
     }
     locked
+}
+
+/// An active file lock in the kernel index or a descriptor's fdinfo.
+#[cfg(any(target_os = "linux", test))]
+fn lock_record(line: &str) -> Option<(i32, u64)> {
+    let mut fields = line.split_whitespace();
+    fields.next()?;
+    if !matches!(fields.next()?, "FLOCK" | "POSIX" | "OFDLCK") {
+        // A waiter has `->` where a holder has its lock type.
+        return None;
+    }
+    fields.next()?;
+    if !matches!(fields.next()?, "READ" | "WRITE") {
+        return None;
+    }
+    let pid = fields.next()?.parse().ok()?;
+    let mut identity = fields.next()?.split(':');
+    let (major, minor, inode) = (identity.next()?, identity.next()?, identity.next()?);
+    if identity.next().is_some()
+        || [major, minor]
+            .iter()
+            .any(|part| u32::from_str_radix(part, 16).is_err())
+    {
+        return None;
+    }
+    Some((pid, inode.parse().ok()?))
 }
 
 #[cfg(test)]
@@ -607,13 +681,76 @@ mod tests {
 ";
         assert_eq!(
             locked_inodes(table),
-            HashMap::from([
-                (598_782_030, vec![2_436_558]),
-                (42, vec![12]),
-                (43, vec![13])
-            ])
+            HashMap::from([(598_782_030, vec![2_436_558]), (42, vec![12])])
         );
         assert!(locked_inodes("garbage 1:2 x:y:z\n").is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_skipped_lock_row_is_rechecked_without_losing_prior_proofs() {
+        let directory = tempfile::tempdir().unwrap();
+        let first = directory.path().join("first.lock");
+        let second = directory.path().join("second.lock");
+        let _first = std::fs::File::create(&first).unwrap();
+        let _second = std::fs::File::create(&second).unwrap();
+        let first_identity = named_lock(&first).unwrap();
+        let second_identity = named_lock(&second).unwrap();
+        let first_page = format!(
+            "1: FLOCK ADVISORY WRITE 10 0:1:{} 0 EOF\n2: POSIX ADVISORY WRITE 30 0:1:{} 0 EOF\n",
+            first_identity.1, second_identity.1
+        );
+        let second_page = format!(
+            "1: POSIX ADVISORY WRITE 20 0:1:{} 0 EOF\n",
+            second_identity.1
+        );
+        let mut snapshots = [first_page, second_page].into_iter();
+        let held = held_linux(
+            vec![("first".into(), first), ("second".into(), second)],
+            99,
+            || Ok(snapshots.next().expect("stop once both files are proven")),
+            |pid| match pid {
+                10 => HashSet::from([first_identity]),
+                20 => HashSet::from([second_identity]),
+                30 => HashSet::from([(second_identity.0 ^ 1, second_identity.1)]),
+                99 => HashSet::new(),
+                _ => panic!("unexpected lock owner"),
+            },
+        );
+        assert_eq!(held, HashSet::from(["first".into(), "second".into()]));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inspecting_a_posix_lock_leaves_the_provider_description_locked() {
+        use std::os::fd::AsRawFd;
+
+        let root = tempfile::tempdir().unwrap();
+        let presence = root.path().join("presence");
+        std::fs::create_dir(&presence).unwrap();
+        let path = presence.join("running.lock");
+        let file = std::fs::File::create(&path).unwrap();
+        let lock = libc::flock {
+            l_type: libc::F_WRLCK as libc::c_short,
+            l_whence: libc::SEEK_SET as libc::c_short,
+            l_start: 0,
+            l_len: 0,
+            l_pid: 0,
+        };
+        // SAFETY: the live descriptor belongs to this fixture; the lock
+        // range is initialized and F_SETLK does not wait.
+        assert_eq!(
+            unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &lock) },
+            0
+        );
+        assert_eq!(
+            held(Provider::Antigravity, root.path(), ["running"]),
+            HashSet::from(["running".into()])
+        );
+        let identity = named_lock(&path).unwrap();
+        assert!(descriptor_locks(Path::new("/proc/self")).contains(&identity));
+        drop(file);
+        assert!(held(Provider::Antigravity, root.path(), ["running"]).is_empty());
     }
 
     /// Only a conversation whose lock a process holds is held; a lock left

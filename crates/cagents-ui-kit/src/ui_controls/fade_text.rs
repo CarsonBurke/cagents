@@ -41,9 +41,14 @@ pub enum FadeEdge {
     /// The text ends at the trailing edge and fades at the leading one:
     /// paths, which are told apart by their last components.
     Start,
-    /// The text keeps both its ends and gives way in the middle, where its
-    /// two halves fade into each other: a line whose start and end each say
-    /// something the other cannot, such as `author · base ← head`.
+    /// The text keeps both its ends and gives way in the middle, where an
+    /// ellipsis stands for what is left out: a line whose start and end each
+    /// say something the other cannot, such as `author · base ← head`, or a
+    /// file name whose tail and extension tell it from its siblings.
+    ///
+    /// Two halves fading into each other read as a smudge in the middle of
+    /// a word, so this edge is elided at whole glyphs instead. A line held
+    /// to a [`FadeText::limit`], or with marks, fades at its end.
     Middle,
 }
 
@@ -55,7 +60,7 @@ impl FadeEdge {
     /// names, so it gives way at its start. A bare name, as a tree draws under
     /// its folder, is read from its start but told from its siblings by its
     /// end: `report_v1.md` and `report_v2.md`, a timestamp, the extension. It
-    /// keeps both and gives way in the middle.
+    /// keeps both, eliding the middle.
     pub fn for_file(label: &str) -> Self {
         if label.contains(['/', '\\', '\u{2192}']) {
             Self::Start
@@ -66,7 +71,8 @@ impl FadeEdge {
 }
 
 /// One line of UI text that fades at its edge when it overflows, instead of
-/// being cut short with an ellipsis. Given [`FadeText::lines`], a few lines
+/// being cut short with an ellipsis, except in the middle (see
+/// [`FadeEdge::Middle`]). Given [`FadeText::lines`], a few lines
 /// that wrap, the last fading at its end where there is more.
 ///
 /// The fade is an alpha ramp on the glyphs themselves, not a gradient painted
@@ -320,7 +326,11 @@ impl<'a> FadeText<'a> {
     }
 
     fn into_faded<Message: 'a>(self, cut: bool, name: AccessibleName) -> Element<'a, Message> {
+        use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
         let wraps = self.lines > 1;
+        // The shaper elides the middle at whole glyphs and lays the line out
+        // as wide as what it keeps, so the line fits and is drawn whole.
+        let elides = !wraps && !cut && self.edge == FadeEdge::Middle;
         let mut line = self
             .role
             .text(self.content)
@@ -329,7 +339,11 @@ impl<'a> FadeText<'a> {
             } else {
                 Wrapping::None
             })
-            .ellipsize(cosmic::iced::widget::text::Ellipsize::None)
+            .ellipsize(if elides {
+                Ellipsize::Middle(EllipsizeHeightLimit::Lines(1))
+            } else {
+                Ellipsize::None
+            })
             .width(self.width)
             // The colour is applied by the fade, step by step.
             .class(cosmic::theme::Text::Default);
@@ -614,23 +628,10 @@ fn regions(bounds: Rectangle, edge: FadeEdge, natural: f32) -> Vec<Region> {
         }))
     };
     match edge {
-        FadeEdge::End => side(bounds, Side::End, 0.0).collect(),
+        // A middle that is faded rather than elided is a line cut to a
+        // budget or one with marks; it fades at its end, as a name does.
+        FadeEdge::End | FadeEdge::Middle => side(bounds, Side::End, 0.0).collect(),
         FadeEdge::Start => side(bounds, Side::Start, back).collect(),
-        FadeEdge::Middle => {
-            let half = bounds.width / 2.0;
-            let start = Rectangle {
-                width: half,
-                ..bounds
-            };
-            let end = Rectangle {
-                x: bounds.x + half,
-                width: bounds.width - half,
-                ..bounds
-            };
-            side(start, Side::End, 0.0)
-                .chain(side(end, Side::Start, back))
-                .collect()
-        }
     }
 }
 
@@ -1132,24 +1133,63 @@ mod tests {
         };
         assert!(shifts(FadeEdge::End).iter().all(|shift| *shift == 0.0));
         assert!(shifts(FadeEdge::Start).iter().all(|shift| *shift == 120.0));
-        // The middle keeps the line's start on the left half and its end on
-        // the right, the two fading into each other at the centre.
-        let middle = regions(bounds, FadeEdge::Middle, natural);
-        let centre = bounds.x + bounds.width / 2.0;
-        for region in &middle {
-            let left = region.clip.x + region.clip.width <= centre + 1e-3;
-            assert_eq!(region.shift, if left { 0.0 } else { 120.0 }, "{region:?}");
+        // Nothing fades in the middle of a line: a middle that is not
+        // elided fades at its end.
+        assert_eq!(
+            regions(bounds, FadeEdge::Middle, natural),
+            regions(bounds, FadeEdge::End, natural)
+        );
+    }
+
+    /// What a single line shows in `room`, as shaped, with `…` where the
+    /// shaper set its ellipsis, and the width it was measured at.
+    fn shown(line: FadeText<'_>, room: f32) -> (String, f32) {
+        let mut line: Element<'_, ()> = line.into();
+        let renderer = headless_renderer();
+        let mut tree = Tree::new(line.as_widget());
+        let node = line.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(room, 100.0)),
+        );
+        assert!(node.size().width <= room + 0.5, "{node:?} in {room}");
+        let natural = tree.state.downcast_ref::<Measured>().natural;
+        let buffer = tree.children[0]
+            .state
+            .downcast_ref::<TextState>()
+            .paragraph
+            .raw()
+            .buffer();
+        let run = buffer.layout_runs().next().expect("one line");
+        let mut text = String::new();
+        for glyph in run.glyphs {
+            // The ellipsis covers none of the line's own text.
+            if glyph.start == glyph.end {
+                text.push('\u{2026}');
+            } else {
+                text.push_str(&run.text[glyph.start..glyph.end]);
+            }
         }
-        let faintest = |left: bool| {
-            middle
-                .iter()
-                .filter(|region| (region.clip.x < centre) == left)
-                .min_by(|a, b| a.alpha.total_cmp(&b.alpha))
-                .copied()
-                .unwrap()
-        };
-        assert!(faintest(true).clip.x + faintest(true).clip.width > centre - 3.0);
-        assert!(faintest(false).clip.x < centre + 3.0);
+        (text, natural)
+    }
+
+    #[test]
+    fn a_long_file_name_keeps_its_start_and_its_tail_around_an_ellipsis() {
+        let name = "overnight_macro_plan_20261207.md";
+        let (whole, natural) = shown(file_label(name).width(Length::Fill), 2000.0);
+        assert_eq!(whole, name);
+        let room = (natural * 0.6).round();
+        let (elided, width) = shown(file_label(name).width(Length::Fill), room);
+        assert!(width <= room + 0.5, "measured {width} in {room}");
+        let (head, tail) = elided.split_once('\u{2026}').expect(&elided);
+        assert!(name.starts_with(head) && head.len() > 4, "{elided}");
+        assert!(name.ends_with(tail) && tail.ends_with("07.md"), "{elided}");
+        // A path still gives way at its start, by fading.
+        let (path, _) = shown(
+            file_label("notes/overnight_macro_plan_20261207.md").width(Length::Fill),
+            room,
+        );
+        assert!(!path.contains('\u{2026}'), "{path}");
     }
 
     /// The last line a wrapped text shows in `room`, held to `lines`.

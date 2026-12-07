@@ -1245,29 +1245,60 @@ pub fn load_repository_diff(
     font: cosmic::iced::Font,
     cancellation: &CancellationToken,
 ) -> RenderedDiff {
-    // `RepoPath` *is* the path validation: it rejects an absolute path, `.`,
-    // `..`, an empty component and an interior NUL, which is what makes the
-    // pathspec safe to hand to Git.
-    let path = match RepoPath::parse(relative_path) {
-        Ok(path) => path,
-        Err(error) => return RenderedDiff::Error(error.to_string()),
+    load_repository_diff_with(
+        &RepositoryService::system("git"),
+        worktree,
+        relative_path,
+        basis,
+        previous_path,
+        theme,
+        font,
+        cancellation,
+    )
+}
+
+/// [`load_repository_diff`] read by `git`, such as a device's.
+#[allow(clippy::too_many_arguments)]
+pub fn load_repository_diff_with(
+    git: &dyn crate::repository::PullRequestGit,
+    worktree: &Path,
+    relative_path: &Path,
+    basis: &DiffBasis,
+    previous_path: Option<&Path>,
+    theme: crate::settings::EditorSyntaxTheme,
+    font: cosmic::iced::Font,
+    cancellation: &CancellationToken,
+) -> RenderedDiff {
+    let request = match diff_request(worktree, relative_path, basis, previous_path) {
+        Ok(request) => request,
+        Err(error) => return RenderedDiff::Error(error),
     };
-    let old_path = match previous_path.map(RepoPath::parse).transpose() {
-        Ok(old_path) => old_path,
-        Err(error) => return RenderedDiff::Error(error.to_string()),
-    };
-    let request = DiffRequest {
-        worktree: worktree.to_path_buf(),
-        basis: basis.clone(),
-        path,
-        old_path,
-    };
-    match RepositoryService::system("git").diff(&request, cancellation) {
+    match git.diff(&request, cancellation) {
         Ok(content) => {
             RenderedDiff::from_content(content, relative_path, theme, font, cancellation)
         }
         Err(error) => RenderedDiff::Error(error.to_string()),
     }
+}
+
+/// The request for one path's comparison. `RepoPath` *is* the path
+/// validation: it rejects an absolute path, `.`, `..`, an empty component
+/// and an interior NUL, which is what makes the pathspec safe to hand to Git.
+pub(crate) fn diff_request(
+    worktree: &Path,
+    relative_path: &Path,
+    basis: &DiffBasis,
+    previous_path: Option<&Path>,
+) -> Result<DiffRequest, String> {
+    Ok(DiffRequest {
+        worktree: worktree.to_path_buf(),
+        basis: basis.clone(),
+        path: RepoPath::parse(relative_path).map_err(|error| error.to_string())?,
+        old_path: previous_path
+            .map(RepoPath::parse)
+            .transpose()
+            .map_err(|error| error.to_string())?,
+    })
 }
 
 pub fn build_diff(before: &str, after: &str) -> DiffModel {

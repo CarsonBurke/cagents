@@ -7717,28 +7717,8 @@ fn route_subagent_events(events: &mut Vec<Event>, start: usize, parent: &str) {
     events.extend(child);
 }
 fn slash_command_prompt(content: &str) -> Option<String> {
-    // The stream sends the message first; the transcript records the name
-    // first, with the later elements indented.
-    let mut rest = content;
-    let mut element = |tag: &str| {
-        let open = format!("<{tag}>");
-        let close = format!("</{tag}>");
-        let (value, after) = rest
-            .trim_start()
-            .strip_prefix(open.as_str())?
-            .split_once(close.as_str())?;
-        rest = after;
-        Some(value)
-    };
-    let (message, name) = if content.starts_with("<command-message>") {
-        let message = element("command-message")?;
-        (message, element("command-name")?)
-    } else {
-        let name = element("command-name")?;
-        (element("command-message")?, name)
-    };
-    let args = element("command-args")?;
-    if !rest.trim().is_empty() || name.strip_prefix('/')? != message || message.is_empty() {
+    let (name, args, trailing) = crate::chat::claude_command_parts(content)?;
+    if !trailing.trim().is_empty() {
         return None;
     }
     Some(if args.is_empty() {
@@ -7771,8 +7751,8 @@ fn actual_user_prompt(frame: &Value) -> bool {
     prompt && delivery(frame).is_empty()
 }
 
-/// Project just the human text for naming an opening on the saved chain.
-/// Image and document blocks do not contribute a title.
+/// Name the opening from human text on the saved chain, using images
+/// from the same submission to recognize a short attachment question.
 fn opening_title(frame: &Value) -> Option<crate::chat::OpeningTitle> {
     if !actual_user_prompt(frame)
         || frame["isSidechain"] == true
@@ -7789,6 +7769,10 @@ fn opening_title(frame: &Value) -> Option<crate::chat::OpeningTitle> {
     {
         return None;
     }
+    let content = &frame["message"]["content"];
+    let has_image = content
+        .as_array()
+        .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "image"));
     let title = |text: &str| {
         let text = text.trim();
         if model_only_note(text)
@@ -7798,9 +7782,11 @@ fn opening_title(frame: &Value) -> Option<crate::chat::OpeningTitle> {
         {
             return None;
         }
-        crate::chat::OpeningTitle::from_text(slash_command_prompt(text).as_deref().unwrap_or(text))
+        crate::chat::OpeningTitle::from_text_with_images(
+            slash_command_prompt(text).as_deref().unwrap_or(text),
+            has_image,
+        )
     };
-    let content = &frame["message"]["content"];
     if let Some(text) = content.as_str() {
         return title(text);
     }

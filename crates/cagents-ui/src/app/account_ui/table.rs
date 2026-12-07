@@ -8,6 +8,8 @@
 
 use std::cmp::Ordering;
 
+use cagents_ui_accounts::forecast::{Verdict, WindowForecast};
+
 use super::*;
 
 /// How the rows of each provider are ordered.
@@ -114,6 +116,9 @@ enum Column {
     Plan,
     Session,
     Weekly,
+    /// Whether the weekly allowance lasts until its reset at the recent
+    /// pace, or when it runs out.
+    Lasts,
     Model,
     Credits,
     Status,
@@ -128,38 +133,46 @@ const USAGE_WIDTH: f32 = 128.0;
 const NARROW_USAGE_WIDTH: f32 = 96.0;
 /// The widest the table grows: past this a row is a long way to read
 /// across, and there is nothing more to show.
-const MAX_WIDTH: f32 = 1_200.0;
+const MAX_WIDTH: f32 = 1_320.0;
 
 impl Column {
     /// Every optional column, in the order the table drops them as it
     /// narrows: when an account was checked matters least, and what it has
     /// left this session and this week matters most.
-    const DROP_ORDER: [Self; 5] = [
+    const DROP_ORDER: [Self; 6] = [
         Self::Updated,
         Self::Credits,
         Self::Model,
         Self::Plan,
         Self::Status,
+        Self::Lasts,
     ];
     /// Left to right.
-    const ORDER: [Self; 7] = [
+    const ORDER: [Self; 8] = [
         Self::Plan,
         Self::Session,
         Self::Weekly,
+        Self::Lasts,
         Self::Model,
         Self::Credits,
         Self::Status,
         Self::Updated,
     ];
 
-    /// The columns that hold an account's usage figures, which a provider
-    /// that reports none has nothing to put in.
-    const USAGE: [Self; 4] = [Self::Session, Self::Weekly, Self::Model, Self::Credits];
+    /// The columns that hold an account's usage figures, or what follows
+    /// from them, which a provider that reports none has nothing to put in.
+    const USAGE: [Self; 5] = [
+        Self::Session,
+        Self::Weekly,
+        Self::Lasts,
+        Self::Model,
+        Self::Credits,
+    ];
 
     /// Whether `account` has something to show in this column. A column no
     /// listed account has anything for is left out rather than drawn as a
     /// line of dashes.
-    fn shows(self, account: &AccountState) -> bool {
+    fn shows(self, state: &State, account: &AccountState) -> bool {
         let window = |kind| figures(account).and_then(|snapshot| window_of(snapshot, kind));
         // Model pools take the room of the session and weekly columns, the
         // periods their own allowances run over.
@@ -170,6 +183,10 @@ impl Column {
             Self::Weekly => pooled || window(account::WindowKind::Weekly).is_some(),
             Self::Model => window(account::WindowKind::Scoped).is_some(),
             Self::Credits => figures(account).is_some_and(|snapshot| snapshot.credits.is_some()),
+            // A forecast with nothing worth stating, such as one from an
+            // old reading, draws a dash.
+            Self::Lasts => weekly_forecast(state, account)
+                .is_some_and(|weekly| !matches!(weekly.verdict, Verdict::Stale)),
             Self::Status | Self::Updated => true,
         }
     }
@@ -179,6 +196,7 @@ impl Column {
             Self::Plan => 72.0,
             Self::Session | Self::Weekly | Self::Model => usage,
             Self::Credits => 112.0,
+            Self::Lasts => 120.0,
             Self::Status => 88.0,
             Self::Updated => 64.0,
         }
@@ -191,6 +209,9 @@ impl Column {
             Self::Weekly => "Weekly",
             Self::Model => "Model weekly",
             Self::Credits => "Extra usage",
+            // The weekly allowance's, beside a session that may be the
+            // nearer limit.
+            Self::Lasts => "Week lasts",
             Self::Status => "Status",
             Self::Updated => "Updated",
         }
@@ -478,7 +499,7 @@ fn shown_columns(state: &State, providers: &[Provider]) -> Vec<Column> {
             providers.iter().any(|provider| {
                 state
                     .of(*provider)
-                    .any(|account| listed(state, account) && column.shows(account))
+                    .any(|account| listed(state, account) && column.shows(state, account))
             })
         })
         .collect()
@@ -486,12 +507,13 @@ fn shown_columns(state: &State, providers: &[Provider]) -> Vec<Column> {
 
 /// Pane visibility is separate from a successful account or quota reading:
 /// a system account whose check failed stays listed for its retry control,
-/// unless its CLI is missing, which the group explains with its remedy.
+/// unless discovery found its home or CLI missing.
 pub(super) fn listed(state: &State, account: &AccountState) -> bool {
-    account.usage().present
-        || !account.account.is_system()
-        || (account.usage().failure.is_some()
-            && state.installed.get(&account.account.provider) != Some(&false))
+    let usage = account.usage();
+    !account.account.is_system()
+        || (usage.absent_since.is_none()
+            && !state.cli_missing(account.account.provider)
+            && (usage.present || usage.failure.is_some()))
 }
 
 /// The accounts the pane lists for `provider`, in `sort` order: every
@@ -1070,6 +1092,10 @@ fn group<'a>(
         .count();
     let pools = tightest_pools(state, provider, pools, fit);
     let mut lines: Vec<Element<'a, Message>> = Vec::new();
+    if let Some(summary) = pool_summary(app, provider) {
+        lines.push(summary);
+        lines.push(design::horizontal_rule());
+    }
     if (count > 0 || !logins.is_empty()) && !layout.stacked {
         lines.push(column_titles(layout, provider, &pools));
     }
@@ -1350,6 +1376,7 @@ fn row<'a>(
                             summary.into()
                         }
                     }),
+                Column::Lasts => lasts_cell(weekly_forecast(state, account), now),
                 Column::Status => status_badge(account),
                 Column::Updated => account.usage().snapshot.as_ref().map_or_else(dash, |snapshot| {
                     let text = design::caption(account::format_ago(
@@ -1388,6 +1415,19 @@ fn row<'a>(
     // What the row has to say beyond its figures goes beneath it, under the
     // account's name, so it reads as part of this row rather than the next.
     let mut details: Vec<Element<'a, Message>> = Vec::new();
+    // A card too narrow for the Lasts column keeps its verdict beneath.
+    if !layout.columns.contains(&Column::Lasts)
+        && let Some(words) = weekly_forecast(state, account)
+            .and_then(|weekly| forecast::verdict_words(weekly, unix_seconds(now) as u64))
+    {
+        let text = design::caption(words.line).wrapping(cosmic::iced::widget::text::Wrapping::Word);
+        details.push(if words.warning {
+            text.class(cosmic::theme::Text::Custom(design::warning_text))
+                .into()
+        } else {
+            text.into()
+        });
+    }
     if let Some(resets) = app.usage_reset_controls(account) {
         details.push(resets.on_surface("accounts").view());
     }
@@ -1633,6 +1673,82 @@ fn usage_cell<'a>(
     .spacing(space::XS)
     .width(Length::Fill)
     .into()
+}
+
+/// What a provider's accounts have left this week together, how fast it
+/// drains, and what runs out first: the card's lead, above its accounts.
+fn pool_summary<'a>(app: &'a Cagents, provider: Provider) -> Option<Element<'a, Message>> {
+    let state = &app.account_ui;
+    let forecast = state.forecasts.providers.get(&provider)?;
+    let pool = &forecast.pool;
+    let now = unix_seconds(state.now_ms) as u64;
+    let figure = usage_figure(1.0 - pool.left as f32, app.settings.account_usage_display);
+    let mut counts = match pool.measured {
+        1 => "1 account".to_owned(),
+        measured => format!("{measured} accounts"),
+    };
+    if pool.unmeasured > 0 {
+        counts.push_str(&format!(" · {} not measured", pool.unmeasured));
+    }
+    let outlook = forecast::pool_outlook(forecast, now, |id| {
+        state.account(id).map(|account| state.name(account, false))
+    });
+    let tone = ChipTone::of_usage(UsageStatus::Ok, 1.0 - pool.left as f32);
+    let headline = widget::row::with_children(vec![
+        design::heading(format!("{} this week", figure.text))
+            .wrapping(cosmic::iced::widget::text::Wrapping::None)
+            .into(),
+        design::caption(counts)
+            .wrapping(cosmic::iced::widget::text::Wrapping::None)
+            .into(),
+    ])
+    .spacing(space::S)
+    .align_y(Alignment::Center);
+    let mut parts: Vec<Element<'a, Message>> = vec![
+        headline.into(),
+        widget::container(crate::ui_controls::budget_bar(
+            figure.fraction,
+            tone.bar_tone(),
+        ))
+        .max_width(320.0)
+        .into(),
+    ];
+    if let Some(outlook) = outlook {
+        let mut text =
+            design::caption(outlook.sentence).wrapping(cosmic::iced::widget::text::Wrapping::Word);
+        if outlook.warning {
+            text = text.class(cosmic::theme::Text::Custom(design::warning_text));
+        }
+        parts.push(text.into());
+    }
+    Some(
+        widget::container(widget::column::with_children(parts).spacing(space::S))
+            .padding([space::M, space::M])
+            .width(Length::Fill)
+            .into(),
+    )
+}
+
+/// The weekly forecast of `account`, once one is computed.
+fn weekly_forecast<'s>(state: &'s State, account: &AccountState) -> Option<&'s WindowForecast> {
+    state.forecasts.accounts.get(&account.id)?.weekly.as_ref()
+}
+
+/// Whether a weekly allowance lasts until its reset, as a table cell: the
+/// verdict in a few words, and the range and reasoning in its tooltip.
+fn lasts_cell<'a>(forecast: Option<&WindowForecast>, now: Millis) -> Element<'a, Message> {
+    let Some(forecast) = forecast else {
+        return dash();
+    };
+    let Some(verdict) = forecast::verdict_words(forecast, unix_seconds(now) as u64) else {
+        return dash();
+    };
+    let mut text =
+        design::caption(verdict.short).wrapping(cosmic::iced::widget::text::Wrapping::None);
+    if verdict.warning {
+        text = text.class(cosmic::theme::Text::Custom(design::warning_text));
+    }
+    crate::interaction::tooltip(text, verdict.detail)
 }
 
 /// How an account stands, in a word and a tone.
@@ -2000,13 +2116,19 @@ fn login_caption(login: &Login) -> &'static str {
         LoginPhase::Settling | LoginPhase::SaveWaiting => "Saving…",
         LoginPhase::Discarding | LoginPhase::DiscardWaiting => "Discarding…",
         LoginPhase::CallbackBlocked => account::login::PORT_BUSY,
+        LoginPhase::PreparingCode(_) => "Preparing a code sign-in…",
+        LoginPhase::CodeStarted => "Code sign-in started.",
+        LoginPhase::DiscardFailed => "The unfinished sign-in could not be discarded.",
     }
 }
 
 fn login_row<'a>(login: &'a Login) -> Element<'a, Message> {
     let phase = login_caption(login);
     let account = widget::row::with_children(vec![
-        if login.phase == LoginPhase::CallbackBlocked {
+        if matches!(
+            login.phase,
+            LoginPhase::CallbackBlocked | LoginPhase::CodeStarted | LoginPhase::DiscardFailed
+        ) {
             widget::icon(Icon::Warning.handle())
                 .size(design::ROW_ICON_SIZE)
                 .into()
@@ -2027,34 +2149,105 @@ fn login_row<'a>(login: &'a Login) -> Element<'a, Message> {
     .spacing(design::GRID_UNIT * 2.5)
     .align_y(Alignment::Center)
     .into();
-    let cancel: Element<'a, Message> = if login.phase == LoginPhase::CallbackBlocked {
-        widget::row::with_children(vec![
-            crate::ui_controls::button::quiet("Use code")
-                .on_press(Message::AccountUi(Action::Add {
+    let cancel = || Message::AccountUi(Action::CancelLogin(login.key));
+    let action: Element<'a, Message> = if login.phase.can_dismiss_blocked() {
+        let use_code = (login.phase == LoginPhase::CallbackBlocked).then(|| {
+            Message::AccountUi(if crate::device::is_remote() {
+                Action::Add {
                     provider: Provider::Codex,
                     device: true,
-                }))
+                }
+            } else {
+                Action::UseCodeForBlockedLogin(login.key)
+            })
+        });
+        // Keep Dismiss in place when Use code is disabled under the pointer.
+        widget::row::with_children(vec![
+            crate::ui_controls::button::quiet("Use code")
+                .on_press_maybe(use_code)
                 .into(),
             crate::ui_controls::icon_button(Icon::Close, "Dismiss failed sign-in")
                 .compact()
-                .on_press(Message::AccountUi(Action::CancelLogin(login.key)))
+                .on_press(cancel())
                 .into(),
         ])
         .into()
+    } else if login.phase == LoginPhase::DiscardFailed {
+        crate::ui_controls::icon_button(Icon::Refresh, "Retry discard")
+            .compact()
+            .on_press(cancel())
+            .into()
     } else if login.phase == LoginPhase::Waiting {
         crate::ui_controls::icon_button(Icon::Close, "Cancel sign-in")
             .compact()
-            .on_press(Message::AccountUi(Action::CancelLogin(login.key)))
+            .on_press(cancel())
             .into()
     } else {
         iced::widget::Space::new().into()
     };
-    line(account, Vec::new(), cancel, ROW_HEIGHT)
+    line(account, Vec::new(), action, ROW_HEIGHT)
 }
 
 #[cfg(test)]
 pub(in crate::app) mod tests {
     use super::*;
+
+    #[test]
+    fn a_blocked_login_row_sends_use_code_for_its_own_login() {
+        use iced::advanced::{clipboard, mouse};
+        use iced::runtime::{UserInterface, user_interface::Cache};
+
+        let key = uuid::Uuid::from_u128(622);
+        let login = Login {
+            phase: LoginPhase::CallbackBlocked,
+            ..Login::new(
+                Provider::Codex,
+                key,
+                "/cagents-fixture/accounts/codex".into(),
+            )
+        };
+        let mut renderer = crate::app::tests::headless_renderer();
+        let mut ui = UserInterface::build(
+            login_row(&login),
+            iced::Size::new(1_100.0, 100.0),
+            Cache::new(),
+            &mut renderer,
+        );
+        ui.draw(
+            &mut renderer,
+            &cosmic::theme::active(),
+            &iced::advanced::renderer::Style::default(),
+            mouse::Cursor::Unavailable,
+        );
+        let tree = ui.a11y_nodes(mouse::Cursor::Unavailable);
+        let bounds = tree
+            .root()
+            .iter()
+            .chain(tree.children())
+            .find(|node| node.node().label() == Some("Use code"))
+            .and_then(|node| node.node().bounds())
+            .expect("the blocked row offers Use code");
+        let point = iced::Point::new(
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        );
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            &[
+                iced::Event::Mouse(mouse::Event::CursorMoved { position: point }),
+                iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            ],
+            mouse::Cursor::Available(point),
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        assert!(matches!(
+            messages.as_slice(),
+            [Message::AccountUi(Action::UseCodeForBlockedLogin(login))] if *login == key
+        ));
+    }
 
     #[test]
     fn a_sign_in_waiting_to_be_asked_again_no_longer_points_at_its_terminal() {
@@ -2071,6 +2264,7 @@ pub(in crate::app) mod tests {
             duplicate_of: None,
             refusal_noticed: false,
             discard_failures: 0,
+            discard_cancelled_code: false,
         };
         assert!(login_caption(&login).starts_with("Finish signing in in the terminal"));
         // Between asks the phase is `Waiting` again, with the terminal ended.
@@ -3391,7 +3585,10 @@ pub(in crate::app) mod tests {
             let plan = bounds(&full_plan);
             assert_eq!(
                 plan.is_some(),
-                layout(width).columns.contains(&Column::Plan)
+                table_layout(&app.account_ui, width)
+                    .1
+                    .columns
+                    .contains(&Column::Plan)
             );
             let session = bounds("18% left").expect("session usage remains readable");
             if let Some(plan) = plan {
@@ -3477,5 +3674,58 @@ pub(in crate::app) mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_lasts_column_is_left_out_when_every_verdict_is_a_dash() {
+        use cagents_ui_accounts::forecast::Pace;
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let now = 1_790_000_000_000;
+        app.account_ui.now_ms = now;
+        let id = Account::system(Provider::Claude).id();
+        let account = app.account_ui.account_mut(&id).unwrap();
+        account.usage_for_test().present = true;
+        let mut snapshot = UsageSnapshot::state(UsageStatus::Ok, "", now);
+        snapshot.windows = vec![UsageWindow {
+            key: "weekly".into(),
+            kind: account::WindowKind::Weekly,
+            label: "Weekly".into(),
+            used: 0.4,
+            resets_at: Some(unix_seconds(now) + 86_400),
+            span_secs: None,
+            binding: false,
+        }];
+        account.usage_for_test().snapshot = Some(snapshot);
+        let with = |verdict| {
+            let mut forecasts = forecast::Forecasts::default();
+            forecasts.accounts.insert(
+                id.clone(),
+                forecast::AccountForecast {
+                    weekly: Some(WindowForecast {
+                        kind: account::WindowKind::Weekly,
+                        left: 0.6,
+                        observed_at: unix_seconds(now) as u64,
+                        resets_at: Some(unix_seconds(now) as u64 + 86_400),
+                        period: 7 * 86_400,
+                        pace: Pace::Rough(1e-7),
+                        verdict,
+                    }),
+                    session: None,
+                },
+            );
+            Arc::new(forecasts)
+        };
+        let shows_lasts = |app: &Cagents| {
+            table_layout(&app.account_ui, 1_400.0)
+                .1
+                .columns
+                .contains(&Column::Lasts)
+        };
+        app.account_ui.forecasts = with(Verdict::Stale);
+        assert!(!shows_lasts(&app), "an old reading's dash is no column");
+        app.account_ui.forecasts = with(Verdict::LastsUntilReset {
+            resets_at: Some(unix_seconds(now) as u64 + 86_400),
+        });
+        assert!(shows_lasts(&app));
     }
 }

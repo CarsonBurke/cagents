@@ -534,7 +534,11 @@ pub struct WorktreeOperationRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RowDeletion {
     Deleting,
-    Failed(Box<str>),
+    Failed {
+        reason: Box<str>,
+        /// The user may keep this row only while its parent remains open.
+        can_keep: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2624,9 +2628,11 @@ pub struct SourceControlModel {
     /// False when the snapshot's Files tree was left unbuilt because only
     /// Changes was showing; see [`FileTree`].
     files_built: bool,
-    /// The folder listing a folder project's rows were built from. Such a
-    /// project has no Git checkout: no branch to push and no worktree to
-    /// name.
+    /// True for a folder project, which has no Git checkout: no branch to
+    /// push and no worktree to name. Known before its first listing lands,
+    /// so loading and a failed listing are a folder's too.
+    folder: bool,
+    /// The folder listing a folder project's rows were built from.
     listing: Option<Arc<FolderListing>>,
     /// The snapshot these rows were built from, while they still show
     /// exactly what it builds. A reload that reads an equal snapshot then
@@ -2752,14 +2758,7 @@ impl SourceControlModel {
     /// A folder project's panel: the folders `listing` read, or the files
     /// its filter found.
     pub fn directory_listing(key: ActiveWorktreeKey, listing: Arc<FolderListing>) -> Self {
-        let mut model = Self::empty(key, SidebarDataState::Ready);
-        model.chrome.subheading = model
-            .key
-            .canonical_path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| model.key.canonical_path.display().to_string())
-            .into_boxed_str();
+        let mut model = Self::empty(key, SidebarDataState::Ready, true);
         model.files = file_rows_from_listing(&listing.files);
         if !listing.query.is_empty() {
             model.file_search = FileSearch::Ready {
@@ -2796,20 +2795,54 @@ impl SourceControlModel {
 
     /// The panel before its first snapshot has arrived.
     pub fn loading(key: ActiveWorktreeKey) -> Self {
-        Self::empty(key, SidebarDataState::Loading)
+        Self::empty(key, SidebarDataState::Loading, false)
+    }
+
+    /// A folder project's panel before its first listing has arrived.
+    pub fn loading_folder(key: ActiveWorktreeKey) -> Self {
+        Self::empty(key, SidebarDataState::Loading, true)
     }
 
     /// The panel after its Git load failed. The reason is shown with a retry;
     /// the panel is never silently blank.
     pub fn failed(key: ActiveWorktreeKey, reason: impl Into<String>) -> Self {
-        Self::empty(key, SidebarDataState::Error(reason.into()))
+        Self::empty(key, SidebarDataState::Error(reason.into()), false)
     }
 
-    fn empty(key: ActiveWorktreeKey, data_state: SidebarDataState) -> Self {
-        let chrome = SourceControlChrome::new(&key, None, &[]);
+    /// A folder project's panel after its listing failed, which names the
+    /// folder rather than a worktree.
+    pub fn failed_folder(key: ActiveWorktreeKey, reason: impl Into<String>) -> Self {
+        Self::empty(key, SidebarDataState::Error(reason.into()), true)
+    }
+
+    /// Whether this panel shows a folder that is not a Git checkout: it has
+    /// files and nothing else, so it draws no branch, `HEAD` or push.
+    pub fn is_folder(&self) -> bool {
+        self.folder
+    }
+
+    /// What the panel's header calls the worktree or folder when no
+    /// worktree row names it.
+    pub fn heading(&self) -> &str {
+        &self.chrome.subheading
+    }
+
+    /// Names the folder something other than its directory, for a folder
+    /// whose directory name is an implementation detail, such as where an
+    /// editor keeps its untitled notes. A Git worktree keeps its branch.
+    pub fn with_folder_title(mut self, title: impl Into<Box<str>>) -> Self {
+        if self.folder {
+            self.chrome.subheading = title.into();
+        }
+        self
+    }
+
+    fn empty(key: ActiveWorktreeKey, data_state: SidebarDataState, folder: bool) -> Self {
+        let chrome = SourceControlChrome::new(&key, folder_name(&key).into(), &[]);
         Self {
             key,
             data_state,
+            folder,
             branch: None,
             detached: false,
             head_oid: None,
@@ -2865,7 +2898,16 @@ impl SourceControlModel {
             .iter()
             .map(|remote| remote.name.clone())
             .collect();
-        let chrome = SourceControlChrome::new(&key, snapshot.status.branch(), &remotes);
+        // Only a detached `HEAD` is called detached: an unborn branch Git
+        // did not name and a `HEAD` this could not read are neither.
+        let subheading = match (&snapshot.status.head, snapshot.status.branch()) {
+            (_, Some(label)) => label.into(),
+            (HeadState::Detached { .. }, None) => {
+                format!("{} (detached)", folder_name(&key)).into()
+            }
+            (_, None) => folder_name(&key).into(),
+        };
+        let chrome = SourceControlChrome::new(&key, subheading, &remotes);
         let groups = [
             ChangeArea::Conflict,
             ChangeArea::Staged,
@@ -2942,6 +2984,7 @@ impl SourceControlModel {
             chrome,
             file_search: FileSearch::Inactive,
             files_built: tree == FileTree::Built,
+            folder: false,
             listing: None,
             source_snapshot: None,
             source_digest: None,
@@ -3278,7 +3321,8 @@ impl SourceControlModel {
             && !self.remotes.is_empty()
     }
 
-    /// Why a branch that has commits cannot be pushed from here, when the
+    /// Why a branch that has commits cannot be pushed from here, which the
+    /// disabled push control says in its tooltip, when the
     /// reason is not already plain: a detached `HEAD` says so beside the
     /// worktree, and an unborn branch has nothing to send. A branch whose
     /// name Git reported in bytes this cannot represent has both and still
@@ -3286,16 +3330,19 @@ impl SourceControlModel {
     /// neither; an upstream `git status` reported but this could not name
     /// cannot be pushed to without re-pointing the branch.
     pub fn unpushable_reason(&self) -> Option<&'static str> {
-        if self.listing.is_some() || self.detached || self.unborn {
+        // With no remote and no upstream there is nowhere a push could go,
+        // so there is nothing to explain either.
+        let nowhere = self.remotes.is_empty() && !self.upstream_reported();
+        if self.folder || self.detached || self.unborn || nowhere {
             None
         } else if self.branch.is_none() {
             Some(if self.head_oid.is_some() {
-                "This branch's name can't be passed back to Git, so it can't be pushed from here."
+                "This branch’s name has characters that can’t be passed back to Git."
             } else {
-                "HEAD couldn't be read, so this branch can't be pushed from here."
+                "Couldn’t tell which branch is checked out."
             })
         } else if self.upstream.is_none() && self.upstream_reported() {
-            Some("This branch's upstream couldn't be read, so it can't be pushed from here.")
+            Some("This branch’s upstream couldn’t be read.")
         } else {
             None
         }
@@ -3315,6 +3362,9 @@ impl SourceControlModel {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SourceControlChrome {
     subheading: Box<str>,
+    /// The worktree's or folder's full path, which a folder's header shows
+    /// as its tooltip.
+    path_label: Box<str>,
     files_filter_id: Id,
     retry_id: Id,
     files_query_id: Id,
@@ -3338,21 +3388,14 @@ struct SourceControlChrome {
 }
 
 impl SourceControlChrome {
-    /// `label` is what the header calls the checked-out branch: the lossy
-    /// decoding of what `git status` reported, because a name this panel cannot
-    /// hand back to Git is still the name on screen.
-    fn new(key: &ActiveWorktreeKey, label: Option<&str>, remotes: &[String]) -> Self {
+    /// `subheading` is what the header calls the worktree: for a branch, the
+    /// lossy decoding of what `git status` reported, because a name this panel
+    /// cannot hand back to Git is still the name on screen.
+    fn new(key: &ActiveWorktreeKey, subheading: Box<str>, remotes: &[String]) -> Self {
         let worktree_id = key.worktree_id;
-        let name = key
-            .canonical_path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| key.canonical_path.display().to_string());
         Self {
-            subheading: match label {
-                Some(label) => label.to_owned().into_boxed_str(),
-                None => format!("{name} (detached)").into_boxed_str(),
-            },
+            subheading,
+            path_label: key.canonical_path.display().to_string().into_boxed_str(),
             files_filter_id: entity_id("panel.files.filter", worktree_id),
             retry_id: entity_id("panel.retry", worktree_id),
             files_query_id: entity_id("panel.files.query", worktree_id),
@@ -7185,47 +7228,38 @@ fn header<'a>(
     let mut actions: Vec<Element<'a, SidebarAction>> = Vec::with_capacity(5);
     if !model.projects.is_empty() {
         let attention = state.filter == SidebarFilter::Attention;
-        actions.push(crate::interaction::tooltip(
-            crate::interaction::pressed(
-                centered_icon_button(Icon::Attention, ICON_CONTROL_SIZE, ICON_CONTROL_SIZE)
-                    .class(sidebar_button_style(attention))
-                    .id(attention_filter_focus_id())
-                    .name("Show projects needing attention")
-                    .selected(attention)
-                    .on_press_maybe(gated(
-                        SidebarAction::SetFilter(if attention {
-                            SidebarFilter::All
-                        } else {
-                            SidebarFilter::Attention
-                        }),
-                        modal_open,
-                    )),
-                attention,
-            ),
-            // One chord turns the filter on and off, so it shows with
-            // either name.
-            crate::workspace_widget::shortcut_tooltip_named(
-                crate::workspace_widget::GlobalShortcut::FilterAttention,
-                shortcuts,
-                if attention {
-                    "Show all projects"
+        actions.push(
+            crate::ui_controls::icon_button(
+                Icon::Attention,
+                // One chord turns the filter on and off, so it shows with
+                // either name.
+                crate::workspace_widget::shortcut_tooltip_named(
+                    crate::workspace_widget::GlobalShortcut::FilterAttention,
+                    shortcuts,
+                    if attention {
+                        "Show all projects"
+                    } else {
+                        "Show projects needing attention"
+                    },
+                ),
+            )
+            .name("Show projects needing attention")
+            .pressed(attention)
+            .id(attention_filter_focus_id())
+            .on_press_maybe(gated(
+                SidebarAction::SetFilter(if attention {
+                    SidebarFilter::All
                 } else {
-                    "Show projects needing attention"
-                },
-            ),
-        ));
+                    SidebarFilter::Attention
+                }),
+                modal_open,
+            ))
+            .into(),
+        );
         actions.push(checkouts_toggle(state, modal_open, shortcuts));
         let selected = search_toggle_lit(state);
-        let search_button = crate::interaction::tooltip(
-            crate::interaction::pressed(
-                centered_icon_button(Icon::Search, ICON_CONTROL_SIZE, ICON_CONTROL_SIZE)
-                    .class(sidebar_button_style(selected))
-                    .id(search_toggle_focus_id())
-                    .name("Search projects")
-                    .selected(selected)
-                    .on_press_maybe(gated(SidebarAction::ToggleControls, modal_open)),
-                selected,
-            ),
+        let search_button: Element<'a, SidebarAction> = crate::ui_controls::icon_button(
+            Icon::Search,
             // Closing the controls also ends the search, so say so.
             if state.controls_expanded && state.has_search_query() {
                 crate::interaction::TipBody::from("Close and clear search")
@@ -7236,7 +7270,12 @@ fn header<'a>(
                 )
                 .into()
             },
-        );
+        )
+        .name("Search projects")
+        .pressed(selected)
+        .id(search_toggle_focus_id())
+        .on_press_maybe(gated(SidebarAction::ToggleControls, modal_open))
+        .into();
         if compact {
             actions.push(crate::ui_controls::popover(
                 search_button,
@@ -7322,22 +7361,19 @@ fn checkouts_toggle(
     shortcuts: &crate::settings::KeyboardShortcuts,
 ) -> Element<'static, SidebarAction> {
     let shown = state.sidebar_worktrees.shows_checkouts();
-    crate::interaction::tooltip(
-        crate::interaction::pressed(
-            centered_icon_handle_button(worktree_icon(), ICON_CONTROL_SIZE, ICON_CONTROL_SIZE)
-                .class(sidebar_button_style(shown))
-                .id(checkouts_toggle_focus_id())
-                .name(CHECKOUTS_TOGGLE_NAME)
-                .selected(shown)
-                .on_press_maybe(gated(SidebarAction::ToggleCheckouts, modal_open)),
-            shown,
-        ),
+    crate::ui_controls::icon_button(
+        worktree_icon(),
         crate::workspace_widget::shortcut_tooltip_named(
             crate::workspace_widget::GlobalShortcut::ToggleCheckouts,
             shortcuts,
             checkouts_toggle_tooltip(state),
         ),
     )
+    .name(CHECKOUTS_TOGGLE_NAME)
+    .pressed(shown)
+    .id(checkouts_toggle_focus_id())
+    .on_press_maybe(gated(SidebarAction::ToggleCheckouts, modal_open))
+    .into()
 }
 
 /// What pressing the checkouts toggle does, in the view it changes.
@@ -8657,7 +8693,7 @@ fn project_view<'a>(
     );
 
     let disclosure: Element<'static, SidebarAction> = if has_children {
-        project_icon_action(
+        icon_action(
             if expanded {
                 Icon::ChevronDown
             } else {
@@ -8677,7 +8713,7 @@ fn project_view<'a>(
             .height(Length::Fixed(ICON_CONTROL_SIZE))
             .into()
     };
-    let add_worktree = project_icon_action(
+    let add_worktree = icon_action(
         Icon::WorktreeAdd,
         chrome.new_worktree_name.to_string(),
         gated(
@@ -8689,7 +8725,7 @@ fn project_view<'a>(
         ),
         chrome.new_worktree_id.clone(),
     );
-    let add_channel = project_icon_action(
+    let add_channel = icon_action(
         Icon::ChannelAdd,
         chrome.new_channel_name.to_string(),
         gated(SidebarAction::NewChannel { project_id }, modal_open),
@@ -9579,7 +9615,7 @@ fn rail_deletion_badges(
 ) -> rail::Badges {
     match deletion {
         Some(RowDeletion::Deleting) => rail::Badges::busy(),
-        Some(RowDeletion::Failed(_)) => rail::Badges::warning(),
+        Some(RowDeletion::Failed { .. }) => rail::Badges::warning(),
         None => rail::Badges::attention(attention),
     }
 }
@@ -9594,7 +9630,7 @@ fn rail_tooltip(
     let tip = crate::interaction::RichTip::new(tooltip.to_owned());
     match deletion.filter(|_| compact) {
         Some(RowDeletion::Deleting) => tip.note("Deleting…").into(),
-        Some(RowDeletion::Failed(reason)) => {
+        Some(RowDeletion::Failed { reason, .. }) => {
             tip.error(format!("Could not delete: {reason}")).into()
         }
         None => tooltip.to_owned().into(),
@@ -9628,10 +9664,10 @@ fn with_failed_deletion_answers(
     label: &str,
     answers: FailedDeletionAnswers,
 ) -> Element<'static, SidebarAction> {
-    if compact || !matches!(deletion, Some(RowDeletion::Failed(_))) {
+    let Some(RowDeletion::Failed { can_keep, .. }) = deletion.filter(|_| !compact) else {
         return row;
-    }
-    widget::row::with_capacity(3)
+    };
+    let mut row = widget::row::with_capacity(3)
         .align_y(Alignment::Center)
         .push(row)
         .push(icon_action(
@@ -9639,14 +9675,16 @@ fn with_failed_deletion_answers(
             format!("Retry deleting {label}"),
             answers.retry,
             answers.retry_id,
-        ))
-        .push(icon_action(
+        ));
+    if *can_keep {
+        row = row.push(icon_action(
             Icon::Close,
             format!("Keep {label} and dismiss the failed deletion"),
             answers.dismiss,
             answers.dismiss_id,
-        ))
-        .into()
+        ));
+    }
+    row.into()
 }
 
 /// A row's accessible name with the deletion it is part of.
@@ -9659,7 +9697,7 @@ fn with_deletion_name(
     match deletion {
         None => name,
         Some(RowDeletion::Deleting) => Cow::Owned(format!("Deleting {kind} {label}")),
-        Some(RowDeletion::Failed(reason)) => {
+        Some(RowDeletion::Failed { reason, .. }) => {
             Cow::Owned(format!("{name}, could not be deleted: {reason}"))
         }
     }
@@ -9732,7 +9770,7 @@ fn channel_view(
     if !compact {
         match deletion {
             Some(RowDeletion::Deleting) => content = content.push(design::caption("Deleting…")),
-            Some(RowDeletion::Failed(reason)) => {
+            Some(RowDeletion::Failed { reason, .. }) => {
                 content = content.push(deletion_failed_badge(reason))
             }
             None => {}
@@ -10423,7 +10461,7 @@ fn worktree_view(
     if !compact {
         match deletion {
             Some(RowDeletion::Deleting) => content = content.push(design::caption("Deleting…")),
-            Some(RowDeletion::Failed(reason)) => {
+            Some(RowDeletion::Failed { reason, .. }) => {
                 content = content.push(deletion_failed_badge(reason))
             }
             None => {}
@@ -11514,7 +11552,7 @@ fn worktree_panel<'a>(
             navigation,
             width,
         ),
-        None => unbound_placeholder(state, modal_open),
+        None => unbound_placeholder(model, state, modal_open),
     };
     let pane = if settings_footer {
         widget::column::with_children(vec![
@@ -11537,22 +11575,42 @@ fn worktree_panel<'a>(
         .into()
 }
 
+/// Whether the worktree the pane is bound to is a folder project's, which
+/// has no Git checkout, before or after its panel has been read.
+fn active_folder(model: &SidebarModel, state: &SidebarState) -> bool {
+    state.active_worktree().is_some_and(|key| {
+        model
+            .project(key.project_id)
+            .is_some_and(|project| project.folder_key().as_ref() == Some(key))
+    })
+}
+
 /// What a worktree panel shows with no worktree read: that one is loading,
 /// or that none is chosen, with a way to open one.
-fn unbound_placeholder<'a>(state: &SidebarState, modal_open: bool) -> Element<'a, SidebarAction> {
+fn unbound_placeholder<'a>(
+    model: &SidebarModel,
+    state: &SidebarState,
+    modal_open: bool,
+) -> Element<'a, SidebarAction> {
+    let loading = state.active_worktree().is_some();
+    let folder = active_folder(model, state);
     widget::container(
         widget::column::with_children(vec![
-            worktree_icon().icon().size(28).into(),
-            design::heading(if state.active_worktree().is_some() {
-                "Loading worktree"
+            if folder {
+                crate::file_icon::folder(false).size(28).into()
             } else {
-                "No worktree selected"
+                worktree_icon().icon().size(28).into()
+            },
+            design::heading(match (loading, folder) {
+                (true, true) => "Loading folder",
+                (true, false) => "Loading worktree",
+                (false, _) => "No worktree selected",
             })
             .into(),
-            design::caption(if state.active_worktree().is_some() {
-                "Reading files, working-tree changes, and branch history."
-            } else {
-                "Choose a worktree in Projects, or open a repository."
+            design::caption(match (loading, folder) {
+                (true, true) => "Reading its files.",
+                (true, false) => "Reading files, working-tree changes, and branch history.",
+                (false, _) => "Choose a worktree in Projects, or open a repository.",
             })
             .wrapping(cosmic::iced::widget::text::Wrapping::Word)
             .width(Length::Fill)
@@ -11610,13 +11668,17 @@ fn source_control_header_parts<'a>(
     let searching = matches!(view, PanelView::Files)
         && !state.files_query().trim().is_empty()
         && (matches!(source.file_search, FileSearch::Pending { .. })
-            || (source.listing.is_some() && source.reloading));
+            || (source.folder && source.reloading));
     let activity = if searching && source.mutation.is_none() {
         Some("Searching files…")
     } else if let Some(label) = source.progress_label() {
         Some(label)
     } else if matches!(source.data_state, SidebarDataState::Loading) {
-        Some("Loading worktree…")
+        Some(if source.folder {
+            "Loading folder…"
+        } else {
+            "Loading worktree…"
+        })
     } else if matches!(view, PanelView::Git(ChangesTab::History)) && source.history_loading {
         Some("Loading commits…")
     } else {
@@ -11691,10 +11753,18 @@ fn source_control_header_parts<'a>(
         }
         PanelView::Git(_) | PanelView::PullRequests => {}
     }
+    // A folder is named by its own chrome: a worktree row an application
+    // keeps for it knows no branch, and its tooltip would call that a
+    // detached `HEAD`.
+    let (title, tooltip) = match worktree.filter(|_| !source.folder) {
+        Some(row) => (&*row.chrome.label, &*row.chrome.tooltip),
+        None if source.folder => (&*chrome.subheading, &*chrome.path_label),
+        None => (&*chrome.subheading, &*chrome.subheading),
+    };
     HeaderParts {
         activity,
-        title: worktree.map_or(&*chrome.subheading, |row| &*row.chrome.label),
-        tooltip: worktree.map_or(&*chrome.subheading, |row| &*row.chrome.tooltip),
+        title,
+        tooltip,
         controls,
     }
 }
@@ -11714,17 +11784,15 @@ fn source_control_header<'a>(
         crate::interaction::tooltip(
             widget::container(if parts.activity.is_some() {
                 crate::ui_controls::activity_spinner(14.0, design::muted_icon_color)
-            } else if source.listing.is_some() {
+            } else if source.folder {
                 crate::file_icon::folder(false).size(ROW_ICON_SIZE).into()
             } else {
                 worktree_icon().icon().size(ROW_ICON_SIZE).into()
             })
             .center(Length::Fixed(ROW_ICON_WIDTH)),
-            parts.activity.unwrap_or(if source.listing.is_some() {
-                "Folder"
-            } else {
-                "Worktree"
-            }),
+            parts
+                .activity
+                .unwrap_or(if source.folder { "Folder" } else { "Worktree" }),
         ),
         widget::container(crate::interaction::tooltip(
             crate::ui_controls::FadeText::heading(parts.title).width(Length::Fill),
@@ -11758,7 +11826,9 @@ fn lists_changed_files(source: &SourceControlModel, tab: ChangesTab) -> bool {
 }
 
 /// Error notices beneath the header. Activity stays in the header's fixed
-/// icon slot so a background read or mutation cannot move the body.
+/// icon slot so a background read or mutation cannot move the body. Why a
+/// branch can't be pushed is not one: the push control says so, disabled,
+/// in the views that offer pushing.
 fn source_control_notices<'a>(
     source: &'a SourceControlModel,
 ) -> cosmic::iced::widget::Column<'a, SidebarAction, cosmic::Theme, cosmic::Renderer> {
@@ -11769,16 +11839,6 @@ fn source_control_notices<'a>(
                 .wrapping(cosmic::iced::widget::text::Wrapping::Word)
                 .into()
         })))
-        .push(slot(
-            matches!(source.data_state, SidebarDataState::Ready)
-                .then(|| source.unpushable_reason())
-                .flatten()
-                .map(|reason| {
-                    design::caption(reason)
-                        .wrapping(cosmic::iced::widget::text::Wrapping::Word)
-                        .into()
-                }),
-        ))
 }
 
 /// What a worktree panel shows beneath its header and navigation, before
@@ -11811,10 +11871,8 @@ fn panel_parts<'a>(
     let chrome = &source.chrome;
     let key = &source.key;
     let mut notices = source_control_notices(source);
-    let has_notices = source.error.is_some()
-        || matches!(source.data_state, SidebarDataState::Error(_))
-        || (matches!(source.data_state, SidebarDataState::Ready)
-            && source.unpushable_reason().is_some());
+    let has_notices =
+        source.error.is_some() || matches!(source.data_state, SidebarDataState::Error(_));
     let content = match (&source.data_state, view) {
         // A read usually finishes within a frame or two, and a caption that
         // says "loading" for that long is a flash of text where the files
@@ -11824,8 +11882,12 @@ fn panel_parts<'a>(
         (SidebarDataState::Error(message), _) => {
             notices = notices
                 .push(
-                    design::caption(format!("Couldn’t read this worktree. {message}"))
-                        .wrapping(cosmic::iced::widget::text::Wrapping::Word),
+                    design::caption(if source.folder {
+                        format!("Couldn’t read this folder. {message}")
+                    } else {
+                        format!("Couldn’t read this worktree. {message}")
+                    })
+                    .wrapping(cosmic::iced::widget::text::Wrapping::Word),
                 )
                 .push(
                     crate::ui_controls::button::secondary("Try again")
@@ -12000,13 +12062,17 @@ fn inspector_panel<'a>(
         let loading = state.active_worktree().is_some();
         return InspectorPanel {
             title: None,
-            busy: loading.then_some("Loading worktree…"),
+            busy: loading.then_some(if active_folder(model, state) {
+                "Loading folder…"
+            } else {
+                "Loading worktree…"
+            }),
             controls: Vec::new(),
             // The spinner says a read is running; a caption would flash.
             body: if loading {
                 widget::Space::new().into()
             } else {
-                unbound_placeholder(state, modal_open)
+                unbound_placeholder(model, state, modal_open)
             },
             footer: None,
         };
@@ -12624,30 +12690,40 @@ fn file_pager<'a>(
             disabled,
         )
     };
-    Some(
-        widget::column::with_children(vec![
-            design::caption(format!(
-                "{}–{} of {total}",
-                page * MAX_VISIBLE_FILE_ROWS + 1,
-                ((page + 1) * MAX_VISIBLE_FILE_ROWS).min(total)
-            ))
+    Some(pager(
+        format!(
+            "{}–{} of {total}",
+            page * MAX_VISIBLE_FILE_ROWS + 1,
+            ((page + 1) * MAX_VISIBLE_FILE_ROWS).min(total)
+        ),
+        (page > 0).then(|| action(page - 1)).flatten(),
+        (page < last).then(|| action(page + 1)).flatten(),
+    ))
+}
+
+/// Turns the pages of a long list: the range shown, between the controls
+/// for the pages before and after it, as the editor's and PDF viewer's
+/// pagers do.
+fn pager<'a>(
+    range: String,
+    previous: Option<SidebarAction>,
+    next: Option<SidebarAction>,
+) -> Element<'a, SidebarAction> {
+    widget::row::with_children(vec![
+        crate::ui_controls::icon_button(Icon::ChevronLeft, "Previous page")
+            .on_press_maybe(previous)
             .into(),
-            widget::row::with_children(vec![
-                crate::ui_controls::button::secondary("Previous")
-                    .width(Length::Fill)
-                    .on_press_maybe((page > 0).then(|| action(page - 1)).flatten())
-                    .into(),
-                crate::ui_controls::button::secondary("Next")
-                    .width(Length::Fill)
-                    .on_press_maybe((page < last).then(|| action(page + 1)).flatten())
-                    .into(),
-            ])
-            .spacing(space::XS)
+        design::caption(range)
+            .width(Length::Fill)
+            .align_x(Alignment::Center)
             .into(),
-        ])
-        .spacing(space::XS)
-        .into(),
-    )
+        crate::ui_controls::icon_button(Icon::ChevronRight, "Next page")
+            .on_press_maybe(next)
+            .into(),
+    ])
+    .spacing(space::XS)
+    .align_y(Alignment::Center)
+    .into()
 }
 
 /// One bounded page of browsable file rows and the total visible row count.
@@ -12800,23 +12876,15 @@ fn change_pager<'a>(
             modal_open,
         )
     };
-    widget::row::with_children(vec![
-        crate::ui_controls::button::secondary("Previous")
-            .on_press_maybe((page > 0).then(|| action(page - 1)).flatten())
-            .into(),
-        design::caption(format!(
+    pager(
+        format!(
             "{}–{} of {total}",
             page * MAX_VISIBLE_CHANGE_ROWS + 1,
             ((page + 1) * MAX_VISIBLE_CHANGE_ROWS).min(total)
-        ))
-        .into(),
-        crate::ui_controls::button::secondary("Next")
-            .on_press_maybe((page < last).then(|| action(page + 1)).flatten())
-            .into(),
-    ])
-    .spacing(space::XS)
-    .align_y(Alignment::Center)
-    .into()
+        ),
+        (page > 0).then(|| action(page - 1)).flatten(),
+        (page < last).then(|| action(page + 1)).flatten(),
+    )
 }
 
 /// The tree/flat switch for a list of changed files, as one action that
@@ -13757,6 +13825,19 @@ fn upload_control<'a>(
     };
     let key = &source.key;
     let chrome = &source.chrome;
+    if let Some(reason) = source.unpushable_reason() {
+        // Disabled, but still a Tab stop, so the keyboard can reach it and
+        // read why from its tooltip.
+        return Some(
+            scale(crate::ui_controls::icon_button(
+                Icon::Push,
+                crate::interaction::RichTip::new("Can’t push").note(reason),
+            ))
+            .focus_stop()
+            .id(chrome.push_id.clone())
+            .into(),
+        );
+    }
     let branch = source.branch.as_ref()?;
     match &source.upstream {
         Some(_) if source.up_to_date => None,
@@ -13817,8 +13898,8 @@ fn upload_control<'a>(
         ),
         // `git status` reported an upstream this panel could not name, so
         // publishing would re-point the branch at whatever remote the picker
-        // offered rather than push to the upstream it has. The notices say
-        // why there is no push.
+        // offered rather than push to the upstream it has;
+        // `unpushable_reason` has already said why there is no push.
         None => None,
     }
 }
@@ -14160,19 +14241,13 @@ fn commit_changes_section<'a>(
     let mut column = widget::column::with_capacity(5)
         .spacing(space::XS)
         .push(
-            button::custom(
-                widget::row::with_children(vec![
-                    Icon::ChevronLeft.handle().icon().size(ROW_ICON_SIZE).into(),
-                    design::body("History").into(),
-                ])
-                .spacing(space::XS)
-                .align_y(Alignment::Center),
-            )
-            .class(sidebar_button_style(false))
-            .on_press_maybe(gated(
-                SidebarAction::CloseCommit { key: key.clone() },
-                modal_open,
-            )),
+            crate::ui_controls::button::quiet("History")
+                .icon(Icon::ChevronLeft)
+                .name("Back to history")
+                .on_press_maybe(gated(
+                    SidebarAction::CloseCommit { key: key.clone() },
+                    modal_open,
+                )),
         )
         .push(design::heading(&*commit.chrome.subject).width(Length::Fill))
         .push(design::caption(&*commit.chrome.metadata).width(Length::Fill))
@@ -14187,15 +14262,13 @@ fn commit_changes_section<'a>(
             column = column
                 .push(design::caption(error).width(Length::Fill))
                 .push(
-                    button::custom(design::body("Try again"))
-                        .class(sidebar_button_style(false))
-                        .on_press_maybe(gated(
-                            SidebarAction::OpenCommit {
-                                key: key.clone(),
-                                oid: commit.oid.clone(),
-                            },
-                            modal_open,
-                        )),
+                    crate::ui_controls::button::secondary("Try again").on_press_maybe(gated(
+                        SidebarAction::OpenCommit {
+                            key: key.clone(),
+                            oid: commit.oid.clone(),
+                        },
+                        modal_open,
+                    )),
                 );
         }
         Some(Ok(entries)) => {
@@ -14702,71 +14775,35 @@ fn row_button_style<const HOVER: bool>(selected: bool) -> theme::Button {
     }
 }
 
-/// Compact source-control commands share the row height and hover geometry.
+/// One source-control command, as tall as the panel's dense rows.
 fn panel_icon_action<'a>(
     icon_name: Icon,
-    label: impl Into<Cow<'a, str>>,
+    label: impl Into<crate::interaction::TipBody<'a>>,
     action: Option<SidebarAction>,
     id: Id,
 ) -> Element<'a, SidebarAction> {
-    let label = label.into();
-    crate::interaction::tooltip(
-        button::custom(
-            widget::container(icon::icon(icon_name.handle()).size(ROW_ICON_SIZE))
-                .center(Length::Fill),
-        )
-        .class(sidebar_button_style(false))
+    crate::ui_controls::icon_button(icon_name, label)
+        .dense()
+        .on_press_maybe(action)
         .id(id)
-        .name(label.clone())
-        .padding(0)
-        .width(PANEL_ROW_HEIGHT)
-        .height(PANEL_ROW_HEIGHT)
-        .on_press_maybe(action),
-        label,
-    )
-}
-
-/// One icon command.
-fn project_icon_action<'a>(
-    icon_name: Icon,
-    label: impl Into<Cow<'a, str>>,
-    action: Option<SidebarAction>,
-    id: Id,
-) -> Element<'a, SidebarAction> {
-    let label = label.into();
-    crate::interaction::tooltip(
-        centered_icon_button(icon_name, ICON_CONTROL_SIZE, ICON_CONTROL_SIZE)
-            .class(sidebar_button_style(false))
-            .id(id)
-            .name(label.clone())
-            .on_press_maybe(action),
-        label,
-    )
+        .into()
 }
 
 /// A fixed-size icon target whose glyph sits in the middle of its whole
-/// hit area.
+/// hit area, for a row's hover-revealed delete: it spans the row's height
+/// and takes the row's style, so it reads as part of the row it ends rather
+/// than as a toolbar control laid over it.
 ///
 /// libcosmic's `button::icon` lays its glyph out in a row, and a row has no
 /// main-axis alignment: given a fixed width wider than the glyph, the glyph
-/// stays at the leading edge and the rest of the target is blank. Centering a
-/// glyph container inside a custom button keeps every sidebar icon command
-/// aligned however wide its slot is.
+/// stays at the leading edge and the rest of the target is blank.
 fn centered_icon_button<'a>(
     icon_name: Icon,
     width: f32,
     height: f32,
 ) -> button::Button<'a, SidebarAction> {
-    centered_icon_handle_button(icon_name.handle(), width, height)
-}
-
-fn centered_icon_handle_button<'a>(
-    icon: widget::icon::Handle,
-    width: f32,
-    height: f32,
-) -> button::Button<'a, SidebarAction> {
     button::custom(
-        widget::container(widget::icon(icon).size(ROW_ICON_SIZE))
+        widget::container(widget::icon(icon_name.handle()).size(ROW_ICON_SIZE))
             .class(design::transparent())
             .center(Length::Fill),
     )
@@ -15891,6 +15928,15 @@ fn toggle_membership<T: Ord + Copy>(set: &mut BTreeSet<T>, value: T) {
 
 fn stable_id(value: impl Into<String>) -> Id {
     Id::new(format!("sidebar.{}", value.into()))
+}
+
+/// The worktree's or folder's directory name, or its whole path when it has
+/// none.
+fn folder_name(key: &ActiveWorktreeKey) -> String {
+    key.canonical_path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| key.canonical_path.display().to_string())
 }
 
 fn entity_id(kind: &str, id: impl std::fmt::Display) -> Id {

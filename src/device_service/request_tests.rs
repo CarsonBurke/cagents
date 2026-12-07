@@ -92,8 +92,20 @@ fn server(
 }
 
 fn server_with_handshake(
-    handshake: ServerMessage,
+    handshake: impl Into<Option<ServerMessage>>,
     serve: impl FnOnce(&mut UnixStream) + Send + 'static,
+) -> (tempfile::TempDir, PathBuf, JoinHandle<UnixListener>) {
+    let handshake = handshake.into();
+    server_after_hello(move |peer, hello| {
+        if let Some(handshake) = handshake {
+            reply(peer, &hello, handshake);
+        }
+        serve(peer);
+    })
+}
+
+fn server_after_hello(
+    serve: impl FnOnce(&mut UnixStream, ClientEnvelope) + Send + 'static,
 ) -> (tempfile::TempDir, PathBuf, JoinHandle<UnixListener>) {
     let directory = tempfile::Builder::new().prefix("dv-").tempdir().unwrap();
     let socket = directory.path().join("selected.sock");
@@ -116,8 +128,7 @@ fn server_with_handshake(
             .unwrap();
         let hello: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
         assert!(matches!(&hello.request, ClientRequest::Connect { .. }));
-        reply(&mut peer, &hello, handshake);
-        serve(&mut peer);
+        serve(&mut peer, hello);
         assert!(
             read_frame::<ClientEnvelope>(&mut peer).unwrap().is_none(),
             "no additional device request or User authentication after the result"
@@ -155,6 +166,27 @@ fn successful_user(peer: &mut UnixStream) {
     );
 }
 
+#[cfg(feature = "ui")]
+#[test]
+fn a_definite_device_save_refusal_cannot_become_a_verification_candidate() {
+    use crate::control::ControlError;
+
+    for (code, unknown) in [
+        (ProtocolErrorCode::DaemonShutdownCommitted, false),
+        (ProtocolErrorCode::TerminalUnavailable, false),
+        (ProtocolErrorCode::InvalidRequest, false),
+        (ProtocolErrorCode::Internal, true),
+    ] {
+        let failure = super::editor_save_failure(ControlError::Remote {
+            code,
+            message: "the device editor refused the request".into(),
+            retryable: false,
+        });
+        assert_eq!(failure.outcome_unknown, unknown, "{code:?}");
+    }
+    assert!(super::editor_save_failure(ControlError::ConnectionClosed).outcome_unknown);
+}
+
 #[test]
 fn user_request_keeps_readiness_and_authenticates_before_one_device_operation() {
     let (_directory, socket, worker) = server(successful_user);
@@ -177,6 +209,215 @@ fn user_request_keeps_readiness_and_authenticates_before_one_device_operation() 
         home()
     );
     assert_eq!(starts.get(), 1);
+    finished(worker);
+}
+
+#[cfg(feature = "ui")]
+#[test]
+fn a_history_check_stops_waiting_for_the_device_handshake_at_its_deadline() {
+    use super::{ReadConnection, ReadFailure};
+
+    let (_directory, socket, worker) = server_with_handshake(None::<ServerMessage>, |_| {});
+    let failure = ReadConnection::open_socket_until(
+        &socket,
+        Authority::default(),
+        PROTOCOL_VERSION,
+        |_| panic!("the private peer did not respond"),
+        Instant::now() + Duration::from_secs(1),
+    )
+    .err()
+    .expect("the handshake must use the history deadline");
+    assert_eq!(
+        failure,
+        ReadFailure::Failed("the device did not answer before the read deadline".into())
+    );
+    finished(worker);
+}
+
+#[cfg(feature = "ui")]
+#[test]
+fn a_history_check_stops_waiting_for_device_authentication_at_its_deadline() {
+    use super::{ReadConnection, ReadFailure};
+
+    let (_directory, socket, worker) = server(|peer| {
+        let _ = authenticate(peer, &Authority::default());
+        // Keep this exact connection open without acknowledging authentication.
+    });
+    let failure = ReadConnection::open_socket_until(
+        &socket,
+        Authority::default(),
+        PROTOCOL_VERSION,
+        |_| panic!("the private peer supports the history read"),
+        Instant::now() + Duration::from_secs(1),
+    )
+    .err()
+    .expect("authentication must use the history deadline");
+    assert_eq!(
+        failure,
+        ReadFailure::Failed("the device did not answer before the read deadline".into())
+    );
+    finished(worker);
+}
+
+#[cfg(feature = "ui")]
+#[test]
+fn later_history_requests_use_the_deadline_of_the_same_connection() {
+    use super::{ReadConnection, ReadFailure};
+
+    let (_directory, socket, worker) = server(|peer| {
+        let auth = authenticate(peer, &Authority::default());
+        accepted(peer, &auth);
+        let first: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+        assert!(matches!(
+            &first.request,
+            ClientRequest::DeviceOperation { operation: Operation::ConversationHistory(value) }
+                if value == "first batch"
+        ));
+        reply(
+            peer,
+            &first,
+            ServerMessage::Response {
+                response: ServerResponse::DeviceOperation {
+                    reply: Reply::ConversationHistory("first reply".into()),
+                },
+            },
+        );
+        let second: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+        assert!(matches!(
+            second.request,
+            ClientRequest::DeviceOperation { operation: Operation::ConversationHistory(value) }
+                if value == "second batch"
+        ));
+        // Keep this exact connection open without responding to the second read.
+    });
+    let mut read = ReadConnection::open_socket_until(
+        &socket,
+        Authority::default(),
+        PROTOCOL_VERSION,
+        |_| panic!("the private peer supports the history read"),
+        Instant::now() + Duration::from_secs(1),
+    )
+    .unwrap();
+    assert_eq!(
+        read.request(Operation::ConversationHistory("first batch".into()))
+            .unwrap(),
+        Reply::ConversationHistory("first reply".into())
+    );
+    assert_eq!(
+        read.request(Operation::ConversationHistory("second batch".into()))
+            .unwrap_err(),
+        ReadFailure::Failed("the device did not answer before the read deadline".into())
+    );
+    drop(read);
+    finished(worker);
+}
+
+#[cfg(feature = "ui")]
+fn mention_file_request() -> String {
+    serde_json::to_string(&crate::repository::RepositoryRequest::MentionFiles {
+        worktree: PathBuf::from("/private/checkout"),
+        previous: None,
+    })
+    .unwrap()
+}
+
+#[cfg(feature = "ui")]
+#[test]
+fn a_device_mention_with_an_expired_budget_does_not_connect() {
+    use crate::control::ControlError;
+
+    let directory = tempfile::Builder::new()
+        .prefix("dv-expired-")
+        .tempdir()
+        .unwrap();
+    let socket = directory.path().join("selected.sock");
+    let listener = crate::descriptor::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    assert!(matches!(
+        super::request_read_on_socket_until(
+            &socket,
+            Authority::default(),
+            Operation::Repository(mention_file_request()),
+            Instant::now(),
+        ),
+        Err(ControlError::DeviceReadTimeout),
+    ));
+    assert!(
+        matches!(crate::descriptor::accept(&listener), Err(error) if error.kind() == io::ErrorKind::WouldBlock),
+        "an expired request must return before opening a connection",
+    );
+}
+
+#[cfg(feature = "ui")]
+#[test]
+fn an_authenticated_device_mention_does_not_send_after_its_deadline() {
+    use crate::control::ControlError;
+
+    let (_directory, socket, worker) = server(|peer| {
+        let auth = authenticate(peer, &Authority::default());
+        accepted(peer, &auth);
+        // The fixture requires EOF here, with no device operation frame.
+    });
+    let setup_deadline = Instant::now() + Duration::from_secs(3);
+    let mut client = super::connect_read_socket_until(&socket, setup_deadline).unwrap();
+    client
+        .authenticate_for_device_read(Authority::default(), setup_deadline)
+        .unwrap();
+
+    assert!(matches!(
+        client.device_read_until(
+            Operation::Repository(mention_file_request()),
+            Instant::now()
+        ),
+        Err(ControlError::DeviceReadTimeout),
+    ));
+    drop(client);
+    finished(worker);
+}
+
+#[cfg(feature = "ui")]
+#[test]
+fn a_device_mention_retires_the_connection_when_its_read_deadline_expires() {
+    use crate::control::ControlError;
+
+    let request = mention_file_request();
+    let expected = request.clone();
+    let (_directory, socket, worker) = server_after_hello(move |peer, hello| {
+        // Let the handshake spend part of this read's budget. The listing
+        // remains unanswered until the client's own deadline closes the stream.
+        thread::sleep(Duration::from_millis(250));
+        reply(
+            peer,
+            &hello,
+            ServerMessage::Response {
+                response: ServerResponse::Connected {
+                    proof: proof(),
+                    resumed: vec![],
+                },
+            },
+        );
+        let auth = authenticate(peer, &Authority::default());
+        accepted(peer, &auth);
+        let operation: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+        assert_eq!(operation.proof, Some(proof()));
+        assert!(matches!(
+            operation.request,
+            ClientRequest::DeviceOperation { operation: Operation::Repository(encoded) }
+                if encoded == expected
+        ));
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(1);
+    assert!(matches!(
+        super::request_read_on_socket_until(
+            &socket,
+            Authority::default(),
+            Operation::Repository(request),
+            deadline,
+        ),
+        Err(ControlError::DeviceReadTimeout),
+    ));
     finished(worker);
 }
 

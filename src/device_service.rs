@@ -6,6 +6,7 @@ use std::path::PathBuf;
 pub const MAX_TEXT_BYTES: u64 = 512 * 1024;
 /// Leave room for the response envelope without increasing the IPC frame cap.
 pub const MAX_DEVICE_IMAGE_BYTES: usize = crate::terminal::ipc::MAX_FRAME_BYTES - 4096;
+pub mod editor;
 pub mod file_download;
 pub mod file_upload;
 pub mod image_upload;
@@ -713,8 +714,23 @@ fn write_with_sync(
     content: &str,
     sync_parent: impl FnOnce(&crate::fs_safety::Root) -> std::io::Result<()>,
 ) -> Result<Reply, String> {
+    let saved = write_editor_text(root, path, expected, None, content, sync_parent)?;
+    Ok(match saved.durability_error {
+        Some(error) => Reply::SavedUnconfirmed { error },
+        None => Reply::Saved,
+    })
+}
+
+#[cfg(feature = "host")]
+fn write_editor_text(
+    root: &std::path::Path,
+    path: &std::path::Path,
+    expected: &str,
+    revision: Option<crate::fs_safety::FileRevision>,
+    content: &str,
+    sync_parent: impl FnOnce(&crate::fs_safety::Root) -> std::io::Result<()>,
+) -> Result<editor::Saved, String> {
     use crate::fs_safety;
-    use std::io::Write;
     let canonical_root = std::fs::canonicalize(root).map_err(|error| error.to_string())?;
     let lock = mutation_lock(canonical_root.join(path));
     let _guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
@@ -722,49 +738,20 @@ fn write_with_sync(
         return Err("text exceeds remote editor limit (512 KiB)".into());
     }
     let root = fs_safety::Root::open(root).map_err(|error| error.to_string())?;
-    if read(&root, path)? != expected {
-        return Err("file changed on the device; reload before saving".into());
-    }
-    let original = fs_safety::open_beneath(&root, path).map_err(|error| error.to_string())?;
-    let metadata = original.metadata().map_err(|error| error.to_string())?;
-    let (parent, target) =
-        fs_safety::open_parent_beneath(&root, path).map_err(|error| error.to_string())?;
-    let (mut file, temporary) =
-        fs_safety::create_temporary_in(&parent, 0o600).map_err(|error| error.to_string())?;
-    let published = (|| {
-        // Keep the replacement private until the source's access rules
-        // are installed, before writing any sensitive content.
-        fs_safety::copy_ownership(&original, &file).map_err(|error| error.to_string())?;
-        fs_safety::copy_access_acl(&original, &file).map_err(|error| error.to_string())?;
-        file.write_all(content.as_bytes())
-            .map_err(|error| error.to_string())?;
-        // Creation applies the daemon's umask and writing can clear set-ID bits.
-        // Restore the exact source mode after writing, then its ACL because
-        // chmod rewrites the ACL mask.
-        file.set_permissions(metadata.permissions())
-            .map_err(|error| error.to_string())?;
-        fs_safety::copy_access_acl(&original, &file).map_err(|error| error.to_string())?;
-        if !fs_safety::copy_extended_attributes(&original, &file).is_empty() {
-            return Err("remote save cannot preserve this file's extended attributes".into());
-        }
-        file.sync_all().map_err(|error| error.to_string())?;
-        // Recheck after writing the temporary, before replacing disk bytes.
-        if read(&root, path)? != expected {
-            return Err("file changed on the device; reload before saving".into());
-        }
-        fs_safety::rename_within(&parent, &temporary, &target).map_err(|error| error.to_string())
-    })();
-    if let Err(error) = published {
-        let _ = fs_safety::unlink_within(&parent, &temporary);
-        return Err(error);
-    }
-    // The new bytes are visible after rename. A directory-sync failure cannot
-    // undo publication or leave callers comparing against their old baseline.
-    Ok(match sync_parent(&parent) {
-        Ok(()) => Reply::Saved,
-        Err(error) => Reply::SavedUnconfirmed {
-            error: error.to_string(),
-        },
+    verify_editor_text(&root, path, expected, revision)?;
+    let published = crate::repository::editor_file::publish_replacement(
+        &root,
+        path,
+        content.as_bytes(),
+        || verify_editor_text(&root, path, expected, revision),
+        sync_parent,
+    )?;
+    // Rename can change ctime. Report the installed descriptor's revision
+    // after publication, while the mutation lock still orders editor saves.
+    let revision = revision.and_then(|_| crate::fs_safety::FileRevision::of(&published.file).ok());
+    Ok(editor::Saved {
+        revision,
+        durability_error: published.durability_error,
     })
 }
 #[cfg(feature = "host")]
@@ -883,6 +870,11 @@ fn read(root: &crate::fs_safety::Root, path: &std::path::Path) -> Result<String,
     let bytes = file
         .read_up_to(MAX_TEXT_BYTES + 1)
         .map_err(|error| error.to_string())?;
+    decode_editor_text(bytes)
+}
+
+#[cfg(feature = "host")]
+fn decode_editor_text(bytes: Vec<u8>) -> Result<String, String> {
     if bytes.len() as u64 > MAX_TEXT_BYTES {
         return Err("text exceeds remote editor limit (512 KiB)".into());
     }
@@ -891,6 +883,42 @@ fn read(root: &crate::fs_safety::Root, path: &std::path::Path) -> Result<String,
     }
     String::from_utf8(bytes).map_err(|_| "file is not UTF-8 text".into())
 }
+#[cfg(feature = "host")]
+fn read_editor_text(
+    root: &crate::fs_safety::Root,
+    path: &std::path::Path,
+) -> Result<(String, crate::fs_safety::FileRevision), String> {
+    let file =
+        crate::file_read::Reader::open_beneath(root, path).map_err(|error| error.to_string())?;
+    if !file.info.regular {
+        return Err("only regular text files can be edited".into());
+    }
+    let (bytes, revision) = file
+        .read_versioned(MAX_TEXT_BYTES + 1)
+        .map_err(|error| error.to_string())?;
+    Ok((decode_editor_text(bytes)?, revision))
+}
+
+#[cfg(feature = "host")]
+fn verify_editor_text(
+    root: &crate::fs_safety::Root,
+    path: &std::path::Path,
+    expected: &str,
+    revision: Option<crate::fs_safety::FileRevision>,
+) -> Result<(), String> {
+    let matches = match revision {
+        Some(revision) => {
+            let (text, current) = read_editor_text(root, path)?;
+            text == expected && current == revision
+        }
+        None => read(root, path)? == expected,
+    };
+    if !matches {
+        return Err("file changed on the device; reload before saving".into());
+    }
+    Ok(())
+}
+
 #[cfg(feature = "host")]
 fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
     use crate::process::{CancellationToken, ProcessExecutor, SystemProcessExecutor};
@@ -3484,18 +3512,37 @@ pub struct FileSaveFailure {
     pub outcome_unknown: bool,
 }
 
-/// Sends an editor Write to the selected device. The daemon reports an error
-/// only before publication. Failure to receive its answer is ambiguous.
+/// Reads the selected device's editor text. Older peers can still open the
+/// file. A later edit requires a revision from a daemon that can fence saves.
+#[cfg(feature = "ui")]
+pub fn request_editor_read(root: PathBuf, path: PathBuf) -> Result<editor::Loaded, String> {
+    let mut client = editor_client()?;
+    let reply = client
+        .device_editor_operation(editor::Request::Read {
+            root: root.clone(),
+            path: path.clone(),
+        })
+        .map_err(reader_message)?;
+    match reply {
+        Some(editor::Reply::Read(loaded)) => Ok(loaded),
+        Some(editor::Reply::Saved(_)) => Err("Unexpected device editor reply".into()),
+        None => match client
+            .device_operation(Operation::Read { root, path })
+            .map_err(reader_message)?
+        {
+            Reply::Text(text) => Ok(editor::Loaded {
+                text,
+                revision: None,
+            }),
+            _ => Err("Unexpected device editor reply".into()),
+        },
+    }
+}
+
+/// Sends a repository pane's save on the existing Device operation.
 #[cfg(feature = "ui")]
 pub fn request_editor_save(operation: Operation) -> Result<Reply, FileSaveFailure> {
-    let mut client = connect_described(
-        crate::agent_execution::Authority::from_environment(),
-        crate::control::daemon_autostart_disabled(),
-        || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
-        ready_client,
-        reader_message,
-    )
-    .map_err(|message| FileSaveFailure {
+    let mut client = editor_client().map_err(|message| FileSaveFailure {
         message,
         outcome_unknown: false,
     })?;
@@ -3506,6 +3553,90 @@ pub fn request_editor_save(operation: Operation) -> Result<Reply, FileSaveFailur
             outcome_unknown,
         }
     })
+}
+
+/// Sends a fenced editor write on the selected connection. A transport
+/// error can follow publication, so the window retains the submission.
+#[cfg(feature = "ui")]
+pub fn request_versioned_editor_save(
+    operation: Operation,
+    revision: Option<crate::fs_safety::FileRevision>,
+) -> Result<editor::Saved, FileSaveFailure> {
+    use crate::terminal_ipc::capabilities::Capability;
+
+    let unasked = |message: String| FileSaveFailure {
+        message,
+        outcome_unknown: false,
+    };
+    let mut client = editor_client().map_err(unasked)?;
+    if !client.supports(Capability::DeviceEditorFile) {
+        return Err(unasked(
+            "Update the selected device's cagents daemon before saving this file.".into(),
+        ));
+    }
+    let Operation::Write {
+        root,
+        path,
+        expected,
+        content,
+    } = operation
+    else {
+        return Err(unasked("This request is not a device file save.".into()));
+    };
+    let revision = revision
+        .ok_or_else(|| unasked("Reload this file from the device before saving.".into()))?;
+    match client.device_editor_operation(editor::Request::Write {
+        root,
+        path,
+        expected,
+        revision,
+        content,
+    }) {
+        Ok(Some(editor::Reply::Saved(saved))) if saved.revision.is_some() => Ok(saved),
+        Ok(Some(editor::Reply::Saved(saved))) => Err(FileSaveFailure {
+            message: saved.durability_error.unwrap_or_else(|| {
+                "Could not confirm the revision after saving on the device.".into()
+            }),
+            outcome_unknown: true,
+        }),
+        Ok(None) => Err(unasked(
+            "This device does not support versioned file saves.".into(),
+        )),
+        Ok(Some(_)) => Err(FileSaveFailure {
+            message: "Unexpected device editor reply".into(),
+            outcome_unknown: true,
+        }),
+        Err(error) => Err(editor_save_failure(error)),
+    }
+}
+
+#[cfg(feature = "ui")]
+fn editor_save_failure(error: crate::control::ControlError) -> FileSaveFailure {
+    use crate::{control::ControlError, terminal_ipc::ProtocolErrorCode};
+
+    let outcome_unknown = match &error {
+        // The named editor handler can report Internal after writing, for
+        // example when it fails to encode the completed receipt. Its other
+        // refusals are before publication.
+        ControlError::Remote { code, .. } => *code == ProtocolErrorCode::Internal,
+        ControlError::DeviceAccess(_) => false,
+        _ => true,
+    };
+    FileSaveFailure {
+        message: reader_message(error),
+        outcome_unknown,
+    }
+}
+
+#[cfg(feature = "ui")]
+fn editor_client() -> Result<crate::control::ControlClient, String> {
+    connect_described(
+        crate::agent_execution::Authority::from_environment(),
+        crate::control::daemon_autostart_disabled(),
+        || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
+        ready_client,
+        reader_message,
+    )
 }
 
 /// [`request`] for an operation whose refusal is shown to the person who
@@ -3523,6 +3654,59 @@ pub fn request_for_reader(operation: Operation) -> Result<Reply, String> {
         ready_client,
         reader_message,
     )
+}
+
+/// Reads from the selected device using one deadline for connection,
+/// authentication, and the reply. The connection closes before returning.
+#[cfg(feature = "ui")]
+pub fn request_read_until(
+    operation: Operation,
+    deadline: std::time::Instant,
+) -> Result<Reply, crate::control::ControlError> {
+    let socket =
+        crate::terminal_ipc::daemon_socket_path().map_err(crate::control::ControlError::Connect)?;
+    request_read_on_socket_until(
+        &socket,
+        crate::agent_execution::Authority::from_environment(),
+        operation,
+        deadline,
+    )
+}
+
+#[cfg(feature = "ui")]
+fn request_read_on_socket_until(
+    socket: &std::path::Path,
+    authority: crate::agent_execution::Authority,
+    operation: Operation,
+    deadline: std::time::Instant,
+) -> Result<Reply, crate::control::ControlError> {
+    let mut client = connect_read_socket_until(socket, deadline)?;
+    client.authenticate_for_device_read(authority, deadline)?;
+    client.device_read_until(operation, deadline)
+}
+
+#[cfg(feature = "ui")]
+fn connect_read_socket_until(
+    socket: &std::path::Path,
+    deadline: std::time::Instant,
+) -> Result<crate::control::ControlClient, crate::control::ControlError> {
+    use crate::control::{ControlClient, ControlError};
+    use crate::terminal_ipc::client_session::connect_until;
+
+    let stream = connect_until(socket, deadline, || false).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::TimedOut {
+            ControlError::DeviceReadTimeout
+        } else {
+            ControlError::Connect(error)
+        }
+    })?;
+    ControlClient::from_stream_with_deadline(stream, deadline).map_err(|error| {
+        if crate::control::is_timeout_error(&error) {
+            ControlError::DeviceReadTimeout
+        } else {
+            error
+        }
+    })
 }
 
 /// Asks the selected device's daemon whether the terminal of a pane is gone
@@ -3602,9 +3786,8 @@ fn proof_failure_text(device: Option<&str>, detail: &str) -> String {
 #[cfg(feature = "ui")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReadFailure {
-    /// The connection to the device ended before it answered: SSH dropped
-    /// it, this computer could not keep it open, or the device's daemon went
-    /// away. A read may be sent again.
+    /// The device gave no answer before the connection ended or the read
+    /// reached its deadline. A new connection may be able to read it.
     Disconnected {
         device: String,
         /// What the transport reported, for a log rather than a person.
@@ -3634,11 +3817,15 @@ impl From<String> for ReadFailure {
     }
 }
 
-/// Whether `error` means the connection ended rather than the daemon
-/// answering: a closed or reset stream, or a bridge socket nothing accepts on.
+/// Whether the read reached no answer and another connection may succeed.
 #[cfg(feature = "ui")]
 fn connection_lost(error: &crate::control::ControlError) -> bool {
-    error.is_connection_closed() || matches!(error, crate::control::ControlError::Connect(_))
+    error.is_connection_closed()
+        || matches!(
+            error,
+            crate::control::ControlError::Connect(_)
+                | crate::control::ControlError::DeviceReadTimeout
+        )
 }
 
 #[cfg(feature = "ui")]
@@ -3692,7 +3879,10 @@ pub fn request_read(operation: Operation) -> Result<Reply, ReadFailure> {
 /// words `outdated` gives it for the device's name, or for none when it is
 /// this computer's, since it could not decode the operation.
 #[cfg(feature = "ui")]
-pub struct ReadConnection(crate::control::ControlClient);
+pub struct ReadConnection {
+    client: crate::control::ControlClient,
+    deadline: Option<std::time::Instant>,
+}
 
 #[cfg(feature = "ui")]
 impl ReadConnection {
@@ -3707,21 +3897,62 @@ impl ReadConnection {
             ready_client,
             read_failure,
         )?;
+        Self::after_handshake(client, since, outdated, None)
+    }
+
+    /// Reads from the selected daemon within one I/O budget, including the
+    /// initial handshake, session authentication and every request.
+    pub fn open_until(
+        since: u16,
+        outdated: impl FnOnce(Option<&str>) -> String,
+        deadline: std::time::Instant,
+    ) -> Result<Self, ReadFailure> {
+        let authority = crate::agent_execution::Authority::from_environment();
+        let socket = crate::terminal_ipc::daemon_socket_path()
+            .map_err(|error| read_failure(crate::control::ControlError::Connect(error)))?;
+        Self::open_socket_until(&socket, authority, since, outdated, deadline)
+    }
+
+    fn open_socket_until(
+        socket: &std::path::Path,
+        authority: crate::agent_execution::Authority,
+        since: u16,
+        outdated: impl FnOnce(Option<&str>) -> String,
+        deadline: std::time::Instant,
+    ) -> Result<Self, ReadFailure> {
+        let client = connect_read_socket_until(socket, deadline).map_err(read_failure)?;
+        let mut read = Self::after_handshake(client, since, outdated, Some(deadline))?;
+        read.client
+            .authenticate_for_device_read(authority, deadline)
+            .map_err(read_failure)?;
+        Ok(read)
+    }
+
+    fn after_handshake(
+        client: crate::control::ControlClient,
+        since: u16,
+        outdated: impl FnOnce(Option<&str>) -> String,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Self, ReadFailure> {
         if client.protocol() < since {
             let device = crate::device::selected().map(|device| device.name.as_str());
             return Err(ReadFailure::Failed(outdated(device)));
         }
-        Ok(Self(client))
+        Ok(Self { client, deadline })
     }
 
     pub fn request(&mut self, operation: Operation) -> Result<Reply, ReadFailure> {
-        self.0.device_operation(operation).map_err(read_failure)
+        match self.deadline {
+            Some(deadline) => self.client.device_read_until(operation, deadline),
+            None => self.client.device_operation(operation),
+        }
+        .map_err(read_failure)
     }
 
     /// The protocol of the daemon answering, for a reader that asks an
     /// older one in the form it understands.
     pub fn protocol(&self) -> u16 {
-        self.0.protocol()
+        self.client.protocol()
     }
 }
 

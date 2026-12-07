@@ -366,21 +366,36 @@ impl State {
         self.target.is_some() && self.context.is_some()
     }
 
-    /// Gives a thread control the cached review's read-only reason while it
-    /// waits for GitHub, so a disabled control says why.
+    /// Gives a discussion write control the reason no write can start now,
+    /// such as the cached review's read-only state or a write in flight, so
+    /// a disabled control says why. Every control this wraps is disabled
+    /// while there is one, so the tooltip is the one that shows on a
+    /// disabled control.
     fn read_only_reason<'a>(&self, control: impl Into<Element<'a, Action>>) -> Element<'a, Action> {
-        if self.has_discussion_authority() {
-            control.into()
+        match self.discussion_write_blocker() {
+            Some(reason) => crate::interaction::disabled_tooltip(control, reason),
+            None => control.into(),
+        }
+    }
+
+    /// Why no discussion write can start now, in the order the reader can
+    /// act on them; `None` while one can.
+    fn discussion_write_blocker(&self) -> Option<&'static str> {
+        if !self.has_discussion_authority() {
+            Some(READ_ONLY_UNTIL_REFRESH)
+        } else if self.load != LoadState::Ready {
+            Some("Wait for the review to finish loading")
+        } else if self.discussion.busy {
+            Some("Wait for the GitHub write to finish")
+        } else if self.discussion.unknown.is_some() {
+            Some("Check the last review change on GitHub and continue first")
         } else {
-            crate::interaction::tooltip(control, READ_ONLY_UNTIL_REFRESH)
+            None
         }
     }
 
     fn can_mutate_discussion(&self) -> bool {
-        self.load == LoadState::Ready
-            && self.has_discussion_authority()
-            && !self.discussion.busy
-            && self.discussion.unknown.is_none()
+        self.discussion_write_blocker().is_none()
     }
 
     fn can_discard_draft(&self) -> bool {
@@ -433,7 +448,13 @@ impl State {
         ActionTask::perform(
             async move {
                 let outcome = tokio::task::spawn_blocking(move || {
-                    discussion::execute(api.as_ref(), &git, &authority, &mutation, &cancellation)
+                    discussion::execute(
+                        api.as_ref(),
+                        git.as_ref(),
+                        &authority,
+                        &mutation,
+                        &cancellation,
+                    )
                 })
                 .await
                 .unwrap_or_else(|e| Outcome::Unknown(e.to_string()));
@@ -933,7 +954,7 @@ impl State {
                     async move {
                         let result = tokio::task::spawn_blocking(move || {
                             discussion::reanchor(
-                                &git,
+                                git.as_ref(),
                                 &worktree,
                                 &old,
                                 &new,
@@ -1841,11 +1862,47 @@ impl State {
                 } else {
                     design::body(&comment.body).into()
                 };
-                let actions = if comment.is_pending() {
-                    design::caption("Pending").into()
-                } else {
-                    cosmic::iced::widget::Space::new().into()
-                };
+                let mut actions: Vec<Element<'a, Action>> = Vec::with_capacity(3);
+                if comment.is_pending() {
+                    actions.push(design::caption("Pending").into());
+                }
+                if comment.viewer_did_author
+                    && comment.is_pending()
+                    && let Some(id) = &comment.id
+                {
+                    // Waiting doesn't help where GitHub refuses, so that
+                    // reason comes first.
+                    let blocker = self.discussion_write_blocker();
+                    let control = |icon: Icon,
+                                   name: &'static str,
+                                   allowed: bool,
+                                   refusal: &'static str,
+                                   action: Action|
+                     -> Element<'a, Action> {
+                        let control = crate::ui_controls::icon_button(icon, name)
+                            .compact()
+                            .on_press_maybe((enabled && allowed).then_some(action));
+                        match (!allowed).then_some(refusal).or(blocker) {
+                            Some(reason) => control.disabled_reason(reason),
+                            None => control,
+                        }
+                        .into()
+                    };
+                    actions.push(control(
+                        Icon::Edit,
+                        "Edit draft comment",
+                        comment.viewer_can_update,
+                        "GitHub doesn't allow you to edit this comment",
+                        Action::Edit(id.clone()),
+                    ));
+                    actions.push(control(
+                        Icon::Delete,
+                        "Delete draft comment",
+                        comment.viewer_can_delete,
+                        "GitHub doesn't allow you to delete this comment",
+                        Action::Delete(id.clone()),
+                    ));
+                }
                 rows.push(crate::ui_controls::comment_card(
                     comment
                         .author
@@ -1853,31 +1910,13 @@ impl State {
                         .map_or("Deleted account", |author| author.login.as_str()),
                     &comment.created_at,
                     body,
-                    actions,
-                ));
-                if comment.viewer_did_author
-                    && comment.is_pending()
-                    && let Some(id) = &comment.id
-                {
-                    rows.push(
-                        widget::row::with_children(vec![
-                            self.read_only_reason(
-                                crate::ui_controls::button::quiet("Edit").on_press_maybe(
-                                    (enabled && comment.viewer_can_update)
-                                        .then_some(Action::Edit(id.clone())),
-                                ),
-                            ),
-                            self.read_only_reason(
-                                crate::ui_controls::button::quiet("Delete draft").on_press_maybe(
-                                    (enabled && comment.viewer_can_delete)
-                                        .then_some(Action::Delete(id.clone())),
-                                ),
-                            ),
-                        ])
+                    // Apart enough that Delete, which reaches GitHub at
+                    // once, isn't pressed for Edit.
+                    widget::row::with_children(actions)
                         .spacing(space::S)
+                        .align_y(Alignment::Center)
                         .into(),
-                    );
-                }
+                ));
             }
             let can_resolve = if thread.resolved {
                 thread.viewer_can_unresolve
@@ -3119,6 +3158,96 @@ pub(crate) mod tests {
         drop(state.update_discussion(Action::PrepareSubmit));
         assert!(state.discussion.confirmation.is_none());
         assert!(state.notice.as_deref().unwrap().contains("Save or cancel"));
+    }
+
+    /// A draft comment's Edit and Delete are icons in its card that say,
+    /// while disabled, why: GitHub's own refusal, or the review write that
+    /// has to finish first.
+    #[test]
+    fn a_draft_comments_disabled_actions_say_why() {
+        use crate::github::{PullRequestComment, RemoteValue};
+        use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
+        let mut state = ready();
+        let comment = PullRequestComment {
+            id: Some("comment".into()),
+            author: None,
+            body: "Rename this".into(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            url: "https://github.com/owner/repo/pull/1#discussion_r1"
+                .parse()
+                .unwrap(),
+            viewer_did_author: true,
+            viewer_can_update: false,
+            viewer_can_delete: true,
+            comment_state: Some(RemoteValue("PENDING".into())),
+        };
+        let conversation = PullRequestConversation {
+            threads: vec![PullRequestReviewThread {
+                id: "thread".into(),
+                path: "file.rs".into(),
+                line: Some(7),
+                start_line: None,
+                side: ReviewDiffSide::Right,
+                start_side: None,
+                outdated: false,
+                resolved: false,
+                collapsed: false,
+                viewer_can_resolve: true,
+                viewer_can_unresolve: false,
+                comments: vec![comment],
+                truncated: false,
+            }],
+            ..Default::default()
+        };
+        drop(state.update_discussion(Action::Loaded {
+            generation: state.generation,
+            load: state.load_generation,
+            result: Ok(Arc::new(conversation)),
+        }));
+        let described = |state: &State, name: &str| {
+            let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+            let mut element = state.annotation_at("file.rs", None, Some(7), false, None);
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(iced::Size::ZERO, iced::Size::new(900.0, 2_000.0)),
+            );
+            let nodes = element.as_widget().a11y_nodes(
+                Layout::new(&node),
+                &tree,
+                mouse::Cursor::Unavailable,
+            );
+            nodes
+                .root()
+                .iter()
+                .chain(nodes.children())
+                .map(|node| node.node())
+                .find(|node| node.label() == Some(name))
+                .unwrap_or_else(|| panic!("{name}"))
+                .description()
+                .map(str::to_owned)
+        };
+        assert_eq!(
+            described(&state, "Edit draft comment").as_deref(),
+            Some("GitHub doesn't allow you to edit this comment")
+        );
+        assert_eq!(
+            described(&state, "Delete draft comment"),
+            None,
+            "it can be deleted"
+        );
+        // Waiting wouldn't let the reader edit it, so GitHub's refusal
+        // stays the reason while a write is in flight.
+        state.discussion.busy = true;
+        assert_eq!(
+            described(&state, "Edit draft comment").as_deref(),
+            Some("GitHub doesn't allow you to edit this comment")
+        );
+        assert_eq!(
+            described(&state, "Delete draft comment").as_deref(),
+            Some("Wait for the GitHub write to finish")
+        );
     }
 
     #[test]

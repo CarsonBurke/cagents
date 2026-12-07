@@ -215,6 +215,9 @@ pub enum ControlError {
     TerminalObservationOverflow,
     #[error("the shared window observer exhausted its request budget")]
     WindowObservationTimeout,
+    #[cfg(feature = "ui")]
+    #[error("the device did not answer before the read deadline")]
+    DeviceReadTimeout,
     #[error("the daemon returned mismatched terminal lineage")]
     InvalidTerminalLineage,
     #[error("the daemon returned an invalid page for the retired input queue")]
@@ -303,6 +306,8 @@ enum RequestDeadline {
     TerminalList(Instant),
     TerminalAttachment(Instant),
     WindowObservation(Instant),
+    #[cfg(feature = "ui")]
+    DeviceRead(Instant),
 }
 
 /// Why a request a person is waiting on did not complete, separating the
@@ -719,7 +724,26 @@ impl ControlClient {
     /// change only the terminals it controls. Without a token the connection
     /// keeps acting for the user.
     pub fn authenticate(&mut self, authority: Authority) -> Result<(), ControlError> {
-        match self.request_strict(ClientRequest::Authenticate { authority })? {
+        let reply = self.request_strict(ClientRequest::Authenticate { authority })?;
+        Self::expect_authenticated(reply)
+    }
+
+    #[cfg(feature = "ui")]
+    pub(crate) fn authenticate_for_device_read(
+        &mut self,
+        authority: Authority,
+        deadline: Instant,
+    ) -> Result<(), ControlError> {
+        let reply = self.request_until(
+            ClientRequest::Authenticate { authority },
+            None,
+            RequestDeadline::DeviceRead(deadline),
+        )?;
+        Self::expect_authenticated(reply)
+    }
+
+    fn expect_authenticated(reply: ServerResponse) -> Result<(), ControlError> {
+        match reply {
             ServerResponse::Accepted => Ok(()),
             response => Err(unexpected_response("authentication", &response)),
         }
@@ -1156,6 +1180,28 @@ impl ControlClient {
             ) => Ok((identity, labels)),
             response => Err(unexpected_response("agent labels", &response)),
         }
+    }
+
+    /// Lift only a project close that the window had already observed at selection.
+    pub fn reopen_observed_project(
+        &mut self,
+        repository: PathBuf,
+        name: String,
+        kind: crate::model::ProjectKind,
+        observed: crate::workspace_model::ProjectCloseObservation,
+    ) -> Result<crate::workspace_model::delta::EditReceipt, ControlError> {
+        self.request_named(terminal::ipc::named::ReopenObservedProject {
+            repository,
+            name,
+            kind,
+            observed,
+        })?
+        .map(terminal::ipc::named::ReopenObservedProjectReply::into_receipt)
+        .ok_or_else(|| ControlError::Remote {
+            code: crate::terminal::ipc::ProtocolErrorCode::InvalidRequest,
+            message: "Update cagents before reopening this project.".into(),
+            retryable: false,
+        })
     }
 
     /// Commit an edit without reading or transporting unrelated model state.
@@ -3195,13 +3241,50 @@ impl ControlClient {
         &mut self,
         operation: crate::device_service::Operation,
     ) -> Result<crate::device_service::Reply, ControlError> {
-        match self.request_with_deadline(
-            ClientRequest::DeviceOperation { operation },
-            Instant::now() + DEVICE_OPERATION_DEADLINE,
-        )? {
+        self.device_operation_by(
+            operation,
+            RequestDeadline::Request(Instant::now() + DEVICE_OPERATION_DEADLINE),
+        )
+    }
+
+    #[cfg(feature = "ui")]
+    pub(crate) fn device_read_until(
+        &mut self,
+        operation: crate::device_service::Operation,
+        deadline: Instant,
+    ) -> Result<crate::device_service::Reply, ControlError> {
+        self.device_operation_by(operation, RequestDeadline::DeviceRead(deadline))
+    }
+
+    fn device_operation_by(
+        &mut self,
+        operation: crate::device_service::Operation,
+        deadline: RequestDeadline,
+    ) -> Result<crate::device_service::Reply, ControlError> {
+        match self.request_until(ClientRequest::DeviceOperation { operation }, None, deadline)? {
             ServerResponse::DeviceOperation { reply } => Ok(reply),
             response => Err(unexpected_response("device operation", &response)),
         }
+    }
+
+    pub fn device_editor_operation(
+        &mut self,
+        request: crate::device_service::editor::Request,
+    ) -> Result<Option<crate::device_service::editor::Reply>, ControlError> {
+        self.request_named_until(request, Instant::now() + DEVICE_OPERATION_DEADLINE)
+    }
+
+    #[cfg(feature = "ui")]
+    pub fn prepare_terminal_transcript(
+        &mut self,
+        terminal: TerminalId,
+        pending_pane: Option<crate::model::CardId>,
+    ) -> Result<Option<PathBuf>, ControlError> {
+        self.request_named(crate::terminal_ipc::named::PrepareTerminalTranscript {
+            terminal,
+            pending_pane,
+        })
+        .map(|reply| reply.flatten().filter(|path| path.is_absolute()))
     }
 
     /// Exercises the public control wire in host integration fixtures.
@@ -3290,6 +3373,13 @@ impl ControlClient {
         deadline: RequestDeadline,
     ) -> Result<ServerResponse, ControlError> {
         let result = self.request_inner(request, streaming_terminal, Some(deadline));
+        self.restore_request_timeouts(result)
+    }
+
+    fn restore_request_timeouts<T>(
+        &self,
+        result: Result<T, ControlError>,
+    ) -> Result<T, ControlError> {
         let read_restored = self.restore_read_timeout();
         let write_restored = self
             .stream
@@ -3313,7 +3403,18 @@ impl ControlClient {
             Some(RequestDeadline::WindowObservation(deadline)) => Some(deadline),
             _ => None,
         };
+        #[cfg(feature = "ui")]
+        let device_deadline = match deadline {
+            Some(RequestDeadline::DeviceRead(deadline)) => Some(deadline),
+            _ => None,
+        };
+        #[cfg(not(feature = "ui"))]
+        let device_deadline: Option<Instant> = None;
         let timeout = || {
+            #[cfg(feature = "ui")]
+            if device_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Some(ControlError::DeviceReadTimeout);
+            }
             inventory_deadline
                 .filter(|deadline| Instant::now() >= *deadline)
                 .map(|_| ControlError::TerminalListTimeout)
@@ -3328,7 +3429,7 @@ impl ControlClient {
         }
         let proof_deadline = match deadline {
             Some(RequestDeadline::TerminalAttachment(deadline)) => Some(deadline),
-            _ => inventory_deadline.or(window_deadline),
+            _ => inventory_deadline.or(window_deadline).or(device_deadline),
         };
         let request = self
             .for_device_with(request, sign_here, proof_deadline)
@@ -3340,6 +3441,8 @@ impl ControlClient {
                 | RequestDeadline::TerminalAttachment(deadline)
                 | RequestDeadline::WindowObservation(deadline),
             ) => (Some(deadline), false),
+            #[cfg(feature = "ui")]
+            Some(RequestDeadline::DeviceRead(deadline)) => (Some(deadline), false),
             Some(RequestDeadline::TerminalList(deadline)) => {
                 let per_request = Instant::now() + io_timeout();
                 (Some(deadline.min(per_request)), deadline <= per_request)
@@ -3356,6 +3459,10 @@ impl ControlClient {
                     if list_limited {
                         return ControlError::TerminalListTimeout;
                     }
+                    #[cfg(feature = "ui")]
+                    if device_deadline.is_some() {
+                        return ControlError::DeviceReadTimeout;
+                    }
                     if window_deadline.is_some() {
                         // A fast fallback budget is not a daemon health failure.
                         return ControlError::WindowObservationTimeout;
@@ -3364,7 +3471,9 @@ impl ControlClient {
                 error
             });
         #[cfg(feature = "ui")]
-        crate::daemon_health::request(&self.stream, &result, health_request);
+        if !matches!(result, Err(ControlError::DeviceReadTimeout)) {
+            crate::daemon_health::request(&self.stream, &result, health_request);
+        }
         result
     }
 

@@ -7,11 +7,13 @@ CHECK_FORMAT_CARGO_FIXTURE=1 also exercises Cargo in a dependency-free fixture.
 import json
 import importlib.util
 import os
+import re
 from pathlib import Path
 import shutil
 import stat
 import subprocess
 import tempfile
+import tomllib
 import unittest
 from unittest import mock
 
@@ -23,18 +25,87 @@ CACHE_HELPER = ROOT / "scripts/check-format-cache.py"
 _cargo_spec = importlib.util.spec_from_file_location("cargo_fixture", ROOT / "tests/cargo_fixture.py")
 cargo_fixture = importlib.util.module_from_spec(_cargo_spec)
 _cargo_spec.loader.exec_module(cargo_fixture)
+_rust_spec = importlib.util.spec_from_file_location(
+    "protocol_contract_source", ROOT / "scripts/protocol_contract_source.py",
+)
+rust_source = importlib.util.module_from_spec(_rust_spec)
+_rust_spec.loader.exec_module(rust_source)
 # Bounds only a hang; a passing run returns as soon as the checker exits.
 HANG_GUARD = 60
-INCLUDED = (
-    "src/modules.rs",
-    "crates/cagents-ui/src/modules.rs",
-    "crates/cagents-window-store/src/persistence/core.rs",
-    "build/stated_version.rs",
-    "crates/cagents-ui/src/app/repository_clone_lsp_ownership_tests.rs",
-    "src/control/handshake_deadline_tests.rs",
-    "crates/cagents-terminal-host/src/terminal/worker/bounded_input_tests.rs",
-    "tests/support/iced_tree.rs",
+
+def workspace_manifests(root):
+    workspace = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]
+    for member in workspace["members"]:
+        manifest = root / member / "Cargo.toml"
+        yield manifest, tomllib.loads(manifest.read_text())
+
+
+RUST_STRING_ESCAPE = re.compile(
+    r'\\(?:u\{([0-9a-fA-F_]+)\}|x([0-9a-fA-F]{2})|(\n\s*)|(.))'
 )
+
+
+def include_paths(source):
+    delimiters = {"(": ")", "[": "]", "{": "}"}
+    if "include" not in source:
+        return
+    tokens = rust_source.rust_tokens(source)
+
+    def unescape(match):
+        unicode, byte, continuation, escaped = match.groups()
+        if unicode is not None:
+            return chr(int(unicode.replace("_", ""), 16))
+        if byte is not None:
+            return chr(int(byte, 16))
+        if continuation is not None:
+            return ""
+        return {"n": "\n", "r": "\r", "t": "\t", "0": "\0",
+                "\\": "\\", '"': '"', "'": "'"}[escaped]
+
+    for index, token in enumerate(tokens):
+        if token not in ("include", "r#include") or len(tokens) < index + 5:
+            continue
+        bang, opening, value, closing = tokens[index + 1:index + 5]
+        if closing == ",":
+            closing = tokens[index + 5] if index + 5 < len(tokens) else None
+        if bang != "!" or opening not in delimiters or closing != delimiters[opening]:
+            continue
+        if value.startswith('"'):
+            yield RUST_STRING_ESCAPE.sub(unescape, value[1:-1])
+        elif value.startswith(('r"', 'r#')):
+            quote = value.index('"')
+            yield value[quote + 1:-quote]
+
+
+def source_includes(root):
+    sources = subprocess.check_output(
+        ["git", "ls-files", "-z", "--", "*.rs", ":(exclude)vendor/**"], cwd=root,
+    )
+    paths = {root / os.fsdecode(path) for path in sources.split(b"\0") if path}
+    # Cargo targets named by a first-party package can live under vendor/.
+    for manifest, package in workspace_manifests(root):
+        for kind in ("lib", "bin", "example", "test", "bench"):
+            targets = package.get(kind, [])
+            if isinstance(targets, dict):
+                targets = [targets]
+            paths.update(
+                (manifest.parent / target["path"]).resolve()
+                for target in targets if "path" in target
+            )
+    includes = set()
+    for source in sorted(paths):
+        for target in include_paths(source.read_text()):
+            if target.endswith(".rs"):
+                includes.add((source.parent / target).resolve().relative_to(root).as_posix())
+    return includes
+
+
+WORKSPACE_PACKAGES = {
+    manifest.parent.relative_to(ROOT).as_posix(): package["package"]["name"]
+    for manifest, package in workspace_manifests(ROOT)
+}
+PACKAGE_FLAGS = [argument for name in WORKSPACE_PACKAGES.values() for argument in ("-p", name)]
+INCLUDED = tuple(sorted(source_includes(ROOT)))
 
 
 class FormatCheck(unittest.TestCase):
@@ -123,6 +194,43 @@ sys.exit({status})
         tools = [json.loads(line)[1] for line in log.read_text().splitlines()]
         self.assertEqual(tools, ["cargo", "rustfmt"])
 
+    def assert_format_routes(self, log, mode):
+        cargo, includes = map(json.loads, log.read_text().splitlines())
+        self.assertEqual(cargo[:3 + len(mode)], [str(self.root), "cargo", "fmt", *mode])
+        packages = cargo[3 + len(mode):]
+        self.assertEqual(packages[::2], ["-p"] * len(WORKSPACE_PACKAGES))
+        self.assertCountEqual(packages[1::2], WORKSPACE_PACKAGES.values())
+        self.assertEqual(
+            includes[:4 + len(mode)], [str(self.root), "rustfmt", "--edition", "2024", *mode],
+        )
+        self.assertCountEqual(includes[4 + len(mode):], INCLUDED)
+
+    def test_discovers_literal_includes_in_examples_and_explicit_workspace_targets(self):
+        self.write("Cargo.toml", '[workspace]\nmembers = ["contract"]\n')
+        self.write("contract/Cargo.toml", '[[test]]\npath = "../vendor/contract.rs"\n')
+        self.write("examples/first.rs", """
+            /// Document include!("not-a-document-target.rs").
+            const EXAMPLE: &str = r#"include!("not-a-string-target.rs")"#;
+            include /* outer /* nested */ comment */ ! [r##"../src/first.rs"##,];
+        """)
+        self.write("vendor/contract.rs", r'include! { /* local path */ "../src/contract\u{2e}rs" }')
+        self.write("vendor/third_party.rs", 'include!("../src/ignore.rs");\n')
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        subprocess.run(["git", "add", "."], cwd=self.root, check=True)
+        self.assertEqual(source_includes(self.root), {"src/first.rs", "src/contract.rs"})
+
+    def test_workspace_inventory(self):
+        for arguments, mode in (([], ["--check"]), (["--write"], [])):
+            with self.subTest(arguments=arguments):
+                log, env = self.mock_tools()
+                log.unlink(missing_ok=True)
+                result = subprocess.run(
+                    [str(self.script), *arguments], cwd=self.root.parent, env=env,
+                    capture_output=True, text=True, timeout=HANG_GUARD,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assert_format_routes(log, mode)
+
     def test_checks_both_routes_and_preserves_failures_and_diagnostics(self):
         for cargo_status, rustfmt_status in ((0, 0), (0, 1), (7, 0), (7, 2)):
             with self.subTest(cargo=cargo_status, rustfmt=rustfmt_status):
@@ -130,13 +238,7 @@ sys.exit({status})
                 log.unlink(missing_ok=True)
                 result = self.run_checker(env)
                 self.assertEqual(result.returncode, cargo_status or rustfmt_status)
-                self.assertEqual(
-                    [json.loads(line) for line in log.read_text().splitlines()],
-                    [
-                        [str(self.root), "cargo", "fmt", "--check", "-p", "cagents", "-p", "cagents-cli", "-p", "cagents-chat-host", "-p", "cagents-terminal-host", "-p", "cagents-terminal-client", "-p", "cagents-work-client", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-conversation-history", "-p", "cagents-fixture-workspace", "-p", "cagents-window-store", "-p", "cagents-host", "-p", "cagents-ui", "-p", "cagents-ui-accounts", "-p", "cagents-ui-composer", "-p", "cagents-ui-kit", "-p", "cagents-ui-terminal", "-p", "cagents-ui-settings", "-p", "cagents-ui-transcript", "-p", "cagents-dictate", "-p", "cagents-browser", "-p", "cagents-browser-import"],
-                        [str(self.root), "rustfmt", "--edition", "2024", "--check", *INCLUDED],
-                    ],
-                )
+                self.assert_format_routes(log, ["--check"])
                 self.assertIn("cargo diagnostic", result.stderr)
                 self.assertIn("rustfmt diagnostic", result.stderr)
 
@@ -151,13 +253,7 @@ sys.exit({status})
                     capture_output=True, text=True, timeout=HANG_GUARD,
                 )
                 self.assertEqual(result.returncode, cargo_status or rustfmt_status)
-                self.assertEqual(
-                    [json.loads(line) for line in log.read_text().splitlines()],
-                    [
-                        [str(self.root), "cargo", "fmt", "-p", "cagents", "-p", "cagents-cli", "-p", "cagents-chat-host", "-p", "cagents-terminal-host", "-p", "cagents-terminal-client", "-p", "cagents-work-client", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-conversation-history", "-p", "cagents-fixture-workspace", "-p", "cagents-window-store", "-p", "cagents-host", "-p", "cagents-ui", "-p", "cagents-ui-accounts", "-p", "cagents-ui-composer", "-p", "cagents-ui-kit", "-p", "cagents-ui-terminal", "-p", "cagents-ui-settings", "-p", "cagents-ui-transcript", "-p", "cagents-dictate", "-p", "cagents-browser", "-p", "cagents-browser-import"],
-                        [str(self.root), "rustfmt", "--edition", "2024", *INCLUDED],
-                    ],
-                )
+                self.assert_format_routes(log, [])
         self.assertFalse((self.root / "target").exists())
 
     def test_unknown_arguments_are_refused_before_formatting(self):
@@ -634,155 +730,31 @@ sys.exit({status})
         env = cargo_fixture.private_cargo_environment(home.name)
         self.exercise_included_sources(env)
 
-        # Workspace members outside the default set are checked by name.
-        for member in ("crates/cagents-cli/src/lib.rs", "crates/cagents-chat-host/src/lib.rs", "crates/cagents-terminal-host/src/lib.rs", "crates/cagents-terminal-client/src/lib.rs", "crates/cagents-work-client/src/lib.rs", "crates/cagents-ui-terminal/src/lib.rs", "crates/cagents-git-watch/src/lib.rs", "crates/cagents-source-control/src/lib.rs", "crates/cagents-conversation-history/src/lib.rs", "crates/cagents-fixture-workspace/src/lib.rs", "crates/cagents-window-store/src/lib.rs", "crates/cagents-dictate/src/main.rs", "crates/cagents-browser/src/lib.rs", "crates/browser-import/src/lib.rs"):
-            with self.subTest(member=member):
-                original = (self.root / member).read_text()
-                malformed = "fn   main( ) { }\n"
-                self.write(member, malformed)
-                checked = self.run_checker(env)
-                self.assertNotEqual(checked.returncode, 0)
-                self.assertIn(member, checked.stdout + checked.stderr)
-                self.assertEqual((self.root / member).read_text(), malformed)
-                self.write(member, original)
+        # A crate outside Cargo's default members still contributes its root.
+        member = "crates/ceditor/src/lib.rs"
+        malformed = "fn   edit( ) { }\n"
+        self.write(member, malformed)
+        checked = self.run_checker(env)
+        self.assertNotEqual(checked.returncode, 0)
+        self.assertIn(member, checked.stdout + checked.stderr)
+        self.assertEqual((self.root / member).read_text(), malformed)
 
     def exercise_included_sources(self, env):
-        self.write("Cargo.toml", """[workspace]
-members = [".", "crates/cagents-cli", "crates/cagents-chat-host", "crates/cagents-terminal-host", "crates/cagents-terminal-client", "crates/cagents-work-client", "crates/cagents-git-watch", "crates/cagents-source-control", "crates/cagents-conversation-history", "crates/cagents-fixture-workspace", "crates/cagents-window-store", "crates/cagents-host", "crates/cagents-ui", "crates/cagents-ui-accounts", "crates/cagents-ui-composer", "crates/cagents-ui-kit", "crates/cagents-ui-terminal", "crates/cagents-ui-settings", "crates/cagents-ui-transcript", "crates/cagents-dictate", "crates/cagents-browser", "crates/browser-import"]
-[package]
-name = "cagents"
-version = "0.0.0"
-edition = "2024"
-""")
-        self.write("crates/cagents-cli/Cargo.toml", """[package]
-name = "cagents-cli"
-version = "0.0.0"
-edition = "2024"
-""")
-        self.write("crates/cagents-cli/src/lib.rs", "pub fn cli() {}\n")
-        self.write("crates/cagents-ui/Cargo.toml", """[package]
-name = "cagents-ui"
-version = "0.0.0"
-edition = "2024"
-""")
-        self.write("crates/cagents-ui-accounts/Cargo.toml", """[package]
-name = "cagents-ui-accounts"
-version = "0.1.0"
-edition = "2024"
-""")
-        self.write("crates/cagents-ui-accounts/src/lib.rs", "pub fn accounts() {}\n")
-        self.write("crates/cagents-ui-composer/Cargo.toml", """[package]
-name = "cagents-ui-composer"
-version = "0.0.0"
-edition = "2024"
-""")
-        self.write("crates/cagents-ui-composer/src/lib.rs", "pub fn composer() {}\n")
-        self.write("crates/cagents-ui-kit/Cargo.toml", """[package]
-name = "cagents-ui-kit"
-version = "0.0.0"
-edition = "2024"
-""")
-        self.write("crates/cagents-ui-settings/Cargo.toml", """[package]
-name = "cagents-ui-settings"
-version = "0.0.0"
-edition = "2024"
-""")
-        self.write("crates/cagents-ui-settings/src/lib.rs", "pub fn settings() {}\n")
-        self.write("crates/cagents-ui-transcript/Cargo.toml", """[package]
-name = "cagents-ui-transcript"
-version = "0.0.0"
-edition = "2024"
-""")
-        self.write("crates/cagents-ui-transcript/src/lib.rs", "pub fn transcript() {}\n")
-        self.write("crates/cagents-dictate/Cargo.toml", """[package]
-name = "cagents-dictate"
-version = "0.0.0"
-edition = "2024"
-""")
-        self.write("crates/cagents-dictate/src/main.rs", "fn main() {}\n")
-        self.write("crates/cagents-browser/Cargo.toml", """[package]
-name = "cagents-browser"
-version = "0.0.0"
-edition = "2024"
-""")
-        self.write("crates/cagents-browser/src/lib.rs", "pub fn browser() {}\n")
-        self.write("crates/browser-import/Cargo.toml", """[package]
-name = "cagents-browser-import"
-version = "0.0.0"
-edition = "2024"
-""")
-        self.write("crates/browser-import/src/lib.rs", "pub fn import() {}\n")
-        self.write("crates/cagents-ui-kit/src/lib.rs", "pub fn kit() {}\n")
-        self.write("crates/cagents-host/Cargo.toml", """[package]
-name = "cagents-host"
-version = "0.0.0"
-edition = "2024"
-""")
-        self.write("crates/cagents-host/src/lib.rs", "pub fn host() {}\n")
-        self.write("crates/cagents-chat-host/Cargo.toml", """[package]
-name = "cagents-chat-host"
-version = "0.0.0"
-edition = "2024"
-""")
-        self.write("crates/cagents-chat-host/src/lib.rs", "pub fn chat_host() {}\n")
-        self.write("crates/cagents-terminal-host/Cargo.toml", """[package]
-name = "cagents-terminal-host"
-version = "0.0.0"
-edition = "2024"
-""")
-        self.write("crates/cagents-terminal-host/src/lib.rs", "pub fn terminal_host() {}\n")
-        self.write("crates/cagents-terminal-client/Cargo.toml", """[package]
-name = "cagents-terminal-client"
-version = "0.0.0"
-edition = "2024"
-""")
-        self.write("crates/cagents-terminal-client/src/lib.rs", "pub fn terminal_client() {}\n")
-        self.write("crates/cagents-work-client/Cargo.toml", """[package]
-name = "cagents-work-client"
-version = "0.0.0"
-edition = "2024"
-""")
-        self.write("crates/cagents-work-client/src/lib.rs", "pub fn work_client() {}\n")
-        self.write("crates/cagents-ui-terminal/Cargo.toml", """[package]
-name = "cagents-ui-terminal"
-version = "0.0.0"
-edition = "2024"
-""")
-        self.write("crates/cagents-ui-terminal/src/lib.rs", "pub fn ui_terminal() {}\n")
-        self.write("crates/cagents-git-watch/Cargo.toml", """[package]
-name = "cagents-git-watch"
-version = "0.0.0"
-edition = "2024"
-""")
-        self.write("crates/cagents-git-watch/src/lib.rs", "pub fn git_watch() {}\n")
-        self.write("crates/cagents-source-control/Cargo.toml", """[package]
-name = "cagents-source-control"
-version = "0.0.0"
-edition = "2024"
-""")
-        self.write("crates/cagents-source-control/src/lib.rs", "pub fn source_control() {}\n")
-        self.write("crates/cagents-conversation-history/Cargo.toml", """[package]
-name = "cagents-conversation-history"
-version = "0.0.0"
-edition = "2024"
-""")
-        self.write("crates/cagents-conversation-history/src/lib.rs", "pub fn conversation_history() {}\n")
-        self.write("crates/cagents-fixture-workspace/Cargo.toml", """[package]
-name = "cagents-fixture-workspace"
-version = "0.0.0"
-edition = "2024"
-""")
-        self.write("crates/cagents-fixture-workspace/src/lib.rs", "pub fn fixture_workspace() {}\n")
-        self.write("crates/cagents-window-store/Cargo.toml", """[package]
-name = "cagents-window-store"
-version = "0.0.0"
-edition = "2024"
-""")
-        self.write("crates/cagents-window-store/src/lib.rs", "pub fn store() {}\n")
+        for member, name in WORKSPACE_PACKAGES.items():
+            manifest = f'[package]\nname = "{name}"\nversion = "0.0.0"\nedition = "2024"\n'
+            if member == ".":
+                manifest += (
+                    "\n[workspace]\n"
+                    f"members = {json.dumps(list(WORKSPACE_PACKAGES))}\n"
+                    'default-members = ["."]\n'
+                )
+            self.write(f"{member}/Cargo.toml", manifest)
+            self.write(f"{member}/src/lib.rs", "pub fn clean() {}\n")
         self.write("src/lib.rs", 'include!("modules.rs");\n')
         self.write("crates/cagents-ui/src/lib.rs", 'include!("modules.rs");\n')
         self.write("src/modules.rs", '#[cfg(feature = "ui")]\nmod gated;\n')
-        for relative in INCLUDED[1:]:
+        fragments = sorted(set(INCLUDED) - {"src/modules.rs"})
+        for relative in fragments:
             self.write(relative, "fn included_fragment() {}\n")
         # Include fragments remain invisible even when encountered in a module
         # that rustfmt can traverse; direct checking must cover every one.
@@ -792,14 +764,14 @@ include!("../tests/support/iced_tree.rs");
 """)
         clean = self.run_checker(env)
         self.assertEqual(clean.returncode, 0, clean.stdout + clean.stderr)
-        for relative in ("src/gated.rs", *INCLUDED[1:]):
+        for relative in ("src/gated.rs", *fragments):
             with self.subTest(source=relative):
                 path = self.root / relative
                 original = path.read_text()
                 path.write_text(original + "fn   malformed( ) { }\n")
                 before = {path: path.read_bytes() for path in self.root.rglob("*.rs")}
                 cargo = subprocess.run(
-                    ["cargo", "fmt", "--check", "-p", "cagents", "-p", "cagents-cli", "-p", "cagents-chat-host", "-p", "cagents-terminal-host", "-p", "cagents-terminal-client", "-p", "cagents-work-client", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-conversation-history", "-p", "cagents-fixture-workspace", "-p", "cagents-window-store", "-p", "cagents-host", "-p", "cagents-ui", "-p", "cagents-ui-accounts", "-p", "cagents-ui-composer", "-p", "cagents-ui-kit", "-p", "cagents-ui-terminal", "-p", "cagents-ui-settings", "-p", "cagents-ui-transcript", "-p", "cagents-dictate", "-p", "cagents-browser", "-p", "cagents-browser-import"],
+                    ["cargo", "fmt", "--check", *PACKAGE_FLAGS],
                     cwd=self.root, env=env,
                     capture_output=True, text=True, timeout=HANG_GUARD,
                 )

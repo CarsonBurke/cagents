@@ -1,0 +1,557 @@
+use super::super::*;
+use super::{DeviceFiles, DeviceSave, save};
+use crate::device_folders::DeviceSession;
+use crate::device_service::{Entry, FileSaveFailure};
+use crate::repository::editor_file::{
+    FILE_PART_BYTES, FileFingerprint, FileReadReply, FileWriteOutcome, FileWriteRequest,
+    SaveExpectation,
+};
+use crate::repository::{RepositoryReply, RepositoryRequest};
+use std::sync::Mutex;
+
+/// A checkout that exists only on the fixture device: any read of it from
+/// this computer's disk finds nothing.
+const WORKTREE: &str = "/cagents-device-fixture/checkout";
+
+#[derive(Debug, Default)]
+struct State {
+    files: BTreeMap<PathBuf, Vec<u8>>,
+    /// Bumped by every change, as a file's modification time is.
+    version: i64,
+    /// Each request's kind, in order.
+    asked: Vec<String>,
+    /// What the next save does besides answering: lose its answer, after
+    /// saving or not.
+    lose_next_answer: Option<bool>,
+    /// The device can't be reached.
+    unreachable: bool,
+    /// Change `path` to these contents after the next part is read.
+    change_after_part: Option<(PathBuf, Vec<u8>)>,
+    /// The device's cagents predates file reads.
+    outdated: bool,
+}
+
+/// A device answering from memory.
+#[derive(Debug, Clone, Default)]
+struct FixtureDevice(Arc<Mutex<State>>);
+
+impl FixtureDevice {
+    fn with(files: &[(&str, &str)]) -> Self {
+        let device = Self::default();
+        {
+            let mut state = device.0.lock().unwrap();
+            for (path, text) in files {
+                state.files.insert(path.into(), text.as_bytes().to_vec());
+            }
+        }
+        device
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.0.lock().unwrap()
+    }
+
+    fn file(&self, path: &str) -> String {
+        String::from_utf8(self.state().files[Path::new(path)].clone()).unwrap()
+    }
+
+    fn put(&self, path: &str, text: &str) {
+        let mut state = self.state();
+        state.version += 1;
+        state.files.insert(path.into(), text.as_bytes().to_vec());
+    }
+
+    fn fingerprint(state: &State, bytes: &[u8]) -> FileFingerprint {
+        FileFingerprint {
+            device: 1,
+            inode: 1,
+            length: bytes.len() as u64,
+            modified: state.version,
+            changed: state.version,
+        }
+    }
+
+    fn write(state: &mut State, request: &FileWriteRequest) -> FileWriteOutcome {
+        assert_eq!(request.worktree, Path::new(WORKTREE));
+        let current = state.files.get(&request.path).cloned().unwrap_or_default();
+        let disk_hash = *blake3::hash(&current).as_bytes();
+        if let SaveExpectation::OneOf(hashes) = &request.expected
+            && !hashes.contains(&disk_hash)
+        {
+            return FileWriteOutcome::Conflict { disk_hash };
+        }
+        state.version += 1;
+        state
+            .files
+            .insert(request.path.clone(), request.content.as_bytes().to_vec());
+        FileWriteOutcome::Saved
+    }
+}
+
+impl DeviceFiles for FixtureDevice {
+    fn connect(&self) -> Result<Box<dyn DeviceSession>, String> {
+        if self.state().unreachable {
+            return Err("Lost the connection to the fixture device.".into());
+        }
+        Ok(Box::new(self.clone()))
+    }
+
+    fn save(&self, request: FileWriteRequest) -> Result<FileWriteOutcome, FileSaveFailure> {
+        let mut state = self.state();
+        state.asked.push("WriteFile".into());
+        match state.lose_next_answer.take() {
+            Some(saved) => {
+                if saved {
+                    Self::write(&mut state, &request);
+                }
+                Err(FileSaveFailure {
+                    message: "Lost the connection to the fixture device.".into(),
+                    outcome_unknown: true,
+                })
+            }
+            None => Ok(Self::write(&mut state, &request)),
+        }
+    }
+}
+
+impl DeviceSession for FixtureDevice {
+    fn entries(&mut self, path: &Path) -> Result<(PathBuf, Vec<Entry>), String> {
+        let mut state = self.state();
+        state.asked.push("List".into());
+        let folder = path
+            .strip_prefix(WORKTREE)
+            .expect("a folder of the checkout");
+        let entries = state
+            .files
+            .keys()
+            .filter(|file| file.parent() == Some(folder))
+            .map(|file| Entry {
+                name: file.file_name().unwrap().to_string_lossy().into_owned(),
+                directory: false,
+                symlink: false,
+            })
+            .collect();
+        Ok((path.to_owned(), entries))
+    }
+
+    fn repository(&mut self, request: RepositoryRequest) -> Result<RepositoryReply, String> {
+        let mut state = self.state();
+        if state.outdated {
+            return Err(format!(
+                "{}: unknown variant `ReadFile`",
+                crate::repository::UNREADABLE_REQUEST
+            ));
+        }
+        let RepositoryRequest::ReadFile(read) = request else {
+            return Err(format!("the fixture answers only reads, not {request:?}"));
+        };
+        state.asked.push(format!("ReadFile {}", read.offset));
+        assert_eq!(read.worktree, Path::new(WORKTREE));
+        let Some(bytes) = state.files.get(&read.path).cloned() else {
+            return Err(format!(
+                "{} isn't in this checkout any more.",
+                read.path.display()
+            ));
+        };
+        let fingerprint = Self::fingerprint(&state, &bytes);
+        if read
+            .expected
+            .is_some_and(|expected| expected != fingerprint)
+        {
+            return Ok(RepositoryReply::File(FileReadReply::Changed));
+        }
+        let start = read.offset as usize;
+        let end = (start + FILE_PART_BYTES).min(bytes.len());
+        if let Some((path, contents)) = state.change_after_part.take() {
+            state.version += 1;
+            state.files.insert(path, contents);
+        }
+        Ok(RepositoryReply::File(FileReadReply::Part {
+            source: read.path,
+            fingerprint,
+            total: bytes.len() as u64,
+            bytes: bytes[start..end].to_vec(),
+        }))
+    }
+
+    fn lost(&self) -> bool {
+        false
+    }
+}
+
+fn device_pane(device: &FixtureDevice) -> (RepositoryRuntime, CardId) {
+    assert!(
+        !Path::new(WORKTREE).exists(),
+        "the fixture checkout must not exist on this computer"
+    );
+    let mut runtime = RepositoryRuntime::new_directory(RepositoryView {
+        project: crate::model::ProjectId::new(),
+        repository: WORKTREE.into(),
+        worktree: WORKTREE.into(),
+        selected_file: None,
+    });
+    runtime.set_file_host(FileHost::Device(Arc::new(device.clone())));
+    (runtime, CardId::new())
+}
+
+async fn open(runtime: &mut RepositoryRuntime, card: CardId, path: &str) {
+    let task = runtime.update(RepositoryAction::OpenFile {
+        card,
+        path: path.into(),
+    });
+    drop(super::super::test_support::finish(runtime, task).await);
+}
+
+async fn type_and_save(runtime: &mut RepositoryRuntime, card: CardId, overwrite: bool) {
+    drop(runtime.update(RepositoryAction::EditorAction {
+        card,
+        action: text_editor::Action::Edit(text_editor::Edit::Insert('!')),
+    }));
+    let task = runtime.request_save(card, overwrite);
+    drop(super::super::test_support::finish(runtime, task).await);
+}
+
+/// Runs `task` and everything its actions start, as the shell does, until
+/// the pane is idle. `finish` drops a save's followups, such as the read of
+/// a newer file after a conflict.
+async fn settle(runtime: &mut RepositoryRuntime, task: Task<RepositoryAction>) {
+    use iced::futures::StreamExt as _;
+    let mut tasks = vec![task];
+    let mut actions = 0;
+    while let Some(task) = tasks.pop() {
+        let Some(mut stream) = iced::runtime::task::into_stream(task) else {
+            continue;
+        };
+        while let Some(action) = stream.next().await {
+            if let iced::runtime::Action::Output(action) = action {
+                actions += 1;
+                assert!(actions <= 256, "the pane kept starting work");
+                tasks.push(runtime.update(action));
+            }
+        }
+    }
+}
+
+fn text(runtime: &RepositoryRuntime) -> String {
+    let DocumentState::Editable(document) = &runtime.document else {
+        panic!("an editable document");
+    };
+    document.content.text()
+}
+
+/// A device pane reads and saves its file on the device, and takes none
+/// of what only this computer's files have: no directory lease, no
+/// filesystem watch, no language server and no external editor.
+#[tokio::test]
+async fn a_device_pane_reads_and_saves_on_the_device() {
+    let device = FixtureDevice::with(&[("notes.md", "# Plan\n")]);
+    let (mut runtime, card) = device_pane(&device);
+    assert!(runtime.files_on_device());
+    open(&mut runtime, card, "notes.md").await;
+    assert_eq!(text(&runtime), "# Plan\n");
+    assert!(runtime.document_watch.is_none());
+    assert!(runtime.worktree_protection.is_none());
+    assert!(!runtime.can_open_external());
+
+    type_and_save(&mut runtime, card, false).await;
+    assert_eq!(device.file("notes.md"), "!# Plan\n");
+    assert!(!runtime.is_dirty());
+    assert_eq!(runtime.save_error(), None);
+    assert!(runtime.take_lsp_intents().is_empty());
+}
+
+/// A file changed on the device since it was read is not saved over
+/// unasked: the pane says so and reads the newer file, and Overwrite saves.
+#[tokio::test]
+async fn a_save_over_a_file_changed_on_the_device_is_a_conflict() {
+    let device = FixtureDevice::with(&[("notes.md", "first\n")]);
+    let (mut runtime, card) = device_pane(&device);
+    open(&mut runtime, card, "notes.md").await;
+    device.put("notes.md", "changed on the device\n");
+
+    drop(runtime.update(RepositoryAction::EditorAction {
+        card,
+        action: text_editor::Action::Edit(text_editor::Edit::Insert('!')),
+    }));
+    let task = runtime.request_save(card, false);
+    settle(&mut runtime, task).await;
+    assert_eq!(device.file("notes.md"), "changed on the device\n");
+    assert_eq!(runtime.save_error(), Some(DEVICE_SAVE_CONFLICT));
+    // The pane read the newer file, to compare it or keep the edits over it.
+    let DocumentState::Editable(document) = &runtime.document else {
+        panic!("the buffer stays open");
+    };
+    assert_eq!(
+        document
+            .disk_version
+            .as_ref()
+            .map(|version| version.text.as_str()),
+        Some("changed on the device\n")
+    );
+
+    let task = runtime.request_save(card, true);
+    drop(super::super::test_support::finish(&mut runtime, task).await);
+    assert_eq!(device.file("notes.md"), "!first\n");
+    assert!(!runtime.is_dirty());
+}
+
+/// A save whose answer was lost is read back: one the device made is
+/// saved, and one it may or may not have made is accepted by the next
+/// save rather than called a conflict.
+#[tokio::test]
+async fn a_save_whose_answer_was_lost_is_read_back() {
+    let device = FixtureDevice::with(&[("notes.md", "first\n")]);
+    let (mut runtime, card) = device_pane(&device);
+    open(&mut runtime, card, "notes.md").await;
+
+    device.state().lose_next_answer = Some(true);
+    type_and_save(&mut runtime, card, false).await;
+    assert_eq!(device.file("notes.md"), "!first\n");
+    assert!(!runtime.is_dirty());
+    assert!(
+        runtime
+            .save_error()
+            .is_some_and(|warning| warning.contains("its answer was lost")),
+        "{:?}",
+        runtime.save_error()
+    );
+
+    // Saved, with its answer lost, by a save the buffer didn't start.
+    device.state().lose_next_answer = Some(true);
+    let saved = save(
+        &device,
+        DeviceSave {
+            worktree: WORKTREE.into(),
+            destination: "notes.md".into(),
+            text: "?!first\n".into(),
+            disk_hash: blake3::hash(b"!first\n"),
+            unconfirmed: Vec::new(),
+            overwrite: false,
+        },
+    );
+    assert!(!saved.unconfirmed);
+    assert!(matches!(
+        saved.result,
+        Ok(SaveOutcome::Saved {
+            durability: SaveDurability::Unconfirmed { .. },
+            ..
+        })
+    ));
+
+    device.state().unreachable = true;
+    device.state().lose_next_answer = Some(true);
+    let unknown = save(
+        &device,
+        DeviceSave {
+            worktree: WORKTREE.into(),
+            destination: "notes.md".into(),
+            text: "again\n".into(),
+            disk_hash: blake3::hash(b"?!first\n"),
+            unconfirmed: Vec::new(),
+            overwrite: false,
+        },
+    );
+    assert!(unknown.unconfirmed);
+    assert!(
+        matches!(&unknown.result, Err(FileIoError::Device(message)) if message.contains("may or may not have saved notes.md")),
+        "{:?}",
+        unknown.result
+    );
+    // The device made that save after all: the next save takes it as what
+    // the file holds.
+    device.state().unreachable = false;
+    let again = save(
+        &device,
+        DeviceSave {
+            worktree: WORKTREE.into(),
+            destination: "notes.md".into(),
+            text: "again and more\n".into(),
+            disk_hash: blake3::hash(b"?!first\n"),
+            unconfirmed: vec![blake3::hash(b"again\n")],
+            overwrite: false,
+        },
+    );
+    assert!(matches!(again.result, Ok(SaveOutcome::Saved { .. })));
+    assert_eq!(device.file("notes.md"), "again and more\n");
+}
+
+/// A save whose answer was lost before the device made it may still be
+/// waiting there: it isn't called saved, and the next save accepts it if it
+/// lands after all.
+#[test]
+fn a_lost_save_the_device_hasnt_made_may_still_land() {
+    let device = FixtureDevice::with(&[("notes.md", "first\n")]);
+    device.state().lose_next_answer = Some(false);
+    let waiting = save(
+        &device,
+        DeviceSave {
+            worktree: WORKTREE.into(),
+            destination: "notes.md".into(),
+            text: "late\n".into(),
+            disk_hash: blake3::hash(b"first\n"),
+            unconfirmed: Vec::new(),
+            overwrite: false,
+        },
+    );
+    assert!(waiting.unconfirmed);
+    assert!(
+        matches!(&waiting.result, Err(FileIoError::Device(message)) if message.contains("hasn't saved notes.md yet")),
+        "{:?}",
+        waiting.result
+    );
+    device.put("notes.md", "late\n");
+    let next = save(
+        &device,
+        DeviceSave {
+            worktree: WORKTREE.into(),
+            destination: "notes.md".into(),
+            text: "late and more\n".into(),
+            disk_hash: blake3::hash(b"first\n"),
+            unconfirmed: vec![blake3::hash(b"late\n")],
+            overwrite: false,
+        },
+    );
+    assert!(matches!(next.result, Ok(SaveOutcome::Saved { .. })));
+    assert_eq!(device.file("notes.md"), "late and more\n");
+}
+
+/// A save too large for one request to the device is refused here, with
+/// what to do instead, rather than failing to send on every attempt.
+#[test]
+fn a_save_too_large_to_send_is_refused_before_it_is_sent() {
+    let device = FixtureDevice::with(&[("data.json", "{}\n")]);
+    // Control characters take six bytes in JSON, so this is too large once
+    // sent though its bytes alone would fit.
+    let text = "\u{1}".repeat(super::MAX_SAVE_REQUEST_BYTES / 3);
+    assert!(text.len() < super::MAX_SAVE_REQUEST_BYTES);
+    let refused = save(
+        &device,
+        DeviceSave {
+            worktree: WORKTREE.into(),
+            destination: "data.json".into(),
+            text,
+            disk_hash: blake3::hash(b"{}\n"),
+            unconfirmed: Vec::new(),
+            overwrite: false,
+        },
+    );
+    assert!(!refused.unconfirmed);
+    assert!(
+        matches!(&refused.result, Err(FileIoError::Device(message)) if message.contains("too large to save")),
+        "{:?}",
+        refused.result
+    );
+    assert!(
+        !device
+            .state()
+            .asked
+            .iter()
+            .any(|asked| asked == "WriteFile")
+    );
+    assert_eq!(
+        super::json_string_len("a\"\n\u{1}"),
+        serde_json::to_string("a\"\n\u{1}").unwrap().len()
+    );
+}
+
+/// A file larger than one part is read in parts of one version, starting
+/// over when it changes between them.
+#[test]
+fn a_file_that_changes_between_parts_is_read_again() {
+    let large = "a".repeat(FILE_PART_BYTES + 10);
+    let device = FixtureDevice::with(&[("large.txt", &large)]);
+    device.state().change_after_part = Some(("large.txt".into(), "small\n".into()));
+    let read = FileHost::Device(Arc::new(device.clone()))
+        .read(
+            Path::new(WORKTREE),
+            Path::new("large.txt"),
+            crate::editor::PdfTone::Original,
+            None,
+        )
+        .unwrap();
+    let (origin, loaded) = read.into_parts();
+    assert!(matches!(origin, crate::editor::ReadOrigin::Device));
+    assert!(matches!(
+        loaded.unwrap().content,
+        FileContent::Editable { ref text, .. } if text == "small\n"
+    ));
+    assert_eq!(
+        device.state().asked,
+        ["ReadFile 0", "ReadFile 4194304", "ReadFile 0"]
+    );
+}
+
+/// A device whose cagents predates file reads is named, with what to do.
+#[test]
+fn an_outdated_device_says_to_update_it() {
+    let device = FixtureDevice::with(&[("notes.md", "text\n")]);
+    device.state().outdated = true;
+    let read = FileHost::Device(Arc::new(device))
+        .read(
+            Path::new(WORKTREE),
+            Path::new("notes.md"),
+            crate::editor::PdfTone::Original,
+            None,
+        )
+        .unwrap();
+    let error = read.into_parts().1.unwrap_err().to_string();
+    assert!(error.contains("older cagents"), "{error}");
+    assert!(error.contains("Update"), "{error}");
+}
+
+/// A folder tab on the device lists the device's folder.
+#[test]
+fn a_device_folder_tab_lists_the_devices_folder() {
+    let device = FixtureDevice::with(&[("notes.md", "a"), ("todo.md", "b")]);
+    let host = FileHost::Device(Arc::new(device.clone()));
+    let Ok(FileListRead::Listed(None, files)) =
+        host.list_files(Path::new(WORKTREE), true, None, &CancellationToken::new())
+    else {
+        panic!("a folder tab lists its top level");
+    };
+    assert_eq!(
+        files
+            .iter()
+            .map(|file| file.path.clone())
+            .collect::<Vec<_>>(),
+        [PathBuf::from("notes.md"), PathBuf::from("todo.md")]
+    );
+    assert_eq!(device.state().asked, ["List"]);
+}
+
+/// In a pane, a save the device may still make keeps the buffer unsaved,
+/// is remembered once however often it is retried, and is taken as what
+/// the file holds when it lands after all.
+#[tokio::test]
+async fn a_pane_accepts_its_own_save_that_lands_late() {
+    let device = FixtureDevice::with(&[("notes.md", "first\n")]);
+    let (mut runtime, card) = device_pane(&device);
+    open(&mut runtime, card, "notes.md").await;
+
+    drop(runtime.update(RepositoryAction::EditorAction {
+        card,
+        action: text_editor::Action::Edit(text_editor::Edit::Insert('!')),
+    }));
+    // Saved again while the first may still be waiting on the device.
+    for _ in 0..2 {
+        device.state().lose_next_answer = Some(false);
+        let task = runtime.request_save(card, false);
+        drop(super::super::test_support::finish(&mut runtime, task).await);
+    }
+    assert!(runtime.is_dirty());
+    assert!(
+        runtime
+            .save_error()
+            .is_some_and(|error| error.contains("hasn't saved notes.md yet")),
+        "{:?}",
+        runtime.save_error()
+    );
+    assert_eq!(runtime.device_unconfirmed, [blake3::hash(b"!first\n")]);
+
+    // The queued save lands; the next one is no conflict with it.
+    device.put("notes.md", "!first\n");
+    type_and_save(&mut runtime, card, false).await;
+    assert_eq!(device.file("notes.md"), "!!first\n");
+    assert!(!runtime.is_dirty());
+    assert_eq!(runtime.save_error(), None);
+}

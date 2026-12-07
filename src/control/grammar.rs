@@ -24,7 +24,7 @@ pub mod sessions;
 pub mod transcript;
 pub mod work;
 
-pub use accounts::AccountCommand;
+pub use accounts::{AccountCommand, DefaultChoice};
 pub use agents::AgentCommand;
 pub use automations::AutomationCommand;
 pub use boot::BootCommand;
@@ -193,7 +193,7 @@ pub enum TopCommand {
     /// Show this session and the sessions related to it.
     #[command(after_help = "Lists its parent and agents, and peers in its channel or checkout.")]
     Whoami(sessions::FieldsArgs),
-    /// Inspect account plan allowances and the calling session’s context.
+    /// See each account’s plan and remaining usage, and the calling session’s context.
     Account {
         #[command(subcommand)]
         command: AccountCommand,

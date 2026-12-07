@@ -1,4 +1,6 @@
 mod closed_stays_closed;
+mod editor_placement;
+mod editor_recovery;
 mod history_start;
 mod pane_follow;
 mod published_card_edits;
@@ -633,6 +635,281 @@ fn assert_moving_metadata(app: &Cagents, expected: &Pane) {
     );
     assert_eq!(card.width_fraction, expected.width_fraction);
     assert_eq!(card.kind, expected.kind);
+}
+
+#[test]
+fn a_pending_title_or_width_follows_two_peer_moves_and_ignores_old_receipts() {
+    use super::super::chrome_ui::Action;
+
+    for rename in [false, true] {
+        let (mut app, source, destination, pane) = channel_move_fixture();
+        let scopes = [Scope::Channel(source), Scope::Channel(destination)];
+        let (tx, rx) = test_model_channel();
+        app.workspace_model_tx = tx;
+        let mut model = app.workspace_model.clone();
+        drop(app.update(Message::FocusCard(pane.id)));
+        if rename {
+            drop(app.update(Message::ChromeUi(Action::Rename(pane.id))));
+            drop(app.update(Message::ChromeUi(Action::RenameChanged(
+                "Title entered before the peer moved the pane".into(),
+            ))));
+            drop(app.update(Message::ChromeUi(Action::RenameSubmit)));
+        } else {
+            app.workspace.resize_viewport(1000.0);
+            drop(app.update(Message::CyclePaneWidth));
+        }
+        let wanted = app.local_view_panes(&scopes[0]).pop().unwrap();
+        let original = rx.try_recv_request().unwrap();
+        assert!(
+            matches!(&original.edit, ModelEdit::ChangeView { scope, change, .. }
+                if scope == &scopes[0] && peer_transfer_presentation(change) == Some(pane.id))
+        );
+        assert!(rx.try_recv_request().is_err());
+
+        let move_pane = |model: &mut WorkspaceModel, from: usize, to: usize| {
+            views::transfer(&mut model.views, &scopes[from], pane.id, &scopes[to], None).unwrap();
+            advance_views(model, &scopes);
+        };
+        move_pane(&mut model, 0, 1);
+        // The publisher's complete read can be the first news of the move.
+        let events = test_server::published_events(
+            original,
+            EditReceipt {
+                identity: model.identity,
+                sequence: model.sequence,
+                effects: EditEffects::default(),
+            },
+            vec![view_in(&model, &scopes[0]).unwrap().clone()],
+            model.clone(),
+        );
+        assert!(matches!(
+            events.as_slice(),
+            [
+                ModelUpdate::Read(_),
+                ModelUpdate::MovedPresentationNoop { .. }
+            ]
+        ));
+        for event in events {
+            drop(app.update(Message::WorkspaceModelObserved(event)));
+        }
+        assert_moving_metadata(&app, &wanted);
+        let first_retry = rx.try_recv_request().unwrap();
+        assert!(
+            matches!(&first_retry.edit, ModelEdit::ChangeView { scope, .. }
+            if scope == &scopes[1])
+        );
+        assert!(rx.try_recv_request().is_err());
+
+        let before = model.clone();
+        move_pane(&mut model, 1, 0);
+        let peer_change = observe_views(
+            &before,
+            &model,
+            change_view(
+                scopes[1].clone(),
+                view_in(&before, &scopes[1]).unwrap().revision,
+                uuid::Uuid::new_v4(),
+                Change::Transfer {
+                    id: pane.id,
+                    destination: scopes[0].clone(),
+                    before: None,
+                },
+            ),
+            view_effects(&before, &model, &scopes),
+        );
+        drop(app.update(Message::WorkspaceModelObserved(peer_change)));
+        assert!(rx.try_recv_request().is_err());
+        let events = test_server::published_events(
+            first_retry,
+            EditReceipt {
+                identity: model.identity,
+                sequence: model.sequence,
+                effects: EditEffects::default(),
+            },
+            vec![view_in(&model, &scopes[1]).unwrap().clone()],
+            model.clone(),
+        );
+        for event in events {
+            drop(app.update(Message::WorkspaceModelObserved(event)));
+        }
+        assert_moving_metadata(&app, &wanted);
+        let final_retry = rx.try_recv_request().unwrap();
+        assert!(
+            matches!(&final_retry.edit, ModelEdit::ChangeView { scope, expected_revision, .. }
+            if scope == &scopes[0] && *expected_revision == view_in(&model, scope).unwrap().revision)
+        );
+        assert_eq!(app.shared_views.pending.len(), 1);
+        drop(
+            app.update(Message::WorkspaceModelObserved(commit_fixture_view_edit(
+                &mut model,
+                final_retry,
+            ))),
+        );
+        assert!(app.shared_views.pending.is_empty());
+        assert!(rx.try_recv_request().is_err());
+        let committed = &view_in(&model, &scopes[0]).unwrap().panes[0];
+        assert_eq!(committed.user_title, wanted.user_title);
+        assert_eq!(committed.width_fraction, wanted.width_fraction);
+    }
+}
+
+#[test]
+fn peer_move_retries_keep_two_queued_renames_in_order() {
+    use super::super::chrome_ui::Action;
+
+    let (mut app, source, destination, pane) = channel_move_fixture();
+    let (tx, rx) = test_model_channel();
+    app.workspace_model_tx = tx;
+    let scopes = [Scope::Channel(source), Scope::Channel(destination)];
+    let titles = ["First local rename", "Second local rename"];
+    let mut model = app.workspace_model.clone();
+    drop(app.update(Message::FocusCard(pane.id)));
+
+    let requests = titles.map(|title| {
+        drop(app.update(Message::ChromeUi(Action::Rename(pane.id))));
+        drop(app.update(Message::ChromeUi(Action::RenameChanged(title.into()))));
+        drop(app.update(Message::ChromeUi(Action::RenameSubmit)));
+        let request = rx.try_recv_request().unwrap();
+        assert!(
+            matches!(&request.edit, ModelEdit::ChangeView { scope, .. } if scope == &scopes[0])
+        );
+        request
+    });
+    views::transfer(&mut model.views, &scopes[0], pane.id, &scopes[1], None).unwrap();
+    advance_views(&mut model, &scopes);
+
+    // The publisher finishes both original requests before it can run the
+    // destination retries which are queued behind them.
+    let retries = requests.map(|request| {
+        let events = test_server::published_events(
+            request,
+            EditReceipt {
+                identity: model.identity,
+                sequence: model.sequence,
+                effects: EditEffects::default(),
+            },
+            vec![view_in(&model, &scopes[0]).unwrap().clone()],
+            model.clone(),
+        );
+        for event in events {
+            drop(app.update(Message::WorkspaceModelObserved(event)));
+        }
+        rx.try_recv_request().unwrap()
+    });
+    let ModelEdit::ChangeView {
+        scope,
+        change: Change::Update { before, pane },
+        ..
+    } = &retries[1].edit
+    else {
+        panic!("the second retry must retain its change");
+    };
+    assert_eq!(scope, &scopes[1]);
+    assert_eq!(before.user_title.as_deref(), Some(titles[0]));
+    assert_eq!(pane.user_title.as_deref(), Some(titles[1]));
+    for retry in retries {
+        drop(
+            app.update(Message::WorkspaceModelObserved(commit_fixture_view_edit(
+                &mut model, retry,
+            ))),
+        );
+    }
+    assert_eq!(
+        view_in(&model, &scopes[1]).unwrap().panes[0]
+            .user_title
+            .as_deref(),
+        Some(titles[1])
+    );
+    assert!(app.shared_views.pending.is_empty());
+}
+
+#[test]
+fn a_delayed_success_cannot_replay_over_a_peers_newer_destination_title() {
+    use super::super::chrome_ui::Action;
+
+    for watcher_saw_source in [false, true] {
+        let (mut app, source, destination, pane) = channel_move_fixture();
+        let (tx, rx) = test_model_channel();
+        app.workspace_model_tx = tx;
+        let scopes = [Scope::Channel(source), Scope::Channel(destination)];
+        let mut model = app.workspace_model.clone();
+        drop(app.update(Message::FocusCard(pane.id)));
+        drop(app.update(Message::ChromeUi(Action::Rename(pane.id))));
+        drop(app.update(Message::ChromeUi(Action::RenameChanged(
+            "Source rename".into(),
+        ))));
+        drop(app.update(Message::ChromeUi(Action::RenameSubmit)));
+        let request = rx.try_recv_request().unwrap();
+        let before = model.clone();
+        let receipt = commit_fixture_view_edit(&mut model, request.clone());
+        if watcher_saw_source {
+            let observed = observe_views(
+                &before,
+                &model,
+                request.edit.clone(),
+                view_effects(&before, &model, &scopes),
+            );
+            drop(app.update(Message::WorkspaceModelObserved(observed)));
+        }
+
+        let before_move = model.clone();
+        let move_pane = Change::Transfer {
+            id: pane.id,
+            destination: scopes[1].clone(),
+            before: None,
+        };
+        views::transfer(&mut model.views, &scopes[0], pane.id, &scopes[1], None).unwrap();
+        advance_views(&mut model, &scopes);
+        let moved = observe_views(
+            &before_move,
+            &model,
+            change_view(
+                scopes[0].clone(),
+                view_in(&before_move, &scopes[0]).unwrap().revision,
+                uuid::Uuid::new_v4(),
+                move_pane,
+            ),
+            view_effects(&before_move, &model, &scopes),
+        );
+        drop(app.update(Message::WorkspaceModelObserved(moved)));
+
+        let before_peer_rename = model.clone();
+        let view = model
+            .views
+            .iter_mut()
+            .find(|view| view.scope == scopes[1])
+            .unwrap();
+        let previous = view.panes[0].clone();
+        let mut renamed = previous.clone();
+        renamed.title = "Destination rename".into();
+        renamed.user_title = Some(renamed.title.clone());
+        let rename = Change::Update {
+            before: previous,
+            pane: renamed.clone(),
+        };
+        assert!(view.apply(&rename).unwrap());
+        advance_views(&mut model, &scopes[1..]);
+        let renamed_edge = observe_views(
+            &before_peer_rename,
+            &model,
+            change_view(
+                scopes[1].clone(),
+                view_in(&before_peer_rename, &scopes[1]).unwrap().revision,
+                uuid::Uuid::new_v4(),
+                rename,
+            ),
+            view_effects(&before_peer_rename, &model, &scopes[1..]),
+        );
+        drop(app.update(Message::WorkspaceModelObserved(renamed_edge)));
+        drop(app.update(Message::WorkspaceModelObserved(receipt)));
+
+        assert!(
+            rx.try_recv_request().is_err(),
+            "a successful source edit needs no retry"
+        );
+        assert!(app.shared_views.pending.is_empty());
+        assert_moving_metadata(&app, &renamed);
+    }
 }
 
 #[test]
@@ -6454,8 +6731,10 @@ fn shared_pull_request_adoption_initializes_native_viewer() {
     assert_eq!(*app.residency(pane.id), Residency::Hot);
 }
 
+/// A device window's repository pane reads and saves its files on the
+/// device, and its pull request pane reviews through the device's gh and Git.
 #[test]
-fn remote_shared_native_panes_do_not_initialize_local_viewers() {
+fn remote_shared_native_panes_open_device_files_and_no_local_viewers() {
     // Device selection is process-wide and cannot be reset. Test the real
     // remote guards without changing the backend of parallel local tests.
     const CHILD: &str = "CAGENTS_TEST_REMOTE_NATIVE_PANES";
@@ -6466,7 +6745,7 @@ fn remote_shared_native_panes_do_not_initialize_local_viewers() {
                 "--exact",
                 concat!(
                     "app::shared_views::tests::",
-                    "remote_shared_native_panes_do_not_initialize_local_viewers"
+                    "remote_shared_native_panes_open_device_files_and_no_local_viewers"
                 ),
                 "--nocapture",
             ])
@@ -6514,10 +6793,18 @@ fn remote_shared_native_panes_do_not_initialize_local_viewers() {
         let mut view = View::empty(channel);
         view.panes.push(pane.clone());
         drop(app.project_shared_view(&view, &HashSet::from([pane.id])));
-        assert!(
-            matches!(app.cards.get(&pane.id), Some(CardRuntime::Failed(reason))
-            if reason.contains("unavailable on remote devices"))
-        );
+        match &kind {
+            // A file pane reads and saves on the device, never here.
+            CardKind::Repository(_) => assert!(
+                matches!(app.cards.get(&pane.id), Some(CardRuntime::Repository(runtime))
+                if runtime.files_on_device() && !runtime.can_open_external())
+            ),
+            CardKind::PullRequests(_) => assert!(matches!(
+                app.cards.get(&pane.id),
+                Some(CardRuntime::PullRequests(_))
+            )),
+            _ => unreachable!(),
+        }
         assert_eq!(app.card_state(pane.id).unwrap().kind, kind);
     }
 }
@@ -6662,6 +6949,115 @@ fn retargeted_shared_repository_preserves_unsaved_document() {
     };
     assert!(runtime.is_dirty());
     assert_eq!(runtime.descriptor, original);
+}
+
+#[test]
+fn a_retained_editor_notice_stays_dismissed_until_the_shared_change_changes() {
+    let (mut app, channel, _, mut pane) = fixture();
+    Arc::make_mut(&mut app.durable).workspace_model_identity = Some(app.workspace_model.identity);
+    let editor = RepositoryRuntime::dirty_fixture(pane.id);
+    let original = editor.descriptor.clone();
+    pane.kind = CardKind::Repository(original.clone());
+    let mut view = View::empty(channel);
+    view.panes.push(pane.clone());
+    let owned = HashSet::from([pane.id]);
+    drop(app.project_shared_view(&view, &owned));
+    app.cards
+        .insert(pane.id, CardRuntime::Repository(Box::new(editor)));
+    let key = NoticeKey::SharedEditorChange(pane.id);
+
+    let mut incoming = original.clone();
+    incoming.selected_file = Some("incoming.rs".into());
+    view.panes[0].kind = CardKind::Repository(incoming.clone());
+    drop(app.project_shared_view(&view, &owned));
+    let notice = app
+        .notices
+        .recent()
+        .find(|entry| entry.notice.key.as_ref() == Some(&key))
+        .expect("the first shared change reports its warning");
+    let id = notice.id;
+    drop(app.project_shared_view(&view, &owned));
+    assert_eq!(
+        app.notices
+            .recent()
+            .find(|entry| entry.id == id)
+            .unwrap()
+            .repeats,
+        1
+    );
+    app.notices.dismiss(id);
+    view.revision += 1;
+    drop(app.project_shared_view(&view, &owned));
+    assert!(!app.notice_stands(key.clone()));
+    assert_eq!(app.card_state(pane.id).unwrap().kind, pane.kind);
+
+    incoming.selected_file = Some("different.rs".into());
+    view.panes[0].kind = CardKind::Repository(incoming.clone());
+    drop(app.project_shared_view(&view, &owned));
+    let notice = app
+        .notices
+        .recent()
+        .find(|entry| entry.notice.key.as_ref() == Some(&key))
+        .unwrap();
+    assert_ne!(notice.id, id);
+    assert_eq!(notice.repeats, 1);
+
+    view.panes[0].kind = pane.kind.clone();
+    drop(app.project_shared_view(&view, &owned));
+    assert!(!app.notice_stands(key.clone()));
+    view.panes[0].kind = CardKind::Repository(incoming);
+    drop(app.project_shared_view(&view, &owned));
+    assert!(
+        app.notice_stands(key.clone()),
+        "a later incident can report"
+    );
+    drop(
+        app.update(Message::Repository(RepositoryAction::DiscardEdits {
+            card: pane.id,
+        })),
+    );
+    assert!(!app.notice_stands(key.clone()));
+    app.cards.insert(
+        pane.id,
+        CardRuntime::Repository(Box::new(RepositoryRuntime::dirty_fixture(pane.id))),
+    );
+    drop(app.project_shared_view(&view, &owned));
+    assert!(
+        app.notice_stands(key.clone()),
+        "the editor became dirty again"
+    );
+
+    let prior_notice = app
+        .notices
+        .recent()
+        .find(|entry| entry.notice.key.as_ref() == Some(&key))
+        .unwrap()
+        .id;
+    drop(
+        app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
+            model: WorkspaceModel {
+                identity: uuid::Uuid::new_v4(),
+                ..WorkspaceModel::default()
+            },
+            closed: Vec::new(),
+            proof: None,
+        }),
+    );
+    assert!(!app.notice_stands(key.clone()));
+    assert!(
+        matches!(app.cards.get(&pane.id), Some(CardRuntime::Repository(editor)) if editor.is_dirty())
+    );
+    drop(app.project_shared_view(&view, &owned));
+    let new_notice = app
+        .notices
+        .recent()
+        .find(|entry| entry.notice.key.as_ref() == Some(&key))
+        .unwrap();
+    assert_ne!(new_notice.id, prior_notice);
+    assert_eq!(new_notice.repeats, 1);
+
+    let _ = app.record_detached_close(pane.id);
+    assert!(!app.notice_stands(key));
 }
 
 #[cfg(not(feature = "integrated-browser"))]

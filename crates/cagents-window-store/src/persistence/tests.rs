@@ -2493,6 +2493,142 @@ fn waiting_messages_are_saved_for_open_chats_and_absent_keys_read_empty() {
 }
 
 #[test]
+fn submitted_messages_keep_waiting_queues_and_closed_drafts_readable_by_older_windows() {
+    use crate::chat::{QueueDelivery, QueuedMessage};
+
+    #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+    enum OlderDelivery {
+        NextStep,
+        NextTurn,
+    }
+    #[derive(serde::Deserialize)]
+    struct OlderMessage {
+        id: String,
+        text: String,
+        editable: bool,
+        delivery: OlderDelivery,
+    }
+    #[derive(serde::Deserialize)]
+    struct OlderQueue {
+        messages: Vec<OlderMessage>,
+    }
+    #[derive(serde::Deserialize)]
+    struct OlderDraft {
+        text: String,
+        waiting: Vec<OlderMessage>,
+        returned_terminal: Option<TerminalId>,
+    }
+
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("waiting-downgrade.sqlite3");
+    let store = StateStore::open(&path, boot("chat-boot")).unwrap();
+    let (mut workspace, source) = agent_workspace(crate::agent::Provider::Antigravity);
+    let card = workspace.cards[0].id;
+    let closed_card = CardId::new();
+    workspace.cards[0].kind = CardKind::Chat(source.clone());
+    let mut submitted = QueuedMessage::new("submitted".into(), "Already with the agent".into());
+    submitted.delivery = QueueDelivery::WithAgent;
+    let mut preview = QueuedMessage::new(submitted.id.clone(), "Earlier preview".into());
+    preview.delivery = QueueDelivery::NextStep;
+    preview.editable = false;
+    let waiting = QueuedMessage::new("waiting".into(), "Run the tests next".into());
+    let queue = crate::model::SavedQueue {
+        messages: vec![preview, submitted, waiting],
+        ..Default::default()
+    };
+    let draft = KeptChatDraft {
+        text: "Retained draft text".into(),
+        waiting: queue.messages.clone(),
+        confirmed_waiting: Some(Box::new(crate::model::ConfirmedQueueSource {
+            source: source.clone(),
+            account_scope: None,
+            confirmed_session: source.launch.session_id.clone(),
+            fingerprint: Some([1; 32]),
+            direct_queue_ids: None,
+        })),
+        returned_terminal: Some(TerminalId::new()),
+        closed_at_unix_ms: now_unix_ms(),
+        ..Default::default()
+    };
+    workspace.chat_waiting_messages.insert(card, queue.clone());
+    workspace
+        .kept_chat_drafts
+        .insert(closed_card, draft.clone());
+    SaveLane::default().save(&store, &workspace).unwrap();
+    drop(store);
+    let store = StateStore::open(&path, boot("chat-boot")).unwrap();
+
+    let waiting_key = format!(
+        "workspace:{}:navigation:chat_waiting_messages",
+        workspace.id
+    );
+    let draft_key = format!("workspace:{}:navigation:kept_chat_drafts", workspace.id);
+    let read = |key: &str| {
+        metadata(&store.lock_inner().unwrap().connection, key)
+            .unwrap()
+            .unwrap()
+    };
+    let older_queues: HashMap<CardId, OlderQueue> =
+        serde_json::from_str(&read(&waiting_key)).unwrap();
+    let older_drafts: HashMap<CardId, OlderDraft> =
+        serde_json::from_str(&read(&draft_key)).unwrap();
+    assert_eq!(older_drafts[&closed_card].text, draft.text);
+    assert_eq!(
+        older_drafts[&closed_card].returned_terminal,
+        draft.returned_terminal
+    );
+    for older in [
+        &older_queues[&card].messages,
+        &older_drafts[&closed_card].waiting,
+    ] {
+        assert_eq!(older.len(), 3);
+        assert_eq!(older[0].id, "submitted");
+        assert_eq!(older[0].text, "Earlier preview");
+        assert_eq!(older[0].delivery, OlderDelivery::NextStep);
+        assert!(!older[0].editable);
+        assert_eq!(older[1].id, "submitted");
+        assert_eq!(older[1].text, "Already with the agent");
+        assert_eq!(older[1].delivery, OlderDelivery::NextStep);
+        assert!(!older[1].editable);
+        assert_eq!(older[2].id, "waiting");
+        assert_eq!(older[2].text, "Run the tests next");
+        assert_eq!(older[2].delivery, OlderDelivery::NextTurn);
+        assert!(older[2].editable);
+    }
+    let reloaded = store.load_workspace(workspace.id, None).unwrap().unwrap();
+    assert_eq!(reloaded.chat_waiting_messages[&card], queue);
+    assert_eq!(reloaded.kept_chat_drafts[&closed_card], draft);
+
+    // A row saved before adding the compatibility form can already contain
+    // the explicit WithAgent value. Current readers still recover that row.
+    for (key, existing) in [
+        (
+            waiting_key,
+            ordered_map_json(&workspace.chat_waiting_messages).unwrap(),
+        ),
+        (
+            draft_key,
+            ordered_map_json(&workspace.kept_chat_drafts).unwrap(),
+        ),
+    ] {
+        store
+            .lock_inner()
+            .unwrap()
+            .connection
+            .execute(
+                "UPDATE metadata SET value = ?1 WHERE key = ?2",
+                params![existing, key],
+            )
+            .unwrap();
+    }
+    drop(store);
+    let store = StateStore::open(&path, boot("chat-boot")).unwrap();
+    let reloaded = store.load_workspace(workspace.id, None).unwrap().unwrap();
+    assert_eq!(reloaded.chat_waiting_messages[&card], queue);
+    assert_eq!(reloaded.kept_chat_drafts[&closed_card], draft);
+}
+
+#[test]
 fn an_exit_queue_receipt_is_saved_with_only_its_source_draft() {
     let directory = tempdir().unwrap();
     let path = directory.path().join("restored-queue.sqlite3");

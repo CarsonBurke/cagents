@@ -65,11 +65,8 @@ fn git_metadata(base: &str, checkout: &Path) -> Option<String> {
         println!("cargo:rerun-if-changed={}", path.display());
     }
     let sha = git(checkout, &["rev-parse", "--short", "HEAD"])?;
-    let dirty = git(
-        checkout,
-        &["status", "--porcelain", "--untracked-files=no"],
-    )
-    .is_some_and(|status| !status.is_empty());
+    let dirty = git(checkout, &["status", "--porcelain", "--untracked-files=no"])
+        .is_some_and(|status| !status.is_empty());
     // A clean checkout becomes dirty by an edit, so watch the sources that
     // compile into these executables; edits elsewhere show at the next rerun.
     // A dirty checkout becomes clean by a commit, which moves HEAD, or by

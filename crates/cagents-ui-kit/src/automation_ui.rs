@@ -2340,30 +2340,17 @@ impl State {
         } else {
             "Refresh automations"
         });
-        let glyph: Element<'_, Action> = match progress {
-            Some(_) => crate::ui_controls::activity_spinner(14.0, crate::design::muted_color),
-            None => widget::icon(crate::ui_controls::Icon::Refresh.handle())
-                .size(crate::design::ROW_ICON_SIZE)
-                .into(),
+        let control = match progress {
+            Some(_) => {
+                crate::ui_controls::activity_button(crate::design::muted_color, label).focus_stop()
+            }
+            None => crate::ui_controls::icon_button(crate::ui_controls::Icon::Refresh, label)
+                .on_press(Action::Refresh),
         };
-        let control = widget::button::custom(
-            widget::container(glyph)
-                .class(crate::design::transparent())
-                .center(Length::Fill),
-        )
-        .id(refresh_id())
-        .name(label)
-        .class(crate::ui_controls::control_style(
-            self.list_changed && self.run.is_none() && !self.all_history,
-            None,
-        ))
-        .width(crate::design::PRIMARY_CONTROL_SIZE)
-        .height(crate::design::PRIMARY_CONTROL_SIZE)
-        .padding(0);
-        match progress {
-            Some(_) => crate::interaction::disabled_tooltip(control, label),
-            None => crate::interaction::tooltip(control.on_press(Action::Refresh), label),
-        }
+        control
+            .id(refresh_id())
+            .selected(self.list_changed && self.run.is_none() && !self.all_history)
+            .into()
     }
 
     fn view_layout(&self, size: cosmic::iced::Size) -> Element<'_, Action> {
@@ -2736,17 +2723,10 @@ impl State {
                                 )
                             )))
                             .push(
-                                crate::ui_controls::button::quiet(
+                                crate::ui_controls::button::disclosure(
                                     "Show instructions and launch settings",
-                                )
-                                .instead("Hide instructions and launch settings", open)
-                                .icon(
-                                    if open {
-                                        crate::ui_controls::Icon::ChevronDown
-                                    } else {
-                                        crate::ui_controls::Icon::ChevronRight
-                                    }
-                                    .handle(),
+                                    "Hide instructions and launch settings",
+                                    open,
                                 )
                                 .on_press(Action::ToggleLaunchSettings),
                             );
@@ -3207,12 +3187,11 @@ impl Draft {
             })
             .into(),
             layout,
-            widget::button::custom(crate::design::caption(if self.advanced {
-                "▾ Advanced settings"
-            } else {
-                "▸ Advanced settings"
-            }))
-            .class(crate::ui_controls::control_style(false, None))
+            crate::ui_controls::button::disclosure(
+                "Show advanced settings",
+                "Hide advanced settings",
+                self.advanced,
+            )
             .on_press(Action::ToggleAdvanced)
             .into(),
         ])

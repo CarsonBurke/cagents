@@ -329,6 +329,8 @@ impl UsageLimit {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionAccount {
     pub id: crate::account::AccountId,
+    /// What the account is called: its label, or else its email. Absent
+    /// when nothing names it; an older daemon gives only a label.
     pub label: Option<String>,
     /// How the account stands against its limits; absent when the daemon
     /// has no reading of it.
@@ -346,18 +348,10 @@ pub struct SessionAccount {
 }
 
 impl SessionAccount {
-    /// The window that limits the account most: the one the provider named
-    /// binding, or else the one with the least left.
+    /// The window that limits the account most; see
+    /// [`RemainingWindow::tightest`](crate::account::info::RemainingWindow::tightest).
     pub fn tightest(&self) -> Option<&crate::account::info::RemainingWindow> {
-        self.remaining
-            .iter()
-            .find(|window| window.window.binding && !window.reset_elapsed)
-            .or_else(|| {
-                self.remaining
-                    .iter()
-                    .filter(|window| !window.reset_elapsed)
-                    .min_by(|a, b| a.remaining_fraction.total_cmp(&b.remaining_fraction))
-            })
+        crate::account::info::RemainingWindow::tightest(&self.remaining)
     }
 }
 

@@ -211,6 +211,28 @@ impl<'a> markdown::Viewer<'a, markdown::Uri, cosmic::Theme, cosmic::Renderer> fo
     fn on_link_click(uri: markdown::Uri) -> markdown::Uri {
         uri
     }
+    fn heading(
+        &self,
+        settings: markdown::Settings,
+        level: &'a markdown::HeadingLevel,
+        text: &'a markdown::Text,
+        index: usize,
+    ) -> Element<'a, markdown::Uri> {
+        crate::text_selection::markdown_blocks::heading(
+            settings,
+            level,
+            text,
+            index,
+            Self::on_link_click,
+        )
+    }
+    fn paragraph(
+        &self,
+        settings: markdown::Settings,
+        text: &markdown::Text,
+    ) -> Element<'a, markdown::Uri> {
+        crate::text_selection::markdown_blocks::paragraph(settings, text, Self::on_link_click)
+    }
     fn code_block(
         &self,
         settings: markdown::Settings,

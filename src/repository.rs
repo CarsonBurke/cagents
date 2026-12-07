@@ -48,10 +48,15 @@ pub use mention_files::{
     MAX_MENTION_FILES_BYTES, MENTION_FILES_ARGUMENTS, MentionFilesDigest, MentionFilesRead,
     MentionFilesUnavailable, mention_files_failure, mention_paths,
 };
+pub mod editor_file;
 mod request;
+mod review;
 #[cfg(target_os = "macos")]
 pub(crate) use complete_inventory::resolved_git_executable;
-pub use request::{GitHubRead, RepositoryReply, RepositoryRequest};
+pub use request::{
+    GitHubRead, RepositoryReply, RepositoryRequest, UNREADABLE_REQUEST, predates_request,
+};
+pub use review::{PullRequestGit, ReviewAnswer, ReviewFailure, ReviewOperation};
 mod pr_checkout;
 mod pr_creation;
 #[cfg(any(test, feature = "test-support"))]
@@ -1023,7 +1028,7 @@ pub struct WorkingFiles {
 }
 
 /// The working-file listing and status behind one repository file-list read.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileInventory {
     /// Indexed and untracked files, with the same contract as [`WorkingFiles`].
     /// Status-only paths, such as staged deletions, remain in `status.entries`.
@@ -1036,11 +1041,11 @@ pub struct FileInventory {
 /// [`FileInventory`]. Equal digests let a caller detect an unchanged read
 /// without parsing it, comparing lossy display paths, or conflating the
 /// listing with status records.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FileInventoryDigest([u8; 32]);
 
 /// What one [`RepositoryService::file_inventory`] read found.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FileInventoryRead {
     /// Git's raw output is byte-for-byte what the caller's digest describes,
     /// so nothing was parsed.
@@ -4040,6 +4045,10 @@ pub enum RepositoryError {
     /// reviewing. The private ref now names `actual`; nothing else moved.
     #[error("pull request head moved from {expected} to {actual}")]
     PullRequestHeadMoved { expected: Oid, actual: Oid },
+    /// An editor pane's file could not be read or saved, in words for the
+    /// person who asked.
+    #[error("{0}")]
+    File(String),
     /// The pull request head fetched, but the remote no longer serves its base
     /// branch — deleted after a merge, or living only on a fork — so there is
     /// no tip to compute a merge base against.
@@ -4048,6 +4057,10 @@ pub enum RepositoryError {
         base_branch: ValidatedBranchName,
         failure: Box<ProcessFailure>,
     },
+    /// What a device's daemon said of a request it answered for a window,
+    /// already in words a person reads.
+    #[error("{0}")]
+    Device(String),
 }
 
 #[derive(Clone)]

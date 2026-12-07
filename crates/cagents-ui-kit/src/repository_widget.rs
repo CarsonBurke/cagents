@@ -11,10 +11,12 @@ use std::{
 #[path = "editor_widget.rs"]
 pub mod text_editor;
 
+mod device_host;
 mod diff_layout;
 mod document_watch;
 mod file_host;
-pub use file_host::FileHost;
+pub use device_host::SelectedDevice;
+pub use file_host::{DeviceFiles, FileHost};
 #[cfg(test)]
 mod live_tests;
 use document_watch::DocumentWatch;
@@ -724,6 +726,16 @@ pub enum RepositoryAction {
         saved_text: String,
         result: Result<SaveOutcome, FileIoError>,
     },
+    /// A device pane's save, and whether the device may hold it without
+    /// having said so.
+    DeviceSaveFinished {
+        identity: AsyncIdentity,
+        ticket: u64,
+        revision: u64,
+        saved_text: String,
+        result: Result<SaveOutcome, FileIoError>,
+        unconfirmed: bool,
+    },
     RetainedSaveFinished {
         identity: AsyncIdentity,
         ticket: u64,
@@ -1062,6 +1074,7 @@ impl RepositoryAction {
             | Self::ClipboardPasteRead { identity, .. }
             | Self::AutoSaveDue { identity, .. }
             | Self::SaveFinished { identity, .. }
+            | Self::DeviceSaveFinished { identity, .. }
             | Self::RetainedSaveFinished { identity, .. } => identity.card,
         }
     }
@@ -1178,6 +1191,7 @@ struct EditorDocument {
 
 /// Why a save was refused: the file changed after the buffer read it.
 const SAVE_CONFLICT: &str = "The file changed on disk after it was opened.";
+const DEVICE_SAVE_CONFLICT: &str = "The file changed on the device after it was opened.";
 
 /// A file's contents on disk, newer than the ones its buffer was loaded from.
 struct DiskVersion {
@@ -2839,6 +2853,9 @@ pub struct RepositoryRuntime {
     /// Whose disk and Git answer this pane's reads, listings and
     /// comparisons.
     host: FileHost,
+    /// A device pane's saves the device never confirmed, which the file may
+    /// hold now, so the next save takes any of them as what it read.
+    device_unconfirmed: Vec<blake3::Hash>,
     original_editor_root: Option<Arc<crate::fs_safety::Root>>,
     original_read_attested: bool,
     save_recovery_window: Option<crate::operation_recovery::Shared>,
@@ -2847,6 +2864,9 @@ pub struct RepositoryRuntime {
     worktree_protection: Option<crate::worktree_cleanup::Protection>,
     directory_only: bool,
     standalone: bool,
+    /// The Git its comparisons are read with: this computer's, or in a
+    /// device window's pull request review, the device's.
+    git: Arc<dyn crate::repository::PullRequestGit>,
     external_editors: Vec<crate::sidebar::SidebarEditor>,
     /// Epoch for selected-document, diff, and save work. File-list refreshes
     /// deliberately use a separate epoch so they cannot obsolete an active
@@ -3092,6 +3112,10 @@ pub struct RepositoryInspectorContext {
 
 impl RepositoryRuntime {
     fn protect_editor_worktree(&mut self, directory: &Path) -> std::io::Result<()> {
+        // A device's worktree is not this computer's to lease.
+        if !self.host.is_local() {
+            return Ok(());
+        }
         // Compared as named, so a directory reached through a link is not
         // resolved and leased again on every refresh. If the link is
         // retargeted meanwhile, the lease stays on the original directory,
@@ -3108,12 +3132,27 @@ impl RepositoryRuntime {
         Ok(())
     }
 
+    /// Reads and saves this pane's files through `host` from now on. A
+    /// window's panes take their host from the window when they are made;
+    /// this is for a test's fixture device.
+    pub fn set_file_host(&mut self, host: FileHost) {
+        self.host = host;
+    }
+
+    /// Whether this pane's files are on another computer, a device window's
+    /// device, so that what only this computer has (a language server, an
+    /// external editor, crash-recovery custody) does not apply to them.
+    pub fn files_on_device(&self) -> bool {
+        !self.host.is_local()
+    }
+
     pub fn new(descriptor: RepositoryView) -> Self {
         let identity = descriptor.worktree.display().to_string();
         Self {
             directory_only: descriptor.selected_file.is_some(),
             descriptor,
-            host: FileHost::default(),
+            host: FileHost::for_this_window(),
+            device_unconfirmed: Vec::new(),
             original_editor_root: None,
             original_read_attested: false,
             save_recovery_window: None,
@@ -3121,6 +3160,7 @@ impl RepositoryRuntime {
             editor_recovery: None,
             worktree_protection: None,
             standalone: false,
+            git: Arc::new(crate::repository::RepositoryService::system("git")),
             external_editors: Vec::new(),
             generation: 0,
             file_list_generation: 0,
@@ -3310,6 +3350,11 @@ impl RepositoryRuntime {
     /// Hides workbench launch controls in an independent editor window.
     pub fn set_standalone(&mut self, standalone: bool) {
         self.standalone = standalone;
+    }
+
+    /// Reads comparisons with `git` rather than this computer's.
+    pub fn set_git(&mut self, git: Arc<dyn crate::repository::PullRequestGit>) {
+        self.git = git;
     }
 
     pub fn set_external_editors(&mut self, editors: Vec<crate::sidebar::SidebarEditor>) {
@@ -4230,7 +4275,13 @@ impl RepositoryRuntime {
     /// notification performed twice is worse than one performed late.
     pub fn take_lsp_intents(&mut self) -> Vec<LspIntent> {
         self.flush_lsp_change();
-        std::mem::take(&mut self.lsp_intents)
+        let intents = std::mem::take(&mut self.lsp_intents);
+        // A language server runs on this computer, where a device's files
+        // are not.
+        if !self.host.is_local() {
+            return Vec::new();
+        }
+        intents
     }
 
     /// The editor edits behind the `didChange` this drain carries, oldest
@@ -6448,7 +6499,7 @@ impl RepositoryRuntime {
     }
 
     pub fn can_open_external(&self) -> bool {
-        !self.standalone && self.selected.is_some() && !self.is_saving()
+        !self.standalone && self.selected.is_some() && !self.is_saving() && self.host.is_local()
     }
 
     pub fn is_saving(&self) -> bool {
@@ -6844,6 +6895,9 @@ impl RepositoryRuntime {
         if self.has_editor_recovery() {
             return Task::none();
         }
+        if let FileHost::Device(device) = &self.host {
+            return self.request_device_save(card, overwrite, reveal_editor, device.clone());
+        }
         let Some(root) = self
             .original_editor_root
             .clone()
@@ -7005,6 +7059,88 @@ impl RepositoryRuntime {
         })
     }
 
+    /// Saves a device pane's buffer on its device. The device holds the
+    /// save to the file the buffer was read from, as a save here is held to
+    /// this computer's; there is no crash-recovery copy on this computer to
+    /// take custody of, because the bytes never touch its disk.
+    fn request_device_save(
+        &mut self,
+        card: CardId,
+        overwrite: bool,
+        reveal_editor: bool,
+        device: Arc<dyn DeviceFiles>,
+    ) -> Task<RepositoryAction> {
+        if !self.original_read_attested {
+            if let DocumentState::Editable(document) = &mut self.document {
+                document.error = Some("Reopen this file before saving it.".into());
+                document.error_from_document_watch = false;
+            }
+            return Task::none();
+        }
+        let (path, destination, text, disk_hash, revision, history_revision, snapshot_source) =
+            match &self.document {
+                DocumentState::Editable(document)
+                    if (document.dirty || document.durability_warning().is_some())
+                        && document.active_save.is_none() =>
+                {
+                    (
+                        document.path.clone(),
+                        document.source.clone(),
+                        document.content.text(),
+                        document.disk_hash,
+                        document.revision,
+                        document.history.revision(),
+                        document.content.text_snapshot(),
+                    )
+                }
+                _ => return Task::none(),
+            };
+        let identity = self.current_identity(card, path);
+        self.next_save_ticket = self.next_save_ticket.wrapping_add(1).max(1);
+        let ticket = SaveTicket {
+            id: self.next_save_ticket,
+            identity: identity.clone(),
+            revision,
+            history_revision,
+            snapshot_source,
+            snapshot: text.clone(),
+        };
+        if let DocumentState::Editable(document) = &mut self.document {
+            document.active_save = Some(ticket.clone());
+            document.error = None;
+            document.error_from_document_watch = false;
+        }
+        if reveal_editor && self.source_surface != SourceSurface::Diff {
+            self.source_surface = SourceSurface::Editor;
+            self.markdown_mode = MarkdownMode::Edit;
+        }
+        let save = device_host::DeviceSave {
+            worktree: identity.worktree.clone(),
+            destination,
+            text: text.clone(),
+            disk_hash,
+            unconfirmed: self.device_unconfirmed.clone(),
+            overwrite,
+        };
+        cosmic::task::future(async move {
+            let saved =
+                tokio::task::spawn_blocking(move || device_host::save(device.as_ref(), save))
+                    .await
+                    .unwrap_or_else(|error| device_host::DeviceSaved {
+                        result: Err(FileIoError::Io(format!("save worker failed: {error}"))),
+                        unconfirmed: false,
+                    });
+            RepositoryAction::DeviceSaveFinished {
+                identity,
+                ticket: ticket.id,
+                revision,
+                saved_text: text,
+                result: saved.result,
+                unconfirmed: saved.unconfirmed,
+            }
+        })
+    }
+
     /// The shell owns this subscription for every open buffer, including
     /// background tabs. Its identity is the document lifetime, not its path.
     pub fn document_subscription(&self, card: CardId) -> iced::Subscription<RepositoryAction> {
@@ -7137,9 +7273,13 @@ impl RepositoryRuntime {
         {
             return Task::none();
         }
-        let (Some(watch), Some(selected)) = (&self.document_watch, &self.selected) else {
+        let Some(selected) = &self.selected else {
             return Task::none();
         };
+        let watch = self.document_watch.clone();
+        if watch.is_none() && self.host.is_local() {
+            return Task::none();
+        }
         self.document_reload_pending = false;
         self.document_reading = true;
         let identity = self.current_identity(card, selected.path.clone());
@@ -7156,7 +7296,7 @@ impl RepositoryRuntime {
             self.document_tone,
             self.original_editor_root.clone(),
             retained_source,
-            Some(watch.clone()),
+            watch,
             true,
         )
     }
@@ -7371,7 +7511,9 @@ impl RepositoryRuntime {
                     self.document_reload_pending = true;
                     return Task::none();
                 }
-                let background = self.document_watch.is_some()
+                // A device pane has no watch, and reads in the background
+                // only to learn what a conflicting save found.
+                let background = (self.document_watch.is_some() || !self.host.is_local())
                     && !matches!(self.document, DocumentState::Loading { .. });
                 // A save's events are reconciled against its final disk hash.
                 if background && (self.is_saving() || self.has_editor_recovery()) {
@@ -7381,8 +7523,9 @@ impl RepositoryRuntime {
                 let result = match result {
                     Ok(read) if read.worktree() == identity.worktree => {
                         let (origin, result) = read.into_parts();
-                        let crate::editor::ReadOrigin::Local(root) = origin;
-                        if !self.set_original_editor_root(root) {
+                        if let crate::editor::ReadOrigin::Local(root) = origin
+                            && !self.set_original_editor_root(root)
+                        {
                             Err(FileIoError::Io(
                                 "The file read belongs to another physical root; reopen the pane"
                                     .into(),
@@ -7619,7 +7762,7 @@ impl RepositoryRuntime {
                     },
                     Ok(LoadedFile {
                         source,
-                        content: FileContent::Pdf { pages, page },
+                        content: FileContent::Pdf { pages, page, copy },
                     }) => DocumentState::Pdf {
                         handle: iced::widget::image::Handle::from_rgba(
                             page.width,
@@ -7637,9 +7780,10 @@ impl RepositoryRuntime {
                         // theme as it is now: the two differ when the reader
                         // changed their shell while the document rendered.
                         tone: self.document_tone,
-                        // The same absolute path the load resolved, because
-                        // every later page is read from the file again.
-                        path: identity.worktree.join(&source),
+                        // The same absolute path the load resolved, or the
+                        // copy of a device's document, because every later
+                        // page is read from the file again.
+                        path: copy.unwrap_or_else(|| identity.worktree.join(&source)),
                         source,
                         pages,
                         rendering: None,
@@ -8045,6 +8189,31 @@ impl RepositoryRuntime {
                 }
                 task
             }
+            RepositoryAction::DeviceSaveFinished {
+                identity,
+                ticket,
+                revision,
+                saved_text,
+                result,
+                unconfirmed,
+            } => {
+                if unconfirmed {
+                    let hash = blake3::hash(saved_text.as_bytes());
+                    if !self.device_unconfirmed.contains(&hash) {
+                        self.device_unconfirmed.push(hash);
+                    }
+                } else if result.is_ok() {
+                    // The device said what the file holds now.
+                    self.device_unconfirmed.clear();
+                }
+                self.update_inner(RepositoryAction::SaveFinished {
+                    identity,
+                    ticket,
+                    revision,
+                    saved_text,
+                    result,
+                })
+            }
             RepositoryAction::SaveFinished {
                 identity,
                 ticket,
@@ -8121,10 +8290,18 @@ impl RepositoryRuntime {
                         }
                         Ok(SaveOutcome::Conflict { .. }) => {
                             document.conflict = true;
-                            document.error = Some(SAVE_CONFLICT.into());
+                            document.error = Some(
+                                if self.host.is_local() {
+                                    SAVE_CONFLICT
+                                } else {
+                                    DEVICE_SAVE_CONFLICT
+                                }
+                                .into(),
+                            );
                             // Read the newer file, so the reader can compare
                             // it or keep their edits over it.
-                            self.document_reload_pending = self.document_watch.is_some();
+                            self.document_reload_pending =
+                                self.document_watch.is_some() || !self.host.is_local();
                         }
                         Err(error) => {
                             let error = error.to_string();
@@ -9183,6 +9360,7 @@ impl RepositoryRuntime {
         );
         diff_task(
             self.host.clone(),
+            self.git.clone(),
             identity,
             basis,
             request,
@@ -9338,8 +9516,10 @@ impl RepositoryRuntime {
         self.markdown_mode = MarkdownMode::Edit;
         self.document_tone = pdf_tone(&cosmic::theme::active());
         let identity = self.next_identity(card, path);
-        let watch = DocumentWatch::new();
-        self.document_watch = Some(watch.clone());
+        // A watch is on this computer's files; a device's are not here.
+        let watch = self.host.is_local().then(DocumentWatch::new);
+        self.document_watch = watch.clone();
+        self.device_unconfirmed.clear();
         self.document_reading = true;
         self.document_reload_pending = false;
         file_task(
@@ -9348,7 +9528,7 @@ impl RepositoryRuntime {
             self.document_tone,
             self.original_editor_root.clone(),
             retained_source,
-            Some(watch),
+            watch,
             false,
         )
     }
@@ -10156,6 +10336,7 @@ fn pdf_page_task(
 #[allow(clippy::too_many_arguments)]
 fn diff_task(
     host: FileHost,
+    git: Arc<dyn crate::repository::PullRequestGit>,
     identity: AsyncIdentity,
     basis: DiffBasis,
     request: u64,
@@ -10170,6 +10351,7 @@ fn diff_task(
     cosmic::task::future(async move {
         let content = tokio::task::spawn_blocking(move || {
             host.diff(
+                git.as_ref(),
                 &worktree,
                 &pathspec,
                 &requested,
@@ -10547,7 +10729,7 @@ fn read_repository_files(
     previous: Option<FileInventoryDigest>,
     cancellation: &CancellationToken,
 ) -> Result<FileListRead, String> {
-    match RepositoryService::system("git")
+    RepositoryService::system("git")
         .file_inventory(worktree, previous, cancellation)
         .map_err(|error| {
             let detail = match error {
@@ -10564,12 +10746,18 @@ fn read_repository_files(
                 error => error.to_string(),
             };
             format!("Git failed while listing repository files: {detail}")
-        })? {
-        FileInventoryRead::Unchanged => Ok(FileListRead::Unchanged),
-        FileInventoryRead::Changed(inventory) => Ok(FileListRead::Listed(
+        })
+        .map(file_list_read)
+}
+
+/// The pane's file list from a checkout's file inventory.
+fn file_list_read(read: FileInventoryRead) -> FileListRead {
+    match read {
+        FileInventoryRead::Unchanged => FileListRead::Unchanged,
+        FileInventoryRead::Changed(inventory) => FileListRead::Listed(
             Some((inventory.digest, head_oid(&inventory.status.head))),
             repository_files(&inventory.files, &inventory.status),
-        )),
+        ),
     }
 }
 
@@ -12126,7 +12314,9 @@ fn editable_document_view<'a>(
         // reader who enlarged their editor gets the same from the rendering.
         let settings =
             crate::design::markdown_settings(&cosmic::theme::active(), runtime.editor_font_size);
-        widget::scrollable(
+        // One selection across the whole rendered document, its margins
+        // included, so a drag can start beside the text.
+        widget::scrollable(crate::text_selection::scope(
             widget::container(if preview::standalone(&document.path) {
                 preview::diagram_view(
                     document
@@ -12169,8 +12359,9 @@ fn editable_document_view<'a>(
                 .into()
             })
             .padding(space::XL)
+            .width(Length::Fill)
             .max_width(900),
-        )
+        ))
         .id(runtime.preview_scroll_id.clone())
         .on_scroll(move |viewport| RepositoryAction::PreviewViewport {
             card,
@@ -12223,7 +12414,9 @@ fn editable_document_view<'a>(
                 .hover_diagnostic
                 .as_ref()
                 .map(|diagnostic| {
-                    widget::button::text("Copy full diagnostic")
+                    // Under the message, as in the inspector's diagnostics.
+                    icon_button(Icon::Copy, "Copy full diagnostic")
+                        .compact()
                         .on_press(RepositoryAction::CopyDiagnostic {
                             card,
                             diagnostic: diagnostic.clone(),
@@ -12257,11 +12450,11 @@ fn editable_document_view<'a>(
                 };
             Some(
                 widget::container(
-                    widget::scrollable(
+                    widget::scrollable(crate::text_selection::scope(
                         widget::column::with_children(rows)
                             .push_maybe(copy)
                             .spacing(space::M),
-                    )
+                    ))
                     .height(Length::Shrink),
                 )
                 .max_height(240)

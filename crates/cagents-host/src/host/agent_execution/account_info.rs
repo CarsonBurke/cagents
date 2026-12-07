@@ -366,14 +366,27 @@ impl Accounts {
         handle: &crate::chat::runtime::Handle,
     ) -> Option<SessionAccount> {
         let account = select_running(&self.all, provider, handle)?;
-        let usage = account
-            .cache_key()
-            .and_then(|key| self.cached.get(&key))
-            .map(|entry| &entry.snapshot);
+        let entry = account.cache_key().and_then(|key| self.cached.get(&key));
+        let usage = entry.map(|entry| &entry.snapshot);
         let remaining = usage.map_or_else(Vec::new, |usage| RemainingWindow::of(usage, self.now));
+        // Named as `cagents account list` names it: its label, or else the
+        // email it was added with, or else the one its CLI last reported.
+        let named = |name: &String| !name.trim().is_empty();
+        let label = self
+            .registry
+            .label(&account)
+            .map(str::to_owned)
+            .filter(named)
+            .or_else(|| {
+                account
+                    .registry_key()
+                    .and_then(|key| self.registry.find(key)?.email.clone())
+                    .filter(named)
+            })
+            .or_else(|| entry?.identity.as_ref()?.email.clone().filter(named));
         Some(SessionAccount {
             id: account.id(),
-            label: self.registry.label(&account).map(str::to_owned),
+            label,
             status: usage.map(|usage| usage.status),
             stale: RemainingWindow::stale(
                 usage.and_then(|usage| self.now.checked_sub(usage.observed_at)),

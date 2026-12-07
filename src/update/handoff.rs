@@ -167,29 +167,38 @@ fn stop_empty_contender(
     paths: &crate::daemon::RuntimePaths,
     holder: i32,
 ) -> Result<(), UpdateError> {
-    stop_contender_with(paths, holder, || {
-        crate::daemon::running_executable_at(paths)
-    })
+    stop_contender_with(
+        paths,
+        holder,
+        Path::new("/proc"),
+        || crate::daemon::running_executable_at(paths),
+        empty_inventory,
+    )
 }
 
 fn stop_contender_with(
     paths: &crate::daemon::RuntimePaths,
     holder: i32,
+    proc_root: &Path,
     mut executable: impl FnMut() -> Result<Option<PathBuf>, crate::daemon::PlatformError>,
+    mut inventory: impl FnMut(&Path, Duration) -> Result<bool, UpdateError>,
 ) -> Result<(), UpdateError> {
+    // Discovery is advisory. Once the contender is known, check its own
+    // descriptor so a missed /proc/locks row cannot report a departure.
+    let still_owns = || crate::daemon::lease_handoff::holder_still_owns(paths, holder, proc_root);
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        if crate::daemon::lease_handoff::holder_pid(paths)? != Some(holder) {
+        if !still_owns()? {
             return Ok(());
         }
         // A just-started daemon owns the lock before either its metadata or
         // socket is ready. Allow that startup to settle before inspecting it.
         if let Ok(Some(binary)) = executable() {
             let cli = binary.with_file_name(crate::companion::Product::Cli.file_name());
-            match empty_inventory(&cli, deadline.saturating_duration_since(Instant::now())) {
+            match inventory(&cli, deadline.saturating_duration_since(Instant::now())) {
                 Ok(false) => return Err(invalid(SERVICE_BUSY)),
                 Ok(true) => {
-                    if crate::daemon::lease_handoff::holder_pid(paths)? != Some(holder) {
+                    if !still_owns()? {
                         return Ok(());
                     }
                     if stop_empty_service(&cli, deadline.saturating_duration_since(Instant::now()))
@@ -473,14 +482,27 @@ while Path(sys.argv[3] + '.linger').exists(): time.sleep(.005)
             // Acquire before starting the waiter, making the older-client win
             // deterministic rather than relying on scheduler wakeup ordering.
             let (mut rival, _) = service(root.path(), &paths);
+            let holder = rival.0.id();
+            // Discovery still uses the real lock index. Once the updater knows
+            // the holder, omit the index row and expose only its real descriptors.
+            let proc_root = root.path().join("proc");
+            fs::create_dir(&proc_root).unwrap();
+            fs::write(proc_root.join("locks"), b"").unwrap();
+            std::os::unix::fs::symlink(
+                Path::new("/proc").join(holder.to_string()),
+                proc_root.join(holder.to_string()),
+            )
+            .unwrap();
+            let metadata = fs::symlink_metadata(&paths.lock).unwrap();
+            assert_eq!(
+                crate::flock::holder_pid(&proc_root, &metadata).unwrap(),
+                None
+            );
             let cli = root.path().join("cagents");
             fs::write(&cli, format!(r#"#!/usr/bin/python3
 import json, pathlib, sys
 if sys.argv[1:] == ['--json','daemon','preflight']:
-    counter=pathlib.Path({release}+'.attempts')
-    attempt=int(counter.read_text())+1 if counter.exists() else 1
-    counter.write_text(str(attempt))
-    if attempt < 3: sys.exit(7)  # Metadata exists; listener not ready yet.
+    pathlib.Path({release}+'.preflight').touch()
     print(json.dumps({{'ok':True,'command':'daemon.preflight','data':{{'capability':{{'live_terminals':int({busy})}}}}}}))
     sys.exit(0)
 assert sys.argv[1:] == ['--json','daemon','stop','--require-empty']
@@ -489,6 +511,8 @@ pathlib.Path({release}).write_text('empty checked; stop')
 print(json.dumps({{'ok':True,'command':'daemon.stop','data':{{'outcome':'accepted','live_terminals_before':0,'termination_requested':True}}}}))
 "#, busy = if busy { "True" } else { "False" }, release = serde_json::to_string(&root.path().join("release")).unwrap())).unwrap();
             fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+            let mut resolve_attempts = 0;
+            let mut inventory_attempts = 0;
             let result = wait_with_observers(
                 paths.clone(),
                 source,
@@ -497,31 +521,55 @@ print(json.dumps({{'ok':True,'command':'daemon.stop','data':{{'outcome':'accepte
                 |_| false,
                 |_, holder| {
                     assert_eq!(holder, rival.0.id() as i32);
-                    let mut resolve_attempts = 0;
-                    stop_contender_with(&paths, holder, || {
-                        resolve_attempts += 1;
-                        if resolve_attempts < 3 {
-                            return Ok(None); // Lock acquired; metadata not published yet.
-                        }
-                        Ok(Some(cli.with_file_name("cagentsd")))
-                    })
+                    stop_contender_with(
+                        &paths,
+                        holder,
+                        &proc_root,
+                        || {
+                            resolve_attempts += 1;
+                            if resolve_attempts < 3 {
+                                return Ok(None); // Lock acquired; metadata not published yet.
+                            }
+                            Ok(Some(cli.with_file_name("cagentsd")))
+                        },
+                        |cli, timeout| {
+                            inventory_attempts += 1;
+                            // Model two failed replies without scheduling two
+                            // extra processes inside the production deadline.
+                            if inventory_attempts < 3 {
+                                return Err(invalid("the fixture listener is still starting"));
+                            }
+                            empty_inventory(cli, timeout)
+                        },
+                    )
                 },
                 Duration::from_secs(5),
             );
-            assert_eq!(
-                fs::read_to_string(root.path().join("release.attempts")).unwrap(),
-                "3"
-            );
             if busy {
-                assert_eq!(result.err().unwrap().to_string(), SERVICE_BUSY);
+                assert_eq!(
+                    result.err().expect("the live rival was kept").to_string(),
+                    SERVICE_BUSY
+                );
                 assert!(rival.0.try_wait().unwrap().is_none());
                 assert!(!root.path().join("release").exists());
             } else {
-                let lease = result.unwrap();
+                let lease = result.expect("the handoff continued after the empty rival stopped");
                 assert!(rival.0.wait().unwrap().success());
                 assert!(crate::daemon::HostLease::is_held(&paths).unwrap());
+                assert!(
+                    !crate::daemon::lease_handoff::holder_still_owns(
+                        &paths,
+                        holder as i32,
+                        &proc_root,
+                    )
+                    .unwrap(),
+                    "the old PID cannot authorize a stop after the lease has moved"
+                );
                 drop(lease);
             }
+            assert_eq!(resolve_attempts, 5);
+            assert_eq!(inventory_attempts, 3);
+            assert!(root.path().join("release.preflight").is_file());
         }
     }
 

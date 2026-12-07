@@ -170,7 +170,11 @@ impl<'t> Formatter<'t> {
     fn set<T>(&self, option: ffi::FormatterOption::Type, value: &T) {
         // SAFETY: each option is passed the type its documentation names.
         infallible(unsafe {
-            ffi::ghostty_formatter_set(self.inner.as_ptr(), option, std::ptr::from_ref(value).cast())
+            ffi::ghostty_formatter_set(
+                self.inner.as_ptr(),
+                option,
+                std::ptr::from_ref(value).cast(),
+            )
         });
     }
 
@@ -210,7 +214,8 @@ impl<'t> Formatter<'t> {
                 return false;
             }
             if len > 0 {
-                sink.out.extend_from_slice(unsafe { std::slice::from_raw_parts(data, len) });
+                sink.out
+                    .extend_from_slice(unsafe { std::slice::from_raw_parts(data, len) });
             }
             true
         }
@@ -241,7 +246,12 @@ impl<'t> Formatter<'t> {
         let mut len = 0;
         // SAFETY: `buf` is writable for its length.
         let result = unsafe {
-            ffi::ghostty_formatter_format_buf(self.inner.as_ptr(), buf.as_mut_ptr(), buf.len(), &raw mut len)
+            ffi::ghostty_formatter_format_buf(
+                self.inner.as_ptr(),
+                buf.as_mut_ptr(),
+                buf.len(),
+                &raw mut len,
+            )
         };
         from_result_with_len(result, len)
     }
@@ -251,7 +261,12 @@ impl<'t> Formatter<'t> {
         let mut len = 0;
         // SAFETY: a null buffer asks for the length alone.
         let result = unsafe {
-            ffi::ghostty_formatter_format_buf(self.inner.as_ptr(), std::ptr::null_mut(), 0, &raw mut len)
+            ffi::ghostty_formatter_format_buf(
+                self.inner.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                &raw mut len,
+            )
         };
         // Output that needs room reports it as being out of space; empty
         // output succeeds.
@@ -269,7 +284,6 @@ impl Drop for Formatter<'_> {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -284,15 +298,18 @@ mod tests {
         })
         .unwrap();
         terminal.vt_write(b"\x1b[31mcolored\r\ntext");
-        let mut formatter = Formatter::new(
-            &terminal,
-            FormatterOptions::new().with_format(Format::Vt),
-        )
-        .unwrap();
+        let mut formatter =
+            Formatter::new(&terminal, FormatterOptions::new().with_format(Format::Vt)).unwrap();
         let expected = formatter.format_vec().unwrap();
 
         assert_eq!(formatter.format_vec_up_to(0).unwrap(), None);
-        assert_eq!(formatter.format_vec_up_to(expected.len() - 1).unwrap(), None);
-        assert_eq!(formatter.format_vec_up_to(expected.len()).unwrap(), Some(expected));
+        assert_eq!(
+            formatter.format_vec_up_to(expected.len() - 1).unwrap(),
+            None
+        );
+        assert_eq!(
+            formatter.format_vec_up_to(expected.len()).unwrap(),
+            Some(expected)
+        );
     }
 }

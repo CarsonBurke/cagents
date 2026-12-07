@@ -5,9 +5,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import selectors
 import shutil
-import signal
 import subprocess
 import tempfile
 import time
@@ -21,78 +19,12 @@ _provider_spec.loader.exec_module(chat_composer_provider)
 SCRIPT = chat_composer_provider.SCRIPT
 HANG_GUARD = chat_composer_provider.HANG_GUARD
 prompt = chat_composer_provider.prompt
-
-
-def control(subtype, request_id=None, **fields):
-    return {"type": "control_request", "request_id": request_id or subtype,
-            "request": {"subtype": subtype, **fields}}
+control = chat_composer_provider.control
+Peer = chat_composer_provider.Peer
 
 
 def delta(frame):
     return frame.get("event", {}).get("type") == "content_block_delta"
-
-
-class Peer:
-    def __init__(self, project, config):
-        self.process = subprocess.Popen(
-            [str(SCRIPT)], cwd=project, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, start_new_session=True, env={"HOME": str(config.parent),
-                                       "CLAUDE_CONFIG_DIR": str(config),
-                                       "PATH": "/usr/local/bin:/usr/bin:/bin"})
-        self.selector = selectors.DefaultSelector()
-        self.selector.register(self.process.stdout, selectors.EVENT_READ)
-        self.buffer = b""
-        self.frames = []
-        self.closed = False
-
-    def close(self):
-        if self.closed:
-            return
-        self.closed = True
-        # This peer created its own process group. Settle a sleeper as well as
-        # the shell if a replay regression fails before graceful interruption.
-        try:
-            os.killpg(self.process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        self.process.wait(timeout=HANG_GUARD)
-        self.selector.close()
-        for pipe in (self.process.stdin, self.process.stdout, self.process.stderr):
-            pipe.close()
-
-    def send(self, frame):
-        self.write((json.dumps(frame) + "\n").encode())
-
-    def write(self, data):
-        self.process.stdin.write(data)
-        self.process.stdin.flush()
-
-    def until(self, predicate, timeout=HANG_GUARD):
-        deadline = time.monotonic() + timeout
-        while True:
-            while b"\n" in self.buffer:
-                line, self.buffer = self.buffer.split(b"\n", 1)
-                frame = json.loads(line)
-                self.frames.append(frame)
-                if predicate(frame):
-                    return frame
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or not self.selector.select(remaining):
-                raise AssertionError("Provider did not emit the expected frame before the deadline")
-            data = os.read(self.process.stdout.fileno(), 65536)
-            if not data:
-                raise AssertionError("Provider closed stdout: " + self.process.stderr.read().decode())
-            self.buffer += data
-
-    def response(self, request_id):
-        return self.until(lambda f: f.get("response", {}).get("request_id") == request_id)
-
-    def interrupt(self):
-        self.send(control("interrupt"))
-        self.response("interrupt")
-        self.until(lambda f: f.get("type") == "result")
-        self.send(control("initialize", "barrier"))
-        self.response("barrier")
 
 
 class Streaming(unittest.TestCase):

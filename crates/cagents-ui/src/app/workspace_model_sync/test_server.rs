@@ -2,8 +2,11 @@
 
 use super::*;
 use crate::terminal::ipc::{
-    ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode,
-    ServerEnvelope, ServerMessage, ServerResponse, read_frame, write_frame,
+    ClientEnvelope, ClientRequest, FrameCodec, MAX_FRAME_BYTES, PROTOCOL_VERSION, ProtocolError,
+    ProtocolErrorCode, ServerEnvelope, ServerMessage, ServerResponse,
+    capabilities::{Capabilities, Capability},
+    named::{Frame, NamedEnvelope, ReopenObservedProject, ReopenObservedProjectReply},
+    read_frame, write_frame,
 };
 use crate::workspace_model::metadata::{Query, Reply};
 use crate::workspace_model::views::{Change, Scope, View};
@@ -31,6 +34,23 @@ pub(super) fn publisher_connection(
     + Send
     + 'static,
 ) -> (ControlClient, std::thread::JoinHandle<()>) {
+    publisher_connection_with(Capabilities::default(), serve)
+}
+
+pub(super) fn named_project_publisher(
+    serve: impl FnOnce(&mut std::os::unix::net::UnixStream, &crate::model::HostSessionProof)
+    + Send
+    + 'static,
+) -> (ControlClient, std::thread::JoinHandle<()>) {
+    publisher_connection_with(Capabilities::only(Capability::ReopenObservedProject), serve)
+}
+
+fn publisher_connection_with(
+    capabilities: Capabilities,
+    serve: impl FnOnce(&mut std::os::unix::net::UnixStream, &crate::model::HostSessionProof)
+    + Send
+    + 'static,
+) -> (ControlClient, std::thread::JoinHandle<()>) {
     let (stream, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
     peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     peer.set_write_timeout(Some(Duration::from_secs(5)))
@@ -42,20 +62,42 @@ pub(super) fn publisher_connection(
             host_incarnation: "owner".into(),
         };
         let hello: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
-        publisher_reply(
-            &mut peer,
-            &proof,
-            hello.request_id,
-            ServerMessage::Response {
+        let welcome = ServerEnvelope {
+            version: PROTOCOL_VERSION,
+            request_id: Some(hello.request_id),
+            proof: proof.clone(),
+            message: ServerMessage::Response {
                 response: ServerResponse::Connected {
                     proof: proof.clone(),
                     resumed: vec![],
                 },
             },
-        );
+        };
+        if capabilities == Capabilities::default() {
+            write_frame(&mut peer, &welcome).unwrap();
+        } else {
+            write_frame(&mut peer, &capabilities.with_frame(welcome)).unwrap();
+        }
         serve(&mut peer, &proof);
     });
     (ControlClient::from_stream(stream).unwrap(), server)
+}
+
+pub(super) fn read_observed_project_reopen(
+    peer: &mut std::os::unix::net::UnixStream,
+    proof: &crate::model::HostSessionProof,
+) -> (u64, ReopenObservedProject) {
+    let Frame::Named(frame) = FrameCodec::new(MAX_FRAME_BYTES)
+        .read_decoding(peer, Frame::<ClientEnvelope>::decode)
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("the project reopen must use negotiated framing");
+    };
+    assert_eq!(frame.version, PROTOCOL_VERSION);
+    assert_eq!(&frame.proof, proof);
+    assert_eq!(frame.capability(), Some(Capability::ReopenObservedProject));
+    (frame.request_id, frame.decode_payload().unwrap())
 }
 
 fn observe_fixture(
@@ -249,32 +291,103 @@ fn reply_to_view_read(
     );
 }
 
+/// The publisher's receipt for a test that supplies any independent reads itself.
 pub(in crate::app) fn published(
     request: ModelRequest,
     receipt: EditReceipt,
     after_views: Vec<View>,
 ) -> ModelUpdate {
+    let mut events = publish_updates(request, receipt, after_views);
+    let receipt = events.pop().expect("the publisher reports its receipt");
+    assert!(events.is_empty() || matches!(events.as_slice(), [ModelUpdate::Read(_)]));
+    receipt
+}
+
+pub(in crate::app) fn publish_updates(
+    request: ModelRequest,
+    receipt: EditReceipt,
+    after_views: Vec<View>,
+) -> Vec<ModelUpdate> {
+    let model = WorkspaceModel {
+        identity: receipt.identity,
+        sequence: receipt.sequence,
+        views: after_views.clone(),
+        ..WorkspaceModel::default()
+    };
+    published_events(request, receipt, after_views, model)
+}
+
+/// Every message from the publisher, including an ownership read before a receipt.
+pub(in crate::app) fn published_events(
+    request: ModelRequest,
+    receipt: EditReceipt,
+    after_views: Vec<View>,
+    model: WorkspaceModel,
+) -> Vec<ModelUpdate> {
     let identity = receipt.identity;
-    let expected_edit = request.edit.clone();
-    let (mut client, server) = publisher_connection(move |peer, proof| {
-        let request: ClientEnvelope = read_frame(peer).unwrap().unwrap();
-        assert_eq!(
-            request.request,
-            ClientRequest::ApplyWorkspaceEdit {
-                edit: expected_edit
-            }
-        );
-        let sequence = receipt.sequence;
-        publisher_reply(
-            peer,
-            proof,
-            request.request_id,
-            ServerMessage::Response {
-                response: ServerResponse::WorkspaceEdit(receipt),
+    let guarded = match (request.edit.clone(), request.reopen.as_deref()) {
+        (
+            ModelEdit::ReopenProject {
+                repository,
+                name,
+                kind,
             },
-        );
+            Some(reopen),
+        ) => Some(ReopenObservedProject {
+            repository,
+            name,
+            kind,
+            observed: reopen.observed_close,
+        }),
+        _ => None,
+    };
+    let ordinary = ClientRequest::ApplyWorkspaceEdit {
+        edit: request.edit.clone(),
+    };
+    let capabilities = guarded.as_ref().map_or(Capabilities::default(), |_| {
+        Capabilities::only(Capability::ReopenObservedProject)
+    });
+    let (mut client, server) = publisher_connection_with(capabilities, move |peer, proof| {
+        let sequence = receipt.sequence;
+        if let Some(expected) = guarded {
+            let (id, request) = read_observed_project_reopen(peer, proof);
+            assert_eq!(request, expected);
+            let reply = ReopenObservedProjectReply::from_receipt(receipt)
+                .expect("the guarded reopen fixture names the canonical project");
+            let response = NamedEnvelope::new(
+                PROTOCOL_VERSION,
+                id,
+                proof.clone(),
+                Capability::ReopenObservedProject,
+                reply,
+            )
+            .unwrap();
+            write_frame(peer, &response.wire()).unwrap();
+        } else {
+            let request: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+            assert_eq!(request.request, ordinary);
+            publisher_reply(
+                peer,
+                proof,
+                request.request_id,
+                ServerMessage::Response {
+                    response: ServerResponse::WorkspaceEdit(receipt),
+                },
+            );
+        }
         for view in after_views {
             reply_to_view_read(peer, proof, view, sequence);
+        }
+        if let Some(read) = read_frame::<ClientEnvelope>(peer).unwrap() {
+            assert_eq!(read.request, ClientRequest::ReadWorkspaceModel);
+            publisher_reply(
+                peer,
+                proof,
+                read.request_id,
+                ServerMessage::Response {
+                    response: ServerResponse::WorkspaceModel { model },
+                },
+            );
         }
     });
     let (updates, received) = async_channel::unbounded();
@@ -282,21 +395,10 @@ pub(in crate::app) fn published(
         identity,
         ..Default::default()
     });
-    send_with_mirror(
-        &mut client,
-        request.edit,
-        request.seed_attempt,
-        request.reopen,
-        &updates,
-        &mut mirror,
-        None,
-    )
-    .unwrap();
+    send_with_mirror(&mut client, &request, &updates, &mut mirror).unwrap();
     drop(client);
     server.join().unwrap();
-    let update = received.try_recv().unwrap();
-    assert!(received.try_recv().is_err());
-    update
+    std::iter::from_fn(|| received.try_recv().ok()).collect()
 }
 
 /// Sends a stale revision to the publisher. A moved source refuses the edit,
@@ -424,7 +526,7 @@ pub(in crate::app) fn publish_view_conflict(
         identity,
         ..Default::default()
     });
-    send_with_mirror(&mut client, edit, None, None, &updates, &mut mirror, None).unwrap();
+    send_with_mirror(&mut client, &edit.into(), &updates, &mut mirror).unwrap();
     drop(client);
     server.join().unwrap();
     let update = received.try_recv().unwrap();

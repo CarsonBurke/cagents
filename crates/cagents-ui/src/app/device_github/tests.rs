@@ -193,11 +193,7 @@ fn an_older_device_says_to_update_it() {
     device.load(2);
     assert!(!device.reading(), "not asked again");
 
-    drop(
-        device
-            .app
-            .open_device_github(device.project_id, Page::Repository),
-    );
+    drop(device.app.open_device_github(device.project_id));
     let shown = device
         .app
         .status
@@ -230,11 +226,7 @@ fn a_device_read_failure_is_shown_as_github_unavailable() {
         }
         .label()
     );
-    drop(
-        device
-            .app
-            .open_device_github(device.project_id, Page::PullRequests),
-    );
+    drop(device.app.open_device_github(device.project_id));
     let shown = device
         .app
         .status
@@ -529,35 +521,30 @@ async fn a_device_checkout_with_a_pull_request_opens_it() {
     assert!(device.app.pull_request_dialog.is_none());
 }
 
-/// A device project's repository and its pull requests open on GitHub at
-/// the repository the device's gh read; before it has been read, the window
-/// says so rather than guessing.
+/// A device project's repository opens on GitHub at the repository the
+/// device's gh read; before it has been read, the window says so rather
+/// than guessing. Its pull requests are reviewed in the window instead.
 #[tokio::test]
 async fn a_device_project_opens_its_repository_on_github() {
     let mut device = Device::new();
     let opened = device.record_links();
-    let open = |device: &mut Device, page| {
+    let open = |device: &mut Device| {
         device
             .app
             .route_device_sidebar_action(device_ui::SidebarRoute::GitHub {
                 project_id: device.project_id,
-                page,
             })
     };
 
-    run(open(&mut device, Page::Repository)).await;
+    run(open(&mut device)).await;
     assert!(opened.lock().unwrap().is_empty());
     assert!(device.said(&["hasn't been read"]));
 
     device.read(ready(Vec::new()));
-    run(open(&mut device, Page::Repository)).await;
-    run(open(&mut device, Page::PullRequests)).await;
+    run(open(&mut device)).await;
     assert_eq!(
         *opened.lock().unwrap(),
-        vec![
-            Url::parse("https://github.com/o/r").unwrap(),
-            Url::parse("https://github.com/o/r/pulls").unwrap(),
-        ]
+        vec![Url::parse("https://github.com/o/r").unwrap()]
     );
 }
 

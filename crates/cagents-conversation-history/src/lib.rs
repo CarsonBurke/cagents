@@ -44,12 +44,12 @@ pub fn store_path() -> Option<PathBuf> {
 /// ([`wire::Request::OpeningName`]).
 pub fn opening_name(launch: &chat::Launch) -> Option<String> {
     let path = crate::agent::native_history_path(launch)?;
-    first_prompt(
+    scan::first_prompt_with_images(
         launch.provider,
         &path,
         HEAD_BYTES,
         &AtomicBool::new(false),
-        crate::workspace_model::channel_title_from_prompt,
+        crate::workspace_model::channel_title_from_prompt_with_images,
     )
 }
 

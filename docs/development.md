@@ -2585,12 +2585,12 @@ version](daemon.md#native-provider-continuity)); `check:host` enables it so
 the target keeps compiling.
 
 The browserless UI lane runs `repository_scale_contract` on Linux. It stages,
-unstages and discards 40,000 paths through the local Git implementation shared
-with the host lane. When changing repository mutations or pathspec handling,
-run the contract directly.
+unstages and discards a literal pathspec payload above 2 MiB through the local
+Git implementation shared with the host lane. When changing repository
+mutations or pathspec handling, run the contract directly.
 
 ```sh
-scripts/cargo-gate test --locked --no-default-features -p cagents --features ui --test shared_contracts repository_scale_contract::
+mise run test:ui -- --test shared_contracts repository_scale_contract::
 ```
 
 Run `mise run fmt:check` (`scripts/check-format`) after Rust edits, or

@@ -367,14 +367,19 @@ pub fn secondary_text(theme: &Theme) -> text::Style {
     ink(muted_icon_color(theme))
 }
 
-/// An agent's notes between its steps: a clear step behind the answer drawn
-/// at full strength, so the answer is what a reader finds, yet still body
-/// text: it keeps ordinary text contrast (4.5:1), with a margin, both on
-/// the pane and for inline code on its chip, which takes the note's ink. The
-/// faint step falls under that on the light theme's chip, and the muted step
-/// reads almost as strong as the answer.
-pub fn narration_color(theme: &Theme) -> Color {
+/// The ink of a transcript's timeline: the rows that say what an agent did
+/// and thought, their times and the counts that sum them up, a clear step
+/// behind the words the agent says to the reader, which keep full strength
+/// so that they, not the activity around them, are what a reader finds. The
+/// rows are still read, so they keep ordinary text contrast (4.5:1), with a
+/// margin, on the pane and for inline code on its chip; and they share the
+/// ink of the muted glyphs that lead them, so a row reads as one piece.
+pub fn timeline_color(theme: &Theme) -> Color {
     mix(base(theme), theme.current_container().on.into(), 0.72)
+}
+
+pub fn timeline_text(theme: &Theme) -> text::Style {
+    ink(timeline_color(theme))
 }
 
 /// Text that reports a failure the reader is expected to act on.
@@ -542,11 +547,11 @@ pub fn budget_tone(used: f32) -> fn(&Theme) -> Color {
 mod tests {
     use super::*;
 
-    /// Narration recedes behind the answer on the surface both are drawn
-    /// on, and stays body text, at the 4.5:1 of ordinary text, inline code
-    /// on its chip included.
+    /// The timeline recedes behind what the agent says on the surface both
+    /// are drawn on, and stays body text, at the 4.5:1 of ordinary text,
+    /// inline code on its chip included, in its glyphs' ink.
     #[test]
-    fn narration_recedes_but_stays_readable() {
+    fn the_timeline_recedes_but_stays_readable() {
         let luminance = |color: Color| {
             let channel = |c: f32| {
                 if c <= 0.039_28 {
@@ -564,13 +569,15 @@ mod tests {
         for theme in [Theme::dark(), Theme::light()] {
             let surface = base(&theme);
             let answer = contrast(theme.current_container().on.into(), surface);
-            let narration = contrast(narration_color(&theme), surface);
-            assert!(narration >= 4.5, "{narration}");
-            // Inline code in a note keeps the note's ink, on its chip.
-            let on_chip = contrast(narration_color(&theme), code_chip(&theme));
+            let timeline = contrast(timeline_color(&theme), surface);
+            assert!(timeline >= 4.5, "{timeline}");
+            // Inline code in a thought keeps the thought's ink, on its chip.
+            let on_chip = contrast(timeline_color(&theme), code_chip(&theme));
             assert!(on_chip >= 4.5, "{on_chip} on the code chip");
             // A step a reader sees at a glance, not a shade.
-            assert!(narration < answer * 0.6, "{narration} against {answer}");
+            assert!(timeline < answer * 0.6, "{timeline} against {answer}");
+            // A row's glyph and its words are one ink.
+            assert_eq!(timeline_color(&theme), muted_icon_color(&theme));
         }
     }
 

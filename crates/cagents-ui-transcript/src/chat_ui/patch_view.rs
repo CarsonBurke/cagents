@@ -1014,7 +1014,7 @@ impl PatchModel {
         if capped {
             parts.push(
                 widget::row::with_children(vec![
-                    widget::button::link(more_label(lines, rows.lines, state.more))
+                    crate::ui_controls::button::quiet(more_label(lines, rows.lines, state.more))
                         .on_press(on_event(Event::ShowMore))
                         .into(),
                     widget::Space::new().width(Length::Fill).into(),

@@ -22,7 +22,7 @@ pub use image::pin_own_image;
 #[cfg(target_os = "macos")]
 pub(crate) use image::{mapped_executable_identity, mapped_region_identity};
 
-use crate::descriptor::set_nonblocking;
+use crate::descriptor::{OutputHangup, set_nonblocking};
 #[cfg(all(target_os = "macos", feature = "host"))]
 pub use identity::group_members;
 use identity::{child_exit_status, child_identity};
@@ -35,7 +35,7 @@ use std::{
     ffi::OsString,
     fmt,
     io::{self, Read, Write},
-    os::fd::{AsFd, AsRawFd, OwnedFd},
+    os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
     sync::{
@@ -623,6 +623,10 @@ impl LeaseReopen {
 #[serde(rename_all = "snake_case")]
 pub enum ProcessFailureKind {
     Spawn,
+    /// Not started because what would run it refused to, as a device does a
+    /// command no review makes, or can't, as an older device can't run a
+    /// window's commands at all. Its message is the whole of what to say.
+    Refused,
     Io,
     Cancelled,
     TimedOut,
@@ -646,6 +650,9 @@ pub struct ProcessFailure {
 
 impl fmt::Display for ProcessFailure {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.kind == ProcessFailureKind::Refused {
+            return formatter.write_str(&self.message);
+        }
         write!(formatter, "{}: {}", self.program.display(), self.message)
     }
 }
@@ -929,6 +936,19 @@ impl ProcessExecutor for SystemProcessExecutor {
         spec: &CommandSpec,
         cancellation: &CancellationToken,
     ) -> Result<ProcessOutput, ProcessFailure> {
+        self.execute_with_output_peer(spec, cancellation, None)
+    }
+}
+
+impl SystemProcessExecutor {
+    /// Stop the child when the connection that would receive its reply closes.
+    /// A peer can finish writing requests and continue reading the reply.
+    pub fn execute_with_output_peer(
+        &self,
+        spec: &CommandSpec,
+        cancellation: &CancellationToken,
+        peer: Option<BorrowedFd<'_>>,
+    ) -> Result<ProcessOutput, ProcessFailure> {
         #[cfg(feature = "ui")]
         if crate::device::is_remote() {
             return Err(process_failure(
@@ -947,7 +967,10 @@ impl ProcessExecutor for SystemProcessExecutor {
             ));
         }
 
-        poll::execute(spec, cancellation)
+        let hangup = peer.map(OutputHangup::new).transpose().map_err(|error| {
+            process_failure(spec, ProcessFailureKind::Io, &error.to_string(), false)
+        })?;
+        poll::execute(spec, cancellation, hangup.as_ref())
     }
 }
 

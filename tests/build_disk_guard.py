@@ -182,20 +182,19 @@ class BuildDiskGuard(unittest.TestCase):
         self.assertEqual((result.returncode, result.stderr), (0, ""))
 
     def stand_in_pruner(self, status=0, then=""):
-        """The guard beside a pruner that records how it was run, and as the
-        real one does, stamps the schedule unless it was cut short."""
+        """Record the invocation, then stamp the schedule on completion,
+        as the real pruner does when its run was not cut short."""
         guard = self.alone()
         calls = self.root / "calls"
         pruner = guard.with_name("prune-build-dirs")
         pruner.write_text(
             "#!/bin/sh\n"
-            'arguments="$*"\n'
+            f'printf "%s\\n" "$*" >> {calls}\n'
+            f"{then}"
             "while [ $# -gt 0 ]; do\n"
             f'    [ "$1" != --stamp ] || [ {status} -eq 75 ] || touch "$2"\n'
             "    shift\n"
             "done\n"
-            f"{then}"
-            f'printf "%s\\n" "$arguments" >> {calls}\n'
             f"exit {status}\n")
         pruner.chmod(0o755)
         del self.env["CAGENTS_BUILD_PRUNE"]
@@ -208,14 +207,18 @@ class BuildDiskGuard(unittest.TestCase):
         self.addCleanup(go.touch)
         return go
 
-    def calls(self, path, count, timeout=HANG_GUARD):
-        deadline = time.monotonic() + timeout
+    @staticmethod
+    def recorded_calls(path):
+        return path.read_text().splitlines() if path.exists() else []
+
+    def calls(self, path, count):
+        deadline = time.monotonic() + HANG_GUARD
         while time.monotonic() < deadline:
-            lines = path.read_text().splitlines() if path.exists() else []
+            lines = self.recorded_calls(path)
             if len(lines) >= count:
                 return lines
             time.sleep(0.05)
-        return path.read_text().splitlines() if path.exists() else []
+        return self.recorded_calls(path)
 
     def test_low_on_space_it_runs_the_pruner_beside_it(self):
         guard, calls = self.stand_in_pruner()
@@ -248,19 +251,22 @@ class BuildDiskGuard(unittest.TestCase):
         self.env["CAGENTS_BUILD_PRUNE_INTERVAL_HOURS"] = "6"
         result = self.guard(10**9, guard=guard)
         self.assertEqual(result.returncode, 2)
-        self.assertEqual(len(self.calls(calls, 2)), 2)
+        self.reap()
+        self.assertEqual(len(self.recorded_calls(calls)), 2)
         # That complete run was this period's: a build with room starts none.
         self.assertEqual(self.guard(1, guard=guard).returncode, 0)
-        time.sleep(0.5)
-        self.assertEqual(len(self.calls(calls, 2)), 2)
+        self.reap()
+        self.assertEqual(len(self.recorded_calls(calls)), 2)
 
     def test_a_reclaim_cut_short_leaves_the_scheduled_run_to_come(self):
         guard, calls = self.stand_in_pruner(status=75)
         self.env["CAGENTS_BUILD_PRUNE_INTERVAL_HOURS"] = "6"
         self.assertEqual(self.guard(10**9, guard=guard).returncode, 2)
-        self.assertEqual(len(self.calls(calls, 2)), 2)
+        self.reap()
+        self.assertEqual(len(self.recorded_calls(calls)), 2)
         self.assertEqual(self.guard(1, guard=guard).returncode, 0)
-        lines = self.calls(calls, 3)
+        self.reap()
+        lines = self.recorded_calls(calls)
         self.assertEqual(len(lines), 3)
         # The background runs, below the floor and on the schedule.
         self.assertEqual(len([line for line in lines if "--budget" not in line]), 2)
@@ -269,9 +275,12 @@ class BuildDiskGuard(unittest.TestCase):
         guard, calls = self.stand_in_pruner(status=75)
         self.env["CAGENTS_BUILD_PRUNE_INTERVAL_HOURS"] = "6"
         self.assertEqual(self.guard(1, guard=guard).returncode, 0)
-        self.calls(calls, 1)
+        self.reap()
+        self.assertEqual(len(self.recorded_calls(calls)), 1)
+        self.assertFalse((self.root / "pruner.scheduled").exists())
         self.assertEqual(self.guard(1, guard=guard).returncode, 0)
-        self.assertEqual(len(self.calls(calls, 2)), 2)
+        self.reap()
+        self.assertEqual(len(self.recorded_calls(calls)), 2)
 
     def test_no_run_starts_while_one_is_pruning(self):
         guard, calls = self.stand_in_pruner()
@@ -279,8 +288,8 @@ class BuildDiskGuard(unittest.TestCase):
         with open(self.root / "pruner.lock", "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             self.assertEqual(self.guard(1, guard=guard).returncode, 0)
-            time.sleep(0.5)
-            self.assertEqual(self.calls(calls, 0, timeout=0), [])
+            self.reap()
+            self.assertEqual(self.recorded_calls(calls), [])
 
     def band(self):
         """A floor that leaves free space between it and twice it."""
@@ -295,7 +304,6 @@ class BuildDiskGuard(unittest.TestCase):
         go = self.release()
         guard, calls = self.stand_in_pruner(then=until(go))
         result = self.guard(self.band(), guard=guard)
-        go.touch()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("reclaiming unused build directories in the background", result.stderr)
         (call,) = self.calls(calls, 1)
@@ -303,13 +311,17 @@ class BuildDiskGuard(unittest.TestCase):
         self.assertIn("--orphan-hours 0 --evidence-hours 1", call)
         self.assertNotIn("--budget", call)
         self.assertIn(f"--output {self.root}/pruner.log", call)
+        stamp = self.root / "pruner.scheduled"
+        self.assertFalse(stamp.exists())
+        go.touch()
+        self.reap()
         # Once it has searched everything, the next hour's builds start none.
         result = self.guard(self.band(), guard=guard)
         self.assertNotIn("reclaiming", result.stderr)
-        time.sleep(0.5)
-        self.assertEqual(len(self.calls(calls, 1)), 1)
+        self.reap()
+        self.assertEqual(len(self.recorded_calls(calls)), 1)
         long_ago = time.time() - 2 * 3600
-        os.utime(self.root / "pruner.scheduled", (long_ago, long_ago))
+        os.utime(stamp, (long_ago, long_ago))
         self.assertIn("in the background", self.guard(self.band(), guard=guard).stderr)
         self.assertEqual(len(self.calls(calls, 2)), 2)
 
@@ -380,7 +392,7 @@ class BuildDiskGuard(unittest.TestCase):
         result = self.guard(10**9, guard=guard)
         self.assertEqual(result.returncode, 2)
         self.assertEqual(self.prunes(), 1)
-        time.sleep(0.5)
+        self.reap()
         self.assertFalse(trims.exists())
 
     def test_the_background_trim_keeps_none_of_the_builds_descriptors(self):
@@ -455,7 +467,8 @@ class BuildDiskGuard(unittest.TestCase):
         self.env["CAGENTS_BUILD_PRUNE_IDLE_DAYS"] = "3"
         result = self.guard(1, guard=guard)
         self.assertEqual((result.returncode, result.stderr), (0, ""))
-        (call,) = self.calls(calls, 1)
+        self.reap()
+        (call,) = self.recorded_calls(calls)
         self.assertIn("--apply --max-idle 3", call)
         # The pruner's own grace periods, not those for running low.
         self.assertNotIn("--orphan-hours", call)
@@ -463,8 +476,8 @@ class BuildDiskGuard(unittest.TestCase):
         # Once it has finished, and within the interval, no build starts another.
         stamp = self.root / "pruner.scheduled"
         self.assertEqual(self.guard(1, guard=guard).returncode, 0)
-        time.sleep(0.5)
-        self.assertEqual(len(self.calls(calls, 1)), 1)
+        self.reap()
+        self.assertEqual(len(self.recorded_calls(calls)), 1)
         # Once it has passed, the next build does.
         long_ago = time.time() - 7 * 3600
         os.utime(stamp, (long_ago, long_ago))
@@ -488,24 +501,18 @@ class BuildDiskGuard(unittest.TestCase):
         self.assertFalse(calls.exists())
 
     def test_the_build_does_not_wait_for_the_scheduled_prune(self):
-        guard = self.alone()
-        pruner = guard.with_name("prune-build-dirs")
-        pidfile = self.root / "pruner.pid"
-        # Outlasting the hang guard, so that the guard returning at all shows
-        # it did not wait for the prune.
-        pruner.write_text(f'#!/bin/sh\necho $$ > {pidfile}\nexec sleep {2 * HANG_GUARD}\n')
-        pruner.chmod(0o755)
-        del self.env["CAGENTS_BUILD_PRUNE"]
+        go = self.release()
+        guard, calls = self.stand_in_pruner(then=until(go))
         self.env["CAGENTS_BUILD_PRUNE_INTERVAL_HOURS"] = "6"
-        result = subprocess.run(
-            [str(guard), str(self.root)],
-            env={**self.env, "CAGENTS_BUILD_FREE_FLOOR_GIB": "1"},
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=HANG_GUARD)
-        self.assertEqual(result.returncode, 0)
-        deadline = time.monotonic() + HANG_GUARD
-        while not pidfile.exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        os.kill(int(pidfile.read_text()), 9)
+        result = self.guard(1, guard=guard)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        (call,) = self.calls(calls, 1)
+        self.assertIn(f"--output {self.root}/pruner.log", call)
+        stamp = self.root / "pruner.scheduled"
+        self.assertFalse(stamp.exists())
+        go.touch()
+        self.reap()
+        self.assertTrue(stamp.exists())
 
     def test_an_invalid_schedule_is_a_usage_error(self):
         for name, value in (("CAGENTS_BUILD_PRUNE_INTERVAL_HOURS", "08"),

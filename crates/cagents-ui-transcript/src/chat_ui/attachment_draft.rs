@@ -145,7 +145,7 @@ impl Ticket {
         if self.active() {
             Ok(())
         } else {
-            Err("Image insertion was cancelled before loading finished.".into())
+            Err(crate::chat::attachment_assets::STAGING_CANCELLED.into())
         }
     }
     fn acquire(pool: std::sync::Arc<tokio::sync::Semaphore>) -> Option<(Self, Lease)> {

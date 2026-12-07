@@ -12,7 +12,7 @@ The prompt is the positional argument, which may begin with `-`, or `--prompt-fi
 
 Scheduled callers can retain an approved directory descriptor. Provider startup uses that descriptor as its working directory, and execution-authorizing commands check that the configured path still identifies the approved directory. This is a dispatch-boundary identity check, not a filesystem sandbox: provider RPCs may resolve paths themselves. Replacing or removing the directory prevents new prompts and approvals but does not prevent interruption, denial, or cleanup.
 
-`--account PROVIDER/system` selects the system configuration. A managed or linked account uses `PROVIDER/UUID`. Omitting the flag resolves and records the project default at acceptance. Later default changes do not change that accepted request's account. Model, permission, and reasoning-effort options are passed through the existing native launch policy before the first prompt:
+`--account` names an account as `cagents account list` shows it: by its email or label, or by the part of its email before `@`, such as `--account plan1` for `plan1@example.com`, ignoring case. Within the agent's provider, the name must match exactly one account. When two providers share a name, the spawn's provider decides, and elsewhere `claude/plan1` names the provider. Stable IDs (`PROVIDER/system`, `PROVIDER/UUID`) still work and are used without a lookup. A name that matches nothing or more than one account is refused, listing the accounts it could mean, each with a reference that names it alone. The name is resolved among the selected daemon's accounts, so with `--device` it names that device's account. Omitting the flag resolves and records the project default at acceptance. Later default changes do not change that accepted request's account. Model, permission, and reasoning-effort options are passed through the existing native launch policy before the first prompt:
 
 | Option | Claude | Codex | Antigravity | Muse | Oh My Pi |
 | --- | --- | --- | --- | --- | --- |
@@ -229,12 +229,25 @@ cagents account list
 cagents account list --provider codex --json
 ```
 
-`account list` reads active accounts and any retained caller account from the
-selected daemon. Its table shows stable account IDs, names, defaults, current
-caller selection and archived status. JSON projects those metadata fields with
-lowercase provider names; it omits usage bodies and launch recipes. This request
-does not probe a provider CLI. A default marker describes saved preferences,
-not a guarantee that the account is currently available for new work.
+`account list` answers which accounts there are, which plan each is on and how
+much is left. It reads active accounts and any retained caller account from the
+selected daemon. Its table names each account by provider and by its email or
+label, which any `--account` accepts; a provider's system login is marked as
+such. It also shows defaults, current caller selection, the plan, and the window
+that limits the account most: what is left of it and when it resets. An
+ARCHIVED column appears when a listed account is archived. A stable ID is shown
+only with `--ids`, or where nothing else names the account or tells two of one
+provider's accounts apart.
+The plan is named as the app's account badge names it; an account with no
+reading, or whose provider names no plan, reads `unknown` rather than a guessed
+plan. JSON keeps each account's stable `id` and `name`, adds `reference` (the
+shortest name that selects it alone, such as `plan1`), `plan` (null when unknown), the raw `rate_limit_tier`, `status`,
+`left` (`window`, `left_percent`, `resets_at` in Unix seconds), `observed_at`
+and `stale`; it omits the other windows, resets, credits and launch recipes,
+which `account info` shows. This request does not probe a provider CLI, so
+figures are as of the daemon's last reading. A default marker describes saved
+preferences, not a guarantee that the account is currently available for new
+work.
 
 ```sh
 cagents account info --json

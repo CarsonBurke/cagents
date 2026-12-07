@@ -231,6 +231,10 @@ class RecordedMessagesTest {
         assertEquals("opus", state.model)
         assertEquals(PlanStatus.Active, state.plan.single().status)
         assertEquals("Also run clippy", state.queued.single().text)
+        assertFalse(state.queued.single().withAgent)
+        val withAgent = event<Event.Conversation>("event conversation with agent").update.state.queued.single()
+        assertEquals("Only the unit tests", withAgent.text)
+        assertTrue(withAgent.withAgent)
         assertEquals(ToolStatus.Running, state.subagents.single().status)
 
         val request = state.requests.single()
@@ -394,6 +398,18 @@ class RecordedMessagesTest {
             "conversation.set_permission_mode" to Call.SetPermissionMode(session, "plan"),
             "conversation.set_fast_mode" to Call.SetFastMode(session, true),
             "conversation.compact" to Call.Compact(session),
+            // The worked example in docs/mobile-api.md.
+            "notifications.register" to Call.RegisterPush(
+                "SHA256:lbmsoA0yIEcEiVDRnMWuzm+nV+3ZEEpVIURqFoeSspg",
+                "https://fcm.googleapis.com/fcm/send/dSHQ9ZDV2wk:APA91bG",
+                "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4",
+                "BTBZMqHH6r4Tts7J_aSIgg",
+                "AAAAC3NzaC1lZDI1NTE5AAAAQMrOBiS3PRPJJ3sOSSCu0l0DKHXiu955AiGXOe35oHowDpgXTP0MUbrxldbJ7lY6sR_01S7YaITspxO3-g01fwU",
+            ),
+            "notifications.unregister" to Call.UnregisterPush(
+                "SHA256:lbmsoA0yIEcEiVDRnMWuzm+nV+3ZEEpVIURqFoeSspg",
+                "AAAAC3NzaC1lZDI1NTE5AAAAQBcaHcZrBaMongbVk6AkH0ScqsaNYGs5LoTbs_DIDIf9pZy2f1qJS6a8lgVM98tyxJN4uyoNW2YWkGpo4wPJaAc",
+            ),
         )
         val clients = recordings.filter { it.direction == "client" }
         val encoded = mutableSetOf<String>()

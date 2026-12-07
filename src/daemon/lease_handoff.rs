@@ -420,6 +420,28 @@ pub(crate) fn holder_pid(paths: &RuntimePaths) -> io::Result<Option<i32>> {
         .transpose()
 }
 
+/// Recheck a previously discovered contender against its own descriptor.
+pub(crate) fn holder_still_owns(
+    paths: &RuntimePaths,
+    holder: i32,
+    proc_root: &Path,
+) -> io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        let metadata = fs::symlink_metadata(&paths.lock)?;
+        let process = proc_root.join(holder.to_string());
+        match crate::flock::process_owns_lock(&process, holder as u32, &metadata) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            result => result,
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = proc_root;
+        Ok(holder_pid(paths)? == Some(holder))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,4 +1,5 @@
 mod automation_work_authority;
+pub(super) mod window_close;
 
 pub(super) const DAEMON_OUTAGE_ERROR: &str = "the daemon closed the connection before responding";
 
@@ -23,16 +24,16 @@ fn workspace_failure_notices_explain_when_to_retry_transport_errors() {
         ("The project was renamed.", "The project was renamed."),
     ] {
         let repository = PathBuf::from("/repo/.git");
-        app.project_ui
-            .reopening
-            .insert(ProjectId::new(), repository.clone());
-        assert!(
-            app.publish_model_edit(crate::workspace_model::ModelEdit::ReopenProject {
-                repository: repository.clone(),
-                name: "repo".into(),
-                kind: crate::model::ProjectKind::Git,
-            })
-        );
+        assert!(app.publish_picked_project(
+            repository.clone(),
+            "repo".into(),
+            crate::model::ProjectKind::Git,
+            Some(crate::workspace_model::ProjectCloseObservation {
+                registry: app.workspace_model.identity,
+                through: 0,
+            }),
+            None,
+        ));
         let reopen = requests.try_recv_request().unwrap().reopen.unwrap();
         for (update, heading) in [
             (
@@ -1210,9 +1211,11 @@ fn application_close_sequence_visits_every_unresolved_repository_card() {
     );
 }
 
-#[test]
-fn popup_close_callbacks_and_requests_preserve_the_main_window() {
+#[tokio::test]
+async fn popup_close_callbacks_and_requests_preserve_the_main_window() {
     let mut app = context_inspector_test_app(true);
+    let storage = tempfile::tempdir().unwrap();
+    window_close::attach_writer(&mut app, storage.path());
     let main = window::Id::unique();
     let popup = window::Id::unique();
     app.core.set_main_window_id(Some(main));
@@ -1238,7 +1241,8 @@ fn popup_close_callbacks_and_requests_preserve_the_main_window() {
     let close = app
         .on_close_requested(main)
         .expect("main close is admitted");
-    drop(app.update(close));
+    let reply = window_close::close_save_reply(app.update(close)).await;
+    drop(app.update(reply));
     assert_eq!(
         app.exit,
         Some(ApplicationExit {
@@ -1298,7 +1302,7 @@ fn committed_exit_closes_the_window_before_the_process_exits() {
     let window = window::Id::unique();
     app.core.set_main_window_id(Some(window));
 
-    let _ = app.update(Message::WindowCloseRequested(window));
+    let _ = app.commit_application_exit(None);
 
     let closing = Some(ApplicationExit {
         closing: Some(window),
@@ -1572,9 +1576,11 @@ fn automation_draft_reopen_keeps_editor_responsive_without_foreground_refresh() 
     );
 }
 
-#[test]
-fn automation_draft_window_close_keeps_work_and_restarts_close_after_discard() {
+#[tokio::test]
+async fn automation_draft_window_close_keeps_work_and_restarts_close_after_discard() {
     let mut app = context_inspector_test_app(false);
+    let storage = tempfile::tempdir().unwrap();
+    window_close::attach_writer(&mut app, storage.path());
     let window = window::Id::unique();
     app.core.set_main_window_id(Some(window));
     app.automation_ui.update(crate::automation_ui::Action::New);
@@ -1599,7 +1605,9 @@ fn automation_draft_window_close_keeps_work_and_restarts_close_after_discard() {
     // The discard schedules a fresh close request so device/repository/chat
     // blockers are checked again instead of entering exit directly.
     assert!(app.exit.is_none());
-    drop(app.update(Message::WindowCloseRequested(window)));
+    let reply =
+        window_close::close_save_reply(app.update(Message::WindowCloseRequested(window))).await;
+    drop(app.update(reply));
     assert!(app.exit.is_some());
 }
 #[test]
@@ -1665,7 +1673,7 @@ fn committed_exit_stops_accepting_activations() {
     app.core.set_main_window_id(Some(window));
     assert!(!activations.is_closed());
 
-    let _ = app.update(Message::WindowCloseRequested(window));
+    let _ = app.commit_application_exit(None);
 
     assert!(activations.is_closed());
     assert!(
@@ -1689,7 +1697,7 @@ fn exit_waits_for_both_the_window_and_the_language_servers() {
         let mut app = context_inspector_test_app(false);
         let window = window::Id::unique();
         app.core.set_main_window_id(Some(window));
-        let _ = app.update(Message::WindowCloseRequested(window));
+        let _ = app.commit_application_exit(None);
 
         let (first, second) = if window_first {
             (
@@ -1715,7 +1723,7 @@ fn another_window_closing_does_not_finish_the_exit() {
     let mut app = context_inspector_test_app(false);
     let window = window::Id::unique();
     app.core.set_main_window_id(Some(window));
-    let _ = app.update(Message::WindowCloseRequested(window));
+    let _ = app.commit_application_exit(None);
 
     let _ = app.update(Message::LanguageServersReaped);
     let _ = app.update(Message::WindowClosed(window::Id::unique()));
@@ -1858,7 +1866,7 @@ fn source_control_mutated(
 }
 
 /// Installs a repository runtime with unsaved edits on `card`.
-fn insert_dirty_repository(app: &mut Cagents, card: CardId) {
+pub(super) fn insert_dirty_repository(app: &mut Cagents, card: CardId) {
     app.cards.insert(
         card,
         CardRuntime::Repository(Box::new(RepositoryRuntime::dirty_fixture(card))),
@@ -3967,6 +3975,12 @@ fn editor_input_projects_only_when_it_changes_what_the_projection_reads() {
             user_initiated: true,
         }),
         Message::Repository(RepositoryAction::PreviewViewport { card, offset: 40.0 }),
+        Message::Repository(RepositoryAction::DiskComparisonViewport {
+            card,
+            offset: 40.0,
+            height: 400.0,
+            horizontal: 0.0,
+        }),
         Message::Repository(RepositoryAction::Language {
             card,
             action: repository_widget::EditorLspAction::Hover(None),
@@ -12380,6 +12394,9 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         update_flush_pending: false,
         update_generation: 0,
         update_committed: false,
+        window_close_save: None,
+        window_close_attempt: 0,
+        verified_exit_snapshot: None,
         exit: None,
         document_tone_stale: false,
         settings,

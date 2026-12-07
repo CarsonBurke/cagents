@@ -17,6 +17,7 @@ ui = ["cagents/ui"]
 bench = false
 
 [dependencies]
+blake3 = "1.8"
 cagents = { path = "../..", default-features = false }
 serde_json = "1.0"
 tempfile = "3.21"

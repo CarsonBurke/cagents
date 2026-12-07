@@ -870,6 +870,123 @@ fn oversized_resume_returns_a_correlated_refusal_without_replay() {
 }
 
 #[test]
+fn a_device_mention_stops_its_blocked_git_read_when_the_peer_disconnects() {
+    use crate::device_service::{Operation, Reply};
+    use crate::repository::{MentionFilesRead, RepositoryRequest};
+    use std::{ffi::CString, fs, os::unix::fs::OpenOptionsExt};
+
+    let (proof, host) = panic_test_host("device-mention-disconnect");
+    let directory = crate::fixture_tempdir().unwrap();
+    let blocked = directory.path().join("blocked");
+    let ready = directory.path().join("ready");
+    let git = |worktree: &std::path::Path, args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(worktree)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+    };
+    for worktree in [&blocked, &ready] {
+        fs::create_dir(worktree).unwrap();
+        git(worktree, &["init", "-q", "--template="]);
+    }
+    fs::write(ready.join("checked.txt"), "ready to list").unwrap();
+    let fifo = directory.path().join("blocked-config");
+    let name = CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: the terminated path names a new FIFO within the private fixture.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    git(
+        &blocked,
+        &[
+            "config",
+            "--local",
+            "--add",
+            "include.path",
+            fifo.to_str().unwrap(),
+        ],
+    );
+
+    let connect = |id| {
+        let (stream, peer) = UnixStream::pair().unwrap();
+        stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).unwrap();
+        let host = Arc::clone(&host);
+        let (done, completed) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            serve(peer, id, host);
+            let _ = done.send(());
+        });
+        let (stream, _) = crate::control::ControlClient::from_stream(stream)
+            .unwrap()
+            .into_handshaken_stream();
+        stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).unwrap();
+        (stream, completed, worker)
+    };
+    let listing = |worktree| ClientRequest::DeviceOperation {
+        operation: Operation::Repository(
+            serde_json::to_string(&RepositoryRequest::MentionFiles {
+                worktree,
+                previous: None,
+            })
+            .unwrap(),
+        ),
+    };
+    let (mut stream, completed, worker) = connect(1);
+    wire_control_request(&mut stream, &proof, 2, listing(blocked));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let writer = loop {
+        match fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo)
+        {
+            Ok(writer) => break writer,
+            Err(error)
+                if error.raw_os_error() == Some(libc::ENXIO) && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("the admitted read never opened its Git config: {error}"),
+        }
+    };
+    // Git cannot finish reading this included file while the writer remains
+    // open. Closing the client must release its server before that happens.
+    drop(stream);
+    let cancelled = completed.recv_timeout(Duration::from_secs(5));
+    // If the assertion fails, Git can read the config more than once while
+    // unwinding. Remove the include before releasing the blocked read.
+    fs::remove_file(&fifo).unwrap();
+    drop(writer);
+    worker.join().unwrap();
+    cancelled.expect("disconnect must stop Git while its config remains blocked");
+
+    let (mut stream, _, worker) = connect(2);
+    wire_control_request(&mut stream, &proof, 2, listing(ready));
+    stream.shutdown(Shutdown::Write).unwrap();
+    let reply: ServerEnvelope = FrameCodec::new(MAX_FRAME_BYTES)
+        .read(&mut stream)
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.request_id, Some(2));
+    let ServerMessage::Response {
+        response:
+            ServerResponse::DeviceOperation {
+                reply: Reply::Repository(reply),
+            },
+    } = reply.message
+    else {
+        panic!("a new read can finish after the client closes only its write half");
+    };
+    let reply = serde_json::from_str::<crate::repository::RepositoryReply>(&reply)
+        .unwrap()
+        .into_mention_files()
+        .unwrap();
+    assert!(matches!(reply, MentionFilesRead::Listed { paths, .. } if paths == ["checked.txt"]));
+    drop(stream);
+    worker.join().unwrap();
+}
+
+#[test]
 fn a_queued_account_switch_can_be_withdrawn_while_the_daemon_is_busy() {
     let (proof, host) = panic_test_host("withdraw-account-switch");
     let (client, server) = UnixStream::pair().unwrap();
@@ -920,12 +1037,17 @@ fn a_dropped_exclusive_client_releases_the_queue_even_with_buffered_input() {
     let server_host = Arc::clone(&host);
     let (dispatched, requests) = std::sync::mpsc::channel();
     let server = thread::spawn(move || {
-        serve_connection(server, 1, server_host, |host, client, request, stream| {
-            if matches!(&request, ClientRequest::Shutdown) {
-                dispatched.send(()).unwrap();
-            }
-            process_wire_request(host, client, request, Some(stream))
-        });
+        serve_connection(
+            server,
+            1,
+            server_host,
+            |host, client, request, stream, transcript| {
+                if matches!(&request, ClientRequest::Shutdown) {
+                    dispatched.send(()).unwrap();
+                }
+                process_wire_request(host, client, request, Some(stream), transcript)
+            },
+        );
     });
     let (mut stream, _) = crate::control::ControlClient::from_stream(client)
         .unwrap()
@@ -4350,12 +4472,17 @@ fn a_waiting_attach_leaves_live_events_deliverable() {
     let (waiting, entered) = mpsc::channel();
     let server_host = Arc::clone(&host);
     let server = thread::spawn(move || {
-        serve_connection(peer, 1, server_host, |host, client, request, stream| {
-            if matches!(request, ClientRequest::Attach { .. }) {
-                waiting.send(()).unwrap();
-            }
-            process_wire_request(host, client, request, Some(stream))
-        });
+        serve_connection(
+            peer,
+            1,
+            server_host,
+            |host, client, request, stream, transcript| {
+                if matches!(request, ClientRequest::Attach { .. }) {
+                    waiting.send(()).unwrap();
+                }
+                process_wire_request(host, client, request, Some(stream), transcript)
+            },
+        );
     });
     let mut reader = FrameCodec::new(MAX_FRAME_BYTES);
     wire_control_request(
@@ -5542,6 +5669,144 @@ fn capability_hello_answers_only_clients_that_offered_capabilities() {
         drop(client);
         server.join().unwrap();
     }
+}
+
+#[test]
+fn named_project_reopen_checks_the_registry_close_at_publication() {
+    use crate::{
+        control::ControlClient,
+        workspace_model::{ModelEdit, ProjectCloseObservation},
+    };
+
+    let (_, host) = panic_test_host("named-observed-project");
+    let directory = crate::fixture_tempdir().unwrap();
+    host.lock().unwrap().install_model(
+        super::super::model::Registry::at(&directory.path().join("registry.sqlite3")).unwrap(),
+    );
+    let repository = directory.path().canonicalize().unwrap().join("project");
+    let (stream, peer) = UnixStream::pair().unwrap();
+    let daemon = thread::spawn(move || serve_fixture_user(peer, 1, host));
+    let mut client = ControlClient::from_stream(stream).unwrap();
+    let kind = crate::model::ProjectKind::Folder;
+    let open = ModelEdit::OpenProject {
+        repository: repository.clone(),
+        name: "Before close".into(),
+        kind,
+    };
+    let close = ModelEdit::CloseProject {
+        repository: repository.clone(),
+    };
+    client.apply_workspace_edit(open).unwrap();
+    let closed = client.apply_workspace_edit(close.clone()).unwrap();
+    let observation = ProjectCloseObservation {
+        registry: closed.identity,
+        through: closed.sequence,
+    };
+    let receipt = client
+        .reopen_observed_project(repository.clone(), "Reopened".into(), kind, observation)
+        .unwrap();
+    assert_eq!(receipt.effects.projects[0].name, "Reopened");
+    assert!(receipt.sequence > observation.through);
+    let closed_again = client.apply_workspace_edit(close).unwrap();
+    let error = client
+        .reopen_observed_project(repository, "Stale picker".into(), kind, observation)
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        crate::control::ControlError::Remote {
+            code: ProtocolErrorCode::InvalidRequest,
+            retryable: false,
+            ..
+        }
+    ));
+    assert_eq!(
+        client.read_workspace_sequence().unwrap(),
+        Some((closed_again.identity, closed_again.sequence))
+    );
+    drop(client);
+    daemon.join().unwrap();
+}
+
+#[test]
+fn a_newer_device_save_of_the_original_bytes_fences_an_unadmitted_write() {
+    use crate::{control::ControlClient, device_service::editor};
+
+    let (_proof, host) = panic_test_host("device-editor");
+    let private = crate::fixture_tempdir().unwrap();
+    let root = private.path().to_owned();
+    let path = std::path::PathBuf::from("draft.txt");
+    std::fs::write(root.join(&path), "original").unwrap();
+    let connect = |id| {
+        let (client, peer) = UnixStream::pair().unwrap();
+        let host = Arc::clone(&host);
+        let server = thread::spawn(move || serve(peer, id, host));
+        (ControlClient::from_stream(client).unwrap(), server)
+    };
+    let (mut first, first_server) = connect(1);
+    let (mut second, second_server) = connect(2);
+    let read = || editor::Request::Read {
+        root: root.clone(),
+        path: path.clone(),
+    };
+    let Some(editor::Reply::Read(original)) = first.device_editor_operation(read()).unwrap() else {
+        panic!("the initial editor read must prove its revision");
+    };
+    let revision = original.revision.unwrap();
+    let write = |content: &str| editor::Request::Write {
+        root: root.clone(),
+        path: path.clone(),
+        expected: "original".into(),
+        revision,
+        content: content.into(),
+    };
+
+    // This payload already names the old revision. Its connection can
+    // enter the daemon only after the newer explicit Save has succeeded.
+    let delayed = write("obsolete first edit");
+    let Some(editor::Reply::Saved(saved)) =
+        second.device_editor_operation(write("original")).unwrap()
+    else {
+        panic!("an explicit same-text Save must publish a new revision");
+    };
+    assert_ne!(saved.revision, Some(revision));
+    let error = first.device_editor_operation(delayed).unwrap_err();
+    assert!(matches!(
+        error,
+        crate::control::ControlError::Remote {
+            code: ProtocolErrorCode::InvalidRequest,
+            message,
+            ..
+        } if message.contains("file changed on the device")
+    ));
+
+    let Some(editor::Reply::Read(current)) = second.device_editor_operation(read()).unwrap() else {
+        panic!("the saved revision must be readable");
+    };
+    assert_eq!(current.revision, saved.revision);
+    assert_eq!(current.text, "original");
+    assert_eq!(
+        std::fs::read_to_string(root.join(&path)).unwrap(),
+        "original"
+    );
+
+    let old_write = second.device_operation(crate::device_service::Operation::Write {
+        root: root.clone(),
+        path: path.clone(),
+        expected: "original".into(),
+        content: "bytes-only write".into(),
+    });
+    assert!(matches!(
+        old_write,
+        Err(crate::control::ControlError::Remote { code: ProtocolErrorCode::InvalidRequest, message, .. })
+            if message.contains("Update the window")
+    ));
+    assert_eq!(
+        std::fs::read_to_string(root.join(path)).unwrap(),
+        "original"
+    );
+    drop((first, second));
+    first_server.join().unwrap();
+    second_server.join().unwrap();
 }
 
 #[test]

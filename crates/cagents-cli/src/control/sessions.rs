@@ -485,14 +485,18 @@ pub(super) fn limit_phrase(limit: &UsageLimit, now: u64) -> String {
 }
 
 /// An account and what is left of it, in a phrase:
-/// "claude/system: 17% of Weekly left, resets in 3 days". The account is
-/// named by its whole ID, which commands take, with its label as a listing
-/// shows it.
+/// "claude me@example.com: 17% of Weekly left, resets in 3 days". The
+/// account is named by its provider and its label or email, which
+/// `--account` takes, and by its whole ID only when nothing names it.
 pub(super) fn account_phrase(account: &SessionAccount, now: u64) -> String {
     let name = match shown_label(account) {
         Some(label) => format!(
-            "{} ({})",
-            account.id,
+            "{} {}",
+            account
+                .id
+                .as_str()
+                .split_once('/')
+                .map_or("", |(provider, _)| provider),
             super::format::clip(&label, LABEL_WIDTH)
         ),
         None => account.id.to_string(),
@@ -502,7 +506,10 @@ pub(super) fn account_phrase(account: &SessionAccount, now: u64) -> String {
 
 /// What is left of an account: "17% of Weekly left, resets in 3 days".
 fn allowance_phrase(account: &SessionAccount, now: u64) -> String {
-    match (account.tightest(), allowance(account, now)) {
+    match (
+        account.tightest(),
+        allowance(&account.remaining, account.status, now),
+    ) {
         (None, (unknown, _)) => unknown,
         (Some(_), (left, resets)) => {
             let mut phrase = format!("{left} left");
@@ -517,15 +524,25 @@ fn allowance_phrase(account: &SessionAccount, now: u64) -> String {
     }
 }
 
-/// What is left of an account's tightest window, as a whole percentage
-/// rounded down, such as "17% of Weekly", or why that is not known; and
-/// when the window resets, such as "in 3 days". A listing marks a stale
-/// reading after the percentage.
-fn allowance(account: &SessionAccount, now: u64) -> (String, Option<String>) {
-    let Some(window) = account.tightest() else {
+/// What is left of the tightest of an account's `remaining` windows, as a
+/// whole percentage rounded down, such as "17% of Weekly", or why that is
+/// not known; and when the window resets, such as "in 3 days". A listing
+/// marks a stale reading after the percentage. `status` is how the account
+/// stands, where known.
+pub(super) fn allowance(
+    remaining: &[cagents::account::info::RemainingWindow],
+    status: Option<cagents::account::UsageStatus>,
+    now: u64,
+) -> (String, Option<String>) {
+    use cagents::account::UsageStatus;
+    let Some(window) = cagents::account::info::RemainingWindow::tightest(remaining) else {
         return (
-            match account.status {
-                Some(cagents::account::UsageStatus::NeedsLogin) => "needs sign-in",
+            match status {
+                Some(UsageStatus::NeedsLogin) => "needs sign-in",
+                // Every window it read has reset since, so what is left now
+                // is not known until it is read again.
+                _ if !remaining.is_empty() => "reset since last read",
+                Some(UsageStatus::Limited) => "limited",
                 _ => "allowance unknown",
             }
             .into(),
@@ -731,7 +748,7 @@ pub(super) fn list_human<'a>(
             accounts
                 .iter()
                 .map(|account| {
-                    let (mut left, resets) = allowance(account, now);
+                    let (mut left, resets) = allowance(&account.remaining, account.status, now);
                     if account.stale {
                         left.push_str(" (stale)");
                     }
@@ -872,12 +889,13 @@ fn shown_label(account: &SessionAccount) -> Option<String> {
 }
 
 /// Names for the accounts one listing shows, the same in a row and in the
-/// account table. An account is named by its label when it has one, and
-/// otherwise by its key alone, since a row's provider column says whose it
-/// is, with an opaque key shortened as IDs are. Where two providers' keys
-/// would read the same, both are named with their provider. A label that
-/// would read as another account's name keeps its account's key beside it,
-/// so every account the listing names is told apart.
+/// account table. An account is named by its label or email when it has
+/// one, and otherwise by its key alone, since a row's provider column says
+/// whose it is, with an opaque key shortened as IDs are. Where two
+/// providers' keys would read the same, both are named with their provider.
+/// A name another provider's account shares keeps its provider beside it,
+/// and one another account of the same provider shares keeps its key, so
+/// every account the listing names is told apart.
 struct AccountNames {
     names: Vec<(String, String)>,
 }
@@ -924,7 +942,25 @@ impl AccountNames {
         let mut names: Vec<String> = (0..first.len())
             .map(|index| match &labels[index] {
                 Some(label) if shared(&first, index) => {
-                    let key = &keys[index];
+                    // Accounts of different providers that share a name are
+                    // told apart by provider; only one provider's need keys.
+                    let provider = |index: usize| {
+                        accounts[index]
+                            .id
+                            .as_str()
+                            .split_once('/')
+                            .map_or("", |(provider, _)| provider)
+                    };
+                    let same_provider = (0..first.len()).any(|other| {
+                        other != index
+                            && first[other] == first[index]
+                            && provider(other) == provider(index)
+                    });
+                    let key = if same_provider {
+                        keys[index].clone()
+                    } else {
+                        provider(index).to_owned()
+                    };
                     // At least a few columns of the label, beside even a
                     // long key.
                     let width = LABEL_WIDTH
@@ -1429,7 +1465,7 @@ pub(super) mod tests {
     fn an_account_phrase_says_when_its_reading_is_stale_or_missing() {
         assert_eq!(
             account_phrase(&account(0.42, true), 3600 * 1000),
-            "claude/system (work): 42% of Weekly left, resets in 2 hr (as last read; may be out of date)"
+            "claude work: 42% of Weekly left, resets in 2 hr (as last read; may be out of date)"
         );
         let mut unknown = account(0.42, false);
         unknown.remaining.clear();
@@ -1442,7 +1478,7 @@ pub(super) mod tests {
         assert_eq!(account_phrase(&unknown, 0), "claude/system: needs sign-in");
     }
 
-    /// A phrase shows a label as a listing does, beside the whole ID: a
+    /// A phrase shows a label as a listing does, after its provider: a
     /// newline or direction override in it neither ends the line nor turns
     /// what follows around, and a long one is cut.
     #[test]
@@ -1452,12 +1488,12 @@ pub(super) mod tests {
         labelled.label = Some("team\n\u{202E}plan\u{200B}".into());
         assert_eq!(
             account_phrase(&labelled, 0),
-            "claude/system (team plan): allowance unknown"
+            "claude team plan: allowance unknown"
         );
         labelled.label = Some("Team plan shared with the design group".into());
         assert_eq!(
             account_phrase(&labelled, 0),
-            "claude/system (Team plan shared with t…): allowance unknown"
+            "claude Team plan shared with t…: allowance unknown"
         );
         labelled.label = Some("\u{200B} \t".into());
         assert_eq!(
@@ -1542,7 +1578,7 @@ pub(super) mod tests {
             account
         };
         let work = with("claude/a84362d7-c93d-4130-af49-34e6fd23b531", Some("work"));
-        let also = with("codex/b31315e3-0d3c-4b5e-9d6f-2f0c3f0e9a11", Some("work"));
+        let also = with("claude/b31315e3-0d3c-4b5e-9d6f-2f0c3f0e9a11", Some("work"));
         let long = with(
             "claude/c9d2a4f1-1b2c-4d3e-8f4a-5b6c7d8e9f00",
             Some("Personal Max plan, shared with the team"),
@@ -1580,6 +1616,25 @@ pub(super) mod tests {
         );
         let names = AccountNames::of(&[&wide]);
         assert_eq!(names.name(&wide.id), "研究チーム共有プランの…");
+    }
+
+    /// Another provider's account of the same name is told apart by its
+    /// provider, not a key: `--account PROVIDER/NAME` names it.
+    #[test]
+    fn a_name_two_providers_share_is_told_apart_by_provider() {
+        let with = |id: &str| {
+            let mut account = account(0.5, false);
+            account.id = id.parse().unwrap();
+            account.label = Some("me@example.org".into());
+            account
+        };
+        let codex = with("codex/system");
+        let claude = with("claude/d67d88ca-dded-45f9-882c-fd5d96064159");
+        let names = AccountNames::of(&[&codex, &claude]);
+        assert_eq!(names.name(&codex.id), "me@example.org (codex)");
+        assert_eq!(names.name(&claude.id), "me@example.org (claude)");
+        let names = AccountNames::of(&[&claude]);
+        assert_eq!(names.name(&claude.id), "me@example.org");
     }
 
     /// Characters that show nothing are left out, so two labels that look

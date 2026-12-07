@@ -10,7 +10,6 @@ use iced::advanced::{
 use iced::{Event, Point, Rectangle, Size, Vector};
 use std::any::Any;
 use std::ops::Range;
-use std::sync::atomic::AtomicU64;
 use std::{cell::RefCell, rc::Rc};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -21,8 +20,9 @@ pub(super) use cagents_ui_transcript::chat_ui::virtualized::logical_identity;
 pub(super) use document::CatalogData;
 pub(super) use document::{Bookmark, Builder as DocumentBuilder, Catalog};
 
-static NEXT: AtomicU64 = AtomicU64::new(1);
-application_atomic!(fn active() -> AtomicU64);
+// Ctrl+A and Ctrl+C go to whichever selection, this or a rendered Markdown
+// scope's, a press or focus last landed in.
+use crate::text_selection::keyboard_owner;
 
 #[cfg(test)]
 pub(super) fn transcript<'a>(
@@ -194,7 +194,7 @@ impl State {
 impl Default for State {
     fn default() -> Self {
         Self {
-            identity: NEXT.fetch_add(1, Ordering::Relaxed),
+            identity: keyboard_owner::identity(),
             context: None,
             reset: false,
             anchor: None,
@@ -220,7 +220,7 @@ impl operation::Focusable for State {
     }
     fn focus(&mut self) {
         self.focused = true;
-        active().store(self.identity, Ordering::Relaxed);
+        keyboard_owner::claim(self.identity);
     }
     fn unfocus(&mut self) {
         self.focused = false;
@@ -1262,7 +1262,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
                 modifiers,
                 ..
             }) if state.focused
-                && active().load(Ordering::Relaxed) == state.identity
+                && keyboard_owner::owns(state.identity)
                 && modifiers.command()
                 && !shell.is_event_captured() =>
             {
@@ -1337,7 +1337,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
                 state.dragging = state.focused;
                 if state.focused {
                     let block = read.endpoint(true).unwrap();
-                    active().store(state.identity, Ordering::Relaxed);
+                    keyboard_owner::claim(state.identity);
                     let point = cursor.position().unwrap();
                     state.origin = Some(point);
                     state.moved = false;
@@ -2893,7 +2893,7 @@ pub(in crate::app) mod tests {
                 .as_widget_mut()
                 .layout(&mut tree, &renderer, &limits);
         }
-        // Focus through actual pointer input. Setting active() alone does not
+        // Focus through actual pointer input. Claiming the keys alone does not
         // make a transcript focused, so it never exercises the copy command.
         let mut visible = Read::new(None);
         element
@@ -2948,10 +2948,9 @@ pub(in crate::app) mod tests {
             tree.state.downcast_ref::<State>().focused,
             "native pointer focus must precede Ctrl+A/C"
         );
-        assert_eq!(
-            active().load(Ordering::Relaxed),
+        assert!(keyboard_owner::owns(
             tree.state.downcast_ref::<State>().identity
-        );
+        ));
         for key in ["a", "c"] {
             let mut messages = Vec::new();
             element.as_widget_mut().update(

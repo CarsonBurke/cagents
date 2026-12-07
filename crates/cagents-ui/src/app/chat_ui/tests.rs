@@ -2894,6 +2894,43 @@ fn provider_drops(
     });
 }
 
+/// A message already with the agent, as Antigravity lists one steered into
+/// its turn until it reads it, cannot be taken back, moved, removed or sent
+/// again, and only the rest of the queue goes early.
+#[test]
+fn a_message_with_the_agent_has_nothing_to_take_back_or_send() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target, handle) = history_fixture_for_provider(&mut app, Provider::Antigravity);
+    let mut steered = provider_message("steered", "Only the unit tests.");
+    steered.delivery = chat::QueueDelivery::WithAgent;
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.busy = true;
+        snapshot.capabilities.queue_remove = true;
+        snapshot.capabilities.queue_start = true;
+        snapshot.capabilities.send_queued_now = true;
+        snapshot.queued_messages = vec![steered];
+    });
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.newest_take_back(), None);
+    assert_eq!(runtime.send_now_count(), 0);
+    assert_eq!(
+        runtime.queue_title(1),
+        "Sent · 1 · Antigravity reads it at its next step"
+    );
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot
+            .queued_messages
+            .push(provider_message("queued", "Then the docs."));
+    });
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(
+        runtime.newest_take_back(),
+        Some(QueueEntry::Provider("queued".into()))
+    );
+    assert_eq!(runtime.send_now_count(), 1);
+    assert_eq!(runtime.queue_title(2), "Queued · 2");
+}
+
 #[test]
 fn a_provider_queued_message_returns_to_the_composer_once_the_provider_lets_go() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
@@ -5495,7 +5532,11 @@ fn automatic_draft_routing_keeps_launch_choices_or_leaves_the_draft_unsent() {
             // window reads asynchronously before displaying its effective mode.
             if let Some(read) = runtime.draft_permission.pending {
                 let mode = draft_permission_mode(&runtime.session.launch.recipe, provider);
-                drop(app.handle_chat_ui(Action::DraftPermissionResolved(target, read, mode)));
+                drop(app.handle_chat_ui(Action::DraftPermissionResolved(
+                    target,
+                    read,
+                    mode.into(),
+                )));
             }
             let runtime = chat_runtime(&app, card);
             assert_eq!(runtime.chosen_permission_mode(), Some(mode));
@@ -7097,7 +7138,7 @@ pub(super) fn publish_runtime(
 }
 
 /// A foreground fixture subagent, "Child", showing `items`.
-fn subagent(
+pub(super) fn subagent(
     id: impl Into<String>,
     status: chat::ToolStatus,
     items: Vec<Arc<chat::Item>>,
@@ -12403,6 +12444,20 @@ fn a_device_window_opens_its_file_chooser_and_stages_any_file() {
     Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot)
         .capabilities
         .attachments = true;
+    drop(app.update(Message::ChatUi(Action::DropHover(target, true))));
+    assert!(chat_runtime(&app, card).drop_hover);
+    drop(app.update(Message::ChatUi(Action::Dropped(
+        target,
+        file_drop::Payload::new(
+            "text/uri-list".into(),
+            b"file:///fixture/local.txt\r\n".to_vec(),
+        ),
+    ))));
+    let runtime = chat_runtime(&app, card);
+    assert!(!runtime.drop_hover, "the refused drop ends the hover");
+    assert!(runtime.composer.text().is_empty());
+    assert_eq!(runtime.attachment_inserts.count(), 0);
+
     drop(app.update(Message::ChatUi(Action::Attach(target))));
     let choice = attachment_inserts::Work::from_pending(
         chat_runtime(&app, card)
@@ -13574,7 +13629,7 @@ fn a_refused_first_prompt_name_is_offered_again_from_a_chat_on_no_screen() {
         })
     };
 
-    app.name_channel_from_prompt(target, "Plan the quarterly roadmap review");
+    app.name_channel_from_prompt(target, "Plan the quarterly roadmap review", false);
     assert!(suggested(5));
     assert_eq!(
         app.durable.channels[0].title,
@@ -13597,7 +13652,7 @@ fn a_refused_first_prompt_name_is_offered_again_from_a_chat_on_no_screen() {
 
     // A later prompt never renames a named channel.
     app.chat_ui.channel_names.clear();
-    app.name_channel_from_prompt(target, "A later prompt must not replace it");
+    app.name_channel_from_prompt(target, "A later prompt must not replace it", false);
     assert!(app.chat_ui.channel_names.is_empty());
     assert_eq!(
         app.durable.channels[0].title,
@@ -13656,7 +13711,7 @@ fn a_cleared_channel_name_takes_its_conversation_name_again() {
         drop(app.update_chrome(Chrome::RenameSubmit));
         assert!(app.pane_rename_surface().is_none());
     };
-    app.name_channel_from_prompt(target, NAME);
+    app.name_channel_from_prompt(target, NAME, false);
     assert!(edits().iter().any(suggestion));
     assert_eq!(app.automatic_channel_name(id), Some(NAME));
 
@@ -18892,13 +18947,13 @@ fn a_returned_draft_can_restart_a_preview_in_flight_during_first_send() {
     let _ = app.update(action(Action::DraftPermissionResolved(
         target,
         old_read,
-        Some("yolo".into()),
+        Some("yolo".into()).into(),
     )));
     assert_eq!(chat_runtime(&app, card).snapshot.permission_mode, None);
     let _ = app.update(action(Action::DraftPermissionResolved(
         new_target,
         new_read,
-        Some("manual".into()),
+        Some("manual".into()).into(),
     )));
     assert_eq!(
         chat_runtime(&app, card).snapshot.permission_mode.as_deref(),
@@ -32000,7 +32055,7 @@ fn a_close_the_exit_does_not_hear_is_reported_at_the_next_launch() {
         let receipt = app.durable.stopping_chats[0].close_receipt.unwrap();
         let window = window::Id::unique();
         app.core.set_main_window_id(Some(window));
-        let _ = app.update(Message::WindowCloseRequested(window));
+        let _ = app.commit_application_exit(None);
         let _ = app.update(Message::WindowClosed(window));
         let _ = app.update(Message::LanguageServersReaped);
         assert!(!app.exit.unwrap().is_complete());

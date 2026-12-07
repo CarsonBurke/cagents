@@ -9,13 +9,21 @@ use super::{
 };
 use cagents::device_service::{MAX_DEVICE_IMAGE_BYTES, Reply, mutation_lock};
 use cagents::fs_safety;
+use cagents::process::{CommandSpec, ProcessFailure, ProcessOutput, SystemProcessExecutor};
 use cagents::repository::{MentionFilesRead, MentionFilesUnavailable};
-use std::path::PathBuf;
+use std::{os::fd::BorrowedFd, path::PathBuf};
 
 pub fn execute(request: String) -> Result<Reply, String> {
+    execute_for_peer(request, None)
+}
+
+pub fn execute_for_peer(
+    request: String,
+    output_peer: Option<BorrowedFd<'_>>,
+) -> Result<Reply, String> {
     serde_json::from_str(&request)
         .map_err(|error| format!("{UNREADABLE_REQUEST}: {error}"))
-        .and_then(repository)
+        .and_then(|request| repository(request, MAX_DEVICE_IMAGE_BYTES, output_peer))
         .map(Reply::Repository)
 }
 
@@ -44,7 +52,11 @@ fn select_repository_worktree(request: &mut RepositoryRequest) -> Result<PathBuf
 }
 
 /// Answers a device window's source-control request, as JSON text.
-fn repository(mut request: RepositoryRequest) -> Result<String, String> {
+fn repository(
+    mut request: RepositoryRequest,
+    reply_limit: usize,
+    output_peer: Option<BorrowedFd<'_>>,
+) -> Result<String, String> {
     // A mention's listing names why it can't be had as a value, so the
     // window can tell a missing folder or an outsized listing from a failure.
     let mention = matches!(request, RepositoryRequest::MentionFiles { .. });
@@ -70,6 +82,12 @@ fn repository(mut request: RepositoryRequest) -> Result<String, String> {
         RepositoryRequest::Diff(_) => {
             "This comparison is too large to send from the device. Open the file on the device instead."
         }
+        RepositoryRequest::FileInventory { .. } => {
+            "This checkout has too many files to list from the device. Browse its folders instead."
+        }
+        RepositoryRequest::Review { .. } => {
+            "This part of the review is too large to send from the device. Open the pull request on GitHub instead."
+        }
         _ => {
             "The device's answer is too large to send. Run git in a terminal on the device instead."
         }
@@ -79,8 +97,17 @@ fn repository(mut request: RepositoryRequest) -> Result<String, String> {
         .then(|| fs_safety::Root::open(&worktree))
         .transpose()
         .map_err(|error| error.to_string())?;
+    // A pane's save also waits for Device files' save of the same file,
+    // which holds only the file. The worktree is always taken first.
+    let file = match &request {
+        RepositoryRequest::WriteFile(write) => Some(mutation_lock(worktree.join(&write.path))),
+        _ => None,
+    };
     let lock = selected.as_ref().map(|_| mutation_lock(worktree));
     let _guard = lock
+        .as_ref()
+        .map(|lock| lock.lock().unwrap_or_else(|poison| poison.into_inner()));
+    let _file_guard = file
         .as_ref()
         .map(|lock| lock.lock().unwrap_or_else(|poison| poison.into_inner()));
     if let Some(selected) = &selected {
@@ -88,7 +115,10 @@ fn repository(mut request: RepositoryRequest) -> Result<String, String> {
             .map_err(|error| error.to_string())?;
     }
     let cancellation = CancellationToken::new();
-    let reply = if let Some(executor) = DeadlineExecutor::for_request(&request) {
+    let reply = if let Some(peer) = output_peer.filter(|_| mention) {
+        let service = RepositoryService::new("git", std::sync::Arc::new(MentionExecutor(peer)));
+        run(request, &service, selected.as_ref(), &cancellation)
+    } else if let Some(executor) = DeadlineExecutor::for_request(&request) {
         let service = RepositoryService::new("git", std::sync::Arc::new(executor));
         run(request, &service, selected.as_ref(), &cancellation)
     } else {
@@ -102,13 +132,26 @@ fn repository(mut request: RepositoryRequest) -> Result<String, String> {
     .map_err(|error| error.to_string())?
     .bounded(MAX_REMOTE_DIFF_SIDE_BYTES);
     let encoded = serde_json::to_string(&reply).map_err(|error| error.to_string())?;
-    if encoded.len() > MAX_DEVICE_IMAGE_BYTES {
+    if encoded.len() > reply_limit {
         if mention {
             return unavailable(MentionFilesUnavailable::TooLarge);
         }
         return Err(too_large.into());
     }
     Ok(encoded)
+}
+
+/// Once its reply is unreachable, a mention listing has no other effects to finish.
+struct MentionExecutor<'a>(BorrowedFd<'a>);
+
+impl cagents::process::ProcessExecutor for MentionExecutor<'_> {
+    fn execute(
+        &self,
+        command: &CommandSpec,
+        cancellation: &CancellationToken,
+    ) -> Result<ProcessOutput, ProcessFailure> {
+        SystemProcessExecutor.execute_with_output_peer(command, cancellation, Some(self.0))
+    }
 }
 
 /// Bounds a request that waits on the network: a push, which holds the
@@ -120,6 +163,69 @@ struct DeadlineExecutor {
     deadline: std::time::Instant,
     /// The longest any one command may run.
     per_command: std::time::Duration,
+    /// A review's: its output is capped to fit in the answer, and its Git
+    /// and gh are [`confined`].
+    review: bool,
+}
+
+/// The most a review's command may print on the device, so what the review
+/// makes of it fits in one IPC frame.
+const MAX_REVIEW_STDOUT_BYTES: usize = 4 * 1024 * 1024;
+
+/// The environment that would lead gh or Git away from the checkout and
+/// repository the daemon chose, or have them say more than they should.
+const REVIEW_REMOVED_ENVIRONMENT: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GH_HOST",
+    "GH_REPO",
+    "GH_DEBUG",
+    "GH_FORCE_TTY",
+];
+
+/// `command`, a review's, confined to what the daemon chose: Git without
+/// hooks, a file system monitor or a bare repository it happens upon,
+/// neither program paging or prompting, and neither pointed elsewhere by the
+/// daemon's own environment. The system's Git configuration stays: it is the
+/// administrator's, and holds the credential helpers, proxies and
+/// certificates a fetch may need.
+pub(crate) fn confined(command: &cagents::process::CommandSpec) -> cagents::process::CommandSpec {
+    let mut command = command.clone();
+    if command.program == std::path::Path::new("git") {
+        let mut arguments: Vec<std::ffi::OsString> = [
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "safe.bareRepository=explicit",
+        ]
+        .into_iter()
+        .map(Into::into)
+        .collect();
+        arguments.append(&mut command.arguments);
+        command.arguments = arguments;
+        command = command
+            .env("GIT_PAGER", "cat")
+            .env("GIT_TERMINAL_PROMPT", "0");
+    } else {
+        command = command
+            .env("GH_PAGER", "cat")
+            .env("GH_PROMPT_DISABLED", "1");
+    }
+    for name in REVIEW_REMOVED_ENVIRONMENT {
+        command = command.env_remove(name);
+    }
+    command
 }
 
 impl DeadlineExecutor {
@@ -134,11 +240,14 @@ impl DeadlineExecutor {
             RepositoryRequest::GitHub { .. } | RepositoryRequest::CreatePullRequest { .. } => {
                 (Duration::from_secs(90), Duration::from_secs(60))
             }
+            // A review's operation may page through several reads.
+            RepositoryRequest::Review { .. } => (Duration::from_secs(100), Duration::from_secs(60)),
             _ => return None,
         };
         Some(Self {
             deadline: std::time::Instant::now() + budget,
             per_command,
+            review: matches!(request, RepositoryRequest::Review { .. }),
         })
     }
 }
@@ -162,9 +271,14 @@ impl cagents::process::ProcessExecutor for DeadlineExecutor {
             ));
         }
         let limit = remaining.min(self.per_command);
-        let command = command
+        let mut command = command
             .clone()
             .timeout(command.timeout.map_or(limit, |timeout| timeout.min(limit)));
+        if self.review {
+            command = confined(&command);
+            command.stdout_limit = command.stdout_limit.min(MAX_REVIEW_STDOUT_BYTES);
+            command.stderr_limit = command.stderr_limit.min(MAX_REVIEW_STDOUT_BYTES / 4);
+        }
         SystemProcessExecutor.execute(&command, cancellation)
     }
 }

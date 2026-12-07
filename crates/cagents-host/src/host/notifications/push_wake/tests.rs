@@ -711,3 +711,66 @@ fn the_push_services_answers_are_read_as_failures() {
         assert_eq!(result, Err(expected), "{status}");
     }
 }
+
+#[test]
+fn closing_an_agent_the_phone_was_woken_for_clears_it() {
+    let mut fixture = Fixture::new();
+    let mut wakes = Wakes::default();
+    let start = Instant::now();
+    fixture.poll(&mut wakes, start, false, ok);
+    let waiting = fixture.record(Kind::Waiting);
+    fixture.poll(&mut wakes, start, false, ok);
+    let woke = start + URGENT_COALESCE;
+    assert_eq!(fixture.poll(&mut wakes, woke, false, ok).0, [Wake::Needs]);
+
+    // Closing the agent retires its notice rather than reading it.
+    fixture.journal.retire(waiting.event.target()).unwrap();
+    let closed = woke + MIN_INTERVAL;
+    assert_eq!(fixture.poll(&mut wakes, closed, false, ok).0, []);
+    assert_eq!(
+        fixture
+            .poll(&mut wakes, closed + QUIET_COALESCE, false, ok)
+            .0,
+        [Wake::Clear]
+    );
+}
+
+#[test]
+fn an_agent_asking_soon_after_a_close_carries_its_clear() {
+    // A clear waits 30 s for company; a "needs you" wake that comes first
+    // takes it along, since every wake has the phone check all of its
+    // notifications again.
+    let mut fixture = Fixture::new();
+    let mut wakes = Wakes::default();
+    let start = Instant::now();
+    fixture.poll(&mut wakes, start, false, ok);
+    let waiting = fixture.record(Kind::Waiting);
+    fixture.poll(&mut wakes, start, false, ok);
+    let woke = start + URGENT_COALESCE;
+    assert_eq!(fixture.poll(&mut wakes, woke, false, ok).0, [Wake::Needs]);
+
+    fixture.journal.retire(waiting.event.target()).unwrap();
+    let closed = woke + MIN_INTERVAL;
+    assert_eq!(fixture.poll(&mut wakes, closed, false, ok).0, []);
+    let asked = closed + Duration::from_secs(13);
+    fixture.record(Kind::Waiting);
+    assert_eq!(fixture.poll(&mut wakes, asked, false, ok).0, []);
+    assert_eq!(
+        fixture
+            .poll(&mut wakes, asked + URGENT_COALESCE, false, ok)
+            .0,
+        [Wake::Needs]
+    );
+    // Nothing is left to send at the clear's own time.
+    assert_eq!(
+        fixture
+            .poll(
+                &mut wakes,
+                closed + QUIET_COALESCE + MIN_INTERVAL,
+                false,
+                ok
+            )
+            .0,
+        []
+    );
+}
