@@ -216,6 +216,27 @@ fn a_device_first_send_waits_for_the_current_permission_answer() {
             target,
             2,
             DraftPermissionReading::Device(DraftPermissionResolution {
+                mode: None,
+                apply_remembered: false,
+            }),
+        )));
+        drop(app.start_chat_draft_on(target, None, backend.clone()));
+        let draft = runtime(&app, card);
+        assert_eq!(draft.chosen_permission_mode(), None);
+        assert_eq!(draft.session, source);
+        assert_eq!(draft.composer.text(), "First prompt remains local");
+        assert_eq!(draft.attachments, attachments);
+        assert!(!app.chat_ui.draft_checkpoints.contains_key(&card));
+        no_starter(&app, card);
+
+        app.chat_card_runtime_mut(target)
+            .unwrap()
+            .draft_permission
+            .pending = Some(3);
+        drop(app.handle_chat_ui(Action::DraftPermissionResolved(
+            target,
+            3,
+            DraftPermissionReading::Device(DraftPermissionResolution {
                 mode: Some(mode.into()),
                 apply_remembered,
             }),

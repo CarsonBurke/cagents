@@ -465,4 +465,28 @@ fn a_device_checks_the_remembered_mode_in_the_bound_account_home() {
             apply_remembered: false,
         }
     );
+
+    let project_settings = project.join(".claude");
+    std::fs::create_dir(&project_settings).unwrap();
+    std::fs::write(
+        project_settings.join("settings.json"),
+        r#"{"permissions":{"defaultMode":"plan"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        ask_preference(),
+        wire::DraftPermissionResolution {
+            mode: None,
+            apply_remembered: false
+        },
+        "a display default must not override the checkout's policy"
+    );
+    assert!(matches!(
+        ask(&Request::DraftPermission { launch: launch.clone(), remembered: None }).unwrap(),
+        Reply::DraftPermission(Some(mode)) if mode == "manual"
+    ));
+    assert!(matches!(
+        ask(&Request::DraftPermission { launch, remembered: Some("plan".into()) }).unwrap(),
+        Reply::DraftPermissionResolved(wire::DraftPermissionResolution { mode: Some(mode), apply_remembered: true }) if mode == "plan"
+    ));
 }
