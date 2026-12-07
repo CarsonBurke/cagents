@@ -45,6 +45,8 @@ const BUNDLED: &[&str] = &[
     "7899c1780aabf50350e887aa506e22ae8b5a7db8abeec6c13258e399723dbb2b",
     // #7049: account list and account info say where plans and allowances are.
     "2f2055140f4c9fbfaddb949d38e92b3cc614b770489d58737943e6fa285c02a3",
+    // #7062: --account takes an account's name, email or email local part.
+    "b0d5ea094fe477481259bfefa236d84ad634e72718bd2005229c128d9066e037",
 ];
 
 /// Recognized copies of the retired cagents-agents skill, used only for cleanup.

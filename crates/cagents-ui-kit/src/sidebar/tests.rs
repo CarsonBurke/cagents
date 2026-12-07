@@ -4492,7 +4492,7 @@ fn project_hover_commands_preserve_disclosure_position_and_reserve_only_visible_
                 Id::new("test.worktree"),
             ),
         ],
-        project_icon_action(
+        icon_action(
             Icon::ChevronDown,
             "Collapse",
             None,
@@ -12021,9 +12021,15 @@ fn a_row_being_deleted_is_inert_and_a_failed_one_offers_a_retry() {
         }
     }
 
-    entry.worktrees[1].deletion = Some(RowDeletion::Failed("The worktree has changes".into()));
-    entry.channels[0].deletion = Some(RowDeletion::Failed("Daemon unreachable".into()));
-    let model = SidebarModel::ready(SidebarMode::Expanded, vec![entry]);
+    entry.worktrees[1].deletion = Some(RowDeletion::Failed {
+        reason: "The worktree has changes".into(),
+        can_keep: true,
+    });
+    entry.channels[0].deletion = Some(RowDeletion::Failed {
+        reason: "Daemon unreachable".into(),
+        can_keep: true,
+    });
+    let model = SidebarModel::ready(SidebarMode::Expanded, vec![entry.clone()]);
     let actions = frame_enter_presses(&renderer, body(&model, &state, false, false));
     assert!(
         opens(&actions, doomed),
@@ -12069,6 +12075,18 @@ fn a_row_being_deleted_is_inert_and_a_failed_one_offers_a_retry() {
             .any(|name| name.ends_with("could not be deleted: The worktree has changes")),
         "{names:?}"
     );
+    entry.channels[0].deletion = Some(RowDeletion::Failed {
+        reason: "Daemon unreachable".into(),
+        can_keep: false,
+    });
+    let model = SidebarModel::ready(SidebarMode::Expanded, vec![entry]);
+    let actions = frame_enter_presses(&renderer, body(&model, &state, false, false));
+    assert!(actions.contains(&SidebarAction::RetryChannelDeletion {
+        channel_id: channel
+    }));
+    assert!(!actions.contains(&SidebarAction::DismissChannelDeletion {
+        channel_id: channel
+    }));
 }
 
 #[test]
@@ -15903,7 +15921,7 @@ fn inspector_panels_split_out_their_title_and_controls() {
     assert!(unbound.footer.is_none());
 }
 
-/// More files than a page pins Previous and Next below what the card
+/// More files than a page pins the page controls below what the card
 /// scrolls, so turning a page leaves them under the pointer.
 #[test]
 fn the_inspector_pins_the_files_pager_below_the_rows() {
@@ -15917,12 +15935,17 @@ fn the_inspector_pins_the_files_pager_below_the_rows() {
     let files = files_inspector_panel(&model, &state, false);
     let body = accessible_names(&renderer, files.body);
     assert!(
-        !body.iter().any(|name| name == "Next" || name == "Previous"),
+        !body
+            .iter()
+            .any(|name| name == "Next page" || name == "Previous page"),
         "{body:?}"
     );
     let footer = accessible_names(&renderer, files.footer.expect("the pager"));
-    assert!(footer.iter().any(|name| name == "Next"), "{footer:?}");
-    assert!(footer.iter().any(|name| name == "Previous"), "{footer:?}");
+    assert!(footer.iter().any(|name| name == "Next page"), "{footer:?}");
+    assert!(
+        footer.iter().any(|name| name == "Previous page"),
+        "{footer:?}"
+    );
 }
 
 /// The commit box comes with the Uncommitted view while there is something

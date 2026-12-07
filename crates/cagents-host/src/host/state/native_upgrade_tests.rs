@@ -2312,26 +2312,15 @@ fn upgrade_restore_stops_only_the_conversations_whose_restart_fails() {
         "the successor did not deliver the accepted messages",
     );
     courier.wake_and_wait_for_scan();
-    let delivered = fs::read_to_string(root.join("queued-provider-inputs")).unwrap();
-    let sent_to = |thread: &str| {
-        delivered
-            .lines()
-            .filter(|line| line.split_once(' ').is_some_and(|(to, _)| to == thread))
-            .collect::<Vec<_>>()
-    };
+    let recorded_inputs = |thread| fs::read_to_string(fixture_input_log(&root, thread)).unwrap();
     assert_eq!(
-        sent_to(restarted),
-        [
-            format!("{restarted} {CONTINUED}"),
-            format!("{restarted} {FIRST_MESSAGE}"),
-            format!("{restarted} {QUEUED_PROMPT}"),
-            format!("{restarted} {SECOND_MESSAGE}"),
-        ],
+        recorded_inputs(restarted).lines().collect::<Vec<_>>(),
+        [CONTINUED, FIRST_MESSAGE, QUEUED_PROMPT, SECOND_MESSAGE],
         "the restored provider must carry on the stopped turn, then get each queued prompt and message once, on the exact conversation and in order",
     );
     assert_eq!(
-        sent_to(retained),
-        [format!("{retained} {CONTINUED}")],
+        recorded_inputs(retained).lines().collect::<Vec<_>>(),
+        [CONTINUED],
         "the conversation kept running must carry on its stopped turn once",
     );
     drop(courier);
@@ -3149,6 +3138,11 @@ fn fixture_thread() -> String {
     std::env::var("CAGENTS_UPGRADE_THREAD").unwrap_or_else(|_| THREAD.into())
 }
 
+// Each provider can record inputs while another is handling its continuation.
+fn fixture_input_log(root: &std::path::Path, thread: &str) -> std::path::PathBuf {
+    root.join(format!("queued-provider-inputs-{thread}"))
+}
+
 fn provider() {
     let thread = fixture_thread();
     let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_UPGRADE_ROOT").unwrap());
@@ -3240,7 +3234,7 @@ fn provider() {
                         let mut log = fs::OpenOptions::new()
                             .create(true)
                             .append(true)
-                            .open(root.join("queued-provider-inputs"))
+                            .open(fixture_input_log(&root, &thread))
                             .unwrap();
                         let mut bodies = [FIRST_MESSAGE, SECOND_MESSAGE, QUEUED_PROMPT]
                             .into_iter()
@@ -3254,7 +3248,7 @@ fn provider() {
                             bodies.next().is_none(),
                             "two messages in one provider prompt"
                         );
-                        writeln!(log, "{thread} {body}").unwrap();
+                        writeln!(log, "{body}").unwrap();
                         completion = Some(json!({"id":turn,"status":"completed","items":[]}));
                     } else {
                         assert!(active.replace(turn.clone()).is_none());

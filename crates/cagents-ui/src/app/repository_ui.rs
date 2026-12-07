@@ -223,6 +223,7 @@ impl Cagents {
             self.persist();
         }
         if let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) {
+            let settled = !runtime.blocks_navigation();
             let navigation = runtime.navigation();
             let stored = self.durable.repository_navigation.get(&card);
             if stored != navigation.as_ref() {
@@ -234,6 +235,9 @@ impl Cagents {
                 }
                 // No view reads where an editor is.
                 tasks.push(self.save_snapshot_soon());
+            }
+            if settled {
+                tasks.push(self.reconcile_released_editor_placement(card));
             }
         }
         self.refresh_retained_editor_change(card);

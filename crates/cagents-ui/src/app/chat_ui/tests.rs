@@ -13611,7 +13611,7 @@ fn a_refused_first_prompt_name_is_offered_again_from_a_chat_on_no_screen() {
         })
     };
 
-    app.name_channel_from_prompt(target, "Plan the quarterly roadmap review");
+    app.name_channel_from_prompt(target, "Plan the quarterly roadmap review", false);
     assert!(suggested(5));
     assert_eq!(
         app.durable.channels[0].title,
@@ -13634,7 +13634,7 @@ fn a_refused_first_prompt_name_is_offered_again_from_a_chat_on_no_screen() {
 
     // A later prompt never renames a named channel.
     app.chat_ui.channel_names.clear();
-    app.name_channel_from_prompt(target, "A later prompt must not replace it");
+    app.name_channel_from_prompt(target, "A later prompt must not replace it", false);
     assert!(app.chat_ui.channel_names.is_empty());
     assert_eq!(
         app.durable.channels[0].title,
@@ -13693,7 +13693,7 @@ fn a_cleared_channel_name_takes_its_conversation_name_again() {
         drop(app.update_chrome(Chrome::RenameSubmit));
         assert!(app.pane_rename_surface().is_none());
     };
-    app.name_channel_from_prompt(target, NAME);
+    app.name_channel_from_prompt(target, NAME, false);
     assert!(edits().iter().any(suggestion));
     assert_eq!(app.automatic_channel_name(id), Some(NAME));
 

@@ -19401,6 +19401,7 @@ impl Cagents {
                 if !self.project_ui.closing.is_empty() {
                     tasks.push(self.complete_closed_projects());
                 }
+                tasks.push(self.reconcile_released_editor_placements());
                 Task::batch(tasks)
             }
             Message::Repository(action) => {

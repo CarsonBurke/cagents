@@ -4,8 +4,8 @@ use crate::agent::Provider;
 pub enum AccountCommand {
     /// Spend an available reset after confirming the account and scope.
     Reset {
-        /// Stable provider/account ID from account list.
-        account: crate::account::AccountId,
+        /// The account, by email, label, the part of its email before @, or ID.
+        account: crate::account::reference::AccountRef,
         /// Window to refill, or the original scope label when retrying a reset.
         #[arg(long)]
         scope: Option<String>,
@@ -36,42 +36,45 @@ pub enum AccountCommand {
         /// Provider whose default changes. OMP accepts automatic only.
         #[arg(value_parser = super::agents::parse_provider)]
         provider: crate::agent::Provider,
-        /// A full ID from account list (for example claude/system), or automatic.
-        selection: crate::account::preferences::DefaultSelection,
+        /// An account of that provider, by email, label, the part of its email before @, or ID; or automatic.
+        selection: DefaultChoice,
     },
     /// Forget a linked account or a managed Antigravity account.
     #[command(after_help = "Deleting managed account files is not available.")]
     Remove {
-        /// Stable account ID from account list on the selected device.
-        account: crate::account::AccountId,
+        /// The account, by email, label, the part of its email before @, or ID.
+        account: crate::account::reference::AccountRef,
         /// Confirm forgetting the registration and keeping its files.
         #[arg(long, required = true)]
         yes: bool,
     },
     /// Count saved conversations in a managed account's home.
     RemovalPlan {
-        /// Stable account ID from account list on the selected device.
-        account: crate::account::AccountId,
+        /// The account, by email, label, the part of its email before @, or ID.
+        account: crate::account::reference::AccountRef,
     },
     /// Sign out a managed account and keep its history.
     Archive {
-        /// Stable account ID from account list on the selected device.
-        account: crate::account::AccountId,
-        /// Copy saved conversations to this active account before signing out.
+        /// The account, by email, label, the part of its email before @, or ID.
+        account: crate::account::reference::AccountRef,
+        /// Copy saved conversations to this active account of the same provider before signing out.
         #[arg(long)]
-        move_to: Option<crate::account::AccountId>,
+        move_to: Option<crate::account::reference::AccountRef>,
         /// Confirm signing out and removing this account from routing.
         #[arg(long, required = true)]
         yes: bool,
     },
     /// List accounts with their plan and what is left of each.
     #[command(
-        after_help = "One row per active account, and the one your session runs on even if it is archived: its stable ID, name, default and current markers, plan, and the window that limits it most, with what is left and when it resets. Plans and allowances are the selected daemon's last reading; nothing is probed, so an account it has not read shows unknown. For every window, resets and extra usage, use account info."
+        after_help = "One row per active account, and the one your session runs on even if it is archived: its provider and name, default and current markers, plan, and the window that limits it most, with what is left and when it resets. Plans and allowances are the selected daemon's last reading; nothing is probed, so an account it has not read shows unknown. For every window, resets and extra usage, use account info.\n\nEvery --account, and account default, takes an account by its email or label as listed here, by the part of its email before @ (plan1 for plan1@example.com), after its provider where two providers share it (claude/plan1), or by its ID. A name that matches no account, or more than one, is refused with the accounts it could mean."
     )]
     List {
         /// Limit rows to claude, codex, agy, muse, or omp; never probe its CLI.
         #[arg(long, value_parser = super::agents::parse_provider)]
         provider: Option<crate::agent::Provider>,
+        /// Add each account's stable ID; --json always includes it.
+        #[arg(long)]
+        ids: bool,
     },
     /// Show each account's plan, usage windows, resets and extra usage in detail.
     #[command(
@@ -81,13 +84,35 @@ pub enum AccountCommand {
         /// Limit account rows to claude, codex, agy, muse, or omp.
         #[arg(long, value_parser = super::agents::parse_provider)]
         provider: Option<crate::agent::Provider>,
-        /// Select a stable provider/account ID from this report.
+        /// Show one account, by email, label, the part of its email before @, or ID.
         #[arg(long)]
-        account: Option<crate::account::AccountId>,
+        account: Option<crate::account::reference::AccountRef>,
         /// Ask this account's provider CLI for fresh usage. Requires --account.
         #[arg(long, requires = "account")]
         refresh: bool,
+        /// Add each account's stable ID; --json always includes it.
+        #[arg(long)]
+        ids: bool,
     },
+}
+
+/// The account `account default` chooses: one of the provider's accounts,
+/// however a command names it, or automatic routing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DefaultChoice {
+    Automatic,
+    Account(crate::account::reference::AccountRef),
+}
+
+impl std::str::FromStr for DefaultChoice {
+    type Err = String;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if value.trim().eq_ignore_ascii_case("automatic") {
+            Ok(Self::Automatic)
+        } else {
+            value.parse().map(Self::Account)
+        }
+    }
 }
 
 pub fn parse_link_provider(value: &str) -> Result<Provider, String> {

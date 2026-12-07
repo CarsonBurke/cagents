@@ -166,8 +166,14 @@ fn publish(
     active: &dyn Fn() -> Result<(), String>,
 ) -> Result<crate::chat::Attachment, StagingError> {
     if !crate::device::is_remote() {
-        return crate::chat::attachment_assets::stage_validated(bytes, name, extension, max_bytes)
-            .map_err(storage_error);
+        return crate::chat::attachment_assets::stage_validated_while(
+            bytes,
+            name,
+            extension,
+            max_bytes,
+            || active().is_ok(),
+        )
+        .map_err(storage_error);
     }
     let total = bytes.len() as u64;
     progress(0, total);

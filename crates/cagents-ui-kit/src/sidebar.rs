@@ -534,7 +534,11 @@ pub struct WorktreeOperationRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RowDeletion {
     Deleting,
-    Failed(Box<str>),
+    Failed {
+        reason: Box<str>,
+        /// The user may keep this row only while its parent remains open.
+        can_keep: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -7224,47 +7228,38 @@ fn header<'a>(
     let mut actions: Vec<Element<'a, SidebarAction>> = Vec::with_capacity(5);
     if !model.projects.is_empty() {
         let attention = state.filter == SidebarFilter::Attention;
-        actions.push(crate::interaction::tooltip(
-            crate::interaction::pressed(
-                centered_icon_button(Icon::Attention, ICON_CONTROL_SIZE, ICON_CONTROL_SIZE)
-                    .class(sidebar_button_style(attention))
-                    .id(attention_filter_focus_id())
-                    .name("Show projects needing attention")
-                    .selected(attention)
-                    .on_press_maybe(gated(
-                        SidebarAction::SetFilter(if attention {
-                            SidebarFilter::All
-                        } else {
-                            SidebarFilter::Attention
-                        }),
-                        modal_open,
-                    )),
-                attention,
-            ),
-            // One chord turns the filter on and off, so it shows with
-            // either name.
-            crate::workspace_widget::shortcut_tooltip_named(
-                crate::workspace_widget::GlobalShortcut::FilterAttention,
-                shortcuts,
-                if attention {
-                    "Show all projects"
+        actions.push(
+            crate::ui_controls::icon_button(
+                Icon::Attention,
+                // One chord turns the filter on and off, so it shows with
+                // either name.
+                crate::workspace_widget::shortcut_tooltip_named(
+                    crate::workspace_widget::GlobalShortcut::FilterAttention,
+                    shortcuts,
+                    if attention {
+                        "Show all projects"
+                    } else {
+                        "Show projects needing attention"
+                    },
+                ),
+            )
+            .name("Show projects needing attention")
+            .pressed(attention)
+            .id(attention_filter_focus_id())
+            .on_press_maybe(gated(
+                SidebarAction::SetFilter(if attention {
+                    SidebarFilter::All
                 } else {
-                    "Show projects needing attention"
-                },
-            ),
-        ));
+                    SidebarFilter::Attention
+                }),
+                modal_open,
+            ))
+            .into(),
+        );
         actions.push(checkouts_toggle(state, modal_open, shortcuts));
         let selected = search_toggle_lit(state);
-        let search_button = crate::interaction::tooltip(
-            crate::interaction::pressed(
-                centered_icon_button(Icon::Search, ICON_CONTROL_SIZE, ICON_CONTROL_SIZE)
-                    .class(sidebar_button_style(selected))
-                    .id(search_toggle_focus_id())
-                    .name("Search projects")
-                    .selected(selected)
-                    .on_press_maybe(gated(SidebarAction::ToggleControls, modal_open)),
-                selected,
-            ),
+        let search_button: Element<'a, SidebarAction> = crate::ui_controls::icon_button(
+            Icon::Search,
             // Closing the controls also ends the search, so say so.
             if state.controls_expanded && state.has_search_query() {
                 crate::interaction::TipBody::from("Close and clear search")
@@ -7275,7 +7270,12 @@ fn header<'a>(
                 )
                 .into()
             },
-        );
+        )
+        .name("Search projects")
+        .pressed(selected)
+        .id(search_toggle_focus_id())
+        .on_press_maybe(gated(SidebarAction::ToggleControls, modal_open))
+        .into();
         if compact {
             actions.push(crate::ui_controls::popover(
                 search_button,
@@ -7361,22 +7361,19 @@ fn checkouts_toggle(
     shortcuts: &crate::settings::KeyboardShortcuts,
 ) -> Element<'static, SidebarAction> {
     let shown = state.sidebar_worktrees.shows_checkouts();
-    crate::interaction::tooltip(
-        crate::interaction::pressed(
-            centered_icon_handle_button(worktree_icon(), ICON_CONTROL_SIZE, ICON_CONTROL_SIZE)
-                .class(sidebar_button_style(shown))
-                .id(checkouts_toggle_focus_id())
-                .name(CHECKOUTS_TOGGLE_NAME)
-                .selected(shown)
-                .on_press_maybe(gated(SidebarAction::ToggleCheckouts, modal_open)),
-            shown,
-        ),
+    crate::ui_controls::icon_button(
+        worktree_icon(),
         crate::workspace_widget::shortcut_tooltip_named(
             crate::workspace_widget::GlobalShortcut::ToggleCheckouts,
             shortcuts,
             checkouts_toggle_tooltip(state),
         ),
     )
+    .name(CHECKOUTS_TOGGLE_NAME)
+    .pressed(shown)
+    .id(checkouts_toggle_focus_id())
+    .on_press_maybe(gated(SidebarAction::ToggleCheckouts, modal_open))
+    .into()
 }
 
 /// What pressing the checkouts toggle does, in the view it changes.
@@ -8696,7 +8693,7 @@ fn project_view<'a>(
     );
 
     let disclosure: Element<'static, SidebarAction> = if has_children {
-        project_icon_action(
+        icon_action(
             if expanded {
                 Icon::ChevronDown
             } else {
@@ -8716,7 +8713,7 @@ fn project_view<'a>(
             .height(Length::Fixed(ICON_CONTROL_SIZE))
             .into()
     };
-    let add_worktree = project_icon_action(
+    let add_worktree = icon_action(
         Icon::WorktreeAdd,
         chrome.new_worktree_name.to_string(),
         gated(
@@ -8728,7 +8725,7 @@ fn project_view<'a>(
         ),
         chrome.new_worktree_id.clone(),
     );
-    let add_channel = project_icon_action(
+    let add_channel = icon_action(
         Icon::ChannelAdd,
         chrome.new_channel_name.to_string(),
         gated(SidebarAction::NewChannel { project_id }, modal_open),
@@ -9618,7 +9615,7 @@ fn rail_deletion_badges(
 ) -> rail::Badges {
     match deletion {
         Some(RowDeletion::Deleting) => rail::Badges::busy(),
-        Some(RowDeletion::Failed(_)) => rail::Badges::warning(),
+        Some(RowDeletion::Failed { .. }) => rail::Badges::warning(),
         None => rail::Badges::attention(attention),
     }
 }
@@ -9633,7 +9630,7 @@ fn rail_tooltip(
     let tip = crate::interaction::RichTip::new(tooltip.to_owned());
     match deletion.filter(|_| compact) {
         Some(RowDeletion::Deleting) => tip.note("Deleting…").into(),
-        Some(RowDeletion::Failed(reason)) => {
+        Some(RowDeletion::Failed { reason, .. }) => {
             tip.error(format!("Could not delete: {reason}")).into()
         }
         None => tooltip.to_owned().into(),
@@ -9667,10 +9664,10 @@ fn with_failed_deletion_answers(
     label: &str,
     answers: FailedDeletionAnswers,
 ) -> Element<'static, SidebarAction> {
-    if compact || !matches!(deletion, Some(RowDeletion::Failed(_))) {
+    let Some(RowDeletion::Failed { can_keep, .. }) = deletion.filter(|_| !compact) else {
         return row;
-    }
-    widget::row::with_capacity(3)
+    };
+    let mut row = widget::row::with_capacity(3)
         .align_y(Alignment::Center)
         .push(row)
         .push(icon_action(
@@ -9678,14 +9675,16 @@ fn with_failed_deletion_answers(
             format!("Retry deleting {label}"),
             answers.retry,
             answers.retry_id,
-        ))
-        .push(icon_action(
+        ));
+    if *can_keep {
+        row = row.push(icon_action(
             Icon::Close,
             format!("Keep {label} and dismiss the failed deletion"),
             answers.dismiss,
             answers.dismiss_id,
-        ))
-        .into()
+        ));
+    }
+    row.into()
 }
 
 /// A row's accessible name with the deletion it is part of.
@@ -9698,7 +9697,7 @@ fn with_deletion_name(
     match deletion {
         None => name,
         Some(RowDeletion::Deleting) => Cow::Owned(format!("Deleting {kind} {label}")),
-        Some(RowDeletion::Failed(reason)) => {
+        Some(RowDeletion::Failed { reason, .. }) => {
             Cow::Owned(format!("{name}, could not be deleted: {reason}"))
         }
     }
@@ -9771,7 +9770,7 @@ fn channel_view(
     if !compact {
         match deletion {
             Some(RowDeletion::Deleting) => content = content.push(design::caption("Deleting…")),
-            Some(RowDeletion::Failed(reason)) => {
+            Some(RowDeletion::Failed { reason, .. }) => {
                 content = content.push(deletion_failed_badge(reason))
             }
             None => {}
@@ -10462,7 +10461,7 @@ fn worktree_view(
     if !compact {
         match deletion {
             Some(RowDeletion::Deleting) => content = content.push(design::caption("Deleting…")),
-            Some(RowDeletion::Failed(reason)) => {
+            Some(RowDeletion::Failed { reason, .. }) => {
                 content = content.push(deletion_failed_badge(reason))
             }
             None => {}
@@ -12691,30 +12690,40 @@ fn file_pager<'a>(
             disabled,
         )
     };
-    Some(
-        widget::column::with_children(vec![
-            design::caption(format!(
-                "{}–{} of {total}",
-                page * MAX_VISIBLE_FILE_ROWS + 1,
-                ((page + 1) * MAX_VISIBLE_FILE_ROWS).min(total)
-            ))
+    Some(pager(
+        format!(
+            "{}–{} of {total}",
+            page * MAX_VISIBLE_FILE_ROWS + 1,
+            ((page + 1) * MAX_VISIBLE_FILE_ROWS).min(total)
+        ),
+        (page > 0).then(|| action(page - 1)).flatten(),
+        (page < last).then(|| action(page + 1)).flatten(),
+    ))
+}
+
+/// Turns the pages of a long list: the range shown, between the controls
+/// for the pages before and after it, as the editor's and PDF viewer's
+/// pagers do.
+fn pager<'a>(
+    range: String,
+    previous: Option<SidebarAction>,
+    next: Option<SidebarAction>,
+) -> Element<'a, SidebarAction> {
+    widget::row::with_children(vec![
+        crate::ui_controls::icon_button(Icon::ChevronLeft, "Previous page")
+            .on_press_maybe(previous)
             .into(),
-            widget::row::with_children(vec![
-                crate::ui_controls::button::secondary("Previous")
-                    .width(Length::Fill)
-                    .on_press_maybe((page > 0).then(|| action(page - 1)).flatten())
-                    .into(),
-                crate::ui_controls::button::secondary("Next")
-                    .width(Length::Fill)
-                    .on_press_maybe((page < last).then(|| action(page + 1)).flatten())
-                    .into(),
-            ])
-            .spacing(space::XS)
+        design::caption(range)
+            .width(Length::Fill)
+            .align_x(Alignment::Center)
             .into(),
-        ])
-        .spacing(space::XS)
-        .into(),
-    )
+        crate::ui_controls::icon_button(Icon::ChevronRight, "Next page")
+            .on_press_maybe(next)
+            .into(),
+    ])
+    .spacing(space::XS)
+    .align_y(Alignment::Center)
+    .into()
 }
 
 /// One bounded page of browsable file rows and the total visible row count.
@@ -12867,23 +12876,15 @@ fn change_pager<'a>(
             modal_open,
         )
     };
-    widget::row::with_children(vec![
-        crate::ui_controls::button::secondary("Previous")
-            .on_press_maybe((page > 0).then(|| action(page - 1)).flatten())
-            .into(),
-        design::caption(format!(
+    pager(
+        format!(
             "{}–{} of {total}",
             page * MAX_VISIBLE_CHANGE_ROWS + 1,
             ((page + 1) * MAX_VISIBLE_CHANGE_ROWS).min(total)
-        ))
-        .into(),
-        crate::ui_controls::button::secondary("Next")
-            .on_press_maybe((page < last).then(|| action(page + 1)).flatten())
-            .into(),
-    ])
-    .spacing(space::XS)
-    .align_y(Alignment::Center)
-    .into()
+        ),
+        (page > 0).then(|| action(page - 1)).flatten(),
+        (page < last).then(|| action(page + 1)).flatten(),
+    )
 }
 
 /// The tree/flat switch for a list of changed files, as one action that
@@ -14240,19 +14241,13 @@ fn commit_changes_section<'a>(
     let mut column = widget::column::with_capacity(5)
         .spacing(space::XS)
         .push(
-            button::custom(
-                widget::row::with_children(vec![
-                    Icon::ChevronLeft.handle().icon().size(ROW_ICON_SIZE).into(),
-                    design::body("History").into(),
-                ])
-                .spacing(space::XS)
-                .align_y(Alignment::Center),
-            )
-            .class(sidebar_button_style(false))
-            .on_press_maybe(gated(
-                SidebarAction::CloseCommit { key: key.clone() },
-                modal_open,
-            )),
+            crate::ui_controls::button::quiet("History")
+                .icon(Icon::ChevronLeft)
+                .name("Back to history")
+                .on_press_maybe(gated(
+                    SidebarAction::CloseCommit { key: key.clone() },
+                    modal_open,
+                )),
         )
         .push(design::heading(&*commit.chrome.subject).width(Length::Fill))
         .push(design::caption(&*commit.chrome.metadata).width(Length::Fill))
@@ -14267,15 +14262,13 @@ fn commit_changes_section<'a>(
             column = column
                 .push(design::caption(error).width(Length::Fill))
                 .push(
-                    button::custom(design::body("Try again"))
-                        .class(sidebar_button_style(false))
-                        .on_press_maybe(gated(
-                            SidebarAction::OpenCommit {
-                                key: key.clone(),
-                                oid: commit.oid.clone(),
-                            },
-                            modal_open,
-                        )),
+                    crate::ui_controls::button::secondary("Try again").on_press_maybe(gated(
+                        SidebarAction::OpenCommit {
+                            key: key.clone(),
+                            oid: commit.oid.clone(),
+                        },
+                        modal_open,
+                    )),
                 );
         }
         Some(Ok(entries)) => {
@@ -14782,71 +14775,35 @@ fn row_button_style<const HOVER: bool>(selected: bool) -> theme::Button {
     }
 }
 
-/// Compact source-control commands share the row height and hover geometry.
+/// One source-control command, as tall as the panel's dense rows.
 fn panel_icon_action<'a>(
     icon_name: Icon,
-    label: impl Into<Cow<'a, str>>,
+    label: impl Into<crate::interaction::TipBody<'a>>,
     action: Option<SidebarAction>,
     id: Id,
 ) -> Element<'a, SidebarAction> {
-    let label = label.into();
-    crate::interaction::tooltip(
-        button::custom(
-            widget::container(icon::icon(icon_name.handle()).size(ROW_ICON_SIZE))
-                .center(Length::Fill),
-        )
-        .class(sidebar_button_style(false))
+    crate::ui_controls::icon_button(icon_name, label)
+        .dense()
+        .on_press_maybe(action)
         .id(id)
-        .name(label.clone())
-        .padding(0)
-        .width(PANEL_ROW_HEIGHT)
-        .height(PANEL_ROW_HEIGHT)
-        .on_press_maybe(action),
-        label,
-    )
-}
-
-/// One icon command.
-fn project_icon_action<'a>(
-    icon_name: Icon,
-    label: impl Into<Cow<'a, str>>,
-    action: Option<SidebarAction>,
-    id: Id,
-) -> Element<'a, SidebarAction> {
-    let label = label.into();
-    crate::interaction::tooltip(
-        centered_icon_button(icon_name, ICON_CONTROL_SIZE, ICON_CONTROL_SIZE)
-            .class(sidebar_button_style(false))
-            .id(id)
-            .name(label.clone())
-            .on_press_maybe(action),
-        label,
-    )
+        .into()
 }
 
 /// A fixed-size icon target whose glyph sits in the middle of its whole
-/// hit area.
+/// hit area, for a row's hover-revealed delete: it spans the row's height
+/// and takes the row's style, so it reads as part of the row it ends rather
+/// than as a toolbar control laid over it.
 ///
 /// libcosmic's `button::icon` lays its glyph out in a row, and a row has no
 /// main-axis alignment: given a fixed width wider than the glyph, the glyph
-/// stays at the leading edge and the rest of the target is blank. Centering a
-/// glyph container inside a custom button keeps every sidebar icon command
-/// aligned however wide its slot is.
+/// stays at the leading edge and the rest of the target is blank.
 fn centered_icon_button<'a>(
     icon_name: Icon,
     width: f32,
     height: f32,
 ) -> button::Button<'a, SidebarAction> {
-    centered_icon_handle_button(icon_name.handle(), width, height)
-}
-
-fn centered_icon_handle_button<'a>(
-    icon: widget::icon::Handle,
-    width: f32,
-    height: f32,
-) -> button::Button<'a, SidebarAction> {
     button::custom(
-        widget::container(widget::icon(icon).size(ROW_ICON_SIZE))
+        widget::container(widget::icon(icon_name.handle()).size(ROW_ICON_SIZE))
             .class(design::transparent())
             .center(Length::Fill),
     )

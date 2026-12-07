@@ -91,13 +91,14 @@ def unlink_fixture_file(variable, path):
 
 
 @contextmanager
-def atomic_fixture_write(variable, path):
-    """Stage beside a checked destination, then atomically replace its entry."""
+def atomic_fixture_write(variable, path, mode="w"):
+    """Stage beside a checked destination, then atomically replace its entry.
+    ``mode`` is ``"w"`` for text or ``"wb"`` for bytes."""
     path = _checked_entry(variable, path)
     path.parent.mkdir(parents=True, exist_ok=True)
     pending = None
     try:
-        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, prefix=f".{path.name}-",
+        with tempfile.NamedTemporaryFile(mode=mode, dir=path.parent, prefix=f".{path.name}-",
                                          delete=False) as stream:
             pending = Path(stream.name)
             yield stream

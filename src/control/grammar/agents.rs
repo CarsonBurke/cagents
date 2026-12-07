@@ -2,7 +2,7 @@
 use super::standard_input;
 use super::{FIELDS_HELP, PathBuf, Subcommand, parse_positive_seconds};
 use crate::{
-    account::AccountId,
+    account::reference::AccountRef,
     agent::Provider,
     model::{AgentId, ChannelId, RunId},
 };
@@ -50,8 +50,10 @@ pub enum AgentCommand {
         #[arg(long, conflicts_with = "channel")]
         worktree: Option<PathBuf>,
         #[arg(long)]
-        #[arg(help = "Stable account ID: provider/system or provider/UUID")]
-        account: Option<AccountId>,
+        #[arg(
+            help = "Account of the agent's provider, by email, label, the part of its email before @ (such as plan1), or ID; see cagents account list"
+        )]
+        account: Option<AccountRef>,
         #[arg(long, default_value = "chat", value_parser = ["chat", "terminal"])]
         #[arg(help = "How the session is presented")]
         surface: String,

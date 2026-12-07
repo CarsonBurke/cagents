@@ -819,6 +819,7 @@ collect_storage() (
                 # Only named cache files, even when two XDG roots are the same.
                 prune_instance_files "$instance_cache" \
                     -name account-usage.json -o -name '.account-usage.*' \
+                    -o -name account-usage-history.bin -o -name '.account-usage-history.*' \
                     -o -name prompt-cache.json -o -name '.prompt-cache.*' \
                     -o -name resume-catalog -o -name '.resume-catalog.*'
             fi

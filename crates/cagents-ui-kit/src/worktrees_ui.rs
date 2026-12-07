@@ -714,7 +714,7 @@ fn row_name(
     let mut name = match &worktree.deletion {
         // Pressing a row being deleted goes nowhere.
         Some(RowDeletion::Deleting) => format!("{}, deleting", worktree.label()),
-        Some(RowDeletion::Failed(_)) => format!("Open {}, delete failed", worktree.label()),
+        Some(RowDeletion::Failed { .. }) => format!("Open {}, delete failed", worktree.label()),
         None => format!("Open {}", worktree.label()),
     };
     if primary {
@@ -1223,19 +1223,19 @@ impl<'a> View<'a> {
         let id = operation.id;
         if failed && operation.reopenable {
             row.push(
-                widget::button::standard("Edit…")
+                crate::ui_controls::button::secondary("Edit…")
                     .on_press_maybe(self.sidebar(SidebarAction::EditWorktreeOperation(id)))
                     .into(),
             );
             row.push(
-                widget::button::standard("Retry")
+                crate::ui_controls::button::secondary("Retry")
                     .on_press_maybe(self.sidebar(SidebarAction::RetryWorktreeOperation(id)))
                     .into(),
             );
         }
         if operation.cancellable {
             row.push(
-                widget::button::standard("Cancel")
+                crate::ui_controls::button::secondary("Cancel")
                     .on_press_maybe(self.sidebar(SidebarAction::CancelWorktreeOperation(id)))
                     .into(),
             );
@@ -1405,30 +1405,32 @@ impl<'a> View<'a> {
                     .class(cosmic::theme::Text::Custom(design::muted_text))
                     .into(),
             ),
-            Some(RowDeletion::Failed(reason)) => {
+            Some(RowDeletion::Failed { reason, can_keep }) => {
                 second.push(crate::interaction::tooltip(
                     badge("Delete failed", Tone::Themed(design::destructive_color)),
                     reason.to_string(),
                 ));
                 second.push(
-                    widget::button::standard("Retry delete")
+                    crate::ui_controls::button::secondary("Retry delete")
                         .on_press_maybe(self.sidebar(SidebarAction::RetryWorktreeDeletion {
                             project_id: project.id,
                             worktree_id: worktree.id,
                         }))
                         .into(),
                 );
-                second.push(
-                    icon_button(
-                        Icon::Close,
-                        "Keep the worktree and dismiss the failed deletion",
-                    )
-                    .on_press_maybe(self.sidebar(SidebarAction::DismissWorktreeDeletion {
-                        project_id: project.id,
-                        worktree_id: worktree.id,
-                    }))
-                    .into(),
-                );
+                if *can_keep {
+                    second.push(
+                        icon_button(
+                            Icon::Close,
+                            "Keep the worktree and dismiss the failed deletion",
+                        )
+                        .on_press_maybe(self.sidebar(SidebarAction::DismissWorktreeDeletion {
+                            project_id: project.id,
+                            worktree_id: worktree.id,
+                        }))
+                        .into(),
+                    );
+                }
             }
             None => {}
         }

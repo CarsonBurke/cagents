@@ -306,21 +306,24 @@ mod tests {
         );
     }
 
-    /// The rows of `db` as a schema before 30 holds them. Schema 30 adds
+    /// The rows of the current database as schema 26 holds them. Schema 30 adds
     /// each channel's checkout, which a channel made before it lacks: it
     /// works in the main checkout. Schema 32 adds automation attention
     /// resolution, schema 33 lineage predecessors, schema 34 project order,
     /// schema 35 chat-pane successions, schema 39 agent browser panes and
     /// schema 42 local draft provenance, and schemas 44 and 46 saved commands.
-    /// Schema 43 adds a nullable courier claim to each message.
-    fn rows_without_checkouts(db: &Connection) -> BTreeMap<String, Vec<Vec<Value>>> {
-        let mut rows = rows(db);
+    /// Schema 43 adds a nullable courier claim to each message. Schema 49
+    /// records the sequence of each active project close.
+    fn schema_26_rows(
+        mut rows: BTreeMap<String, Vec<Vec<Value>>>,
+    ) -> BTreeMap<String, Vec<Vec<Value>>> {
         for channel in rows.get_mut("channels").unwrap() {
             assert_eq!(channel.pop(), Some(Value::Null));
         }
         for message in rows.get_mut("messages").unwrap() {
             assert_eq!(message.pop(), Some(Value::Null));
         }
+        rows.remove("project_close_sequences").unwrap();
         for table in [
             "local_pane_chat_drafts",
             "automation_attention_resolution",
@@ -359,8 +362,17 @@ mod tests {
         let before = rows(&Connection::open(&upgraded).unwrap());
         let mut registry = Registry::at(&upgraded).unwrap();
         schema::require_current(&registry.db).unwrap();
+        let migrated = rows(&registry.db);
         assert_eq!(
-            rows_without_checkouts(&registry.db),
+            migrated["project_close_sequences"],
+            vec![vec![
+                Value::Text("/old-project".into()),
+                before["metadata"][0][2].clone(),
+            ]],
+            "the preexisting close is stamped at the migration watermark"
+        );
+        assert_eq!(
+            schema_26_rows(migrated),
             before,
             "only channel work is removed"
         );
@@ -408,7 +420,7 @@ mod tests {
             "old history must not retain an empty channel"
         );
         registry.db.execute("UPDATE native_actor_retirements SET receipt='receipt written after upgrade' WHERE actor='actor'",[]).unwrap();
-        let current = rows_without_checkouts(&registry.db);
+        let current = schema_26_rows(rows(&registry.db));
         let views = sorted(views::all(&registry.db).unwrap());
         let mut model = registry.model().unwrap();
         model.views = sorted(model.views);

@@ -1327,7 +1327,9 @@ impl State {
         let mut page = column.push(content);
         if width < SIDE_BY_SIDE_WIDTH && self.draft.is_none() {
             page = widget::column::with_children(vec![
-                crate::ui_controls::button::quiet("‹ Commands")
+                crate::ui_controls::button::quiet("Commands")
+                    .icon(crate::ui_controls::Icon::ChevronLeft)
+                    .name("Back to commands")
                     .on_press(Action::Browse)
                     .into(),
                 page.into(),
@@ -1491,12 +1493,11 @@ impl State {
         } else {
             column.push(facts).push(history)
         };
-        let toggle = widget::button::custom(crate::design::caption(if self.show_instructions {
-            "▾ Instructions"
-        } else {
-            "▸ Instructions"
-        }))
-        .class(crate::ui_controls::control_style(false, None))
+        let toggle = crate::ui_controls::button::disclosure(
+            "Show instructions",
+            "Hide instructions",
+            self.show_instructions,
+        )
         .on_press(Action::ToggleInstructions);
         column = column.push(toggle);
         if self.show_instructions {
@@ -1720,12 +1721,11 @@ impl State {
             crate::ui_controls::button::secondary("Add a provider")
                 .on_press_maybe((used.len() < PROVIDERS.len()).then_some(Action::AddVariant))
                 .into(),
-            widget::button::custom(crate::design::caption(if draft.advanced {
-                "▾ Permissions"
-            } else {
-                "▸ Permissions"
-            }))
-            .class(crate::ui_controls::control_style(false, None))
+            crate::ui_controls::button::disclosure(
+                "Show permissions",
+                "Hide permissions",
+                draft.advanced,
+            )
             .on_press(Action::ToggleAdvanced)
             .into(),
         ];

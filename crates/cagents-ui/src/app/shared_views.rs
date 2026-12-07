@@ -617,6 +617,7 @@ pub(super) struct State {
     pub(super) refused_creations: Revisioned<HashMap<CardId, String>>,
     retained: Revisioned<HashSet<CardId>>,
     retained_editor_changes: HashMap<CardId, RetainedEditorChange>,
+    held_editor_placements: HashSet<CardId>,
     /// Exact chat identity retired by an authoritative view, never inferred from EOF.
     pub closed_chats: HashMap<CardId, crate::chat::Session>,
     /// Last actual canonical descriptors, before optimistic local edits.
@@ -973,6 +974,7 @@ impl State {
             refused_creations,
             retained,
             retained_editor_changes,
+            held_editor_placements,
             closed_chats,
             observed_chats,
             observed_terminals,
@@ -1033,6 +1035,7 @@ impl State {
             refused_creations: refused_creations.clone(),
             retained: retained.clone(),
             retained_editor_changes: retained_editor_changes.clone(),
+            held_editor_placements: held_editor_placements.clone(),
             closed_chats: closed_chats.clone(),
             observed_chats: observed_chats.clone(),
             observed_terminals: observed_terminals.clone(),
@@ -3538,10 +3541,10 @@ impl Cagents {
             }
         }
         phase.mark("publish_indices");
-        // A quarantined pane keeps its canonical descriptor and placement:
+        // A fenced pane keeps its canonical descriptor and placement:
         // this client neither seeds, moves nor rewrites it. Closing it is the
         // one change it publishes, so it leaves the view like any closed pane.
-        let quarantined = self.fenced_panes();
+        let fenced = self.fenced_panes();
         for (destination, desired) in &panes {
             for (index, pane) in desired.iter().enumerate() {
                 if let Some(source) = previous_owners
@@ -3550,7 +3553,7 @@ impl Cagents {
                     .filter(|source| source != destination)
                 {
                     if !self.shared_views.initialized.contains(&source)
-                        || quarantined.contains(&pane.id)
+                        || fenced.contains(&pane.id)
                         || self.shared_views.blocked.contains(&source)
                         || self.shared_views.blocked.contains(destination)
                         || self.shared_views.seed_failures.contains_key(&source)
@@ -3641,7 +3644,7 @@ impl Cagents {
                     let legacy = panes
                         .into_iter()
                         .filter(|pane| {
-                            !quarantined.contains(&pane.id)
+                            !fenced.contains(&pane.id)
                                 && !self.durable.pending_terminal_creations.contains(&pane.id)
                         })
                         .collect::<Vec<_>>();
@@ -3683,13 +3686,13 @@ impl Cagents {
                     .baseline
                     .get(&scope)
                     .map_or(&[][..], Vec::as_slice);
-                if quarantined.is_empty() {
+                if fenced.is_empty() {
                     views::changes(previous, &panes)
                 } else {
                     let unfenced = |panes: &[Pane]| {
                         panes
                             .iter()
-                            .filter(|pane| !quarantined.contains(&pane.id))
+                            .filter(|pane| !fenced.contains(&pane.id))
                             .cloned()
                             .collect::<Vec<_>>()
                     };
@@ -4015,7 +4018,11 @@ impl Cagents {
     /// snapshot adds the panes it fences; projection recomputes the set with
     /// their local aliases.
     fn fenced_panes(&self) -> HashSet<CardId> {
-        self.shared_views.quarantined.clone()
+        self.shared_views
+            .quarantined
+            .union(&self.shared_views.held_editor_placements)
+            .copied()
+            .collect()
     }
 
     /// A transfer can commit before a later metadata edit reaches the daemon.
@@ -4067,7 +4074,7 @@ impl Cagents {
                 continue;
             }
             if fenced.contains(&card) {
-                // A fenced pane's owner cannot be verified; nothing retries.
+                // A fenced pane cannot replay this local descriptor.
                 discarded.insert(*operation);
                 continue;
             }
@@ -4882,6 +4889,9 @@ impl Cagents {
         self.startup_gate
             .initial_panes
             .observe_initial_views(&views, &self.durable.cards);
+        if let Some(topology) = topology {
+            self.refresh_held_editor_placements(&views, topology);
+        }
         for (_, source, change) in &self.shared_views.pending {
             if let Change::Transfer {
                 id,
@@ -5646,6 +5656,76 @@ impl Cagents {
         members.into_iter().map(|(_, card)| card).collect()
     }
 
+    /// Decide both sides before projecting either scope. While a replacement
+    /// would discard editor work, its old local scope keeps that editor.
+    fn refresh_held_editor_placements(&mut self, views: &[View], topology: &ViewScopeTopology<'_>) {
+        let editors: HashSet<_> = self
+            .cards
+            .iter()
+            .filter_map(|(card, runtime)| match runtime {
+                CardRuntime::Repository(editor) if editor.blocks_navigation() => Some(*card),
+                _ => None,
+            })
+            .collect();
+        let mut held = HashSet::new();
+        if !editors.is_empty() {
+            for view in views {
+                for incoming in view.panes.iter().filter(|pane| editors.contains(&pane.id)) {
+                    let Some(original) = self
+                        .card_state(incoming.id)
+                        .filter(|card| card.existence.is_open())
+                        .map(|card| &card.kind)
+                    else {
+                        continue;
+                    };
+                    if views::is_shared_kind(original, &incoming.kind) {
+                        continue;
+                    }
+                    let local = self.local_scopes_listing_with_topology(incoming.id, topology);
+                    if matches!(&local[..], [scope] if scope != &view.scope)
+                        && held.insert(incoming.id)
+                    {
+                        let original = original.clone();
+                        self.report_retained_editor_replacement(
+                            incoming.id,
+                            &original,
+                            &incoming.kind,
+                        );
+                    }
+                }
+            }
+        }
+        if self.shared_views.held_editor_placements != held {
+            self.shared_views.held_editor_placements = held;
+            self.shared_views.settled_publication = None;
+        }
+    }
+
+    pub(super) fn reconcile_released_editor_placement(&mut self, card: CardId) -> Task<Message> {
+        if !self.shared_views.held_editor_placements.contains(&card) {
+            return Task::none();
+        }
+        self.shared_views.settled_publication = None;
+        self.reconcile_shared_views()
+    }
+
+    pub(super) fn reconcile_released_editor_placements(&mut self) -> Task<Message> {
+        let released = self
+            .shared_views
+            .held_editor_placements
+            .iter()
+            .copied()
+            .find(|card| !self.editor_holds_unsaved_work(*card));
+        released.map_or_else(Task::none, |card| {
+            self.reconcile_released_editor_placement(card)
+        })
+    }
+
+    fn keeps_local_projection(&self, card: CardId) -> bool {
+        self.shared_views.quarantined.contains(&card)
+            || self.shared_views.held_editor_placements.contains(&card)
+    }
+
     fn report_retained_editor_replacement(
         &mut self,
         card: CardId,
@@ -5735,6 +5815,7 @@ impl Cagents {
     }
 
     pub(super) fn clear_retained_editor_changes(&mut self) {
+        self.shared_views.held_editor_placements.clear();
         for card in std::mem::take(&mut self.shared_views.retained_editor_changes).into_keys() {
             self.resolve_notice(NoticeKey::SharedEditorChange(card));
         }
@@ -5953,6 +6034,13 @@ impl Cagents {
                 {
                     continue;
                 }
+            }
+            if self
+                .shared_views
+                .held_editor_placements
+                .contains(&shared.id)
+            {
+                continue;
             }
             if self.shared_views.quarantined.contains(&shared.id) {
                 // A new terminal its view accepted and fences waits for no
@@ -6332,7 +6420,7 @@ impl Cagents {
                 }
             }
         }
-        // A quarantined pane stays where and as this client shows it; without
+        // A held pane stays where and as this client shows it; without
         // a local card here, there is nothing this client may show for it.
         let local_pane = |id: CardId| {
             let card = self.card_state(id)?;
@@ -6344,7 +6432,7 @@ impl Cagents {
             .panes
             .iter()
             .filter_map(|pane| {
-                if !self.shared_views.quarantined.contains(&pane.id) {
+                if !self.keeps_local_projection(pane.id) {
                     Some(Cow::Borrowed(pane))
                 } else if local_members.contains(&pane.id) {
                     local_pane(pane.id).map(Cow::Owned)
@@ -6357,7 +6445,7 @@ impl Cagents {
         let retained = current
             .into_iter()
             .filter(|id| {
-                (self.shared_views.quarantined.contains(id) && !shared.contains(id))
+                (self.keeps_local_projection(*id) && !shared.contains(id))
                     || self.shared_views.retained.contains(id)
                     || self.reopen_pending(*id)
                     || self.awaits_first_publication(*id, view)
@@ -6376,7 +6464,7 @@ impl Cagents {
             // to be published, rather than jumping to the end of the strip
             // meanwhile.
             if shared.contains(&id)
-                || !(self.shared_views.quarantined.contains(&id)
+                || !(self.keeps_local_projection(id)
                     || self.reopen_pending(id)
                     || self.awaits_first_publication(id, view))
             {

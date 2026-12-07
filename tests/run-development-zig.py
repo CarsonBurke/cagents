@@ -1904,6 +1904,7 @@ exit 1
             (state, "run-development.log"), (state, "diagnostics/cagentsd.0.jsonl"),
             (cache, "resume-catalog"), (cache, "chat-pasted-images/paste-image.png"),
             (cache, "github-avatars/github.com-owner.image"), (cache, "account-usage.json"),
+            (cache, "account-usage-history.bin"),
         )]
         kept = [self.storage_file(root, name, age) for root, name, age in (
             (data, "session.sqlite", 31), (data, "accounts/provider/projects/transcript.jsonl", 31),

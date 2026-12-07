@@ -30,6 +30,7 @@ pub mod claude;
 pub mod codex;
 #[cfg(feature = "host")]
 pub mod handoff;
+pub mod history;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod home;
 pub mod info;
@@ -43,6 +44,7 @@ pub use resets::{ResetKind, ResetScope, UsageReset};
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod probe;
 pub mod provider_install;
+pub mod reference;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod registry;
 pub mod remote;

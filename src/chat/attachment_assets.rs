@@ -34,6 +34,7 @@ const REGISTRY: &str = "receipts.json";
 const LOCK: &str = "receipts.lock";
 const REGISTRY_FULL: &str = "Image storage metadata is full.";
 const STORE_FULL: &str = "Image storage is full (2 GiB or 4096 images). No images were removed. Run cagents chat image-assets list, then explicitly remove an image you no longer need before attaching another.";
+pub const STAGING_CANCELLED: &str = "Image insertion was cancelled before loading finished.";
 const NUMBERING_EXHAUSTED: &str = "Image numbering is exhausted; no identity was reused.";
 const UNSTAGEABLE: &str =
     "Image exceeds this provider's image size limit or has an unsupported type.";
@@ -42,7 +43,14 @@ const UNSTAGEABLE: &str =
 /// store's capacity, rather than the store failing to read or write.
 #[cfg(feature = "ui")]
 pub fn is_staging_refusal(error: &str) -> bool {
-    [STORE_FULL, REGISTRY_FULL, NUMBERING_EXHAUSTED, UNSTAGEABLE].contains(&error)
+    [
+        STORE_FULL,
+        REGISTRY_FULL,
+        NUMBERING_EXHAUSTED,
+        UNSTAGEABLE,
+        STAGING_CANCELLED,
+    ]
+    .contains(&error)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -352,13 +360,30 @@ impl Store {
         extension: &str,
         max_bytes: u64,
     ) -> Result<Attachment, String> {
+        self.stage_validated_while(bytes, name, extension, max_bytes, || true)
+    }
+
+    fn stage_validated_while(
+        &self,
+        bytes: &[u8],
+        name: &str,
+        extension: &str,
+        max_bytes: u64,
+        active: impl Fn() -> bool,
+    ) -> Result<Attachment, String> {
         if bytes.is_empty()
             || bytes.len() as u64 > max_bytes.min(MAX_IMAGE_BYTES)
             || !matches!(extension, "png" | "jpg" | "gif" | "webp")
         {
             return Err(UNSTAGEABLE.into());
         }
+        if !active() {
+            return Err(STAGING_CANCELLED.into());
+        }
         let _lock = self.lock()?;
+        if !active() {
+            return Err(STAGING_CANCELLED.into());
+        }
         let mut registry = self.initialize()?;
         let now = now_ms()?;
         self.remove_orphans(&registry)?;
@@ -391,6 +416,11 @@ impl Store {
             retained: false,
         };
         let leaf = receipt.leaf();
+        // Once the blob write starts, finish the registry transaction. The
+        // next locked stage recovers any unpublished blob after a failure.
+        if !active() {
+            return Err(STAGING_CANCELLED.into());
+        }
         self.write(&leaf, bytes, false)?;
         registry.images.insert(reference.id, receipt);
         // Do not delete on uncertain registry fsync failure: the new receipt
@@ -715,6 +745,19 @@ pub fn stage_validated(
     store(true)?.stage_validated(bytes, name, extension, max_bytes)
 }
 
+/// Stage an image while its composer is waiting. A worker that was blocked
+/// on the store may resume after the composer has timed out.
+#[cfg(feature = "ui")]
+pub fn stage_validated_while(
+    bytes: &[u8],
+    name: &str,
+    extension: &str,
+    max_bytes: u64,
+    active: impl Fn() -> bool,
+) -> Result<Attachment, String> {
+    store(true)?.stage_validated_while(bytes, name, extension, max_bytes, active)
+}
+
 /// Thread-local, private real storage. Provider regressions exercise the same
 /// public APIs without changing XDG variables or another test's device.
 #[cfg(any(test, feature = "test-support"))]
@@ -935,6 +978,59 @@ mod tests {
         let link = directory.path().join("link");
         symlink(&target, &link).unwrap();
         assert!(Store::at(&link, true).is_err());
+    }
+
+    #[test]
+    fn cancelled_staging_does_not_publish_after_the_store_lock_is_released() {
+        use std::cell::Cell;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::at(&directory.path().join(STORE_DIRECTORY), true).unwrap();
+        let bytes = fixture_bytes("pending");
+        let original = store
+            .stage_validated(&bytes, "first", "png", MAX_IMAGE_BYTES)
+            .unwrap();
+        let held = store.lock().unwrap();
+        let active = AtomicBool::new(true);
+        let (trying_lock, started) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let first_check = Cell::new(true);
+                store.stage_validated_while(&bytes, "cancel me", "png", MAX_IMAGE_BYTES, || {
+                    let allowed = active.load(Ordering::Acquire);
+                    if first_check.replace(false) {
+                        trying_lock.send(()).unwrap();
+                    }
+                    allowed
+                })
+            });
+            let start = started.recv_timeout(Duration::from_secs(5));
+            active.store(false, Ordering::Release);
+            drop(held);
+            start.unwrap();
+            assert_eq!(worker.join().unwrap().unwrap_err(), STAGING_CANCELLED);
+        });
+
+        let checks = Cell::new(0);
+        let late_cancelled =
+            store.stage_validated_while(&bytes, "also cancelled", "png", MAX_IMAGE_BYTES, || {
+                let check = checks.get() + 1;
+                checks.set(check);
+                check < 3
+            });
+        assert_eq!(late_cancelled.unwrap_err(), STAGING_CANCELLED);
+        let registry = store.read_registry().unwrap();
+        assert_eq!(registry.next_number, 2);
+        assert_eq!(registry.images.len(), 1);
+        assert!(
+            registry
+                .images
+                .contains_key(&original.reference.unwrap().id)
+        );
+        assert_eq!(std::fs::read_dir(store.root.path()).unwrap().count(), 3);
     }
 
     #[test]

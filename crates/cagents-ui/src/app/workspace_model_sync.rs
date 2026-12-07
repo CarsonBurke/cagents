@@ -135,12 +135,11 @@ impl From<ModelEdit> for ModelRequest {
     }
 }
 
-/// Authority for a queued project reopen, kept only by this window and its
-/// publisher. An open requested before the first model can use its first joined
-/// registry. A replacement registry gets a fresh request for the same intent.
+/// The picker’s original close observation and cancellation for a queued
+/// reopen. Reconnects and retries leave this observation unchanged.
 #[derive(Debug)]
 pub struct ProjectReopen {
-    registry: Option<uuid::Uuid>,
+    pub(super) observed_close: crate::workspace_model::ProjectCloseObservation,
     cancelled: CancellationToken,
     name: String,
     kind: crate::model::ProjectKind,
@@ -1292,7 +1291,7 @@ fn publish_with_mirror(
             if reopen.cancelled.is_cancelled() {
                 continue;
             }
-            if reopen.registry.is_some() && reopen.registry != mirror.identity() {
+            if mirror.identity() != Some(reopen.observed_close.registry) {
                 // The window may have queued this on a new registry before
                 // this publisher learned its old connection was superseded.
                 *pending = Some((request, first));
@@ -1546,7 +1545,23 @@ fn send_with_mirror(
     let mut conflicts = 0;
     let mut title_busy = 0;
     let receipt = loop {
-        match client.apply_workspace_edit(request.clone()) {
+        let result = match (&request, reopen.as_deref()) {
+            (
+                ModelEdit::ReopenProject {
+                    repository,
+                    name,
+                    kind,
+                },
+                Some(reopen),
+            ) => client.reopen_observed_project(
+                repository.clone(),
+                name.clone(),
+                *kind,
+                reopen.observed_close,
+            ),
+            _ => client.apply_workspace_edit(request.clone()),
+        };
+        match result {
             Ok(receipt) => break receipt,
             Err(ControlError::Remote {
                 code: crate::terminal::ipc::ProtocolErrorCode::QueueFull,
@@ -3095,12 +3110,13 @@ impl Cagents {
         let old_seed_refusals = self.join_workspace_model(model.identity);
         self.install_workspace_model_snapshot(model);
         self.shared_views.closed.extend(closed);
-        self.rebind_published_project_reopens();
+        let opened = self.rebind_published_project_reopens();
         let closed = self.apply_closed_project_tombstones();
         // Let the verified snapshot admit matching scopes before saving and
         // offering seeds. Publishing first would seed even an authoritative
         // empty view and strand its selected default behind that receipt.
-        let reconciled = self.reconcile_workspace_model();
+        self.shared_repository_retries.clear();
+        let reconciled = self.reconcile_workspace_model_in(None, None, opened);
         if let Some(old_seed_refusals) = old_seed_refusals {
             // Reconciliation offered unsettled seeds once against the new
             // registry. Keep the previous notice only where a view still
@@ -3842,14 +3858,14 @@ impl Cagents {
     /// premature and retiring against it would be destruction.
     pub(super) fn reconcile_workspace_model(&mut self) -> Task<Message> {
         self.shared_repository_retries.clear();
-        self.reconcile_workspace_model_in(None, None)
+        self.reconcile_workspace_model_in(None, None, HashSet::new())
     }
 
     pub(super) fn reconcile_workspace_model_for_repository(
         &mut self,
         repository: &Path,
     ) -> Task<Message> {
-        self.reconcile_workspace_model_in(Some(&[repository]), None)
+        self.reconcile_workspace_model_in(Some(&[repository]), None, HashSet::new())
     }
 
     pub(super) fn retry_saved_checkout_sharing(&mut self, id: ChannelId) -> Task<Message> {
@@ -3866,7 +3882,7 @@ impl Cagents {
             return Task::none();
         };
         let repository = project.repository.clone();
-        self.reconcile_workspace_model_in(Some(&[&repository]), Some(id))
+        self.reconcile_workspace_model_in(Some(&[&repository]), Some(id), HashSet::new())
     }
 
     /// Defers a background repository load's reconciliation, so a run of
@@ -3906,13 +3922,14 @@ impl Cagents {
         tracing::debug!(target: "cagents::workspace_pipeline", stage = "repository_reconciliation",
             repositories = pending.len(), "Reconciled repository loads together");
         let repositories = pending.iter().map(PathBuf::as_path).collect::<Vec<_>>();
-        self.reconcile_workspace_model_in(Some(&repositories), None)
+        self.reconcile_workspace_model_in(Some(&repositories), None, HashSet::new())
     }
 
     pub(super) fn reconcile_workspace_model_in(
         &mut self,
         repositories: Option<&[&Path]>,
         checkout_retry: Option<ChannelId>,
+        mut opened: HashSet<PathBuf>,
     ) -> Task<Message> {
         if repositories.is_none() {
             // A complete pass covers every scope a deferred one would select,
@@ -4053,7 +4070,6 @@ impl Cagents {
             });
         }
         if !self.workspace_write_held() {
-            let mut opened = HashSet::new();
             if repositories.is_none()
                 && std::mem::take(&mut self.shared_views.unintroduced_projects)
             {
@@ -5227,40 +5243,80 @@ impl Cagents {
         }
     }
 
+    pub(super) fn project_close_observations(&self) -> super::project_ui::ProjectCloseObservations {
+        let mut closed = self
+            .project_ui
+            .closed
+            .iter()
+            .cloned()
+            .map(|path| (path, None))
+            .collect::<super::project_ui::ProjectCloseObservations>();
+        let registry = self.workspace_model.identity;
+        if registry != NO_REGISTRY {
+            for path in &self.workspace_model.closed_projects {
+                let through = self
+                    .shared_views
+                    .metadata_revisions
+                    .get(&MetadataKey::Project(path.clone()))
+                    .copied()
+                    .unwrap_or_default()
+                    .max(self.shared_views.snapshot_sequence);
+                closed.insert(
+                    path.clone(),
+                    Some(crate::workspace_model::ProjectCloseObservation { registry, through }),
+                );
+            }
+        }
+        closed
+    }
+
     /// An accepted open consumes the close these pickers agreed to lift.
     /// Leave the repository reads running, but let a subsequent close stop
     /// them just as it would stop a read of an already open project.
     fn observe_project_reopened(&mut self, repository: &Path) {
         self.cancel_published_project_reopen(repository);
-        self.project_ui.reopening.retain(|_, key| key != repository);
+        self.project_ui
+            .reopening
+            .retain(|_, target| target.repository != repository);
         for closed_at_selection in self.project_ui.resolving_picks.values_mut() {
             closed_at_selection.remove(repository);
         }
     }
 
-    fn rebind_published_project_reopens(&mut self) {
+    fn rebind_published_project_reopens(&mut self) -> HashSet<PathBuf> {
+        let mut opened = HashSet::new();
+        if self.workspace_write_held() {
+            return opened;
+        }
         let identity = self.workspace_model.identity;
         let reopens = self
             .project_ui
             .published_reopens
             .iter()
             .filter(|(_, reopen)| {
-                reopen.registry != Some(identity) || reopen.cancelled.is_cancelled()
+                reopen.observed_close.registry != identity || reopen.cancelled.is_cancelled()
             })
-            .map(|(repository, reopen)| {
-                reopen.cancelled.cancel();
-                ModelEdit::ReopenProject {
-                    repository: repository.clone(),
-                    name: reopen.name.clone(),
-                    kind: reopen.kind,
-                }
-            })
+            .map(|(repository, reopen)| (repository.clone(), Arc::clone(reopen)))
             .collect::<Vec<_>>();
-        // Keep the local reopen intent through the new registry's snapshot.
-        // A read-only join leaves it pending until the first writable join.
-        for edit in reopens {
-            self.publish_model_edit(edit);
+        for (repository, reopen) in reopens {
+            reopen.cancelled.cancel();
+            if self.workspace_model.closed_projects.contains(&repository) {
+                self.settle_project_reopen(&repository, &reopen);
+                self.status = Some(TransientNotice::warning(
+                    "The replacement registry has this project closed. Open it again.",
+                ));
+            } else if self.workspace_model.project(&repository).is_some() {
+                self.settle_project_reopen(&repository, &reopen);
+            } else if self.publish_model_edit(ModelEdit::OpenProject {
+                repository: repository.clone(),
+                name: reopen.name.clone(),
+                kind: reopen.kind,
+            }) {
+                self.settle_project_reopen(&repository, &reopen);
+                opened.insert(repository);
+            }
         }
+        opened
     }
 
     fn settle_project_reopen(&mut self, repository: &Path, reopen: &Arc<ProjectReopen>) -> bool {
@@ -5275,7 +5331,7 @@ impl Cagents {
         self.project_ui.published_reopens.remove(repository);
         self.project_ui
             .reopening
-            .retain(|_, path| path != repository);
+            .retain(|_, target| target.repository != repository);
         true
     }
 
@@ -5291,12 +5347,13 @@ impl Cagents {
         let name = project.name.clone();
         let kind = project.kind;
         self.project_ui.opened.insert(repository.clone());
-        if self.project_ui.is_reopening(&repository) {
-            self.publish_model_edit(ModelEdit::ReopenProject {
-                repository,
-                name,
-                kind,
-            });
+        if let Some(target) = self.project_ui.reopening.get(&project_id) {
+            let observed = target.observed;
+            let queued = self.publish_picked_project(repository, name, kind, observed);
+            if !queued || observed.is_none_or(|seen| seen.registry != self.workspace_model.identity)
+            {
+                self.project_ui.reopening.remove(&project_id);
+            }
         } else if !holds_project(&self.workspace_model, &repository, &name, kind) {
             self.publish_model_edit(ModelEdit::OpenProject {
                 repository,
@@ -5306,18 +5363,51 @@ impl Cagents {
         }
     }
 
-    /// Tells a registry this window has just joined about the projects it has
-    /// open and the registry lacks, adding each to `opened`.
-    ///
-    /// A repository load skips `OpenProject` for a project the registry it
-    /// last heard from holds (see [`holds_project`]). When that registry is
-    /// replaced, its successor never received those opens, so they are sent
-    /// here for every project a load has opened. A project still loading opens
-    /// itself when its load lands, against the successor's model. A project
-    /// the successor tombstoned closes instead, or, if the user is reopening
-    /// it, sends its own `ReopenProject`, which a plain open would only be
-    /// refused ahead of. One whose checkout a later read could not reach is
-    /// not opened anywhere it is missing.
+    pub(super) fn publish_picked_project(
+        &mut self,
+        repository: PathBuf,
+        name: String,
+        kind: crate::model::ProjectKind,
+        observed: Option<crate::workspace_model::ProjectCloseObservation>,
+    ) -> bool {
+        let Some(admission) = self.workspace_write_admission() else {
+            return false;
+        };
+        let identity = self.workspace_model.identity;
+        let known_closed = self.workspace_model.closed_projects.contains(&repository);
+        let Some(observed) = observed.filter(|observed| observed.registry == identity) else {
+            if known_closed {
+                self.status = Some(TransientNotice::warning(
+                    "The project closed while it was opening. Open it again.",
+                ));
+                return false;
+            }
+            return self.publish_admitted_model_edit(
+                &admission,
+                ModelEdit::OpenProject {
+                    repository,
+                    name,
+                    kind,
+                },
+            );
+        };
+        let mut request = ModelRequest::from(ModelEdit::ReopenProject {
+            repository,
+            name: name.clone(),
+            kind,
+        });
+        request.reopen = Some(Arc::new(ProjectReopen {
+            observed_close: observed,
+            cancelled: CancellationToken::new(),
+            name,
+            kind,
+        }));
+        self.publish_model_request(&admission, request)
+    }
+
+    /// Introduces reachable local projects to a successor registry. A load
+    /// still underway publishes against the successor when it finishes. The
+    /// successor's project closes stay in force until the user sees them.
     fn introduce_open_projects(&mut self, model: &WorkspaceModel, opened: &mut HashSet<PathBuf>) {
         let unknown = self
             .sidebar_model
@@ -5392,7 +5482,7 @@ impl Cagents {
     fn publish_model_request(
         &mut self,
         admission: &WorkspaceWriteAdmission,
-        mut request: ModelRequest,
+        request: ModelRequest,
     ) -> bool {
         let edit = &request.edit;
         #[cfg(test)]
@@ -5435,21 +5525,11 @@ impl Cagents {
                 .seed_attempts
                 .insert(scope.clone(), *attempt);
         }
-        let reopen = if let ModelEdit::ReopenProject {
-            repository,
-            name,
-            kind,
-        } = edit
-        {
-            let reopen = Arc::new(ProjectReopen {
-                registry: (self.workspace_model.identity != NO_REGISTRY)
-                    .then_some(self.workspace_model.identity),
-                cancelled: CancellationToken::new(),
-                name: name.clone(),
-                kind: *kind,
-            });
-            request.reopen = Some(Arc::clone(&reopen));
-            Some((repository.clone(), reopen))
+        let reopen = if let ModelEdit::ReopenProject { repository, .. } = edit {
+            let Some(reopen) = request.reopen.as_ref() else {
+                return false;
+            };
+            Some((repository.clone(), Arc::clone(reopen)))
         } else {
             None
         };

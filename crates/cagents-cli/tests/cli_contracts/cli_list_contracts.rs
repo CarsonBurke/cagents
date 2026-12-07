@@ -1007,7 +1007,7 @@ fn standalone_lists_show_headers_or_explicit_empty_states_without_debug_values()
     for (listing, header, empty, content) in [
         (
             Listing::Accounts,
-            "ACCOUNT",
+            "PROVIDER  ACCOUNT",
             "No accounts",
             "Fixture account",
         ),
@@ -1330,7 +1330,8 @@ fn account_sessions() -> Vec<agent_execution::directory::Member> {
 }
 
 /// A labelled account is named by its label, cut short when long; labels
-/// that read alike keep their keys beside them. `--json` still names each
+/// that read alike keep their provider, or within one provider their key,
+/// beside them. `--json` still names each
 /// account by its ID and gives its whole label.
 #[test]
 fn session_listings_name_accounts_by_their_labels() {
@@ -1342,8 +1343,8 @@ fn session_listings_name_accounts_by_their_labels() {
             "SESSION   PROVIDER  STATE  ACCOUNT                   CONTEXT",
             "10000000  claude    idle   b31315e3                  no pane",
             "20000000  claude    idle   work                      no pane",
-            "30000000  claude    idle   personal (c9d2a4f1)       no pane",
-            "40000000  codex     idle   personal (09f8da2b)       no pane",
+            "30000000  claude    idle   personal (claude)         no pane",
+            "40000000  codex     idle   personal (codex)          no pane",
             "50000000  codex     idle   Team plan shared with t…  no pane",
             "(project Fixture at /fixture)",
             "",
@@ -1356,8 +1357,8 @@ fn session_listings_name_accounts_by_their_labels() {
         lines[10..14],
         [
             "work                      6% of Weekly   in 2 days",
-            "personal (c9d2a4f1)       41% of Weekly  in 2 days",
-            "personal (09f8da2b)       73% of Weekly  in 2 days",
+            "personal (claude)         41% of Weekly  in 2 days",
+            "personal (codex)          73% of Weekly  in 2 days",
             "Team plan shared with t…  50% of Weekly  in 2 days",
         ],
         "{human}"

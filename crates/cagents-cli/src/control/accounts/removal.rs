@@ -8,34 +8,37 @@ use cagents::{
 };
 use serde::Deserialize;
 
+use super::reference::Resolved;
+
 #[derive(Deserialize)]
 struct Revision {
     revision: u64,
 }
 
-pub(super) fn execute(account: AccountId, confirmed: bool) -> Result<CommandOutput, AppError> {
+pub(super) fn execute(account: Resolved, confirmed: bool) -> Result<CommandOutput, AppError> {
     confirm(&account, confirmed)?;
     let mut client = control_daemon_client()?;
     execute_with(&mut client, account)
 }
 
-fn confirm(account: &AccountId, confirmed: bool) -> Result<(), AppError> {
+fn confirm(account: &Resolved, confirmed: bool) -> Result<(), AppError> {
     if !confirmed {
         return Err(AppError::new(
             "confirmation",
             format!(
-                "Pass --yes to remove {account} from the selected device. Linked files are kept; managed file deletion is unavailable."
+                "Pass --yes to remove {} from the selected device. Linked files are kept; managed file deletion is unavailable.",
+                account.shown
             ),
         ));
     }
     Ok(())
 }
 
-fn execute_with(client: &mut ControlClient, account: AccountId) -> Result<CommandOutput, AppError> {
+fn execute_with(client: &mut ControlClient, account: Resolved) -> Result<CommandOutput, AppError> {
     let value = request(
         client,
         Lifecycle::Remove {
-            id: account.clone(),
+            id: account.id.clone(),
         },
         "account_remove",
     )?;
@@ -51,18 +54,18 @@ fn execute_with(client: &mut ControlClient, account: AccountId) -> Result<Comman
     }
     Ok(CommandOutput {
         command: "account.remove",
-        human: format!("Removed account registration: {account}"),
-        data: json!({"account": account, "registration_removed": true, "revision": registry.revision}),
+        human: format!("Removed account registration: {}", account.shown),
+        data: json!({"account": account.id, "registration_removed": true, "revision": registry.revision}),
     })
 }
 
-pub(super) fn plan(account: AccountId) -> Result<CommandOutput, AppError> {
+pub(super) fn plan(account: Resolved) -> Result<CommandOutput, AppError> {
     let mut client = control_daemon_client()?;
-    let RemovalPlan { conversations } = read_plan(&mut client, &account)?;
+    let RemovalPlan { conversations } = read_plan(&mut client, &account.id)?;
     Ok(CommandOutput {
         command: "account.removal-plan",
-        human: format!("{account} has {conversations} saved conversations."),
-        data: json!({"account": account, "conversations": conversations}),
+        human: format!("{} has {conversations} saved conversations.", account.shown),
+        data: json!({"account": account.id, "conversations": conversations}),
     })
 }
 
@@ -83,8 +86,8 @@ fn read_plan(client: &mut ControlClient, account: &AccountId) -> Result<RemovalP
 }
 
 pub(super) fn archive(
-    account: AccountId,
-    move_to: Option<AccountId>,
+    account: Resolved,
+    move_to: Option<Resolved>,
     confirmed: bool,
 ) -> Result<CommandOutput, AppError> {
     if !confirmed {
@@ -97,8 +100,8 @@ pub(super) fn archive(
     let value = request(
         &mut client,
         Lifecycle::Archive {
-            id: account.clone(),
-            move_to: move_to.clone(),
+            id: account.id.clone(),
+            move_to: move_to.as_ref().map(|target| target.id.clone()),
         },
         "account_archive",
     )?;
@@ -109,13 +112,25 @@ pub(super) fn archive(
         )
     })?;
     let human = match &move_to {
-        Some(target) => format!("Copied {moved} conversations to {target} and archived {account}."),
-        None => format!("Archived {account} and kept its conversation history."),
+        Some(target) => format!(
+            "Copied {moved} conversations to {} and archived {}.",
+            target.shown, account.shown
+        ),
+        None => format!(
+            "Archived {} and kept its conversation history.",
+            account.shown
+        ),
     };
     Ok(CommandOutput {
         command: "account.archive",
         human,
-        data: json!({"account": account, "archived": true, "moved": moved, "move_to": move_to, "revision": revision}),
+        data: json!({
+            "account": account.id,
+            "archived": true,
+            "moved": moved,
+            "move_to": move_to.map(|target| target.id),
+            "revision": revision,
+        }),
     })
 }
 
@@ -154,7 +169,7 @@ mod tests {
         );
         assert!(Cli::try_parse_from(["cagents", "account", "remove", id.as_str()]).is_err());
         assert!(Cli::try_parse_from(["cagents", "account", "remove", "/a/home", "--yes"]).is_err());
-        let Err(error) = execute(id, false) else {
+        let Err(error) = execute(id.into(), false) else {
             panic!("unconfirmed removal was accepted");
         };
         assert_eq!(error.kind, "confirmation");
@@ -285,7 +300,7 @@ mod tests {
             });
             let mut client = ControlClient::from_stream(stream);
             let result = match &mut client {
-                Ok(client) => execute_with(client, id.clone()),
+                Ok(client) => execute_with(client, id.clone().into()),
                 Err(_) => Err(AppError::new("fixture", "handshake failed")),
             };
             drop(client);

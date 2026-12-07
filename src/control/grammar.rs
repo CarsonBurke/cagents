@@ -24,7 +24,7 @@ pub mod sessions;
 pub mod transcript;
 pub mod work;
 
-pub use accounts::AccountCommand;
+pub use accounts::{AccountCommand, DefaultChoice};
 pub use agents::AgentCommand;
 pub use automations::AutomationCommand;
 pub use boot::BootCommand;

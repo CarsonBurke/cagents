@@ -52,7 +52,7 @@ pub(super) struct PendingCommand {
     pub(super) id: u64,
     pub(super) request: Option<String>,
     /// The first user prompt, used to name a new channel once locally queued.
-    pub(super) first_prompt: Option<String>,
+    pub(super) first_prompt: Option<(String, bool)>,
     /// The provider conversation and storage selected for the prompt.
     pub(super) prompt_source: Option<cagents_ui_composer::history::RecoverySource>,
     /// The model or permission mode this command chooses.
@@ -98,6 +98,16 @@ impl PendingCommand {
             Command::Prompt { text, .. } if !text.trim().is_empty() => Some(text.clone()),
             _ => None,
         };
+        let sent_attachments = match command {
+            Command::Prompt { attachments, .. } => attachments.clone(),
+            _ => Vec::new(),
+        };
+        let first_prompt = text.clone().map(|text| {
+            let has_image = sent_attachments
+                .iter()
+                .any(|file| chat::is_image_path(&file.path));
+            (text, has_image)
+        });
         Self {
             followups: Vec::new(),
             recall: None,
@@ -106,7 +116,7 @@ impl PendingCommand {
                 Command::Answer { request_id, .. } => Some(request_id.clone()),
                 _ => None,
             },
-            first_prompt: text.clone(),
+            first_prompt,
             prompt_source: None,
             choice: Choice::of(command),
             sent: match command {
@@ -114,10 +124,7 @@ impl PendingCommand {
                 _ => text,
             },
             sent_after: SentAfter::default(),
-            sent_attachments: match command {
-                Command::Prompt { attachments, .. } => attachments.clone(),
-                _ => Vec::new(),
-            },
+            sent_attachments,
             page: match command {
                 Command::LoadEarlier => Some(view::Page::Earlier),
                 Command::Refresh => Some(view::Page::Latest),
