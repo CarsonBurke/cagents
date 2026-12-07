@@ -30651,7 +30651,10 @@ fn a_new_shared_proof_cannot_attach_an_unnamed_actor_by_descriptor_alone() {
         Ready(Arc::new(Mutex::new(Some(Ok(handle))))),
     ))));
     assert!(f.app.chat_ui.attempt(f.card).is_none());
-    assert!(!chat_runtime(&f.app, f.card).connected());
+    assert!(matches!(
+        f.app.cards.get(&f.card),
+        Some(CardRuntime::Failed(message)) if message.contains("Retry to reconnect")
+    ));
     assert_draft_kept_without_copy(&mut f, &reissued);
 }
 
