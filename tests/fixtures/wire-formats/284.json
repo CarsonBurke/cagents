@@ -10230,6 +10230,23 @@
               "Container": "cagents::device_service::file_download::PartRequest"
             }
           }
+        ],
+        [
+          "ListPage",
+          {
+            "Struct": [
+              [
+                "path",
+                "Str"
+              ],
+              [
+                "after",
+                {
+                  "Option": "Str"
+                }
+              ]
+            ]
+          }
         ]
       ]
     },
@@ -10500,6 +10517,29 @@
             "Newtype": {
               "Container": "cagents::device_service::file_download::Part"
             }
+          }
+        ],
+        [
+          "DirectoryPage",
+          {
+            "Struct": [
+              [
+                "path",
+                "Str"
+              ],
+              [
+                "entries",
+                {
+                  "Seq": {
+                    "Container": "cagents::device_service::Entry"
+                  }
+                }
+              ],
+              [
+                "more",
+                "Bool"
+              ]
+            ]
           }
         ]
       ]

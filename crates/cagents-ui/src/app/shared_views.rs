@@ -6089,14 +6089,14 @@ impl Cagents {
                         }
                     }
                 }
-                _ => {
+                closed => {
                     // A closed card the view reopens may hold another
                     // conversation than the one it last saved.
-                    if let (Some(CardKind::Chat(saved)), CardKind::Chat(canonical)) = (
-                        self.card_state(pane.id).map(|card| card.kind.clone()),
-                        &pane.kind,
-                    ) {
-                        self.adopt_shared_chat_identity(pane.id, &saved, canonical);
+                    if let (Some((false, saved)), CardKind::Chat(canonical)) = (closed, &pane.kind)
+                        && let CardKind::Chat(source) = saved.as_ref()
+                    {
+                        self.reclaim_replaced_closed_chat_draft(pane.id, source, canonical);
+                        self.adopt_shared_chat_identity(pane.id, source, canonical);
                     }
                     let card = CardState {
                         id: pane.id,

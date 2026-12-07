@@ -43,8 +43,8 @@ pub enum TranscriptPrune {
     Deferred,
 }
 
-/// Collect instance-local facts. `hosted` returns the roster and the guard
-/// that keeps it stable through the final unlink of a conversation's facts.
+/// Collect instance-local facts. Each call to `hosted` returns the roster and
+/// the guard that fences new registrations until the current batch is unlinked.
 pub fn prune_saved_transcripts<G>(
     hosted: impl Fn() -> Option<(HostedTranscriptSessions, G)>,
 ) -> std::io::Result<TranscriptPrune> {

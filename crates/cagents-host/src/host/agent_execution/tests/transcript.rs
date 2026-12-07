@@ -1077,3 +1077,196 @@ fn retained_identity_case(fail_census: bool, confirmation: Confirmation, home: P
         );
     }
 }
+
+/// Compiles the interactive `agy` fixture into the fixture's `bin`, beside the
+/// marker it requires of every path it writes under.
+#[cfg(target_os = "linux")]
+fn install_agy_terminal(root: &Path) -> std::path::PathBuf {
+    use crate::repository::{
+        CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor,
+    };
+    std::fs::write(root.join(".cagents-fixture-root"), "").unwrap();
+    let executable = root.join("bin/agy");
+    let command = CommandSpec::new("cc")
+        .args([
+            "-O2",
+            "-o",
+            executable.to_str().unwrap(),
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../tests/fixtures/agy-terminal.c"
+            ),
+        ])
+        .timeout(Duration::from_secs(30))
+        .output_limits(64 * 1024, 64 * 1024);
+    SystemProcessExecutor
+        .execute(&command, &CancellationToken::new())
+        .unwrap()
+        .require_success(&command.program)
+        .unwrap();
+    executable
+}
+
+/// The conversations whose presence lock an `agy` under `home` has taken.
+#[cfg(target_os = "linux")]
+fn agy_conversations(home: &Path) -> Vec<String> {
+    std::fs::read_dir(home.join(".gemini/antigravity-cli/presence"))
+        .map(|entries| {
+            entries
+                .filter_map(|entry| {
+                    let name = entry.ok()?.file_name().into_string().ok()?;
+                    name.strip_suffix(".lock").map(str::to_owned)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The text of a page's messages, oldest first.
+#[cfg(target_os = "linux")]
+fn texts(page: &Page) -> Vec<String> {
+    page.entries
+        .iter()
+        .filter_map(|entry| match &entry.content {
+            Content::User(text) => Some(format!("user: {}", text.text)),
+            Content::Assistant { text, .. } => Some(format!("agent: {}", text.text)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_terminal_agy_transcript_follows_the_conversation_it_holds() {
+    use crate::model::{LaunchRecipe, TerminalContinuity, TerminalSession};
+    if isolated("host::agent_execution::tests::transcript::a_terminal_agy_transcript_follows_the_conversation_it_holds").is_some() {
+        return;
+    }
+    let (host, _, path) = fixture();
+    let root = path.parent().unwrap();
+    let agy = install_agy_terminal(root);
+    let home = root.join("home");
+    let logs = |conversation: &str| {
+        home.join(format!(
+            ".gemini/antigravity-cli/brain/{conversation}/.system_generated/logs/transcript.jsonl"
+        ))
+    };
+    let steps = |conversation: &str| {
+        std::fs::read_to_string(logs(conversation))
+            .map(|log| log.lines().count())
+            .unwrap_or_default()
+    };
+    host.lock().unwrap().register_client(1);
+    // Started bare, as a person starts it, so its argv never names the
+    // conversation it goes on to be in.
+    let id = TerminalId::new();
+    let recipe = LaunchRecipe {
+        program: agy.to_string_lossy().into_owned(),
+        arguments: Vec::new(),
+        working_directory: root.join("project"),
+        environment: [
+            ("HOME".into(), home.to_string_lossy().into_owned()),
+            ("FAKE_AGY_SUBAGENTS".into(), "2".into()),
+        ]
+        .into(),
+        unset_environment: Default::default(),
+    };
+    crate::host::state::spawn_terminal(
+        &host,
+        1,
+        TerminalSession {
+            owned_codex_listener: None,
+            recovery_origin: None,
+            predecessor: None,
+            id,
+            launch: recipe.clone(),
+            transcript_path: None,
+            resume_hint: None,
+            continuity: TerminalContinuity::RelaunchAvailable {
+                recipe,
+                last_exit: None,
+            },
+        },
+        Default::default(),
+    )
+    .unwrap();
+    let terminal = host.lock().unwrap().terminals[&id].handle.clone();
+    let say = |text: &str| terminal.input(format!("{text}\r")).unwrap();
+    let authority = Authority::default();
+    let session = id.to_string();
+    // The pane is listed once its worker has recognized agy in it.
+    let read_when_listed = |handle: &str| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match read(&host, &authority, query(handle, None, 10)) {
+                Ok(page) => return page,
+                Err(error) => assert!(Instant::now() < deadline, "{error}"),
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    // Until its first message it is in no conversation, and says so.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let refusal = loop {
+        match read(&host, &authority, query(&session, None, 10)) {
+            Err(error) if error.starts_with("Antigravity") => break error,
+            result => assert!(Instant::now() < deadline, "{result:?}"),
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(
+        refusal,
+        "Antigravity in this terminal has not started a conversation yet. \
+        Send it a message, then retry."
+    );
+
+    say("Inspect the started conversation");
+    eventually(|| agy_conversations(&home).len() == 1, "agy never started");
+    let started = agy_conversations(&home).remove(0);
+    let started = started.as_str();
+    eventually(|| steps(started) == 2, "agy never answered");
+    let page = read_when_listed(&session);
+    assert_eq!(page.session.session.surface, DirectorySurface::Terminal);
+    assert_eq!(page.session.session.provider, Some(Provider::Antigravity));
+    assert!(page.session.active_at.is_some());
+    assert_eq!(
+        texts(&page),
+        [
+            "user: Inspect the started conversation".to_owned(),
+            format!("agent: Fixture reply in conversation {}.", &started[..8]),
+        ]
+    );
+
+    // After `/clear`, only the lock it now holds names the conversation the
+    // terminal shows.
+    say("/clear");
+    eventually(|| agy_conversations(&home).len() == 2, "agy never cleared");
+    let cleared = agy_conversations(&home)
+        .into_iter()
+        .find(|conversation| conversation != started)
+        .unwrap();
+    say("Continue after the clear");
+    eventually(
+        || steps(&cleared) == 2,
+        "agy never answered after the clear",
+    );
+    let expected = [
+        "user: Continue after the clear".to_owned(),
+        format!("agent: Fixture reply in conversation {}.", &cleared[..8]),
+    ];
+    assert_eq!(texts(&read_when_listed(&session)), expected);
+    // Its own conversation ID names the terminal too.
+    assert_eq!(texts(&read_when_listed(&cleared[..8])), expected);
+
+    // Once agy has exited, the conversation it was last in is still read.
+    say("/exit");
+    eventually(|| terminal.is_completed(), "agy never exited");
+    // Only the resume hint it recorded is left to name the conversation.
+    for handle in [&session, &cleared] {
+        let page = read(&host, &authority, query(handle, None, 10)).unwrap();
+        assert_eq!(page.session.session.id, id);
+        assert!(page.session.exited);
+        assert_eq!(texts(&page), expected);
+    }
+}

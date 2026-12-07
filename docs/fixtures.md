@@ -1909,7 +1909,9 @@ fixture as `bin/agy-acp` and `bin/muse-upstream`, through
 terminal pane, it is an offline interactive `agy` that holds the presence lock
 on the conversation it is in, as agy does, from its first message or `/clear`
 (or at once for `--conversation ID`), and saves each message where the ACP
-agent loads it, so the pane can switch to native chat. Like an agent that
+agent loads it, so the pane can switch to native chat, and in the step log
+agy keeps (`brain/ID/.system_generated/logs/transcript.jsonl`), which
+`cagents transcript` reads. Like an agent that
 delegates, each message also opens subagent conversations' databases
 (`FAKE_AGY_SUBAGENTS` of them, 3 unless set) that stay open without a
 presence lock. It refuses a `--conversation`, `--resume` or `-r` value that

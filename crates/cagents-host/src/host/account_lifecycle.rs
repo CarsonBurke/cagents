@@ -1936,10 +1936,10 @@ pub(crate) mod tests {
         let result = worker.join().unwrap().unwrap();
         assert!(refused && unrelated && reader && moved_refused);
         assert_eq!(result, (key, target.clone()));
-        assert_eq!(
-            std::fs::read(target.join("settings.json")).unwrap(),
-            b"{\"fixture\":true}"
-        );
+        let settings: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(target.join("settings.json")).unwrap()).unwrap();
+        assert_eq!(settings["fixture"], true);
+        assert!(settings["hooks"]["SessionStart"].is_array());
         assert!(
             store
                 .load()

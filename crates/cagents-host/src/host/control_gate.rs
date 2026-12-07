@@ -153,6 +153,8 @@ impl ControlGate {
             counts = self.wait(counts);
         }
         counts.shared += 1;
+        #[cfg(test)]
+        self.changed.notify_all();
         Shared(self)
     }
 
@@ -265,6 +267,25 @@ impl ControlGate {
         self.counts().unqueued
     }
 
+    #[cfg(test)]
+    pub(super) fn wait_for_shared_admission(&self, timeout: Duration) -> bool {
+        self.wait_for_counts(timeout, |counts| counts.shared > 0)
+    }
+
+    #[cfg(test)]
+    pub(super) fn wait_for_queued_exclusive(&self, timeout: Duration) -> bool {
+        self.wait_for_counts(timeout, |counts| counts.queued > 0)
+    }
+
+    #[cfg(test)]
+    fn wait_for_counts(&self, timeout: Duration, ready: impl Fn(&Counts) -> bool) -> bool {
+        let (counts, _) = self
+            .changed
+            .wait_timeout_while(self.counts(), timeout, |counts| !ready(counts))
+            .unwrap_or_else(|error| error.into_inner());
+        ready(&counts)
+    }
+
     fn enter_exclusive(
         &self,
         deadline: Option<Instant>,
@@ -273,6 +294,8 @@ impl ControlGate {
     ) -> Result<Exclusive<'_>, WaitFailure> {
         let mut counts = self.counts();
         *counts.waiters(queue) += 1;
+        #[cfg(test)]
+        self.changed.notify_all();
         let failure = loop {
             if abandoned.is_some_and(|abandoned| abandoned()) {
                 break WaitFailure::Abandoned;

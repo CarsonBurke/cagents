@@ -12585,9 +12585,15 @@ impl Cagents {
         let Some(working_directory) = directory.or_else(|| self.terminal_directory()) else {
             return cosmic::task::message(Message::OpenRepository);
         };
+        // The conversation joins the view the window shows, if any, rather
+        // than its directory's (see `new_pane_view`), so that view's writes
+        // are what admit it.
+        let view = self
+            .active_workspace
+            .as_deref()
+            .unwrap_or(&working_directory);
         if !ephemeral
-            && (self.durable.active_channel.is_some()
-                || self.worktree_view_scope(&working_directory).is_some())
+            && (self.durable.active_channel.is_some() || self.worktree_view_scope(view).is_some())
             && self.refuse_workspace_write()
         {
             return Task::none();
@@ -12602,13 +12608,7 @@ impl Cagents {
                 return Task::none();
             }
         };
-        let scope = if self.durable.active_channel.is_none()
-            && self.active_workspace.as_deref() != Some(working_directory.as_path())
-        {
-            self.select_worktree(working_directory, false)
-        } else {
-            Task::none()
-        };
+        let scope = self.new_pane_view(&working_directory);
         Task::batch([
             scope,
             self.insert_chat_card_with_lifetime(session, None, ephemeral, None, None),
@@ -13211,6 +13211,7 @@ impl Cagents {
     /// conversation's first message, once.
     pub(super) fn restore_saved_draft(&mut self, card: CardId, runtime: &mut Runtime) {
         runtime.load_recovered_prompts(&self.durable.recovered_chat_prompts);
+        let sending_on_close = self.chat_ui.sending_on_close.remove(&card);
         let delivery = self
             .chat_ui
             .draft_deliveries
@@ -13250,7 +13251,7 @@ impl Cagents {
         }
         if self.chat_ui.started_elsewhere.remove(&card) {
             runtime.await_draft_echo(DraftEcho::First);
-        } else if self.chat_ui.sending_on_close.remove(&card) == Some(SentAfter::Different) {
+        } else if sending_on_close == Some(SentAfter::Different) {
             runtime.await_draft_echo(DraftEcho::Latest);
         } else if let Some(delivery) = delivery {
             runtime.await_draft_echo(DraftEcho::Repeat(delivery));
@@ -13351,10 +13352,17 @@ impl Cagents {
 
     /// Drops the saved text and attachments of chat `card`, which is going.
     pub(super) fn forget_saved_chat_draft(&mut self, card: CardId) {
-        self.chat_ui.draft_deliveries.remove(&card);
+        self.forget_saved_draft_echo(card);
         self.chat_ui.drafts.remove(&card);
         self.chat_ui.draft_attachments.remove(&card);
         self.chat_ui.recovered_draft_selections.remove(&card);
+    }
+
+    /// Drops the old transcript evidence while keeping the composer's contents.
+    fn forget_saved_draft_echo(&mut self, card: CardId) {
+        self.chat_ui.draft_deliveries.remove(&card);
+        self.chat_ui.sending_on_close.remove(&card);
+        self.chat_ui.started_elsewhere.remove(&card);
     }
 
     /// Moves the unsent text and attachments of chat `from`, about to be
@@ -13432,10 +13440,9 @@ impl Cagents {
     /// started from it.
     pub(super) fn carry_unsent_chat(&mut self, card: CardId, started: bool) {
         self.stash_unsent_chat(card);
+        self.forget_saved_draft_echo(card);
         if started && self.chat_is_draft(card) {
             self.chat_ui.started_elsewhere.insert(card);
-        } else {
-            self.chat_ui.started_elsewhere.remove(&card);
         }
     }
 
@@ -13602,8 +13609,6 @@ impl Cagents {
         self.chat_ui.restored_queues.remove(&card);
         self.chat_ui.restored_draft_queues.remove(&card);
         self.chat_ui.confirmed_losses.remove(&card);
-        self.chat_ui.sending_on_close.remove(&card);
-        self.chat_ui.started_elsewhere.remove(&card);
         self.chat_ui.parked.remove(&card);
         self.chat_ui.fresh_offers.remove(&card);
         self.chat_ui.blocked_starts.remove(&card);
@@ -19479,7 +19484,7 @@ impl Cagents {
                             },
                             cleanup,
                             running,
-                            if update_refused {
+                            if update_refused && !moved_on {
                                 self.update_refused()
                             } else {
                                 Task::none()
