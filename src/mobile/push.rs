@@ -22,7 +22,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use super::pairing::AuthorizedKeys;
+use super::pairing::{AuthorizedKeys, PublicKey, SignatureError};
 
 const BASE64: base64::engine::GeneralPurpose = base64::engine::general_purpose::URL_SAFE_NO_PAD;
 /// The longest endpoint accepted. FCM's are about 200 bytes.
@@ -108,37 +108,126 @@ impl Enrolments {
 pub enum Refusal {
     /// The fingerprint names no phone paired with this computer.
     NotPaired,
-    /// The endpoint or keys are malformed.
+    /// The signature isn't that phone's over this connection's challenge.
+    NotSigned,
+    /// The endpoint, keys or signature are malformed.
     Invalid(&'static str),
     /// The computer could not read or save its pairings or registrations.
     Unavailable(String),
 }
 
-/// Register `phone` to be woken at `endpoint`, replacing its earlier
-/// registration. The phone must be paired here as a restricted bridge key;
-/// its registration lasts only as long as that pairing.
-pub fn register(
-    keys: &AuthorizedKeys,
-    path: &Path,
+/// The random bytes a phone signs to prove which paired phone it is, new
+/// for each connection.
+pub const CHALLENGE_BYTES: usize = 32;
+const REGISTER: &str = "cagents-push-register-v1";
+const UNREGISTER: &str = "cagents-push-unregister-v1";
+
+/// A new challenge for one connection.
+pub fn challenge() -> Option<[u8; CHALLENGE_BYTES]> {
+    let mut challenge = [0u8; CHALLENGE_BYTES];
+    getrandom::fill(&mut challenge).ok()?;
+    Some(challenge)
+}
+
+/// What a phone signs to register: each part an SSH string (its length as
+/// four big-endian bytes, then its bytes), in this order.
+pub fn register_proof(
+    challenge: &[u8; CHALLENGE_BYTES],
     phone: &str,
     endpoint: &str,
     p256dh: &str,
     auth: &str,
-    now_ms: u64,
-) -> Result<(), Refusal> {
-    let endpoint = push_endpoint(endpoint).map_err(Refusal::Invalid)?;
-    subscription_keys(p256dh, auth).map_err(Refusal::Invalid)?;
+) -> Vec<u8> {
+    ssh_strings(&[
+        REGISTER.as_bytes(),
+        challenge,
+        phone.as_bytes(),
+        endpoint.as_bytes(),
+        p256dh.as_bytes(),
+        auth.as_bytes(),
+    ])
+}
+
+/// What a phone signs to unregister, as [`register_proof`] lays it out.
+pub fn unregister_proof(challenge: &[u8; CHALLENGE_BYTES], phone: &str) -> Vec<u8> {
+    ssh_strings(&[UNREGISTER.as_bytes(), challenge, phone.as_bytes()])
+}
+
+fn ssh_strings(parts: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(parts.iter().map(|part| 4 + part.len()).sum());
+    for part in parts {
+        out.extend_from_slice(&(part.len() as u32).to_be_bytes());
+        out.extend_from_slice(part);
+    }
+    out
+}
+
+/// The restricted phone key `phone` names, when `signature` (an SSH
+/// signature blob in base64url) is that key's over `proof`. Only the
+/// pairings' own keys are trusted, never one the phone sends.
+fn signed_by(
+    keys: &AuthorizedKeys,
+    phone: &str,
+    proof: &[u8],
+    signature: &str,
+) -> Result<PublicKey, Refusal> {
+    const MALFORMED: &str = "The signature isn't an SSH signature";
+    let signature = BASE64
+        .decode(signature.trim_end_matches('='))
+        .map_err(|_| Refusal::Invalid(MALFORMED))?;
     let paired = keys
         .phones()
         .map_err(|_| Refusal::Unavailable("Could not read phone pairings".into()))?
         .into_iter()
         .find(|paired| paired.restricted && paired.key.fingerprint() == phone)
         .ok_or(Refusal::NotPaired)?;
+    match paired.key.verify(proof, &signature) {
+        Ok(()) => Ok(paired.key),
+        Err(SignatureError::Malformed) => Err(Refusal::Invalid(MALFORMED)),
+        Err(SignatureError::Wrong) => Err(Refusal::NotSigned),
+    }
+}
+
+/// Register `phone` to be woken at `endpoint`, replacing its earlier
+/// registration, when `signature` proves the caller holds that paired
+/// phone's key: it signs [`register_proof`] of this connection's
+/// `challenge`.
+#[allow(clippy::too_many_arguments)]
+pub fn register(
+    keys: &AuthorizedKeys,
+    path: &Path,
+    challenge: &[u8; CHALLENGE_BYTES],
+    phone: &str,
+    endpoint: &str,
+    p256dh: &str,
+    auth: &str,
+    signature: &str,
+    now_ms: u64,
+) -> Result<(), Refusal> {
+    let url = push_endpoint(endpoint).map_err(Refusal::Invalid)?;
+    subscription_keys(p256dh, auth).map_err(Refusal::Invalid)?;
+    let proof = register_proof(challenge, phone, endpoint, p256dh, auth);
+    let key = signed_by(keys, phone, &proof, signature)?;
+    enrol(keys, path, &key, url, p256dh, auth, now_ms)
+}
+
+/// Register the paired phone `key` to be woken at `endpoint`. Its
+/// registration lasts only as long as that pairing.
+pub fn enrol(
+    keys: &AuthorizedKeys,
+    path: &Path,
+    key: &PublicKey,
+    endpoint: Url,
+    p256dh: &str,
+    auth: &str,
+    now_ms: u64,
+) -> Result<(), Refusal> {
+    let phone = key.fingerprint();
     let generation = keys
-        .prepare_notification_phone(&paired.key)
+        .prepare_notification_phone(key)
         .map_err(Refusal::Unavailable)?;
     let enrolment = Enrolment {
-        phone: phone.to_owned(),
+        phone: phone.clone(),
         generation,
         endpoint,
         p256dh: p256dh.to_owned(),
@@ -156,9 +245,27 @@ pub fn register(
     .map_err(|error| Refusal::Unavailable(error.into()))
 }
 
-/// Stop waking `phone`. Unregistering a phone that isn't registered is not
-/// an error.
-pub fn unregister(path: &Path, phone: &str) -> Result<(), &'static str> {
+/// Stop waking `phone`, when `signature` proves the caller holds its key
+/// as [`register`] does, over [`unregister_proof`]. Unregistering a phone
+/// that isn't registered is not an error.
+pub fn unregister(
+    keys: &AuthorizedKeys,
+    path: &Path,
+    challenge: &[u8; CHALLENGE_BYTES],
+    phone: &str,
+    signature: &str,
+) -> Result<(), Refusal> {
+    signed_by(keys, phone, &unregister_proof(challenge, phone), signature)?;
+    forget(path, phone).map_err(|error| Refusal::Unavailable(error.into()))
+}
+
+/// Stop waking `phone`, such as when its pairing is removed. Forgetting a
+/// phone that isn't registered is not an error, nor is a computer without
+/// registrations.
+pub fn forget(path: &Path, phone: &str) -> Result<(), &'static str> {
+    if !path.exists() {
+        return Ok(());
+    }
     Enrolments::update(path, |enrolments| {
         enrolments.phones.retain(|other| other.phone != phone)
     })
