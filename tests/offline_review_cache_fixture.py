@@ -238,6 +238,77 @@ class OfflineReviewCache(unittest.TestCase):
         self.assertEqual(review["changedFiles"], 4)
         self.assertEqual(json.loads(self.helper("--live", "--website").stdout), printed)
 
+    def test_marking_a_file_viewed_is_what_the_next_review_read_reports(self):
+        self.helper("--live")
+        source = (ROOT / "src" / "github.rs").read_text()
+
+        def mark(name, node="PR_fixture57", path="src/cache.rs"):
+            mutation = re.search(r'"(mutation\(\$pullRequest:ID!,\$path:String!\)\{' + name + r'\(.*?)"', source)[1]
+            return self.gh_run("api", "graphql", "--include", "--hostname", "github.com",
+                               "-f", f"query={mutation}", "-f", f"pullRequest={node}", "-f", f"path={path}",
+                               check=False)
+
+        def states():
+            review = json.loads(self.graphql(self.refresh_query()).stdout.split("\n\n", 1)[1])
+            return {node["path"]: node["viewerViewedState"]
+                    for node in review["data"]["repository"]["pullRequest"]["files"]["nodes"]}
+
+        marked = mark("markFileAsViewed")
+        self.assertEqual(marked.returncode, 0, marked.stderr)
+        self.assertEqual(json.loads(marked.stdout.split("\n\n", 1)[1]),
+                         {"data": {"markFileAsViewed": {"clientMutationId": None}}})
+        self.assertEqual(states(), {"docs/caching.md": "UNVIEWED", "src/cache.rs": "VIEWED"})
+        self.assertEqual(mark("unmarkFileAsViewed").returncode, 0)
+        self.assertEqual(states()["src/cache.rs"], "UNVIEWED")
+        missing = mark("markFileAsViewed", node="PR_elsewhere")
+        self.assertEqual(missing.returncode, 1)
+        self.assertEqual(json.loads(missing.stdout.split("\n\n", 1)[1])["errors"][0]["type"], "NOT_FOUND")
+
+        # Several files go as aliases of one mutation, as the review batches them.
+        batches = (ROOT / "src" / "github" / "review_batches.rs").read_text()
+        self.assertIn('"f{i}:{operation}(input:{{pullRequestId:$pr,path:{}}}){{clientMutationId}}"', batches)
+        self.assertIn('"mutation($pr:ID!){{{fields}}}"', batches)
+
+        def batch(operation, paths):
+            fields = "".join(f"f{i}:{operation}(input:{{pullRequestId:$pr,path:{json.dumps(path)}}}){{clientMutationId}}"
+                             for i, path in enumerate(paths))
+            run = self.gh_run("api", "graphql", "--include", "--hostname", "github.com",
+                              "-f", f"query=mutation($pr:ID!){{{fields}}}", "-f", "pr=PR_fixture57", check=False)
+            return run.returncode, json.loads(run.stdout.split("\n\n", 1)[1])
+
+        self.assertEqual(batch("markFileAsViewed", ["docs/caching.md", "src/cache.rs"]),
+                         (0, {"data": {"f0": {"clientMutationId": None}, "f1": {"clientMutationId": None}}}))
+        self.assertEqual(states(), {"docs/caching.md": "VIEWED", "src/cache.rs": "VIEWED"})
+        status, answer = batch("unmarkFileAsViewed", ["src/cache.rs", "src/gone.rs"])
+        self.assertEqual((status, answer["data"]), (1, {"f0": {"clientMutationId": None}, "f1": None}))
+        self.assertEqual([error["path"] for error in answer["errors"]], [["f1"]])
+        self.assertEqual(states(), {"docs/caching.md": "VIEWED", "src/cache.rs": "UNVIEWED"})
+
+    def test_a_device_review_is_seeded_in_the_device_s_project(self):
+        device = self.fixture / "devices" / "fixture-device" / "home"
+        refused = self.helper("--live", "--device", "fixture-device", check=False)
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn("not a fixture device's home", refused.stderr)
+        for arguments in (["--device", "fixture-device"], ["--live", "--device", "../x"], ["--live", "--device"]):
+            self.assertEqual(self.helper(*arguments, check=False).returncode, 2, arguments)
+        device.mkdir(parents=True)
+        printed = json.loads(self.helper("--live", "--device", "fixture-device").stdout)
+        project = device / "project"
+        self.assertEqual(printed["project"], str(project))
+        self.assertEqual(self.git(project, "config", "--get", "remote.origin.url"),
+                         "https://github.com/Octo-Org/Fixture-App")
+        self.assertEqual(self.git(project / ".worktrees" / "cache-key", "rev-parse", "HEAD"), printed["head"])
+        # This computer's project is left as it was.
+        self.assertEqual(self.git(self.fixture / "project", "remote"), "")
+        self.assertEqual(self.gh("pr", "view", "57", "-R", SELECTOR, "--json", "headRefOid"),
+                         {"headRefOid": printed["head"]})
+        # The device's Git reaches the forge's refs through the project's own configuration.
+        self.git(project, "update-ref", "-d", "refs/cagents/pull/57/head")
+        self.git(project, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--refmap=",
+                 "--end-of-options", "origin", "+refs/pull/57/head:refs/cagents/pull/57/head")
+        self.assertEqual(self.git(project, "rev-parse", "refs/cagents/pull/57/head"), printed["head"])
+        self.assertEqual(json.loads(self.helper("--live", "--device", "fixture-device").stdout), printed)
+
     def test_cached_review_still_gets_a_not_found_response(self):
         self.make_store()
         self.helper()

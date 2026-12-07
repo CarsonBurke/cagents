@@ -78,6 +78,9 @@ fn repository(
         RepositoryRequest::FileInventory { .. } => {
             "This checkout has too many files to list from the device. Browse its folders instead."
         }
+        RepositoryRequest::Review { .. } => {
+            "This part of the review is too large to send from the device. Open the pull request on GitHub instead."
+        }
         _ => {
             "The device's answer is too large to send. Run git in a terminal on the device instead."
         }
@@ -153,6 +156,69 @@ struct DeadlineExecutor {
     deadline: std::time::Instant,
     /// The longest any one command may run.
     per_command: std::time::Duration,
+    /// A review's: its output is capped to fit in the answer, and its Git
+    /// and gh are [`confined`].
+    review: bool,
+}
+
+/// The most a review's command may print on the device, so what the review
+/// makes of it fits in one IPC frame.
+const MAX_REVIEW_STDOUT_BYTES: usize = 4 * 1024 * 1024;
+
+/// The environment that would lead gh or Git away from the checkout and
+/// repository the daemon chose, or have them say more than they should.
+const REVIEW_REMOVED_ENVIRONMENT: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GH_HOST",
+    "GH_REPO",
+    "GH_DEBUG",
+    "GH_FORCE_TTY",
+];
+
+/// `command`, a review's, confined to what the daemon chose: Git without
+/// hooks, a file system monitor or a bare repository it happens upon,
+/// neither program paging or prompting, and neither pointed elsewhere by the
+/// daemon's own environment. The system's Git configuration stays: it is the
+/// administrator's, and holds the credential helpers, proxies and
+/// certificates a fetch may need.
+pub(crate) fn confined(command: &cagents::process::CommandSpec) -> cagents::process::CommandSpec {
+    let mut command = command.clone();
+    if command.program == std::path::Path::new("git") {
+        let mut arguments: Vec<std::ffi::OsString> = [
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "safe.bareRepository=explicit",
+        ]
+        .into_iter()
+        .map(Into::into)
+        .collect();
+        arguments.append(&mut command.arguments);
+        command.arguments = arguments;
+        command = command
+            .env("GIT_PAGER", "cat")
+            .env("GIT_TERMINAL_PROMPT", "0");
+    } else {
+        command = command
+            .env("GH_PAGER", "cat")
+            .env("GH_PROMPT_DISABLED", "1");
+    }
+    for name in REVIEW_REMOVED_ENVIRONMENT {
+        command = command.env_remove(name);
+    }
+    command
 }
 
 impl DeadlineExecutor {
@@ -167,11 +233,14 @@ impl DeadlineExecutor {
             RepositoryRequest::GitHub { .. } | RepositoryRequest::CreatePullRequest { .. } => {
                 (Duration::from_secs(90), Duration::from_secs(60))
             }
+            // A review's operation may page through several reads.
+            RepositoryRequest::Review { .. } => (Duration::from_secs(100), Duration::from_secs(60)),
             _ => return None,
         };
         Some(Self {
             deadline: std::time::Instant::now() + budget,
             per_command,
+            review: matches!(request, RepositoryRequest::Review { .. }),
         })
     }
 }
@@ -195,9 +264,14 @@ impl cagents::process::ProcessExecutor for DeadlineExecutor {
             ));
         }
         let limit = remaining.min(self.per_command);
-        let command = command
+        let mut command = command
             .clone()
             .timeout(command.timeout.map_or(limit, |timeout| timeout.min(limit)));
+        if self.review {
+            command = confined(&command);
+            command.stdout_limit = command.stdout_limit.min(MAX_REVIEW_STDOUT_BYTES);
+            command.stderr_limit = command.stderr_limit.min(MAX_REVIEW_STDOUT_BYTES / 4);
+        }
         SystemProcessExecutor.execute(&command, cancellation)
     }
 }

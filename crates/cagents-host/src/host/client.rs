@@ -2079,6 +2079,13 @@ fn process_admitted_request(
             )?;
             Ok((ServerResponse::DeviceOperation { reply }, Vec::new(), false))
         }
+        ClientRequest::DeviceOperation {
+            operation: crate::device_service::Operation::Write { .. },
+        } => Err(ProtocolError::new(
+            ProtocolErrorCode::InvalidRequest,
+            "Update the window's cagents installation before saving files on this device.",
+            false,
+        )),
         ClientRequest::DeviceOperation { operation } => {
             if let crate::device_service::Operation::AccountReset { request } = operation {
                 let actor = super::agent_execution::terminals::reset_actor(host, client_id)?;

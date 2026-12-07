@@ -2864,6 +2864,9 @@ pub struct RepositoryRuntime {
     worktree_protection: Option<crate::worktree_cleanup::Protection>,
     directory_only: bool,
     standalone: bool,
+    /// The Git its comparisons are read with: this computer's, or in a
+    /// device window's pull request review, the device's.
+    git: Arc<dyn crate::repository::PullRequestGit>,
     external_editors: Vec<crate::sidebar::SidebarEditor>,
     /// Epoch for selected-document, diff, and save work. File-list refreshes
     /// deliberately use a separate epoch so they cannot obsolete an active
@@ -3157,6 +3160,7 @@ impl RepositoryRuntime {
             editor_recovery: None,
             worktree_protection: None,
             standalone: false,
+            git: Arc::new(crate::repository::RepositoryService::system("git")),
             external_editors: Vec::new(),
             generation: 0,
             file_list_generation: 0,
@@ -3346,6 +3350,11 @@ impl RepositoryRuntime {
     /// Hides workbench launch controls in an independent editor window.
     pub fn set_standalone(&mut self, standalone: bool) {
         self.standalone = standalone;
+    }
+
+    /// Reads comparisons with `git` rather than this computer's.
+    pub fn set_git(&mut self, git: Arc<dyn crate::repository::PullRequestGit>) {
+        self.git = git;
     }
 
     pub fn set_external_editors(&mut self, editors: Vec<crate::sidebar::SidebarEditor>) {
@@ -9351,6 +9360,7 @@ impl RepositoryRuntime {
         );
         diff_task(
             self.host.clone(),
+            self.git.clone(),
             identity,
             basis,
             request,
@@ -10326,6 +10336,7 @@ fn pdf_page_task(
 #[allow(clippy::too_many_arguments)]
 fn diff_task(
     host: FileHost,
+    git: Arc<dyn crate::repository::PullRequestGit>,
     identity: AsyncIdentity,
     basis: DiffBasis,
     request: u64,
@@ -10340,6 +10351,7 @@ fn diff_task(
     cosmic::task::future(async move {
         let content = tokio::task::spawn_blocking(move || {
             host.diff(
+                git.as_ref(),
                 &worktree,
                 &pathspec,
                 &requested,

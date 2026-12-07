@@ -560,7 +560,7 @@ pub struct PullRequestInspection {
     pub conversation: Result<PullRequestConversation, String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PullRequestComment {
     /// Absent only for payloads that did not ask for it.
@@ -590,7 +590,7 @@ impl PullRequestComment {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PullRequestReview {
     #[serde(flatten)]
     pub comment: PullRequestComment,
@@ -614,7 +614,7 @@ impl ReviewDiffSide {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PullRequestReviewThread {
     pub id: String,
     pub path: String,
@@ -634,7 +634,7 @@ pub struct PullRequestReviewThread {
     pub truncated: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PullRequestConversation {
     pub threads_truncated: bool,
     pub threads: Vec<PullRequestReviewThread>,
@@ -757,7 +757,7 @@ pub struct ListPullRequestsRequest {
 }
 
 /// A cursor page, so repositories with many open PRs remain fully browsable.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PullRequestPage {
     pub pull_requests: Vec<PullRequest>,
     pub next_cursor: Option<String>,
@@ -856,7 +856,7 @@ fn unviewed() -> FileViewedState {
     FileViewedState::Unviewed
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PullRequestFile {
     pub path: String,
@@ -870,7 +870,7 @@ pub struct PullRequestFile {
     pub viewer_viewed_state: FileViewedState,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct PullRequestFiles {
     pub files: Vec<PullRequestFile>,
     /// More pages existed than [`FILE_PAGE_LIMIT`] reads.
@@ -878,7 +878,7 @@ pub struct PullRequestFiles {
 }
 
 /// One independently requested file page, pinned to the viewer and diff revision.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PullRequestFilePage {
     pub files: Vec<PullRequestFile>,
     pub next_cursor: Option<String>,
@@ -937,7 +937,7 @@ impl ReviewEvent {
 }
 
 /// What a new review thread is attached to.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReviewThreadSubject {
     /// One line, or an inclusive `start_line..=line` range, of the pull
     /// request's current diff.
@@ -952,7 +952,7 @@ pub enum ReviewThreadSubject {
 }
 
 /// A new thread on a file of the pull request, attached to a pending review.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AddReviewThreadRequest {
     pub review_id: String,
     pub path: String,
@@ -1000,7 +1000,7 @@ impl AddReviewThreadRequest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplyToThreadRequest {
     pub thread_id: String,
     /// Attach the reply to a pending review instead of posting it at once.
@@ -1020,7 +1020,7 @@ impl ReplyToThreadRequest {
 
 /// Submits the pending review `review_id` with `event`, or, when there is no
 /// pending review, creates and submits one in a single mutation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubmitReviewRequest {
     pub pull_request_id: String,
     /// The immutable diff head shown by the confirmation surface.
@@ -1041,7 +1041,7 @@ impl SubmitReviewRequest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubmittedReview {
     pub id: String,
@@ -1052,7 +1052,7 @@ pub struct SubmittedReview {
 /// The three things a forge mutation can have done, in the same shape as
 /// [`PullRequestCreationOutcome`]: a caller may retry `NotApplied` freely but
 /// must reconcile `OutcomeUnknown` before retrying, or it risks a duplicate.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReviewMutationOutcome<T> {
     Applied(T),
     NotApplied { failure: ProcessFailure },
@@ -1069,7 +1069,10 @@ impl<T> ReviewMutationOutcome<T> {
     }
 }
 
-fn validate_node_id(field: &'static str, value: &str) -> Result<(), GitHubValidationError> {
+pub(crate) fn validate_node_id(
+    field: &'static str,
+    value: &str,
+) -> Result<(), GitHubValidationError> {
     let valid = !value.is_empty()
         && value.len() <= 256
         && value.bytes().all(|byte| {
@@ -1085,7 +1088,7 @@ fn validate_node_id(field: &'static str, value: &str) -> Result<(), GitHubValida
     }
 }
 
-fn validate_review_oid(value: &str) -> Result<(), GitHubValidationError> {
+pub(crate) fn validate_review_oid(value: &str) -> Result<(), GitHubValidationError> {
     if matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         Ok(())
     } else {
@@ -1096,7 +1099,7 @@ fn validate_review_oid(value: &str) -> Result<(), GitHubValidationError> {
     }
 }
 
-fn validate_text(field: &'static str, value: &str) -> Result<(), GitHubValidationError> {
+pub(crate) fn validate_text(field: &'static str, value: &str) -> Result<(), GitHubValidationError> {
     if value.as_bytes().contains(&0) {
         Err(GitHubValidationError::InvalidField {
             field,
@@ -1110,7 +1113,7 @@ fn validate_text(field: &'static str, value: &str) -> Result<(), GitHubValidatio
 /// GitHub's ceiling for a comment body, in bytes.
 const MAX_COMMENT_BODY_BYTES: usize = 65_536;
 
-fn validate_comment_body(body: &str) -> Result<(), GitHubValidationError> {
+pub(crate) fn validate_comment_body(body: &str) -> Result<(), GitHubValidationError> {
     validate_text("body", body)?;
     if body.trim().is_empty() {
         Err(GitHubValidationError::InvalidField {
@@ -1129,7 +1132,7 @@ fn validate_comment_body(body: &str) -> Result<(), GitHubValidationError> {
 
 /// A path as the forge reports it: repository-relative, slash-separated, and
 /// never one Git would refuse to name.
-fn validate_review_path(path: &str) -> Result<(), GitHubValidationError> {
+pub(crate) fn validate_review_path(path: &str) -> Result<(), GitHubValidationError> {
     let invalid = path.is_empty()
         || path.starts_with('/')
         || path.ends_with('/')

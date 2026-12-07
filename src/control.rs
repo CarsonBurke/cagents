@@ -3267,6 +3267,13 @@ impl ControlClient {
         }
     }
 
+    pub fn device_editor_operation(
+        &mut self,
+        request: crate::device_service::editor::Request,
+    ) -> Result<Option<crate::device_service::editor::Reply>, ControlError> {
+        self.request_named_until(request, Instant::now() + DEVICE_OPERATION_DEADLINE)
+    }
+
     #[cfg(feature = "ui")]
     pub fn prepare_terminal_transcript(
         &mut self,
@@ -3366,6 +3373,13 @@ impl ControlClient {
         deadline: RequestDeadline,
     ) -> Result<ServerResponse, ControlError> {
         let result = self.request_inner(request, streaming_terminal, Some(deadline));
+        self.restore_request_timeouts(result)
+    }
+
+    fn restore_request_timeouts<T>(
+        &self,
+        result: Result<T, ControlError>,
+    ) -> Result<T, ControlError> {
         let read_restored = self.restore_read_timeout();
         let write_restored = self
             .stream

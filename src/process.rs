@@ -623,6 +623,10 @@ impl LeaseReopen {
 #[serde(rename_all = "snake_case")]
 pub enum ProcessFailureKind {
     Spawn,
+    /// Not started because what would run it refused to, as a device does a
+    /// command no review makes, or can't, as an older device can't run a
+    /// window's commands at all. Its message is the whole of what to say.
+    Refused,
     Io,
     Cancelled,
     TimedOut,
@@ -646,6 +650,9 @@ pub struct ProcessFailure {
 
 impl fmt::Display for ProcessFailure {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.kind == ProcessFailureKind::Refused {
+            return formatter.write_str(&self.message);
+        }
         write!(formatter, "{}: {}", self.program.display(), self.message)
     }
 }

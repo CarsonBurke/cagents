@@ -2982,6 +2982,7 @@ impl Cagents {
                     let closed =
                         matches!(change, Change::Remove { .. } | Change::RemoveSource { .. })
                             .then(|| change.pane_id());
+                    let close_retry = self.capture_worktree_close_retry(&scope, operation, change);
                     let fresh = self.is_pending_fresh_chat_edit(change.pane_id(), operation);
                     let refused_creation = self.refuse_shared_view_edit(&scope, operation, &error);
                     // The error is the registry's own wording, or a resend's
@@ -3000,7 +3001,7 @@ impl Cagents {
                         return self.reconcile_shared_views();
                     };
                     let projected = self.reconcile_shared_views();
-                    self.report_refused_close(&scope, operation, card, &error);
+                    self.report_refused_close(&scope, operation, card, close_retry, &error);
                     return projected;
                 }
                 self.reconcile_shared_views()
@@ -3824,6 +3825,7 @@ impl Cagents {
         // before that exact still-selected intent can open anything.
         let deferred_default = self.shared_views.deferred_default.take();
         self.clear_retained_editor_changes();
+        self.clear_worktree_close_notices();
         self.shared_views = super::shared_views::State::for_workspace(&self.durable);
         self.shared_views.deferred_default = deferred_default;
         self.clear_closed_chat_drafts();

@@ -9,6 +9,7 @@ import dev.cagents.mobile.android.data.PreferencesSetStore
 import dev.cagents.mobile.android.data.SeenNotices
 import dev.cagents.mobile.android.data.ConnectionSettings
 import dev.cagents.mobile.android.graph
+import dev.cagents.mobile.android.push.PushRegistrar
 import dev.cagents.mobile.android.ssh.PhoneKey
 import dev.cagents.mobile.android.ssh.Replacement
 import dev.cagents.mobile.client.AgentsTree
@@ -56,6 +57,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val controller = graph.controller
 
     val remote: StateFlow<RemoteState> = controller.state
+
+    /** Notifications: whether the computer offers them, and their state. */
+    val push: PushRegistrar = graph.push
     val settings: StateFlow<ConnectionSettings> = graph.settings.settings
 
     /** The sessions as the computer's sidebar arranges them; null until the first list arrives. */
@@ -330,6 +334,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun openConversation(session: String) {
         openScreens[session] = (openScreens[session] ?: 0) + 1
         controller.open(session)
+        // The person is looking at it: its notification has done its job.
+        val computer = settings.value.computerId
+        graph.scope.launch { graph.agentNotifications.opened(computer, session) }
     }
 
     /** Stops following [session] once no screen shows it. */

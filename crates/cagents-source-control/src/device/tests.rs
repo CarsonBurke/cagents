@@ -336,6 +336,7 @@ fn an_expired_device_push_does_not_start_another_git_command() {
     let executor = DeadlineExecutor {
         deadline: std::time::Instant::now(),
         per_command: std::time::Duration::from_secs(30),
+        review: false,
     };
     let failure = executor
         .execute(&CommandSpec::new("git"), &CancellationToken::new())
@@ -441,6 +442,7 @@ fn a_device_github_request_runs_under_a_deadline() {
     let executor = DeadlineExecutor {
         deadline: std::time::Instant::now() + Duration::from_secs(60),
         per_command: Duration::from_millis(200),
+        review: false,
     };
     let started = std::time::Instant::now();
     let failure = executor
@@ -508,4 +510,219 @@ fn a_device_github_read_runs_gh_through_the_requests_executor() {
         panic!("a GitHub read has a GitHub reply");
     };
     assert!(!executor.0.lock().unwrap().is_empty(), "{read:?}");
+}
+
+/// A device window's review is answered by the daemon's own Git in the
+/// checkout it resolves: the pull request's range is fetched into the
+/// checkout's private refs, compared and pruned there, and what the window
+/// sends that no review would is refused before anything runs.
+#[test]
+fn a_device_answers_a_pull_request_reviews_git() {
+    use cagents::repository::{
+        Oid, RepositoryReply, RepositoryRequest, ReviewAnswer, ReviewFailure, ReviewOperation,
+        ValidatedBranchName,
+    };
+    use std::{fs, os::unix::fs::symlink};
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(directory.path()).unwrap();
+    let upstream = root.join("upstream");
+    fs::create_dir(&upstream).unwrap();
+    let commit = |message: &str| {
+        git_output(
+            &upstream,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-qam",
+                message,
+            ],
+        )
+    };
+    git_output(&upstream, &["init", "-q", "--template=", "-b", "main"]);
+    fs::write(upstream.join("lib.rs"), "fn main() {}\n").unwrap();
+    git_output(&upstream, &["add", "lib.rs"]);
+    commit("Start");
+    git_output(&upstream, &["checkout", "-qb", "feature"]);
+    fs::write(upstream.join("lib.rs"), "fn main() { run(); }\n").unwrap();
+    commit("Run");
+    git_output(&upstream, &["update-ref", "refs/pull/7/head", "feature"]);
+    git_output(&upstream, &["checkout", "-q", "main"]);
+    let head = Oid::parse(
+        String::from_utf8(git_output(&upstream, &["rev-parse", "feature"]))
+            .unwrap()
+            .trim(),
+    )
+    .unwrap();
+    let checkout = root.join("checkout");
+    git_output(
+        &root,
+        &[
+            "clone",
+            "-q",
+            "--template=",
+            upstream.to_str().unwrap(),
+            "checkout",
+        ],
+    );
+    // The window names the checkout through a link the daemon resolves.
+    let alias = root.join("alias");
+    symlink(&checkout, &alias).unwrap();
+    let ask = |operation: ReviewOperation| {
+        let request = RepositoryRequest::Review {
+            worktree: alias.clone(),
+            operation,
+        };
+        let Reply::Repository(encoded) = execute(serde_json::to_string(&request).unwrap()).unwrap()
+        else {
+            panic!("a repository request has a repository reply");
+        };
+        serde_json::from_str::<RepositoryReply>(&encoded)
+            .unwrap()
+            .into_review()
+            .unwrap()
+    };
+
+    let Ok(ReviewAnswer::Remotes(remotes)) = ask(ReviewOperation::Remotes) else {
+        panic!("the checkout's remotes are read");
+    };
+    assert_eq!(remotes[0].name, "origin");
+    let Ok(ReviewAnswer::Range(range)) = ask(ReviewOperation::FetchRange {
+        remote: "origin".into(),
+        number: 7,
+        base_branch: ValidatedBranchName::parse("main").unwrap(),
+        head: head.clone(),
+    }) else {
+        panic!("the range is fetched");
+    };
+    assert_eq!(range.head, head);
+    let Ok(ReviewAnswer::Entries(entries)) = ask(ReviewOperation::RangeEntries {
+        old: range.merge_base.clone(),
+        new: range.head.clone(),
+    }) else {
+        panic!("the range's files are read");
+    };
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].added_lines, Some(1));
+    assert_eq!(
+        git_output(
+            &checkout,
+            &["for-each-ref", "--format=%(refname)", "refs/cagents/pull/"]
+        ),
+        b"refs/cagents/pull/7/base\nrefs/cagents/pull/7/head\n"
+    );
+    let pruned = ask(ReviewOperation::PruneRefs { retain: vec![] });
+    assert!(
+        matches!(pruned, Ok(ReviewAnswer::Pruned(ref numbers)) if numbers == &[7]),
+        "{pruned:?}"
+    );
+    assert!(git_output(&checkout, &["for-each-ref", "refs/cagents/"]).is_empty());
+
+    // A fetch from anything but one of the checkout's remotes, or of a
+    // repository its remotes don't name, is refused without running, even
+    // when a repository of that name sits in the checkout, where Git would
+    // take a bare name as a path.
+    git_output(
+        &checkout,
+        &[
+            "clone",
+            "-q",
+            "--template=",
+            upstream.to_str().unwrap(),
+            "upstream",
+        ],
+    );
+    git_output(
+        &checkout.join("upstream"),
+        &["update-ref", "refs/pull/7/head", "origin/feature"],
+    );
+    for remote in ["--upload-pack=touch owned", "../upstream", "upstream"] {
+        let refused = ask(ReviewOperation::FetchRange {
+            remote: remote.into(),
+            number: 7,
+            base_branch: ValidatedBranchName::parse("main").unwrap(),
+            head: head.clone(),
+        });
+        assert!(
+            matches!(&refused, Err(ReviewFailure::Refused(_))),
+            "{remote}: {refused:?}"
+        );
+    }
+    let elsewhere = ask(ReviewOperation::Context(
+        cagents::github_identity::PullRequestKey::new(
+            cagents::github::GitHubRepoKey::new("github.com", None, "octo-org", "demo").unwrap(),
+            7,
+        )
+        .unwrap(),
+    ));
+    assert!(
+        matches!(&elsewhere, Err(ReviewFailure::Refused(message)) if message.contains("none of the remotes of")),
+        "{elsewhere:?}"
+    );
+    assert!(!root.join("checkout/owned").exists());
+}
+
+/// A review's Git runs confined to the checkout the daemon chose, and
+/// neither it nor gh is pointed elsewhere by the daemon's environment.
+#[test]
+fn a_reviews_commands_are_confined() {
+    use cagents::process::CommandSpec;
+    use std::ffi::OsString;
+
+    let git = confined(&CommandSpec::new("git").args(["-C", "/srv/demo", "merge-base", "a", "b"]));
+    assert_eq!(
+        git.arguments,
+        [
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "safe.bareRepository=explicit",
+            "-C",
+            "/srv/demo",
+            "merge-base",
+            "a",
+            "b"
+        ]
+        .map(OsString::from)
+    );
+    let set = |command: &CommandSpec, name: &str, value: &str| {
+        command
+            .environment
+            .iter()
+            .any(|(set, to)| set == name && to == value)
+    };
+    for (name, value) in [("GIT_PAGER", "cat"), ("GIT_TERMINAL_PROMPT", "0")] {
+        assert!(set(&git, name, value), "{name}");
+    }
+    // The system's configuration is the administrator's: its credential
+    // helpers, proxies and certificates still apply.
+    assert!(
+        !git.environment
+            .iter()
+            .any(|(name, _)| name == "GIT_CONFIG_NOSYSTEM")
+    );
+    let gh = confined(&CommandSpec::new("gh").args(["api", "graphql"]));
+    for (name, value) in [("GH_PAGER", "cat"), ("GH_PROMPT_DISABLED", "1")] {
+        assert!(set(&gh, name, value), "{name}");
+    }
+    assert_eq!(gh.arguments, ["api", "graphql"].map(OsString::from));
+    for name in ["GIT_DIR", "GIT_CONFIG_PARAMETERS", "GH_HOST", "GH_REPO"] {
+        assert!(
+            git.removed_environment
+                .iter()
+                .any(|removed| removed == name)
+                && gh.removed_environment.iter().any(|removed| removed == name),
+            "{name}"
+        );
+    }
+    let review = RepositoryRequest::Review {
+        worktree: "/srv".into(),
+        operation: cagents::repository::ReviewOperation::Remotes,
+    };
+    assert!(DeadlineExecutor::for_request(&review).unwrap().review);
 }
