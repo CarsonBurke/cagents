@@ -4790,7 +4790,7 @@ impl Runtime {
                             landing: self.landing_item(),
                             earlier_failure: self.earlier_page_failed.then_some(snapshot.history),
                             window_start: Some(snapshot.history.before),
-                            awaiting_hold: self.deferred_hold.is_some(),
+                            awaiting_hold: self.deferred_hold,
                         }
                     } else {
                         scroll::History::default()
