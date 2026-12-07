@@ -5621,9 +5621,18 @@ impl Runtime {
             .any(|pending| pending.followups.contains(&id))
     }
 
+    /// Whether `message`, listed by the provider, is already with the agent:
+    /// an ACP agent lists a message steered into the running turn as going
+    /// at its next step until it reads it, and it cannot be withdrawn.
+    pub(super) fn with_agent(&self, message: &chat::QueuedMessage) -> bool {
+        self.session.launch.provider.speaks_acp()
+            && message.delivery == chat::QueueDelivery::NextStep
+    }
+
     /// Whether `message`, held by the provider, can return to the composer.
     fn provider_take_back(&self, message: &chat::QueuedMessage) -> bool {
-        !self.provider_stopped()
+        !self.with_agent(message)
+            && !self.provider_stopped()
             && self.snapshot.capabilities.queue_remove
             && message.editable
             && !self.taken_back.contains(&message.id)
