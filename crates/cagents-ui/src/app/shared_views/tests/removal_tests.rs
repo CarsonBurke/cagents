@@ -810,6 +810,18 @@ fn retrying_a_refused_worktree_close_keeps_the_tombstone_and_original_source() {
                 .id
         };
         let notice = retry_notice(&app);
+        // Changing other durable cards can invalidate the cached positions
+        // before the update tail looks for obsolete notices.
+        let mut other = app.card_state(card).unwrap().clone();
+        other.id = CardId::new();
+        other.kind = CardKind::Settings;
+        Arc::make_mut(&mut app.durable).cards.insert(0, other);
+        assert_ne!(
+            app.card_indices.positions.get(&card).copied(),
+            app.card_index(card)
+        );
+        app.resolve_worktree_close_notices();
+        assert_eq!(retry_notice(&app), notice);
         drop(app.update(Message::RetrySharedWorktreeClose(notice)));
         drop(app.update(Message::RetrySharedWorktreeClose(notice)));
         let retry = requests.try_recv_request().unwrap();
