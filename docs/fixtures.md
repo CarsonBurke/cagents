@@ -479,6 +479,14 @@ a cut link does once SSH notices, and refuses new ones while it exists.
 `freeze` instead stops open connections carrying anything either way until it
 is removed, as a link that silently drops packets would.
 
+The device has no systemd user manager of its own, so its daemon starts
+outside a user scope, and a terminal check after a daemon restart can't rule
+out another login's `sshd-session`, which a real device reached over SSH
+can. To check recovery as such a device would, create
+`devices/fixture-device/user-manager` before the device's daemon starts: the
+device then borrows this computer's user manager, which holds the daemon in a
+transient scope until `stop` ends it.
+
 To drop a file-save reply after the write reaches disk, create
 `devices/fixture-device/drop-after-published-file` before opening the
 device. Write the file's path relative to that device on the first line
