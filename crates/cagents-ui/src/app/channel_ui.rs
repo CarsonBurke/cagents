@@ -801,7 +801,10 @@ impl State {
         }
         self.failed
             .get(&id)
-            .map(|reason| crate::sidebar::RowDeletion::Failed(reason.as_str().into()))
+            .map(|reason| crate::sidebar::RowDeletion::Failed {
+                reason: reason.as_str().into(),
+                can_keep: !self.was_deleted(id),
+            })
     }
 
     #[cfg(test)]
@@ -1047,7 +1050,8 @@ impl Cagents {
                 self.delete_channel(id)
             }
             Action::DismissFailed(id) => {
-                if self.channel_ui.failed.remove(&id).is_some() {
+                if !self.channel_ui.was_deleted(id) && self.channel_ui.failed.remove(&id).is_some()
+                {
                     self.resolve_notice(NoticeKey::ChannelDelete(id));
                     self.refresh_sidebar_channels();
                 }
@@ -1098,6 +1102,7 @@ impl Cagents {
                 // Declining to delete a channel whose deletion failed is the
                 // answer to that failure, so its row stops asking.
                 if let Some(dismissed) = self.channel_ui.dialog.take()
+                    && !self.channel_ui.was_deleted(dismissed.channel)
                     && self.channel_ui.failed.remove(&dismissed.channel).is_some()
                 {
                     self.refresh_sidebar_channels();
@@ -5351,8 +5356,24 @@ pub(in crate::app) mod tests {
         assert!(channel_exists(&app, doomed));
         drop(app.retire_registry_removed_channel(doomed));
         assert!(channel_exists(&app, doomed));
+        let deletion = app.sidebar_model.projects[0]
+            .channels
+            .iter()
+            .find(|row| row.id == doomed)
+            .unwrap()
+            .deletion
+            .clone();
+        assert!(matches!(
+            deletion,
+            Some(RowDeletion::Failed {
+                can_keep: false,
+                ..
+            })
+        ));
+        drop(app.handle_channel_ui(Action::DismissFailed(doomed)));
         assert!(app.channel_ui.failed.contains_key(&doomed));
         assert!(app.card_state(card).unwrap().existence.is_open());
+        assert!(app.project_ui.close_in_flight.is_empty());
         drop(app.finish_terminal_start(card));
         drop(app.handle_channel_ui(Action::RetryFailed(doomed)));
         assert!(app.channel_ui.closing_sessions(doomed));
@@ -5574,6 +5595,21 @@ pub(in crate::app) mod tests {
         drop(app.reconcile_workspace_model());
         assert!(channel_exists(&app, id));
         assert!(app.card_state(card).unwrap().existence.is_open());
+        assert!(app.project_ui.closing.is_empty());
+        let row = app.sidebar_model.projects[0]
+            .channels
+            .iter()
+            .find(|row| row.id == id)
+            .unwrap();
+        assert!(matches!(
+            row.deletion,
+            Some(RowDeletion::Failed {
+                can_keep: false,
+                ..
+            })
+        ));
+        drop(app.handle_channel_ui(Action::DismissFailed(id)));
+        assert!(app.channel_ui.failed.contains_key(&id));
         drop(app.handle_channel_ui(Action::RetryFailed(id)));
         drop(app.handle_channel_ui(Action::SessionsClosed(
             id,
@@ -5951,7 +5987,10 @@ pub(in crate::app) mod tests {
         assert!(!app.channel_ui.is_deleting(doomed));
         assert_eq!(
             deletion(&app),
-            Some(RowDeletion::Failed("the daemon is unreachable".into()))
+            Some(RowDeletion::Failed {
+                reason: "the daemon is unreachable".into(),
+                can_keep: true,
+            })
         );
         assert_eq!(
             app.status
@@ -6086,7 +6125,7 @@ pub(in crate::app) mod tests {
             app.channel_ui.close_operation(doomed),
             Err("the daemon is unreachable".into()),
         ));
-        assert!(matches!(deletion(&app), Some(RowDeletion::Failed(_))));
+        assert!(matches!(deletion(&app), Some(RowDeletion::Failed { .. })));
 
         let _ = app.handle_channel_ui(Action::DismissFailed(doomed));
         assert_eq!(deletion(&app), None);
