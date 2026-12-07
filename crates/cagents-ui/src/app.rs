@@ -13426,7 +13426,15 @@ impl Cagents {
             rows.push(toolbar);
         }
         rows.push(content);
-        if let Some(session) = self.ended_terminal(id).filter(|_| !closing_terminal) {
+        // A failed pane, or one a Retry is checking, shows its own Retry and
+        // Close in place of the final screen. Its footer would repeat them,
+        // and the named controls repeated in one tree lose their state.
+        let replaced = self.terminal_retry_pending(id)
+            || matches!(self.cards.get(&id), Some(CardRuntime::Failed(_)));
+        if let Some(session) = self
+            .ended_terminal(id)
+            .filter(|_| !closing_terminal && !replaced)
+        {
             // Under the final screen, where the reader's eye already is when
             // the output stops: the last lines it printed stay in view.
             rows.push(self.ended_terminal_footer(id, session));

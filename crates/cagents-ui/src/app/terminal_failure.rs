@@ -2267,9 +2267,9 @@ mod tests {
             RETRY_RESUME
         );
     }
-    /// The (enabled, description) of the failure pane's button whose name
-    /// starts with `name`, as assistive technology reads it.
-    fn rendered_button(app: &Cagents, card: CardId, name: &str) -> Option<(bool, Option<String>)> {
+    /// Every button the pane renders, as assistive technology reads it: its
+    /// label, whether it is enabled, and its description.
+    fn rendered_buttons(app: &Cagents, card: CardId) -> Vec<(String, bool, Option<String>)> {
         use cosmic::iced::Size;
         use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
         let renderer = crate::app::tests::headless_renderer();
@@ -2284,26 +2284,69 @@ mod tests {
             element
                 .as_widget()
                 .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
-        let retries: Vec<_> = nodes
+        nodes
             .root()
             .iter()
             .chain(nodes.children())
-            .filter(|entry| {
-                entry.node().role() == iced_accessibility::accesskit::Role::Button
-                    && entry
-                        .node()
-                        .label()
-                        .is_some_and(|label| label.starts_with(name))
+            .filter(|entry| entry.node().role() == iced_accessibility::accesskit::Role::Button)
+            .filter_map(|entry| {
+                let node = entry.node();
+                Some((
+                    node.label()?.to_owned(),
+                    !node.is_disabled(),
+                    node.description().map(str::to_owned),
+                ))
             })
-            .map(|entry| {
-                (
-                    !entry.node().is_disabled(),
-                    entry.node().description().map(str::to_owned),
-                )
-            })
+            .collect()
+    }
+    /// The (enabled, description) of the failure pane's button whose name
+    /// starts with `name`, as assistive technology reads it.
+    fn rendered_button(app: &Cagents, card: CardId, name: &str) -> Option<(bool, Option<String>)> {
+        let retries: Vec<_> = rendered_buttons(app, card)
+            .into_iter()
+            .filter(|(label, ..)| label.starts_with(name))
+            .map(|(_, enabled, description)| (enabled, description))
             .collect();
         assert!(retries.len() <= 1, "one {name} button");
         retries.into_iter().next()
+    }
+    /// A Restart the device refused leaves an ended terminal that failed. Its
+    /// failure view replaces the final screen, so the ended footer's Restart
+    /// and diagnostics aren't drawn beside it: their named controls would
+    /// repeat in one widget tree, which lost a button's state and panicked
+    /// the next draw.
+    #[test]
+    fn a_refused_restart_of_an_ended_terminal_draws_each_control_once() {
+        let (mut app, card, _) = app_and_session();
+        let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind else {
+            unreachable!()
+        };
+        session.continuity = TerminalContinuity::Exited {
+            last_exit: crate::model::TerminalExit {
+                code: Some(3),
+                signal: None,
+                occurred_at_unix_ms: 1,
+            },
+        };
+        app.fail_runtime(card, "The device refused the Retry".into());
+        let buttons: Vec<_> = rendered_buttons(&app, card)
+            .into_iter()
+            .map(|(label, ..)| label)
+            .collect();
+        for label in ["Copy details", "Close"] {
+            assert_eq!(
+                buttons
+                    .iter()
+                    .filter(|button| button.starts_with(label))
+                    .count(),
+                1,
+                "{label} in {buttons:?}"
+            );
+        }
+        assert!(
+            !buttons.iter().any(|button| button == "Restart"),
+            "{buttons:?}"
+        );
     }
     #[test]
     fn retry_is_disabled_when_recovery_refuses_to_replay_the_observed_launch() {
