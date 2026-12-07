@@ -37,7 +37,8 @@ fn a_phone_from_before_features_still_connects_and_keeps_its_details() {
         panic!("not a hello");
     };
     let api_version = negotiate(&hello).unwrap();
-    let line = serde_json::to_value(api::ServerLine::Welcome(welcome(api_version, None))).unwrap();
+    let line =
+        serde_json::to_value(api::ServerLine::Welcome(welcome(api_version, None, true))).unwrap();
     let installed: InstalledWelcome = serde_json::from_value(line.clone()).unwrap();
     assert_eq!(installed.api, 1);
     assert!(installed.conversation_details);
@@ -51,7 +52,8 @@ fn a_phone_from_before_features_still_connects_and_keeps_its_details() {
             "request_summaries",
             "queue_control",
             "chat_settings",
-            "slash_commands"
+            "slash_commands",
+            "answer_unwatched",
         ])
     );
 }
@@ -62,14 +64,15 @@ fn every_advertised_feature_is_named_and_the_legacy_flag_agrees() {
         vapid: "BKey".into(),
         challenge: "Challenge".into(),
     };
-    let welcome = welcome(api::API_VERSION, Some(push.clone()));
+    let welcome = welcome(api::API_VERSION, Some(push.clone()), true);
     assert!(welcome.features.contains(&api::Feature::PushWake));
+    assert!(welcome.features.contains(&api::Feature::AnswerUnwatched));
     assert_eq!(welcome.push, Some(push));
-    assert!(
-        !super::welcome(api::API_VERSION, None)
-            .features
-            .contains(&api::Feature::PushWake)
-    );
+    let bare = super::welcome(api::API_VERSION, None, false);
+    assert!(!bare.features.contains(&api::Feature::PushWake));
+    // A daemon that doesn't take answers outside a conversation leaves the
+    // phone answering only what it watches.
+    assert!(!bare.features.contains(&api::Feature::AnswerUnwatched));
     assert!(!welcome.features.contains(&api::Feature::Unknown));
     let mut unique = welcome.features.clone();
     unique.sort();
@@ -907,10 +910,372 @@ fn every_new_op_is_known_so_an_unparseable_one_reads_as_malformed() {
         "conversation.set_permission_mode",
         "conversation.set_fast_mode",
         "conversation.compact",
+        "request.answer",
     ] {
         let line = format!(r#"{{"type":"request","id":3,"op":"{op}","params":{{}}}}"#);
         let (id, error) = parse_request(line.as_bytes()).unwrap_err();
         assert_eq!(id, Some(3));
         assert_eq!(error.code, api::ErrorCode::BadRequest, "{op}");
+    }
+}
+
+#[test]
+fn an_unwatched_answer_parses_with_its_note_and_defaults() {
+    let request = parse_request(
+        br#"{"type":"request","id":9,"op":"request.answer","params":{"session":"s","token":"t","action":"deny","note":"Not yet."}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        request.call,
+        api::Call::AnswerRequest {
+            session: "s".into(),
+            token: "t".into(),
+            action: "deny".into(),
+            answers: Vec::new(),
+            note: "Not yet.".into(),
+        }
+    );
+}
+
+/// What [`answering_daemon`] does after the handshake.
+enum DaemonAnswer {
+    /// Nothing more.
+    HandshakeOnly,
+    /// Reads the answer and closes the connection without replying.
+    HangUp,
+    /// Reads the answer and replies.
+    Reply(Box<cagents::terminal::ipc::ServerMessage>),
+}
+
+/// A daemon on the other end of `stream` that completes the handshake,
+/// offering `offer`'s named operations, takes the one named request after
+/// it as `answer` says, and returns that request.
+fn answering_daemon(
+    mut stream: std::os::unix::net::UnixStream,
+    offer: cagents::terminal::ipc::capabilities::Capabilities,
+    answer: DaemonAnswer,
+) -> thread::JoinHandle<Option<cagents::terminal::ipc::named::ChatAnswerPending>> {
+    use cagents::{
+        model::{BootId, HostIncarnation, HostSessionId, HostSessionProof},
+        terminal::ipc::{
+            ClientEnvelope, FrameCodec, MAX_FRAME_BYTES, PROTOCOL_VERSION, ServerEnvelope,
+            ServerMessage, ServerResponse,
+            named::{ChatAnswerPending, ChatAnswerPendingReply, Frame, NamedEnvelope, Operation},
+            read_frame, write_frame,
+        },
+    };
+    thread::spawn(move || {
+        let mut reader = stream.try_clone().unwrap();
+        let proof = HostSessionProof {
+            host_session_id: HostSessionId::new("session"),
+            boot_id: BootId::new("boot"),
+            host_incarnation: HostIncarnation::new("incarnation"),
+        };
+        let hello = read_frame::<ClientEnvelope>(&mut reader)
+            .unwrap()
+            .expect("a handshake");
+        let welcome = ServerEnvelope {
+            version: PROTOCOL_VERSION,
+            request_id: Some(hello.request_id),
+            proof: proof.clone(),
+            message: ServerMessage::Response {
+                response: ServerResponse::Connected {
+                    proof: proof.clone(),
+                    resumed: Vec::new(),
+                },
+            },
+        };
+        write_frame(&mut stream, &offer.with_frame(welcome)).unwrap();
+        if matches!(answer, DaemonAnswer::HandshakeOnly) {
+            return None;
+        }
+        let Frame::Named(request) = FrameCodec::new(MAX_FRAME_BYTES)
+            .read_decoding(&mut reader, Frame::<ClientEnvelope>::decode)
+            .unwrap()
+            .expect("an answer")
+        else {
+            panic!("expected a named request");
+        };
+        assert_eq!(request.capability(), Some(ChatAnswerPending::CAPABILITY));
+        let DaemonAnswer::Reply(reply) = answer else {
+            return Some(request.decode_payload().unwrap());
+        };
+        match *reply {
+            ServerMessage::Response {
+                response: ServerResponse::Accepted,
+            } => {
+                let answer = NamedEnvelope::new(
+                    PROTOCOL_VERSION,
+                    request.request_id,
+                    proof,
+                    ChatAnswerPending::CAPABILITY,
+                    ChatAnswerPendingReply,
+                )
+                .unwrap();
+                write_frame(&mut stream, &answer.wire()).unwrap();
+            }
+            message => write_frame(
+                &mut stream,
+                &ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: Some(request.request_id),
+                    proof,
+                    message,
+                },
+            )
+            .unwrap(),
+        }
+        Some(request.decode_payload().unwrap())
+    })
+}
+
+/// Sends the phone's `line` through a bridge whose daemon takes the answer,
+/// on a connection of its own, as `answer` says, returning what the daemon
+/// was asked and what the phone was told.
+fn answer_unwatched(
+    line: &str,
+    answer: DaemonAnswer,
+) -> (
+    cagents::terminal::ipc::named::ChatAnswerPending,
+    api::ServerLine,
+) {
+    use cagents::terminal::ipc::capabilities::Capabilities;
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("daemon");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let (bridge_end, daemon_end) = std::os::unix::net::UnixStream::pair().unwrap();
+    let main = answering_daemon(
+        daemon_end,
+        Capabilities::supported(),
+        DaemonAnswer::HandshakeOnly,
+    );
+    let control = ControlClient::from_stream(bridge_end).unwrap();
+    assert!(main.join().unwrap().is_none());
+    assert!(control.answers_pending());
+    let answering = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        answering_daemon(stream, Capabilities::supported(), answer)
+            .join()
+            .unwrap()
+    });
+    let (outbox, lines) = Outbox::new();
+    let mut bridge = Bridge::new(socket, control, outbox, None);
+    // The phone's line is answered later, off the bridge's loop.
+    assert_eq!(bridge.handle(line.as_bytes()), None);
+    let asked = answering.join().unwrap().expect("an answer");
+    let told = match lines
+        .outgoing
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap()
+    {
+        Outgoing::Line(line) => line,
+        _ => panic!("expected a line for the phone"),
+    };
+    (asked, told)
+}
+
+#[test]
+fn a_daemon_that_takes_no_unwatched_answers_is_not_offered_them() {
+    let (bridge_end, daemon_end) = std::os::unix::net::UnixStream::pair().unwrap();
+    let daemon = answering_daemon(
+        daemon_end,
+        cagents::terminal::ipc::capabilities::Capabilities::default(),
+        DaemonAnswer::HandshakeOnly,
+    );
+    let control = ControlClient::from_stream(bridge_end).unwrap();
+    assert!(daemon.join().unwrap().is_none());
+    assert!(!control.answers_pending());
+}
+
+#[test]
+fn an_unwatched_answer_reaches_the_daemon_by_token_with_its_note_and_a_short_expiry() {
+    use cagents::terminal::ipc::{ServerMessage, ServerResponse};
+    let chat_id = TerminalId::new();
+    let before = chat::now_ms().unwrap();
+    let (asked, told) = answer_unwatched(
+        &format!(
+            r#"{{"type":"request","id":4,"op":"request.answer","params":{{"session":"{chat_id}","token":"tok","action":"deny","note":"Use staging."}}}}"#
+        ),
+        DaemonAnswer::Reply(Box::new(ServerMessage::Response {
+            response: ServerResponse::Accepted,
+        })),
+    );
+    assert_eq!(asked.chat_id, chat_id.as_uuid());
+    assert_eq!(asked.token, "tok");
+    assert_eq!(asked.action, "deny");
+    assert_eq!(
+        asked.answers,
+        vec![cagents::terminal::ipc::named::PendingFieldAnswer {
+            field: chat::DENIAL_NOTE.into(),
+            values: vec!["Use staging.".into()],
+        }]
+    );
+    let wait = UNWATCHED_ANSWER_WAIT.as_millis() as u64;
+    assert!((before + wait..=chat::now_ms().unwrap() + wait).contains(&asked.expires_at_ms));
+    assert!(
+        matches!(told, api::ServerLine::Ok { id: 4, .. }),
+        "{told:?}"
+    );
+}
+
+#[test]
+fn an_unwatched_answer_the_daemon_refuses_reads_as_what_went_wrong() {
+    use cagents::terminal::ipc::{ProtocolError, ProtocolErrorCode, ServerMessage};
+    let chat_id = TerminalId::new();
+    for (code, message, retryable, expected) in [
+        (
+            ProtocolErrorCode::TerminalNotFound,
+            chat::REVIEW_SUPERSEDED,
+            false,
+            api::ErrorCode::NotFound,
+        ),
+        (
+            ProtocolErrorCode::NotAdmitted,
+            chat::ANSWER_LASTING,
+            false,
+            api::ErrorCode::NotAllowed,
+        ),
+        // Not given.
+        (
+            ProtocolErrorCode::TerminalUnavailable,
+            "the cagents daemon is shutting down",
+            true,
+            api::ErrorCode::Unavailable,
+        ),
+        // A daemon draining refuses for good, before the session sees it.
+        (
+            ProtocolErrorCode::TerminalUnavailable,
+            "Daemon is shutting down",
+            false,
+            api::ErrorCode::Unavailable,
+        ),
+        // Taken without being confirmed.
+        (
+            ProtocolErrorCode::TerminalUnavailable,
+            chat::ANSWER_UNCONFIRMED,
+            false,
+            api::ErrorCode::OutcomeUnknown,
+        ),
+    ] {
+        let (_, told) = answer_unwatched(
+            &format!(
+                r#"{{"type":"request","id":5,"op":"request.answer","params":{{"session":"{chat_id}","token":"stale","action":"allow"}}}}"#
+            ),
+            DaemonAnswer::Reply(Box::new(ServerMessage::Error(ProtocolError {
+                code,
+                message: message.into(),
+                retryable,
+            }))),
+        );
+        assert!(
+            matches!(&told, api::ServerLine::Error { id: Some(5), error } if error.code == expected),
+            "{code:?} {message}: {told:?}"
+        );
+    }
+}
+
+#[test]
+fn an_unwatched_answer_carries_a_note_only_as_its_note() {
+    let error = field_answers(
+        vec![api::FieldAnswer {
+            field: chat::DENIAL_NOTE.into(),
+            values: vec!["sneaky".into()],
+        }],
+        String::new(),
+    )
+    .unwrap_err();
+    assert_eq!(error.code, api::ErrorCode::BadRequest);
+}
+
+#[test]
+fn an_unwatched_answer_whose_reply_never_comes_may_have_been_given() {
+    let chat_id = TerminalId::new();
+    let (_, told) = answer_unwatched(
+        &format!(
+            r#"{{"type":"request","id":6,"op":"request.answer","params":{{"session":"{chat_id}","token":"tok","action":"allow"}}}}"#
+        ),
+        DaemonAnswer::HangUp,
+    );
+    assert!(
+        matches!(&told, api::ServerLine::Error { id: Some(6), error } if error.code == api::ErrorCode::OutcomeUnknown),
+        "{told:?}"
+    );
+}
+
+/// Each one-tap answer a Claude approval's summary offers, sent back as the
+/// phone sends it, reaches the daemon as an answer the request completes.
+#[test]
+fn a_one_tap_answer_is_sent_as_offered() {
+    use cagents::terminal::ipc::{ServerMessage, ServerResponse};
+    let choice = |id: &str, label: &str| chat::Choice {
+        id: id.into(),
+        label: label.into(),
+        description: String::new(),
+    };
+    let request = chat::Request {
+        kind: chat::RequestKind::Approval,
+        id: "toolu_1".into(),
+        title: "Claude: Bash".into(),
+        description: "Run the tests\n\n```sh\ncargo test\n```".into(),
+        fields: vec![chat::Field {
+            id: chat::DENIAL_NOTE.into(),
+            label: "Tell Claude what to do instead".into(),
+            description: String::new(),
+            choices: Vec::new(),
+            multiple: false,
+            secret: false,
+            initial: String::new(),
+            choices_only: false,
+        }],
+        actions: vec![
+            choice("allow", "Allow once"),
+            choice("allow_session", "Allow for session"),
+            choice("deny", "Deny"),
+        ],
+    };
+    let summary = request.summary(None).unwrap();
+    assert_eq!(summary.quick.len(), 2);
+    let chat_id = TerminalId::new();
+    for quick in summary.quick {
+        let answers: Vec<_> = quick
+            .answers
+            .iter()
+            .map(|answer| api::FieldAnswer {
+                field: answer.field.clone(),
+                values: answer.values.clone(),
+            })
+            .collect();
+        let line = serde_json::json!({
+            "type": "request",
+            "id": 7,
+            "op": "request.answer",
+            "params": {
+                "session": chat_id.to_string(),
+                "token": summary.token,
+                "action": quick.action,
+                "answers": answers,
+            },
+        });
+        let (asked, told) = answer_unwatched(
+            &line.to_string(),
+            DaemonAnswer::Reply(Box::new(ServerMessage::Response {
+                response: ServerResponse::Accepted,
+            })),
+        );
+        assert!(
+            matches!(told, api::ServerLine::Ok { id: 7, .. }),
+            "{told:?}"
+        );
+        assert!(
+            request
+                .complete_answer(
+                    asked.action,
+                    asked.answers.into_iter().map(Into::into).collect()
+                )
+                .is_ok()
+        );
     }
 }
