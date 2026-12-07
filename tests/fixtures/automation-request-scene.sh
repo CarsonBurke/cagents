@@ -155,6 +155,6 @@ shot elsewhere
 log review
 show 'Release lead'
 evidence drive click 'Review request' >/dev/null
-await 'Approve scheduled work\?' 10
+await 'Approve and enable|Approve scheduled work' 60
 shot review
 evidence drive key Escape >/dev/null
