@@ -5387,6 +5387,7 @@ fn automatic_draft_routing_keeps_launch_choices_or_leaves_the_draft_unsent() {
         (Provider::Claude, "plan", true),
         (Provider::Claude, "bypassPermissions", true),
         (Provider::Claude, "acceptEdits", true),
+        (Provider::Claude, "manual", true),
         (Provider::Codex, "readOnly", true),
         (Provider::Antigravity, ANTIGRAVITY_ASK, true),
         (Provider::Antigravity, "plan", false),
@@ -5447,10 +5448,16 @@ fn automatic_draft_routing_keeps_launch_choices_or_leaves_the_draft_unsent() {
                 "restricted",
                 r#"{"permissions":{"defaultMode":"acceptEdits","disableBypassPermissionsMode":"disable"}}"#,
             );
-            let (initial, alternate) = if mode == "acceptEdits" {
-                (restricted, allowed)
-            } else {
-                (allowed, restricted)
+            let (initial, alternate) = match mode {
+                "acceptEdits" => (restricted, allowed),
+                "manual" => (
+                    linked(
+                        "manual",
+                        r#"{"permissions":{"defaultMode":"default","disableBypassPermissionsMode":"disable"}}"#,
+                    ),
+                    restricted,
+                ),
+                _ => (allowed, restricted),
             };
             app.account_ui.set_registry(registry);
             // The first draft is already on an available linked account
@@ -5542,7 +5549,7 @@ fn automatic_draft_routing_keeps_launch_choices_or_leaves_the_draft_unsent() {
             );
             assert_eq!(
                 draft_permission_mode(&checkpoint.candidate.launch.recipe, provider).as_deref(),
-                Some(if inherited_claude {
+                Some(if inherited_claude && mode == "bypassPermissions" {
                     "acceptEdits"
                 } else {
                     mode

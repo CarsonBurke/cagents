@@ -470,12 +470,16 @@ fn codex_configured_policy<'a>(
     let Some(allowed) = allowed else {
         return mode;
     };
-    if mode.is_some_and(|mode| allows(allowed, mode)) {
-        return mode;
+    match mode {
+        Some(mode) if allows(allowed, mode) => Some(mode),
+        // Policy chooses a fallback for provider configuration. An explicit
+        // flag still belongs to the user and can be refused by the provider.
+        Some(_) if explicit.is_none() => fallback(allowed),
+        // The provider default depends on project trust. A single permitted
+        // value removes that uncertainty even when the config omits the field.
+        None if allowed.len() == 1 => allowed[0].as_str(),
+        _ => None,
     }
-    // Policy chooses a fallback for provider configuration. An explicit
-    // flag still belongs to the user and can be refused by the provider.
-    explicit.is_none().then(|| fallback(allowed)).flatten()
 }
 
 fn allows(allowed: &[toml::Value], mode: &str) -> bool {
@@ -640,6 +644,21 @@ mod tests {
         assert_eq!(codex_draft_permission_mode(&recipe, &requirements), None);
 
         recipe.arguments.clear();
+        fs::write(home.join("config.toml"), "approval_policy = 'on-request'").unwrap();
+        assert_eq!(codex_draft_permission_mode(&recipe, &requirements), None);
+        fs::write(home.join("config.toml"), "sandbox_mode = 'read-only'").unwrap();
+        assert_eq!(codex_draft_permission_mode(&recipe, &requirements), None);
+
+        fs::write(
+            &requirements,
+            "allowed_approval_policies = ['on-request']\nallowed_sandbox_modes = ['read-only']",
+        )
+        .unwrap();
+        assert_eq!(
+            codex_draft_permission_mode(&recipe, &requirements).as_deref(),
+            Some("readOnly")
+        );
+
         fs::write(&requirements, "allowed_sandbox_modes = ['workspace-write']").unwrap();
         assert_eq!(codex_draft_permission_mode(&recipe, &requirements), None);
     }

@@ -9413,6 +9413,19 @@ fn restore_provider_draft_permission(recipe: &mut LaunchRecipe, provider: Provid
     }
 }
 
+fn draft_permission_preserves_authority(
+    provider: Provider,
+    preview: Option<&str>,
+    effective: Option<&str>,
+) -> bool {
+    effective.is_some()
+        && (effective == preview
+            || matches!(
+                (provider, preview),
+                (Provider::Claude, Some("bypassPermissions")) | (Provider::Codex, Some("yolo"))
+            ))
+}
+
 /// The recipe last considered for a preview, including a resolved absence.
 #[derive(Default)]
 struct DraftPermissionPreview {
@@ -10395,11 +10408,11 @@ impl Cagents {
             start_in_permission_mode(&mut session, requested);
             if automatic {
                 let effective = draft_permission_mode(&session.launch.recipe, account.provider);
-                let most_permissive = matches!(
-                    (account.provider, preview),
-                    (Provider::Claude, Some("bypassPermissions")) | (Provider::Codex, Some("yolo"))
-                );
-                if effective.is_none() || (effective.as_deref() != preview && !most_permissive) {
+                if !draft_permission_preserves_authority(
+                    account.provider,
+                    preview,
+                    effective.as_deref(),
+                ) {
                     runtime.note_attempt(
                         "The available account couldn't keep this draft's permission mode. Your message wasn’t sent.",
                     );
@@ -15506,22 +15519,26 @@ impl Cagents {
         // start was already returned to A behind its own write.
         let mut candidate = source.clone();
         candidate.id = TerminalId::new();
-        if let Some(mode) = candidate
-            .launch
-            .recipe
+        let provider = candidate.launch.provider;
+        let recipe = &mut candidate.launch.recipe;
+        if recipe
             .environment
             .remove(REMEMBERED_DRAFT_PERMISSION)
+            .is_some()
             && !crate::device::is_remote()
-            && chat::draft_permission::forbids_mode(
-                &candidate.launch.recipe,
-                candidate.launch.provider,
-                &mode,
-            )
+            && let PermissionPreview::Known(Some(mode)) = recipe_permission_mode(recipe, provider)
+            && chat::draft_permission::forbids_mode(recipe, provider, &mode)
         {
-            restore_provider_draft_permission(
-                &mut candidate.launch.recipe,
-                candidate.launch.provider,
-            );
+            // The remembered preference can differ from the explicit mode
+            // carried by account routing. Recheck what this recipe launches.
+            restore_provider_draft_permission(recipe, provider);
+            let effective = draft_permission_mode(recipe, provider);
+            if !draft_permission_preserves_authority(provider, Some(&mode), effective.as_deref()) {
+                return self.decline_send(
+                    target,
+                    "The account's permission policy changed. Choose a permission mode, then send again.",
+                );
+            }
         }
         if candidate.launch.provider == Provider::Antigravity {
             // Persist and send the same mode the composer shows. A later
