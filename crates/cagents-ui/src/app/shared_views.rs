@@ -5667,8 +5667,19 @@ impl Cagents {
         }
     }
 
-    /// `listed` holds every pane the registry's raw views list, which
-    /// projecting a view leaves as it is.
+    pub(super) fn clear_settled_retained_editor_changes(&mut self) {
+        let settled: Vec<_> = self
+            .shared_views
+            .retained_editor_changes
+            .keys()
+            .copied()
+            .filter(|card| !self.editor_holds_unsaved_work(*card))
+            .collect();
+        for card in settled {
+            self.clear_retained_editor_change(card);
+        }
+    }
+
     fn retained_editor_guidance(&self, card: CardId) -> Option<&'static str> {
         let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
             return None;
@@ -5676,7 +5687,7 @@ impl Cagents {
         if runtime.is_saving() {
             Some("Wait for the editor's save to finish.")
         } else if runtime.has_editor_recovery() {
-            Some("Resolve the file recovery in the editor.")
+            Some("Choose Retry file recovery in this window.")
         } else if runtime.has_durability_warning() {
             Some("Resolve the save warning in the editor.")
         } else {
@@ -5684,6 +5695,8 @@ impl Cagents {
         }
     }
 
+    /// `listed` holds every pane the registry's raw views list, which
+    /// projecting a view leaves as it is.
     fn project_shared_view_with_cards(
         &mut self,
         view: &View,

@@ -140,3 +140,66 @@ fn peer_replacement_keeps_the_document_until_its_recovery_is_resolved() {
         }
     }
 }
+
+#[tokio::test]
+async fn completing_file_recovery_releases_the_peer_replacement_notice() {
+    use crate::operation_recovery::Action;
+    use cosmic::iced::futures::StreamExt;
+
+    let (mut app, mut view, pane) = fixture_with_editor(FileState::Clean);
+    let (runtime, identity) = RepositoryRuntime::open_fixture(pane.id, "notes.txt", "saved\n");
+    app.cards
+        .insert(pane.id, CardRuntime::Repository(Box::new(runtime)));
+    let authority = crate::recovery_authority::RecoverySlot::reserve()
+        .unwrap()
+        .retain("pending editor cleanup".into(), || Ok(()));
+    let _ = app.update(Message::Repository(
+        RepositoryAction::RetainedSaveFinished {
+            identity,
+            ticket: 0,
+            revision: 0,
+            saved_text: "saved\n".into(),
+            result: Err(crate::editor::retained_save::RetainedSaveError::Recovery {
+                message: "pending editor cleanup".into(),
+                authority: authority.clone(),
+            }),
+        },
+    ));
+    assert!(editor(&app, pane.id).has_editor_recovery());
+
+    let mut replacement = editor(&app, pane.id).descriptor.clone();
+    replacement.selected_file = Some("replacement.txt".into());
+    view.panes[0].kind = CardKind::Repository(replacement.clone());
+    let owned = HashSet::from([pane.id]);
+    let _ = app.project_shared_view(&view, &owned);
+    let notice = NoticeKey::SharedEditorChange(pane.id);
+    assert!(app.notice_stands(notice));
+
+    let retry = app.update(Message::OperationRecovery(Action::Retry(authority)));
+    assert!(app.notice_stands(notice));
+    let mut stream = iced::runtime::task::into_stream(retry).unwrap();
+    let finished = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(action) = stream.next().await {
+            if let iced::runtime::Action::Output(cosmic::Action::App(
+                message @ Message::OperationRecovery(Action::Finished { result: Ok(()), .. }),
+            )) = action
+            {
+                return message;
+            }
+        }
+        panic!("the file recovery did not complete");
+    })
+    .await
+    .unwrap();
+    let _ = app.update(finished);
+    assert!(!editor(&app, pane.id).blocks_navigation());
+    assert!(!app.notice_stands(notice));
+    assert!(
+        !app.shared_views
+            .retained_editor_changes
+            .contains_key(&pane.id)
+    );
+
+    let _ = app.project_shared_view(&view, &owned);
+    assert_eq!(editor(&app, pane.id).descriptor, replacement);
+}
