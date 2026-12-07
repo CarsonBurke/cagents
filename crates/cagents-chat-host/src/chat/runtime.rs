@@ -198,6 +198,14 @@ impl IdleClose {
     }
 }
 
+/// How [`Actor::guard_answer`] words its refusals for one kind of
+/// answer.
+#[derive(Clone, Copy)]
+struct AnswerGuard {
+    late: &'static str,
+    lasting: &'static str,
+}
+
 enum ActorCommand {
     RetainedProvider {
         run: Option<crate::model::RunId>,
@@ -209,6 +217,9 @@ enum ActorCommand {
     UpdateSource(Box<SourceUpdate>),
     /// An answer given in the person's place; see [`crate::chat::ReviewedAnswer`].
     Reviewed(Box<crate::chat::ReviewedAnswer>),
+    /// The person's answer from outside the conversation; see
+    /// [`crate::chat::PendingAnswer`].
+    Pending(Box<crate::chat::PendingAnswer>),
     Provider {
         run: Option<crate::model::RunId>,
         command: Command,
@@ -1714,6 +1725,21 @@ impl LocalHandle {
         self.submit_actor_command(ActorCommand::Reviewed(Box::new(review)))
     }
 
+    /// Answers a request the person read outside the conversation only
+    /// while it is still pending exactly as they read it, checked by the
+    /// provider actor itself, in the same order as every other answer.
+    pub(crate) fn answer_pending(
+        &self,
+        answer: crate::chat::PendingAnswer,
+    ) -> Result<(), Rejection> {
+        if !answer.is_consistent() {
+            return Err(Rejection::Refused(
+                "An answer must answer its own request".into(),
+            ));
+        }
+        self.submit_actor_command(ActorCommand::Pending(Box::new(answer)))
+    }
+
     fn submit_command(
         &self,
         run: Option<crate::model::RunId>,
@@ -2109,6 +2135,20 @@ impl LocalHandle {
         let busy = self.0.state.lock().unwrap_or_else(|p| p.into_inner()).busy;
         Ok((unread, busy))
     }
+    /// What the first pending request asks, in a line, with one-tap
+    /// answers as the provider reads each action, kept while it waits.
+    pub(crate) fn request_summary(
+        &self,
+        directory: Option<&std::path::Path>,
+    ) -> Option<crate::chat::RequestSummary> {
+        let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        let request = state.requests.first()?;
+        let readings = state.plain_answers.get(&request.id);
+        request.summary_read_by(directory, |action| {
+            readings.and_then(|readings| readings.get(action).copied())
+        })
+    }
+
     pub fn snapshot(&self, after: Option<u64>) -> Option<Snapshot> {
         let mut store = self.0.store.lock().unwrap_or_else(|p| p.into_inner());
         let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -4776,6 +4816,39 @@ impl Actor {
         });
     }
 
+    /// Whether an answer given outside the conversation may go to the
+    /// provider now: before its sender stopped waiting, while `expected` is
+    /// pending exactly as read, and for that one request alone. Checked in
+    /// the order the actor takes answers, so an answer given first in the
+    /// conversation always wins.
+    fn guard_answer(
+        &self,
+        expected: &crate::chat::Request,
+        answer: Option<&Command>,
+        expires_at_ms: u64,
+        guard: AnswerGuard,
+    ) -> Result<(), &'static str> {
+        if crate::chat::now_ms().is_none_or(|now| now >= expires_at_ms) {
+            return Err(guard.late);
+        }
+        let pending = self
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .requests
+            .contains(expected);
+        if !pending {
+            return Err(crate::chat::REVIEW_SUPERSEDED);
+        }
+        // The provider's reading of the answer is the one that counts.
+        if let Some(Command::Answer { action, .. }) = answer
+            && self.adapter.answer_lasts(&expected.id, action)
+        {
+            return Err(guard.lasting);
+        }
+        Ok(())
+    }
+
     fn drain_commands(&mut self, closing: bool) -> Result<(), String> {
         for _ in 0..64 {
             // Backpressure applies to queued bytes, not to the mere existence of a
@@ -4865,34 +4938,23 @@ impl Actor {
                         note,
                         expires_at_ms,
                     } = *review;
-                    if crate::chat::now_ms().is_none_or(|now| now >= expires_at_ms) {
-                        let _ = refuse(crate::chat::REVIEW_LATE.into());
-                        continue;
-                    }
-                    // Checked here, in the order the actor takes answers, so
-                    // an answer the person gave first always wins.
-                    let pending = self
-                        .state
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .requests
-                        .contains(&expected);
-                    if !pending {
-                        let _ = refuse(crate::chat::REVIEW_SUPERSEDED.into());
+                    let guard = AnswerGuard {
+                        late: crate::chat::REVIEW_LATE,
+                        lasting: crate::chat::REVIEW_LASTING,
+                    };
+                    if let Err(reason) =
+                        self.guard_answer(&expected, answer.as_ref(), expires_at_ms, guard)
+                    {
+                        let _ = refuse(reason.into());
                         continue;
                     }
                     // The provider's reading of the answer is the one that
-                    // counts: the reviewer gives no lasting permission, and
-                    // its note says what the answer does.
-                    if let Some(Command::Answer { action, .. }) = &answer {
-                        if self.adapter.answer_lasts(&expected.id, action) {
-                            let _ = refuse(crate::chat::REVIEW_LASTING.into());
-                            continue;
-                        }
-                        if self.adapter.answer_declines(&expected.id, action) != declines {
-                            let _ = refuse(crate::chat::REVIEW_DECLINES_OTHERWISE.into());
-                            continue;
-                        }
+                    // counts: the reviewer's note says what the answer does.
+                    if let Some(Command::Answer { action, .. }) = &answer
+                        && self.adapter.answer_declines(&expected.id, action) != declines
+                    {
+                        let _ = refuse(crate::chat::REVIEW_DECLINES_OTHERWISE.into());
+                        continue;
                     }
                     match answer {
                         Some(answer) => {
@@ -4904,6 +4966,31 @@ impl Actor {
                             continue;
                         }
                     }
+                }
+                ActorCommand::Pending(pending) => {
+                    let crate::chat::PendingAnswer {
+                        expected,
+                        answer,
+                        expires_at_ms,
+                    } = *pending;
+                    let guard = AnswerGuard {
+                        late: crate::chat::ANSWER_LATE,
+                        lasting: crate::chat::ANSWER_LASTING,
+                    };
+                    if let Err(reason) =
+                        self.guard_answer(&expected, Some(&answer), expires_at_ms, guard)
+                    {
+                        let _ = refuse(reason.into());
+                        continue;
+                    }
+                    // Nor a plan approved into a mode that edits unasked.
+                    if let Command::Answer { action, .. } = &answer
+                        && !expected.answers_alone(action)
+                    {
+                        let _ = refuse(crate::chat::ANSWER_LASTING.into());
+                        continue;
+                    }
+                    (None, answer)
                 }
                 ActorCommand::PinnedLaunchDirectory(response) => {
                     let result = if let Some(holder) = self.native_holder.as_mut() {
@@ -6372,7 +6459,27 @@ impl Actor {
             Event::Reset { .. } => state.session_id.is_some() || state.opening_title.is_some(),
             _ => false,
         };
+        // How the provider reads each action, kept while the request waits,
+        // so a one-tap answer is chosen by what it gives, not by its ID.
+        if let Event::Request(request) = &event {
+            let readings = request
+                .actions
+                .iter()
+                .filter_map(|action| {
+                    self.adapter
+                        .plain_answer(request, &action.id)
+                        .map(|reading| (action.id.clone(), reading))
+                })
+                .collect();
+            state.plain_answers.insert(request.id.clone(), readings);
+        }
         apply_projected_event(state, &mut self.indices, event, preview_observed);
+        if !state.plain_answers.is_empty() {
+            let requests = &state.requests;
+            state
+                .plain_answers
+                .retain(|id, _| requests.iter().any(|request| &request.id == id));
+        }
         name_changed
     }
 

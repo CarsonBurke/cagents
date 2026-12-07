@@ -6768,6 +6768,206 @@ fn a_reviewed_answer_goes_only_to_the_request_it_read_and_notes_who_gave_it() {
     assert_eq!(notes(&handle.snapshot(None).unwrap()), 1);
 }
 
+#[test]
+fn a_pending_answer_goes_only_to_the_request_as_read_and_only_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    prepare_python_provider_fixture(directory.path());
+    let agent = directory.path().join("fake-acp-agent");
+    std::fs::write(
+        &agent,
+        include_str!("../../../../../tests/fixtures/fake-acp-agent.py"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let launch = super::super::Launch {
+        provider: crate::agent::Provider::Omp,
+        recipe: crate::model::LaunchRecipe {
+            program: agent.to_string_lossy().into_owned(),
+            arguments: vec!["--model".into(), "gemini-3.8-flash".into()],
+            working_directory: directory.path().into(),
+            environment: BTreeMap::from([
+                (
+                    "HOME".into(),
+                    directory.path().to_string_lossy().into_owned(),
+                ),
+                (
+                    "FAKE_ACP_STATE".into(),
+                    directory
+                        .path()
+                        .join("state")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+            ]),
+            unset_environment: Default::default(),
+        },
+        session_id: None,
+        draft_model: None,
+    };
+    let (spec, mut adapter) =
+        super::super::protocol::acp::create(&super::super::protocol::acp::TEST_PROFILE, &launch)
+            .unwrap();
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
+    until(&handle, |snapshot| snapshot.ready);
+    handle
+        .command(Command::Prompt {
+            text: "Ask permission".into(),
+            attachments: Vec::new(),
+            mode: super::super::PromptMode::Send,
+        })
+        .unwrap();
+    let snapshot = until(&handle, |snapshot| {
+        snapshot.waiting && !snapshot.requests.is_empty()
+    });
+    let request = snapshot.requests[0].clone();
+    // The agent's refusal is named `cancel`; its kind, not its ID, makes it
+    // the one-tap refusal, and the lasting option is never offered.
+    assert_eq!(
+        snapshot.plain_answers.get(&request.id),
+        Some(&BTreeMap::from([
+            ("cancel".to_string(), crate::chat::PlainAnswer::Refuse),
+            ("proceed_once".to_string(), crate::chat::PlainAnswer::Allow),
+        ]))
+    );
+    for quick in handle.request_summary(None).unwrap().quick {
+        assert_eq!(quick.declines, quick.action == "cancel", "{quick:?}");
+        assert_ne!(quick.action, "proceed_always");
+    }
+    let answer = |expected: super::super::Request, action: &str| crate::chat::PendingAnswer {
+        answer: Command::Answer {
+            request_id: expected.id.clone(),
+            action: action.into(),
+            answers: Vec::new(),
+        },
+        expected,
+        expires_at_ms: crate::chat::now_ms().unwrap() + 60_000,
+    };
+
+    // The person read a request that has since changed, as when a provider
+    // asks again under the same ID: refused, and the prompt still waits.
+    let mut changed = request.clone();
+    changed.description = "Delete the repository".into();
+    assert!(matches!(
+        handle.answer_pending(answer(changed, "proceed_once")),
+        Err(Rejection::Refused(reason)) if reason == crate::chat::REVIEW_SUPERSEDED
+    ));
+    // An answer to anything but its own request is refused outright.
+    let mut mismatched = answer(request.clone(), "proceed_once");
+    mismatched.answer = Command::Answer {
+        request_id: "another".into(),
+        action: "proceed_once".into(),
+        answers: Vec::new(),
+    };
+    assert!(handle.answer_pending(mismatched).is_err());
+    // A lasting permission is given in the conversation.
+    assert!(matches!(
+        handle.answer_pending(answer(request.clone(), "proceed_always")),
+        Err(Rejection::Refused(reason)) if reason == crate::chat::ANSWER_LASTING
+    ));
+    // One its sender stopped waiting for is refused.
+    let mut late = answer(request.clone(), "proceed_once");
+    late.expires_at_ms = 1;
+    assert!(matches!(
+        handle.answer_pending(late),
+        Err(Rejection::Refused(reason)) if reason == crate::chat::ANSWER_LATE
+    ));
+    let snapshot = handle.snapshot(None).unwrap();
+    assert_eq!(snapshot.requests, std::slice::from_ref(&request));
+
+    // The request as read takes it.
+    handle
+        .answer_pending(answer(request.clone(), "proceed_once"))
+        .unwrap();
+    let answered = until(&handle, |snapshot| {
+        !snapshot.busy && snapshot.requests.is_empty()
+    });
+    assert!(answered.plain_answers.is_empty());
+    // Sent again, as by a retry, it finds nothing to answer.
+    assert!(matches!(
+        handle.answer_pending(answer(request.clone(), "proceed_once")),
+        Err(Rejection::Refused(reason)) if reason == crate::chat::REVIEW_SUPERSEDED
+    ));
+}
+
+#[test]
+fn a_plan_answered_outside_its_conversation_is_approved_only_to_ask_first() {
+    struct Planning;
+    impl Adapter for Planning {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step {
+                events: vec![
+                    Event::Ready(true),
+                    Event::Request(plan()),
+                    Event::Waiting(true),
+                ],
+                ..Default::default()
+            })
+        }
+        fn command(&mut self, command: Command) -> Result<Step, String> {
+            let Command::Answer { request_id, .. } = command else {
+                return Ok(Step::default());
+            };
+            Ok(Step {
+                events: vec![
+                    Event::RequestResolved { id: request_id },
+                    Event::Waiting(false),
+                ],
+                ..Default::default()
+            })
+        }
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+    }
+    fn plan() -> super::super::Request {
+        let choice = |id: &str| super::super::Choice {
+            id: id.into(),
+            label: id.into(),
+            description: String::new(),
+        };
+        super::super::Request {
+            kind: super::super::RequestKind::Plan,
+            id: "plan".into(),
+            title: "Plan".into(),
+            description: "Add the table".into(),
+            fields: Vec::new(),
+            actions: vec![
+                choice("approve:manual"),
+                choice("approve:bypassPermissions"),
+                choice("deny"),
+            ],
+        }
+    }
+    let spec = json_lines_spec(Vec::new(), "/bin/cat");
+    let mut initial = Planning.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle =
+        LocalHandle::start(spec, Box::new(Planning), initial, store, None, |_| {}).unwrap();
+    until(&handle, |snapshot| {
+        snapshot.waiting && !snapshot.requests.is_empty()
+    });
+    let answer = |action: &str| crate::chat::PendingAnswer {
+        answer: Command::Answer {
+            request_id: "plan".into(),
+            action: action.into(),
+            answers: Vec::new(),
+        },
+        expected: plan(),
+        expires_at_ms: crate::chat::now_ms().unwrap() + 60_000,
+    };
+    // A mode that edits without asking is chosen in the conversation.
+    assert!(matches!(
+        handle.answer_pending(answer("approve:bypassPermissions")),
+        Err(Rejection::Refused(reason)) if reason == crate::chat::ANSWER_LASTING
+    ));
+    assert_eq!(handle.snapshot(None).unwrap().requests, [plan()]);
+    handle.answer_pending(answer("approve:manual")).unwrap();
+    until(&handle, |snapshot| snapshot.requests.is_empty());
+}
+
 fn json_lines_spec(arguments: Vec<String>, program: &str) -> ProcessSpec {
     ProcessSpec {
         stdout_noise: None,

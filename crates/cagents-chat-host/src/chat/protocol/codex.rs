@@ -2985,9 +2985,9 @@ impl Codex {
                 // the blocking kind, because overstating a question's urgency
                 // costs less than ending the session it was asked in.
                 description = if params["isBlocking"].as_bool().unwrap_or(true) {
-                    "Codex is waiting for your answer."
+                    crate::chat::CODEX_QUESTION_WAITING
                 } else {
-                    "Optional question; Codex can continue while you answer."
+                    crate::chat::CODEX_OPTIONAL_QUESTION
                 }
                 .into();
                 for question in array(params, "questions")? {
@@ -3231,6 +3231,31 @@ impl Adapter for Codex {
             RequestKind::Permissions => choice["scope"] != "turn",
             RequestKind::Elicitation | RequestKind::Questions => false,
         }
+    }
+
+    fn plain_answer(
+        &self,
+        request: &crate::chat::Request,
+        action: &str,
+    ) -> Option<crate::chat::PlainAnswer> {
+        use crate::chat::PlainAnswer;
+        // Codex's action IDs are positional; the retained decision says what
+        // each one gives. Cancelling interrupts the turn, so it is no plain
+        // refusal.
+        let retained = self.requests.get(&request.id)?;
+        let choice = retained.actions.get(action)?;
+        let reading = match retained.kind {
+            RequestKind::Decision | RequestKind::Elicitation => match choice.as_str()? {
+                "accept" => PlainAnswer::Allow,
+                "decline" => PlainAnswer::Refuse,
+                _ => return None,
+            },
+            RequestKind::Permissions if action == "deny" => PlainAnswer::Refuse,
+            RequestKind::Permissions if choice["scope"] == "turn" => PlainAnswer::Allow,
+            RequestKind::Permissions => return None,
+            RequestKind::Questions => return request.plain_answer_by_id(action),
+        };
+        request.answers_alone(action).then_some(reading)
     }
 
     fn compaction_pending(&self) -> bool {

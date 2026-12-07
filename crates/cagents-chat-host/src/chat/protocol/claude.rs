@@ -2949,7 +2949,7 @@ impl Claude {
             vec![denial_note_field()]
         };
         let description = if question {
-            "Claude is waiting for your answers.".to_owned()
+            crate::chat::CLAUDE_QUESTION_WAITING.to_owned()
         } else {
             permission_description(
                 name,

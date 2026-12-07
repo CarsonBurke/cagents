@@ -1101,14 +1101,9 @@ impl Handle {
         directory: Option<&std::path::Path>,
     ) -> Option<chat::RequestSummary> {
         match &self.0 {
-            Owner::Local(local) => local
-                .0
-                .state
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .requests
-                .first()?
-                .summary(directory),
+            Owner::Local(local) => local.request_summary(directory),
+            // A retained actor elsewhere runs only Claude, whose action IDs
+            // say what they give.
             Owner::Remote(remote) => remote.state().requests.first()?.summary(directory),
         }
     }
@@ -1270,6 +1265,15 @@ impl Handle {
         match &self.0 {
             Owner::Local(local) => local.answer_reviewed(review),
             Owner::Remote(remote) => remote.answer_reviewed(review),
+        }
+    }
+    /// Answers the person's answer from outside the conversation only while
+    /// its request is pending as they read it; see
+    /// [`crate::chat::PendingAnswer`].
+    pub fn answer_pending(&self, answer: crate::chat::PendingAnswer) -> Result<(), Rejection> {
+        match &self.0 {
+            Owner::Local(local) => local.answer_pending(answer),
+            Owner::Remote(remote) => remote.answer_pending(answer),
         }
     }
     pub fn decline_answer(&self, command: Command) -> Result<(), String> {

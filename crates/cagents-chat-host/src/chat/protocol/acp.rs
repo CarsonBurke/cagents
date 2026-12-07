@@ -3866,6 +3866,32 @@ impl Adapter for Acp {
             })
     }
 
+    fn plain_answer(
+        &self,
+        request: &crate::chat::Request,
+        action: &str,
+    ) -> Option<crate::chat::PlainAnswer> {
+        use crate::chat::PlainAnswer;
+        // An agent's option IDs are its own; their kinds say what they give.
+        let permission = self.permissions.get(&request.id)?;
+        let reading = match &permission.asks {
+            Asks::Approval(options) => {
+                let (_, kind) = options.iter().find(|(option, _)| option == action)?;
+                match kind.as_str() {
+                    "allow_once" => PlainAnswer::Allow,
+                    "reject_once" => PlainAnswer::Refuse,
+                    _ => return None,
+                }
+            }
+            Asks::Form { .. } => match action {
+                "accept" => PlainAnswer::Allow,
+                "decline" => PlainAnswer::Refuse,
+                _ => return None,
+            },
+        };
+        request.answers_alone(action).then_some(reading)
+    }
+
     fn command_for_run(
         &mut self,
         run: crate::model::RunId,
