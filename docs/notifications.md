@@ -126,15 +126,30 @@ the computer after a wake that says an agent needs you, it shows a generic
 time of each wake, its urgency, and one of the labels `needs`, `done` or
 `clear`, but not titles, messages or which conversation woke the phone. The
 label lets a push service replace an undelivered wake with a newer one, though
-services don't always do so. The daemon limits wakes itself: a burst of notices
-sends one wake, and successive wakes to a phone are at least five seconds
-apart.
-Wakes about requests expire after an hour, and other wakes after six hours. The
-daemon honors the service's rate limits and tries a wake at most three times.
+services don't always do so.
+
+The daemon limits wakes itself. A burst of requests sends one wake about two
+seconds later, and finished agents and read notices gather for 30 seconds into
+one normal-urgency wake. A request answered before its wake goes sends none.
+Wakes to one phone are at least 10 seconds apart. After 20 high-urgency wakes
+to a phone in an hour, further requests that hour still wake it, at normal
+urgency, which a phone in Doze may deliver later. A wake about a request is
+retried, backing off to five minutes, until it would expire after an hour;
+other wakes expire after six hours and are tried at most three times. The
+daemon honors the service's rate limits.
 
 The daemon signs wakes with a key stored in `mobile-push-vapid.key` beside the
 notification settings. The app's registrations are stored in
 `mobile-push.json`. Both files are readable only by you. Each registration
-belongs to one pairing. A phone can register only while paired, and the daemon
-checks the pairing again before each wake. Removing or replacing the SSH
-pairing stops the wakes and discards the registration.
+belongs to one pairing: to register or unregister, the app signs a challenge
+from that connection with its paired SSH key, so one paired device can't
+register as another. The daemon checks the pairing again before each wake.
+Removing a phone in cagents deletes its registration, and replacing the SSH
+pairing stops the wakes and discards the registration at the next wake.
+
+The app registers again each time it connects, which also picks up a new
+signing key if `mobile-push-vapid.key` was deleted. Push wakes and ntfy alerts
+share the pairing's private notification record. If that record is lost, the
+next push registration or `cagents mobile notify set --phone` makes a new one,
+and the other must be set up again: the app registers again when it next
+connects, and ntfy needs `set --phone` and `subscribe`.
