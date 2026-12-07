@@ -8505,6 +8505,7 @@ mod tests {
         app.workspace_model.identity = uuid::Uuid::new_v4();
         let (publisher, requests) = super::super::workspace_model_sync::test_model_channel();
         app.workspace_model_tx = publisher;
+        drop(app.project_workspace(false));
         // Open repository is a project chooser on the device.
         drop(app.update(Message::OpenRepository));
         assert!(app.device_ui.open);
