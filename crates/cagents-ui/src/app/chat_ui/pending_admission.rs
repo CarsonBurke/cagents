@@ -1286,6 +1286,9 @@ impl Cagents {
         {
             let listed = listed.clone();
             if let CardKind::Chat(canonical) = &listed.kind
+                // Without a confirmed thread, only the daemon's exact upgrade
+                // grant can establish that the actor owns this draft.
+                && canonical.launch.session_id.as_deref().is_some_and(|id| !id.is_empty() && id.len() <= 1024)
                 && let Some(proof) = canonical.proof.as_ref().filter(|proof| proof.is_complete())
                 && previous.proof.as_ref().is_some_and(HostSessionProof::is_complete)
                 && source.proof.as_ref().is_some_and(HostSessionProof::is_complete)

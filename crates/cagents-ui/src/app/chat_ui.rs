@@ -15455,14 +15455,9 @@ impl Cagents {
                 SharedChatAttachment::Upgrade(canonical) => {
                     ClientHandle::connect_upgrade_with_intent(session, canonical, intent, wake)
                 }
-                SharedChatAttachment::Reissued(canonical) => ClientHandle::connect(
-                    canonical,
-                    chat::Intent::RestoreExisting,
-                    None,
-                    false,
-                    None,
-                    wake,
-                ),
+                SharedChatAttachment::Reissued(canonical) => {
+                    ClientHandle::connect_exact_existing(canonical, wake)
+                }
             }
         } else if let Some(pane) = pane_start {
             ClientHandle::connect_in_pane(pane, session, wake)
