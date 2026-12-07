@@ -3417,11 +3417,16 @@ class RemoteEvidence(unittest.TestCase):
                     signal_file = self.logs / "ssh-signal"
                     pid_file.unlink(missing_ok=True)
                     signal_file.unlink(missing_ok=True)
-                    # A tool that changed since the last build makes the
-                    # wrapper send it again, and a new source state builds.
-                    (self.tool / "scripts/stamp").write_text(f"{stage} {number}\n")
-                    (checkout / "src.rs").write_text(f"{stage} {number}\n")
-                    arguments = ["shot", "home"] if stage == "status" else ["build", "before", str(checkout)]
+                    if stage == "local-build":
+                        # Only this hold requires a cache miss in the local build.
+                        (checkout / "src.rs").write_text(f"local build for signal {number}\n")
+                    arguments = ["build", "before", str(checkout)]
+                    if stage == "status":
+                        arguments = ["shot", "home"]
+                    elif stage in ("checkout", "build", "stopped", "stopped-wrapper"):
+                        # These holds address a host build. Use the route that
+                        # builds there without staging local executables first.
+                        arguments.append("--integrated")
                     with (self.logs / "cancel-output").open("w") as output:
                         process = subprocess.Popen(
                             [str(SCRIPT), "--remote", "buildhost", "--task", str(self.task), *arguments],
