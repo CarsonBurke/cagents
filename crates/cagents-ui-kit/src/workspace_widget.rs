@@ -844,7 +844,9 @@ pub fn focus_unless_held_outside<Message: Clone + Send + 'static>(
             state: &mut dyn operation::Focusable,
         ) {
             self.target_mounted |= id.is_some_and(|id| IdEq::eq(&id.0, &self.target.0));
-            self.held_outside |= !self.inside && state.is_focused();
+            // Rendered text that was clicked, which no keyboard reaches by
+            // Tab, holds Ctrl+A and Ctrl+C but not the keyboard.
+            self.held_outside |= !self.inside && state.is_focused() && state.is_focus_stop();
         }
 
         fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<Message>)) {

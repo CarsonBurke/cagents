@@ -12302,7 +12302,9 @@ fn editable_document_view<'a>(
         // reader who enlarged their editor gets the same from the rendering.
         let settings =
             crate::design::markdown_settings(&cosmic::theme::active(), runtime.editor_font_size);
-        widget::scrollable(
+        // One selection across the whole rendered document, its margins
+        // included, so a drag can start beside the text.
+        widget::scrollable(crate::text_selection::scope(
             widget::container(if preview::standalone(&document.path) {
                 preview::diagram_view(
                     document
@@ -12345,8 +12347,9 @@ fn editable_document_view<'a>(
                 .into()
             })
             .padding(space::XL)
+            .width(Length::Fill)
             .max_width(900),
-        )
+        ))
         .id(runtime.preview_scroll_id.clone())
         .on_scroll(move |viewport| RepositoryAction::PreviewViewport {
             card,
@@ -12433,11 +12436,11 @@ fn editable_document_view<'a>(
                 };
             Some(
                 widget::container(
-                    widget::scrollable(
+                    widget::scrollable(crate::text_selection::scope(
                         widget::column::with_children(rows)
                             .push_maybe(copy)
                             .spacing(space::M),
-                    )
+                    ))
                     .height(Length::Shrink),
                 )
                 .max_height(240)
