@@ -535,19 +535,21 @@ async fn run_staging<T: Send + 'static>(
     + 'static,
 ) -> Result<T, clipboard_image::StagingError> {
     // Keep the sender alive here too so worker completion is only reported by
-    // the join handle, even if the worker drops its sender first.
+    // the reply, even if the worker drops its sender first.
     let (activity, mut updates) = watch::channel(None);
     let worker = ticket.clone();
     let report = StagingActivity(activity.clone());
-    let mut task = tokio::task::spawn_blocking(move || {
-        // A blocking syscall can outlive the wait. Keep counting its thread
-        // and buffers and check cancellation when it returns.
-        let _permit = permit;
+    let mut task = images::start_file_worker("chat-attachment", permit, move || {
         worker
             .check()
             .map_err(clipboard_image::StagingError::Refused)?;
         load(&worker, report)
-    });
+    })
+    .map_err(|error| {
+        clipboard_image::StagingError::Failed(format!(
+            "Could not start loading the attachments: {error}"
+        ))
+    })?;
     loop {
         tokio::select! {
             biased;
@@ -559,7 +561,6 @@ async fn run_staging<T: Send + 'static>(
             update = tokio::time::timeout(idle, updates.changed()) => {
                 if update.is_err() {
                     ticket.cancel();
-                    task.abort();
                     let path = updates.borrow();
                     let message = path.as_ref().map_or_else(
                         || timeout_message.to_owned(),
@@ -1842,7 +1843,7 @@ mod tests {
         panic!("the drop worker did not answer");
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn staging_progress_renews_the_idle_deadline() {
         let _admission = attachment_draft::test_admission();
         let (ticket, _lease) = attachment_draft::admit().unwrap();
@@ -1873,26 +1874,65 @@ mod tests {
             _ = &mut task => panic!("staging finished before it started"),
             result = started => result.unwrap(),
         }
+        tokio::time::pause();
         tokio::time::advance(Duration::from_secs(8)).await;
+        tokio::time::resume();
         report.send(()).unwrap();
         tokio::select! {
             biased;
             _ = &mut task => panic!("staging timed out before the first progress report"),
             result = progress => result.unwrap(),
         }
-        tokio::select! {
-            biased;
-            _ = &mut task => panic!("staging timed out while reporting progress"),
-            _ = tokio::task::yield_now() => {}
-        }
+        assert!(iced::futures::poll!(&mut task).is_pending());
+        tokio::time::pause();
         tokio::time::advance(Duration::from_secs(8)).await;
-        tokio::select! {
-            biased;
-            _ = &mut task => panic!("staging timed out despite recent progress"),
-            _ = tokio::task::yield_now() => {}
-        }
+        assert!(iced::futures::poll!(&mut task).is_pending());
+        tokio::time::resume();
         release.send(()).unwrap();
         task.await.unwrap();
+    }
+
+    #[test]
+    fn a_stalled_attachment_worker_keeps_its_permit_without_holding_the_executor_open() {
+        let capacity = Arc::new(Semaphore::new(1));
+        let permit = Arc::clone(&capacity).try_acquire_owned().unwrap();
+        let (release, resume) = std::sync::mpsc::channel();
+        let (exited, shutdown) = std::sync::mpsc::channel();
+        let executor = std::thread::spawn(move || {
+            let _admission = attachment_draft::test_admission();
+            let (ticket, _lease) = attachment_draft::admit().unwrap();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let (entered, started) = tokio::sync::oneshot::channel();
+                let work = run_staging(
+                    permit,
+                    &ticket,
+                    Duration::from_secs(15),
+                    "staging fixture timed out",
+                    move |_, _| {
+                        entered.send(()).unwrap();
+                        resume.recv().unwrap();
+                        Ok(())
+                    },
+                );
+                tokio::pin!(work);
+                tokio::select! {
+                    _ = &mut work => panic!("staging returned before shutdown"),
+                    result = started => result.unwrap(),
+                }
+            });
+            drop(runtime);
+            let _ = exited.send(());
+        });
+        let result = shutdown.recv_timeout(Duration::from_secs(5));
+        let available = capacity.available_permits();
+        let _ = release.send(());
+        executor.join().unwrap();
+        result.expect("the UI executor must be able to shut down while the read is blocked");
+        assert_eq!(available, 0);
     }
 
     #[test]
@@ -1930,7 +1970,7 @@ mod tests {
                 let result = run_staging(
                     permit,
                     &job.worker,
-                    Duration::from_millis(100),
+                    Duration::from_secs(15),
                     "unknown fixture path",
                     move |worker, activity| {
                         activity.file(Path::new("/fixture/unreachable.png"));
@@ -1948,7 +1988,6 @@ mod tests {
             });
             let executor = tokio::runtime::Builder::new_current_thread()
                 .enable_time()
-                .start_paused(true)
                 .build()
                 .unwrap();
             executor.block_on(async {
@@ -1991,7 +2030,8 @@ mod tests {
                     _ = &mut completion => panic!("the attachment finished before its deadline"),
                     _ = tokio::task::yield_now() => {}
                 }
-                tokio::time::advance(Duration::from_secs(1)).await;
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(16)).await;
                 let Some(iced::runtime::Action::Output(cosmic::Action::App(message))) =
                     tokio::time::timeout(Duration::from_secs(2), completion)
                         .await
@@ -2267,7 +2307,6 @@ mod tests {
 
         tokio::runtime::Builder::new_current_thread()
             .enable_time()
-            .start_paused(true)
             .build()
             .unwrap()
             .block_on(async {
@@ -2283,6 +2322,7 @@ mod tests {
                     _ = &mut completion => panic!("the drop finished while metadata was blocked"),
                     _ = tokio::task::yield_now() => {}
                 }
+                tokio::time::pause();
                 tokio::time::advance(staging_idle_timeout() + Duration::from_secs(1)).await;
                 let message = tokio::time::timeout(Duration::from_secs(2), completion)
                     .await
