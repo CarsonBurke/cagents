@@ -40,6 +40,8 @@ pub struct FileInfo {
     pub bytes: u64,
     pub regular: bool,
     pub directory: bool,
+    /// Which version of the file the descriptor holds.
+    pub fingerprint: crate::repository::editor_file::FileFingerprint,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -133,6 +135,11 @@ enum Request {
     Copy,
     /// [`Request::Copy`] that stops after this many bytes.
     CopyUpTo(u64),
+    /// [`Request::Read`] from an offset.
+    ReadAt {
+        offset: u64,
+        bytes: u64,
+    },
 }
 
 /// One open file in a child process. Metadata, probes and bytes describe the
@@ -236,8 +243,18 @@ impl Reader {
     }
 
     /// Returns up to `bytes` bytes, with EOF allowed before the limit.
-    pub fn read_up_to(mut self, bytes: u64) -> io::Result<Vec<u8>> {
-        send(&mut self.control, &Request::Read(bytes))?;
+    pub fn read_up_to(self, bytes: u64) -> io::Result<Vec<u8>> {
+        self.read_with(bytes, Request::Read(bytes))
+    }
+
+    /// Returns up to `bytes` bytes from `offset`, with EOF allowed before
+    /// the limit.
+    pub fn read_at(self, offset: u64, bytes: u64) -> io::Result<Vec<u8>> {
+        self.read_with(bytes, Request::ReadAt { offset, bytes })
+    }
+
+    fn read_with(mut self, bytes: u64, request: Request) -> io::Result<Vec<u8>> {
+        send(&mut self.control, &request)?;
         let output = self.child.stdout.take().expect("piped file reader output");
         let mut contents = Vec::new();
         output.take(bytes).read_to_end(&mut contents)?;
@@ -332,6 +349,7 @@ fn serve() -> io::Result<()> {
                 bytes: metadata.len(),
                 regular: metadata.is_file(),
                 directory: metadata.is_dir(),
+                fingerprint: crate::repository::editor_file::FileFingerprint::of(&metadata),
             },
         ))
     });
@@ -348,6 +366,14 @@ fn serve() -> io::Result<()> {
             }
             Request::ReadOnce(bytes) => {
                 let result = read_once(&mut file, bytes).map_err(FileError::from);
+                return send(&mut control, &result);
+            }
+            Request::ReadAt { offset, bytes } => {
+                let mut output = File::from(io::stdout().as_fd().try_clone_to_owned()?);
+                let result = file
+                    .seek(io::SeekFrom::Start(offset))
+                    .and_then(|_| io::copy(&mut (&mut file).take(bytes), &mut output))
+                    .map_err(FileError::from);
                 return send(&mut control, &result);
             }
             Request::Read(bytes) => {
@@ -485,6 +511,21 @@ mod tests {
         assert_eq!(file.info.bytes, 1);
         fs::write(&path, b"abcdef").unwrap();
         assert_eq!(file.read_up_to(3).unwrap(), b"abc");
+    }
+
+    #[test]
+    fn reads_a_range_and_names_the_version_it_opened() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("range");
+        fs::write(&path, b"abcdef").unwrap();
+        let file = Reader::open(&path).unwrap();
+        assert_eq!(
+            file.info.fingerprint,
+            crate::repository::editor_file::FileFingerprint::of(&fs::metadata(&path).unwrap())
+        );
+        assert_eq!(file.read_at(2, 3).unwrap(), b"cde");
+        assert_eq!(Reader::open(&path).unwrap().read_at(4, 10).unwrap(), b"ef");
+        assert_eq!(Reader::open(&path).unwrap().read_at(9, 10).unwrap(), b"");
     }
 
     #[test]
