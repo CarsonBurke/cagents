@@ -245,6 +245,7 @@ pub(super) struct Incident {
     /// `None` draws it after the whole exchange.
     pub at: Option<usize>,
     pub child_scope: Option<String>,
+    live_child_limit: bool,
     pub active_recovery: bool,
 }
 
@@ -631,6 +632,7 @@ impl State {
                 anchor: None,
                 at: None,
                 child_scope: None,
+                live_child_limit: false,
                 active_recovery: false,
             });
         }
@@ -810,6 +812,7 @@ impl State {
                 &causes,
             );
         }
+        let mut live_child_limits = HashSet::new();
         for child in &runtime.snapshot.subagents {
             let child_context = contexts
                 .get(child.id.as_str())
@@ -900,13 +903,17 @@ impl State {
                 } else {
                     format!("{child_context}:child:{}:detail", child.id)
                 };
-                state.push(
+                if let Some(detail) = state.push(
                     provider,
                     &child.detail,
                     Source::ChildDetail(child.id.clone()),
                     false,
                     &context,
-                );
+                ) && child.is_live()
+                    && reports_limit
+                {
+                    live_child_limits.insert(detail.key);
+                }
             }
         }
 
@@ -1030,6 +1037,7 @@ impl State {
         }
         let recovering = runtime.auth_error().is_some();
         for incident in &mut state.incidents {
+            incident.live_child_limit = live_child_limits.contains(&incident.key);
             incident.active_recovery = recovering
                 && incident.kind == Some(FailureKind::Authentication)
                 && incident.sources.iter().any(|source| match source {
@@ -1218,6 +1226,7 @@ impl State {
                 &incident.at,
                 &incident.active_recovery,
                 &incident.child_scope,
+                &incident.live_child_limit,
             )
                 .hash(&mut hash);
             for source in &incident.sources {
@@ -1809,10 +1818,11 @@ impl Runtime {
     }
 
     fn timeline_notice_mark(&self, incident: &Incident, cleared: bool) -> HeadingMark {
-        let reported_by_child = self
-            .selected_subagent
-            .as_deref()
-            .is_some_and(|child| self.incident_has_child_detail(incident, child));
+        let reported_by_child = incident.live_child_limit
+            && self
+                .selected_subagent
+                .as_deref()
+                .is_some_and(|child| self.incident_has_child_detail(incident, child));
         heading_mark(
             incident.kind,
             !cleared && (incident.current() || reported_by_child),
@@ -2214,6 +2224,16 @@ mod tests {
             muted
         );
 
+        child.status = chat::ToolStatus::Failed;
+        publish_runtime(&mut runtime, &handle, |snapshot| {
+            snapshot.subagents = vec![child.clone()];
+        });
+        assert_eq!(
+            runtime.timeline_notice_mark(&runtime.failure_ui.incidents[0], false),
+            muted
+        );
+
+        child.status = chat::ToolStatus::Running;
         child.detail.clear();
         publish_runtime(&mut runtime, &handle, |snapshot| {
             snapshot.subagents = vec![child];
@@ -2514,6 +2534,7 @@ mod tests {
             anchor: None,
             at: None,
             child_scope: None,
+            live_child_limit: false,
             active_recovery: false,
         };
         let renderer = crate::app::tests::headless_renderer();
