@@ -20450,10 +20450,9 @@ impl Cagents {
                     return self.read_scrolled_pane(card);
                 }
                 // A rest changes only which pane is remembered, which
-                // nothing draws, though it ends this pane's wish for one.
+                // nothing derived reads, so it returns before any projection.
                 if let WorkspaceViewportEvent::PointerRested(_) = event {
                     self.note_viewport_focus(event, self.workspace.focused());
-                    projection = Projection::Unchanged;
                     return Task::none();
                 }
                 if matches!(event, WorkspaceViewportEvent::PointerEntered(_))
