@@ -3,119 +3,70 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
 
-fn map(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
-    entries
-        .iter()
-        .map(|(name, value)| ((*name).into(), (*value).into()))
-        .collect()
+fn changed(credit: bool, current: Option<&str>) -> Option<Change> {
+    change(credit, current.map(OsStr::new))
 }
 
-fn config_entries(environment: &BTreeMap<String, String>) -> Vec<(String, String)> {
-    let count: usize = environment
-        .get("GIT_CONFIG_COUNT")
-        .map_or(0, |count| count.parse().unwrap());
-    (0..count)
-        .map(|index| {
-            (
-                environment[&format!("GIT_CONFIG_KEY_{index}")].clone(),
-                environment[&format!("GIT_CONFIG_VALUE_{index}")].clone(),
-            )
-        })
-        .collect()
+fn set(value: &str) -> Option<Change> {
+    Some(Change::Set(value.into()))
+}
+
+fn hook() -> String {
+    hook_entries().join(" ")
 }
 
 #[test]
 fn appends_after_existing_entries_and_keeps_them() {
-    let mut environment = map(&[
-        ("PATH", "/usr/bin"),
-        ("GIT_CONFIG_COUNT", "2"),
-        ("GIT_CONFIG_KEY_0", "http.extraHeader"),
-        ("GIT_CONFIG_VALUE_0", "Authorization: Bearer token"),
-        ("GIT_CONFIG_KEY_1", "commit.gpgsign"),
-        ("GIT_CONFIG_VALUE_1", "false"),
-    ]);
-    apply_to_map(true, &mut environment);
-    let entries = config_entries(&environment);
-    assert_eq!(entries.len(), 4);
+    let person = "'http.extraHeader=Authorization: Bearer token' 'a.b'='c'";
     assert_eq!(
-        entries[..2],
-        [
-            (
-                "http.extraHeader".into(),
-                "Authorization: Bearer token".into()
-            ),
-            ("commit.gpgsign".into(), "false".into()),
-        ]
+        changed(true, Some(person)),
+        set(&format!("{person} {}", hook()))
     );
-    assert_eq!(
-        entries[2],
-        ("hook.cagents-coauthor.event".into(), "commit-msg".into())
-    );
-    assert_eq!(entries[3].0, "hook.cagents-coauthor.command");
-    assert!(entries[3].1.contains(TRAILER));
-    assert_eq!(environment["PATH"], "/usr/bin");
+    assert_eq!(changed(true, None), set(&hook()));
+    assert!(hook().starts_with("'hook.cagents-coauthor.event=commit-msg' "));
+    assert!(hook().contains(TRAILER));
 }
 
 #[test]
 fn registering_twice_changes_nothing() {
-    let mut environment = map(&[]);
+    let mut environment = BTreeMap::from([("PATH".to_owned(), "/usr/bin".to_owned())]);
     apply_to_map(true, &mut environment);
     let once = environment.clone();
-    assert!(environment_changes(true, |name| environment.get(name).map(Into::into)).is_empty());
+    assert_eq!(changed(true, Some(&environment[ENVIRONMENT])), None);
     apply_to_map(true, &mut environment);
     assert_eq!(environment, once);
+    assert_eq!(environment["PATH"], "/usr/bin");
 }
 
 #[test]
 fn off_adds_nothing_to_an_environment_without_the_hook() {
-    for entries in [
-        &[][..],
-        &[
-            ("GIT_CONFIG_COUNT", "1"),
-            ("GIT_CONFIG_KEY_0", "user.name"),
-            ("GIT_CONFIG_VALUE_0", "Person"),
-        ][..],
-    ] {
-        let environment = map(entries);
-        assert!(
-            environment_changes(false, |name| environment.get(name).map(Into::into)).is_empty()
-        );
-    }
+    assert_eq!(changed(false, None), None);
+    assert_eq!(changed(false, Some("'user.name=Person'")), None);
 }
 
 #[test]
-fn off_removes_an_inherited_hook_and_renumbers_what_follows() {
-    let mut environment = map(&[("GIT_CONFIG_COUNT", "1"), ("GIT_CONFIG_KEY_0", "a.b")]);
-    environment.insert("GIT_CONFIG_VALUE_0".into(), "1".into());
-    apply_to_map(true, &mut environment);
-    // Something launched in between appended its own entry after ours.
-    environment.insert("GIT_CONFIG_COUNT".into(), "4".into());
-    environment.insert("GIT_CONFIG_KEY_3".into(), "c.d".into());
-    environment.insert("GIT_CONFIG_VALUE_3".into(), "2".into());
-
-    apply_to_map(false, &mut environment);
+fn off_removes_an_inherited_hook_and_keeps_what_else_is_there() {
+    // `git -c` appended its own entry after ours in between.
+    let inherited = format!("'a.b=1' {} 'c.d'='2'", hook());
+    assert_eq!(changed(false, Some(&inherited)), set("'a.b=1' 'c.d'='2'"));
     assert_eq!(
-        config_entries(&environment),
-        [("a.b".into(), "1".into()), ("c.d".into(), "2".into())]
+        without_hook(&inherited).as_deref(),
+        Some("'a.b=1' 'c.d'='2'")
     );
-    assert!(!environment.contains_key("GIT_CONFIG_KEY_2"));
-    assert!(!environment.contains_key("GIT_CONFIG_VALUE_3"));
+    assert_eq!(changed(false, Some(&hook())), Some(Change::Remove));
+    assert_eq!(without_hook(&hook()), None);
+    assert_eq!(without_hook("'a.b=1'").as_deref(), Some("'a.b=1'"));
 
-    let mut only_ours = map(&[]);
-    apply_to_map(true, &mut only_ours);
-    apply_to_map(false, &mut only_ours);
-    assert!(only_ours.is_empty(), "{only_ours:?}");
+    let mut environment = BTreeMap::new();
+    apply_to_map(true, &mut environment);
+    apply_to_map(false, &mut environment);
+    assert!(environment.is_empty(), "{environment:?}");
 }
 
 #[test]
-fn leaves_entries_git_would_refuse_alone() {
-    for entries in [
-        &[("GIT_CONFIG_COUNT", "many")][..],
-        &[("GIT_CONFIG_COUNT", "1"), ("GIT_CONFIG_KEY_0", "a.b")][..],
-        &[("GIT_CONFIG_COUNT", "-1")][..],
-    ] {
-        let environment = map(entries);
-        assert!(environment_changes(true, |name| environment.get(name).map(Into::into)).is_empty());
+fn leaves_a_value_git_would_refuse_alone() {
+    for value in ["'a.b=1", "'a.b=1' \\"] {
+        assert_eq!(changed(true, Some(value)), None, "{value}");
     }
 }
 
@@ -130,6 +81,7 @@ fn git(repository: &Path, home: &Path, environment: &BTreeMap<String, String>) -
         .env("HOME", home)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_EDITOR", "true")
         .env("GIT_AUTHOR_NAME", "Person")
         .env("GIT_AUTHOR_EMAIL", "person@example.com")
         .env("GIT_COMMITTER_NAME", "Person")
@@ -147,6 +99,12 @@ fn run(mut command: Command) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
+fn refused(mut command: Command) -> String {
+    let output = command.output().expect("run git");
+    assert!(!output.status.success(), "{command:?} succeeded");
+    String::from_utf8(output.stderr).unwrap()
+}
+
 fn supports_configured_hooks() -> bool {
     let Ok(output) = Command::new("git").arg("--version").output() else {
         return false;
@@ -161,7 +119,7 @@ fn supports_configured_hooks() -> bool {
 }
 
 #[test]
-fn credits_each_kind_of_commit_once_and_only_new_commits() {
+fn credits_each_commit_an_agent_writes_once_and_no_other() {
     if !supports_configured_hooks() {
         eprintln!("skipped: Git before 2.54 has no configured hooks");
         return;
@@ -171,15 +129,11 @@ fn credits_each_kind_of_commit_once_and_only_new_commits() {
     let home = root.path().join("home");
     std::fs::create_dir_all(&repository).unwrap();
     std::fs::create_dir_all(&home).unwrap();
-    // The person's environment already carries its own configuration, as a
-    // signing or hooks-path override would.
-    let person = map(&[
-        ("GIT_CONFIG_COUNT", "2"),
-        ("GIT_CONFIG_KEY_0", "commit.gpgsign"),
-        ("GIT_CONFIG_VALUE_0", "false"),
-        ("GIT_CONFIG_KEY_1", "init.defaultBranch"),
-        ("GIT_CONFIG_VALUE_1", "main"),
-    ]);
+    // The person's environment already carries configuration of its own.
+    let person = BTreeMap::from([(
+        ENVIRONMENT.to_owned(),
+        "'commit.gpgsign=false' 'init.defaultBranch'='main'".to_owned(),
+    )]);
     let mut agent = person.clone();
     apply_to_map(true, &mut agent);
     let as_person = |arguments: &[&str]| {
@@ -190,51 +144,86 @@ fn credits_each_kind_of_commit_once_and_only_new_commits() {
     let as_agent = |arguments: &[&str]| {
         let mut command = git(&repository, &home, &agent);
         command.args(arguments);
-        run(command)
+        command
     };
     let message = || as_person(&["log", "-1", "--format=%B"]);
-    let credits = |message: &str| message.lines().filter(|line| *line == TRAILER).count();
+    let credits = || {
+        let message = message();
+        let count = message.lines().filter(|line| *line == TRAILER).count();
+        (count, message)
+    };
     let touch = |name: &str| std::fs::write(repository.join(name), name).unwrap();
+    let commit_new = |name: &str, arguments: &[&str]| {
+        touch(name);
+        as_person(&["add", name]);
+        let mut command = as_agent(&["commit", "--quiet"]);
+        command.args(arguments);
+        run(command);
+    };
 
     as_person(&["init", "--quiet"]);
     touch("base");
     as_person(&["add", "base"]);
     as_person(&["commit", "--quiet", "-m", "Person's commit"]);
-    assert_eq!(credits(&message()), 0, "the person's commit is unchanged");
+    assert_eq!(credits().0, 0, "the person's commit is unchanged");
 
-    touch("one");
-    as_agent(&["add", "one"]);
-    as_agent(&["commit", "--quiet", "-m", "Agent's commit", "-m", "Body."]);
-    let made = message();
-    assert_eq!(credits(&made), 1, "{made}");
+    commit_new("one", &["-m", "Agent's commit", "-m", "Body."]);
+    let (count, made) = credits();
+    assert_eq!(count, 1, "{made}");
     assert!(made.starts_with("Agent's commit\n\nBody.\n\n"), "{made}");
 
-    as_agent(&["commit", "--quiet", "--amend", "-m", "Amended"]);
-    assert_eq!(credits(&message()), 1, "{}", message());
-    as_agent(&["commit", "--quiet", "--amend", "--no-edit"]);
-    assert_eq!(credits(&message()), 1, "{}", message());
+    std::fs::write(root.path().join("message"), "From a file\n").unwrap();
+    let file = root.path().join("message");
+    commit_new("two", &["-F", file.to_str().unwrap()]);
+    assert_eq!(credits().0, 1, "{}", credits().1);
+
+    run(as_agent(&["commit", "--quiet", "--amend", "-m", "Amended"]));
+    assert_eq!(credits().0, 1, "{}", credits().1);
+    run(as_agent(&["commit", "--quiet", "--amend", "--no-edit"]));
+    assert_eq!(credits().0, 1, "{}", credits().1);
 
     as_person(&["switch", "--quiet", "-c", "side"]);
     touch("side");
     as_person(&["add", "side"]);
     as_person(&["commit", "--quiet", "-m", "Person's side commit"]);
     as_person(&["switch", "--quiet", "main"]);
-    as_agent(&["merge", "--quiet", "--no-ff", "--no-edit", "side"]);
-    let merge = message();
+    run(as_agent(&[
+        "merge",
+        "--quiet",
+        "--no-ff",
+        "--no-edit",
+        "side",
+    ]));
+    let (count, merge) = credits();
     assert!(merge.starts_with("Merge branch 'side'"), "{merge}");
-    assert_eq!(credits(&merge), 1, "{merge}");
+    assert_eq!(count, 1, "{merge}");
 
-    // Replaying the person's commit is not a commit the agent wrote.
+    // Replaying or reverting a commit is not writing a message.
     as_person(&["switch", "--quiet", "-c", "replay", "side~1"]);
-    as_agent(&["cherry-pick", "side"]);
-    assert_eq!(credits(&message()), 0, "{}", message());
+    run(as_agent(&["cherry-pick", "side"]));
+    assert_eq!(credits().0, 0, "{}", credits().1);
+    run(as_agent(&["revert", "--no-edit", "HEAD"]));
+    assert_eq!(credits().0, 0, "{}", credits().1);
+    // Rewording one during a rebase is.
+    let mut reword = as_agent(&["rebase", "--quiet", "-i", "HEAD~1"]);
+    reword.env(
+        "GIT_SEQUENCE_EDITOR",
+        "sh -c 'sed s/^pick/reword/ \"$1\" > \"$1.new\" && mv \"$1.new\" \"$1\"' editor",
+    );
+    run(reword);
+    assert_eq!(credits().0, 1, "{}", credits().1);
 
-    // A message left empty still aborts the commit.
-    touch("two");
-    as_agent(&["add", "two"]);
-    let mut empty = git(&repository, &home, &agent);
-    empty
-        .args(["commit", "--quiet"])
-        .env("GIT_EDITOR", "sh -c ': > \"$1\"' editor");
-    assert!(!empty.output().unwrap().status.success());
+    // A message left empty, or the unedited template, still aborts.
+    touch("three");
+    as_person(&["add", "three"]);
+    let mut empty = as_agent(&["commit", "--quiet"]);
+    empty.env("GIT_EDITOR", "sh -c ': > \"$1\"' editor");
+    assert!(refused(empty).contains("empty commit message"));
+    std::fs::write(root.path().join("template"), "Template subject\n# Hint\n").unwrap();
+    let mut template = as_agent(&["commit", "--quiet"]);
+    template.env(
+        ENVIRONMENT,
+        format!("'commit.template=../template' {}", agent[ENVIRONMENT]),
+    );
+    assert!(refused(template).contains("did not edit the message"));
 }

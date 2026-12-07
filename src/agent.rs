@@ -367,7 +367,8 @@ pub fn is_session_variable(name: &str) -> bool {
 
 /// Forgets the provider session this process was started from, so that no
 /// daemon, window, terminal or conversation it starts inherits that session's
-/// identity or control channels (see [`is_session_variable`]).
+/// identity or control channels (see [`is_session_variable`]), or its credit
+/// as co-author of commits (see [`coauthor`]).
 ///
 /// # Safety
 ///
@@ -381,6 +382,17 @@ pub unsafe fn detach_session_environment() {
     for name in inherited {
         // SAFETY: the caller guarantees the process is still single-threaded.
         unsafe { std::env::remove_var(name) };
+    }
+    // The commit credit is the agent's. cagents' own Git commands, such as a
+    // Source Control commit, and the shells it starts are the person's.
+    let credit = std::env::var_os(coauthor::ENVIRONMENT);
+    match coauthor::change(false, credit.as_deref()) {
+        // SAFETY: as above.
+        Some(coauthor::Change::Set(value)) => unsafe {
+            std::env::set_var(coauthor::ENVIRONMENT, value)
+        },
+        Some(coauthor::Change::Remove) => unsafe { std::env::remove_var(coauthor::ENVIRONMENT) },
+        None => {}
     }
 }
 

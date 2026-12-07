@@ -673,7 +673,7 @@ fn settings_category_controls<'a>(
             .keywords("Pane focus pane_focus");
             let commit_credit = settings_widgets::toggle(
                 "Credit cagents in agents' commits",
-                "Add a Co-authored-by: cagents line to commits made by chats and agent terminals on this computer, from the next time each one starts. Your own commits, from a shell terminal or Source Control, are unchanged. Needs Git 2.54 or later.",
+                "Add a Co-authored-by: cagents line to commits by the chats and agent terminals this computer runs, from their next start. Your own commits, from a shell terminal or Source Control, are unchanged. Needs Git 2.54 or later.",
                 draft.credit_cagents_in_commits,
                 |enabled| Action::SettingsChanged {
                     field: SettingsField::CreditCagentsInCommits,
@@ -717,7 +717,7 @@ fn settings_category_controls<'a>(
                 ),
                 settings_group(
                     "Commits",
-                    "How commits agents make on this computer are credited.",
+                    "Credit for the commits agents make on this computer.",
                     vec![commit_credit],
                 ),
                 settings_group(

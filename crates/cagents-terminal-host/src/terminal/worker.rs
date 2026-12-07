@@ -3769,13 +3769,12 @@ fn apply_commit_credit(
     execution: &LaunchRecipe,
     enabled: impl FnOnce() -> bool,
 ) {
-    use crate::agent::coauthor::{Change, environment_changes};
+    use crate::agent::coauthor::{Change, ENVIRONMENT, change};
     let credit = crate::agent::Provider::launched(execution).is_some() && enabled();
-    for change in environment_changes(credit, |name| command.get_env(name).map(ToOwned::to_owned)) {
-        match change {
-            Change::Set(name, value) => command.env(name, value),
-            Change::Remove(name) => command.env_remove(name),
-        }
+    match change(credit, command.get_env(ENVIRONMENT)) {
+        Some(Change::Set(value)) => command.env(ENVIRONMENT, value),
+        Some(Change::Remove) => command.env_remove(ENVIRONMENT),
+        None => {}
     }
 }
 
@@ -3896,11 +3895,7 @@ impl Worker {
             }
         }
         if config.adoption.is_none() {
-            apply_commit_credit(
-                &mut command,
-                &execution,
-                crate::agent::coauthor::enabled,
-            );
+            apply_commit_credit(&mut command, &execution, crate::agent::coauthor::enabled);
         }
         for name in [
             reports::REPORTER_ENV,
