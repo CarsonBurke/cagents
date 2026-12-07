@@ -2768,9 +2768,12 @@ mode=sys.argv[3]
 def say(line):
     os.write(1, (line+'\n').encode())
 terminate={signal.SIGTERM}
+assert signal.getsignal(signal.SIGTERM)==signal.SIG_IGN
 # Deliver a stop synchronously. A Python handler can become pending just
 # before a blocking stdin read, stranding the fixture until stdin changes.
 signal.pthread_sigmask(signal.SIG_BLOCK, terminate)
+# An inherited ignored disposition can discard a blocked signal on macOS.
+signal.signal(signal.SIGTERM, signal.SIG_DFL)
 f=open(sys.argv[1], 'a+')
 os.chmod(sys.argv[1], 0o600)
 fcntl.flock(f, fcntl.LOCK_EX)
@@ -2807,8 +2810,14 @@ for line in sys.stdin:
     elif line.strip()=='exit':
         sys.exit(0)
 "#;
+            // Keep the fixture a direct child while exercising the SIG_IGN
+            // disposition that can survive exec from its launcher.
+            let launcher = r#"import os,signal,sys
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+os.execv(sys.executable, [sys.executable, '-I', '-B', '-c', *sys.argv[1:]])
+"#;
             let child = Command::new("/usr/bin/python3")
-                .args(["-I", "-B", "-c", script])
+                .args(["-I", "-B", "-c", launcher, script])
                 .arg(&paths.lock)
                 .arg(&paths.socket)
                 .arg(mode)
