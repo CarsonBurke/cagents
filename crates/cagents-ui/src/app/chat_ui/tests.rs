@@ -3926,12 +3926,9 @@ fn a_hidden_panes_deferred_hold_does_not_starve_its_requested_page() {
     settle(&mut app, card, Ok(()));
     let runtime = chat_runtime(&app, card);
     assert!(!runtime.is_visible());
-    assert!(
-        runtime.deferred_hold,
-        "only the hold is waiting for visibility"
-    );
     assert!(runtime.commands.repeats(&Command::LoadEarlier));
     assert_eq!(runtime.deferred_page, None);
+    assert!(!runtime.deferred_hold, "paging supersedes the deferred hold");
 }
 
 #[test]
