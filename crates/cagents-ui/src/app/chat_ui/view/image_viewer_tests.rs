@@ -4,7 +4,7 @@
 //! goes to whatever holds the keyboard.
 use super::super::tests::{chat_runtime, draft_chat, live_chat, task_focuses};
 use super::*;
-use crate::app::chat_ui::test_support::{PlacedTexts, laid_out, operated, texts};
+use crate::app::chat_ui::test_support::{laid_out, texts};
 use crate::app::dialog_ui::tests::{key_control, key_press};
 use images::{Gallery, ViewerHost, viewer_focus};
 use keyboard::key::Named;
@@ -648,7 +648,7 @@ fn the_viewer_holds_the_transcript_area_and_keeps_the_composer_in_place() {
         );
         // Everything the viewer draws, from its toolbar to its hint, fits the
         // pane above the composer.
-        for needle in ["1 / 2", "Scroll to zoom"] {
+        for needle in ["1 / 2", "Fit", "Scroll to zoom"] {
             let (bounds, _) = open
                 .placed_text
                 .iter()
@@ -664,13 +664,14 @@ fn the_viewer_holds_the_transcript_area_and_keeps_the_composer_in_place() {
             );
         }
         assert!(open.text.iter().any(|text| text == "1 / 2"));
-        // A narrow pane keeps every command by naming them with icons.
-        assert_eq!(
-            open.text.iter().any(|text| text == "Open externally"),
-            width > 520.0,
-            "{width}: {:?}",
-            open.text
-        );
+        // Every command is an icon at any width; only the zoom reads out.
+        for word in ["Copy", "Open externally", "Open in another app"] {
+            assert!(
+                !open.text.iter().any(|text| text == word),
+                "{width}: {:?}",
+                open.text
+            );
+        }
     }
 }
 
@@ -686,7 +687,7 @@ fn the_image_menu_claims_the_escape_that_closes_it() {
     let renderer = crate::app::tests::headless_renderer();
     let window = iced::Size::new(900.0, 700.0);
     let viewport = iced::Rectangle::with_size(window);
-    let mut element = gallery.pane_view(runtime.target, window.width, 0.0);
+    let mut element = gallery.pane_view(runtime.target, 0.0);
     let (mut tree, node) = laid_out(&mut element, &renderer, window);
     let pointer = mouse::Cursor::Available(viewport.center());
     let mut send = |element: &mut Element<'_, Message>, event: iced::Event| {
@@ -808,26 +809,21 @@ fn the_toolbar_clears_the_inspector_toggle() {
     let renderer = crate::app::tests::headless_renderer();
     let clearance = crate::app::pane_inspector::TOGGLE_CLEARANCE;
     let width = 640.0;
-    let mut element = gallery.pane_view(runtime.target, width, clearance);
-    let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(width, 600.0));
-    let texts = operated(
-        &mut element,
-        &mut tree,
-        &node,
-        &renderer,
-        PlacedTexts::default(),
+    let mut element = gallery.pane_view(runtime.target, clearance);
+    let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(width, 600.0));
+    let accessible = element.as_widget().a11y_nodes(
+        iced::advanced::Layout::new(&node),
+        &tree,
+        iced::mouse::Cursor::Unavailable,
     );
-    let (_, open) = texts
-        .0
-        .iter()
-        .find(|(text, _)| text == "Open externally")
-        .expect("the wide toolbar names its commands");
-    // Close follows the last named command on the toolbar's row, and the
-    // row ends where the clearance begins.
+    let close = crate::app::chat_ui::test_support::button_bounds(&accessible, "Close image")
+        .expect("the toolbar names its Close button");
+    // Close ends the toolbar's row, and the row ends where the clearance
+    // begins.
     let row_end = node.bounds().width - clearance;
     assert!(
-        open.x + open.width <= row_end,
-        "{open:?} reaches past {row_end}"
+        close.x1 as f32 <= row_end + 0.5,
+        "{close:?} reaches past {row_end}"
     );
     let toolbar = node.children()[0].bounds();
     assert!(
@@ -880,16 +876,113 @@ fn a_lone_picture_draws_no_gallery_counter() {
         let images = show_images(&mut runtime, count);
         let gallery = Gallery::new(&runtime, &images[0].0).unwrap();
         texts(
-            &mut gallery.pane_view(runtime.target, 640.0, 0.0),
+            &mut gallery.pane_view(runtime.target, 0.0),
             iced::Size::new(640.0, 600.0),
         )
     };
     let lone = drawn(1);
-    assert!(
-        lone.iter().any(|text| text == "Open externally"),
-        "{lone:?}"
-    );
+    assert!(lone.iter().any(|text| text == "Fit"), "{lone:?}");
     assert!(!lone.iter().any(|text| text.contains(" / ")), "{lone:?}");
     let pair = drawn(2);
     assert!(pair.iter().any(|text| text == "1 / 2"), "{pair:?}");
+}
+
+/// The viewer's commands are icons named for assistive technology, and one
+/// that can't act says why rather than looking broken.
+#[test]
+fn the_toolbar_names_its_icons_and_explains_what_it_cannot_do() {
+    use iced::advanced::Layout;
+    let (mut runtime, _handle) = super::tests::furnished_runtime();
+    let images = show_images(&mut runtime, 2);
+    let gallery = Gallery::new(&runtime, &images[0].0).unwrap();
+    let renderer = crate::app::tests::headless_renderer();
+    let size = iced::Size::new(640.0, 600.0);
+    let mut element = gallery.pane_view(runtime.target, 0.0);
+    let (tree, node) = laid_out(&mut element, &renderer, size);
+    let accessible =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, iced::mouse::Cursor::Unavailable);
+    let nodes: Vec<_> = crate::app::chat_ui::test_support::a11y_nodes(&accessible)
+        .map(|node| node.node())
+        .filter(|node| node.role() == iced_accessibility::accesskit::Role::Button)
+        .collect();
+    let button = |label: &str| {
+        nodes
+            .iter()
+            .find(|node| node.label() == Some(label))
+            .unwrap_or_else(|| panic!("no {label:?} button"))
+    };
+    for label in [
+        "Previous image",
+        "Next image",
+        "Copy image",
+        "Zoom out",
+        "Fit to the viewer",
+        "Zoom in",
+        "Close image",
+    ] {
+        assert!(!button(label).is_disabled(), "{label}");
+    }
+    // The test's pictures came inside the conversation: no other app can
+    // open them, and the control says so.
+    assert!(gallery.external().is_none());
+    let external = button("Open in another app");
+    assert!(external.is_disabled());
+    assert_eq!(
+        external.description(),
+        Some("This image has no file another app can open")
+    );
+}
+
+/// Zoom in and out step about the center within the viewer's range, the
+/// readout shows the zoom the canvas reports, and Fit, or Ctrl+0, returns to
+/// the fitted picture.
+#[test]
+fn the_zoom_controls_step_report_and_fit() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (_, target, _) = viewing(&mut app);
+    let host = ViewerHost::Pane(target);
+    let view = |app: &Cagents| {
+        let gallery = app.image_viewer(host).unwrap();
+        (gallery.zoom_scale(), gallery.zoom_label())
+    };
+    assert_eq!(view(&app), (1.0, "Fit".to_owned()));
+    drop(app.update(Message::ChatUi(Action::ImageZoomed(host, Some(40)))));
+    assert_eq!(view(&app), (1.0, "Fit".to_owned()), "fitted says so");
+    drop(app.update(Message::ChatUi(Action::ImageZoom(host, true))));
+    // The canvas reports the new size as it draws it.
+    drop(app.update(Message::ChatUi(Action::ImageZoomed(host, Some(50)))));
+    assert_eq!(view(&app), (1.25, "50%".to_owned()));
+    // Zooming out stops at the viewer's least zoom.
+    for _ in 0..40 {
+        drop(app.update(Message::ChatUi(Action::ImageZoom(host, false))));
+    }
+    assert!((view(&app).0 - 0.1).abs() < 1e-6, "{:?}", view(&app));
+    // Ctrl+0 fits the picture again, wherever the keyboard is not typing.
+    press(
+        &mut app,
+        keyboard::Key::Character("0".into()),
+        keyboard::Modifiers::CTRL,
+        Some("0"),
+        false,
+    );
+    assert_eq!(view(&app).0, 1.0);
+    press(
+        &mut app,
+        keyboard::Key::Character("=".into()),
+        keyboard::Modifiers::CTRL,
+        Some("="),
+        false,
+    );
+    assert_eq!(view(&app).0, 1.25);
+    // A plain key is the draft's, not the viewer's.
+    press(
+        &mut app,
+        keyboard::Key::Character("-".into()),
+        keyboard::Modifiers::empty(),
+        Some("-"),
+        false,
+    );
+    assert_eq!(view(&app).0, 1.25);
 }

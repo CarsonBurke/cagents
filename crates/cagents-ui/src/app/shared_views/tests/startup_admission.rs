@@ -757,7 +757,7 @@ fn retired_cached_draft_stays_readable_and_cannot_start_provider() {
     assert!(app.chat_awaiting_admission(pane.id));
     let visible = visible_text(&app, pane.id);
     assert!(
-        visible.contains(text) && visible.contains("Copy saved draft"),
+        visible.contains(text) && visible.contains("Saved draft"),
         "{visible}"
     );
     assert!(

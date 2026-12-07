@@ -1344,8 +1344,72 @@ impl Gallery {
         self.read(host)
     }
     fn reset_view(&mut self) {
+        self.set_view(Default::default());
+    }
+    /// Draws the picture with `state`'s zoom and pan from the next frame.
+    fn set_view(&mut self, state: iced::widget::image::viewer::State) {
         self.reset = self.reset.wrapping_add(1);
-        self.geometry.set(Default::default());
+        self.geometry.state.set(state);
+    }
+    /// Zooms in or out by one step about the viewer's center.
+    fn zoom(&mut self, zoom_in: bool) {
+        let factor = if zoom_in {
+            ZOOM_STEP
+        } else {
+            ZOOM_STEP.recip()
+        };
+        let state = self.geometry.state.get();
+        self.set_view(state.zoomed(factor, MIN_ZOOM, MAX_ZOOM));
+    }
+    /// The zoom relative to the fitted picture.
+    pub(in crate::app) fn zoom_scale(&self) -> f32 {
+        self.geometry.state.get().scale()
+    }
+    /// What the zoom readout says: "Fit" while the picture is fitted, else
+    /// how large it is drawn, as the canvas last measured it.
+    pub(in crate::app) fn zoom_label(&self) -> String {
+        match self.geometry.percent.get() {
+            Some(percent) if !self.geometry.fitted() => format!("{percent}%"),
+            _ => "Fit".to_owned(),
+        }
+    }
+    /// Zoom out, the zoom readout that fits the picture when pressed, and
+    /// zoom in.
+    fn zoom_controls(&self, host: ViewerHost) -> Element<'_, Message> {
+        let scale = self.zoom_scale();
+        let fitted = self.geometry.fitted();
+        let percent = self.geometry.percent.get();
+        let label = self.zoom_label();
+        let description = match percent {
+            Some(percent) if fitted => format!("Fitted to the viewer, at {percent}% of its size"),
+            Some(percent) => format!("Zoomed to {percent}% of its size"),
+            None => "Fitted to the viewer".to_owned(),
+        };
+        let readout = crate::interaction::tooltip(
+            crate::ui_controls::button::quiet(label)
+                .keep_room_for(["Fit", "100%", "1000%"])
+                .name("Fit to the viewer")
+                .description(description)
+                .on_press(action(Action::ImageFit(host))),
+            crate::interaction::RichTip::new("Fit to the viewer").shortcut(primary_chord("0")),
+        );
+        crate::ui_controls::toolbar_actions(vec![
+            crate::ui_controls::icon_button(
+                Icon::ZoomOut,
+                crate::interaction::RichTip::new("Zoom out").shortcut(primary_chord("-")),
+            )
+            .on_press_maybe((scale > MIN_ZOOM).then(|| action(Action::ImageZoom(host, false))))
+            .disabled_reason("Zoomed out as far as it goes")
+            .into(),
+            readout,
+            crate::ui_controls::icon_button(
+                Icon::ZoomIn,
+                crate::interaction::RichTip::new("Zoom in").shortcut(primary_chord("=")),
+            )
+            .on_press_maybe((scale < MAX_ZOOM).then(|| action(Action::ImageZoom(host, true))))
+            .disabled_reason("Zoomed in as far as it goes")
+            .into(),
+        ])
     }
 
     /// Where Open externally sends the shown image, if anywhere.
@@ -1420,21 +1484,17 @@ impl Gallery {
         })
     }
     /// The viewer over the transcript of the conversation `target` shows,
-    /// in a pane `width` wide whose trailing `clearance` belongs to a
+    /// in a pane whose trailing `clearance` belongs to a
     /// control floating over its corner, such as the inspector toggle. It
     /// holds the pane's keyboard while it is open (see [`viewer_focus`]);
     /// the composer below it keeps its own.
     pub(in crate::app) fn pane_view(
         &self,
         target: Target,
-        width: f32,
         clearance: f32,
     ) -> Element<'_, Message> {
         let trailing = step::GAP_M.max(clearance);
-        let [toolbar, label, canvas, hint] = self.parts(
-            ViewerHost::Pane(target),
-            width - step::GAP_M - trailing < COMPACT_TOOLBAR,
-        );
+        let [toolbar, label, canvas, hint] = self.parts(ViewerHost::Pane(target));
         // The pane gives its keyboard to this holder while the viewer is
         // open (see `card_keyboard_focus`), so the arrows browse and Escape
         // closes the viewer. It takes no space, is no Tab stop and draws
@@ -1465,7 +1525,7 @@ impl Gallery {
         let host = ViewerHost::Dialog;
         let dialog = dialog_ui::overlay(
             dialog_ui::surface(
-                widget::column::with_children(self.parts(host, false))
+                widget::column::with_children(self.parts(host))
                     .spacing(step::GAP_S)
                     .height(Length::Fill),
                 f32::MAX,
@@ -1486,34 +1546,17 @@ impl Gallery {
         })
     }
     /// The toolbar, the image's label, the canvas and the gesture hint, each
-    /// acting on the viewer `host` shows. A `compact` toolbar names its
-    /// commands by icon and tooltip, so a narrow pane keeps all of them.
-    fn parts(&self, host: ViewerHost, compact: bool) -> [Element<'_, Message>; 4] {
+    /// acting on the viewer `host` shows. Every command is an icon with a
+    /// tooltip, so a narrow pane keeps all of them.
+    fn parts(&self, host: ViewerHost) -> [Element<'_, Message>; 4] {
         let entry = &self.entries[self.selected];
         let image = entry
             .shown()
             .map(|handle| ImageRef::Viewer(host, handle.id()));
         let navigation = self.entries.len() > 1;
-        let command = |glyph: Icon,
-                       label: &'static str,
-                       tip: crate::interaction::TipBody<'static>,
-                       message: Option<Action>|
-         -> Element<'_, Message> {
-            if compact {
-                crate::ui_controls::icon_button(glyph, tip)
-                    .on_press_maybe(message.map(action))
-                    .into()
-            } else {
-                crate::interaction::tooltip(
-                    crate::ui_controls::button::secondary(label)
-                        .on_press_maybe(message.map(action)),
-                    tip,
-                )
-            }
-        };
         // A lone image has nothing to browse to, so it draws no "1 / 1"
         // between two arrows that could never be pressed.
-        let mut toolbar = Vec::with_capacity(9);
+        let mut toolbar = Vec::with_capacity(7);
         if navigation {
             toolbar.extend([
                 icon(
@@ -1533,28 +1576,28 @@ impl Gallery {
                 ),
             ]);
         }
+        let open_externally: Element<'_, Message> =
+            crate::ui_controls::icon_button(Icon::PopOut, "Open in another app")
+                .on_press_maybe(self.external().map(|_| action(Action::ImageExternal(host))))
+                .disabled_reason(NO_EXTERNAL_FILE)
+                .into();
         toolbar.extend([
             iced::widget::Space::new().width(Length::Fill).into(),
-            command(
-                Icon::Copy,
-                "Copy",
-                crate::interaction::RichTip::new("Copy image")
-                    .shortcut(copy_chord())
-                    .into(),
-                image.map(|image| Action::Image(image, ImageCommand::Copy)),
-            ),
-            command(
-                Icon::Compress,
-                "Fit",
-                "Fit the image to the viewer".into(),
-                Some(Action::ImageFit(host)),
-            ),
-            command(
-                Icon::PopOut,
-                "Open externally",
-                "Open in another app".into(),
-                self.external().map(|_| Action::ImageExternal(host)),
-            ),
+            crate::ui_controls::toolbar_actions(vec![
+                crate::ui_controls::icon_button(
+                    Icon::Copy,
+                    crate::interaction::RichTip::new("Copy image").shortcut(copy_chord()),
+                )
+                .on_press_maybe(image.map(|image| action(Action::Image(image, ImageCommand::Copy))))
+                .disabled_reason(if entry.error.is_some() {
+                    "The image couldn't be read"
+                } else {
+                    "The image is still loading"
+                })
+                .into(),
+                open_externally,
+            ]),
+            self.zoom_controls(host),
             icon(
                 Icon::Close,
                 crate::interaction::RichTip::new("Close image").shortcut("Escape"),
@@ -1570,12 +1613,18 @@ impl Gallery {
                 let viewer: Element<'_, Message> = iced::widget::image::Viewer::new(handle.clone())
                     .width(Length::Fill)
                     .height(Length::Fill)
-                    .content_fit(iced::ContentFit::Contain)
-                    .min_scale(0.1)
-                    .max_scale(20.0)
+                    .content_fit(canvas::CONTENT_FIT)
+                    .min_scale(MIN_ZOOM)
+                    .max_scale(MAX_ZOOM)
                     .into();
                 crate::interaction::context_menu(
-                    canvas::resettable(self.reset, self.geometry.clone(), viewer),
+                    canvas::resettable(
+                        self.reset,
+                        self.geometry.clone(),
+                        host,
+                        handle.clone(),
+                        viewer,
+                    ),
                     clipboard::menu(
                         image,
                         entry.file_path().is_some(),
@@ -1621,12 +1670,23 @@ impl Gallery {
 
 /// The chord that copies the image: the platform's command key with C.
 fn copy_chord() -> String {
-    format!("{}+C", crate::settings::ModifierNames::CURRENT.primary)
+    primary_chord("C")
 }
 
-/// Below this width of its row the viewer's toolbar names its commands by
-/// icon: their labels and the navigation no longer fit on one line.
-const COMPACT_TOOLBAR: f32 = 488.0;
+/// The platform's command key with `key`, as a tooltip shows it.
+fn primary_chord(key: &str) -> String {
+    format!("{}+{key}", crate::settings::ModifierNames::CURRENT.primary)
+}
+
+/// Why Open in another app can't be pressed: the picture came inside the
+/// conversation or the draft, or from a path the viewer can't hand on.
+const NO_EXTERNAL_FILE: &str = "This image has no file another app can open";
+
+/// The zoom range, relative to the picture fitted to the viewer.
+const MIN_ZOOM: f32 = 0.1;
+const MAX_ZOOM: f32 = 20.0;
+/// How far one press of Zoom in or Zoom out goes.
+const ZOOM_STEP: f32 = 1.25;
 
 /// Where an open image viewer is drawn, and so which one an action means.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1773,6 +1833,18 @@ impl Cagents {
                 }
                 Some(Task::none())
             }
+            Action::ImageZoom(host, zoom_in) => {
+                if let Some(gallery) = self.image_viewer_mut(host) {
+                    gallery.zoom(zoom_in);
+                }
+                Some(Task::none())
+            }
+            Action::ImageZoomed(host, percent) => {
+                if let Some(gallery) = self.image_viewer(host) {
+                    gallery.geometry.percent.set(percent);
+                }
+                Some(Task::none())
+            }
             // The file opens elsewhere whether or not its pixels decoded
             // here: one too large to show is exactly the one to open
             // externally.
@@ -1814,7 +1886,8 @@ impl Cagents {
         self.image_key(ViewerHost::Pane(runtime.target), event)
     }
     /// What `event` does in the open viewer `host`: Left and Right browse,
-    /// Ctrl+C copies the image shown and Escape closes a pane's viewer. The
+    /// Ctrl+C copies the image shown, Ctrl+=, Ctrl+- and Ctrl+0 zoom in, out
+    /// and to fit, and Escape closes a pane's viewer. The
     /// dialog answers its own Escape (see [`Gallery::dialog_view`]).
     pub(in crate::app) fn image_key(
         &mut self,
@@ -1833,6 +1906,17 @@ impl Cagents {
             return None;
         };
         let image = self.image_viewer(host)?.selected_image(host);
+        // The chords that size an editor's or a terminal's text zoom the
+        // picture, fitting it again for 0. Plain keys stay the draft's.
+        if let Some(delta) = crate::interaction::font_zoom_chord(key, *physical_key, *modifiers) {
+            let zoom = match delta {
+                0 => Action::ImageFit(host),
+                delta => Action::ImageZoom(host, delta > 0),
+            };
+            let task = self.image_viewer_action(&zoom).unwrap_or_else(Task::none);
+            // The toolbar shows the new zoom.
+            return Some((task, Projection::Full));
+        }
         let plain = modifiers.is_empty();
         match key {
             Key::Named(Named::Escape) if plain && matches!(host, ViewerHost::Pane(_)) => Some((

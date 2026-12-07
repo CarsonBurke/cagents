@@ -362,7 +362,7 @@ where
 }
 
 /// The local state of a [`Viewer`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct State {
     scale: f32,
     starting_offset: Vector,
@@ -405,6 +405,31 @@ impl State {
     /// Returns if the cursor is currently grabbed by the [`Viewer`].
     pub fn is_cursor_grabbed(&self) -> bool {
         self.cursor_grabbed_at.is_some()
+    }
+
+    /// Returns the zoom of the [`State`], relative to the image fitted to
+    /// the [`Viewer`]'s content fit: `1.0` draws it fitted.
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+
+    /// Returns the [`State`] zoomed by `factor` about the center of the
+    /// [`Viewer`], as a wheel turned over its center would, with the result
+    /// clamped to `min..=max`. A zoom at or below the fitted size recenters
+    /// the image, which then fits the viewer.
+    pub fn zoomed(self, factor: f32, min: f32, max: f32) -> Self {
+        let scale = (self.scale * factor).clamp(min, max);
+        let offset = if scale <= 1.0 {
+            Vector::default()
+        } else {
+            self.current_offset * (scale / self.scale)
+        };
+        Self {
+            scale,
+            starting_offset: offset,
+            current_offset: offset,
+            cursor_grabbed_at: None,
+        }
     }
 }
 

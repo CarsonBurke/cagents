@@ -98,3 +98,11 @@ does. Upstream announced such a checkbox as enabled, and the app's tooltips,
 which read a control's node to hide a name tip on a disabled control, showed
 one on a greyed-out option. The regression is in
 crates/cagents-ui-kit/src/interaction.rs (the disabled tooltip tests).
+
+Local change: image viewer zoom (src/image/viewer.rs)
+
+`viewer::State` derives `PartialEq` and adds `scale()` and `zoomed(factor, min,
+max)`. The chat image viewer reads the zoom to show it, tells a fitted image from
+a zoomed or panned one by comparing with the default state, and zooms from
+buttons and keys about the viewer's center the way a wheel turn over the center
+would. Wheel and drag handling are unchanged.

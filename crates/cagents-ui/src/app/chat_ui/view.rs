@@ -4832,7 +4832,7 @@ impl Runtime {
                 })
                 .or_else(|| {
                     self.image_viewer.as_ref().map(|gallery| {
-                        gallery.pane_view(target, content_width, transcript_clearance)
+                        gallery.pane_view(target, transcript_clearance)
                     })
                 }),
         ));
