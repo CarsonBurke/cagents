@@ -15617,6 +15617,24 @@ impl Cagents {
         {
             return Task::none();
         }
+        if self.session.is_none() {
+            self.snapshot_workspace_scope();
+            let workspace = self.persistent_workspace();
+            // A non-strict startup can open an empty window without a writer.
+            // The normal snapshot excludes unused startup panes. Everything
+            // else must still be kept if it cannot be saved.
+            let empty = WorkspaceState {
+                id: workspace.id,
+                generation: workspace.generation,
+                workspace_model_identity: workspace.workspace_model_identity,
+                ..WorkspaceState::default()
+            };
+            if *workspace == empty {
+                return self.close_application(None);
+            }
+            self.report_window_close_save_error("Workspace storage is unavailable.".into());
+            return Task::none();
+        }
         let snapshot = self.persist_workspace();
         let (Some(snapshot), Some(writer)) = (snapshot, self.session.as_ref()) else {
             self.report_window_close_save_error("Workspace storage is unavailable.".into());
@@ -15651,13 +15669,16 @@ impl Cagents {
     }
 
     fn report_window_close_save_error(&mut self, error: String) {
+        let next = if self.session.is_some() {
+            "Your work is still open. Close the window again to retry."
+        } else {
+            "Keep this window open to preserve your unsaved work."
+        };
         self.report_notice(
             TransientNotice::error(
                 "Window could not close because the workspace could not be saved.",
             )
-            .with_details(format!(
-                "{error} Your work is still open. Close the window again to retry."
-            ))
+            .with_details(format!("{error} {next}"))
             .with_key(NoticeKey::WindowCloseSave)
             .answering_request(),
         );

@@ -167,6 +167,19 @@ async fn window_close_rechecks_dirty_editors_after_saving() {
 }
 
 #[test]
+fn an_empty_window_can_close_when_startup_could_not_open_storage() {
+    let mut app = context_inspector_test_app(false);
+    app.save_health = Some(SaveHealthState::writer_unavailable(None));
+    let window = window::Id::unique();
+    app.core.set_main_window_id(Some(window));
+
+    drop(app.update(Message::WindowCloseRequested(window)));
+
+    assert_eq!(app.exit.unwrap().closing, Some(window));
+    assert!(app.verified_exit_snapshot.is_none());
+}
+
+#[test]
 fn window_close_keeps_the_window_if_the_writer_is_unavailable() {
     let mut app = context_inspector_test_app(true);
     let window = window::Id::unique();
