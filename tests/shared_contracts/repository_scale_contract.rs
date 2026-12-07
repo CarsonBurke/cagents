@@ -7,7 +7,7 @@
 ))]
 
 //! Large real-Git pathspec coverage, kept in `--all-targets` without making every
-//! library-suite run create and mutate 40,000 files. Run this target explicitly
+//! library-suite run create and mutate a large checkout. Run this target explicitly
 //! when changing repository mutation/pathspec behavior.
 
 use cagents::repository::{
@@ -87,8 +87,8 @@ impl ProcessExecutor for IsolatedExecutor {
         // 57 later powers of two emit 121 * (142 + 260) = 48,642 bytes with
         // maximal u64/usize (20 digits), u128 (39 digits), sparse-checkout /
         // OutputLimit labels and Some(-2147483648) status fields. The 26
-        // phase pairs add at most 4,114:
-        // all new diagnostics total <= 52,756 bytes, below 65,536. Keep this
+        // phase pairs add at most 4,250:
+        // all new diagnostics total <= 52,892 bytes, below 65,536. Keep this
         // bound in sync with both files' formats and fixed phase labels.
         let report = sequence.filter(|sequence| *sequence <= 64 || sequence.is_power_of_two());
         let subcommand = git_subcommand(command);
@@ -264,12 +264,25 @@ fn large_literal_pathspec_mutations_roundtrip_without_argv_limits() {
             }
             drop(current);
 
-            // 40k names exceed Linux ARG_MAX even before argv pointer overhead.
-            let current = phase("40k generation");
-            let mut selection = Vec::with_capacity(40_000);
-            for index in 0..40_000 {
+            // Long repository-relative paths exceed the usual Linux argv
+            // budget without creating 40,000 files for each round trip.
+            let current = phase("large selection generation");
+            const DIRECTORY: &str = concat!(
+                "generated/workspace_source_inventory_exports/",
+                "linked_project_validation_snapshots/",
+                "repository_component_dependency_checks/",
+                "cross_platform_review_worktree_matrices/",
+                "managed_checkout_configuration_results",
+            );
+            const FILES: usize = 9_000;
+            let generated = root.join(DIRECTORY);
+            fs::create_dir_all(&generated).unwrap();
+            let neighbor = generated.join("unselected.txt");
+            fs::write(&neighbor, "unselected").unwrap();
+            let mut selection = Vec::with_capacity(FILES);
+            for index in 0..FILES {
                 let name = format!(
-                    "generated_component_file_with_an_extraordinarily_long_name_{index:05}.txt"
+                    "{DIRECTORY}/generated_component_file_with_an_extraordinarily_long_name_{index:05}.txt"
                 );
                 fs::write(root.join(&name), "generated").unwrap();
                 selection.push(PathSelection {
@@ -278,7 +291,7 @@ fn large_literal_pathspec_mutations_roundtrip_without_argv_limits() {
                 });
             }
             drop(current);
-            let current = phase("40k pathspec size verify");
+            let current = phase("large pathspec size verify");
             assert!(
                 selection_pathspecs(&selection)
                     .iter()
@@ -287,7 +300,7 @@ fn large_literal_pathspec_mutations_roundtrip_without_argv_limits() {
                     > 2_097_152
             );
             drop(current);
-            let current = phase("40k initial stage");
+            let current = phase("large selection initial stage");
             assert!(matches!(
                 Index::new(&service)
                     .stage(
@@ -301,7 +314,7 @@ fn large_literal_pathspec_mutations_roundtrip_without_argv_limits() {
                 MutationOutcome::Applied { .. }
             ));
             drop(current);
-            let current = phase("40k initial unstage");
+            let current = phase("large selection initial unstage");
             assert!(matches!(
                 Index::new(&service)
                     .unstage(
@@ -315,7 +328,7 @@ fn large_literal_pathspec_mutations_roundtrip_without_argv_limits() {
                 MutationOutcome::Applied { .. }
             ));
             drop(current);
-            let current = phase("40k untracked discard");
+            let current = phase("large untracked discard");
             assert!(matches!(
                 Index::new(&service)
                     .discard(
@@ -331,21 +344,21 @@ fn large_literal_pathspec_mutations_roundtrip_without_argv_limits() {
                 MutationOutcome::Applied { .. }
             ));
             drop(current);
-            let current = phase("40k untracked verify");
-            assert!(
-                !root
-                    .join("generated_component_file_with_an_extraordinarily_long_name_00000.txt")
-                    .exists()
-            );
+            let current = phase("large untracked verify");
+            let remaining: Vec<_> = fs::read_dir(&generated)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            assert_eq!(remaining, [neighbor.clone()]);
             drop(current);
             // Exercise the >ARG_MAX tracked restore path as well as unlinking
             // untracked files: all three Git mutation operations use stdin.
-            let current = phase("40k baseline generation");
+            let current = phase("large baseline generation");
             for entry in &selection {
                 fs::write(root.join(entry.path.as_os_str()), "generated").unwrap();
             }
             drop(current);
-            let current = phase("40k baseline stage");
+            let current = phase("large baseline stage");
             assert!(matches!(
                 Index::new(&service)
                     .stage(
@@ -359,15 +372,15 @@ fn large_literal_pathspec_mutations_roundtrip_without_argv_limits() {
                 MutationOutcome::Applied { .. }
             ));
             drop(current);
-            let current = phase("40k baseline commit");
+            let current = phase("large baseline commit");
             git(root, &["commit", "--quiet", "-m", "generated baseline"]);
             drop(current);
-            let current = phase("40k modification");
+            let current = phase("large selection modification");
             for entry in &selection {
                 fs::write(root.join(entry.path.as_os_str()), "modified").unwrap();
             }
             drop(current);
-            let current = phase("40k modified stage");
+            let current = phase("large modified stage");
             assert!(matches!(
                 Index::new(&service)
                     .stage(
@@ -381,7 +394,7 @@ fn large_literal_pathspec_mutations_roundtrip_without_argv_limits() {
                 MutationOutcome::Applied { .. }
             ));
             drop(current);
-            let current = phase("40k tracked unstage");
+            let current = phase("large tracked unstage");
             assert!(matches!(
                 Index::new(&service)
                     .unstage(
@@ -395,7 +408,7 @@ fn large_literal_pathspec_mutations_roundtrip_without_argv_limits() {
                 MutationOutcome::Applied { .. }
             ));
             drop(current);
-            let current = phase("40k tracked discard");
+            let current = phase("large tracked discard");
             assert!(matches!(
                 Index::new(&service)
                     .discard(
@@ -411,13 +424,14 @@ fn large_literal_pathspec_mutations_roundtrip_without_argv_limits() {
                 MutationOutcome::Applied { .. }
             ));
             drop(current);
-            let current = phase("40k tracked verify");
+            let current = phase("large tracked verify");
             for entry in &selection {
                 assert_eq!(
                     fs::read(root.join(entry.path.as_os_str())).unwrap(),
                     b"generated"
                 );
             }
+            assert_eq!(fs::read(neighbor).unwrap(), b"unselected");
             drop(current);
         },
     );
