@@ -168,25 +168,32 @@ fn candidate(
     }
     // A skill's prose arguments can title the work. When its argument is
     // a pull request, the command and PR together say what was requested.
+    let unlinked = unlinked.map(|text| strip_task_preamble(text.trim_start_matches(['>', ' '])));
     let mut command = None;
     let line = if let Some(invocation) = line.strip_prefix('/') {
         let (name, arguments) = invocation.split_once(char::is_whitespace)?;
-        if !name.is_empty()
-            && name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:".contains(&byte))
-        {
-            command = Some(name);
+        let from_source = unlinked.is_none_or(|source| {
+            source
+                .strip_prefix('/')
+                .and_then(|invocation| invocation.split_whitespace().next())
+                == Some(name)
+        });
+        if from_source {
+            if !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:".contains(&byte))
+            {
+                command = Some(name);
+            }
+            arguments.trim()
+        } else {
+            line
         }
-        arguments.trim()
     } else {
         line
     };
-    if command.is_none()
-        && unlinked.is_some_and(|text| {
-            !has_task_words(strip_task_preamble(text.trim_start_matches(['>', ' '])))
-        })
-    {
+    if command.is_none() && unlinked.is_some_and(|text| !has_task_words(text)) {
         return None;
     }
     let pull = leading_pull_request(line);
@@ -735,6 +742,26 @@ Review irrelevant expanded context";
             channel_title_from_prompt(&format!("Compare the screenshots\n{bookkeeping}"))
                 .as_deref(),
             Some("Compare the screenshots")
+        );
+    }
+
+    #[test]
+    fn only_a_slash_command_from_the_request_can_title_a_pull_request() {
+        let pull = "https://github.com/o/r/pull/42";
+        for prompt in [
+            format!("[/review](https://example.org/guide) {pull}"),
+            format!("[/review {pull}](https://example.org/guide)"),
+        ] {
+            assert_eq!(channel_title_from_prompt(&prompt), None, "{prompt}");
+        }
+        assert_eq!(
+            channel_title_from_prompt(&format!("/review {pull}")).as_deref(),
+            Some("review #42")
+        );
+        assert_eq!(
+            channel_title_from_prompt(&format!("/review {pull} [logs](https://example.org/logs)"))
+                .as_deref(),
+            Some("review #42 logs")
         );
     }
 
