@@ -3,7 +3,8 @@
 //! conversation content changes; it does not run inference or read history.
 
 use crate::github_identity::PullRequestKey;
-use std::borrow::Cow;
+use pulldown_cmark::{Event, LinkType, Parser, Tag, TagEnd};
+use std::{borrow::Cow, ops::Range};
 
 const INPUT_BYTES: usize = 32 * 1024;
 const INPUT_LINES: usize = 128;
@@ -58,20 +59,39 @@ fn candidates(prompt: &str, mut has_image: bool) -> impl Iterator<Item = (usize,
     let command_title = command.and_then(|(name, arguments, _)| {
         candidate(&format!("{name} {arguments}"), false, has_image, None)
     });
+    let (references, rendered) = if command.is_none() && prompt.contains("]:") {
+        reference_markup(prompt)
+    } else {
+        (Vec::new(), None)
+    };
+    let mut references = references.into_iter().peekable();
+    let mut rendered = rendered.map(|spans| spans.into_iter().peekable());
+    let mut offset = 0;
     let mut fence = None;
     let mut context_depth = 0usize;
     let lines = prompt
-        .lines()
+        .split_inclusive('\n')
         .take(if command.is_some() { 0 } else { INPUT_LINES })
-        .filter_map(move |line| {
-            let text = without_image_placeholders(line);
+        .filter_map(move |source| {
+            let start = offset;
+            offset += source.len();
+            let line = source
+                .strip_suffix('\n')
+                .map_or(source, |line| line.strip_suffix('\r').unwrap_or(line));
+            let referenced = replace_references(line, start, &mut references);
+            let text = without_image_placeholders(&referenced.display);
             let with_image = matches!(text, Cow::Owned(_));
             let text = without_markdown_links(&text);
-            let line = text.display.trim();
-            let quoted = line.starts_with('>');
-            let line = line.trim_start_matches(['>', ' ']);
-            if line.starts_with("```") || line.starts_with("~~~") {
-                let marker = line.as_bytes()[0];
+            let source = if referenced.unlinked.is_some() {
+                line
+            } else {
+                &text.display
+            }
+            .trim();
+            let quoted = source.starts_with('>');
+            let source = source.trim_start_matches(['>', ' ']);
+            if source.starts_with("```") || source.starts_with("~~~") {
+                let marker = source.as_bytes()[0];
                 if fence == Some(marker) {
                     fence = None;
                 } else if fence.is_none() {
@@ -83,30 +103,50 @@ fn candidates(prompt: &str, mut has_image: bool) -> impl Iterator<Item = (usize,
                 return None;
             }
             if matches!(
-                line,
+                source,
                 "<INSTRUCTIONS>" | "<environment_context>" | "<system-reminder>"
             ) {
                 context_depth += 1;
                 return None;
             }
             if matches!(
-                line,
+                source,
                 "</INSTRUCTIONS>" | "</environment_context>" | "</system-reminder>"
             ) {
                 context_depth = context_depth.saturating_sub(1);
                 return None;
             }
-            if context_depth != 0 || line.starts_with("# AGENTS.md") || line.starts_with('<') {
+            if context_depth != 0 || source.starts_with("# AGENTS.md") || source.starts_with('<') {
                 return None;
             }
+            if let Some(rendered) = rendered.as_mut() {
+                while rendered.peek().is_some_and(|span| span.end <= start) {
+                    rendered.next();
+                }
+                if referenced.unlinked.is_none()
+                    && !rendered.peek().is_some_and(|span| span.start < offset)
+                {
+                    return None;
+                }
+            }
+            let unlinked_prose = referenced
+                .unlinked
+                .as_deref()
+                .map(without_image_placeholders);
+            let unlinked_reference = unlinked_prose.as_deref().map(without_markdown_links);
+            let unlinked = unlinked_reference
+                .as_ref()
+                .map_or(text.unlinked.as_deref(), |line| {
+                    Some(line.unlinked.as_deref().unwrap_or(&line.display))
+                });
             if !quoted && with_image {
                 has_image = true;
             }
             candidate(
-                line,
+                text.display.trim().trim_start_matches(['>', ' ']),
                 quoted,
                 has_image || with_image,
-                text.unlinked.as_deref(),
+                unlinked,
             )
         });
     command_title.into_iter().chain(lines)
@@ -364,6 +404,96 @@ struct MarkdownTitleLine<'a> {
     unlinked: Option<String>,
 }
 
+struct ReferenceMarkup {
+    span: Range<usize>,
+    label: String,
+}
+
+/// Use the same reference grammar as the transcript, including definitions
+/// after the request. Only this path needs a document-wide parse.
+fn reference_markup(prompt: &str) -> (Vec<ReferenceMarkup>, Option<Vec<Range<usize>>>) {
+    let parser = Parser::new(prompt);
+    if parser.reference_definitions().iter().next().is_none() {
+        return (Vec::new(), None);
+    }
+    let mut markup = Vec::new();
+    let mut rendered = Vec::new();
+    let mut reference: Option<ReferenceMarkup> = None;
+    for (event, span) in parser.into_offset_iter() {
+        // The parser omits every definition from its output, including
+        // repeated definitions it did not choose as the destination.
+        if matches!(
+            event,
+            Event::Text(_) | Event::Code(_) | Event::Html(_) | Event::InlineHtml(_)
+        ) {
+            rendered.push(span.clone());
+        }
+        if let Some(outer) = &mut reference {
+            match event {
+                Event::End(TagEnd::Link | TagEnd::Image) if span == outer.span => {
+                    markup.extend(reference.take());
+                }
+                Event::Text(text) | Event::Code(text) => outer.label.push_str(&text),
+                Event::SoftBreak | Event::HardBreak => outer.label.push(' '),
+                _ => {}
+            }
+        } else if matches!(
+            event,
+            Event::Start(Tag::Link { link_type, .. } | Tag::Image { link_type, .. })
+                if matches!(link_type, LinkType::Reference | LinkType::Collapsed | LinkType::Shortcut)
+        ) {
+            reference = Some(ReferenceMarkup {
+                span,
+                label: String::new(),
+            });
+        }
+    }
+    (markup, Some(rendered))
+}
+
+fn replace_references<'a>(
+    line: &'a str,
+    start: usize,
+    references: &mut std::iter::Peekable<impl Iterator<Item = ReferenceMarkup>>,
+) -> MarkdownTitleLine<'a> {
+    let end = start + line.len();
+    let mut display = String::new();
+    let mut unlinked = String::new();
+    let mut at = start;
+    while let Some(entry) = references.peek() {
+        if entry.span.end <= at {
+            references.next();
+        } else if entry.span.start >= end {
+            break;
+        } else {
+            if entry.span.start >= at {
+                let unchanged = &line[at - start..entry.span.start - start];
+                display.push_str(unchanged);
+                display.push_str(&entry.label);
+                unlinked.push_str(unchanged);
+            }
+            unlinked.push(' ');
+            at = entry.span.end.min(end);
+            if at == end {
+                break;
+            }
+        }
+    }
+    if at == start {
+        return MarkdownTitleLine {
+            display: Cow::Borrowed(line),
+            unlinked: None,
+        };
+    }
+    let remaining = &line[at - start..];
+    display.push_str(remaining);
+    unlinked.push_str(remaining);
+    MarkdownTitleLine {
+        display: Cow::Owned(display),
+        unlinked: Some(unlinked),
+    }
+}
+
 /// A Markdown link, such as the `[$solve-task](/home/me/.codex/skills/…)`
 /// Codex writes for a skill mention, reads as its text, as does a link in
 /// another link's text. An image reads as its alternative text. Anything
@@ -619,6 +749,33 @@ mod tests {
             )
             .as_deref(),
             Some("#42 compare it with the build log"),
+        );
+    }
+
+    #[test]
+    fn markdown_reference_links_and_their_definitions_are_not_task_words() {
+        let definitions = "\n\n[logs]: https://example.org/build \"Historical run\"\n[logs]: https://example.org/other \"Ignore this repeated definition\"\n[report]: https://example.org/report";
+        for references in [
+            "https://github.com/o/r/pull/42 and [build log][LOGS]",
+            "[nightly\nbuild][logs] and [report][]",
+            "![Build summary][logs] and [report]",
+            "[build log][logs] and [latest run](https://example.org/run)",
+            "[build log][logs] [Image 1]",
+        ] {
+            let prompt = format!("{references}{definitions}");
+            assert_eq!(channel_title_from_prompt(&prompt), None, "{prompt}");
+            assert_eq!(first_title_line(&prompt), None, "{prompt}");
+        }
+
+        let prompt = format!("Compare [the **build log**][logs] with the [report].{definitions}");
+        assert_eq!(
+            channel_title_from_prompt(&prompt).as_deref(),
+            Some("Compare the build log with the report"),
+        );
+        let prompt = format!("Audit [the release queue] before deployment.{definitions}");
+        assert_eq!(
+            channel_title_from_prompt(&prompt).as_deref(),
+            Some("Audit [the release queue] before deployment"),
         );
     }
 

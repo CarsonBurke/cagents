@@ -487,6 +487,11 @@ pub enum Update {
     /// The answer to a side question, for the surfaces showing the
     /// conversation. It changes nothing in the snapshot or the store.
     SideAnswer(super::SideAnswer),
+    #[cfg(test)]
+    #[serde(skip)]
+    LoginVerificationFinished {
+        recovered: bool,
+    },
 }
 
 pub struct ConversationNaming {
@@ -4377,7 +4382,11 @@ impl Actor {
                     .as_mut()
                     .and_then(login_probe::Probe::completed)
             {
+                #[cfg(test)]
+                let recovered = matches!(event, Event::LoginRecovered { .. });
                 self.apply(event);
+                #[cfg(test)]
+                (self.notify)(Update::LoginVerificationFinished { recovered });
             }
             // A command or provider frame from the same poll can start a
             // turn or carry the very record the metadata watch discovered.

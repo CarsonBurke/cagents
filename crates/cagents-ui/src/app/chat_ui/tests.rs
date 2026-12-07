@@ -7138,7 +7138,7 @@ pub(super) fn publish_runtime(
 }
 
 /// A foreground fixture subagent, "Child", showing `items`.
-fn subagent(
+pub(super) fn subagent(
     id: impl Into<String>,
     status: chat::ToolStatus,
     items: Vec<Arc<chat::Item>>,
@@ -12444,6 +12444,20 @@ fn a_device_window_opens_its_file_chooser_and_stages_any_file() {
     Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot)
         .capabilities
         .attachments = true;
+    drop(app.update(Message::ChatUi(Action::DropHover(target, true))));
+    assert!(chat_runtime(&app, card).drop_hover);
+    drop(app.update(Message::ChatUi(Action::Dropped(
+        target,
+        file_drop::Payload::new(
+            "text/uri-list".into(),
+            b"file:///fixture/local.txt\r\n".to_vec(),
+        ),
+    ))));
+    let runtime = chat_runtime(&app, card);
+    assert!(!runtime.drop_hover, "the refused drop ends the hover");
+    assert!(runtime.composer.text().is_empty());
+    assert_eq!(runtime.attachment_inserts.count(), 0);
+
     drop(app.update(Message::ChatUi(Action::Attach(target))));
     let choice = attachment_inserts::Work::from_pending(
         chat_runtime(&app, card)

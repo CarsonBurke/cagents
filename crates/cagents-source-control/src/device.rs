@@ -9,15 +9,23 @@ use super::{
 };
 use cagents::device_service::{MAX_DEVICE_IMAGE_BYTES, Reply, mutation_lock};
 use cagents::fs_safety;
+use cagents::process::{CommandSpec, ProcessFailure, ProcessOutput, SystemProcessExecutor};
 use cagents::repository::{
     MentionFilesRead, MentionFilesUnavailable, editor_file::SaveExpectation,
 };
-use std::path::PathBuf;
+use std::{os::fd::BorrowedFd, path::PathBuf};
 
 pub fn execute(request: String) -> Result<Reply, String> {
+    execute_for_peer(request, None)
+}
+
+pub fn execute_for_peer(
+    request: String,
+    output_peer: Option<BorrowedFd<'_>>,
+) -> Result<Reply, String> {
     serde_json::from_str(&request)
         .map_err(|error| format!("{UNREADABLE_REQUEST}: {error}"))
-        .and_then(|request| repository(request, MAX_DEVICE_IMAGE_BYTES))
+        .and_then(|request| repository(request, MAX_DEVICE_IMAGE_BYTES, output_peer))
         .map(Reply::Repository)
 }
 
@@ -46,7 +54,11 @@ fn select_repository_worktree(request: &mut RepositoryRequest) -> Result<PathBuf
 }
 
 /// Answers a device window's source-control request, as JSON text.
-fn repository(mut request: RepositoryRequest, reply_limit: usize) -> Result<String, String> {
+fn repository(
+    mut request: RepositoryRequest,
+    reply_limit: usize,
+    output_peer: Option<BorrowedFd<'_>>,
+) -> Result<String, String> {
     if matches!(&request, RepositoryRequest::WriteFile(write)
         if !matches!(write.expected, SaveExpectation::Observed { .. }))
     {
@@ -110,7 +122,10 @@ fn repository(mut request: RepositoryRequest, reply_limit: usize) -> Result<Stri
             .map_err(|error| error.to_string())?;
     }
     let cancellation = CancellationToken::new();
-    let reply = if let Some(executor) = DeadlineExecutor::for_request(&request) {
+    let reply = if let Some(peer) = output_peer.filter(|_| mention) {
+        let service = RepositoryService::new("git", std::sync::Arc::new(MentionExecutor(peer)));
+        run(request, &service, selected.as_ref(), &cancellation)
+    } else if let Some(executor) = DeadlineExecutor::for_request(&request) {
         let service = RepositoryService::new("git", std::sync::Arc::new(executor));
         run(request, &service, selected.as_ref(), &cancellation)
     } else {
@@ -131,6 +146,19 @@ fn repository(mut request: RepositoryRequest, reply_limit: usize) -> Result<Stri
         return Err(too_large.into());
     }
     Ok(encoded)
+}
+
+/// Once its reply is unreachable, a mention listing has no other effects to finish.
+struct MentionExecutor<'a>(BorrowedFd<'a>);
+
+impl cagents::process::ProcessExecutor for MentionExecutor<'_> {
+    fn execute(
+        &self,
+        command: &CommandSpec,
+        cancellation: &CancellationToken,
+    ) -> Result<ProcessOutput, ProcessFailure> {
+        SystemProcessExecutor.execute_with_output_peer(command, cancellation, Some(self.0))
+    }
 }
 
 /// Bounds a request that waits on the network: a push, which holds the

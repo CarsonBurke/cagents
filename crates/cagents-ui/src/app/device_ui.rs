@@ -474,8 +474,9 @@ pub(super) struct State {
     choosing: bool,
     /// A chosen project's key and folder, entered once its checkouts load.
     entering: Option<ProjectEntry>,
+    pending_project_pick: Option<PendingProjectPick>,
     held_project_discovery: Option<HeldProjectDiscovery>,
-    project_discovery_closes: super::project_ui::ProjectCloseObservations,
+    project_discovery: Option<ProjectDiscovery>,
     /// Repositories whose initial device read has been scheduled.
     pub(super) repositories_read: HashSet<PathBuf>,
     /// Projects whose last read lost the connection to the device. Unlike a
@@ -635,10 +636,21 @@ struct ProjectEntry {
     held_registry: Option<uuid::Uuid>,
 }
 
+struct ProjectDiscovery {
+    registry: Option<uuid::Uuid>,
+    closes: super::project_ui::ProjectCloseObservations,
+}
+
 struct HeldProjectDiscovery {
     registry: uuid::Uuid,
     generation: u64,
     reply: Reply,
+}
+
+struct PendingProjectPick {
+    request: Arc<workspace_model_sync::DeviceProjectPick>,
+    path: PathBuf,
+    kind: ProjectKind,
 }
 
 #[derive(Default)]
@@ -800,7 +812,8 @@ impl Default for State {
             choosing: false,
             entering: None,
             held_project_discovery: None,
-            project_discovery_closes: Default::default(),
+            pending_project_pick: None,
+            project_discovery: None,
             repositories_read: HashSet::new(),
             disconnected: HashSet::new(),
             probe: LostProbe::default(),
@@ -2262,13 +2275,16 @@ impl Cagents {
                     image.task.abort();
                 }
                 if abandon {
+                    if let Some(pick) = self.device_ui.pending_project_pick.take() {
+                        pick.request.cancelled.cancel();
+                    }
                     // A late answer to an abandoned read changes nothing.
                     self.device_ui.generation = self.device_ui.generation.wrapping_add(1);
                     self.device_ui.pending = None;
                     self.device_ui.directory_read = None;
                     self.device_ui.busy = false;
                     self.device_ui.held_project_discovery = None;
-                    self.device_ui.project_discovery_closes.clear();
+                    self.device_ui.project_discovery = None;
                     // Nor does the file a link was opening.
                     self.device_ui.linked_file = None;
                     self.device_ui.linked_fragment = None;
@@ -2524,10 +2540,22 @@ impl Cagents {
                     },
                     _ => unreachable!(),
                 };
-                if generation != self.device_ui.generation || self.device_ui.image.is_some() {
+                if generation != self.device_ui.generation
+                    || self.device_ui.image.is_some()
+                    || self.device_ui.pending_project_pick.is_some()
+                {
                     return Task::none();
                 }
+                let stale_discovery = self
+                    .device_ui
+                    .project_discovery
+                    .as_ref()
+                    .and_then(|discovery| discovery.registry)
+                    .is_some_and(|registry| registry != self.workspace_model.identity);
                 let result = match result {
+                    Ok(Reply::Project { .. }) if stale_discovery => {
+                        Err("The workspace changed. Open the project again.".into())
+                    }
                     Ok(reply @ Reply::Project { .. }) if self.workspace_write_held() => {
                         self.device_ui.held_project_discovery = Some(HeldProjectDiscovery {
                             registry: self.workspace_model.identity,
@@ -2542,7 +2570,12 @@ impl Cagents {
                 };
                 self.device_ui.busy = false;
                 let pending = self.device_ui.pending.take();
-                let closes = std::mem::take(&mut self.device_ui.project_discovery_closes);
+                let closes = self
+                    .device_ui
+                    .project_discovery
+                    .take()
+                    .map(|discovery| discovery.closes)
+                    .unwrap_or_default();
                 let mut read = self.device_ui.directory_read.take().unwrap_or_default();
                 let queued_browse = read.queued_browse.take();
                 if !matches!(result, Ok(Reply::Project { .. }))
@@ -2716,80 +2749,32 @@ impl Cagents {
                     }
                     Ok(Reply::Project { path, key, kind }) => {
                         let name = project_name(&key, &path, kind);
+                        let request = Arc::new(workspace_model_sync::DeviceProjectPick {
+                            registry: self.workspace_model.identity,
+                            cancelled: CancellationToken::new(),
+                            repository: key.clone(),
+                        });
+                        read.queued_browse = queued_browse;
                         if !self.publish_picked_project(
                             key.clone(),
                             name,
                             kind,
                             closes.get(&key).copied().flatten(),
+                            Some(Arc::clone(&request)),
                         ) {
-                            let browse = queued_browse.map_or_else(Task::none, |path| {
-                                self.device_ui.linked_file = None;
-                                self.device_ui.linked_fragment = None;
-                                self.start_device_operation(Operation::List { path }, read)
-                            });
-                            self.device_ui.notice =
-                                Some("Could not open the project. Try opening it again.".into());
-                            return browse;
+                            return self.device_project_pick_refused(
+                                read,
+                                "Could not open the project. Try opening it again.".into(),
+                            );
                         }
-                        let chose = std::mem::take(&mut self.device_ui.choosing);
-                        if !read.path_edited && queued_browse.is_none() {
-                            self.device_ui.path = path.display().to_string();
-                        }
-                        self.device_ui.directory = path.clone();
-                        if !read.pathspec_edited {
-                            self.device_ui.pathspec.clear();
-                            self.device_ui.pathspec_auto = true;
-                        }
-                        if !chose {
-                            // A chosen project's checkout becomes active as it is entered.
-                            self.active_workspace = Some(path.clone());
-                        }
-                        self.device_ui.unconfirmed_save = None;
-                        self.device_ui.file = None;
-                        self.device_ui.entries.clear();
-                        self.device_ui.output.clear();
-                        self.device_ui.worktree_output.clear();
-                        self.device_ui.panel = Panel::Files;
-                        let reload = self
-                            .sidebar_model
-                            .projects
-                            .iter_mut()
-                            .find(|project| {
-                                project.repository == key
-                                    && kind == ProjectKind::Git
-                                    && (project.device_primary.is_none()
-                                        || !project.worktrees.iter().any(|row| row.path == path))
-                            })
-                            .map(|project| {
-                                project.reloading = true;
-                                project.id
-                            });
-                        self.device_ui.entering = Some(ProjectEntry {
-                            repository: key.clone(),
+                        self.device_ui.busy = true;
+                        self.device_ui.pending = pending;
+                        self.device_ui.directory_read = (!self.device_ui.choosing).then_some(read);
+                        self.device_ui.pending_project_pick = Some(PendingProjectPick {
+                            request,
                             path,
-                            kind: if chose {
-                                ProjectEntryKind::Choose
-                            } else {
-                                ProjectEntryKind::Browse
-                            },
-                            held_registry: None,
+                            kind,
                         });
-                        let loaded = if let Some(project) = reload {
-                            self.repository_load_task(key, Some(project), false)
-                        } else {
-                            self.enter_chosen_device_project()
-                        };
-                        if chose {
-                            self.device_ui.open = false;
-                            self.device_ui.notice = None;
-                            return loaded;
-                        }
-                        let path =
-                            queued_browse.unwrap_or_else(|| self.device_ui.directory.clone());
-                        return Task::batch([
-                            loaded,
-                            self.start_device_operation(Operation::List { path }, read),
-                        ]);
                     }
                     Ok(_) => self.device_ui.notice = Some("Unexpected device response".into()),
                 }
@@ -2825,6 +2810,139 @@ impl Cagents {
             return Task::none();
         }
         self.start_device_operation(operation, DirectoryRead::default())
+    }
+
+    pub(super) fn check_device_project_pick_registry(&mut self) -> Task<Message> {
+        let Some(pick) = self.device_ui.pending_project_pick.as_ref() else {
+            return Task::none();
+        };
+        let current = self.workspace_model.identity;
+        if pick.request.registry == crate::workspace_model::NO_REGISTRY
+            || pick.request.registry == current
+        {
+            return Task::none();
+        }
+        self.fail_device_project_pick("The workspace changed. Open the project again.".into())
+    }
+
+    pub(super) fn fail_device_project_pick(&mut self, error: String) -> Task<Message> {
+        let Some(pick) = self.device_ui.pending_project_pick.as_ref() else {
+            return Task::none();
+        };
+        let request = Arc::clone(&pick.request);
+        self.finish_device_project_pick(&request, self.workspace_model.identity, Err(error))
+    }
+
+    pub(super) fn finish_device_project_pick(
+        &mut self,
+        request: &Arc<workspace_model_sync::DeviceProjectPick>,
+        registry: uuid::Uuid,
+        result: Result<(), String>,
+    ) -> Task<Message> {
+        let Some(PendingProjectPick {
+            request: pick,
+            path,
+            kind,
+        }) = self
+            .device_ui
+            .pending_project_pick
+            .take_if(|pick| Arc::ptr_eq(&pick.request, request))
+        else {
+            return Task::none();
+        };
+        pick.cancelled.cancel();
+        self.device_ui.busy = false;
+        self.device_ui.pending = None;
+        let mut read = self.device_ui.directory_read.take().unwrap_or_default();
+        let key = &pick.repository;
+        let result = if registry != self.workspace_model.identity {
+            Err("The workspace changed. Open the project again.".into())
+        } else {
+            result.and_then(|()| {
+                self.workspace_model
+                    .project(key)
+                    .map(|_| ())
+                    .ok_or_else(|| "The project closed while it was opening. Open it again.".into())
+            })
+        };
+        if let Err(error) = result {
+            return self.device_project_pick_refused(read, error);
+        }
+        let queued_browse = read.queued_browse.take();
+        let chose = std::mem::take(&mut self.device_ui.choosing);
+        if !read.path_edited && queued_browse.is_none() {
+            self.device_ui.path = path.display().to_string();
+        }
+        self.device_ui.directory = path.clone();
+        if !read.pathspec_edited {
+            self.device_ui.pathspec.clear();
+            self.device_ui.pathspec_auto = true;
+        }
+        if !chose {
+            // A chosen project's checkout becomes active as it is entered.
+            self.active_workspace = Some(path.clone());
+        }
+        self.device_ui.unconfirmed_save = None;
+        self.device_ui.file = None;
+        self.device_ui.file_revision = None;
+        self.device_ui.entries.clear();
+        self.device_ui.output.clear();
+        self.device_ui.worktree_output.clear();
+        self.device_ui.panel = Panel::Files;
+        let reload = self
+            .sidebar_model
+            .projects
+            .iter_mut()
+            .find(|project| {
+                project.repository == *key
+                    && kind == ProjectKind::Git
+                    && !project.reloading
+                    && (project.device_primary.is_none()
+                        || !project.worktrees.iter().any(|row| row.path == path))
+            })
+            .map(|project| {
+                project.reloading = true;
+                project.id
+            });
+        self.device_ui.entering = Some(ProjectEntry {
+            repository: key.clone(),
+            path,
+            kind: if chose {
+                ProjectEntryKind::Choose
+            } else {
+                ProjectEntryKind::Browse
+            },
+            held_registry: None,
+        });
+        let loaded = if let Some(project) = reload {
+            self.repository_load_task(key.clone(), Some(project), false)
+        } else {
+            self.enter_chosen_device_project()
+        };
+        if chose {
+            self.device_ui.open = false;
+            self.device_ui.notice = None;
+            return loaded;
+        }
+        let path = queued_browse.unwrap_or_else(|| self.device_ui.directory.clone());
+        Task::batch([
+            loaded,
+            self.start_device_operation(Operation::List { path }, read),
+        ])
+    }
+
+    fn device_project_pick_refused(
+        &mut self,
+        mut read: DirectoryRead,
+        error: String,
+    ) -> Task<Message> {
+        let browse = read.queued_browse.take().map_or_else(Task::none, |path| {
+            self.device_ui.linked_file = None;
+            self.device_ui.linked_fragment = None;
+            self.start_device_operation(Operation::List { path }, read)
+        });
+        self.device_ui.notice = Some(error);
+        browse
     }
 
     fn start_device_operation(
@@ -2864,7 +2982,11 @@ impl Cagents {
             };
         }
         if matches!(operation, Operation::Discover { .. }) {
-            self.device_ui.project_discovery_closes = self.project_close_observations();
+            let registry = self.workspace_model.identity;
+            self.device_ui.project_discovery = Some(ProjectDiscovery {
+                registry: (registry != crate::workspace_model::NO_REGISTRY).then_some(registry),
+                closes: self.project_close_observations(),
+            });
         }
         self.device_ui.busy = true;
         self.device_ui.pending = Some(operation.clone());
@@ -4381,11 +4503,13 @@ fn diagnose_with(
 
 /// Runs this computer's CLI with `--json`: whether it succeeded, and the
 /// JSON result it printed.
-fn cli_json(arguments: &[&str]) -> std::io::Result<(bool, String)> {
+pub(super) fn cli_json(arguments: &[&str]) -> std::io::Result<(bool, String)> {
     let executable = crate::companion::Product::Cli.beside_current()?;
     let output = crate::descriptor_limit::companion(executable)
         .arg("--json")
         .args(arguments)
+        .env_remove(crate::instance::UI_LAUNCH_HANDSHAKE_ENV)
+        .env_remove(crate::instance::UI_LAUNCH_RECOVERY_PROGRESS_ENV)
         .stdin(std::process::Stdio::null())
         .output()?;
     let success = output.status.success();
@@ -4420,6 +4544,55 @@ fn sentence(reason: &str) -> String {
 mod tests {
     use super::*;
     use crate::agent::Provider;
+    use crate::workspace_model::{
+        ModelProject,
+        delta::{EditEffects, EditReceipt},
+    };
+    use workspace_model_sync::{ModelRequest, ModelUpdate, test_server};
+
+    fn publish_device_project_result(
+        app: &mut Cagents,
+        request: ModelRequest,
+        effects: EditEffects,
+    ) {
+        let receipt = EditReceipt {
+            identity: app.workspace_model.identity,
+            sequence: app.workspace_model.sequence + 1,
+            effects,
+        };
+        let updates = test_server::publish_updates(request, receipt, Vec::new());
+        assert!(matches!(
+            updates.as_slice(),
+            [
+                ModelUpdate::Committed { .. } | ModelUpdate::ReopenCommitted { .. },
+                ModelUpdate::DeviceProjectPicked { .. }
+            ]
+        ));
+        for update in updates {
+            drop(app.update(Message::WorkspaceModelObserved(update)));
+        }
+    }
+
+    fn accept_device_project_pick(app: &mut Cagents, request: ModelRequest) {
+        let pick = request
+            .device_project_pick
+            .as_ref()
+            .expect("selected project");
+        let row = ModelProject {
+            repository: pick.repository.clone(),
+            name: "Test project".into(),
+            kind: ProjectKind::Git,
+            ordinal: 1,
+        };
+        publish_device_project_result(
+            app,
+            request,
+            EditEffects {
+                projects: vec![row],
+                ..Default::default()
+            },
+        );
+    }
 
     #[test]
     fn an_unsaved_automation_blocks_switching_but_can_open_another_window() {
@@ -5477,6 +5650,7 @@ mod tests {
     fn opening_a_project_replaces_the_previous_directory_listing_even_on_failure() {
         for succeeds in [true, false] {
             let mut app = loaded_file();
+            app.workspace_model.identity = uuid::Uuid::new_v4();
             let (publisher, requests) = super::super::workspace_model_sync::test_model_channel();
             app.workspace_model_tx = publisher;
             drop(app.update_device(Action::DiscardChanges));
@@ -5499,11 +5673,12 @@ mod tests {
             }));
             let request = requests.try_recv_request().unwrap();
             assert!(matches!(
-                request.edit,
+                &request.edit,
                 crate::workspace_model::ModelEdit::OpenProject { repository, .. }
                     if repository == Path::new("/remote/other/.git")
             ));
             assert!(request.reopen.is_none());
+            accept_device_project_pick(&mut app, request);
             assert_eq!(app.device_ui.directory, Path::new("/remote/other"));
             assert_eq!(app.device_ui.path, "/remote/draft");
             assert!(app.device_ui.file.is_none());
@@ -5549,6 +5724,7 @@ mod tests {
     fn browsing_while_opening_a_project_runs_after_discovery() {
         for outcome in ["opened", "not a project", "closed while discovering"] {
             let mut app = super::super::tests::context_inspector_test_app(false);
+            app.workspace_model.identity = uuid::Uuid::new_v4();
             let (publisher, requests) = super::super::workspace_model_sync::test_model_channel();
             app.workspace_model_tx = publisher;
             app.device_ui.open = true;
@@ -5578,11 +5754,12 @@ mod tests {
             if outcome == "opened" {
                 let request = requests.try_recv_request().unwrap();
                 assert!(matches!(
-                    request.edit,
+                    &request.edit,
                     crate::workspace_model::ModelEdit::OpenProject { repository, .. }
                         if repository == Path::new("/remote/project/.git")
                 ));
                 assert!(request.reopen.is_none());
+                accept_device_project_pick(&mut app, request);
                 assert_eq!(
                     app.active_workspace.as_deref(),
                     Some(Path::new("/remote/project"))
@@ -5611,6 +5788,144 @@ mod tests {
             }));
             assert_eq!(app.device_ui.directory, Path::new("/remote/queued"));
             assert!(!app.device_ui.busy);
+        }
+    }
+
+    #[test]
+    fn a_peer_close_answers_only_the_device_project_selection_it_overtook() {
+        for choosing in [false, true] {
+            let mut app = super::super::tests::context_inspector_test_app(false);
+            let (publisher, requests) = workspace_model_sync::test_model_channel();
+            app.workspace_model_tx = publisher;
+            let registry = uuid::Uuid::new_v4();
+            app.workspace_model.identity = registry;
+            app.device_ui.open = true;
+            app.device_ui.choosing = choosing;
+            app.device_ui.directory = "/remote/home".into();
+            app.device_ui.entries.push(crate::device_service::Entry {
+                name: "old listing".into(),
+                directory: false,
+                symlink: false,
+            });
+            let open = |app: &mut Cagents, path: &str| {
+                drop(app.update_device(Action::Path(path.into())));
+                drop(app.update_device(Action::OpenProject));
+                drop(app.update_device(Action::Loaded {
+                    generation: app.device_ui.generation,
+                    result: Ok(Reply::Project {
+                        path: path.into(),
+                        key: Path::new(path).join(".git"),
+                        kind: ProjectKind::Git,
+                    }),
+                }));
+                requests.try_recv_request().unwrap()
+            };
+            let original = open(&mut app, "/remote/project");
+            let pick = original.device_project_pick.as_ref().unwrap().clone();
+            assert!(app.device_ui.open && app.device_ui.busy);
+            assert!(app.device_ui.entering.is_none());
+            if !choosing {
+                drop(app.update_device(Action::Path("/remote/independent".into())));
+                drop(app.update_device(Action::Browse));
+            }
+
+            // The daemon sends a committed receipt, with an absent row for
+            // the open overtaken by the peer. No observer notification has arrived.
+            publish_device_project_result(
+                &mut app,
+                original,
+                EditEffects {
+                    removed_projects: vec![pick.repository.clone()],
+                    ..Default::default()
+                },
+            );
+            assert!(app.device_ui.open);
+            assert_eq!(app.device_ui.choosing, choosing);
+            assert!(app.device_ui.entering.is_none());
+            assert_eq!(app.device_ui.directory, Path::new("/remote/home"));
+            assert_eq!(app.device_ui.entries[0].name, "old listing");
+            assert_eq!(
+                app.device_ui.notice.as_deref(),
+                Some("The project closed while it was opening. Open it again.")
+            );
+            if !choosing {
+                assert!(
+                    matches!(app.device_ui.pending, Some(Operation::List { ref path }) if path == Path::new("/remote/independent"))
+                );
+                drop(app.update_device(Action::Loaded {
+                    generation: app.device_ui.generation,
+                    result: Ok(Reply::Directory {
+                        path: "/remote/independent".into(),
+                        entries: vec![],
+                    }),
+                }));
+                assert_eq!(app.device_ui.directory, Path::new("/remote/independent"));
+            }
+
+            let replacement = open(&mut app, "/remote/project");
+            assert!(!Arc::ptr_eq(
+                replacement.device_project_pick.as_ref().unwrap(),
+                &pick
+            ));
+            drop(app.update(Message::WorkspaceModelObserved(
+                ModelUpdate::DeviceProjectPicked {
+                    pick,
+                    registry,
+                    result: Err("Late receipt for the first selection".into()),
+                },
+            )));
+            assert!(app.device_ui.open && app.device_ui.busy);
+            assert!(app.device_ui.notice.is_none());
+            accept_device_project_pick(&mut app, replacement);
+            assert_eq!(app.device_ui.directory, Path::new("/remote/project"));
+            assert_eq!(app.device_ui.open, !choosing);
+        }
+    }
+
+    #[test]
+    fn a_device_discovery_cannot_open_its_result_in_a_replacement_registry() {
+        for choosing in [false, true] {
+            let mut app = super::super::tests::context_inspector_test_app(false);
+            let (publisher, requests) = workspace_model_sync::test_model_channel();
+            app.workspace_model_tx = publisher;
+            app.workspace_model.identity = uuid::Uuid::new_v4();
+            app.device_ui.open = true;
+            app.device_ui.choosing = choosing;
+            app.device_ui.directory = "/remote/home".into();
+            drop(app.update_device(Action::Path("/remote/project".into())));
+            drop(app.update_device(Action::OpenProject));
+            let generation = app.device_ui.generation;
+
+            if !choosing {
+                drop(app.update_device(Action::Path("/remote/queued".into())));
+                drop(app.update_device(Action::Browse));
+            }
+            app.workspace_model.identity = uuid::Uuid::new_v4();
+            drop(app.update_device(Action::Loaded {
+                generation,
+                result: Ok(Reply::Project {
+                    path: "/remote/project".into(),
+                    key: "/remote/project/.git".into(),
+                    kind: ProjectKind::Git,
+                }),
+            }));
+            assert!(requests.try_recv_request().is_err());
+            assert!(app.device_ui.open);
+            assert!(app.device_ui.entering.is_none());
+            assert_eq!(app.device_ui.choosing, choosing);
+            assert_eq!(
+                app.device_ui.notice.as_deref(),
+                Some("The workspace changed. Open the project again.")
+            );
+            if choosing {
+                assert_eq!(app.device_ui.path, "/remote/project");
+                assert!(!app.device_ui.busy);
+            } else {
+                assert!(matches!(
+                    app.device_ui.pending,
+                    Some(Operation::List { ref path }) if path == Path::new("/remote/queued")
+                ));
+            }
         }
     }
 
@@ -8103,13 +8418,17 @@ mod tests {
 
             app.set_workspace_reopening(None);
             drop(app.resume_device_workspace_open());
-            assert!(!app.device_ui.open && !app.device_ui.choosing);
-            if !cancel {
+            if cancel {
+                assert!(!app.device_ui.open && !app.device_ui.choosing);
+            } else {
                 let request = queued.try_recv_request().unwrap();
                 assert!(
-                    matches!(request.edit, crate::workspace_model::ModelEdit::OpenProject { repository, .. } if repository == key)
+                    matches!(&request.edit, crate::workspace_model::ModelEdit::OpenProject { repository, .. } if *repository == key)
                 );
                 assert!(request.reopen.is_none());
+                assert!(app.device_ui.open && app.device_ui.choosing && app.device_ui.busy);
+                accept_device_project_pick(&mut app, request);
+                assert!(!app.device_ui.open && !app.device_ui.choosing);
             }
             drop(app.resume_device_workspace_open());
             assert!(queued.try_recv().is_err());
@@ -8449,8 +8768,10 @@ mod tests {
         .unwrap();
         crate::device::select(Some("chooser-test")).unwrap();
         let mut app = super::super::tests::context_inspector_test_app(false);
+        app.workspace_model.identity = uuid::Uuid::new_v4();
         let (publisher, requests) = super::super::workspace_model_sync::test_model_channel();
         app.workspace_model_tx = publisher;
+        drop(app.project_workspace(false));
         // Open repository is a project chooser on the device.
         drop(app.update(Message::OpenRepository));
         assert!(app.device_ui.open);
@@ -8520,11 +8841,13 @@ mod tests {
         }));
         let request = requests.try_recv_request().unwrap();
         assert!(matches!(
-            request.edit,
+            &request.edit,
             crate::workspace_model::ModelEdit::OpenProject { repository, .. }
                 if repository == Path::new("/srv/device-only/demo/.git")
         ));
         assert!(request.reopen.is_none());
+        assert!(app.device_ui.open && app.device_ui.choosing && app.device_ui.busy);
+        accept_device_project_pick(&mut app, request);
         assert!(!app.device_ui.open);
         assert!(!app.device_ui.choosing);
         assert!(!app.device_ui.busy);

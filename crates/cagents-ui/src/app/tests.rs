@@ -32,6 +32,7 @@ fn workspace_failure_notices_explain_when_to_retry_transport_errors() {
                 registry: app.workspace_model.identity,
                 through: 0,
             }),
+            None,
         ));
         let reopen = requests.try_recv_request().unwrap().reopen.unwrap();
         for (update, heading) in [
@@ -3974,6 +3975,12 @@ fn editor_input_projects_only_when_it_changes_what_the_projection_reads() {
             user_initiated: true,
         }),
         Message::Repository(RepositoryAction::PreviewViewport { card, offset: 40.0 }),
+        Message::Repository(RepositoryAction::DiskComparisonViewport {
+            card,
+            offset: 40.0,
+            height: 400.0,
+            horizontal: 0.0,
+        }),
         Message::Repository(RepositoryAction::Language {
             card,
             action: repository_widget::EditorLspAction::Hover(None),

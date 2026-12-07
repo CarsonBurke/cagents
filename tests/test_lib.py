@@ -538,6 +538,12 @@ class TestLib(unittest.TestCase):
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertEqual(self.events(), [])
 
+    def test_positional_module_prefix_is_rejected_before_build_admission(self):
+        result = self.invoke("ui", "--prefix", "module::", "other::")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(self.events(), [])
+        self.assertIn("'other::' is a module prefix. Use --prefix MODULE::", result.stderr)
+
     def test_prefixes_deduplicate_ordinary_tests_and_report_ignored(self):
         self.configure(benchmark=True)
         result = self.invoke("ui", "module::one", "--prefix", "module::", "--prefix", "module::")

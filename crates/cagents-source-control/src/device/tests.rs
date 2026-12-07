@@ -30,6 +30,7 @@ fn a_missing_device_checkout_names_its_path() {
             ignored: false,
         },
         MAX_DEVICE_IMAGE_BYTES,
+        None,
     )
     .unwrap_err();
     assert!(error.contains("The device checkout could not be found"));
@@ -63,12 +64,12 @@ fn device_mentions_report_missing_checkouts_and_oversized_encoded_listings() {
     git_output(&checkout, &["init", "-q", "--template="]);
     let filename = format!("{}.txt", "\n".repeat(64));
     std::fs::write(checkout.join(&filename), "").unwrap();
-    let encoded = repository(request.clone(), MAX_DEVICE_IMAGE_BYTES).unwrap();
+    let encoded = repository(request.clone(), MAX_DEVICE_IMAGE_BYTES, None).unwrap();
     let MentionFilesRead::Listed { paths, digest } = decode(&encoded) else {
         panic!("expected an initial listing");
     };
     assert_eq!(paths, [filename]);
-    let oversized = repository(request, encoded.len() - 1).unwrap();
+    let oversized = repository(request, encoded.len() - 1, None).unwrap();
     assert_eq!(
         decode(&oversized),
         MentionFilesRead::Unavailable(MentionFilesUnavailable::TooLarge)
@@ -88,7 +89,7 @@ fn device_mentions_report_missing_checkouts_and_oversized_encoded_listings() {
         worktree: checkout,
         previous: Some(digest),
     };
-    let unchanged = repository(unchanged, 128).unwrap();
+    let unchanged = repository(unchanged, 128, None).unwrap();
     assert_eq!(decode(&unchanged), MentionFilesRead::Unchanged);
 }
 

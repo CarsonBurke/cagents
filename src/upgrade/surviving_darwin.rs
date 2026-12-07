@@ -391,7 +391,10 @@ mod tests {
                 .current_dir(directory.path())
                 .args(["resume", "--model", "MODEL", &conversation]),
         );
-        let survivor = super::scan(&source, u32::MAX, &[]).unwrap().unwrap();
+        let survivor =
+            crate::upgrade::surviving_process(&source, u32::MAX, Path::new("/proc"), &[])
+                .unwrap()
+                .unwrap();
         assert_eq!(survivor.pid, child.pid());
         assert_eq!(survivor.link, SurvivorLink::Conversation);
         assert_eq!(
@@ -465,7 +468,10 @@ mod tests {
                 .session,
             Some(child.pid() as libc::pid_t)
         );
-        let survivor = super::scan(&source, u32::MAX, &[]).unwrap().unwrap();
+        let survivor =
+            crate::upgrade::surviving_process(&source, u32::MAX, Path::new("/proc"), &[])
+                .unwrap()
+                .unwrap();
         assert_eq!(survivor.pid, child.pid());
         assert_eq!(survivor.link, SurvivorLink::Lineage);
     }

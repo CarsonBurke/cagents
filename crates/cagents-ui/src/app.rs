@@ -18822,6 +18822,10 @@ impl Cagents {
     /// message comes to. On the way it notes the focus in the tab history
     /// and ends a workspace preview the message takes the keyboard from.
     fn hold(&mut self, message: Message) -> ControlFlow<Task<Message>, Message> {
+        // A delivered drop ends hover even when a gate refuses its payload.
+        if let Message::ChatUi(chat_ui::Action::Dropped(target, _)) = &message {
+            self.set_chat_drop_hover(*target, false);
+        }
         if crate::device::is_remote() {
             match &message {
                 Message::GitUi(_)

@@ -888,7 +888,7 @@ pub enum Action {
     /// Opens the tray's `index`th image in the image viewer.
     OpenAttachment(Target, usize),
     /// The full-size pixels of a draft image the tray asked to open.
-    AttachmentOpened(Target, Attachment, images::Loaded),
+    AttachmentOpened(Target, uuid::Uuid, images::Loaded),
     Model(Target, String),
     Reasoning(Target, String, Option<String>),
     PermissionMode(Target, String),
@@ -4473,9 +4473,8 @@ pub(super) struct Runtime {
     /// The tile whose image the composer's caret is on, which the tray shows
     /// as it shows a hovered one.
     caret_reference: Option<uuid::Uuid>,
-    /// The draft image the tray last asked to open; a slower load of an
-    /// earlier one arrives to find it is no longer wanted.
-    opening_attachment: Option<Attachment>,
+    /// The outstanding preview request and the draft image it reads.
+    opening_attachment: Option<(uuid::Uuid, Attachment)>,
     thumbnails: thumbnails::Cache,
     attachment_inserts: attachment_inserts::Pending,
     /// The composer revision at which carried-over unsent text may still
@@ -5318,6 +5317,7 @@ impl Runtime {
     fn take_attachments(&mut self) -> Vec<Attachment> {
         self.clear_composer_notes();
         self.restored_waiting = None;
+        self.opening_attachment = None;
         let attachments = std::mem::take(&mut self.attachments);
         self.forget_unused_reference_counts();
         attachments
@@ -5336,6 +5336,13 @@ impl Runtime {
     /// Previews for the draft's images and for those of the reader's
     /// messages shown ahead of the conversation, the draft's first.
     fn sync_thumbnails(&mut self) {
+        if self
+            .opening_attachment
+            .as_ref()
+            .is_some_and(|(_, attachment)| !self.attachments.contains(attachment))
+        {
+            self.opening_attachment = None;
+        }
         let shown = self
             .queued
             .iter()
@@ -5999,6 +6006,7 @@ impl Runtime {
     /// retire old insert ownership before those callbacks become unreachable.
     fn retarget(&mut self, target: Target) {
         if self.target != target {
+            self.opening_attachment = None;
             self.reopening_queue_source = None;
             self.deferred_hold = false;
             // A look back scheduled for restored prompts is addressed to
@@ -6018,6 +6026,7 @@ impl Runtime {
     /// Puts a whole new draft in the composer. Whatever the completion list
     /// was doing belonged to the old one.
     fn replace_draft(&mut self, composer: text_editor::Content<cosmic::Renderer>) {
+        self.opening_attachment = None;
         self.mutate_attachment_draft(draft_input::Mutation::Replace(self.target.into()));
         self.composer = composer;
         // Its history and the images it set aside describe the old text.
@@ -6229,7 +6238,7 @@ impl Runtime {
         self.last_presented_tail = None;
         self.turns = Revised::default();
         self.selected_subagent = None;
-        self.image_viewer = None;
+        self.dismiss_image_viewer();
         self.subagent_scroll.clear();
         self.page_request = None;
         self.deferred_page = None;
@@ -10221,7 +10230,7 @@ impl Cagents {
         };
         runtime.find.get_or_insert_with(String::new);
         // Find shows its matches in the transcript the viewer covers.
-        runtime.image_viewer = None;
+        runtime.dismiss_image_viewer();
         Some(
             iced::widget::operation::focus(card_control_id(card, "chat-find"))
                 .map(cosmic::Action::App),
@@ -15724,6 +15733,12 @@ impl Cagents {
         self.chat_runtime_mut(target)
             .map(|runtime| runtime.session.id)
             .is_some_and(|id| self.update_holds_turns(id))
+    }
+
+    pub(super) fn set_chat_drop_hover(&mut self, target: Target, hovering: bool) {
+        if let Some(runtime) = self.chat_runtime_mut(target) {
+            runtime.drop_hover = hovering;
+        }
     }
 
     fn chat_runtime_mut(&mut self, target: Target) -> Option<&mut Runtime> {
@@ -22511,6 +22526,7 @@ impl Cagents {
                     runtime.find_navigation.cancel_all();
                     runtime.child_picker = None;
                     if selected != runtime.selected_subagent {
+                        runtime.dismiss_image_viewer();
                         runtime.deferred_hold = false;
                         runtime.restore_find_disclosures();
                         runtime.find_matches.clear();
@@ -22849,11 +22865,7 @@ impl Cagents {
                 return iced::clipboard::write(text).map(cosmic::Action::App);
             }
             Action::Tick => {}
-            Action::DropHover(target, hovering) => {
-                if let Some(runtime) = self.chat_runtime_mut(target) {
-                    runtime.drop_hover = hovering;
-                }
-            }
+            Action::DropHover(target, hovering) => self.set_chat_drop_hover(target, hovering),
             Action::ClearCopied(target, at) => {
                 if let Some(runtime) = self.chat_runtime_mut(target)
                     && runtime
@@ -22965,23 +22977,24 @@ impl Cagents {
                 else {
                     return Task::none();
                 };
-                runtime.opening_attachment = Some(attachment.clone());
+                let request = uuid::Uuid::new_v4();
+                runtime.opening_attachment = Some((request, attachment.clone()));
                 return cosmic::task::future(async move {
-                    let source = attachment.clone();
-                    let loaded = images::worker(move || images::attachment_preview(&source)).await;
-                    Message::ChatUi(Action::AttachmentOpened(target, attachment, loaded))
+                    let loaded =
+                        images::worker(move || images::attachment_preview(&attachment)).await;
+                    Message::ChatUi(Action::AttachmentOpened(target, request, loaded))
                 });
             }
-            Action::AttachmentOpened(target, attachment, loaded) => {
+            Action::AttachmentOpened(target, request, loaded) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
-                // Only the image asked for last opens, and not one the reader
-                // removed while it loaded.
-                if runtime.opening_attachment.as_ref() != Some(&attachment) {
+                let Some((_, attachment)) = runtime
+                    .opening_attachment
+                    .take_if(|(active, _)| *active == request)
+                else {
                     return Task::none();
-                }
-                runtime.opening_attachment = None;
+                };
                 if !runtime.attachments.contains(&attachment) {
                     return Task::none();
                 }
