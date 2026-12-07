@@ -333,6 +333,7 @@ fn device_access(operation: &DeviceOperation) -> Access<'static> {
         | O::AccountProbeAfterLogin { .. }
         | O::Discover { .. }
         | O::List { .. }
+        | O::ListPage { .. }
         | O::Read { .. }
         | O::Write { .. }
         | O::AccountDefault { .. }

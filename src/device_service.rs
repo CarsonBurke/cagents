@@ -132,7 +132,20 @@ pub enum Operation {
     /// snapshot the first part takes. Appended wire tag, since
     /// [`crate::terminal_ipc::FILE_DOWNLOAD_PROTOCOL`].
     ReadFilePart(file_download::PartRequest),
+    /// Up to [`LIST_PAGE_ENTRIES`] of a folder's entries in name order,
+    /// those after `after`, so a reader can walk a folder too large for
+    /// one [`Operation::List`]. Answered with [`Reply::DirectoryPage`].
+    /// Appended wire tag, since [`crate::terminal_ipc::DIRECTORY_PAGE_PROTOCOL`].
+    ListPage {
+        path: PathBuf,
+        after: Option<String>,
+    },
 }
+
+/// The most entries one [`Operation::ListPage`] answers with. Names are at
+/// most 255 bytes, so a page stays well inside one reply frame.
+pub const LIST_PAGE_ENTRIES: usize = 4096;
+
 /// Removing a project preserves independently owned sessions. Deleting a
 /// checkout closes all sessions inside the directory that is going away.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -335,6 +348,13 @@ pub enum Reply {
     },
     /// The answer to [`Operation::ReadFilePart`]. Appended wire tag.
     FilePart(file_download::Part),
+    /// This device's answer to [`Operation::ListPage`]: entries in name
+    /// order, and whether more follow the last. Appended wire tag.
+    DirectoryPage {
+        path: PathBuf,
+        entries: Vec<Entry>,
+        more: bool,
+    },
 }
 
 /// Daemon-resolved directories used for workspace navigation. No displaying
@@ -385,6 +405,18 @@ mod wire_json {
             serde_json::from_str(&encoded).map_err(serde::de::Error::custom)
         }
     }
+}
+
+#[cfg(feature = "host")]
+fn listed_entry(name: String, entry: &std::fs::DirEntry) -> Result<Entry, String> {
+    let kind = entry.file_type().map_err(|error| error.to_string())?;
+    // A link to a folder is a folder to anyone choosing one.
+    let directory = kind.is_dir() || (kind.is_symlink() && entry.path().is_dir());
+    Ok(Entry {
+        name,
+        directory,
+        symlink: kind.is_symlink(),
+    })
 }
 
 #[cfg(feature = "host")]
@@ -483,18 +515,12 @@ pub fn execute(operation: Operation) -> Result<Reply, String> {
                 .take(4097)
             {
                 let entry = entry.map_err(|error| error.to_string())?;
-                let kind = entry.file_type().map_err(|error| error.to_string())?;
-                let name = entry
-                    .file_name()
-                    .into_string()
-                    .map_err(|_| "directory contains a non-UTF-8 name")?;
-                // A link to a folder is a folder to anyone choosing one.
-                let directory = kind.is_dir() || (kind.is_symlink() && entry.path().is_dir());
-                entries.push(Entry {
-                    name,
-                    directory,
-                    symlink: kind.is_symlink(),
-                });
+                // The reply names entries in UTF-8, so one that has no such
+                // name is left out rather than failing the whole folder.
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                entries.push(listed_entry(name, &entry)?);
             }
             if entries.len() > 4096 {
                 return Err("directory has more than 4096 entries; open a narrower path".into());
@@ -505,6 +531,44 @@ pub fn execute(operation: Operation) -> Result<Reply, String> {
                     .then_with(|| a.name.cmp(&b.name))
             });
             Ok(Reply::Directory { path, entries })
+        }
+        Operation::ListPage { path, after } => {
+            let path = fs::canonicalize(path).map_err(|error| error.to_string())?;
+            // The first names after the cursor, held to a bounded buffer so
+            // a huge folder costs the device a page's memory, not its own.
+            let mut names = Vec::new();
+            let mut more = false;
+            let mut keep_first = |names: &mut Vec<(String, fs::DirEntry)>| {
+                if names.len() > LIST_PAGE_ENTRIES {
+                    names.select_nth_unstable_by(LIST_PAGE_ENTRIES, |a, b| a.0.cmp(&b.0));
+                    names.truncate(LIST_PAGE_ENTRIES);
+                    more = true;
+                }
+            };
+            for entry in fs::read_dir(&path).map_err(|error| error.to_string())? {
+                let entry = entry.map_err(|error| error.to_string())?;
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                if after.as_deref().is_none_or(|after| name.as_str() > after) {
+                    names.push((name, entry));
+                    if names.len() == 2 * LIST_PAGE_ENTRIES {
+                        keep_first(&mut names);
+                    }
+                }
+            }
+            keep_first(&mut names);
+            // Only the page's own entries are sorted and have their kind read.
+            names.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            let entries = names
+                .into_iter()
+                .map(|(name, entry)| listed_entry(name, &entry))
+                .collect::<Result<_, _>>()?;
+            Ok(Reply::DirectoryPage {
+                path,
+                entries,
+                more,
+            })
         }
         Operation::Read { root, path } => {
             let root = fs_safety::Root::open(&root).map_err(|error| error.to_string())?;
@@ -1553,6 +1617,68 @@ mod tests {
         assert_eq!(kind("notes"), (false, false));
         assert_eq!(kind("note-link"), (false, true));
         assert_eq!(kind("dangling"), (false, true));
+    }
+
+    /// One name the reply can't spell leaves that entry out, not the folder.
+    #[test]
+    fn listing_leaves_out_a_name_that_is_not_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("readable"), "").unwrap();
+        std::fs::write(
+            root.path().join(std::ffi::OsStr::from_bytes(b"latin-\xe9")),
+            "",
+        )
+        .unwrap();
+        let Reply::Directory { entries, .. } = execute(Operation::List {
+            path: root.path().to_owned(),
+        })
+        .unwrap() else {
+            panic!("a listing replies with a directory");
+        };
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            ["readable"]
+        );
+    }
+
+    /// A folder larger than one page is read whole, in name order, a page
+    /// after the last name at a time.
+    #[test]
+    fn a_large_folder_is_listed_a_page_at_a_time() {
+        let root = tempfile::tempdir().unwrap();
+        // Past twice a page, so the device also trims its buffer mid-read.
+        let count = 2 * LIST_PAGE_ENTRIES + 5;
+        for index in 0..count {
+            std::fs::write(root.path().join(format!("{index:05}")), "").unwrap();
+        }
+        std::fs::create_dir(root.path().join("zz-folder")).unwrap();
+        let mut names = Vec::new();
+        let mut after = None;
+        let mut pages = 0;
+        loop {
+            let Reply::DirectoryPage { entries, more, .. } = execute(Operation::ListPage {
+                path: root.path().to_owned(),
+                after: after.clone(),
+            })
+            .unwrap() else {
+                panic!("a page replies with a directory page");
+            };
+            pages += 1;
+            assert!(entries.len() <= LIST_PAGE_ENTRIES);
+            after = entries.last().map(|entry| entry.name.clone());
+            names.extend(entries);
+            if !more {
+                break;
+            }
+        }
+        assert_eq!(pages, 3);
+        assert_eq!(names.len(), count + 1);
+        assert!(names.windows(2).all(|pair| pair[0].name < pair[1].name));
+        assert!(names.last().is_some_and(|entry| entry.directory));
     }
 
     /// Another window saving the account list refuses a preference change,
@@ -3481,6 +3607,12 @@ impl ReadConnection {
 
     pub fn request(&mut self, operation: Operation) -> Result<Reply, ReadFailure> {
         self.0.device_operation(operation).map_err(read_failure)
+    }
+
+    /// The protocol of the daemon answering, for a reader that asks an
+    /// older one in the form it understands.
+    pub fn protocol(&self) -> u16 {
+        self.0.protocol()
     }
 }
 

@@ -26,6 +26,7 @@ fn a_missing_device_checkout_names_its_path() {
         options: SnapshotOptions::default(),
         previous: None,
         files: false,
+        ignored: false,
     })
     .unwrap_err();
     assert!(error.contains("The device checkout could not be found"));
@@ -153,6 +154,7 @@ fn source_control_requests_are_answered_by_the_devices_git() {
             options: SnapshotOptions::default(),
             previous: None,
             files: false,
+            ignored: false,
         })
         .into_snapshot()
         .unwrap();
@@ -217,6 +219,54 @@ fn source_control_requests_are_answered_by_the_devices_git() {
         b"#42 Keep the full subject\n"
     );
     assert!(snapshot(&answer).status.entries.is_empty());
+}
+
+/// A device window's Files panel draws ignored entries muted beside the
+/// rest, as a local one does, so the device's Git names them with the read.
+#[test]
+fn a_browsing_snapshot_names_the_devices_ignored_entries() {
+    use cagents::repository::{RepoPath, RepositoryRequest, SnapshotOptions, SnapshotRead};
+    let directory = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(directory.path()).unwrap();
+    git_output(&root, &["init", "-q", "--template="]);
+    std::fs::write(root.join(".gitignore"), "build/\n*.log\n").unwrap();
+    std::fs::write(root.join("run.log"), "").unwrap();
+    std::fs::create_dir(root.join("build")).unwrap();
+    std::fs::write(root.join("build").join("out"), "").unwrap();
+    let browse = |ignored| {
+        let request = RepositoryRequest::Snapshot {
+            worktree: root.clone(),
+            options: SnapshotOptions::default(),
+            previous: None,
+            files: true,
+            ignored,
+        };
+        // As the window sends it, and as the device answers.
+        let request = serde_json::from_str(&serde_json::to_string(&request).unwrap()).unwrap();
+        let reply = run(
+            request,
+            &RepositoryService::system("git"),
+            None,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        serde_json::from_str::<cagents::repository::RepositoryReply>(
+            &serde_json::to_string(&reply).unwrap(),
+        )
+        .unwrap()
+        .into_browsing_snapshot()
+        .unwrap()
+    };
+    let path = |path: &str| RepoPath::parse(std::path::Path::new(path)).unwrap();
+    let (read, ignored) = browse(true);
+    assert_eq!(ignored.ignored, [path("run.log")]);
+    assert_eq!(ignored.ignored_directories, [path("build")]);
+    let SnapshotRead::Changed { snapshot, .. } = read else {
+        panic!("a read with no previous digest is a change");
+    };
+    assert!(snapshot.files.paths.contains(&path(".gitignore")));
+    let (_, ignored) = browse(false);
+    assert!(ignored.ignored.is_empty() && ignored.ignored_directories.is_empty());
 }
 
 #[test]
