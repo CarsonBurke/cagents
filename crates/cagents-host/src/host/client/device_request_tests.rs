@@ -37,7 +37,7 @@ fn fixture() -> SharedHost {
 #[test]
 fn terminal_transcript_directory_comes_from_the_negotiated_daemon() {
     use crate::terminal_ipc::{
-        ClientEnvelope, ServerEnvelope, ServerMessage,
+        ClientEnvelope, FrameCodec, MAX_FRAME_BYTES, ServerEnvelope, ServerMessage,
         capabilities::Capabilities,
         named::{Frame, NamedEnvelope, Operation, TerminalTranscriptDirectory},
         read_frame, write_frame,
@@ -78,7 +78,7 @@ fn terminal_transcript_directory_comes_from_the_negotiated_daemon() {
         .unwrap();
         write_frame(&mut stream, &request.wire()).unwrap();
         let reply = FrameCodec::new(MAX_FRAME_BYTES)
-            .read_decoding(&mut stream, Frame::decode)
+            .read_decoding(&mut stream, Frame::<ServerEnvelope>::decode)
             .unwrap()
             .unwrap();
         match reply {
