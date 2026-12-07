@@ -18,6 +18,9 @@ pub(super) struct State {
     request_cards: HashMap<uuid::Uuid, CardId>,
     /// The live sessions continuing each asking conversation, as last read.
     askers: HashMap<crate::agent_execution::Lineage, Vec<crate::model::TerminalId>>,
+    /// The sessions open panes held when requests were last matched to
+    /// them after a read; see [`sessions_fingerprint`].
+    sessions_read: Option<u64>,
     reading: bool,
     /// The daemon connection every read of pending requests reuses, rather
     /// than having the daemon accept and authenticate one per read.
@@ -92,6 +95,10 @@ impl State {
     }
 }
 
+/// How tall a terminal pane's requests may grow: one request and the edge
+/// of the next.
+const TERMINAL_REQUEST_CEILING: f32 = 180.0;
+
 /// The most pending requests of one project a window reads. An agent asks
 /// for scheduled work rarely, and each is reviewed on its own.
 const PER_PROJECT: usize = 8;
@@ -122,6 +129,16 @@ pub enum Action {
         generation: u64,
         result: Arc<Result<Proposal, String>>,
     },
+}
+
+/// Which sessions open panes hold, in an order-independent digest.
+fn sessions_fingerprint(cards: &HashMap<TerminalId, Option<CardId>>) -> u64 {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+    let hasher = BuildHasherDefault::<DefaultHasher>::default();
+    cards
+        .iter()
+        .filter(|(_, card)| card.is_some())
+        .fold(0, |digest, (session, _)| digest ^ hasher.hash_one(session))
 }
 
 /// What one read of pending requests found.
@@ -420,33 +437,45 @@ impl Cagents {
     /// as waiting for the user's approval. Called after each read and after
     /// the workspace's panes or their conversations change.
     pub(super) fn reproject_automation_requests(&mut self) {
-        let request_cards: HashMap<uuid::Uuid, CardId> =
-            if self.automation_approval.available.is_empty() {
-                HashMap::new()
-            } else {
-                let cards = self.request_attention_cards();
-                let state = &self.automation_approval;
-                state
-                    .available
-                    .iter()
-                    .filter_map(|proposal| {
-                        let crate::agent_execution::Origin::Child { parent } = &proposal.owner
-                        else {
-                            return None;
-                        };
-                        // The live sessions continuing the conversation that
-                        // asked, then the session it began as.
-                        let card = state
-                            .askers
-                            .get(parent)
-                            .into_iter()
-                            .flatten()
-                            .chain(std::iter::once(&parent.0))
-                            .find_map(|session| cards.get(session).copied().flatten())?;
-                        Some((proposal.id, card))
-                    })
-                    .collect()
-            };
+        let mut request_cards = HashMap::new();
+        if !self.automation_approval.available.is_empty() {
+            let cards = self.request_attention_cards();
+            let state = &self.automation_approval;
+            let mut unfound = false;
+            for proposal in &state.available {
+                let crate::agent_execution::Origin::Child { parent } = &proposal.owner else {
+                    continue;
+                };
+                // The live sessions continuing the conversation that asked,
+                // then the session it began as.
+                match state
+                    .askers
+                    .get(parent)
+                    .into_iter()
+                    .flatten()
+                    .chain(std::iter::once(&parent.0))
+                    .find_map(|session| cards.get(session).copied().flatten())
+                {
+                    Some(card) => {
+                        request_cards.insert(proposal.id, card);
+                    }
+                    None => unfound = true,
+                }
+            }
+            // A conversation relaunched since the last read continues under a
+            // session that read did not see: once the panes' sessions change
+            // while a request's conversation can't be found, read again.
+            let sessions = sessions_fingerprint(&cards);
+            match state.sessions_read {
+                None => self.automation_approval.sessions_read = Some(sessions),
+                Some(read) if unfound && read != sessions => {
+                    self.automation_approval.sessions_read = Some(sessions);
+                    self.automation_approval.changes =
+                        self.automation_approval.changes.wrapping_add(1);
+                }
+                Some(_) => {}
+            }
+        }
         let marked = request_cards.values().copied().collect();
         self.automation_approval.request_cards = request_cards;
         if self.sidebar_state.set_approval_requests(marked) {
@@ -497,6 +526,35 @@ impl Cagents {
             .requests_in(card)
             .map(|proposal| self.automation_request_card(proposal))
             .collect()
+    }
+
+    /// The requests a terminal pane shows above its terminal. Past one
+    /// request they scroll, so they never take the terminal's room, and
+    /// with it the running agent's rows.
+    pub(super) fn automation_request_heads<'a>(
+        &self,
+        card: CardId,
+    ) -> Option<Element<'a, Message>> {
+        let requests = self.automation_request_cards(card);
+        if requests.is_empty() {
+            return None;
+        }
+        Some(
+            widget::container(crate::interaction::overflow_fade_y(
+                widget::scrollable(
+                    widget::column::with_children(requests)
+                        .spacing(space::S)
+                        .padding(space::S),
+                )
+                .direction(iced::widget::scrollable::Direction::Vertical(
+                    design::scrollbar(),
+                ))
+                .height(Length::Shrink),
+                design::base,
+            ))
+            .max_height(TERMINAL_REQUEST_CEILING)
+            .into(),
+        )
     }
 
     fn automation_request_card<'a>(&self, proposal: &Proposal) -> Element<'a, Message> {
@@ -843,9 +901,22 @@ impl Cagents {
                     .filter(|proposal| self.offers(proposal))
                     .cloned()
                     .collect();
-                self.automation_approval.askers = pending.askers.clone();
+                // A request kept from a project that refused keeps the
+                // sessions its conversation was last found under.
+                let previous = std::mem::take(&mut self.automation_approval.askers);
+                let mut askers = pending.askers.clone();
+                for proposal in &available {
+                    if let crate::agent_execution::Origin::Child { parent } = &proposal.owner
+                        && !askers.contains_key(parent)
+                        && let Some(sessions) = previous.get(parent)
+                    {
+                        askers.insert(*parent, sessions.clone());
+                    }
+                }
+                self.automation_approval.askers = askers;
                 available.sort_by_key(|proposal| (proposal.created_ms, proposal.id));
                 self.automation_approval.available = available;
+                self.automation_approval.sessions_read = None;
                 self.reproject_automation_requests();
                 // Requests changed during the read, or another project is listed.
                 self.read_owed_automation_requests()
@@ -1758,6 +1829,57 @@ mod tests {
                 .failed_reads(&app.approval_repositories())
                 > 0
         );
+    }
+
+    /// A terminal relaunched after the read is still found by the session it
+    /// replaced. A request whose conversation can't be found is read again
+    /// once when the panes' sessions change, and only once.
+    #[test]
+    fn a_relaunch_after_the_read_keeps_or_finds_the_request_again() {
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        list_project(&mut app, "/fixture");
+        app.active_workspace = Some("/fixture".into());
+        app.refresh_ui.focused = true;
+        let card = app.durable.cards[0].id;
+        let first = super::super::notification_ui::card_session(&app.durable.cards[0]).unwrap();
+        let mut asked = proposal();
+        asked.owner = Origin::Child {
+            parent: crate::agent_execution::Lineage(first),
+        };
+        let mut unfound = proposal();
+        unfound.owner = Origin::Child {
+            parent: crate::agent_execution::Lineage(crate::model::TerminalId::new()),
+        };
+        drop(app.read_owed_automation_requests());
+        drop(app.update_automation_approval(Action::Read {
+            generation: app.automation_approval.generation,
+            result: Arc::new(Ok(vec![asked.clone(), unfound].into())),
+        }));
+        assert!(!app.automation_approval_read_owed());
+        let relaunch = |app: &mut Cagents, predecessor: Option<crate::model::TerminalId>| {
+            let CardKind::Terminal(session) = &mut Arc::make_mut(&mut app.durable).cards[0].kind
+            else {
+                panic!("the fixture pane holds a terminal");
+            };
+            session.predecessor = predecessor.or(session.predecessor);
+            session.id = crate::model::TerminalId::new();
+            app.reproject_automation_requests();
+        };
+
+        relaunch(&mut app, Some(first));
+        assert_eq!(
+            app.automation_approval
+                .requests_in(card)
+                .map(|proposal| proposal.id)
+                .collect::<Vec<_>>(),
+            [asked.id]
+        );
+        // The other request's conversation is still unfound, and the
+        // sessions changed: one read is owed.
+        assert!(app.automation_approval_read_owed());
+        let changes = app.automation_approval.changes;
+        app.reproject_automation_requests();
+        assert_eq!(app.automation_approval.changes, changes, "owed once");
     }
 
     fn reviewing() -> (Cagents, Proposal) {

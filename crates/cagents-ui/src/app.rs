@@ -12895,8 +12895,8 @@ impl Cagents {
                 }
                 // What the agent in this terminal asked the person for
                 // outside the terminal, such as scheduled work, heads it.
-                for request in self.automation_request_cards(id) {
-                    heads.push(widget::container(request).padding(space::S).into());
+                if let Some(requests) = self.automation_request_heads(id) {
+                    heads.push(requests);
                 }
                 // The heads share one place, so their coming and going does
                 // not move the terminal to another place in the tree, which
