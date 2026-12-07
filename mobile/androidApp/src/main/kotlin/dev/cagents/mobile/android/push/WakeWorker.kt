@@ -19,6 +19,7 @@ import dev.cagents.mobile.client.ControllerConfig
 import dev.cagents.mobile.client.WakeCheck
 import dev.cagents.mobile.client.glance
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Duration
 
 /**
@@ -44,8 +45,22 @@ class WakeWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
         val started = SystemClock.elapsedRealtime()
         val outcome = WakeCheck(
             ledger = store,
-            look = { glance(transport, CLIENT_NAME, BuildConfig.VERSION_NAME) },
-            show = { graph.agentNotifications.show(computer, it.sessions, it.notices) },
+            look = {
+                try {
+                    glance(transport, CLIENT_NAME, BuildConfig.VERSION_NAME)
+                } catch (e: Exception) {
+                    if (e !is CancellationException) Log.w(TAG, "Couldn't check the computer after a wake", e)
+                    throw e
+                }
+            },
+            show = {
+                try {
+                    graph.agentNotifications.show(computer, it.sessions, it.notices)
+                } catch (e: Exception) {
+                    if (e !is CancellationException) Log.w(TAG, "Couldn't show what the computer said after a wake", e)
+                    throw e
+                }
+            },
             showUnknown = { graph.agentNotifications.showUnknown(computer) },
             inForeground = { graph.inForeground },
             now = System::currentTimeMillis,

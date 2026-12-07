@@ -171,6 +171,19 @@ class WakeCheckTest {
     }
 
     @Test
+    fun aGlanceSurvivesATransportThatThrowsOnceItHangsUp() = runTest {
+        val bridge = FakeBridge()
+        val looking = async { glance(bridge, "cagents-android", "1.0") }
+        val connection = bridge.acceptWelcomed().apply { closingFailsReads = true }
+        connection.ok(connection.expect("sessions.watch"))
+        connection.send("""{"type":"event","event":"sessions","data":{"sessions":[{"id":"s1","activity":"waiting"}]}}""")
+        connection.ok(connection.expect("notifications.watch"))
+        connection.send("""{"type":"event","event":"notifications","data":{"notices":[]}}""")
+        assertEquals(listOf("s1"), looking.await().sessions.map { it.id })
+        assertTrue(connection.isClosedByClient())
+    }
+
+    @Test
     fun aGlanceTheComputerHangsUpOnFails() = runTest {
         val bridge = FakeBridge()
         val looking = async { runCatching { glance(bridge, "cagents-android", "1.0") } }

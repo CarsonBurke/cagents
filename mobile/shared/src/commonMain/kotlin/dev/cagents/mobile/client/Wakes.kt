@@ -108,13 +108,20 @@ suspend fun glance(
                 val sessions = CompletableDeferred<List<Session>>()
                 val notices = CompletableDeferred<List<Notice>>()
                 launch {
-                    val ended = ConnectionLost(session.run { event ->
-                        when (event) {
-                            is Event.Sessions -> sessions.complete(event.sessions)
-                            is Event.Notifications -> notices.complete(event.notices)
-                            else -> Unit
-                        }
-                    })
+                    // A transport that throws on a read the close below
+                    // interrupts, as SSH does, ends the reader the same way
+                    // as one that hangs up, rather than failing the glance.
+                    val ended = try {
+                        ConnectionLost(session.run { event ->
+                            when (event) {
+                                is Event.Sessions -> sessions.complete(event.sessions)
+                                is Event.Notifications -> notices.complete(event.notices)
+                                else -> Unit
+                            }
+                        })
+                    } catch (e: ConnectFailure) {
+                        e
+                    }
                     sessions.completeExceptionally(ended)
                     notices.completeExceptionally(ended)
                 }
