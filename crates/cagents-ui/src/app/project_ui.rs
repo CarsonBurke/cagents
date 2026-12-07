@@ -92,6 +92,15 @@ fn report_protection_error(result: std::io::Result<()>) {
     }
 }
 
+pub(super) type ProjectCloseObservations =
+    HashMap<PathBuf, Option<crate::workspace_model::ProjectCloseObservation>>;
+
+#[derive(Debug)]
+pub(super) struct ProjectReopenTarget {
+    pub(super) repository: PathBuf,
+    pub(super) observed: Option<crate::workspace_model::ProjectCloseObservation>,
+}
+
 #[derive(Debug, Default)]
 pub struct State {
     avatar_owners: HashMap<OwnerKey, OwnerAvatar>,
@@ -121,11 +130,11 @@ pub struct State {
     /// Prevents an older model read or repository load from reopening a close.
     pub(super) closed: HashSet<PathBuf>,
     /// Picker selections resolving their repository, with the closes each saw.
-    pub(super) resolving_picks: HashMap<ProjectId, HashSet<PathBuf>>,
+    pub(super) resolving_picks: HashMap<ProjectId, ProjectCloseObservations>,
     /// The identity each pick must still have when its full read returns.
     pub(super) resolved_picks: HashMap<ProjectId, PathBuf>,
     /// A deliberate reopen outranks a cached close until its model edit lands.
-    pub(super) reopening: HashMap<ProjectId, PathBuf>,
+    pub(super) reopening: HashMap<ProjectId, ProjectReopenTarget>,
     pub(super) published_reopens: HashMap<PathBuf, Arc<super::workspace_model_sync::ProjectReopen>>,
     /// Repositories a load has opened in this window: those whose open the
     /// window has published, or found the registry already holding.
@@ -303,7 +312,9 @@ impl State {
     }
 
     pub(super) fn is_reopening(&self, repository: &Path) -> bool {
-        self.reopening.values().any(|path| path == repository)
+        self.reopening
+            .values()
+            .any(|target| target.repository == repository)
     }
 
     pub fn modal_open(&self) -> bool {
@@ -6850,6 +6861,8 @@ pub(in crate::app) mod tests {
             let (publish, queued) = super::super::workspace_model_sync::test_model_channel();
             app.workspace_model_tx = publish;
             app.project_ui.closed.insert(repository.clone());
+            app.workspace_model.identity = uuid::Uuid::new_v4();
+            app.workspace_model.closed_projects.push(repository.clone());
 
             let location = super::super::tests::task_app_message(
                 app.update(Message::RepositorySelected(Ok(selection.clone()))),
@@ -6859,7 +6872,13 @@ pub(in crate::app) mod tests {
             };
             assert_eq!(result.as_ref().unwrap().repository, repository);
             let load = app.picked_repository_resolved(project_id, result);
-            assert_eq!(app.project_ui.reopening.get(&project_id), Some(&repository));
+            assert_eq!(
+                app.project_ui
+                    .reopening
+                    .get(&project_id)
+                    .map(|target| &target.repository),
+                Some(&repository)
+            );
             assert!(app.project_ui.closed.contains(&repository));
 
             // A stale refresh that finishes while the picker is loading must

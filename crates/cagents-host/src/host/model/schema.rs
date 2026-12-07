@@ -238,6 +238,9 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
     require_open_layout(&tx, version)?;
     for step in (target + 1..=version).rev() {
         match step {
+            49 => tx
+                .execute_batch("DROP TABLE project_close_sequences;")
+                .map_err(|error| error.to_string())?,
             48 => tx
                 .execute_batch("DROP INDEX pane_chat_allocations_by_pane;")
                 .map_err(|error| error.to_string())?,
@@ -496,6 +499,7 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
     static FORTY_SIX: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static FORTY_SEVEN: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static FORTY_EIGHT: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
+    static FORTY_NINE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     let published = match version {
         12 => &TWELVE,
         13 => &THIRTEEN,
@@ -534,6 +538,7 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
         46 => &FORTY_SIX,
         47 => &FORTY_SEVEN,
         48 => &FORTY_EIGHT,
+        49 => &FORTY_NINE,
         _ => return Err(format!("unsupported published registry layout {version}")),
     };
     published
@@ -1487,6 +1492,7 @@ mod tests {
             // local draft each first send consumed. Schema 47 records prepared
             // and refused resumes separately from first-send candidates.
             // Schema 48 indexes the allocations a pane has held.
+            // Schema 49 records the sequence of each active project close.
             // Admit only those known objects here; every predecessor object
             // and the exact lifecycle outbox assertion stay intact.
             let retention_names = [
@@ -1504,6 +1510,7 @@ mod tests {
                 "pane_chat_starts",
                 "pane_chat_allocations",
                 "pane_chat_allocations_by_pane",
+                "project_close_sequences",
                 "local_pane_chat_drafts",
                 "pane_chat_prepared_resumes",
                 "deleted_channels",
@@ -1555,6 +1562,7 @@ mod tests {
                 "terminal_pane_bindings",
                 "pane_chat_starts",
                 "pane_chat_allocations",
+                "project_close_sequences",
                 "local_pane_chat_drafts",
                 "pane_chat_prepared_resumes",
                 "deleted_channels",
@@ -1959,6 +1967,44 @@ mod tests {
     }
 
     #[test]
+    fn published_forty_eight_seeds_active_project_closes_after_downgrade() {
+        use crate::workspace_model::ModelEdit;
+
+        let directory = fixture_dir();
+        let path = directory.path().join("closed-project.sqlite3");
+        let mut registry = Registry::at(&path).unwrap();
+        let repository = directory.path().join("project");
+        registry
+            .apply(&ModelEdit::CloseProject {
+                repository: repository.clone(),
+            })
+            .unwrap();
+        registry
+            .apply(&ModelEdit::OpenProject {
+                repository: directory.path().join("unrelated"),
+                name: "Unrelated".into(),
+                kind: crate::model::ProjectKind::Folder,
+            })
+            .unwrap();
+        let expected = registry.model().unwrap();
+        drop(registry);
+
+        assert_eq!(downgrade(&path, 48).unwrap(), Some(SCHEMA_VERSION));
+        assert_eq!(stored_version(&path).unwrap(), Some(48));
+        let registry = Registry::at(&path).unwrap();
+        assert_eq!(registry.model().unwrap(), expected);
+        let sequence: u64 = registry
+            .db
+            .query_row(
+                "SELECT close_sequence FROM project_close_sequences WHERE repository=?1",
+                [repository.to_str().unwrap()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(sequence, expected.sequence);
+    }
+
+    #[test]
     fn command_schema_protects_revisions_and_resolved_proposals() {
         let directory = fixture_dir();
         let path = directory.path().join("saved-commands44.sqlite3");
@@ -2032,7 +2078,7 @@ mod tests {
         for step in [
             1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
             26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
-            48,
+            48, 49,
         ] {
             let dir = fixture_dir();
             let path = dir.path().join("rollback.sqlite3");
