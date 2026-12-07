@@ -1108,3 +1108,148 @@ fn racing_broadcast_threads_keep_every_delta_chained() {
         replay.frames.len()
     );
 }
+
+/// A daemon that restarted keeps no watermark for a terminal, so a client
+/// that reattaches with no grid is numbered from the bottom again, while it
+/// still holds the high acknowledgement mark of its attachment to the old
+/// daemon and acknowledges only above it. That mark, which it acknowledges
+/// first on its new connection, sets the floor: the screen it is owed, and a
+/// snapshot it asks for with nothing new to show, are numbered above it and
+/// full, so it applies them, acknowledges them, and keeps receiving frames.
+#[test]
+fn a_reattach_with_no_grid_is_numbered_above_the_clients_old_mark() {
+    let fixture = Fixture::new();
+    let old_mark = 500;
+    let (delivery, id) = {
+        let mut state = fixture.shared.lock().unwrap();
+        let delivery = state.register_client(2);
+        state.attach(2, fixture.id).unwrap();
+        state.resume_presentation(2, fixture.id, 0);
+        state
+            .set_visibility(2, fixture.id, TerminalVisibility::Visible)
+            .unwrap();
+        (delivery, fixture.id)
+    };
+    while delivery.queued() > 0 {
+        drop(delivery.pop());
+    }
+
+    // What `HostedTerminal` sends first on its new connection.
+    acknowledge_redraw(&fixture.shared, 2, id, old_mark).unwrap();
+    let reply = client_snapshot(&fixture.shared, 2, id, 0)
+        .unwrap()
+        .expect("a screen");
+    assert!(
+        reply.generation > old_mark,
+        "the reply {} is not above the client's mark",
+        reply.generation
+    );
+
+    let owed = replay(&delivery, id, false);
+    assert!(!owed.frames.is_empty(), "the owed screen was not sent");
+    assert!(
+        owed.frames.iter().all(|frame| *frame > old_mark),
+        "{:?}",
+        owed.frames
+    );
+    assert_eq!(owed.deltas, 0, "the owed screen was a delta");
+
+    // It draws that screen: an acknowledgement of what it was sent ends the
+    // floor, and one above what was published is refused again.
+    acknowledge_redraw(&fixture.shared, 2, id, reply.generation).unwrap();
+    assert_eq!(
+        acknowledge_redraw(&fixture.shared, 2, id, reply.generation + 1000)
+            .err()
+            .unwrap()
+            .code,
+        ProtocolErrorCode::InvalidRequest
+    );
+}
+
+/// A client whose UI had not drawn its newest frame when the daemon went
+/// away holds a generation above its acknowledgement mark, and drops frames
+/// below it. Drawing it later acknowledges that generation, which raises the
+/// floor again rather than being refused.
+#[test]
+fn a_floor_rises_to_a_frame_the_client_drew_late() {
+    let fixture = Fixture::new();
+    let (mark, held) = (500, 520);
+    let (delivery, id) = {
+        let mut state = fixture.shared.lock().unwrap();
+        let delivery = state.register_client(2);
+        state.attach(2, fixture.id).unwrap();
+        state.resume_presentation(2, fixture.id, 0);
+        state
+            .set_visibility(2, fixture.id, TerminalVisibility::Visible)
+            .unwrap();
+        (delivery, fixture.id)
+    };
+    while delivery.queued() > 0 {
+        drop(delivery.pop());
+    }
+    acknowledge_redraw(&fixture.shared, 2, id, mark).unwrap();
+    acknowledge_redraw(&fixture.shared, 2, id, held).unwrap();
+    let reply = client_snapshot(&fixture.shared, 2, id, 0)
+        .unwrap()
+        .expect("a screen");
+    assert!(
+        reply.generation > held,
+        "{} is not above {held}",
+        reply.generation
+    );
+    let owed = replay(&delivery, id, false);
+    assert!(
+        owed.frames.last().is_some_and(|frame| *frame > held),
+        "{:?}",
+        owed.frames
+    );
+    assert_eq!(owed.deltas, 0, "an owed screen was a delta");
+}
+
+/// Another subscriber on the new daemon already numbers its frames above
+/// this client's old mark, so its view starts above that mark too, but below
+/// a frame the client holds and drops anything under. Acknowledging the old
+/// mark covers nothing this daemon sent it, so it does not end the floor:
+/// acknowledging the frame it holds raises the floor above it.
+#[test]
+fn a_floor_outlasts_a_mark_that_another_subscriber_numbered_past() {
+    let fixture = Fixture::new();
+    let (mark, held) = (500, 700);
+    let (delivery, id) = {
+        let mut state = fixture.shared.lock().unwrap();
+        state
+            .subscriptions
+            .viewports
+            .get_mut(&(1, fixture.id))
+            .unwrap()
+            .revision = 600;
+        let delivery = state.register_client(2);
+        state.attach(2, fixture.id).unwrap();
+        state.resume_presentation(2, fixture.id, 0);
+        state
+            .set_visibility(2, fixture.id, TerminalVisibility::Visible)
+            .unwrap();
+        assert!(state.subscriptions.viewports[&(2, fixture.id)].revision > mark);
+        (delivery, fixture.id)
+    };
+    while delivery.queued() > 0 {
+        drop(delivery.pop());
+    }
+    acknowledge_redraw(&fixture.shared, 2, id, mark).unwrap();
+    acknowledge_redraw(&fixture.shared, 2, id, held).unwrap();
+    let reply = client_snapshot(&fixture.shared, 2, id, 0)
+        .unwrap()
+        .expect("a screen");
+    assert!(
+        reply.generation > held,
+        "{} is not above {held}",
+        reply.generation
+    );
+    let owed = replay(&delivery, id, false);
+    assert!(
+        owed.frames.last().is_some_and(|frame| *frame > held),
+        "{:?}",
+        owed.frames
+    );
+    assert_eq!(owed.deltas, 0, "the owed screen was a delta");
+}
