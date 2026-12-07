@@ -7771,14 +7771,8 @@ impl Cagents {
 
     /// Repository panes have no engine surface to hydrate. Start their reads
     /// when attached, including when a shared descriptor replaces a local one.
+    /// In a device window the pane reads, lists and saves on the device.
     fn attach_repository_pane(&mut self, card: CardId, view: RepositoryView) -> Task<Message> {
-        if crate::device::is_remote() {
-            self.cards.insert(
-                card,
-                CardRuntime::Failed("File viewing is unavailable on remote devices.".into()),
-            );
-            return Task::none();
-        }
         let mut runtime = if self
             .sidebar_model
             .project(view.project)
@@ -13332,13 +13326,16 @@ impl Cagents {
         let closing_terminal =
             self.closed_terminal_cards.contains(&id) || self.terminal_close_pending(id);
         if let Some(CardRuntime::Repository(runtime)) = self.cards.get(&id) {
-            let html = runtime
-                .selected_path()
-                .and_then(Path::extension)
-                .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| {
-                    extension.eq_ignore_ascii_case("html") || extension.eq_ignore_ascii_case("htm")
-                });
+            // A device's page can't be loaded from this computer's disk.
+            let html = !runtime.files_on_device()
+                && runtime
+                    .selected_path()
+                    .and_then(Path::extension)
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| {
+                        extension.eq_ignore_ascii_case("html")
+                            || extension.eq_ignore_ascii_case("htm")
+                    });
             let preview = html.then(|| {
                 crate::ui_controls::icon_button(Icon::Browser, "Preview HTML")
                     .on_press_maybe(
@@ -18609,10 +18606,10 @@ impl Cagents {
                         self.update_device(device_ui::Action::ChooseProject),
                     );
                 }
-                Message::PreviewLocalFile(_) => {
-                    return ControlFlow::Break(self.update_device(device_ui::Action::Open));
-                }
-                Message::Repository(_) | Message::ProjectUi(_) | Message::SubmitWorktree => {
+                // Project and worktree management reads this computer's
+                // Git; a device's is in Device files. A repository pane's
+                // actions pass, since the pane works on the device's files.
+                Message::ProjectUi(_) | Message::SubmitWorktree => {
                     self.status = Some(TransientNotice::warning(
                         "Use Device files for remote files and Git operations",
                     ));

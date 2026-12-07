@@ -699,17 +699,6 @@ impl Cagents {
                     }
                 self.reload_source_control(&key)
             },
-            // A device's file opens in the device's file viewer, which
-            // reads and saves it through the device.
-            SidebarAction::OpenFile { key, path } if crate::device::is_remote() => {
-                if !self.source_control_is_bound(&key) {
-                    return ControlFlow::Break(Task::none());
-                }
-                self.update_device(device_ui::Action::OpenFile {
-                    path: key.canonical_path.join(path.as_path()),
-                    fragment: None,
-                })
-            }
             SidebarAction::OpenFile { key, path } => {
                 let opener = self.panel_opener();
                 self.route_panel_open(&key, &path, opener)

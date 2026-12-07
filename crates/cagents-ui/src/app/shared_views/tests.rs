@@ -6455,7 +6455,7 @@ fn shared_pull_request_adoption_initializes_native_viewer() {
 }
 
 #[test]
-fn remote_shared_native_panes_do_not_initialize_local_viewers() {
+fn remote_shared_native_panes_open_device_files_and_no_local_viewers() {
     // Device selection is process-wide and cannot be reset. Test the real
     // remote guards without changing the backend of parallel local tests.
     const CHILD: &str = "CAGENTS_TEST_REMOTE_NATIVE_PANES";
@@ -6466,7 +6466,7 @@ fn remote_shared_native_panes_do_not_initialize_local_viewers() {
                 "--exact",
                 concat!(
                     "app::shared_views::tests::",
-                    "remote_shared_native_panes_do_not_initialize_local_viewers"
+                    "remote_shared_native_panes_open_device_files_and_no_local_viewers"
                 ),
                 "--nocapture",
             ])
@@ -6514,10 +6514,17 @@ fn remote_shared_native_panes_do_not_initialize_local_viewers() {
         let mut view = View::empty(channel);
         view.panes.push(pane.clone());
         drop(app.project_shared_view(&view, &HashSet::from([pane.id])));
-        assert!(
-            matches!(app.cards.get(&pane.id), Some(CardRuntime::Failed(reason))
-            if reason.contains("unavailable on remote devices"))
-        );
+        match &kind {
+            // A file pane reads and saves on the device, never here.
+            CardKind::Repository(_) => assert!(
+                matches!(app.cards.get(&pane.id), Some(CardRuntime::Repository(runtime))
+                if runtime.files_on_device() && !runtime.can_open_external())
+            ),
+            _ => assert!(
+                matches!(app.cards.get(&pane.id), Some(CardRuntime::Failed(reason))
+                if reason.contains("unavailable on remote devices"))
+            ),
+        }
         assert_eq!(app.card_state(pane.id).unwrap().kind, kind);
     }
 }

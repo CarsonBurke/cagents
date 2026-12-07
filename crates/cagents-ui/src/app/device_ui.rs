@@ -12,7 +12,6 @@ pub(super) fn device_label(name: &str) -> &str {
 }
 
 mod diff;
-pub(super) use diff::working_request as working_diff_request;
 
 pub(super) fn file_editor_id() -> widget::Id {
     widget::Id::new("device-file-editor")
@@ -234,7 +233,7 @@ const CHECKOUT_NOT_LOADED: &str =
 
 /// Why a device window opens no external editor.
 pub(super) const EXTERNAL_EDITORS_ARE_LOCAL: &str = "External editors open files on this computer. \
-     To edit a file on the device, use Browse device files in the device menu.";
+     A file on the device opens for editing in a pane.";
 
 /// The status bar's device chooser control.
 pub(super) const MENU_CONTROL_ID: &str = "device.menu";
@@ -4454,12 +4453,12 @@ mod tests {
     /// status, keeps it current on the device timer, and opens its rows on
     /// the device rather than on this computer.
     #[test]
-    fn a_device_windows_files_lists_the_checkout_and_opens_rows_on_the_device() {
+    fn a_device_windows_files_lists_the_checkout_and_opens_rows_in_device_panes() {
         use super::super::context_sections::{Action as ContextAction, WorkspaceView};
         use crate::repository::{ChangeArea, ChangeKind, ChangedPath, RepoPath, WorkingFiles};
 
         const CHILD: &str = "CAGENTS_TEST_DEVICE_FILES";
-        const TEST: &str = "app::device_ui::tests::a_device_windows_files_lists_the_checkout_and_opens_rows_on_the_device";
+        const TEST: &str = "app::device_ui::tests::a_device_windows_files_lists_the_checkout_and_opens_rows_in_device_panes";
         if std::env::var_os(CHILD).is_none() {
             let root = tempfile::tempdir().unwrap();
             let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -4559,23 +4558,23 @@ mod tests {
             "with no watcher on the device, shown Files are read again on a timer"
         );
 
-        // A file opens in the device's file viewer, at the device's path.
+        // A file opens in a pane that reads it on the device, at the
+        // device's path, rather than in the Device files dialog.
         drop(app.update(Message::Sidebar(SidebarAction::OpenFile {
             key: key.clone(),
             path: path("src/main.rs"),
         })));
-        assert!(app.device_ui.open);
-        assert_eq!(app.device_ui.panel, Panel::Files);
-        assert_eq!(
-            app.device_ui.linked_file.as_deref(),
-            Some(Path::new("main.rs"))
+        assert!(!app.device_ui.open);
+        assert!(
+            app.cards.values().any(|runtime| matches!(
+                runtime,
+                CardRuntime::Repository(runtime)
+                    if runtime.files_on_device()
+                        && runtime.descriptor.worktree == key.canonical_path
+                        && runtime.selected_path() == Some(Path::new("src/main.rs"))
+            )),
+            "the file opens in a device pane"
         );
-        assert_eq!(
-            PathBuf::from(&app.device_ui.path),
-            key.canonical_path.join("src")
-        );
-        // The listing it asked for lands before the next row is pressed;
-        // the dialog is modal until it closes.
         let settle = |app: &mut Cagents| {
             app.device_ui.busy = false;
             app.device_ui.pending = None;
