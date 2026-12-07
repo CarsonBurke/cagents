@@ -15649,7 +15649,7 @@ fn resume_waits_for_the_exact_stopped_conversations_identity_to_publish() {
                     closing,
                     Err("The previous conversation could not be closed.".into()),
                 )));
-                assert!(app.chat_ui.phases.get(&card).is_none());
+                assert!(!app.chat_ui.phases.contains_key(&card));
                 drop(app.apply_workspace_model_update(acknowledge));
             }
             "replaced and returned" => {
