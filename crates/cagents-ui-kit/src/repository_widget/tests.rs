@@ -1869,7 +1869,6 @@ use crate::repository::Oid;
 use tempfile::tempdir;
 
 use super::*;
-use crate::diff_view::load_repository_diff;
 
 #[test]
 fn diff_scroll_range_matches_shaped_content_and_real_split_half_layout() {
