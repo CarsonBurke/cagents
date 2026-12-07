@@ -7047,6 +7047,69 @@ fn an_older_device_can_only_attach_an_exact_live_terminal_on_its_original_daemon
     }
 }
 
+/// Retry of a shared pane in a device window leaves the decision to the
+/// device: a terminal lost with a live proof is recovered by the device's
+/// daemon, which launches the replacement from the pane's captured source,
+/// and an ended one is relaunched through the capture-checked shared spawn
+/// on the device's daemon, the one the window uses. Neither looks for this
+/// computer's daemon lock or scans its processes.
+#[test]
+fn a_shared_device_retry_is_decided_by_the_device() {
+    let CardKind::Terminal(live) = restored_live_terminal("/bin/sh").kind else {
+        unreachable!()
+    };
+    let mut ended = live.clone();
+    ended.continuity = TerminalContinuity::Exited {
+        last_exit: TerminalExit {
+            code: Some(3),
+            signal: None,
+            occurred_at_unix_ms: 1,
+        },
+    };
+    let ended = fresh_terminal_relaunch(&ended).unwrap();
+    assert!(matches!(
+        terminal_start_mode(&ended),
+        Ok(TerminalStartMode::Spawn(_))
+    ));
+
+    let route = |session, shared, retry, reserved, device| {
+        terminal_start_route(session, shared, retry, reserved, device)
+    };
+    // Retry of a shared pane on a device.
+    assert_eq!(
+        route(&live, true, true, false, true),
+        TerminalStartRoute::Device
+    );
+    assert_eq!(
+        route(&ended, true, true, false, true),
+        TerminalStartRoute::Reconcile
+    );
+    // Opening a shared pane attaches the terminal its view's daemon hosts,
+    // and a reserved save completes there, on any computer.
+    for device in [false, true] {
+        assert_eq!(
+            route(&live, true, false, false, device),
+            TerminalStartRoute::Shared
+        );
+        assert_eq!(
+            route(&ended, true, true, true, device),
+            TerminalStartRoute::Shared
+        );
+    }
+    // A window-local pane on a device is the device's to recover too, and
+    // on this computer every Retry is reconciled here.
+    assert_eq!(
+        route(&live, false, false, false, true),
+        TerminalStartRoute::Device
+    );
+    for shared in [false, true] {
+        assert_eq!(
+            route(&live, shared, true, false, false),
+            TerminalStartRoute::Reconcile
+        );
+    }
+}
+
 /// All saved owners, including plain shells, use one metadata-only lane.
 #[test]
 fn restored_agents_attach_one_at_a_time_after_visible_cards_start() {

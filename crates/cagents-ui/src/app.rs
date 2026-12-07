@@ -289,6 +289,41 @@ enum TerminalStartMode {
     Spawn(LaunchRecipe),
 }
 
+/// Where a terminal start finds the terminal it attaches, or makes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TerminalStartRoute {
+    /// The exact terminal a shared view's daemon hosts, or the reserved save
+    /// that creates it.
+    Shared,
+    /// The selected device recovers its own saved terminal: its daemon
+    /// checks the loss under its recovery lease and, for a shared pane's
+    /// Retry, launches the replacement from the pane's captured source.
+    Device,
+    /// Reconciled from here. A shared pane's Retry of an ended terminal
+    /// launches the replacement through the capture-checked shared spawn on
+    /// the daemon this window uses, which on a device is the device's.
+    Reconcile,
+}
+
+/// How a start of `session` proceeds: `shared` when it attaches as a shared
+/// pane, `reserved` when it completes a reserved save, and `device` in a
+/// window on another computer.
+fn terminal_start_route(
+    session: &TerminalSession,
+    shared: bool,
+    explicit_retry: bool,
+    reserved: bool,
+    device: bool,
+) -> TerminalStartRoute {
+    if shared && (!explicit_retry || reserved) {
+        TerminalStartRoute::Shared
+    } else if device && session.continuity.live_proof().is_some() {
+        TerminalStartRoute::Device
+    } else {
+        TerminalStartRoute::Reconcile
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalStartIntent {
     Background,
@@ -6134,8 +6169,13 @@ impl Cagents {
         let shared = self.attaches_as_shared(card);
         let reserved = reservation.is_some();
         let shared_retry = self.pane_is_shared(card) && explicit_retry && !reserved;
-        let device_recovery =
-            crate::device::is_remote() && session.continuity.live_proof().is_some();
+        let route = terminal_start_route(
+            &session,
+            shared,
+            explicit_retry,
+            reserved,
+            crate::device::is_remote(),
+        );
         let terminal = if shared_retry && session.continuity.live_proof().is_none() {
             session.predecessor.unwrap_or(session.id)
         } else {
@@ -6171,7 +6211,7 @@ impl Cagents {
                 };
                 let mut created = false;
                 let mut save_failure = None;
-                let (recovered, mode) = if shared && (!explicit_retry || reserved) {
+                let (recovered, mode) = if route == TerminalStartRoute::Shared {
                     let crate::terminal::ReadyDaemon { socket, mut client } =
                         crate::terminal::connect_ready_daemon()
                             .map_err(|error| error.to_string())?;
@@ -6196,7 +6236,7 @@ impl Cagents {
                     };
                     let hosted = hosted.ok_or(SHARED_TERMINAL_DISCONNECTED)?;
                     shared_terminal_attachment(hosted.session, client.proof().clone(), socket)
-                } else if device_recovery {
+                } else if route == TerminalStartRoute::Device {
                     let requested = intent != TerminalStartIntent::Background;
                     recover_device_terminal(
                         session,
