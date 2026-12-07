@@ -141,15 +141,16 @@ fn peer_replacement_keeps_the_document_until_its_recovery_is_resolved() {
     }
 }
 
-#[tokio::test]
-async fn completing_file_recovery_releases_the_peer_replacement_notice() {
-    use crate::operation_recovery::Action;
-    use cosmic::iced::futures::StreamExt;
+fn editor_notice(app: &Cagents, card: CardId) -> Option<&crate::app::LoggedNotice> {
+    app.notices
+        .recent()
+        .find(|entry| entry.notice.key == Some(NoticeKey::SharedEditorChange(card)))
+}
 
-    let (mut app, mut view, pane) = fixture_with_editor(FileState::Clean);
-    let (runtime, identity) = RepositoryRuntime::open_fixture(pane.id, "notes.txt", "saved\n");
-    app.cards
-        .insert(pane.id, CardRuntime::Repository(Box::new(runtime)));
+fn report_editor_recovery(
+    app: &mut Cagents,
+    identity: repository_widget::AsyncIdentity,
+) -> crate::recovery_authority::RecoveryAuthority {
     let authority = crate::recovery_authority::RecoverySlot::reserve()
         .unwrap()
         .retain("pending editor cleanup".into(), || Ok(()));
@@ -165,18 +166,17 @@ async fn completing_file_recovery_releases_the_peer_replacement_notice() {
             }),
         },
     ));
-    assert!(editor(&app, pane.id).has_editor_recovery());
+    authority
+}
 
-    let mut replacement = editor(&app, pane.id).descriptor.clone();
-    replacement.selected_file = Some("replacement.txt".into());
-    view.panes[0].kind = CardKind::Repository(replacement.clone());
-    let owned = HashSet::from([pane.id]);
-    let _ = app.project_shared_view(&view, &owned);
-    let notice = || NoticeKey::SharedEditorChange(pane.id);
-    assert!(app.notice_stands(notice()));
+async fn finish_file_recovery(
+    app: &mut Cagents,
+    authority: crate::recovery_authority::RecoveryAuthority,
+) {
+    use crate::operation_recovery::Action;
+    use cosmic::iced::futures::StreamExt;
 
     let retry = app.update(Message::OperationRecovery(Action::Retry(authority)));
-    assert!(app.notice_stands(notice()));
     let mut stream = iced::runtime::task::into_stream(retry).unwrap();
     let finished = tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(action) = stream.next().await {
@@ -192,14 +192,128 @@ async fn completing_file_recovery_releases_the_peer_replacement_notice() {
     .await
     .unwrap();
     let _ = app.update(finished);
-    assert!(!editor(&app, pane.id).blocks_navigation());
-    assert!(!app.notice_stands(notice()));
-    assert!(
-        !app.shared_views
-            .retained_editor_changes
-            .contains_key(&pane.id)
-    );
+}
 
-    let _ = app.project_shared_view(&view, &owned);
-    assert_eq!(editor(&app, pane.id).descriptor, replacement);
+#[tokio::test]
+async fn completing_file_recovery_releases_notices_for_replaced_and_removed_editors() {
+    for peer_removes in [false, true] {
+        let (mut app, mut view, pane) = fixture_with_editor(FileState::Clean);
+        let (runtime, identity) = RepositoryRuntime::open_fixture(pane.id, "notes.txt", "saved\n");
+        app.cards
+            .insert(pane.id, CardRuntime::Repository(Box::new(runtime)));
+        let authority = report_editor_recovery(&mut app, identity);
+        assert!(editor(&app, pane.id).has_editor_recovery());
+
+        let mut replacement = editor(&app, pane.id).descriptor.clone();
+        replacement.selected_file = Some("replacement.txt".into());
+        let mut owned = HashSet::new();
+        if peer_removes {
+            view.panes.clear();
+            view.retired.push(pane.id);
+        } else {
+            view.panes[0].kind = CardKind::Repository(replacement.clone());
+            owned.insert(pane.id);
+        }
+        let _ = app.project_shared_view(&view, &owned);
+        let original_notice = editor_notice(&app, pane.id).unwrap();
+        assert!(
+            original_notice
+                .notice
+                .message
+                .contains("Retry file recovery")
+        );
+        let notice_id = original_notice.id;
+        let _ = app.project_shared_view(&view, &owned);
+        assert_eq!(editor_notice(&app, pane.id).unwrap().id, notice_id);
+
+        finish_file_recovery(&mut app, authority).await;
+        assert!(!editor(&app, pane.id).blocks_navigation());
+        assert!(editor_notice(&app, pane.id).is_none());
+        assert!(
+            !app.shared_views
+                .retained_editor_changes
+                .contains_key(&pane.id)
+        );
+
+        let _ = app.project_shared_view(&view, &owned);
+        if peer_removes {
+            assert!(!app.card_state(pane.id).unwrap().existence.is_open());
+        } else {
+            assert_eq!(editor(&app, pane.id).descriptor, replacement);
+        }
+    }
+}
+
+#[tokio::test]
+async fn peer_change_guidance_tracks_save_recovery_without_reopening_a_dismissed_notice() {
+    for dismissed in [false, true] {
+        let (mut app, mut view, pane) = fixture_with_editor(FileState::Clean);
+        let (runtime, completion) = RepositoryRuntime::post_persist_failure_fixture(pane.id);
+        assert!(runtime.is_saving());
+        let mut replacement = runtime.descriptor.clone();
+        replacement.selected_file = Some("replacement.txt".into());
+        app.card_state_mut(pane.id).unwrap().kind =
+            CardKind::Repository(runtime.descriptor.clone());
+        app.cards
+            .insert(pane.id, CardRuntime::Repository(Box::new(runtime)));
+        view.panes[0].kind = CardKind::Repository(replacement.clone());
+        let owned = HashSet::from([pane.id]);
+        let _ = app.project_shared_view(&view, &owned);
+        let waiting = editor_notice(&app, pane.id).unwrap();
+        assert!(
+            waiting
+                .notice
+                .message
+                .contains("Wait for the editor's save")
+        );
+        let waiting_id = waiting.id;
+        if dismissed {
+            app.notices.dismiss(waiting_id);
+        }
+
+        let RepositoryAction::SaveFinished { ref identity, .. } = completion else {
+            panic!("the save fixture must produce a save receipt");
+        };
+        let identity = identity.clone();
+        let _ = app.update(Message::Repository(completion));
+        assert!(editor(&app, pane.id).has_durability_warning());
+        if !dismissed {
+            let durability = editor_notice(&app, pane.id).unwrap();
+            assert_ne!(durability.id, waiting_id);
+            assert!(
+                durability
+                    .notice
+                    .message
+                    .contains("Resolve the save warning")
+            );
+        }
+
+        let authority = report_editor_recovery(&mut app, identity);
+        assert!(editor(&app, pane.id).has_editor_recovery());
+        if !dismissed {
+            assert!(
+                editor_notice(&app, pane.id)
+                    .unwrap()
+                    .notice
+                    .message
+                    .contains("Retry file recovery")
+            );
+        }
+        finish_file_recovery(&mut app, authority).await;
+        assert!(editor(&app, pane.id).has_durability_warning());
+        let _ = app.project_shared_view(&view, &owned);
+        if dismissed {
+            assert!(editor_notice(&app, pane.id).is_none());
+            replacement.selected_file = Some("new-replacement.txt".into());
+            view.panes[0].kind = CardKind::Repository(replacement);
+            let _ = app.project_shared_view(&view, &owned);
+        }
+        assert!(
+            editor_notice(&app, pane.id)
+                .unwrap()
+                .notice
+                .message
+                .contains("Resolve the save warning")
+        );
+    }
 }

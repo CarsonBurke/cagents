@@ -223,7 +223,6 @@ impl Cagents {
             self.persist();
         }
         if let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) {
-            let settled = !runtime.blocks_navigation();
             let navigation = runtime.navigation();
             let stored = self.durable.repository_navigation.get(&card);
             if stored != navigation.as_ref() {
@@ -236,10 +235,8 @@ impl Cagents {
                 // No view reads where an editor is.
                 tasks.push(self.save_snapshot_soon());
             }
-            if settled {
-                self.clear_retained_editor_change(card);
-            }
         }
+        self.refresh_retained_editor_change(card);
         // A queued refresh discards this result and advances the list
         // generation. Keep navigation parked until its replacement
         // lands, rather than opening a file without its Git status.
