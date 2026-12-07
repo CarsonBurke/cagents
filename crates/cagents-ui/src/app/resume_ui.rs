@@ -4970,7 +4970,7 @@ mod tests {
         other_account.id = TerminalId::new();
         other_account.launch.recipe.environment.insert(
             "CLAUDE_CONFIG_DIR".into(),
-            root.join("other-account").into_os_string(),
+            root.join("other-account").to_str().unwrap().to_owned(),
         );
         assert_eq!(app.refused_close_of(&other_account), None);
         assert!(app.awaits_stop(original, &source));
