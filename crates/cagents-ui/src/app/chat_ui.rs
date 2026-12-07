@@ -2775,6 +2775,12 @@ struct CachedItem {
     item: Option<Arc<chat::Item>>,
     /// Unique presentation identity for retained turns, including tail collisions.
     revision: u64,
+    /// Changes only when the item is presented anew rather than carried on
+    /// from the one before, with new scroll memory, figures and layout
+    /// caches. A Markdown block is kept by its own content and this, so a
+    /// streamed update does not build every block again, but a kept block
+    /// never outlives the handles it was built with.
+    presentation: u64,
     diagnostic: bool,
     report_expanded: Option<bool>,
     /// The body as the Markdown parser is given it, resumed on each append.
@@ -3152,6 +3158,9 @@ impl CachedItem {
         let stamp = previous.as_ref().and_then(|cached| cached.stamp.clone());
         // Weak descriptors survive append publication; only mounted row owners
         // retain glyphs. Each leaf independently proves styled-prefix lineage.
+        let presentation = previous
+            .as_ref()
+            .map_or_else(Self::next_revision, |cached| cached.presentation);
         let flow_cache = previous
             .as_ref()
             .map(|cached| cached.flow_cache.clone())
@@ -3313,6 +3322,7 @@ impl CachedItem {
             token: ChangeToken::of(content),
             item,
             revision: Self::next_revision(),
+            presentation,
             source: markdown_source::Source::default(),
             prose_start: logical_prose::ProseStart::Markdown,
             reference_rows: None,

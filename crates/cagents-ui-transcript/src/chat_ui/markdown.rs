@@ -1309,6 +1309,57 @@ impl Text {
         self.spans.text.is_empty()
     }
 
+    /// Feeds `state` everything this text draws or copies as: its text, how
+    /// each run is set and where it links, its pull request labels and its
+    /// formulas. Two texts that feed the same draw the same, so a block kept
+    /// by this need not be built again when a reparse gives the same text.
+    pub fn fingerprint(&self, state: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        let spans = &*self.spans;
+        spans.text.hash(state);
+        spans.runs.len().hash(state);
+        for run in &spans.runs {
+            let Attributes {
+                strikethrough,
+                strong,
+                emphasis,
+                code,
+            } = run.attributes;
+            (run.end, &run.link, strikethrough, strong, emphasis, code).hash(state);
+            match run.inline {
+                None => 0u8.hash(state),
+                Some(Inline::Glyph(glyph)) => (1u8, std::mem::discriminant(&glyph)).hash(state),
+                Some(Inline::Label) => 2u8.hash(state),
+                Some(Inline::Math { delimiters }) => {
+                    (3u8, std::mem::discriminant(&delimiters)).hash(state)
+                }
+            }
+        }
+        let Some(inlines) = spans.inlines.as_deref() else {
+            return state.write_u8(0);
+        };
+        let Inlines {
+            glyphs,
+            copies,
+            tips,
+            formulas,
+        } = inlines;
+        state.write_u8(1);
+        glyphs.len().hash(state);
+        for (span, glyph) in glyphs {
+            (span, std::mem::discriminant(glyph)).hash(state);
+        }
+        copies.hash(state);
+        tips.len().hash(state);
+        for (spans, tip) in tips {
+            (spans, tip.address(), tip.text()).hash(state);
+        }
+        formulas.len().hash(state);
+        for (span, formula) in formulas {
+            (span, &formula.source, formula.display).hash(state);
+        }
+    }
+
     /// Where this text's pull request links draw their glyphs, and what
     /// their labels copy as; `None` when it shows none.
     pub fn inlines(&self) -> Option<Arc<Inlines>> {
