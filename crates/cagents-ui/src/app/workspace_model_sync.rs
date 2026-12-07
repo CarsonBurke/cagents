@@ -3807,6 +3807,7 @@ impl Cagents {
         // authority from the old registry. The new scope must initialize
         // before that exact still-selected intent can open anything.
         let deferred_default = self.shared_views.deferred_default.take();
+        self.clear_retained_editor_changes();
         self.shared_views = super::shared_views::State::for_workspace(&self.durable);
         self.shared_views.deferred_default = deferred_default;
         self.clear_closed_chat_drafts();

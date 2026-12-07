@@ -424,6 +424,8 @@ enum NoticeKey {
     TerminalStart(CardId),
     /// Restoring this card from the window's saved state at startup.
     CardRestore(CardId),
+    /// An incoming shared change held behind this editor's unsaved work.
+    SharedEditorChange(CardId),
     /// Closing this pane, which waits for another pane's close to finish.
     CloseWaiting(CardId),
     /// Putting the conversations that lost their connection back on it.

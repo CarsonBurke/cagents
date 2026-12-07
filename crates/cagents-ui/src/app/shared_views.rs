@@ -469,6 +469,12 @@ pub(super) struct TerminalRetirement {
     pub(super) sequence: u64,
 }
 
+#[derive(Clone)]
+struct RetainedEditorChange {
+    original: CardKind,
+    incoming: CardKind,
+}
+
 #[derive(Default)]
 pub(super) struct State {
     /// Panes going back to the project they work in, each waiting for the
@@ -583,6 +589,7 @@ pub(super) struct State {
     /// nothing publishes it or closes it for being absent meanwhile.
     pub(super) refused_creations: Revisioned<HashMap<CardId, String>>,
     retained: Revisioned<HashSet<CardId>>,
+    retained_editor_changes: HashMap<CardId, RetainedEditorChange>,
     /// Exact chat identity retired by an authoritative view, never inferred from EOF.
     pub closed_chats: HashMap<CardId, crate::chat::Session>,
     /// Last actual canonical descriptors, before optimistic local edits.
@@ -938,6 +945,7 @@ impl State {
             unqueued_creations,
             refused_creations,
             retained,
+            retained_editor_changes,
             closed_chats,
             observed_chats,
             observed_terminals,
@@ -997,6 +1005,7 @@ impl State {
             unqueued_creations: unqueued_creations.clone(),
             refused_creations: refused_creations.clone(),
             retained: retained.clone(),
+            retained_editor_changes: retained_editor_changes.clone(),
             closed_chats: closed_chats.clone(),
             observed_chats: observed_chats.clone(),
             observed_terminals: observed_terminals.clone(),
@@ -5610,6 +5619,53 @@ impl Cagents {
         members.into_iter().map(|(_, card)| card).collect()
     }
 
+    fn report_retained_editor_change(
+        &mut self,
+        card: CardId,
+        original: &CardKind,
+        incoming: &CardKind,
+    ) {
+        if self
+            .shared_views
+            .retained_editor_changes
+            .get(&card)
+            .is_some_and(|known| &known.original == original && &known.incoming == incoming)
+        {
+            return;
+        }
+        self.clear_retained_editor_change(card);
+        self.shared_views.retained_editor_changes.insert(
+            card,
+            RetainedEditorChange {
+                original: original.clone(),
+                incoming: incoming.clone(),
+            },
+        );
+        self.report_notice(
+            TransientNotice::warning(
+                "Another client changed this pane. Save or discard its unsaved edits before adopting that change.",
+            )
+            .with_key(NoticeKey::SharedEditorChange(card)),
+        );
+    }
+
+    pub(super) fn clear_retained_editor_change(&mut self, card: CardId) {
+        if self
+            .shared_views
+            .retained_editor_changes
+            .remove(&card)
+            .is_some()
+        {
+            self.resolve_notice(NoticeKey::SharedEditorChange(card));
+        }
+    }
+
+    pub(super) fn clear_retained_editor_changes(&mut self) {
+        for card in std::mem::take(&mut self.shared_views.retained_editor_changes).into_keys() {
+            self.resolve_notice(NoticeKey::SharedEditorChange(card));
+        }
+    }
+
     /// `listed` holds every pane the registry's raw views list, which
     /// projecting a view leaves as it is.
     fn project_shared_view_with_cards(
@@ -5694,6 +5750,7 @@ impl Cagents {
             {
                 continue;
             }
+            self.clear_retained_editor_change(id);
             let (pending, saved_copy) = self.preserve_pending_shared_upgrade(id);
             tasks.push(pending);
             retained_upgrades.extend(saved_copy);
@@ -5965,6 +6022,14 @@ impl Cagents {
                 let exposure = self.exposure(pane.id);
                 self.readmit_held_terminal(pane.id, exposure);
             }
+            if let Some((true, saved)) = &existing
+                && **saved != pane.kind
+                && matches!(self.cards.get(&pane.id), Some(CardRuntime::Repository(runtime)) if runtime.is_dirty() || runtime.is_saving())
+            {
+                self.report_retained_editor_change(pane.id, saved, &pane.kind);
+                continue;
+            }
+            self.clear_retained_editor_change(pane.id);
             match existing {
                 Some((true, saved)) => {
                     // A resume can be published before its reply. A first send
@@ -5978,14 +6043,6 @@ impl Cagents {
                             || (session.is_unstarted()
                                 && matches!(self.card_state(pane.id).and_then(|card| self.shared_first_send_source(card)),
                                     Some(CardKind::Chat(source)) if source.id == session.id)));
-                    if *saved != pane.kind
-                        && matches!(self.cards.get(&pane.id), Some(CardRuntime::Repository(runtime)) if runtime.is_dirty() || runtime.is_saving())
-                    {
-                        self.status = Some(TransientNotice::warning(
-                            "Another client changed this pane. Save or discard its unsaved edits before adopting that change.",
-                        ));
-                        continue;
-                    }
                     // Start a new conversation keeps the pane's allocation, so
                     // a window still showing the stopped conversation it
                     // replaced would otherwise keep showing it, with actions
@@ -6496,6 +6553,7 @@ impl Cagents {
     /// The pane leaves the strip later, in one edit with everything else the
     /// projection changes there: see `SharedViews::strip_detached`.
     fn detach_shared_pane(&mut self, id: CardId) {
+        self.clear_retained_editor_change(id);
         self.shared_views.defaults.remove(&id);
         Arc::make_mut(&mut self.durable)
             .pending_terminal_creations
