@@ -803,33 +803,42 @@ fn a_device_file_opens_as_a_dialog_that_escape_closes() {
 /// does, so Close is never under the toggle.
 #[test]
 fn the_toolbar_clears_the_inspector_toggle() {
-    let (mut runtime, _handle) = super::tests::furnished_runtime();
-    let images = show_images(&mut runtime, 2);
-    let gallery = Gallery::new(&runtime, &images[0].0).unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (_, target, _) = viewing(&mut app);
+    let host = ViewerHost::Pane(target);
+    // Zoomed in on a small picture, the readout is at its widest.
+    drop(app.update(Message::ChatUi(Action::ImageZoom(host, true))));
+    drop(app.update(Message::ChatUi(Action::ImageZoomed(host, Some(10_000)))));
+    let gallery = app.image_viewer(host).unwrap();
+    assert_eq!(gallery.zoom_label(), "10000%");
     let renderer = crate::app::tests::headless_renderer();
     let clearance = crate::app::pane_inspector::TOGGLE_CLEARANCE;
-    let width = 640.0;
-    let mut element = gallery.pane_view(runtime.target, clearance);
-    let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(width, 600.0));
-    let accessible = element.as_widget().a11y_nodes(
-        iced::advanced::Layout::new(&node),
-        &tree,
-        iced::mouse::Cursor::Unavailable,
-    );
-    let close = crate::app::chat_ui::test_support::button_bounds(&accessible, "Close image")
-        .expect("the toolbar names its Close button");
-    // Close ends the toolbar's row, and the row ends where the clearance
-    // begins.
-    let row_end = node.bounds().width - clearance;
-    assert!(
-        close.x1 as f32 <= row_end + 0.5,
-        "{close:?} reaches past {row_end}"
-    );
-    let toolbar = node.children()[0].bounds();
-    assert!(
-        toolbar.x + toolbar.width <= row_end + 0.5,
-        "the toolbar {toolbar:?} reaches under the toggle at {row_end}"
-    );
+    // A pane as narrow as the transcript allows keeps every command too.
+    for width in [360.0_f32, 640.0] {
+        let mut element = gallery.pane_view(target, clearance);
+        let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(width, 600.0));
+        let accessible = element.as_widget().a11y_nodes(
+            iced::advanced::Layout::new(&node),
+            &tree,
+            iced::mouse::Cursor::Unavailable,
+        );
+        // Close ends the toolbar's row, and the row ends where the clearance
+        // begins; every command before it is in the row too.
+        let row_end = node.bounds().width - clearance;
+        for label in ["Previous image", "Copy image", "Zoom in", "Close image"] {
+            let button = crate::app::chat_ui::test_support::button_bounds(&accessible, label)
+                .unwrap_or_else(|| panic!("the toolbar names {label:?} at {width}"));
+            assert!(
+                button.x0 >= 0.0 && button.x1 as f32 <= row_end + 0.5,
+                "{label} {button:?} reaches past {row_end} at {width}"
+            );
+        }
+        let toolbar = node.children()[0].bounds();
+        assert!(
+            toolbar.x + toolbar.width <= row_end + 0.5,
+            "the toolbar {toolbar:?} reaches under the toggle at {row_end} at {width}"
+        );
+    }
 }
 
 /// The viewer browses the gallery the reader opened, not every picture of the
@@ -939,8 +948,8 @@ fn the_toolbar_names_its_icons_and_explains_what_it_cannot_do() {
     ] {
         assert!(!find(&shown, label).1, "{label} is enabled: {shown:?}");
     }
-    // A draft's attachment has no file another app may open, and the
-    // control says so instead of looking broken.
+    // A draft's attachment is the app's own stored copy, which it hands to
+    // no other app, and the control says so instead of looking broken.
     let attachment = Gallery::attachment(
         None,
         chat::Attachment::file("/fixture/picture.png"),
@@ -952,7 +961,7 @@ fn the_toolbar_names_its_icons_and_explains_what_it_cannot_do() {
     assert!(disabled);
     assert_eq!(
         description.as_deref(),
-        Some("This image has no file another app can open")
+        Some("Cagents keeps its own copy of this image, which opens only here")
     );
 }
 

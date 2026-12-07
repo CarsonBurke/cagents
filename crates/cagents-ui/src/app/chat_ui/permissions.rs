@@ -84,6 +84,9 @@ fn denial_control_id(card: CardId, tool: &str, retry: bool) -> widget::Id {
     )
 }
 
+/// The surface width below which the page tabs tighten their insets.
+const COMPACT_TABS: f32 = 360.0;
+
 /// Why a settings control can't act: the conversation can't take a change now.
 const UNAVAILABLE: &str = "The conversation can't take changes right now";
 
@@ -188,7 +191,7 @@ impl Runtime {
                     }
                 })
                 .collect(),
-                true,
+                width < COMPACT_TABS,
             ));
         }
         if self.permissions_form.page != Page::Blocked {
@@ -497,8 +500,9 @@ impl Runtime {
                     row.push(
                         crate::ui_controls::icon_button(
                             crate::ui_controls::Icon::Delete,
-                            "Remove this context",
+                            "Remove context",
                         )
+                        .name(format!("Remove context {}", entry.text))
                         .disabled_reason(UNAVAILABLE)
                         .on_press_maybe(enabled.then(|| {
                             action(Action::PermissionSetting(

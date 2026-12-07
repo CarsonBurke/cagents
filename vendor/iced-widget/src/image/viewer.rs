@@ -362,7 +362,7 @@ where
 }
 
 /// The local state of a [`Viewer`].
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy)]
 pub struct State {
     scale: f32,
     starting_offset: Vector,
@@ -414,16 +414,31 @@ impl State {
     }
 
     /// Returns the [`State`] zoomed by `factor` about the center of the
-    /// [`Viewer`], as a wheel turned over its center would, with the result
-    /// clamped to `min..=max`. A zoom at or below the fitted size recenters
-    /// the image, which then fits the viewer.
-    pub fn zoomed(self, factor: f32, min: f32, max: f32) -> Self {
+    /// [`Viewer`], with the result clamped to `min..=max`. `fitted` is the
+    /// image's size at a scale of `1.0` within the viewer's `bounds`. As a
+    /// wheel turn does, the zoom recenters each axis the image no longer
+    /// overflows.
+    pub fn zoomed(
+        self,
+        factor: f32,
+        min: f32,
+        max: f32,
+        fitted: Size,
+        bounds: Size,
+    ) -> Self {
         let scale = (self.scale * factor).clamp(min, max);
-        let offset = if scale <= 1.0 {
-            Vector::default()
-        } else {
-            self.current_offset * (scale / self.scale)
+        let ratio = scale / self.scale;
+        let axis = |offset: f32, fitted: f32, bounds: f32| {
+            if fitted * scale > bounds {
+                offset * ratio
+            } else {
+                0.0
+            }
         };
+        let offset = Vector::new(
+            axis(self.current_offset.x, fitted.width, bounds.width),
+            axis(self.current_offset.y, fitted.height, bounds.height),
+        );
         Self {
             scale,
             starting_offset: offset,

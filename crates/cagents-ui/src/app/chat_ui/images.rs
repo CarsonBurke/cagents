@@ -49,7 +49,7 @@ impl Fit {
     }
 }
 
-/// Where Open externally sends an image.
+/// Where Open in another app sends an image.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::app) enum External {
     /// A web address, or a file on this computer, for the system's opener.
@@ -1359,7 +1359,9 @@ impl Gallery {
             ZOOM_STEP.recip()
         };
         let state = self.geometry.state.get();
-        self.set_view(state.zoomed(factor, MIN_ZOOM, MAX_ZOOM));
+        // Unmeasured, nothing has panned yet, so recentering loses nothing.
+        let (fitted, bounds) = self.geometry.measure.get().unwrap_or_default();
+        self.set_view(state.zoomed(factor, MIN_ZOOM, MAX_ZOOM, fitted, bounds));
     }
     /// The zoom relative to the fitted picture.
     pub(in crate::app) fn zoom_scale(&self) -> f32 {
@@ -1387,7 +1389,9 @@ impl Gallery {
         };
         let readout = crate::interaction::tooltip(
             crate::ui_controls::button::quiet(label)
-                .keep_room_for(["Fit", "100%", "1000%"])
+                // Room for a small picture zoomed far in, so the zoom
+                // buttons beside it stay under the pointer as it grows.
+                .keep_room_for(["Fit", "100%", "10000%"])
                 .name("Fit to the viewer")
                 .description(description)
                 .on_press(action(Action::ImageFit(host))),
@@ -1412,7 +1416,7 @@ impl Gallery {
         ])
     }
 
-    /// Where Open externally sends the shown image, if anywhere.
+    /// Where Open in another app sends the shown image, if anywhere.
     pub(super) fn external(&self) -> Option<External> {
         self.entry_external(&self.entries[self.selected])
     }
@@ -1575,7 +1579,11 @@ impl Gallery {
         let open_externally: Element<'_, Message> =
             crate::ui_controls::icon_button(Icon::PopOut, "Open in another app")
                 .on_press_maybe(self.external().map(|_| action(Action::ImageExternal(host))))
-                .disabled_reason(NO_EXTERNAL_FILE)
+                .disabled_reason(if entry.managed {
+                    STORED_COPY
+                } else {
+                    NO_EXTERNAL_FILE
+                })
                 .into();
         toolbar.extend([
             iced::widget::Space::new().width(Length::Fill).into(),
@@ -1677,6 +1685,10 @@ fn primary_chord(key: &str) -> String {
 /// Why Open in another app can't be pressed: the picture came inside the
 /// conversation or the draft, or from a path the viewer can't hand on.
 const NO_EXTERNAL_FILE: &str = "This image has no file another app can open";
+/// Why an image the app stores itself, such as a conversation's picture or a
+/// draft's attachment, doesn't open in another app: its path is only a hint,
+/// and the app hands on no file it hasn't verified.
+const STORED_COPY: &str = "Cagents keeps its own copy of this image, which opens only here";
 
 /// The zoom range, relative to the picture fitted to the viewer.
 const MIN_ZOOM: f32 = 0.1;

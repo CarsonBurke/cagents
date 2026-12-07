@@ -27,13 +27,17 @@ pub(super) struct View {
     /// How large the picture is drawn, in percent of its own size; `None`
     /// until the canvas has measured it.
     pub(super) percent: Cell<Option<u32>>,
+    /// The picture's fitted size and the viewer's bounds, as the canvas last
+    /// laid them out; `None` until then.
+    pub(super) measure: Cell<Option<(Size, Size)>>,
 }
 
 impl View {
-    /// Whether the picture is drawn fitted to the viewer, neither zoomed nor
-    /// panned.
+    /// Whether the picture is drawn fitted to the viewer. A fitted picture
+    /// can't pan, so its scale alone decides, within the drift of zooming in
+    /// and back out.
     pub(super) fn fitted(&self) -> bool {
-        self.state.get() == viewer::State::default()
+        (self.state.get().scale() - 1.0).abs() < 1e-3
     }
 }
 
@@ -164,7 +168,16 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Canvas<'_> {
             event,
             Event::Window(_) | Event::Mouse(mouse::Event::WheelScrolled { .. })
         ) {
-            let percent = self.percent(renderer, &geometry, layout.bounds().size());
+            let bounds = layout.bounds().size();
+            let fitted = viewer::scaled_image_size(
+                renderer,
+                &self.handle,
+                &viewer::State::default(),
+                bounds,
+                CONTENT_FIT,
+            );
+            self.geometry.measure.set(Some((fitted, bounds)));
+            let percent = self.percent(renderer, &geometry, bounds);
             if percent.is_some() && percent != self.geometry.percent.get() {
                 shell.publish(action(Action::ImageZoomed(self.host, percent)));
             }
@@ -278,6 +291,17 @@ mod tests {
         };
         let zoomed = scale(&tree);
         assert!(zoomed.width > 200.0);
+        // The wheel tells the toolbar how large the picture is now drawn:
+        // the 1 px picture fitted at 200 px, then zoomed in.
+        assert!(
+            matches!(
+                messages.as_slice(),
+                [Message::ChatUi(Action::ImageZoomed(ViewerHost::Dialog, Some(percent)))]
+                    if *percent > 20_000
+            ),
+            "{messages:?}"
+        );
+        assert!(!geometry.fitted());
         let mut redraw = element(0);
         tree.diff(redraw.as_widget_mut());
         assert_eq!(scale(&tree), zoomed);

@@ -1305,6 +1305,7 @@ impl Cagents {
                 crate::interaction::tooltip(
                     crate::ui_controls::field::checkbox(find.case_sensitive)
                         .label("Aa")
+                        .name("Match case")
                         .on_toggle(move |_| message(Action::Case(card))),
                     "Match case",
                 ),
