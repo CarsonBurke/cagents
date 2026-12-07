@@ -387,6 +387,25 @@ impl HostLease {
         inherited: Option<File>,
         before_write: impl FnOnce(&File, &[u8]) -> io::Result<()>,
     ) -> Result<Self, PlatformError> {
+        Self::acquire_with_copy_observation(
+            paths,
+            proof,
+            inherited,
+            before_write,
+            lease_taker_exited,
+            |_| std::thread::sleep(PREDECESSOR_COPY_POLL),
+        )
+    }
+
+    #[cfg(any(feature = "host", feature = "test-support"))]
+    fn acquire_with_copy_observation(
+        paths: &RuntimePaths,
+        proof: &HostSessionProof,
+        inherited: Option<File>,
+        before_write: impl FnOnce(&File, &[u8]) -> io::Result<()>,
+        taker_exited: impl Fn(&File) -> bool,
+        mut wait: impl FnMut(LeaseWait),
+    ) -> Result<Self, PlatformError> {
         prepare_runtime_directory(&paths.directory)?;
         let shared_handoff = inherited.is_some();
         let mut inherited = inherited;
@@ -400,7 +419,7 @@ impl HostLease {
         let grace = std::time::Instant::now() + PREDECESSOR_COPY_GRACE;
         let copies_closing = |lock: &File, taken: bool| {
             std::time::Instant::now() < grace
-                && (taken || lease_taker_exited(lock))
+                && (taken || taker_exited(lock))
                 && recorded_owner_exited(lock)
         };
         let mut shared_probe_since = None;
@@ -433,28 +452,33 @@ impl HostLease {
                 return Err(io::Error::last_os_error().into());
             }
             lock.set_permissions(fs::Permissions::from_mode(PRIVATE_FILE_MODE))?;
-            match try_inventory_lease(&lock, || !shared_handoff && copies_closing(&lock, false))? {
+            let waiting = match try_inventory_lease(&lock, || {
+                !shared_handoff && copies_closing(&lock, false)
+            })? {
                 InventoryLeaseAttempt::Acquired => break (lock, maintenance),
-                InventoryLeaseAttempt::WaitForCopies => {}
+                InventoryLeaseAttempt::WaitForCopies => LeaseWait::InheritedLock,
                 InventoryLeaseAttempt::SharedProbe
                     if shared_probe_since
                         .get_or_insert_with(std::time::Instant::now)
                         .elapsed()
-                        < instance::PEER_PROBE_ALLOWANCE => {}
+                        < instance::PEER_PROBE_ALLOWANCE =>
+                {
+                    LeaseWait::SharedProbe
+                }
                 InventoryLeaseAttempt::Held | InventoryLeaseAttempt::SharedProbe => {
                     return Err(PlatformError::AlreadyRunning {
                         path: paths.socket.clone(),
                     });
                 }
-            }
+            };
             drop((lock, maintenance));
-            std::thread::sleep(PREDECESSOR_COPY_POLL);
+            wait(waiting);
         };
         // Holding the lease, only the predecessor's copies can still listen.
         loop {
             match recover_stale_socket(&paths.socket) {
                 Err(PlatformError::AlreadyRunning { .. }) if copies_closing(&lock, true) => {
-                    std::thread::sleep(PREDECESSOR_COPY_POLL);
+                    wait(LeaseWait::InheritedListener);
                 }
                 result => break result?,
             }
@@ -653,6 +677,14 @@ const PREDECESSOR_COPY_GRACE: std::time::Duration = std::time::Duration::from_se
 #[cfg(any(feature = "host", feature = "test-support"))]
 const PREDECESSOR_COPY_POLL: std::time::Duration = std::time::Duration::from_millis(5);
 
+#[cfg(any(feature = "host", feature = "test-support"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LeaseWait {
+    InheritedLock,
+    SharedProbe,
+    InheritedListener,
+}
+
 enum InventoryLeaseAttempt {
     Acquired,
     WaitForCopies,
@@ -728,34 +760,39 @@ fn lease_taker_exited(lock: &File) -> bool {
         let (Ok(metadata), Ok(locks)) = (lock.metadata(), fs::read_to_string("/proc/locks")) else {
             return false;
         };
-        let inode = metadata.ino().to_string();
-        let mut takers = 0;
-        for line in locks.lines() {
-            // `N: FLOCK ADVISORY WRITE PID MAJOR:MINOR:INODE START END`;
-            // a blocked waiter's line has `->` after the number.
-            let fields = line.split_ascii_whitespace().collect::<Vec<_>>();
-            if fields.get(1) != Some(&"FLOCK")
-                || fields.get(5).and_then(|id| id.rsplit(':').next()) != Some(inode.as_str())
-            {
-                continue;
-            }
-            takers += 1;
-            let exited = match fields[4].parse::<u32>() {
-                Ok(0) => true,
-                Ok(pid) => pid > 1 && recorded_daemon_exited(pid).unwrap_or(false),
-                Err(_) => false,
-            };
-            if !exited {
-                return false;
-            }
-        }
-        takers > 0
+        lease_taker_exited_from(metadata.ino(), &locks)
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = lock;
         false
     }
+}
+
+#[cfg(all(target_os = "linux", any(feature = "host", feature = "test-support")))]
+fn lease_taker_exited_from(inode: u64, locks: &str) -> bool {
+    let inode = inode.to_string();
+    let mut takers = 0;
+    for line in locks.lines() {
+        // `N: FLOCK ADVISORY WRITE PID MAJOR:MINOR:INODE START END`;
+        // a blocked waiter's line has `->` after the number.
+        let fields = line.split_ascii_whitespace().collect::<Vec<_>>();
+        if fields.get(1) != Some(&"FLOCK")
+            || fields.get(5).and_then(|id| id.rsplit(':').next()) != Some(inode.as_str())
+        {
+            continue;
+        }
+        takers += 1;
+        let exited = match fields[4].parse::<u32>() {
+            Ok(0) => true,
+            Ok(pid) => pid > 1 && recorded_daemon_exited(pid).unwrap_or(false),
+            Err(_) => false,
+        };
+        if !exited {
+            return false;
+        }
+    }
+    takers > 0
 }
 
 /// Whether the daemon this lease file records has exited. A record that
@@ -1643,12 +1680,36 @@ mod tests {
         assert_eq!(peer_uid(&server).unwrap(), expected);
     }
 
+    #[cfg(all(feature = "host", target_os = "linux"))]
+    struct FixturePredecessor(std::process::Child);
+
+    #[cfg(all(feature = "host", target_os = "linux"))]
+    impl FixturePredecessor {
+        fn reap(&mut self) {
+            let status = self.0.wait().expect("reap fixture lease owner");
+            assert!(status.success(), "fixture lease owner ended with {status}");
+        }
+    }
+
+    #[cfg(all(feature = "host", target_os = "linux"))]
+    impl Drop for FixturePredecessor {
+        fn drop(&mut self) {
+            if self.0.try_wait().ok().flatten().is_none() {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
     /// The lease and listener of a daemon that crashed while a child it
     /// forked had not yet execed: the child's copies, held here, of a lease
     /// that the exited daemon took and records. With `taker_alive`, this
     /// process takes the lease instead, as maintenance does.
     #[cfg(all(feature = "host", target_os = "linux"))]
-    fn crashed_daemon_copies(paths: &RuntimePaths, taker_alive: bool) -> (File, UnixListener) {
+    fn crashed_daemon_copies(
+        paths: &RuntimePaths,
+        taker_alive: bool,
+    ) -> (File, UnixListener, FixturePredecessor) {
         use std::{os::unix::process::CommandExt, process::Command};
 
         prepare_runtime_directory(&paths.directory).unwrap();
@@ -1685,23 +1746,59 @@ mod tests {
                 });
             }
         }
-        let mut owner = owner.spawn().expect("start fixture lease owner");
-        let status = owner.wait().expect("wait for fixture lease owner");
-        assert!(status.success(), "fixture lease owner ended with {status}");
-        write_lock_owner_bytes(&lock, &lock_owner_bytes(owner.id(), &proof()).unwrap()).unwrap();
+        let owner = FixturePredecessor(owner.spawn().expect("start fixture lease owner"));
+        let pid = owner.0.id();
+        let original = PinnedProcess::open_unreaped(pid).unwrap();
+        assert!(
+            original
+                .wait_for_exit(std::time::Duration::from_secs(5))
+                .unwrap(),
+            "the fixture lease owner must exit before the successor starts"
+        );
+        // Keep the PID pinned by the unreaped child for both the recorded
+        // owner check and the kernel's row for its surviving flock.
+        write_lock_owner_bytes(&lock, &lock_owner_bytes(pid, &proof()).unwrap()).unwrap();
         // An earlier refusal leaves the previous copies' socket behind.
         let _ = fs::remove_file(&paths.socket);
-        (lock, crate::descriptor::bind(&paths.socket).unwrap())
+        (lock, crate::descriptor::bind(&paths.socket).unwrap(), owner)
     }
 
     #[cfg(all(feature = "host", target_os = "linux"))]
-    fn refused_at_once(paths: &RuntimePaths) {
-        let started = Instant::now();
+    fn fixture_lock_row(lock: &File) -> String {
+        let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", lock.as_raw_fd())).unwrap();
+        info.lines()
+            .find_map(|line| line.strip_prefix("lock:"))
+            .expect("the fixture description retains its flock")
+            .to_owned()
+    }
+
+    #[cfg(all(feature = "host", target_os = "linux"))]
+    fn acquire_with_fixture_lock_row(
+        paths: &RuntimePaths,
+        row: Option<&str>,
+        wait: impl FnMut(LeaseWait),
+    ) -> Result<HostLease, PlatformError> {
+        HostLease::acquire_with_copy_observation(
+            paths,
+            &proof(),
+            None,
+            |_, _| Ok(()),
+            |lock| {
+                let row = row.expect("a free inventory lease needs no flock observation");
+                lease_taker_exited_from(lock.metadata().unwrap().ino(), row)
+            },
+            wait,
+        )
+    }
+
+    #[cfg(all(feature = "host", target_os = "linux"))]
+    fn refused_at_once(paths: &RuntimePaths, row: &str) {
         assert!(matches!(
-            HostLease::acquire(paths, &proof()),
+            acquire_with_fixture_lock_row(paths, Some(row), |why| {
+                panic!("refused lease unexpectedly waited for {why:?}")
+            }),
             Err(PlatformError::AlreadyRunning { .. })
         ));
-        assert!(started.elapsed() < std::time::Duration::from_millis(500));
     }
 
     #[cfg(feature = "host")]
@@ -1780,8 +1877,19 @@ mod tests {
 
     #[cfg(all(feature = "host", target_os = "linux"))]
     #[test]
+    fn a_missing_or_ambiguous_flock_cannot_prove_a_predecessor_exited() {
+        let live = std::process::id();
+        let hidden = "1: FLOCK ADVISORY WRITE 0 00:16:42 0 EOF";
+        assert!(!lease_taker_exited_from(42, ""));
+        assert!(!lease_taker_exited_from(43, hidden));
+        assert!(lease_taker_exited_from(42, hidden));
+        let ambiguous = format!("{hidden}\n2: FLOCK ADVISORY WRITE {live} 00:27:42 0 EOF");
+        assert!(!lease_taker_exited_from(42, &ambiguous));
+    }
+
+    #[cfg(all(feature = "host", target_os = "linux"))]
+    #[test]
     fn a_crashed_daemons_forked_copies_delay_its_successor_instead_of_refusing_it() {
-        use std::time::Duration;
         // A fork from another test could inherit the live maintenance lease
         // and retain it into the next scenario before closing it at exec.
         if !isolated_handoff_coordinator() {
@@ -1789,57 +1897,60 @@ mod tests {
         }
         let root = tempdir().unwrap();
         let paths = paths(root.path().join("runtime"));
-        fn close_after<T: Send + 'static>(
-            copies: T,
-            delay: Duration,
-        ) -> std::thread::JoinHandle<()> {
-            std::thread::spawn(move || {
-                std::thread::sleep(delay);
-                drop(copies);
-            })
-        }
 
-        // Both copies close together, as at the child's exec.
-        let copies = crashed_daemon_copies(&paths, false);
-        let started = Instant::now();
-        let exec = close_after(copies, Duration::from_millis(300));
-        let lease = HostLease::acquire(&paths, &proof()).unwrap();
-        assert!(started.elapsed() >= Duration::from_millis(300));
-        exec.join().unwrap();
+        // Both copies close together at the first proven predecessor wait.
+        // Read the exact held description's row. The system-wide listing can
+        // skip an entry when other processes change locks between read pages.
+        let (lock, listener, mut owner) = crashed_daemon_copies(&paths, false);
+        let row = fixture_lock_row(&lock);
+        let mut copies = Some((lock, listener));
+        let lease = acquire_with_fixture_lock_row(&paths, Some(&row), |why| {
+            assert_eq!(why, LeaseWait::InheritedLock);
+            drop(copies.take().expect("release the old copies once"));
+        })
+        .unwrap();
+        assert!(copies.is_none());
+        assert!(!paths.socket.exists());
+        owner.reap();
         drop(lease);
 
-        // The lease's copy closes first; the listener's still accepts.
-        let (lock, listener) = crashed_daemon_copies(&paths, false);
+        // The lease's copy closes first while the old listener still accepts.
+        let (lock, listener, mut owner) = crashed_daemon_copies(&paths, false);
         drop(lock);
-        let started = Instant::now();
-        let exec = close_after(listener, Duration::from_millis(200));
-        let lease = HostLease::acquire(&paths, &proof()).unwrap();
-        assert!(started.elapsed() >= Duration::from_millis(200));
-        exec.join().unwrap();
+        let mut listener = Some(listener);
+        let lease = acquire_with_fixture_lock_row(&paths, None, |why| {
+            assert_eq!(why, LeaseWait::InheritedListener);
+            drop(listener.take().expect("release the old listener once"));
+        })
+        .unwrap();
+        assert!(listener.is_none());
         assert!(
             !paths.socket.exists(),
             "the stale listener's socket is removed"
         );
+        owner.reap();
         drop(lease);
 
-        // A live taker, as maintenance or seeding is, is refused at once even
-        // under an exited daemon's record.
-        let copies = crashed_daemon_copies(&paths, true);
-        refused_at_once(&paths);
-        drop(copies);
+        // A live taker, as maintenance or seeding is, is refused at once
+        // even under an exited daemon's record.
+        let (lock, listener, mut owner) = crashed_daemon_copies(&paths, true);
+        refused_at_once(&paths, &fixture_lock_row(&lock));
+        drop((lock, listener));
+        owner.reap();
 
         // So is a lease whose recorded owner still runs, or whose record
-        // cannot be read.
-        let copies = crashed_daemon_copies(&paths, false);
+        // cannot be read, even when its flock taker has exited.
+        let (lock, _listener, mut owner) = crashed_daemon_copies(&paths, false);
+        let row = fixture_lock_row(&lock);
         write_lock_owner_bytes(
-            &copies.0,
+            &lock,
             &lock_owner_bytes(std::process::id(), &proof()).unwrap(),
         )
         .unwrap();
-        refused_at_once(&paths);
-        write_lock_owner_bytes(&copies.0, b"unreadable").unwrap();
-        refused_at_once(&paths);
-        drop(copies);
+        refused_at_once(&paths, &row);
+        write_lock_owner_bytes(&lock, b"unreadable").unwrap();
+        refused_at_once(&paths, &row);
+        owner.reap();
     }
 
     #[cfg(feature = "host")]

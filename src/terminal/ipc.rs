@@ -503,11 +503,17 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// CLI, so no older client decodes it.
 /// Version 283 adds exact pane ownership to an explicit shared chat resume.
 /// Version 284 appends the device folder pages of `DIRECTORY_PAGE_PROTOCOL`.
-pub const PROTOCOL_VERSION: u16 = 284;
+/// Version 285 appends the device image stamps of `IMAGE_STAMPS_PROTOCOL`.
+pub const PROTOCOL_VERSION: u16 = 285;
 pub const FILE_DOWNLOAD_PROTOCOL: u16 = 281;
 /// Version 284 appends the `ListPage` device operation and its
 /// `DirectoryPage` reply, which read a device folder a page at a time.
 pub const DIRECTORY_PAGE_PROTOCOL: u16 = 284;
+/// Version 285 appends the `ImageStamps` device operation and its reply, which
+/// tell a device window which images its transcript shows have changed, so
+/// it reads only those again. A window doesn't ask an older device, and
+/// reads its images as before.
+pub const IMAGE_STAMPS_PROTOCOL: u16 = 285;
 pub const CANDIDATES_PROTOCOL: u16 = 272;
 /// The first protocol whose daemon moves a pane to another project's channel,
 /// and places an agent in one, keeping it at work in its own checkout. A CLI

@@ -10,6 +10,7 @@ pub(super) mod orphaned;
 mod osascript;
 #[cfg(target_os = "linux")]
 mod portal;
+mod push_wake;
 mod review_monitor;
 mod withdrawals;
 use journal::Journal;
@@ -885,6 +886,7 @@ pub(super) fn predecessor_sessions(
 pub(super) struct Broker {
     handle: Handle,
     mobile_relay: Option<mobile_relay::Worker>,
+    _push_wake: Option<push_wake::Worker>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -926,6 +928,30 @@ impl Broker {
                     Ok(())
                 });
             })?;
+        let push_wake = match (
+            crate::mobile::notify::settings_path(),
+            crate::mobile::push::enrolments_path(),
+            crate::mobile::push::vapid_path(),
+            path.clone(),
+        ) {
+            (Some(settings), Some(enrolments), Some(vapid), Some(journal)) => {
+                crate::mobile::pairing::AuthorizedKeys::of_user()
+                    .and_then(|keys| {
+                        push_wake::Worker::start(
+                            push_wake::Paths {
+                                settings,
+                                enrolments,
+                                vapid,
+                                journal,
+                            },
+                            keys,
+                        )
+                    })
+                    .map_err(|_| tracing::warn!("Phone push wake worker unavailable"))
+                    .ok()
+            }
+            _ => None,
+        };
         let mobile_relay = match (crate::mobile::notify::settings_path(), path) {
             (Some(settings), Some(journal)) => crate::mobile::pairing::AuthorizedKeys::of_user()
                 .and_then(|keys| mobile_relay::Worker::start(settings, journal, keys))
@@ -936,6 +962,7 @@ impl Broker {
         Ok(Self {
             handle,
             mobile_relay,
+            _push_wake: push_wake,
             thread: Some(thread),
         })
     }

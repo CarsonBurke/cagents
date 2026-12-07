@@ -1130,6 +1130,50 @@ if Path('warning-' + lane).exists():
         self.assertIn("`RUST_TEST_THREADS=2 scripts/cargo-gate test --locked --all-targets --no-fail-fast "
                       + " ".join(sentinel.TEST_LANES["ui"]) + "`", body)
 
+    def test_the_issue_keeps_child_stderr_after_a_nested_libtest_summary(self):
+        self.state.mkdir(exist_ok=True)
+        logs = self.state / "logs"
+        logs.mkdir()
+        log = logs / f"{self.first}-test-host.log"
+        log.write_text(
+            "     Running unittests src/lib.rs (target/deps/host-fixture)\n"
+            "test coordinator ... FAILED\n"
+            "test neighbor ... ok\n"
+            "failures:\n"
+            "---- coordinator stdout ----\n"
+            "thread 'coordinator' panicked at src/fixture.rs:10:9:\n"
+            "running 1 test\n"
+            "test coordinator ... FAILED\n"
+            "failures:\n"
+            "    coordinator\n"
+            "test result: FAILED. 0 passed; 1 failed; 0 ignored\n"
+            "\n"
+            "thread 'coordinator' panicked at src/fixture.rs:42:7:\n"
+            "The fixture refused its expected successor\n"
+            "failures:\n"
+            "    coordinator\n"
+            "test result: FAILED. 1 passed; 1 failed; 0 ignored\n"
+            "error: test failed, to rerun pass `-p cagents --lib`\n"
+            "     Running tests/next.rs (target/deps/next)\n"
+            "test unrelated ... ok\n"
+            "test result: ok. 1 passed; 0 failed; 0 ignored\n"
+            "error: 1 target failed:\n"
+            "    `-p cagents --lib`\n"
+        )
+        verdict = {
+            "sha": self.first,
+            "passed": False,
+            "lanes": {"host": {"status": 101, "seconds": 1}},
+        }
+        with patch.object(sentinel, "github"):
+            sentinel.report_tests(self.state, {"test_issue": 1}, verdict)
+        body = (self.state / "test-issue.md").read_text()
+        self.assertIn("src/fixture.rs:42:7", body)
+        self.assertIn("The fixture refused its expected successor", body)
+        self.assertIn("error: 1 target failed:", body)
+        self.assertNotIn("test neighbor ... ok", body)
+        self.assertNotIn("test unrelated ... ok", body)
+
     def test_lanes_get_their_thread_count_and_none_of_the_callers_test_variables(self):
         with patch.dict(os.environ, RUST_TEST_THREADS="64", CAGENTS_TEST_FIXTURE="leaked"):
             self.tick()

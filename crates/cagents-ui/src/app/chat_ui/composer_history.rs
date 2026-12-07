@@ -1,5 +1,6 @@
 use super::*;
-use cagents_ui_composer::history::{Draft, History, Prompt, Step};
+use crate::model::{RecoveredChatPromptScope, RecoveredChatPrompts};
+use cagents_ui_composer::history::{Draft, History, Prompt, RecoveryChange, RecoverySource, Step};
 
 pub(super) type PromptHistory = History<EditorDraft>;
 
@@ -56,6 +57,45 @@ impl Runtime {
             self.history
                 .update_recalled_submission(self.composer.text(), self.attachments.clone());
         }
+    }
+
+    pub(super) fn recovery_source(session: &chat::Session, thread: Option<&str>) -> RecoverySource {
+        thread
+            .and_then(|thread| RecoveredChatPromptScope::for_thread(session, thread))
+            .map_or_else(
+                || RecoverySource::Unscoped(thread.map(str::to_owned)),
+                RecoverySource::Named,
+            )
+    }
+
+    pub(super) fn select_recovery_source(&mut self, source: RecoverySource) {
+        if self.history.recovery_source() != &source && self.history.recalling_recoverable() {
+            self.restore_unsent_after_recall();
+        }
+        self.history.set_recovery_source(source);
+    }
+
+    pub(super) fn load_recovered_prompts(&mut self, saved: &[RecoveredChatPrompts]) {
+        if self.session.launch.provider != Provider::Omp || self.session.is_unstarted() {
+            return;
+        }
+        for saved in saved
+            .iter()
+            .filter(|saved| saved.owner.belongs_to(&self.session))
+        {
+            self.history.restore_recoverable(saved);
+        }
+        self.select_recovery_source(Self::recovery_source(
+            &self.session,
+            self.session.launch.session_id.as_deref(),
+        ));
+    }
+
+    fn recovery_changes(&mut self) -> Vec<RecoveryChange> {
+        if self.session.launch.provider == Provider::Omp {
+            self.keep_recalled_submission();
+        }
+        self.history.take_recovery_changes()
     }
 
     pub(super) fn show_refused_prompt(&mut self, text: String, attachments: Vec<Attachment>) {
@@ -141,6 +181,99 @@ impl Runtime {
     }
 }
 
+impl Cagents {
+    pub(super) fn checkpoint_recovered_prompts(&mut self) {
+        let active = self.cards.values_mut().filter_map(|card| match card {
+            CardRuntime::Chat(runtime) => Some(runtime.as_mut()),
+            _ => None,
+        });
+        let parked = self.chat_ui.parked.values_mut().map(Box::as_mut);
+        let changes = active
+            .chain(parked)
+            .flat_map(Runtime::recovery_changes)
+            .collect::<Vec<_>>();
+        self.apply_recovered_prompt_changes(changes);
+    }
+
+    pub(in crate::app) fn checkpoint_card_recovered_prompts(&mut self, card: CardId) -> bool {
+        let runtime = match self.cards.get_mut(&card) {
+            Some(CardRuntime::Chat(runtime)) => Some(runtime.as_mut()),
+            _ => self.chat_ui.parked.get_mut(&card).map(Box::as_mut),
+        };
+        let Some(runtime) = runtime else {
+            return false;
+        };
+        let changes = runtime.recovery_changes();
+        let changed = !changes.is_empty();
+        self.apply_recovered_prompt_changes(changes);
+        changed
+    }
+
+    pub(in crate::app) fn refresh_adopted_chat_prompts(&mut self, alias: CardId, card: CardId) {
+        self.checkpoint_card_recovered_prompts(alias);
+        self.checkpoint_card_recovered_prompts(card);
+        let runtime = match self.cards.get_mut(&card) {
+            Some(CardRuntime::Chat(runtime)) => Some(runtime.as_mut()),
+            _ => self.chat_ui.parked.get_mut(&card).map(Box::as_mut),
+        };
+        let Some(runtime) = runtime else {
+            return;
+        };
+        let RecoverySource::Named(scope) = runtime.history.recovery_source() else {
+            return;
+        };
+        let saved = self
+            .durable
+            .recovered_chat_prompts
+            .iter()
+            .find(|saved| &saved.owner == scope)
+            .map_or(&[][..], |saved| saved.prompts.as_slice());
+        if let Some(draft) = runtime.history.refresh_recoverable(scope.clone(), saved) {
+            runtime.restore_history_draft(draft);
+        }
+    }
+
+    fn apply_recovered_prompt_changes(&mut self, changes: Vec<RecoveryChange>) {
+        if changes.is_empty() {
+            return;
+        }
+        let saved = &mut Arc::make_mut(&mut self.durable).recovered_chat_prompts;
+        for RecoveryChange {
+            scope,
+            before,
+            after,
+        } in changes
+        {
+            if let Some(record) = saved.iter_mut().find(|record| record.owner == scope) {
+                if record.prompts == before {
+                    record.prompts = after;
+                    continue;
+                }
+                record
+                    .prompts
+                    .retain(|prompt| !before.contains(prompt) || after.contains(prompt));
+                for prompt in after {
+                    if !before.contains(&prompt) && !record.prompts.contains(&prompt) {
+                        record.prompts.push(prompt);
+                    }
+                }
+            } else {
+                let prompts = after
+                    .into_iter()
+                    .filter(|prompt| !before.contains(prompt))
+                    .collect::<Vec<_>>();
+                if !prompts.is_empty() {
+                    saved.push(RecoveredChatPrompts {
+                        owner: scope,
+                        prompts,
+                    });
+                }
+            }
+        }
+        saved.retain(|record| !record.prompts.is_empty());
+    }
+}
+
 #[cfg(test)]
 mod alias_tests {
     use super::*;
@@ -154,16 +287,27 @@ mod alias_tests {
     };
 
     #[test]
-    fn an_adopted_draft_replaces_the_recalled_prompt_and_survives_down() {
+    fn adoption_preserves_unsent_drafts_and_recoverable_prompts_during_recall() {
         let recalled_attachment = Attachment::file("/fixture/recalled.png");
         let attachment = Attachment::file("/fixture/adopted.png");
-        for (text, attachments) in [
-            ("Adopted draft", vec![]),
-            ("", vec![attachment.clone()]),
-            ("Adopted draft with attachment", vec![attachment]),
+        for (provider, text, attachments, recalling_refusal) in [
+            (Provider::Codex, "Adopted draft", vec![], false),
+            (Provider::Codex, "", vec![attachment.clone()], false),
+            (
+                Provider::Omp,
+                "Adopted draft with attachment",
+                vec![attachment.clone()],
+                false,
+            ),
+            (Provider::Omp, "", Vec::new(), true),
         ] {
             let mut app = context_inspector_test_app(false);
-            let card = chat_tests::live_chat(&mut app, Some("fixture-thread"));
+            let thread = if provider == Provider::Omp {
+                "12345678-1234-4234-8234-123456789abc"
+            } else {
+                "fixture-thread"
+            };
+            let card = chat_tests::live_chat_for_provider(&mut app, provider, Some(thread));
             let mut saved_alias = app.card_state(card).unwrap().clone();
             let pane = Pane::from_card(&saved_alias, None).unwrap();
             let alias = CardId::new();
@@ -173,6 +317,7 @@ mod alias_tests {
             };
             alias_source.proof.as_mut().unwrap().host_incarnation = "older-fixture-daemon".into();
             let alias_source = alias_source.clone();
+            let recovered_scope = RecoveredChatPromptScope::for_thread(&alias_source, thread);
             let channel = ChannelId::new();
             let durable = Arc::make_mut(&mut app.durable);
             durable.channels.push(ProjectChannel {
@@ -188,6 +333,15 @@ mod alias_tests {
             });
             durable.active_channel = Some(channel);
             durable.cards.push(saved_alias);
+            if let Some(owner) = recovered_scope {
+                durable.recovered_chat_prompts.push(RecoveredChatPrompts {
+                    owner,
+                    prompts: vec![Prompt {
+                        text: "The alias's refused submission".into(),
+                        attachments: vec![recalled_attachment.clone()],
+                    }],
+                });
+            }
             app.shared_views
                 .initialize(Scope::Channel(channel), vec![pane.clone()]);
             app.workspace_model.identity = uuid::Uuid::new_v4();
@@ -224,11 +378,43 @@ mod alias_tests {
             app.retain_local_pane(alias);
             app.await_shared_chat_admission(alias, alias_source);
             assert!(app.is_retained_chat_copy(alias));
-            assert!(app.shared_chat_has_local_work(alias));
+            assert_eq!(app.shared_chat_has_local_work(alias), !recalling_refusal);
             assert!(!app.chat_alias_busy(alias));
 
             let runtime = chat_tests::chat_runtime_mut(&mut app, card);
             let target = runtime.target;
+            if recalling_refusal {
+                runtime.replace_edited_draft(text_editor::Content::with_text(
+                    "Canonical parked draft",
+                ));
+                runtime.replace_attachments(vec![attachment.clone()]);
+                runtime.show_refused_prompt("The canonical pane's refusal".into(), Vec::new());
+                runtime.replace_edited_draft(text_editor::Content::with_text(
+                    "Edited canonical refusal",
+                ));
+                drop(app.reconcile_shared_views());
+                assert!(
+                    !app.card_state(alias)
+                        .is_some_and(|state| state.existence.is_open())
+                );
+                let runtime = chat_tests::chat_runtime(&app, card);
+                assert_eq!(runtime.composer.text(), "Edited canonical refusal");
+                assert_eq!(runtime.unsent_text(), "Canonical parked draft");
+                drop(app.handle_chat_ui(Action::HistoryOlder(target)));
+                let runtime = chat_tests::chat_runtime(&app, card);
+                assert_eq!(runtime.composer.text(), "The alias's refused submission");
+                assert_eq!(runtime.attachments, [recalled_attachment.clone()]);
+                drop(app.handle_chat_ui(Action::HistoryNewer(target)));
+                assert_eq!(
+                    chat_tests::chat_runtime(&app, card).composer.text(),
+                    "Edited canonical refusal"
+                );
+                drop(app.handle_chat_ui(Action::HistoryNewer(target)));
+                let runtime = chat_tests::chat_runtime(&app, card);
+                assert_eq!(runtime.composer.text(), "Canonical parked draft");
+                assert_eq!(runtime.attachments, [attachment.clone()]);
+                continue;
+            }
             runtime.remember_with_attachments(
                 "Previous sent prompt".into(),
                 vec![recalled_attachment.clone()],
@@ -236,6 +422,11 @@ mod alias_tests {
             runtime.recall(true);
             assert_eq!(runtime.composer.text(), "Previous sent prompt");
             assert_eq!(runtime.attachments, [recalled_attachment.clone()]);
+            if provider == Provider::Omp {
+                runtime
+                    .history
+                    .remember_recoverable("The canonical pane's refusal".into(), vec![]);
+            }
             assert!(!app.shared_chat_has_local_work(card));
 
             drop(app.reconcile_shared_views());
@@ -264,6 +455,18 @@ mod alias_tests {
             assert_eq!(runtime.composer.text(), text);
             assert_eq!(runtime.attachments, attachments);
             assert!(!runtime.history.is_browsing());
+            if provider == Provider::Omp {
+                drop(app.handle_chat_ui(Action::HistoryOlder(target)));
+                assert_eq!(
+                    chat_tests::chat_runtime(&app, card).composer.text(),
+                    "The canonical pane's refusal"
+                );
+                drop(app.handle_chat_ui(Action::HistoryOlder(target)));
+                let runtime = chat_tests::chat_runtime(&app, card);
+                assert_eq!(runtime.composer.text(), "The alias's refused submission");
+                assert_eq!(runtime.attachments, [recalled_attachment.clone()]);
+                assert_eq!(runtime.unsent_text(), text);
+            }
         }
     }
 }

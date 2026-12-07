@@ -38,40 +38,47 @@ fn failure(failure: ReadFailure) -> String {
 
 /// A connection to ask on; one that can't be made has listed nothing yet.
 fn connect() -> Result<ReadConnection, String> {
-    ReadConnection::open(crate::terminal_ipc::CONVERSATION_HISTORY_PROTOCOL, outdated).map_err(
-        |failure| match failure {
-            ReadFailure::Disconnected { device, detail } => {
-                tracing::warn!(%detail, "could not reach the device to list its conversations");
-                format!(
-                    "Couldn't reach {device} to list its conversations. Open Resume again once \
+    open_connection().map_err(|failure| match failure {
+        ReadFailure::Disconnected { device, detail } => {
+            tracing::warn!(%detail, "could not reach the device to list its conversations");
+            format!(
+                "Couldn't reach {device} to list its conversations. Open Resume again once \
                      {device} is back."
-                )
-            }
-            ReadFailure::Failed(message) => message,
-        },
-    )
+            )
+        }
+        ReadFailure::Failed(message) => message,
+    })
+}
+
+fn open_connection() -> Result<ReadConnection, ReadFailure> {
+    ReadConnection::open(crate::terminal_ipc::CONVERSATION_HISTORY_PROTOCOL, outdated)
 }
 
 fn ask(connection: &mut ReadConnection, request: &Request) -> Result<Reply, String> {
+    ask_device(connection, request).map_err(failure)
+}
+
+fn ask_device(connection: &mut ReadConnection, request: &Request) -> Result<Reply, ReadFailure> {
     // The window's own launch settings; only a setting that isn't UTF-8
     // fails, which no device would read the same either.
     let request = serde_json::to_string(request).map_err(|error| {
         tracing::warn!(%error, "a conversation history request could not be written");
-        "A launch setting couldn't be sent to the device. Check the account's settings, then \
+        ReadFailure::Failed(
+            "A launch setting couldn't be sent to the device. Check the account's settings, then \
          open Resume again."
-            .to_owned()
+                .to_owned(),
+        )
     })?;
-    match connection
-        .request(Operation::ConversationHistory(request))
-        .map_err(failure)?
-    {
+    match connection.request(Operation::ConversationHistory(request))? {
         DeviceReply::ConversationHistory(reply) => serde_json::from_str(&reply).map_err(|error| {
             tracing::warn!(%error, "the device's conversation reply could not be read");
-            "The device answered in a way this cagents doesn't understand. Update cagents on \
+            ReadFailure::Failed(
+                "The device answered in a way this cagents doesn't understand. Update cagents on \
              both computers, then open Resume again."
-                .to_owned()
+                    .to_owned(),
+            )
         }),
-        _ => Err(unexpected()),
+        _ => Err(ReadFailure::Failed(unexpected())),
     }
 }
 
@@ -171,10 +178,10 @@ impl Listing {
 
 /// The channel name the device's conversation `launch` resumes opens with,
 /// read there as [`crate::opening_name`] reads it here.
-pub fn opening_name(launch: crate::chat::Launch) -> Result<Option<String>, String> {
-    match ask(&mut connect()?, &Request::OpeningName { launch })? {
+pub fn opening_name(launch: crate::chat::Launch) -> Result<Option<String>, ReadFailure> {
+    match ask_device(&mut open_connection()?, &Request::OpeningName { launch })? {
         Reply::OpeningName(name) => Ok(name),
-        _ => Err(unexpected()),
+        _ => Err(ReadFailure::Failed(unexpected())),
     }
 }
 

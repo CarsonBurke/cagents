@@ -843,15 +843,24 @@ def failure_excerpt(text, limit=EXCERPT_CHARACTERS):
     """The parts of a lane's output that say what failed: the failing tests,
     each one's captured output, compile errors and Cargo's closing summary;
     the passing tests between them are left out."""
-    lines = text.splitlines()
     kept = []
-    # A failing test's captured output runs to the next failure; an error,
-    # such as a compiler's, to its first blank line.
     block = None
-    for index, line in enumerate(lines):
+    for line in text.splitlines():
+        if line.startswith(("     Running ", "   Doc-tests ")):
+            # Cargo is starting another target. Its passing tests are not
+            # part of the captured output from the previous failure.
+            block = None
+            continue
+        if block == "test":
+            kept.append(line)
+            # A test may print a child's libtest summary, then its stderr.
+            # Only leave the captured block at Cargo's target boundary.
+            if line.startswith("error: test failed, to rerun pass "):
+                block = None
+            continue
         if FAILURE_LINE.match(line):
             block = "test" if line.startswith("---- ") else "error" if line.startswith("error") else None
-        elif line.startswith("     Running ") or block == "error" and not line.strip():
+        elif block == "error" and not line.strip():
             block = None
             continue
         elif not block:

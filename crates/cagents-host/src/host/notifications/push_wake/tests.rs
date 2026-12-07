@@ -1,0 +1,713 @@
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpListener,
+    path::PathBuf,
+};
+
+use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier as _};
+use tempfile::TempDir;
+
+use super::*;
+use crate::{
+    agent::Provider,
+    model::TerminalId,
+    notifications::{Evidence, Notice},
+};
+
+fn decode(text: &str) -> Vec<u8> {
+    BASE64
+        .decode(text.split_whitespace().collect::<String>())
+        .unwrap()
+}
+
+/// RFC 8291, Appendix A: the example message, encrypted with its fixed
+/// sender key and salt, is exactly the published result.
+#[test]
+fn encrypts_the_rfc_8291_example_exactly() {
+    let plaintext = decode("V2hlbiBJIGdyb3cgdXAsIEkgd2FudCB0byBiZSBhIHdhdGVybWVsb24");
+    let sender =
+        p256::SecretKey::from_slice(&decode("yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw"))
+            .unwrap();
+    let receiver: [u8; 65] = decode(
+        "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcx
+         aOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4",
+    )
+    .try_into()
+    .unwrap();
+    let auth: [u8; 16] = decode("BTBZMqHH6r4Tts7J_aSIgg").try_into().unwrap();
+    let salt: [u8; 16] = decode("DGv6ra1nlYgDCS1FRnbzlw").try_into().unwrap();
+    let body = encrypt(&receiver, &auth, &plaintext, &sender, salt).unwrap();
+    let header = decode(
+        "DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z 9KsN6nGRTbVYI_c7VJSPQTBtkgcy27ml
+         mlMoZIIgDll6e3vCYLocInmYWAmS6Tlz AC8wEqKK6PBru3jl7A8",
+    );
+    let ciphertext = decode(
+        "8pfeW0KbunFT06SuDKoJH9Ql87S1QUrd irN6GcG7sFz1y1sqLgVi1VhjVkHsUoEs
+         bI_0LpXMuGvnzQ",
+    );
+    assert_eq!(header.len(), 86);
+    assert_eq!(body, [header, ciphertext].concat());
+    assert_eq!(decrypt(&body), plaintext);
+}
+
+/// The RFC 8291 example's receiver, to which the tests' registrations
+/// encrypt.
+const RECEIVER_SECRET: &str = "q1dXpw3UpT5VOmu_cf_v6ih07Aems3njxI-JWgLcM94";
+
+/// What the phone reads from a wake encrypted to [`RECEIVER_SECRET`].
+fn decrypt(body: &[u8]) -> Vec<u8> {
+    use aes_gcm::{Aes128Gcm, KeyInit, aead::Aead};
+    use p256::elliptic_curve::sec1::ToEncodedPoint as _;
+
+    let receiver = p256::SecretKey::from_slice(&decode(RECEIVER_SECRET)).unwrap();
+    let auth = decode("BTBZMqHH6r4Tts7J_aSIgg");
+    let (salt, rest) = body.split_at(16);
+    assert_eq!(rest[4], 65);
+    let sender = &rest[5..70];
+    let shared = p256::ecdh::diffie_hellman(
+        receiver.to_nonzero_scalar(),
+        p256::PublicKey::from_sec1_bytes(sender)
+            .unwrap()
+            .as_affine(),
+    );
+    let info = [
+        &b"WebPush: info\0"[..],
+        receiver.public_key().to_encoded_point(false).as_bytes(),
+        sender,
+    ]
+    .concat();
+    let mut ikm = [0u8; 32];
+    hkdf::Hkdf::<sha2::Sha256>::new(Some(&auth), shared.raw_secret_bytes())
+        .expand(&info, &mut ikm)
+        .unwrap();
+    let content = hkdf::Hkdf::<sha2::Sha256>::new(Some(salt), &ikm);
+    let (mut cek, mut nonce) = ([0u8; 16], [0u8; 12]);
+    content
+        .expand(b"Content-Encoding: aes128gcm\0", &mut cek)
+        .unwrap();
+    content
+        .expand(b"Content-Encoding: nonce\0", &mut nonce)
+        .unwrap();
+    let mut record = Aes128Gcm::new(&cek.into())
+        .decrypt(&nonce.into(), &rest[70..])
+        .unwrap();
+    assert_eq!(record.pop(), Some(2), "the only record is the last");
+    record
+}
+
+#[test]
+fn the_vapid_authorization_is_a_token_signed_by_the_computers_key() {
+    let key = p256::SecretKey::from_slice(&[3; 32]).unwrap();
+    let endpoint = Url::parse("https://fcm.googleapis.com/fcm/send/token:abc").unwrap();
+    let header = vapid_authorization(&key, &endpoint, 1_000);
+    let (token, public) = header
+        .strip_prefix("vapid t=")
+        .unwrap()
+        .split_once(", k=")
+        .unwrap();
+    let verifying = VerifyingKey::from_sec1_bytes(&decode(public)).unwrap();
+    assert_eq!(
+        &verifying,
+        p256::ecdsa::SigningKey::from(&key).verifying_key()
+    );
+    let (signed, signature) = token.rsplit_once('.').unwrap();
+    let signature = Signature::from_slice(&decode(signature)).unwrap();
+    verifying.verify(signed.as_bytes(), &signature).unwrap();
+    let (head, claims) = signed.split_once('.').unwrap();
+    assert_eq!(decode(head), br#"{"typ":"JWT","alg":"ES256"}"#);
+    let claims: serde_json::Value = serde_json::from_slice(&decode(claims)).unwrap();
+    assert_eq!(
+        claims,
+        serde_json::json!({
+            "aud": "https://fcm.googleapis.com",
+            "exp": 1_000 + 12 * 60 * 60,
+            "sub": "mailto:push@cagents.invalid",
+        })
+    );
+}
+
+struct Fixture {
+    _root: TempDir,
+    journal: Journal,
+    phone: Enrolment,
+    /// The urgency of each wake sent, in order.
+    urgencies: Vec<Urgency>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let journal = Journal::open(&root.path().join("agent-attention.sqlite3")).unwrap();
+        Self {
+            _root: root,
+            journal,
+            phone: enrolment("https://fcm.googleapis.com/fcm/send/phone"),
+            urgencies: Vec::new(),
+        }
+    }
+
+    fn record(&mut self, kind: Kind) -> Notice {
+        record(&mut self.journal, kind)
+    }
+
+    /// One pass at `now`, returning the wakes it sent and the registrations
+    /// it dropped.
+    fn poll(
+        &mut self,
+        wakes: &mut Wakes,
+        now: Instant,
+        finished: bool,
+        mut answer: impl FnMut(Wake) -> Result<(), Failure>,
+    ) -> (Vec<Wake>, Vec<Enrolment>) {
+        let mut sent = Vec::new();
+        let urgencies = &mut self.urgencies;
+        let gone = wakes
+            .poll(
+                now,
+                &mut self.journal,
+                std::slice::from_ref(&self.phone),
+                finished,
+                |_, wake, urgency| {
+                    sent.push(wake);
+                    urgencies.push(urgency);
+                    answer(wake)
+                },
+            )
+            .unwrap();
+        (sent, gone)
+    }
+}
+
+fn record(journal: &mut Journal, kind: Kind) -> Notice {
+    let event = Event::session(
+        TerminalId::new(),
+        Provider::Claude,
+        PathBuf::from("/private/workspace"),
+        Evidence {
+            key: "evidence".into(),
+            kind,
+        },
+    );
+    journal.record(event, false).unwrap().unwrap()
+}
+
+const P256DH: &str =
+    "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4";
+const AUTH: &str = "BTBZMqHH6r4Tts7J_aSIgg";
+
+fn enrolment(endpoint: &str) -> Enrolment {
+    Enrolment {
+        phone: "SHA256:phone".into(),
+        generation: uuid::Uuid::nil(),
+        endpoint: Url::parse(endpoint).unwrap(),
+        p256dh: P256DH.into(),
+        auth: AUTH.into(),
+        registered_at_ms: 0,
+    }
+}
+
+fn ok(_: Wake) -> Result<(), Failure> {
+    Ok(())
+}
+
+#[test]
+fn a_burst_of_attention_is_one_high_wake_and_reading_it_one_normal_wake() {
+    let mut fixture = Fixture::new();
+    let mut wakes = Wakes::default();
+    let start = Instant::now();
+    // What is there at startup is not news.
+    fixture.record(Kind::Waiting);
+    assert_eq!(fixture.poll(&mut wakes, start, false, ok).0, []);
+
+    let first = fixture.record(Kind::Waiting);
+    let second = fixture.record(Kind::Failed);
+    fixture.record(Kind::Interrupted);
+    assert_eq!(fixture.poll(&mut wakes, start, false, ok).0, []);
+    let woke = start + URGENT_COALESCE;
+    assert_eq!(fixture.poll(&mut wakes, woke, false, ok).0, [Wake::Needs]);
+    assert_eq!(fixture.urgencies, [Urgency::High]);
+
+    // Another request soon after waits out the least interval.
+    let third = fixture.record(Kind::Waiting);
+    assert_eq!(fixture.poll(&mut wakes, woke, false, ok).0, []);
+    assert_eq!(
+        fixture
+            .poll(&mut wakes, woke + URGENT_COALESCE, false, ok)
+            .0,
+        []
+    );
+    let later = woke + MIN_INTERVAL;
+    assert_eq!(fixture.poll(&mut wakes, later, false, ok).0, [Wake::Needs]);
+
+    // Reading them gathers changes for a while, then is one normal wake.
+    for notice in [first, second, third] {
+        fixture.journal.acknowledge(notice.id).unwrap();
+    }
+    let read = later + MIN_INTERVAL;
+    assert_eq!(fixture.poll(&mut wakes, read, false, ok).0, []);
+    assert_eq!(
+        fixture
+            .poll(
+                &mut wakes,
+                read + QUIET_COALESCE - URGENT_COALESCE,
+                false,
+                ok
+            )
+            .0,
+        []
+    );
+    assert_eq!(
+        fixture.poll(&mut wakes, read + QUIET_COALESCE, false, ok).0,
+        [Wake::Clear]
+    );
+    assert_eq!(fixture.urgencies[2], Urgency::Normal);
+    // Nothing changed since.
+    let quiet = read + QUIET_COALESCE + MIN_INTERVAL * 4;
+    assert_eq!(fixture.poll(&mut wakes, quiet, false, ok).0, []);
+}
+
+#[test]
+fn a_request_answered_before_its_wake_goes_sends_none() {
+    let mut fixture = Fixture::new();
+    let mut wakes = Wakes::default();
+    let start = Instant::now();
+    let shown = fixture.record(Kind::Waiting);
+    fixture.poll(&mut wakes, start, false, ok);
+
+    let answered = fixture.record(Kind::Waiting);
+    assert_eq!(fixture.poll(&mut wakes, start, false, ok).0, []);
+    fixture.journal.acknowledge(answered.id).unwrap();
+    let due = start + URGENT_COALESCE;
+    assert_eq!(fixture.poll(&mut wakes, due, false, ok).0, []);
+    assert_eq!(fixture.poll(&mut wakes, due + HOUR, false, ok).0, []);
+
+    // When what was already shown is read meanwhile too, only the clear
+    // goes, at normal urgency.
+    let answered = fixture.record(Kind::Waiting);
+    let later = due + HOUR;
+    fixture.poll(&mut wakes, later, false, ok);
+    fixture.journal.acknowledge(answered.id).unwrap();
+    fixture.journal.acknowledge(shown.id).unwrap();
+    assert_eq!(
+        fixture
+            .poll(&mut wakes, later + URGENT_COALESCE, false, ok)
+            .0,
+        [Wake::Clear]
+    );
+    assert_eq!(fixture.urgencies, [Urgency::Normal]);
+}
+
+#[test]
+fn startup_attention_read_later_clears_but_never_woken_notices_do_not() {
+    let mut fixture = Fixture::new();
+    let mut wakes = Wakes::default();
+    let start = Instant::now();
+    let shown = fixture.record(Kind::Waiting);
+    let finished = fixture.record(Kind::Succeeded);
+    fixture.poll(&mut wakes, start, false, ok);
+    // A finished agent is no wake unless the person asked for those, and
+    // reading it is none either.
+    fixture.journal.acknowledge(finished.id).unwrap();
+    assert_eq!(
+        fixture
+            .poll(&mut wakes, start + QUIET_COALESCE, false, ok)
+            .0,
+        []
+    );
+    // The waiting one may show on the phone from before the daemon started.
+    fixture.journal.acknowledge(shown.id).unwrap();
+    let read = start + QUIET_COALESCE;
+    fixture.poll(&mut wakes, read, false, ok);
+    assert_eq!(
+        fixture.poll(&mut wakes, read + QUIET_COALESCE, false, ok).0,
+        [Wake::Clear]
+    );
+}
+
+#[test]
+fn finished_agents_wake_only_when_asked_for_and_reading_them_clears() {
+    let mut fixture = Fixture::new();
+    let mut wakes = Wakes::default();
+    let start = Instant::now();
+    fixture.poll(&mut wakes, start, true, ok);
+    fixture.record(Kind::Succeeded);
+    fixture.poll(&mut wakes, start, false, ok);
+    assert_eq!(
+        fixture
+            .poll(&mut wakes, start + QUIET_COALESCE, false, ok)
+            .0,
+        []
+    );
+
+    let done = fixture.record(Kind::Succeeded);
+    let recorded = start + QUIET_COALESCE;
+    fixture.poll(&mut wakes, recorded, true, ok);
+    let woke = recorded + QUIET_COALESCE;
+    assert_eq!(fixture.poll(&mut wakes, woke, true, ok).0, [Wake::Done]);
+    assert_eq!(fixture.urgencies, [Urgency::Normal]);
+    // Reading it elsewhere withdraws what the phone showed for it.
+    fixture.journal.acknowledge(done.id).unwrap();
+    let read = woke + MIN_INTERVAL;
+    fixture.poll(&mut wakes, read, true, ok);
+    assert_eq!(
+        fixture.poll(&mut wakes, read + QUIET_COALESCE, true, ok).0,
+        [Wake::Clear]
+    );
+    assert_eq!(
+        (Wake::Done.topic(), Wake::Needs.topic(), Wake::Clear.topic()),
+        ("done", "needs", "clear")
+    );
+}
+
+#[test]
+fn a_gone_registration_is_dropped_and_a_rate_limit_waits() {
+    let mut fixture = Fixture::new();
+    let mut wakes = Wakes::default();
+    let start = Instant::now();
+    fixture.poll(&mut wakes, start, false, ok);
+    fixture.record(Kind::Waiting);
+    assert_eq!(fixture.poll(&mut wakes, start, false, ok).0, []);
+    let due = start + URGENT_COALESCE;
+    let (sent, _) = fixture.poll(&mut wakes, due, false, |_| {
+        Err(Failure::Later(Duration::from_secs(120)))
+    });
+    assert_eq!(sent, [Wake::Needs]);
+    // Not again before the push service's wait is over.
+    let waiting = due + Duration::from_secs(119);
+    assert_eq!(fixture.poll(&mut wakes, waiting, false, ok).0, []);
+    let (sent, gone) = fixture.poll(&mut wakes, due + Duration::from_secs(120), false, |_| {
+        Err(Failure::Gone)
+    });
+    assert_eq!(sent, [Wake::Needs]);
+    assert_eq!(gone, [fixture.phone.clone()]);
+}
+
+/// Attempts `fixture`'s pending wake every minute for two hours, all of
+/// them failing, and returns when each went, from `start`.
+fn fail_for_two_hours(
+    fixture: &mut Fixture,
+    wakes: &mut Wakes,
+    start: Instant,
+    finished: bool,
+) -> Vec<Duration> {
+    let mut attempts = Vec::new();
+    let mut now = start;
+    while now < start + 2 * HOUR {
+        if !fixture
+            .poll(wakes, now, finished, |_| Err(Failure::Retry))
+            .0
+            .is_empty()
+        {
+            attempts.push(now - start);
+        }
+        now += Duration::from_secs(60);
+    }
+    attempts
+}
+
+#[test]
+fn a_needs_wake_is_retried_until_it_expires_and_others_a_few_times() {
+    let mut fixture = Fixture::new();
+    let mut wakes = Wakes::default();
+    let start = Instant::now();
+    fixture.poll(&mut wakes, start, true, ok);
+    fixture.record(Kind::Waiting);
+    fixture.poll(&mut wakes, start, true, ok);
+    let attempts = fail_for_two_hours(&mut fixture, &mut wakes, start + URGENT_COALESCE, true);
+    // Backing off to five minutes, over the hour the push service would
+    // have kept it.
+    assert!(attempts.len() > 10, "{attempts:?}");
+    assert!(attempts.iter().all(|at| *at < HOUR), "{attempts:?}");
+    assert!(
+        attempts
+            .windows(2)
+            .all(|pair| pair[1] - pair[0] <= MAX_BACKOFF + Duration::from_secs(60))
+    );
+
+    let later = start + 3 * HOUR;
+    fixture.record(Kind::Succeeded);
+    fixture.poll(&mut wakes, later, true, ok);
+    let attempts = fail_for_two_hours(&mut fixture, &mut wakes, later + QUIET_COALESCE, true);
+    assert_eq!(attempts.len(), QUIET_ATTEMPTS as usize);
+}
+
+#[test]
+fn past_an_hourly_budget_needs_wakes_go_at_normal_urgency() {
+    let mut fixture = Fixture::new();
+    let mut wakes = Wakes::default();
+    let mut now = Instant::now();
+    fixture.poll(&mut wakes, now, false, ok);
+    for _ in 0..HIGH_PER_HOUR + 2 {
+        fixture.record(Kind::Waiting);
+        fixture.poll(&mut wakes, now, false, ok);
+        now += MIN_INTERVAL;
+        assert_eq!(fixture.poll(&mut wakes, now, false, ok).0, [Wake::Needs]);
+    }
+    let high = fixture
+        .urgencies
+        .iter()
+        .filter(|urgency| **urgency == Urgency::High)
+        .count();
+    assert_eq!(high, HIGH_PER_HOUR);
+    assert_eq!(fixture.urgencies.last(), Some(&Urgency::Normal));
+
+    // An hour on, the budget is back.
+    now += HOUR;
+    fixture.record(Kind::Waiting);
+    fixture.poll(&mut wakes, now, false, ok);
+    fixture.poll(&mut wakes, now + URGENT_COALESCE, false, ok);
+    assert_eq!(fixture.urgencies.last(), Some(&Urgency::High));
+}
+
+#[test]
+fn a_refused_key_drops_the_wake_without_dropping_the_registration() {
+    let mut fixture = Fixture::new();
+    let mut wakes = Wakes::default();
+    let start = Instant::now();
+    fixture.poll(&mut wakes, start, false, ok);
+    fixture.record(Kind::Waiting);
+    fixture.poll(&mut wakes, start, false, ok);
+    let due = start + URGENT_COALESCE;
+    let (sent, gone) = fixture.poll(&mut wakes, due, false, |_| Err(Failure::Unauthorized));
+    assert_eq!((sent, gone), (vec![Wake::Needs], Vec::new()));
+    assert_eq!(fixture.poll(&mut wakes, due + HOUR, false, ok).0, []);
+}
+
+/// A journal whose checks for read notices fail, as a busy database can.
+struct UnreadChecksFail<'a>(&'a mut Journal);
+
+impl Attention for UnreadChecksFail<'_> {
+    fn latest_ordinal(&mut self) -> Result<i64, diesel::result::Error> {
+        self.0.latest_ordinal()
+    }
+
+    fn unread_notices_since(
+        &mut self,
+        after: i64,
+        through: i64,
+    ) -> Result<Vec<(i64, String)>, diesel::result::Error> {
+        self.0.unread_notices_since(after, through)
+    }
+
+    fn unread_among(&mut self, _: &BTreeSet<i64>) -> Result<BTreeSet<i64>, diesel::result::Error> {
+        Err(diesel::result::Error::NotFound)
+    }
+}
+
+#[test]
+fn a_pass_that_fails_partway_loses_no_wake() {
+    let mut fixture = Fixture::new();
+    let mut wakes = Wakes::default();
+    let start = Instant::now();
+    fixture.poll(&mut wakes, start, false, ok);
+    fixture.record(Kind::Waiting);
+    fixture.poll(&mut wakes, start, false, ok);
+    let (sent, _) = fixture.poll(&mut wakes, start + URGENT_COALESCE, false, ok);
+    assert_eq!(sent, [Wake::Needs]);
+
+    // A second request arrives, and the pass that reads it fails after
+    // seeing it.
+    fixture.record(Kind::Waiting);
+    let later = start + Duration::from_secs(60);
+    assert!(
+        wakes
+            .poll(
+                later,
+                &mut UnreadChecksFail(&mut fixture.journal),
+                std::slice::from_ref(&fixture.phone),
+                false,
+                |_, _, _| panic!("nothing is sent from a failed pass"),
+            )
+            .is_err()
+    );
+
+    fixture.poll(&mut wakes, later, false, ok);
+    let (sent, _) = fixture.poll(&mut wakes, later + URGENT_COALESCE, false, ok);
+    assert_eq!(sent, [Wake::Needs]);
+}
+
+#[test]
+fn the_worker_keeps_reading_after_the_journal_fails_to_open() {
+    use crate::mobile::{pairing::PublicKey, push::enrol};
+
+    let root = tempfile::tempdir().unwrap();
+    let keys = AuthorizedKeys::in_home(root.path());
+    let phone = PublicKey::ed25519(&[7; 32]);
+    keys.add_phone(&phone, "Phone", "/fixture/cagents daemon bridge --mobile")
+        .unwrap();
+    let paths = Paths {
+        settings: root.path().join("config/mobile-notify.json"),
+        enrolments: root.path().join("config/mobile-push.json"),
+        vapid: root.path().join("config/mobile-push-vapid.key"),
+        journal: root.path().join("agent-attention.sqlite3"),
+    };
+    enrol(
+        &keys,
+        &paths.enrolments,
+        &phone,
+        Url::parse("https://fcm.googleapis.com/fcm/send/phone").unwrap(),
+        P256DH,
+        AUTH,
+        0,
+    )
+    .unwrap();
+    let journal_path = paths.journal.clone();
+    let (stop, stopping) = bounded(1);
+    let (sent, woken) = crossbeam_channel::unbounded();
+    let worker = thread::spawn(move || {
+        run(
+            &paths,
+            &keys,
+            stopping,
+            Duration::from_millis(20),
+            |_, wake, _| {
+                let _ = sent.send(wake);
+                Ok(())
+            },
+        );
+    });
+    // The journal doesn't exist yet, so the first reads fail.
+    thread::sleep(Duration::from_millis(200));
+    let mut journal = Journal::open(&journal_path).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let woke = loop {
+        record(&mut journal, Kind::Waiting);
+        if let Ok(wake) = woken.recv_timeout(Duration::from_millis(500)) {
+            break Some(wake);
+        }
+        if Instant::now() > deadline {
+            break None;
+        }
+    };
+    stop.send(()).unwrap();
+    worker.join().unwrap();
+    assert_eq!(woke, Some(Wake::Needs));
+}
+
+/// A one-request HTTP peer that records the request's headers and body.
+fn endpoint(
+    status: &'static str,
+    headers: &'static str,
+) -> (Url, JoinHandle<(Vec<String>, Vec<u8>)>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let url = Url::parse(&format!(
+        "http://{}/fcm/send/token",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let peer = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        let mut input = BufReader::new(&mut stream);
+        let mut lines = Vec::new();
+        let mut size = 0;
+        loop {
+            let mut line = String::new();
+            input.read_line(&mut line).unwrap();
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                size = value.trim().parse().unwrap();
+            }
+            lines.push(line.trim_end().to_owned());
+        }
+        let mut body = vec![0; size];
+        input.read_exact(&mut body).unwrap();
+        write!(
+            stream,
+            "HTTP/1.1 {status}\r\n{headers}Content-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        (lines, body)
+    });
+    (url, peer)
+}
+
+fn local_agent() -> ureq::Agent {
+    ureq::Agent::new_with_config(mobile_relay::Http::configuration().build())
+}
+
+#[test]
+fn a_wake_is_its_class_and_a_random_marker_encrypted_with_its_urgency_and_topic() {
+    let root = tempfile::tempdir().unwrap();
+    let key = VapidKey::load_or_create(&root.path().join("vapid.key")).unwrap();
+    let (url, peer) = endpoint("201 Created", "");
+    let phone = enrolment(url.as_str());
+    post(
+        &local_agent(),
+        &key,
+        &phone,
+        Wake::Needs,
+        Urgency::High,
+        1_000,
+    )
+    .unwrap();
+    let (lines, body) = peer.join().unwrap();
+    let header = |name: &str| {
+        lines
+            .iter()
+            .find_map(|line| {
+                let (key, value) = line.split_once(": ")?;
+                key.eq_ignore_ascii_case(name).then(|| value.to_owned())
+            })
+            .unwrap_or_else(|| panic!("no {name} header"))
+    };
+    assert_eq!(lines[0], "POST /fcm/send/token HTTP/1.1");
+    assert_eq!(header("content-encoding"), "aes128gcm");
+    assert_eq!(header("urgency"), "high");
+    assert_eq!(header("ttl"), "3600");
+    assert_eq!(header("topic"), "needs");
+    assert!(header("authorization").ends_with(&format!(", k={}", key.public())));
+    // Salt, record size, the sender's key, then the class and marker, its
+    // delimiter and the 16-byte tag.
+    assert_eq!(body.len(), 16 + 4 + 1 + 65 + 24 + 1 + 16);
+    assert_eq!(&body[16..21], &[0, 0, 16, 0, 65]);
+    let plaintext = String::from_utf8(decrypt(&body)).unwrap();
+    let (kind, marker) = plaintext.split_once(':').unwrap();
+    assert_eq!(kind, "n");
+    assert_eq!(BASE64.decode(marker).unwrap().len(), 16);
+    assert_eq!(
+        [Wake::Done.kind(), Wake::Clear.kind()],
+        ["d", "c"],
+        "the phone's names for the other classes"
+    );
+}
+
+#[test]
+fn the_push_services_answers_are_read_as_failures() {
+    let root = tempfile::tempdir().unwrap();
+    let key = VapidKey::load_or_create(&root.path().join("vapid.key")).unwrap();
+    for (status, headers, expected) in [
+        ("410 Gone", "", Failure::Gone),
+        ("404 Not Found", "", Failure::Gone),
+        (
+            "429 Too Many Requests",
+            "Retry-After: 30\r\n",
+            Failure::Later(Duration::from_secs(30)),
+        ),
+        ("503 Service Unavailable", "", Failure::Retry),
+        (
+            "503 Service Unavailable",
+            "Retry-After: 90\r\n",
+            Failure::Later(Duration::from_secs(90)),
+        ),
+        ("401 Unauthorized", "", Failure::Unauthorized),
+        ("403 Forbidden", "", Failure::Unauthorized),
+        ("400 Bad Request", "", Failure::Refused),
+    ] {
+        let (url, peer) = endpoint(status, headers);
+        let result = post(
+            &local_agent(),
+            &key,
+            &enrolment(url.as_str()),
+            Wake::Clear,
+            Urgency::Normal,
+            1_000,
+        );
+        peer.join().unwrap();
+        assert_eq!(result, Err(expected), "{status}");
+    }
+}

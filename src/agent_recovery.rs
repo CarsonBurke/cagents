@@ -1108,16 +1108,8 @@ fn omp_terminal_identity(
             return None;
         }
         let session = Path::new(lines.next()?);
-        let mut session_directory = session_root.join("sessions");
-        for (index, arg) in launch.arguments.iter().enumerate() {
-            if let Some(directory) = arg.strip_prefix("--session-dir=").or_else(|| {
-                (arg == "--session-dir")
-                    .then(|| launch.arguments.get(index + 1).map(String::as_str))
-                    .flatten()
-            }) {
-                session_directory = launch.working_directory.join(directory);
-            }
-        }
+        let session_directory = crate::agent::omp_explicit_session_directory(launch)
+            .unwrap_or_else(|| session_root.join("sessions"));
         // Whether OMP records the directory as named or resolved is its own
         // choice, so a linked session root is accepted either way.
         let resolved = fs::canonicalize(&session_directory).ok();

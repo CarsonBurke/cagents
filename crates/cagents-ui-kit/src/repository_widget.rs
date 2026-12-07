@@ -13,6 +13,8 @@ pub mod text_editor;
 
 mod diff_layout;
 mod document_watch;
+mod file_host;
+pub use file_host::FileHost;
 #[cfg(test)]
 mod live_tests;
 use document_watch::DocumentWatch;
@@ -43,7 +45,7 @@ use crate::{
         DIFF_FONT_SIZE, DIFF_LINE_HEIGHT, DiffMode, DiffModel, DiffPalette, DiffRowKind,
         DiffSyntax, HunkRef, InlineDiffRow, PatchTarget, RenderedDiff, SplitDiffRow, SyntaxSpan,
         build_document_diff, diff_fold_background, diff_gutter_text, diff_row_background,
-        load_repository_diff, styled_line_spans,
+        styled_line_spans,
     },
     editor::{
         FileContent, FileIoError, LinkRefusal, LoadedFile, OversizeKind, ReadOnlyReason,
@@ -2834,6 +2836,9 @@ impl Drop for FindReplacementJob {
 
 pub struct RepositoryRuntime {
     pub descriptor: RepositoryView,
+    /// Whose disk and Git answer this pane's reads, listings and
+    /// comparisons.
+    host: FileHost,
     original_editor_root: Option<Arc<crate::fs_safety::Root>>,
     original_read_attested: bool,
     save_recovery_window: Option<crate::operation_recovery::Shared>,
@@ -3108,6 +3113,7 @@ impl RepositoryRuntime {
         Self {
             directory_only: descriptor.selected_file.is_some(),
             descriptor,
+            host: FileHost::default(),
             original_editor_root: None,
             original_read_attested: false,
             save_recovery_window: None,
@@ -3501,9 +3507,10 @@ impl RepositoryRuntime {
         };
         let worktree = identity.worktree.clone();
         let relative = identity.path.clone();
+        let host = self.host.clone();
         cosmic::task::future(async move {
             let result =
-                tokio::task::spawn_blocking(move || load_directory_listing(&worktree, &relative))
+                tokio::task::spawn_blocking(move || host.list_directory(&worktree, &relative))
                     .await
                     .map_err(|error| format!("folder listing failed: {error}"))
                     .and_then(|result| result);
@@ -3610,6 +3617,7 @@ impl RepositoryRuntime {
         self.file_search_generation = self.file_search_generation.wrapping_add(1).max(1);
         let generation = self.file_search_generation;
         let worktree = self.descriptor.worktree.clone();
+        let host = self.host.clone();
         cosmic::task::future(async move {
             tokio::time::sleep(Duration::from_millis(80)).await;
             if token.is_cancelled() {
@@ -3623,7 +3631,7 @@ impl RepositoryRuntime {
             let search_token = token.clone();
             let search_query = query.clone();
             let result = tokio::task::spawn_blocking(move || {
-                search_directory_files(&worktree, &search_query, &search_token)
+                host.search_files(&worktree, &search_query, &search_token)
             })
             .await
             .map_err(|error| format!("file search failed: {error}"))
@@ -4137,6 +4145,7 @@ impl RepositoryRuntime {
         // Replacing the job cancels the read it supersedes.
         self.file_list_read = Some(FileListReadJob(cancellation.clone()));
         files_task(
+            self.host.clone(),
             identity,
             self.directory_only,
             self.file_list_digest,
@@ -7142,6 +7151,7 @@ impl RepositoryRuntime {
             _ => None,
         };
         file_task(
+            self.host.clone(),
             identity,
             self.document_tone,
             self.original_editor_root.clone(),
@@ -7370,7 +7380,8 @@ impl RepositoryRuntime {
                 }
                 let result = match result {
                     Ok(read) if read.worktree() == identity.worktree => {
-                        let (root, result) = read.into_parts();
+                        let (origin, result) = read.into_parts();
+                        let crate::editor::ReadOrigin::Local(root) = origin;
                         if !self.set_original_editor_root(root) {
                             Err(FileIoError::Io(
                                 "The file read belongs to another physical root; reopen the pane"
@@ -8487,10 +8498,11 @@ impl RepositoryRuntime {
                 };
                 let identity = self.current_identity(card, selected.path.clone());
                 self.basis_resolution = Some(BasisResolution::Resolving(CommittedChoice::Branch));
+                let host = self.host.clone();
                 cosmic::task::future(async move {
                     let worktree = identity.worktree.clone();
                     let result = tokio::task::spawn_blocking(move || {
-                        resolved_branch_basis(&worktree, base_ref)
+                        host.resolved_branch_basis(&worktree, base_ref)
                     })
                     .await
                     .map_err(|error| format!("basis worker failed: {error}"))
@@ -8518,7 +8530,7 @@ impl RepositoryRuntime {
                 self.basis_resolution = Some(BasisResolution::Resolving(choice));
                 self.diffs
                     .retain(|(_, state)| !matches!(state, DiffState::Loading { .. }));
-                basis_task(identity, choice)
+                basis_task(self.host.clone(), identity, choice)
             }
             RepositoryAction::DiffBasisResolved {
                 identity,
@@ -9072,14 +9084,15 @@ impl RepositoryRuntime {
             running: true,
         });
         let worktree = identity.worktree.clone();
+        let host = self.host.clone();
         let resolve: Box<dyn FnOnce() -> Result<ResolvedBasis, String> + Send> = match &previous {
             // The base the reader chose, or the default one, stays the base.
             DiffBasis::MergeBaseToHead { base_ref, .. } => {
                 let base_ref = base_ref.clone();
-                Box::new(move || resolved_branch_basis(&worktree, base_ref))
+                Box::new(move || host.resolved_branch_basis(&worktree, base_ref))
             }
             DiffBasis::CommitToParent { .. } => {
-                Box::new(move || resolve_basis(&worktree, CommittedChoice::LastCommit))
+                Box::new(move || host.resolve_basis(&worktree, CommittedChoice::LastCommit))
             }
             _ => return Task::none(),
         };
@@ -9169,6 +9182,7 @@ impl RepositoryRuntime {
             },
         );
         diff_task(
+            self.host.clone(),
             identity,
             basis,
             request,
@@ -9329,6 +9343,7 @@ impl RepositoryRuntime {
         self.document_reading = true;
         self.document_reload_pending = false;
         file_task(
+            self.host.clone(),
             identity,
             self.document_tone,
             self.original_editor_root.clone(),
@@ -9958,6 +9973,7 @@ impl RepositoryRuntime {
 /// tag stops a superseded read committing its digest over a newer one's,
 /// which would leave the card believing a list it never installed.
 fn files_task(
+    host: FileHost,
     identity: AsyncIdentity,
     directory_only: bool,
     previous: Option<FileInventoryDigest>,
@@ -9968,11 +9984,7 @@ fn files_task(
     let generation = identity.generation;
     cosmic::task::future(async move {
         let result = tokio::task::spawn_blocking(move || {
-            if directory_only {
-                load_directory_files(&worktree).map(|files| FileListRead::Listed(None, files))
-            } else {
-                read_repository_files(&worktree, previous, &cancellation)
-            }
+            host.list_files(&worktree, directory_only, previous, &cancellation)
         })
         .await
         .map_err(|error| format!("file-list worker failed: {error}"))
@@ -10050,6 +10062,7 @@ fn page_edge(theme: &cosmic::Theme) -> cosmic::widget::container::Style {
 
 /// Reads the file, rendering a document's first page with `tone`.
 fn file_task(
+    host: FileHost,
     identity: AsyncIdentity,
     tone: crate::editor::PdfTone,
     original: Option<Arc<crate::fs_safety::Root>>,
@@ -10077,8 +10090,7 @@ fn file_task(
             // Accept only a read whose actual source was already watched.
             for _ in 0..4 {
                 let revision = watch.as_ref().map(DocumentWatch::revision);
-                let mut result =
-                    crate::editor::read_file_at(&worktree, &path, tone, original.clone());
+                let mut result = host.read(&worktree, &path, tone, original.clone());
                 if let (Some(watch), Ok(read)) = (&watch, &result)
                     && let Some(source) = read.source()
                     && !targets.contains(&worktree.join(source))
@@ -10141,7 +10153,9 @@ fn pdf_page_task(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn diff_task(
+    host: FileHost,
     identity: AsyncIdentity,
     basis: DiffBasis,
     request: u64,
@@ -10155,7 +10169,7 @@ fn diff_task(
     let requested = basis.clone();
     cosmic::task::future(async move {
         let content = tokio::task::spawn_blocking(move || {
-            load_repository_diff(
+            host.diff(
                 &worktree,
                 &pathspec,
                 &requested,
@@ -10176,10 +10190,14 @@ fn diff_task(
     })
 }
 
-fn basis_task(identity: AsyncIdentity, choice: CommittedChoice) -> Task<RepositoryAction> {
+fn basis_task(
+    host: FileHost,
+    identity: AsyncIdentity,
+    choice: CommittedChoice,
+) -> Task<RepositoryAction> {
     let worktree = identity.worktree.clone();
     cosmic::task::future(async move {
-        let result = tokio::task::spawn_blocking(move || resolve_basis(&worktree, choice))
+        let result = tokio::task::spawn_blocking(move || host.resolve_basis(&worktree, choice))
             .await
             .unwrap_or_else(|error| Err(format!("basis worker failed: {error}")));
         RepositoryAction::DiffBasisResolved {

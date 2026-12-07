@@ -21,6 +21,7 @@ mod icon;
 mod icon_button;
 mod labeled_controls;
 mod labelled;
+mod leading;
 mod list_row;
 mod owned;
 mod placeholder;
@@ -62,6 +63,7 @@ pub use icon_button::{
 };
 pub use labeled_controls::labeled_controls;
 pub use labelled::labelled;
+pub use leading::{empty_icon_slot, icon_slot, leading, leading_first_line, on_label_column};
 pub use list_row::{ListRow, list_row, row_label};
 pub use owned::owned;
 pub use placeholder::{Placeholder, placeholder};

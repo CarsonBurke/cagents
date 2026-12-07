@@ -50,6 +50,9 @@ const PROBLEMS_MAX_HEIGHT: f32 = 360.0;
 /// A board card's height before it has been measured: a one-line title, its
 /// caption and a line of marks at the compact sizes.
 const CARD_ESTIMATE: f32 = 84.0;
+/// Around the lane's cards, inside the lane: room for the ring keyboard
+/// focus draws around a card.
+const CARD_LIST_INSET: f32 = space::XS;
 /// A list row's height before it has been measured: title and facts lines.
 const ROW_ESTIMATE: f32 = 54.0;
 
@@ -1261,10 +1264,13 @@ impl State {
         items: Vec<&'a Item>,
         width: Length,
     ) -> Element<'a, Action> {
+        // The lane's dot and name stand on its cards' glyph and title
+        // columns: past the lane's inset, the cards' inset and their own.
         let header = widget::row::with_children(vec![
-            widget::container(widget::Space::new().width(8).height(8))
-                .class(dot(column_tone(column)))
-                .into(),
+            crate::ui_controls::icon_slot(
+                widget::container(widget::Space::new().width(space::S).height(space::S))
+                    .class(dot(column_tone(column))),
+            ),
             design::heading(column.label()).into(),
             // An empty lane says so beneath; a zero badge would only repeat it.
             if items.is_empty() {
@@ -1273,15 +1279,20 @@ impl State {
                 crate::ui_controls::count_badge(items.len().to_string(), Default::default())
             },
         ])
-        .spacing(space::S)
+        .spacing(design::list::GAP)
         .align_y(Alignment::Center)
-        .padding([space::XS, space::S]);
+        .padding([space::XS, CARD_LIST_INSET + space::S]);
         let body: Element<'a, Action> = if items.is_empty() {
             widget::container(
                 design::caption(empty_lane(column))
                     .class(cosmic::theme::Text::Custom(design::muted_text)),
             )
-            .padding(Padding::new(space::S).top(space::S + space::XS))
+            // On the lane name's column.
+            .padding(
+                Padding::new(space::S)
+                    .top(space::S + space::XS)
+                    .left(CARD_LIST_INSET + space::S + design::list::TEXT_INDENT),
+            )
             .width(Length::Fill)
             .into()
         } else {
@@ -1302,7 +1313,7 @@ impl State {
                         )
                         // Room on every side for the ring keyboard focus
                         // draws around a card, at either end of the lane.
-                        .padding(design::with_vertical_rail(Padding::new(space::XS))),
+                        .padding(design::with_vertical_rail(Padding::new(CARD_LIST_INSET))),
                     )
                     .direction(iced::widget::scrollable::Direction::Vertical(
                         design::scrollbar(),
@@ -1393,7 +1404,6 @@ impl State {
         let card = CardRef::of(item);
         let destination = primary_destination(item);
         let mut top = vec![
-            status_glyph(item),
             design::heading(title(item))
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                 .ellipsize(iced::widget::text::Ellipsize::End(
@@ -1406,25 +1416,33 @@ impl State {
             top.push(pinned_mark(item));
         }
         top.push(self.card_menu(item, &card));
+        // The glyph centres on the title's first line, and the lines beneath
+        // start on the title's column, as a list row's caption does.
         let mut lines = vec![
-            widget::row::with_children(top)
-                .spacing(space::XS)
-                .align_y(Alignment::Start)
-                .into(),
+            crate::ui_controls::leading_first_line(
+                status_glyph(item),
+                widget::row::with_children(top)
+                    .spacing(space::XS)
+                    .align_y(Alignment::Start),
+                design::LINE_BODY,
+            )
+            .into(),
         ];
         let names = self.names(item);
         lines.push(
-            widget::row::with_children(vec![
-                with_tip(
-                    crate::ui_controls::FadeText::caption(names.join(" · "))
-                        .width(Length::Fill)
-                        .into(),
-                    details(item),
-                ),
-                self.age(item),
-            ])
-            .spacing(space::XS)
-            .align_y(Alignment::Center)
+            crate::ui_controls::on_label_column(
+                widget::row::with_children(vec![
+                    with_tip(
+                        crate::ui_controls::FadeText::caption(names.join(" · "))
+                            .width(Length::Fill)
+                            .into(),
+                        details(item),
+                    ),
+                    self.age(item),
+                ])
+                .spacing(space::XS)
+                .align_y(Alignment::Center),
+            )
             .into(),
         );
         let marks = self.marks(item);
@@ -1433,10 +1451,12 @@ impl State {
             parts.push(widget::Space::new().width(Length::Fill).into());
             parts.extend(self.agents(item));
             lines.push(
-                widget::row::with_children(parts)
-                    .spacing(space::XS)
-                    .align_y(Alignment::Center)
-                    .into(),
+                crate::ui_controls::on_label_column(
+                    widget::row::with_children(parts)
+                        .spacing(space::XS)
+                        .align_y(Alignment::Center),
+                )
+                .into(),
             );
         }
         let content = widget::column::with_children(lines).spacing(space::XS);
@@ -1501,10 +1521,8 @@ impl State {
                         .into(),
                     details(item),
                 ))
-                .padding(Padding {
-                    left: f32::from(design::ROW_ICON_SIZE) + space::S,
-                    ..Padding::ZERO
-                })
+                // On the title's column, past the glyph's.
+                .padding(Padding::ZERO.left(design::list::TEXT_INDENT))
                 .into(),
             );
         }
