@@ -158,7 +158,12 @@ class AppGraph(private val app: Application) {
                 .distinctUntilChanged()
                 .collect { seen ->
                     val (sessions, notices) = seen ?: return@collect
-                    agentNotifications.withdraw(settings.settings.value.computerId, sessions, notices)
+                    // A failure here must not end the watch, or crash the app.
+                    try {
+                        agentNotifications.withdraw(settings.settings.value.computerId, sessions, notices)
+                    } catch (e: RuntimeException) {
+                        Log.w("cagents-push", "Couldn't take down notifications", e)
+                    }
                 }
         }
 

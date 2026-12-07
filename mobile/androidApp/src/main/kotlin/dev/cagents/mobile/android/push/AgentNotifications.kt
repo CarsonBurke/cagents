@@ -154,6 +154,10 @@ class AgentNotifications(private val context: Context, private val store: PushSt
             .setPublicVersion(builder(AGENTS).setContentTitle(NEEDS_YOU).build())
             .setOnlyAlertOnce(!post.alerting)
             .setGroup(group(computer))
+            // Agents waiting on the person before failed runs, and each
+            // dated by its agent rather than by the wake that re-posted it.
+            .setSortKey(if (alert.kind == AlertKind.NeedsYou) "0" else "1")
+            .apply { session.activeAt?.let { setWhen(it).setShowWhen(true) } }
             .setAutoCancel(true)
             .setContentIntent(ConversationLinks.pendingIntent(context, computer, session.id))
             .addExtras(Bundle().apply { putString(KEY, alert.key) })

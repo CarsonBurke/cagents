@@ -190,13 +190,16 @@ later), then:
    distributor, such as ntfy, when there is one and Play services isn't.
 2. Once the distributor gives an endpoint and keys, the app sends them with
    `notifications.register` the next time it is connected, naming the phone by
-   its SSH key's fingerprint. It sends them again when the endpoint, the
-   computer, the computer's key or the phone's key changes.
+   its SSH key's fingerprint and signing the connection's challenge. It sends
+   them again on every connection, since the computer forgets a phone that
+   pairs again.
 3. For each event, the computer sends an encrypted Web Push whose plaintext
    is only `n:`, `d:` or `c:` and random bytes: someone is needed, something
    finished, something was dealt with. The app ignores a wake of any other kind.
 4. `WakePushService` counts the wake and enqueues `WakeWorker` as expedited,
-   unique work, or delayed, to keep 10 seconds between checks. The worker
+   work queued behind any check already waiting or running, or delayed, to
+   keep 10 seconds between checks. A check that finds no wake left to check
+   ends at once. The worker
    connects on its own short SSH connection, reads the session list and
    notices with `sessions.watch` and `notifications.watch`, hangs up, and
    posts one notification for each session that needs the person and each
@@ -206,12 +209,16 @@ later), then:
 5. If the check fails after a wake that said someone is needed, one
    notification says an agent needs you, without naming which.
 
-Turning it off, pairing with another computer, or blocking the app's
-notifications or the "Agents need you" channel unsubscribes, and tells the
-computer with `notifications.unregister` when next connected. The app checks
-whether notifications are blocked each time it comes to the foreground. Settings
-says On once the computer has taken the registration, and says so when the
-computer turns it down, as for a phone it no longer has paired.
+Turning it off, or blocking the app's notifications or the "Agents need you"
+channel, unsubscribes and tells the computer with `notifications.unregister`
+when next connected. Pairing with another computer unsubscribes from the old
+one, which isn't told: it stops waking the phone once the push service refuses
+the dead endpoint. The app checks whether notifications are blocked each time
+it comes to the foreground. Settings says On once the computer has taken the
+registration, says it finishes on the next connection while the endpoint
+waits for one, asks to pair again when the computer doesn't know this phone
+or its key, and says the next connection tries again when the computer
+couldn't take it.
 
 Each notification names the agent and what it asks. Where the phone hides
 sensitive content on its lock screen, a locked phone shows only "An agent

@@ -144,7 +144,15 @@ class PushRegistrar(
             facts.collectLatest { facts ->
                 val step = PushPlan.next(facts) ?: return@collectLatest
                 if (synchronized(refused) { step in refused }) return@collectLatest
-                take(step)
+                // A step that fails tries again when the facts next change;
+                // it must not end this watch, or crash the app.
+                try {
+                    take(step)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "Couldn't take ${step::class.simpleName}", e)
+                }
             }
         }
         // Notifications about a computer, or from before they were turned off, go with it.
@@ -258,12 +266,15 @@ class PushRegistrar(
             store.setUnavailable(true)
             return@launch
         }
-        UnifiedPush.saveDistributor(context, distributor)
         try {
+            UnifiedPush.saveDistributor(context, distributor)
             UnifiedPush.register(context, instance = instance, vapid = vapid)
         } catch (e: UnifiedPush.VapidNotValidException) {
             Log.w(TAG, "The computer's push key isn't valid", e)
             store.setUnavailable(true)
+        } catch (e: RuntimeException) {
+            // The next start or recheck asks again.
+            Log.w(TAG, "Couldn't subscribe with the push distributor", e)
         }
     }
 
