@@ -449,9 +449,9 @@ pub(super) struct History<'a> {
     /// The provider extent when a page failure can be retried in its placeholder.
     pub earlier_failure: Option<crate::chat::HistoryExtent>,
     /// The main history window this viewport presents.
-    pub window_start: Option<u64>,
+    pub window_layout: Option<view::HistoryLayout>,
     /// A reader's request to hold history can now resume on a new layout.
-    pub awaiting_hold: bool,
+    pub awaiting_navigation: bool,
 }
 
 /// The item a page slides the window around, by its place among the
@@ -1416,7 +1416,7 @@ struct Report {
     subagent: Option<String>,
     top: f32,
     geometry: Geometry,
-    window_start: Option<u64>,
+    window_layout: Option<view::HistoryLayout>,
 }
 
 #[derive(Default)]
@@ -1950,7 +1950,7 @@ impl Anchored<'_> {
         shell: &mut Shell<'_, Message>,
         scroll: Scroll,
         direction: Option<view::Page>,
-        settled_hold: bool,
+        settled_navigation: bool,
     ) {
         let subagent = self.subagent.map(str::to_owned);
         let retry_changed = self.observations.as_ref().is_some_and(|observations| {
@@ -1969,7 +1969,7 @@ impl Anchored<'_> {
                 shell.publish(action(Action::Scrolled(
                     target, subagent, scroll, direction,
                 )));
-            } else if retry_changed || settled_hold {
+            } else if retry_changed || settled_navigation {
                 shell.publish(action(Action::HistoryViewportChanged(target)));
             }
         }
@@ -2591,7 +2591,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                         subagent: self.subagent.map(str::to_owned),
                         top,
                         geometry: saved_geometry,
-                        window_start: None,
+                        window_layout: None,
                     });
                     self.report_scroll(shell, scroll, direction, false);
                 }
@@ -2641,13 +2641,13 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                     }
                 }
             }
-            let window_start = (!self.restoration_pending && !state.needs_layout)
-                .then_some(self.history.window_start)
+            let window_layout = (!self.restoration_pending && !state.needs_layout)
+                .then_some(self.history.window_layout)
                 .flatten();
             let window_changed = anchor
                 .reported
                 .as_ref()
-                .is_none_or(|previous| previous.window_start != window_start);
+                .is_none_or(|previous| previous.window_layout != window_layout);
             let changed = window_changed
                 || anchor.reported.as_ref().is_none_or(|previous| {
                     previous.subagent.as_deref() != self.subagent
@@ -2684,7 +2684,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
             }
             let scroll = self.with_page_geometry(
                 Scroll::new(top, geometry.content.height, geometry.viewport.height)
-                    .with_history_start(window_start),
+                    .with_history_layout(window_layout),
                 &anchor,
             );
             let direction = navigation_input(
@@ -2704,11 +2704,11 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                     subagent: self.subagent.map(str::to_owned),
                     top,
                     geometry,
-                    window_start,
+                    window_layout,
                 });
-                let settled_hold =
-                    self.history.awaiting_hold && window_changed && window_start.is_some();
-                self.report_scroll(shell, scroll, direction, settled_hold);
+                let settled_navigation =
+                    self.history.awaiting_navigation && window_changed && window_layout.is_some();
+                self.report_scroll(shell, scroll, direction, settled_navigation);
             }
         }
     }

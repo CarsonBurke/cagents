@@ -1593,6 +1593,14 @@ pub enum Page {
     Latest,
 }
 
+/// The rows and unloaded space whose measurements a scroll report describes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct HistoryLayout {
+    pub(super) presentation: u64,
+    pub(super) extent: chat::HistoryExtent,
+    pub(super) pages: scroll::Pages,
+}
+
 /// Where the transcript's viewport sits in the conversation it is scrolling.
 ///
 /// The transcript is anchored to its bottom, because a conversation grows at
@@ -1612,8 +1620,8 @@ pub struct Scroll {
     kept: Option<Kept>,
     /// The space standing for history before and after the loaded window.
     unloaded: Unloaded,
-    /// The first history index in the main window whose layout this measured.
-    history_start: Option<u64>,
+    /// The settled main transcript layout, absent during provisional restoration.
+    history_layout: Option<HistoryLayout>,
 }
 
 /// Where the halves a page keeps end, in the transcript's laid-out
@@ -1680,17 +1688,17 @@ impl Scroll {
             window,
             kept: None,
             unloaded: Unloaded::default(),
-            history_start: None,
+            history_layout: None,
         }
     }
-    pub(super) fn with_history_start(self, history_start: Option<u64>) -> Self {
+    pub(super) fn with_history_layout(self, history_layout: Option<HistoryLayout>) -> Self {
         Self {
-            history_start,
+            history_layout,
             ..self
         }
     }
-    pub(super) fn history_start(self) -> Option<u64> {
-        self.history_start
+    pub(super) fn history_layout(self) -> Option<HistoryLayout> {
+        self.history_layout
     }
     pub(super) fn with_kept(self, kept: Option<Kept>) -> Self {
         Self { kept, ..self }
@@ -2764,6 +2772,17 @@ impl Runtime {
         Unloaded {
             before: super::unloaded::height(before, estimate.per_item()),
             after: super::unloaded::height(after, estimate.per_item()),
+        }
+    }
+
+    pub(super) fn history_layout(&self) -> HistoryLayout {
+        HistoryLayout {
+            presentation: self.presentation_revision,
+            extent: self.snapshot.history,
+            pages: scroll::Pages {
+                earlier: self.snapshot.has_earlier,
+                later: self.snapshot.has_later,
+            },
         }
     }
 
@@ -4789,8 +4808,8 @@ impl Runtime {
                             unloaded,
                             landing: self.landing_item(),
                             earlier_failure: self.earlier_page_failed.then_some(snapshot.history),
-                            window_start: Some(snapshot.history.before),
-                            awaiting_hold: self.deferred_hold,
+                            window_layout: Some(self.history_layout()),
+                            awaiting_navigation: self.awaits_history_viewport(),
                         }
                     } else {
                         scroll::History::default()

@@ -3669,6 +3669,14 @@ enum HistoryNavigation {
     ContinueSeek,
 }
 
+impl HistoryNavigation {
+    fn needs_viewport(self, edge: Option<scroll::Edge>) -> bool {
+        matches!(self, Self::EarlierEdge | Self::NewerEdge)
+            || (matches!(self, Self::Seek | Self::ContinueSeek)
+                && edge != Some(scroll::Edge::Start))
+    }
+}
+
 #[derive(Clone, Copy)]
 // Deferring the history fetch must not resurrect a superseded reader snap.
 enum LatestReader {
@@ -7050,6 +7058,29 @@ impl Runtime {
             .get(&None)
             .copied()
             .unwrap_or(self.scroll)
+    }
+
+    fn settled_history_scroll(&self) -> Option<view::Scroll> {
+        let scroll = self.parent_scroll();
+        (scroll.history_layout() == Some(self.history_layout())).then_some(scroll)
+    }
+
+    fn awaits_history_viewport(&self) -> bool {
+        self.deferred_hold
+            || self
+                .deferred_page
+                .is_some_and(|page| page.needs_viewport(self.scroll_memory.edge(None)))
+            // A newly settled layout can put a held reader back at the end.
+            || (self.window_held && self.sought.is_none())
+    }
+
+    fn defer_history_hold(&mut self) {
+        // When the live window already holds Latest, a wheel away from its
+        // end replaces the deferred snap to the bottom.
+        if self.deferred_page == Some(HistoryNavigation::Latest) && !self.needs_latest_history() {
+            self.deferred_page = None;
+        }
+        self.deferred_hold = true;
     }
 
     fn live_window_end(&self) -> Option<u64> {
@@ -17353,6 +17384,8 @@ impl Cagents {
         {
             return Task::none();
         }
+        let scroll = runtime.settled_history_scroll();
+        let edge = runtime.scroll_memory.edge(None);
         // A hidden pane with follow-ups still receives updates. Otherwise
         // defer only the hold until it can see a fresh body, so it does not
         // prevent a page the reader already requested from finishing.
@@ -17360,14 +17393,12 @@ impl Cagents {
             && (runtime.is_visible() || !runtime.followups.is_empty())
             && !runtime.presentation_evicted
         {
-            let scroll = runtime.parent_scroll();
             let holding_live_window = matches!(
                 runtime.deferred_page,
                 None | Some(HistoryNavigation::EarlierEdge)
             ) && !runtime.window_held
                 && !runtime.snapshot.has_later;
-            let window_start = runtime.snapshot.history.before;
-            if holding_live_window && scroll.history_start() != Some(window_start) {
+            if holding_live_window && scroll.is_none() {
                 // The acknowledgment itself can install a replacement.
                 // Wait for its layout before interpreting the old position.
                 if runtime.is_visible() {
@@ -17375,7 +17406,9 @@ impl Cagents {
                 }
             } else {
                 runtime.deferred_hold = false;
-                if holding_live_window && !scroll.at_bottom() {
+                if holding_live_window
+                    && let Some(scroll) = scroll.filter(|scroll| !scroll.at_bottom())
+                {
                     if let Some(sought) = runtime.history_index(scroll) {
                         runtime.deferred_page = None;
                         return self.follow_into_history(target, sought);
@@ -17386,15 +17419,20 @@ impl Cagents {
                 }
             }
         }
+        if scroll.is_none()
+            && runtime
+                .deferred_page
+                .is_some_and(|page| page.needs_viewport(edge))
+        {
+            return Task::none();
+        }
         let page = match runtime.deferred_page.take() {
             Some(page) => page,
             // A reader held at the start while its history is fetched is
             // what asks for the next page. A refresh, a reconnect or a
             // subagent read meanwhile can drop what was deferred; the reader
             // still waiting there resumes it.
-            None if runtime.scroll_memory.edge(None) == Some(scroll::Edge::Start) => {
-                HistoryNavigation::Seek
-            }
+            None if edge == Some(scroll::Edge::Start) => HistoryNavigation::Seek,
             // A reader can come to rest at the end of a held window without a
             // gesture saying so, when a page or a narrower layout brings it
             // to them. That end is the conversation's, as they were last
@@ -17406,20 +17444,20 @@ impl Cagents {
             // is going there instead.
             None if runtime.window_held
                 && runtime.sought.is_none()
-                && runtime.parent_scroll().at_bottom()
-                && matches!(
-                    runtime.history_index(runtime.parent_scroll()),
-                    None | Some(view::Sought::Latest)
-                ) =>
+                && scroll.is_some_and(|scroll| {
+                    scroll.at_bottom()
+                        && matches!(
+                            runtime.history_index(scroll),
+                            None | Some(view::Sought::Latest)
+                        )
+                }) =>
             {
                 return self.chat_send(target, Command::Refresh, false);
             }
             None => return Task::none(),
         };
         match page {
-            HistoryNavigation::Latest
-                if runtime.scroll_memory.edge(None) == Some(scroll::Edge::Latest) =>
-            {
+            HistoryNavigation::Latest if edge == Some(scroll::Edge::Latest) => {
                 self.handle_chat_action(Action::Latest(target))
             }
             // The fetch survives Home, Find, or a wheel; its original snap does not.
@@ -17431,13 +17469,10 @@ impl Cagents {
                 LatestReader::Preserve,
             ),
             // Home since: the reader waits at the start instead.
-            HistoryNavigation::Latest
-                if runtime.scroll_memory.edge(None) != Some(scroll::Edge::Start) =>
-            {
-                Task::none()
-            }
+            HistoryNavigation::Latest if edge != Some(scroll::Edge::Start) => Task::none(),
             HistoryNavigation::NewerEdge
-                if runtime.parent_scroll().prefetch_later() && runtime.snapshot.has_later =>
+                if scroll.is_some_and(view::Scroll::prefetch_later)
+                    && runtime.snapshot.has_later =>
             {
                 self.chat_send(target, Command::LoadLater, false)
             }
@@ -17445,7 +17480,8 @@ impl Cagents {
                 self.chat_send(target, Command::LoadEarlier, false)
             }
             HistoryNavigation::EarlierEdge
-                if runtime.parent_scroll().prefetch_earlier() && runtime.snapshot.has_earlier =>
+                if scroll.is_some_and(view::Scroll::prefetch_earlier)
+                    && runtime.snapshot.has_earlier =>
             {
                 self.chat_send(target, Command::LoadEarlier, false)
             }
@@ -17458,10 +17494,10 @@ impl Cagents {
             HistoryNavigation::Seek
             | HistoryNavigation::ContinueSeek
             | HistoryNavigation::Latest => {
-                let sought = if runtime.scroll_memory.edge(None) == Some(scroll::Edge::Start) {
+                let sought = if edge == Some(scroll::Edge::Start) {
                     (runtime.snapshot.history.earlier() > 0).then(|| runtime.history_start())
                 } else {
-                    runtime.history_index(runtime.parent_scroll())
+                    scroll.and_then(|scroll| runtime.history_index(scroll))
                 };
                 match sought {
                     Some(sought) => self.follow_into_history(target, sought),
@@ -23586,7 +23622,7 @@ impl Cagents {
             Action::HistoryViewportChanged(target) => {
                 if self
                     .chat_runtime(target)
-                    .is_some_and(|runtime| runtime.deferred_hold)
+                    .is_some_and(Runtime::awaits_history_viewport)
                 {
                     return self.resume_history_navigation(target);
                 }
@@ -23605,28 +23641,27 @@ impl Cagents {
                     runtime.subagent_scroll.insert(id, scroll);
                     return Task::none();
                 }
-                let window_start = runtime.snapshot.history.before;
-                let current_layout = scroll.history_start() == Some(window_start);
+                let current_layout = scroll.history_layout() == Some(runtime.history_layout());
                 let hold_requested = !runtime.window_held
                     && runtime.visible.load(Ordering::Relaxed)
                     && direction.is_some()
                     && !scroll.at_bottom()
                     && !runtime.snapshot.has_later
                     && !runtime.disconnected;
-                if scroll.history_start().is_some() && !current_layout {
-                    // A queued gesture from the previous window still leaves
-                    // its live end, but its position cannot page this window.
+                if direction.is_some() {
+                    runtime.find_navigation.cancel();
+                }
+                if !current_layout {
+                    // An old or provisional report can leave the live end.
+                    // Its pixels cannot decide where to seek or fetch next.
                     if hold_requested {
-                        runtime.deferred_hold = true;
+                        runtime.defer_history_hold();
                         return self.resume_history_navigation(target);
                     }
                     return Task::none();
                 }
-                if direction.is_some() {
-                    runtime.find_navigation.cancel();
-                }
                 runtime.scroll = scroll;
-                if current_layout && scroll.at_bottom() {
+                if scroll.at_bottom() {
                     runtime.deferred_hold = false;
                     if !runtime.snapshot.has_later {
                         runtime.unseen_activity = false;
@@ -23663,25 +23698,13 @@ impl Cagents {
                 // for it back while they hold still. Coming back to the end
                 // follows the turn again, as End does, once whatever is
                 // pending lets it.
-                if current_layout
-                    && runtime.window_held
-                    && scroll.at_bottom()
-                    && !runtime.snapshot.has_later
-                {
+                if runtime.window_held && scroll.at_bottom() && !runtime.snapshot.has_later {
                     return self.handle_chat_action(Action::Latest(target));
                 }
                 let mut hold = Task::none();
                 if hold_requested {
-                    // The live window already has what Latest would fetch.
-                    // This gesture supersedes its deferred snap to the end.
-                    if runtime.deferred_page == Some(HistoryNavigation::Latest)
-                        && !runtime.needs_latest_history()
-                    {
-                        runtime.deferred_page = None;
-                    }
-                    if !current_layout || !runtime.commands.is_idle() || runtime.queued.is_some() {
-                        runtime.deferred_hold = true;
-                    } else {
+                    runtime.defer_history_hold();
+                    if runtime.commands.is_idle() && runtime.queued.is_none() {
                         runtime.deferred_hold = false;
                         if let Some(index) = runtime.live_window_end() {
                             hold = self.chat_send(target, Command::Seek { index }, false);
@@ -23745,6 +23768,9 @@ impl Cagents {
                         return hold;
                     }
                     return self.chat_send(target, Command::LoadLater, false);
+                }
+                if runtime.awaits_history_viewport() {
+                    return Task::batch([hold, self.resume_history_navigation(target)]);
                 }
                 return hold;
             }

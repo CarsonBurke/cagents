@@ -3190,7 +3190,7 @@ fn wheeling_out_of_failed_unfetched_history_reports_the_retry_visibility_change(
 }
 
 #[test]
-fn a_replaced_history_window_wakes_a_deferred_hold_once_without_a_scroll() {
+fn a_replaced_history_window_wakes_deferred_navigation_once_without_a_scroll() {
     use iced::runtime::{UserInterface, user_interface::Cache};
 
     let target = Target {
@@ -3201,15 +3201,23 @@ fn a_replaced_history_window_wakes_a_deferred_hold_once_without_a_scroll() {
     let memory = Memory::default();
     let mut renderer = crate::app::tests::headless_renderer();
     let mut cache = Cache::new();
-    for (window_start, awaiting_hold, wakes) in
-        [(200, false, false), (329, true, true), (329, true, false)]
+    for (presentation, awaiting_navigation, wakes) in
+        [(1, false, false), (2, true, true), (2, true, false)]
     {
+        let window_layout = view::HistoryLayout {
+            presentation,
+            extent: crate::chat::HistoryExtent {
+                before: 200,
+                ..Default::default()
+            },
+            pages: Pages::default(),
+        };
         let view = Observed {
             observations: observations.clone(),
             memory: memory.clone(),
             history: History {
-                window_start: Some(window_start),
-                awaiting_hold,
+                window_layout: Some(window_layout),
+                awaiting_navigation,
                 ..History::default()
             },
             ..Observed::new(target)
@@ -3227,8 +3235,8 @@ fn a_replaced_history_window_wakes_a_deferred_hold_once_without_a_scroll() {
             &mut messages,
         );
         assert_eq!(
-            observations.borrow()[&None].history_start(),
-            Some(window_start)
+            observations.borrow()[&None].history_layout(),
+            Some(window_layout)
         );
         if wakes {
             assert!(matches!(
