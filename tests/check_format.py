@@ -28,32 +28,58 @@ _cargo_spec.loader.exec_module(cargo_fixture)
 # Bounds only a hang; a passing run returns as soon as the checker exits.
 HANG_GUARD = 60
 
-def workspace_packages():
-    workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
-    return {
-        member: tomllib.loads((ROOT / member / "Cargo.toml").read_text())["package"]["name"]
-        for member in workspace["members"]
-    }
+def workspace_manifests(root):
+    workspace = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]
+    for member in workspace["members"]:
+        manifest = root / member / "Cargo.toml"
+        yield manifest, tomllib.loads(manifest.read_text())
 
 
-def source_includes():
+INCLUDE_LITERAL = re.compile(
+    r'(?<!\w)include\s*!\s*(?P<open>[({\[])\s*'
+    r'(?:"(?P<plain>(?:[^"\\]|\\.)*)"|r(?P<hashes>\#*)"(?P<raw>.*?)"(?P=hashes))'
+    r'\s*,?\s*(?P<close>[)}\]])',
+    re.DOTALL,
+)
+
+
+def source_includes(root):
     sources = subprocess.check_output(
-        ["git", "ls-files", "-z", "--", "build", "crates", "src", "tests"], cwd=ROOT,
+        ["git", "ls-files", "-z", "--", "*.rs", ":(exclude)vendor/**"], cwd=root,
     )
-    literal = re.compile(rb'\binclude!\s*\(\s*"([^"\\]+\.rs)"\s*\)')
-    targets = set()
-    for relative in map(os.fsdecode, sources.split(b"\0")):
-        if not relative.endswith(".rs"):
-            continue
-        source = ROOT / relative
-        for target in literal.findall(source.read_bytes()):
-            targets.add((source.parent / os.fsdecode(target)).resolve().relative_to(ROOT).as_posix())
-    return sorted(targets - {"src/modules.rs"})
+    paths = {root / os.fsdecode(path) for path in sources.split(b"\0") if path}
+    # Cargo targets named by a first-party package can live under vendor/.
+    for manifest, package in workspace_manifests(root):
+        for kind in ("lib", "bin", "example", "test", "bench"):
+            targets = package.get(kind, [])
+            if isinstance(targets, dict):
+                targets = [targets]
+            paths.update(
+                (manifest.parent / target["path"]).resolve()
+                for target in targets if "path" in target
+            )
+    includes = set()
+    delimiters = {"(": ")", "[": "]", "{": "}"}
+    for source in paths:
+        for match in INCLUDE_LITERAL.finditer(source.read_text()):
+            if delimiters[match["open"]] != match["close"]:
+                continue
+            target = match["raw"]
+            if target is None:
+                target = match["plain"]
+                if "\\" in target:
+                    raise ValueError(f"{source}: use a raw string for an escaped include path")
+            if target.endswith(".rs"):
+                includes.add((source.parent / target).resolve().relative_to(root).as_posix())
+    return includes
 
 
-WORKSPACE_PACKAGES = workspace_packages()
+WORKSPACE_PACKAGES = {
+    manifest.parent.relative_to(ROOT).as_posix(): package["package"]["name"]
+    for manifest, package in workspace_manifests(ROOT)
+}
 PACKAGE_FLAGS = [argument for name in WORKSPACE_PACKAGES.values() for argument in ("-p", name)]
-INCLUDED = ("src/modules.rs", *source_includes())
+INCLUDED = tuple(sorted(source_includes(ROOT)))
 
 
 class FormatCheck(unittest.TestCase):
@@ -152,6 +178,28 @@ sys.exit({status})
             includes[:4 + len(mode)], [str(self.root), "rustfmt", "--edition", "2024", *mode],
         )
         self.assertCountEqual(includes[4 + len(mode):], INCLUDED)
+
+    def test_discovers_literal_includes_in_examples_and_explicit_workspace_targets(self):
+        self.write("Cargo.toml", '[workspace]\nmembers = ["contract"]\n')
+        self.write("contract/Cargo.toml", '[[test]]\npath = "../vendor/contract.rs"\n')
+        self.write("examples/first.rs", 'include ! [r##"../src/first.rs"##,];\n')
+        self.write("vendor/contract.rs", 'include! { "../src/contract.rs" }\n')
+        self.write("vendor/third_party.rs", 'include!("../src/ignore.rs");\n')
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        subprocess.run(["git", "add", "."], cwd=self.root, check=True)
+        self.assertEqual(source_includes(self.root), {"src/first.rs", "src/contract.rs"})
+
+    def test_workspace_inventory(self):
+        for arguments, mode in (([], ["--check"]), (["--write"], [])):
+            with self.subTest(arguments=arguments):
+                log, env = self.mock_tools()
+                log.unlink(missing_ok=True)
+                result = subprocess.run(
+                    [str(self.script), *arguments], cwd=self.root.parent, env=env,
+                    capture_output=True, text=True, timeout=HANG_GUARD,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assert_format_routes(log, mode)
 
     def test_checks_both_routes_and_preserves_failures_and_diagnostics(self):
         for cargo_status, rustfmt_status in ((0, 0), (0, 1), (7, 0), (7, 2)):
@@ -675,7 +723,8 @@ sys.exit({status})
         self.write("src/lib.rs", 'include!("modules.rs");\n')
         self.write("crates/cagents-ui/src/lib.rs", 'include!("modules.rs");\n')
         self.write("src/modules.rs", '#[cfg(feature = "ui")]\nmod gated;\n')
-        for relative in INCLUDED[1:]:
+        fragments = sorted(set(INCLUDED) - {"src/modules.rs"})
+        for relative in fragments:
             self.write(relative, "fn included_fragment() {}\n")
         # Include fragments remain invisible even when encountered in a module
         # that rustfmt can traverse; direct checking must cover every one.
@@ -685,7 +734,7 @@ include!("../tests/support/iced_tree.rs");
 """)
         clean = self.run_checker(env)
         self.assertEqual(clean.returncode, 0, clean.stdout + clean.stderr)
-        for relative in ("src/gated.rs", *INCLUDED[1:]):
+        for relative in ("src/gated.rs", *fragments):
             with self.subTest(source=relative):
                 path = self.root / relative
                 original = path.read_text()
