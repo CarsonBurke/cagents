@@ -51,6 +51,8 @@ data class PushFacts(
      * pairs again, so the phone registers once on every connection.
      */
     val registeredOn: String?,
+    /** Whether the computer refused the registration on this connection, as when it no longer has the phone paired. */
+    val refused: Boolean = false,
     /** The phone's key; null until it has loaded. */
     val fingerprint: String?,
     val receipt: Receipt?,
@@ -77,6 +79,9 @@ enum class PushStatus {
     Unavailable,
     TurningOn,
     On,
+
+    /** The computer turned the registration down; pairing again fixes it. */
+    Refused,
 }
 
 object PushPlan {
@@ -112,7 +117,12 @@ object PushPlan {
         !facts.enabled -> PushStatus.Off
         !facts.allowed -> PushStatus.Blocked
         facts.unavailable -> PushStatus.Unavailable
-        facts.subscription?.let { it.ready && it.instance == facts.instance && it.vapid == facts.vapid } == true -> PushStatus.On
+        facts.refused -> PushStatus.Refused
+        // On once the computer has taken this endpoint, not just the distributor made it.
+        facts.subscription?.let {
+            it.ready && it.instance == facts.instance && it.vapid == facts.vapid &&
+                facts.fingerprint != null && facts.receipt == it.receipt(facts.fingerprint)
+        } == true -> PushStatus.On
         else -> PushStatus.TurningOn
     }
 }

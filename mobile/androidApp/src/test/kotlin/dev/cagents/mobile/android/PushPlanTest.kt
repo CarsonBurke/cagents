@@ -36,7 +36,17 @@ class PushPlanTest {
     fun theComputerHearsOfTheEndpointOnceItIsReady() {
         assertNull(PushPlan.next(on.copy(subscription = Subscription("pc", "key"))))
         assertEquals(PushStep.Register(ready, "SHA256:phone", "c1"), PushPlan.next(on.copy(subscription = ready)))
-        assertEquals(PushStatus.On, PushPlan.status(on.copy(subscription = ready)))
+        // On only once the computer has taken it, not when the distributor has made it.
+        assertEquals(PushStatus.TurningOn, PushPlan.status(on.copy(subscription = ready)))
+        assertEquals(PushStatus.On, PushPlan.status(on.copy(subscription = ready, receipt = ready.receipt("SHA256:phone"))))
+    }
+
+    @Test
+    fun aRefusedRegistrationSaysSoRatherThanOn() {
+        val refused = on.copy(subscription = ready, refused = true)
+        assertEquals(PushStatus.Refused, PushPlan.status(refused))
+        assertEquals(PushStatus.Refused, PushPlan.status(refused.copy(receipt = ready.receipt("SHA256:phone"))))
+        assertEquals(PushStatus.Off, PushPlan.status(refused.copy(enabled = false)))
     }
 
     @Test

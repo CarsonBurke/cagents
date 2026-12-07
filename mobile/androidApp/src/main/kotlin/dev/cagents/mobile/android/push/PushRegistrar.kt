@@ -53,6 +53,9 @@ class PushRegistrar(
     /** The challenge of the connection the computer last took the registration on. */
     private val registeredOn = MutableStateFlow<String?>(null)
 
+    /** Whether the computer refused the registration on this connection. */
+    private val registrationRefused = MutableStateFlow(false)
+
     private data class Local(val enabled: Boolean, val allowed: Boolean, val unavailable: Boolean, val fingerprint: String?)
 
     private val facts: StateFlow<PushFacts> = combine(
@@ -60,9 +63,9 @@ class PushRegistrar(
         settings,
         store.offer,
         combine(store.subscription, store.receipt, ::Pair),
-        combine(challenge, registeredOn, ::Pair),
-    ) { local, settings, offer, (subscription, receipt), (challenge, registeredOn) ->
-        facts(local, settings, offer, subscription, receipt, challenge, registeredOn)
+        combine(challenge, registeredOn, registrationRefused, ::Triple),
+    ) { local, settings, offer, (subscription, receipt), (challenge, registeredOn, refused) ->
+        facts(local, settings, offer, subscription, receipt, challenge, registeredOn, refused)
     }.stateIn(scope, SharingStarted.Eagerly, currentFacts())
 
     private fun currentFacts() = facts(
@@ -73,6 +76,7 @@ class PushRegistrar(
         store.receipt.value,
         challenge.value,
         registeredOn.value,
+        registrationRefused.value,
     )
 
     private fun facts(
@@ -83,6 +87,7 @@ class PushRegistrar(
         receipt: Receipt?,
         challenge: String?,
         registeredOn: String?,
+        refused: Boolean,
     ): PushFacts {
         val instance = settings.computerId.takeIf { settings.isComplete }
         return PushFacts(
@@ -94,6 +99,7 @@ class PushRegistrar(
             unavailable = local.unavailable,
             challenge = challenge,
             registeredOn = registeredOn,
+            refused = refused,
             fingerprint = local.fingerprint,
             receipt = receipt,
         )
@@ -123,6 +129,7 @@ class PushRegistrar(
                 .collect { welcome ->
                     // Steps refused on another connection may be taken on this one.
                     synchronized(refused) { refused.clear() }
+                    registrationRefused.value = false
                     if (welcome == null) {
                         challenge.value = null
                         return@collect
@@ -227,7 +234,12 @@ class PushRegistrar(
         } catch (e: RequestFailed) {
             Log.w(TAG, "The computer refused ${step::class.simpleName}: ${e.message}")
             // A registration it no longer has needn't be undone.
-            if (step is PushStep.Unregister) store.setReceipt(null) else synchronized(refused) { refused += step }
+            if (step is PushStep.Unregister) {
+                store.setReceipt(null)
+            } else {
+                synchronized(refused) { refused += step }
+                if (step is PushStep.Register) registrationRefused.value = true
+            }
         } catch (e: Exception) {
             // The connection dropped; the next one tries again.
             Log.i(TAG, "Couldn't reach the computer for ${step::class.simpleName}: ${e.message}")

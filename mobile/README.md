@@ -209,9 +209,13 @@ later), then:
 Turning it off, pairing with another computer, or blocking the app's
 notifications or the "Agents need you" channel unsubscribes, and tells the
 computer with `notifications.unregister` when next connected. The app checks
-whether notifications are blocked each time it comes to the foreground.
+whether notifications are blocked each time it comes to the foreground. Settings
+says On once the computer has taken the registration, and says so when the
+computer turns it down, as for a phone it no longer has paired.
 
-The notifications show only "An agent needs you" on a locked screen. Opening
+Each notification names the agent and what it asks. Where the phone hides
+sensitive content on its lock screen, a locked phone shows only "An agent
+needs you"; Android's default shows the full notification there. Opening
 a conversation takes down its notification, and a notification about a
 computer the phone is no longer paired with opens nothing.
 

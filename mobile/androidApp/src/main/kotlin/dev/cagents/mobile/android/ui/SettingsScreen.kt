@@ -581,10 +581,11 @@ private fun NotificationsSection(push: PushRegistrar) {
                     PushStatus.On -> "On"
                     PushStatus.Unavailable -> "Needs Google Play services or a UnifiedPush distributor"
                     PushStatus.Blocked -> "Notifications are blocked in system settings"
+                    PushStatus.Refused -> "Your computer didn't accept this phone. Pair it again to turn this on."
                 },
                 style = MaterialTheme.typography.bodyMedium,
                 color = when (status) {
-                    PushStatus.Unavailable, PushStatus.Blocked -> MaterialTheme.colorScheme.error
+                    PushStatus.Unavailable, PushStatus.Blocked, PushStatus.Refused -> MaterialTheme.colorScheme.error
                     else -> MaterialTheme.colorScheme.onSurfaceVariant
                 },
             )
