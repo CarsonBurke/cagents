@@ -147,8 +147,9 @@ pub enum Effect {
 }
 
 /// The execution state shown by an explicit receipt open.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct RunRead {
+    firing: Uuid,
     pub id: crate::model::RunId,
     pub revision: u64,
     pub state: crate::agent_execution::State,
@@ -172,6 +173,7 @@ impl RunRead {
                 | (RunState::Interrupted, FiringState::Interrupted)
         );
         (displayed && detail.firing.run == Some(run.id)).then_some(Self {
+            firing: detail.firing.id,
             id: run.id,
             revision: run.revision,
             state: run.state,
@@ -782,6 +784,11 @@ pub struct State {
 }
 
 impl State {
+    /// Whether the receipt still displays the evidence captured by its explicit open.
+    pub fn shows_run_read(&self, read: RunRead) -> bool {
+        self.run.as_ref().and_then(RunRead::from_detail) == Some(read)
+    }
+
     pub fn has_draft(&self) -> bool {
         self.draft.is_some()
     }
