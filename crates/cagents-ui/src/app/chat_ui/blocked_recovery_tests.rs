@@ -303,7 +303,7 @@ fn blocked_recovery_keeps_permanent_diagnostics_only_under_details() {
             .environment
             .insert("CHANGED".into(), "1".into());
         app.card_state_mut(card).unwrap().kind = CardKind::Chat(changed);
-        assert!(app.blocked_failure_source(card).is_none());
+        assert!(app.blocked_details_source(card).is_none());
         let task = app.handle_chat_ui(Action::CopyBlockedDetails(card, source));
         let effects = iced::runtime::task::into_stream(task)
             .map(|stream| iced::futures::executor::block_on(stream.collect::<Vec<_>>()))
