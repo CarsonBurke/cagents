@@ -66,7 +66,7 @@ class WakeWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
             now = System::currentTimeMillis,
         ).run()
         Log.i(TAG, "Checked after a wake in ${SystemClock.elapsedRealtime() - started} ms: $outcome")
-        if (outcome is WakeCheck.Outcome.Later) schedule(applicationContext, outcome.delay, after = true)
+        if (outcome is WakeCheck.Outcome.Later) schedule(applicationContext, outcome.delay)
         return Result.success()
     }
 
@@ -86,17 +86,17 @@ class WakeWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
 
         /**
          * Checks soon after a wake: at once, expedited, or after [delay] to
-         * keep checks apart. A check already waiting or under way covers it,
-         * since it reads the wakes when it runs.
+         * keep checks apart.
          */
-        fun enqueue(context: Context, delay: Duration) = schedule(context, delay, after = false)
+        fun enqueue(context: Context, delay: Duration) = schedule(context, delay)
 
         /**
-         * Expedited unless delayed, which expedited work can't be. [after]
-         * a running check queues behind it, as that check's own unique
-         * work would otherwise keep this one out.
+         * Expedited unless delayed, which expedited work can't be. Queued
+         * behind any check already waiting or under way, never dropped for
+         * it: one under way may have read the wakes before this one came.
+         * A check that finds nothing left to check ends at once.
          */
-        private fun schedule(context: Context, delay: Duration, after: Boolean) {
+        private fun schedule(context: Context, delay: Duration) {
             val request = OneTimeWorkRequestBuilder<WakeWorker>().apply {
                 if (delay > Duration.ZERO) {
                     setInitialDelay(delay.inWholeMilliseconds, TimeUnit.MILLISECONDS)
@@ -106,7 +106,7 @@ class WakeWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
             }.build()
             WorkManager.getInstance(context).enqueueUniqueWork(
                 WORK,
-                if (after) ExistingWorkPolicy.APPEND_OR_REPLACE else ExistingWorkPolicy.KEEP,
+                ExistingWorkPolicy.APPEND_OR_REPLACE,
                 request,
             )
         }
