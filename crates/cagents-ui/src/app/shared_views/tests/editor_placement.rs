@@ -1,17 +1,19 @@
 use super::*;
 use crate::editor::{FileContent, LoadedFile};
+use crate::operation_recovery::Action;
 use crate::repository_widget::AsyncIdentity;
+use cosmic::iced::futures::StreamExt;
 
-#[test]
-fn a_peer_move_keeps_the_recovering_editor_at_its_original_scope_until_settlement() {
+#[tokio::test]
+async fn a_peer_move_keeps_the_recovering_editor_at_its_original_scope_until_settlement() {
     for from_worktree in [false, true] {
         for destination_first in [false, true] {
-            check_editor_move(from_worktree, destination_first);
+            check_editor_move(from_worktree, destination_first).await;
         }
     }
 }
 
-fn check_editor_move(from_worktree: bool, destination_first: bool) {
+async fn check_editor_move(from_worktree: bool, destination_first: bool) {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
     let worktree = root.join("work");
@@ -75,10 +77,16 @@ fn check_editor_move(from_worktree: bool, destination_first: bool) {
         worktree: worktree.clone(),
         selected_file: Some("notes.txt".into()),
     };
+    let neighbor = Pane {
+        id: CardId::new(),
+        title: "Neighboring browser".into(),
+        scope: Some(worktree.clone()),
+        ..pane.clone()
+    };
     pane.kind = views::shared_kind(&CardKind::Repository(descriptor.clone()));
     pane.scope = Some(worktree.clone());
     let mut original = View::empty(source.clone());
-    original.panes.push(pane.clone());
+    original.panes.extend([neighbor.clone(), pane.clone()]);
     app.workspace_model.views = vec![original, View::empty(destination.clone())];
     drop(app.reconcile_shared_views());
 
@@ -107,21 +115,26 @@ fn check_editor_move(from_worktree: bool, destination_first: bool) {
     let authority = crate::recovery_authority::RecoverySlot::reserve()
         .unwrap()
         .retain("pending editor cleanup".into(), || Ok(()));
-    drop(runtime.update(RepositoryAction::RetainedSaveFinished {
-        identity: file,
-        ticket: 0,
-        revision: 0,
-        saved_text: "saved text\n".into(),
-        result: Err(crate::editor::retained_save::RetainedSaveError::Recovery {
-            message: "pending editor cleanup".into(),
-            authority: authority.clone(),
-        }),
-    }));
-    assert!(!runtime.is_dirty() && !runtime.is_saving());
-    assert!(runtime.has_editor_recovery());
     let runtime = Box::new(runtime);
     let original_runtime = std::ptr::from_ref(&*runtime);
     app.cards.insert(pane.id, CardRuntime::Repository(runtime));
+    drop(
+        app.update_repository(RepositoryAction::RetainedSaveFinished {
+            identity: file,
+            ticket: 0,
+            revision: 0,
+            saved_text: "saved text\n".into(),
+            result: Err(crate::editor::retained_save::RetainedSaveError::Recovery {
+                message: "pending editor cleanup".into(),
+                authority: authority.clone(),
+            }),
+        }),
+    );
+    let Some(CardRuntime::Repository(runtime)) = app.cards.get(&pane.id) else {
+        panic!("the editor must remain attached");
+    };
+    assert!(!runtime.is_dirty() && !runtime.is_saving());
+    assert!(runtime.has_editor_recovery());
     assert!(app.local_view_cards(&source).contains(&pane.id));
     assert!(app.workspace.card(pane.id).is_some());
 
@@ -135,11 +148,12 @@ fn check_editor_move(from_worktree: bool, destination_first: bool) {
     incoming.scope = Some(peer_worktree.clone());
     let mut moved = View::empty(destination.clone());
     moved.panes.push(incoming);
-    let empty_source = View::empty(source.clone());
+    let mut held_source = View::empty(source.clone());
+    held_source.panes.push(neighbor.clone());
     app.workspace_model.views = if destination_first {
-        vec![moved, empty_source]
+        vec![moved, held_source]
     } else {
-        vec![empty_source, moved]
+        vec![held_source, moved]
     };
 
     for title in ["shared", "Peer renamed the moved pane"] {
@@ -151,6 +165,15 @@ fn check_editor_move(from_worktree: bool, destination_first: bool) {
             .unwrap();
         view.revision += 1;
         view.panes[0].title = title.into();
+        let neighbor_title = format!("Neighboring browser: {title}");
+        let source_view = app
+            .workspace_model
+            .views
+            .iter_mut()
+            .find(|view| view.scope == source)
+            .unwrap();
+        source_view.revision += 1;
+        source_view.panes[0].title = neighbor_title.clone();
         drop(app.reconcile_shared_views());
         let Some(CardRuntime::Repository(editor)) = app.cards.get(&pane.id) else {
             panic!("the recovering editor must remain attached");
@@ -158,7 +181,8 @@ fn check_editor_move(from_worktree: bool, destination_first: bool) {
         assert!(std::ptr::eq(original_runtime, &**editor));
         assert_eq!(editor.editor_text().as_deref(), Some("saved text\n"));
         assert!(editor.has_editor_recovery());
-        assert!(app.local_view_cards(&source).contains(&pane.id));
+        assert_eq!(app.local_view_cards(&source), [neighbor.id, pane.id]);
+        assert_eq!(app.card_state(neighbor.id).unwrap().title, neighbor_title);
         assert!(!app.local_view_cards(&destination).contains(&pane.id));
         assert!(app.workspace.card(pane.id).is_some());
         assert_eq!(app.durable.card_scopes.get(&pane.id), Some(&worktree));
@@ -170,11 +194,22 @@ fn check_editor_move(from_worktree: bool, destination_first: bool) {
         );
     }
 
-    authority.retry().unwrap();
-    drop(app.update_repository(RepositoryAction::ApplyMarkdownMode {
-        card: pane.id,
-        preview: false,
-    }));
+    let retry = app.update(Message::OperationRecovery(Action::Retry(authority)));
+    let mut stream = iced::runtime::task::into_stream(retry).unwrap();
+    let finished = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(action) = stream.next().await {
+            if let iced::runtime::Action::Output(cosmic::Action::App(
+                message @ Message::OperationRecovery(Action::Finished { result: Ok(()), .. }),
+            )) = action
+            {
+                return message;
+            }
+        }
+        panic!("the file recovery did not complete");
+    })
+    .await
+    .unwrap();
+    drop(app.update(finished));
     assert!(!app.local_view_cards(&source).contains(&pane.id));
     assert!(app.local_view_cards(&destination).contains(&pane.id));
     assert_eq!(

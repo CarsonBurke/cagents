@@ -5678,6 +5678,18 @@ impl Cagents {
         self.reconcile_shared_views()
     }
 
+    pub(super) fn reconcile_released_editor_placements(&mut self) -> Task<Message> {
+        let released = self
+            .shared_views
+            .held_editor_placements
+            .iter()
+            .copied()
+            .find(|card| !self.editor_holds_unsaved_work(*card));
+        released.map_or_else(Task::none, |card| {
+            self.reconcile_released_editor_placement(card)
+        })
+    }
+
     fn keeps_local_projection(&self, card: CardId) -> bool {
         self.shared_views.quarantined.contains(&card)
             || self.shared_views.held_editor_placements.contains(&card)
