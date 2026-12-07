@@ -2765,11 +2765,12 @@ mod tests {
             use std::process::{Command, Stdio};
             let script = r#"import fcntl,json,os,signal,socket,sys
 mode=sys.argv[3]
-# Unbuffered: the SIGTERM handler can interrupt another write, and a
-# reentrant buffered print would raise instead of exiting cleanly.
 def say(line):
     os.write(1, (line+'\n').encode())
-signals=0
+terminate={signal.SIGTERM}
+# Deliver a stop synchronously. A Python handler can become pending just
+# before a blocking stdin read, stranding the fixture until stdin changes.
+signal.pthread_sigmask(signal.SIG_BLOCK, terminate)
 f=open(sys.argv[1], 'a+')
 os.chmod(sys.argv[1], 0o600)
 fcntl.flock(f, fcntl.LOCK_EX)
@@ -2782,15 +2783,15 @@ def release():
     if mode!='leftover':
         os.unlink(sys.argv[2])
     f.close()
-def stopping(signum, frame):
-    global signals
-    signals+=1
+say('ready')
+signals=0
+if mode!='replacement':
+    assert signal.sigwait(terminate)==signal.SIGTERM
+    signals=1
     say('stopping')
     if mode in ('normal','leftover'):
         release()
         sys.exit(0)
-signal.signal(signal.SIGTERM, stopping)
-say('ready')
 for line in sys.stdin:
     if line.strip()=='release':
         release()
@@ -2802,7 +2803,7 @@ for line in sys.stdin:
         listener.close();os.unlink(sys.argv[2])
         say('parked')
     elif line.strip()=='signals':
-        say('signals:'+str(signals))
+        say('signals:'+str(signals+int(signal.SIGTERM in signal.sigpending())))
     elif line.strip()=='exit':
         sys.exit(0)
 "#;
@@ -2889,10 +2890,8 @@ for line in sys.stdin:
     #[test]
     fn rebuild_stop_waits_for_original_exit_and_preserves_live_timeout() {
         use std::time::Duration;
-        // The stop waits on the original process's exit, so a fixture that
-        // exits returns at once however long the bound. A loaded host can
-        // take seconds to run Python's SIGTERM handler and shutdown; only
-        // the refusal below needs a short bound, and waits all of it.
+        // The successful stops return as soon as the pinned process exits.
+        // Only the retained case must wait out its full timeout.
         let patient = Duration::from_secs(60);
         let root = tempdir().unwrap();
         let paths = paths(root.path().to_path_buf());
@@ -3016,7 +3015,7 @@ for line in sys.stdin:
                 original.send(b"release\n");
                 assert_eq!(original.line(), "released");
             }
-            let mut replacement = StopFixture::start(&paths, "hold");
+            let mut replacement = StopFixture::start(&paths, "replacement");
             let replacement_contents = fs::read(&paths.lock).unwrap();
             let replacement_socket = fs::symlink_metadata(&paths.socket).unwrap();
             original.send(b"exit\n");
