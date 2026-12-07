@@ -919,6 +919,7 @@ mod tests {
             let mut app = crate::app::tests::context_inspector_test_app(false);
             let card = draft_chat_in(&mut app, Provider::Claude, checkout);
             let runtime = chat_runtime_mut(&mut app, card);
+            runtime.set_visible(true).unwrap();
             let target = runtime.target;
             runtime.composer_action(text_editor::Action::Edit(text_editor::Edit::Insert('@')));
             let initial = runtime
