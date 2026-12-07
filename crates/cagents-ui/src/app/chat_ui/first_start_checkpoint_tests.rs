@@ -169,6 +169,171 @@ fn no_starter(app: &Cagents, card: CardId) {
 }
 
 #[test]
+fn a_device_first_send_waits_for_the_current_permission_answer() {
+    use cagents_conversation_history::wire::DraftPermissionResolution;
+
+    for (mode, apply_remembered) in [("acceptEdits", false), ("bypassPermissions", true)] {
+        let (mut app, _directory, card, target) = fixture_for_provider(Provider::Claude);
+        let mut source = runtime(&app, card).session.clone();
+        let provider = source.launch.provider;
+        let recipe = &mut source.launch.recipe;
+        recipe.environment.insert(
+            REMEMBERED_DRAFT_PERMISSION.into(),
+            "bypassPermissions".into(),
+        );
+        // A draft saved by an older window may already carry the override.
+        set_draft_permission_mode(recipe, provider, "bypassPermissions");
+        let draft = app.chat_card_runtime_mut(target).unwrap();
+        draft.session = source.clone();
+        draft
+            .draft_permission
+            .select(provider, &source.launch.recipe, None);
+        draft.draft_permission.pending = Some(2);
+        Arc::make_mut(&mut draft.snapshot).permission_mode = None;
+        let attachments = draft.attachments.clone();
+        app.replace_chat_conversation(card, source.clone());
+        let backend = Some(("device".into(), "fixture-host".into(), "fixture-key".into()));
+
+        // A read started for a previous recipe must fulfill neither this
+        // draft's preview nor its authority to start a conversation.
+        drop(app.handle_chat_ui(Action::DraftPermissionResolved(
+            target,
+            1,
+            DraftPermissionReading::Device(DraftPermissionResolution {
+                mode: Some("bypassPermissions".into()),
+                apply_remembered: true,
+            }),
+        )));
+        drop(app.start_chat_draft_on(target, None, backend.clone()));
+        let draft = runtime(&app, card);
+        assert_eq!(draft.snapshot.permission_mode, None);
+        assert_eq!(draft.composer.text(), "First prompt remains local");
+        assert_eq!(draft.attachments, attachments);
+        assert!(!app.chat_ui.draft_checkpoints.contains_key(&card));
+        no_starter(&app, card);
+
+        drop(app.handle_chat_ui(Action::DraftPermissionResolved(
+            target,
+            2,
+            DraftPermissionReading::Device(DraftPermissionResolution {
+                mode: None,
+                apply_remembered: false,
+            }),
+        )));
+        drop(app.start_chat_draft_on(target, None, backend.clone()));
+        let draft = runtime(&app, card);
+        assert_eq!(draft.chosen_permission_mode(), None);
+        assert_eq!(draft.session, source);
+        assert_eq!(draft.composer.text(), "First prompt remains local");
+        assert_eq!(draft.attachments, attachments);
+        assert!(!app.chat_ui.draft_checkpoints.contains_key(&card));
+        no_starter(&app, card);
+
+        app.chat_card_runtime_mut(target)
+            .unwrap()
+            .draft_permission
+            .pending = Some(3);
+        drop(app.handle_chat_ui(Action::DraftPermissionResolved(
+            target,
+            3,
+            DraftPermissionReading::Device(DraftPermissionResolution {
+                mode: Some(mode.into()),
+                apply_remembered,
+            }),
+        )));
+        assert_eq!(runtime(&app, card).chosen_permission_mode(), Some(mode));
+        assert_eq!(runtime(&app, card).session, source);
+        drop(app.start_chat_draft_on(target, None, backend));
+        let pending = &app.chat_ui.draft_checkpoints[&card];
+        assert_eq!(pending.source, source);
+        assert_ne!(pending.candidate.id, source.id);
+        assert_eq!(pending.text, "First prompt remains local");
+        assert_eq!(pending.attachments, attachments);
+        assert_eq!(pending.device_permission.as_deref(), Some(mode));
+        let candidate = &pending.candidate.launch.recipe;
+        assert_eq!(
+            recipe_permission_mode(candidate, provider),
+            PermissionPreview::Known(Some(mode.into())),
+        );
+        assert!(
+            !candidate
+                .environment
+                .contains_key(REMEMBERED_DRAFT_PERMISSION)
+        );
+    }
+}
+
+#[test]
+fn a_device_first_send_without_permission_confirmation_returns_to_the_composer() {
+    let (mut app, _directory, card, target) = fixture_for_provider(Provider::Codex);
+    let (target, attempt, result) = checkpoint(app.start_chat_draft(target));
+    drop(app.draft_start_checkpointed(target, attempt, result));
+    let start = app.chat_ui.attempt(card).unwrap().target;
+    let queued = app
+        .chat_card_runtime_mut(target)
+        .unwrap()
+        .queued
+        .as_mut()
+        .unwrap();
+    queued.device_permission = Some("read-only".into());
+
+    let handle = super::tests::fixture_handle(&app, card, None);
+    handle.replace_snapshot_for_test(Snapshot {
+        ready: true,
+        permission_mode: None,
+        ..Default::default()
+    });
+    drop(app.handle_chat_ui(Action::Ready(
+        start,
+        Ready(Arc::new(Mutex::new(Some(Ok(handle))))),
+    )));
+    let current = runtime(&app, card).target;
+    drop(app.dispatch_queued(current));
+
+    let draft = runtime(&app, card);
+    assert!(draft.is_draft());
+    assert_eq!(draft.composer.text(), "First prompt remains local");
+    assert!(draft.queued.is_none());
+    assert!(draft.commands.is_idle());
+    assert!(
+        draft
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("couldn't confirm"))
+    );
+}
+
+#[test]
+fn cancelling_a_local_only_device_first_send_restores_its_inherited_recipe() {
+    let (mut app, _directory, card, target) = fixture_for_provider(Provider::Claude);
+    let (target, attempt, result) = checkpoint(app.start_chat_draft(target));
+    drop(app.draft_start_checkpointed(target, attempt, result));
+    let queued = app
+        .chat_card_runtime_mut(target)
+        .unwrap()
+        .queued
+        .as_mut()
+        .unwrap();
+    assert!(queued.shared_source.is_none());
+    let mut inherited = queued.draft.launch.recipe.clone();
+    inherited.environment.insert(
+        REMEMBERED_DRAFT_PERMISSION.into(),
+        "bypassPermissions".into(),
+    );
+    queued.device_draft_recipe = Some(inherited.clone());
+
+    drop(app.handle_chat_ui(Action::CancelQueued(target)));
+    let draft = runtime(&app, card);
+    assert_eq!(draft.composer.text(), "First prompt remains local");
+    assert_eq!(draft.session.launch.recipe, inherited);
+    assert!(matches!(
+        &app.card_state(card).unwrap().kind,
+        CardKind::Chat(saved) if saved.launch.recipe == inherited
+    ));
+    assert!(draft.queued.is_none());
+}
+
+#[test]
 fn an_unavailable_registry_returns_first_messages_and_keeps_their_saved_drafts() {
     for (waiting_for_channel, reconnects_before_receipt) in
         [(false, false), (false, true), (true, false)]
