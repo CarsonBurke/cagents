@@ -1123,7 +1123,7 @@ mod tests {
         };
         let mut cached = CachedItem::updated(
             &ItemContent::Text {
-                text: format!("{head}The last").into(),
+                text: format!("{head}The last"),
                 thinking: false,
                 phase: chat::Phase::Final,
             },
@@ -1154,7 +1154,7 @@ mod tests {
         assert_ne!(moved.block_revision(&settings).finish(), after[0]);
         let presented_anew = CachedItem::new(
             &ItemContent::Text {
-                text: format!("{head}The last paragraph grows").into(),
+                text: format!("{head}The last paragraph grows"),
                 thinking: false,
                 phase: chat::Phase::Final,
             },
