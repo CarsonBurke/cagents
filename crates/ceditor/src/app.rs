@@ -1034,6 +1034,18 @@ fn untitled_directory(settings_path: &Path) -> Option<PathBuf> {
     Some(parent.join("untitled"))
 }
 
+/// What the folder that keeps untitled notes is called in the sidebar; its
+/// directory name is where ceditor stores them, not a name anyone gave it.
+const UNTITLED_FOLDER_TITLE: &str = "Untitled notes";
+
+fn untitled_title(source: SourceControlModel, untitled: bool) -> SourceControlModel {
+    if untitled {
+        source.with_folder_title(UNTITLED_FOLDER_TITLE)
+    } else {
+        source
+    }
+}
+
 fn untitled_tab_title(file_name: &str) -> String {
     match file_name.strip_prefix("Untitled-") {
         Some(index) if index.chars().all(|character| character.is_ascii_digit()) => {
@@ -1676,7 +1688,7 @@ impl Editor {
         sidebar.file_management = true;
         sidebar.source_control = Some(match &opened.snapshot {
             Some(snapshot) => SourceControlModel::ready(key, snapshot),
-            None => SourceControlModel::loading(key),
+            None => self.folder_title(SourceControlModel::loading_folder(key)),
         });
         let mutation = self
             .tabs
@@ -1768,6 +1780,13 @@ impl Editor {
 
     fn untitled_root(&self) -> Option<PathBuf> {
         untitled_directory(&self.settings_path)
+    }
+
+    /// `source` named for what its folder is to the person editing: the
+    /// directory that keeps untitled notes is not a place they chose.
+    fn folder_title(&self, source: SourceControlModel) -> SourceControlModel {
+        let untitled = self.is_untitled_root(&source.key.canonical_path);
+        untitled_title(source, untitled)
     }
 
     fn is_untitled_root(&self, root: &Path) -> bool {
@@ -4028,6 +4047,7 @@ impl Application for Editor {
                             | RepositoryAction::RetainedSaveFinished { .. }
                     );
                     let back_to_files = matches!(action, RepositoryAction::BackToFiles { .. });
+                    let untitled = self.tab(id).is_some_and(|tab| self.tab_is_untitled(tab));
                     let Some(tab) = self.tab_mut(id) else {
                         return Task::none();
                     };
@@ -4067,14 +4087,16 @@ impl Application for Editor {
                             .as_ref()
                             .map(|source| source.file_search.clone())
                             .unwrap_or_default();
-                        let mut model =
+                        let mut model = untitled_title(
                             SourceControlModel::directory_listing(
                                 key,
                                 std::sync::Arc::new(FolderListing {
                                     files: tab.runtime.listed_files().to_vec(),
                                     ..FolderListing::default()
                                 }),
-                            );
+                            ),
+                            untitled,
+                        );
                         model.set_file_search(search);
                         tab.sidebar.source_control = Some(model);
                     }
@@ -10251,6 +10273,12 @@ mod tests {
         let first = app.active.unwrap();
         assert_eq!(app.tab(first).unwrap().title, "Untitled");
         assert!(app.tab_is_untitled(app.tab(first).unwrap()));
+        // The notes' directory is no repository and has no name anyone gave
+        // it: the sidebar shows a folder called what the notes are.
+        let source = app.tab(first).unwrap().sidebar.source_control.as_ref().unwrap();
+        assert!(source.is_folder());
+        assert_eq!(source.heading(), UNTITLED_FOLDER_TITLE);
+        assert_eq!(source.unpushable_reason(), None);
         let scratch = directory.path().join("untitled").join("Untitled");
         assert!(scratch.is_file());
         load_selected(&mut app, first);

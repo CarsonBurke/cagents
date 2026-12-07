@@ -13669,7 +13669,11 @@ impl Cagents {
             self.sidebar_model.source_control = None;
             return Task::none();
         };
-        let mut source = SourceControlModel::loading(key.clone());
+        let mut source = if self.folder_scope(&key) {
+            SourceControlModel::loading_folder(key.clone())
+        } else {
+            SourceControlModel::loading(key.clone())
+        };
         source.set_mutation(
             self.source_control_mutations
                 .get(&key.canonical_path)
@@ -21325,7 +21329,7 @@ impl Cagents {
                         true
                     }
                     Err(error) => {
-                        let source = SourceControlModel::failed(key, error);
+                        let source = SourceControlModel::failed_folder(key, error);
                         let changed = self.sidebar_model.source_control.as_ref() != Some(&source);
                         if changed {
                             self.sidebar_model.source_control = Some(source);

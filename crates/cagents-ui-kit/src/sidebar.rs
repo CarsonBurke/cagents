@@ -2624,9 +2624,11 @@ pub struct SourceControlModel {
     /// False when the snapshot's Files tree was left unbuilt because only
     /// Changes was showing; see [`FileTree`].
     files_built: bool,
-    /// The folder listing a folder project's rows were built from. Such a
-    /// project has no Git checkout: no branch to push and no worktree to
-    /// name.
+    /// True for a folder project, which has no Git checkout: no branch to
+    /// push and no worktree to name. Known before its first listing lands,
+    /// so loading and a failed listing are a folder's too.
+    folder: bool,
+    /// The folder listing a folder project's rows were built from.
     listing: Option<Arc<FolderListing>>,
     /// The snapshot these rows were built from, while they still show
     /// exactly what it builds. A reload that reads an equal snapshot then
@@ -2752,14 +2754,7 @@ impl SourceControlModel {
     /// A folder project's panel: the folders `listing` read, or the files
     /// its filter found.
     pub fn directory_listing(key: ActiveWorktreeKey, listing: Arc<FolderListing>) -> Self {
-        let mut model = Self::empty(key, SidebarDataState::Ready);
-        model.chrome.subheading = model
-            .key
-            .canonical_path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| model.key.canonical_path.display().to_string())
-            .into_boxed_str();
+        let mut model = Self::empty(key, SidebarDataState::Ready, true);
         model.files = file_rows_from_listing(&listing.files);
         if !listing.query.is_empty() {
             model.file_search = FileSearch::Ready {
@@ -2796,20 +2791,54 @@ impl SourceControlModel {
 
     /// The panel before its first snapshot has arrived.
     pub fn loading(key: ActiveWorktreeKey) -> Self {
-        Self::empty(key, SidebarDataState::Loading)
+        Self::empty(key, SidebarDataState::Loading, false)
+    }
+
+    /// A folder project's panel before its first listing has arrived.
+    pub fn loading_folder(key: ActiveWorktreeKey) -> Self {
+        Self::empty(key, SidebarDataState::Loading, true)
     }
 
     /// The panel after its Git load failed. The reason is shown with a retry;
     /// the panel is never silently blank.
     pub fn failed(key: ActiveWorktreeKey, reason: impl Into<String>) -> Self {
-        Self::empty(key, SidebarDataState::Error(reason.into()))
+        Self::empty(key, SidebarDataState::Error(reason.into()), false)
     }
 
-    fn empty(key: ActiveWorktreeKey, data_state: SidebarDataState) -> Self {
-        let chrome = SourceControlChrome::new(&key, None, &[]);
+    /// A folder project's panel after its listing failed, which names the
+    /// folder rather than a worktree.
+    pub fn failed_folder(key: ActiveWorktreeKey, reason: impl Into<String>) -> Self {
+        Self::empty(key, SidebarDataState::Error(reason.into()), true)
+    }
+
+    /// Whether this panel shows a folder that is not a Git checkout: it has
+    /// files and nothing else, so it draws no branch, `HEAD` or push.
+    pub fn is_folder(&self) -> bool {
+        self.folder
+    }
+
+    /// What the panel's header calls the worktree or folder when no
+    /// worktree row names it.
+    pub fn heading(&self) -> &str {
+        &self.chrome.subheading
+    }
+
+    /// Names the folder something other than its directory, for a folder
+    /// whose directory name is an implementation detail, such as where an
+    /// editor keeps its untitled notes. A Git worktree keeps its branch.
+    pub fn with_folder_title(mut self, title: impl Into<Box<str>>) -> Self {
+        if self.folder {
+            self.chrome.subheading = title.into();
+        }
+        self
+    }
+
+    fn empty(key: ActiveWorktreeKey, data_state: SidebarDataState, folder: bool) -> Self {
+        let chrome = SourceControlChrome::new(&key, folder_name(&key).into(), &[]);
         Self {
             key,
             data_state,
+            folder,
             branch: None,
             detached: false,
             head_oid: None,
@@ -2865,7 +2894,16 @@ impl SourceControlModel {
             .iter()
             .map(|remote| remote.name.clone())
             .collect();
-        let chrome = SourceControlChrome::new(&key, snapshot.status.branch(), &remotes);
+        // Only a detached `HEAD` is called detached: an unborn branch Git
+        // did not name and a `HEAD` this could not read are neither.
+        let subheading = match (&snapshot.status.head, snapshot.status.branch()) {
+            (_, Some(label)) => label.into(),
+            (HeadState::Detached { .. }, None) => {
+                format!("{} (detached)", folder_name(&key)).into()
+            }
+            (_, None) => folder_name(&key).into(),
+        };
+        let chrome = SourceControlChrome::new(&key, subheading, &remotes);
         let groups = [
             ChangeArea::Conflict,
             ChangeArea::Staged,
@@ -2942,6 +2980,7 @@ impl SourceControlModel {
             chrome,
             file_search: FileSearch::Inactive,
             files_built: tree == FileTree::Built,
+            folder: false,
             listing: None,
             source_snapshot: None,
             source_digest: None,
@@ -3278,7 +3317,8 @@ impl SourceControlModel {
             && !self.remotes.is_empty()
     }
 
-    /// Why a branch that has commits cannot be pushed from here, when the
+    /// Why a branch that has commits cannot be pushed from here, which the
+    /// disabled push control says in its tooltip, when the
     /// reason is not already plain: a detached `HEAD` says so beside the
     /// worktree, and an unborn branch has nothing to send. A branch whose
     /// name Git reported in bytes this cannot represent has both and still
@@ -3286,16 +3326,16 @@ impl SourceControlModel {
     /// neither; an upstream `git status` reported but this could not name
     /// cannot be pushed to without re-pointing the branch.
     pub fn unpushable_reason(&self) -> Option<&'static str> {
-        if self.listing.is_some() || self.detached || self.unborn {
+        if self.folder || self.detached || self.unborn {
             None
         } else if self.branch.is_none() {
             Some(if self.head_oid.is_some() {
-                "This branch's name can't be passed back to Git, so it can't be pushed from here."
+                "This branch's name has characters that can't be passed back to Git."
             } else {
-                "HEAD couldn't be read, so this branch can't be pushed from here."
+                "Git didn't say which branch is checked out."
             })
         } else if self.upstream.is_none() && self.upstream_reported() {
-            Some("This branch's upstream couldn't be read, so it can't be pushed from here.")
+            Some("This branch's upstream couldn't be read.")
         } else {
             None
         }
@@ -3315,6 +3355,9 @@ impl SourceControlModel {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SourceControlChrome {
     subheading: Box<str>,
+    /// The worktree's or folder's full path, which a folder's header shows
+    /// as its tooltip.
+    path_label: Box<str>,
     files_filter_id: Id,
     retry_id: Id,
     files_query_id: Id,
@@ -3338,21 +3381,14 @@ struct SourceControlChrome {
 }
 
 impl SourceControlChrome {
-    /// `label` is what the header calls the checked-out branch: the lossy
-    /// decoding of what `git status` reported, because a name this panel cannot
-    /// hand back to Git is still the name on screen.
-    fn new(key: &ActiveWorktreeKey, label: Option<&str>, remotes: &[String]) -> Self {
+    /// `subheading` is what the header calls the worktree: for a branch, the
+    /// lossy decoding of what `git status` reported, because a name this panel
+    /// cannot hand back to Git is still the name on screen.
+    fn new(key: &ActiveWorktreeKey, subheading: Box<str>, remotes: &[String]) -> Self {
         let worktree_id = key.worktree_id;
-        let name = key
-            .canonical_path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| key.canonical_path.display().to_string());
         Self {
-            subheading: match label {
-                Some(label) => label.to_owned().into_boxed_str(),
-                None => format!("{name} (detached)").into_boxed_str(),
-            },
+            subheading,
+            path_label: key.canonical_path.display().to_string().into_boxed_str(),
             files_filter_id: entity_id("panel.files.filter", worktree_id),
             retry_id: entity_id("panel.retry", worktree_id),
             files_query_id: entity_id("panel.files.query", worktree_id),
@@ -11584,13 +11620,17 @@ fn source_control_header_parts<'a>(
     let searching = matches!(view, PanelView::Files)
         && !state.files_query().trim().is_empty()
         && (matches!(source.file_search, FileSearch::Pending { .. })
-            || (source.listing.is_some() && source.reloading));
+            || (source.folder && source.reloading));
     let activity = if searching && source.mutation.is_none() {
         Some("Searching files…")
     } else if let Some(label) = source.progress_label() {
         Some(label)
     } else if matches!(source.data_state, SidebarDataState::Loading) {
-        Some("Loading worktree…")
+        Some(if source.folder {
+            "Loading folder…"
+        } else {
+            "Loading worktree…"
+        })
     } else if matches!(view, PanelView::Git(ChangesTab::History)) && source.history_loading {
         Some("Loading commits…")
     } else {
@@ -11665,10 +11705,18 @@ fn source_control_header_parts<'a>(
         }
         PanelView::Git(_) | PanelView::PullRequests => {}
     }
+    // A folder is named by its own chrome: a worktree row an application
+    // keeps for it knows no branch, and its tooltip would call that a
+    // detached `HEAD`.
+    let (title, tooltip) = match worktree.filter(|_| !source.folder) {
+        Some(row) => (&*row.chrome.label, &*row.chrome.tooltip),
+        None if source.folder => (&*chrome.subheading, &*chrome.path_label),
+        None => (&*chrome.subheading, &*chrome.subheading),
+    };
     HeaderParts {
         activity,
-        title: worktree.map_or(&*chrome.subheading, |row| &*row.chrome.label),
-        tooltip: worktree.map_or(&*chrome.subheading, |row| &*row.chrome.tooltip),
+        title,
+        tooltip,
         controls,
     }
 }
@@ -11688,17 +11736,15 @@ fn source_control_header<'a>(
         crate::interaction::tooltip(
             widget::container(if parts.activity.is_some() {
                 crate::ui_controls::activity_spinner(14.0, design::muted_icon_color)
-            } else if source.listing.is_some() {
+            } else if source.folder {
                 crate::file_icon::folder(false).size(ROW_ICON_SIZE).into()
             } else {
                 worktree_icon().icon().size(ROW_ICON_SIZE).into()
             })
             .center(Length::Fixed(ROW_ICON_WIDTH)),
-            parts.activity.unwrap_or(if source.listing.is_some() {
-                "Folder"
-            } else {
-                "Worktree"
-            }),
+            parts
+                .activity
+                .unwrap_or(if source.folder { "Folder" } else { "Worktree" }),
         ),
         widget::container(crate::interaction::tooltip(
             crate::ui_controls::FadeText::heading(parts.title).width(Length::Fill),
@@ -11732,7 +11778,9 @@ fn lists_changed_files(source: &SourceControlModel, tab: ChangesTab) -> bool {
 }
 
 /// Error notices beneath the header. Activity stays in the header's fixed
-/// icon slot so a background read or mutation cannot move the body.
+/// icon slot so a background read or mutation cannot move the body. Why a
+/// branch can't be pushed is not one: the push control says so, disabled,
+/// in the views that offer pushing.
 fn source_control_notices<'a>(
     source: &'a SourceControlModel,
 ) -> cosmic::iced::widget::Column<'a, SidebarAction, cosmic::Theme, cosmic::Renderer> {
@@ -11743,16 +11791,6 @@ fn source_control_notices<'a>(
                 .wrapping(cosmic::iced::widget::text::Wrapping::Word)
                 .into()
         })))
-        .push(slot(
-            matches!(source.data_state, SidebarDataState::Ready)
-                .then(|| source.unpushable_reason())
-                .flatten()
-                .map(|reason| {
-                    design::caption(reason)
-                        .wrapping(cosmic::iced::widget::text::Wrapping::Word)
-                        .into()
-                }),
-        ))
 }
 
 /// What a worktree panel shows beneath its header and navigation, before
@@ -11785,10 +11823,8 @@ fn panel_parts<'a>(
     let chrome = &source.chrome;
     let key = &source.key;
     let mut notices = source_control_notices(source);
-    let has_notices = source.error.is_some()
-        || matches!(source.data_state, SidebarDataState::Error(_))
-        || (matches!(source.data_state, SidebarDataState::Ready)
-            && source.unpushable_reason().is_some());
+    let has_notices =
+        source.error.is_some() || matches!(source.data_state, SidebarDataState::Error(_));
     let content = match (&source.data_state, view) {
         // A read usually finishes within a frame or two, and a caption that
         // says "loading" for that long is a flash of text where the files
@@ -11798,8 +11834,12 @@ fn panel_parts<'a>(
         (SidebarDataState::Error(message), _) => {
             notices = notices
                 .push(
-                    design::caption(format!("Couldn’t read this worktree. {message}"))
-                        .wrapping(cosmic::iced::widget::text::Wrapping::Word),
+                    design::caption(if source.folder {
+                        format!("Couldn’t read this folder. {message}")
+                    } else {
+                        format!("Couldn’t read this worktree. {message}")
+                    })
+                    .wrapping(cosmic::iced::widget::text::Wrapping::Word),
                 )
                 .push(
                     crate::ui_controls::button::secondary("Try again")
@@ -13731,6 +13771,19 @@ fn upload_control<'a>(
     };
     let key = &source.key;
     let chrome = &source.chrome;
+    if let Some(reason) = source.unpushable_reason() {
+        // Disabled, but still a Tab stop, so the keyboard can reach it and
+        // read why from its tooltip.
+        return Some(
+            scale(crate::ui_controls::icon_button(
+                Icon::Push,
+                crate::interaction::RichTip::new("Can't push").note(reason),
+            ))
+            .focus_stop()
+            .id(chrome.push_id.clone())
+            .into(),
+        );
+    }
     let branch = source.branch.as_ref()?;
     match &source.upstream {
         Some(_) if source.up_to_date => None,
@@ -13791,8 +13844,8 @@ fn upload_control<'a>(
         ),
         // `git status` reported an upstream this panel could not name, so
         // publishing would re-point the branch at whatever remote the picker
-        // offered rather than push to the upstream it has. The notices say
-        // why there is no push.
+        // offered rather than push to the upstream it has;
+        // `unpushable_reason` has already said why there is no push.
         None => None,
     }
 }
@@ -15865,6 +15918,15 @@ fn toggle_membership<T: Ord + Copy>(set: &mut BTreeSet<T>, value: T) {
 
 fn stable_id(value: impl Into<String>) -> Id {
     Id::new(format!("sidebar.{}", value.into()))
+}
+
+/// The worktree's or folder's directory name, or its whole path when it has
+/// none.
+fn folder_name(key: &ActiveWorktreeKey) -> String {
+    key.canonical_path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| key.canonical_path.display().to_string())
 }
 
 fn entity_id(kind: &str, id: impl std::fmt::Display) -> Id {
