@@ -3205,11 +3205,16 @@ impl ControlClient {
     }
 
     #[cfg(feature = "ui")]
-    pub(crate) fn device_terminal_transcript_directory(
+    pub fn prepare_terminal_transcript(
         &mut self,
+        terminal: TerminalId,
+        pending_pane: Option<crate::model::CardId>,
     ) -> Result<Option<PathBuf>, ControlError> {
-        self.request_named(crate::terminal_ipc::named::TerminalTranscriptDirectory)
-            .map(Option::flatten)
+        self.request_named(crate::terminal_ipc::named::PrepareTerminalTranscript {
+            terminal,
+            pending_pane,
+        })
+        .map(|reply| reply.flatten().filter(|path| path.is_absolute()))
     }
 
     /// Exercises the public control wire in host integration fixtures.

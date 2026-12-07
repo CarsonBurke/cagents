@@ -2339,12 +2339,10 @@ fn terminal_session_with_id(launch: LaunchRecipe, id: TerminalId) -> TerminalSes
 }
 
 fn terminal_transcript_path(id: TerminalId) -> Option<PathBuf> {
-    let name = format!("{id}.log");
     if crate::device::is_remote() {
-        return crate::device::terminal_transcript_directory()
-            .map(|directory| directory.join(name));
+        return None;
     }
-    crate::terminal::transcript_directory().map(|directory| directory.join(name))
+    crate::terminal::transcript_path(id)
 }
 
 fn terminal_exit(exit_code: u32, signal: Option<&str>) -> TerminalExit {
@@ -2468,7 +2466,7 @@ fn fresh_terminal_relaunch(session: &TerminalSession) -> Result<TerminalSession,
 /// for a provider sign-in, whose screen can carry a pasted authorization
 /// code.
 fn transcript_path_for(recipe: &LaunchRecipe, id: TerminalId) -> Option<PathBuf> {
-    if account_ui::is_sign_in(recipe) {
+    if crate::account::login::is_sign_in(recipe) {
         return None;
     }
     terminal_transcript_path(id)
@@ -22070,7 +22068,8 @@ fn open_terminal(
     retry_source: Option<crate::workspace_model::views::CapturedTerminalSource>,
 ) -> Result<StartedTerminal, String> {
     let recovery_lease = recovered.recovery_lease;
-    let session = recovered.session;
+    let mut session = recovered.session;
+    let mut expected_host = recovered.expected_host;
     // A daemon the recovery already proved ready isn't proven again; the
     // worker's own connection is the attachment's. One that died since is
     // therefore not started again here: its attach fails, and only a
@@ -22101,23 +22100,42 @@ fn open_terminal(
             HostedTerminalHandle::connect_at(socket, session.id, Some(proof), wake)
         }
         TerminalStartMode::Spawn(recipe) => {
-            let mut session = session.clone();
-            session.launch = recipe;
+            if crate::device::is_remote()
+                && session.transcript_path.is_none()
+                && !crate::account::login::is_sign_in(&recipe)
+            {
+                let mut client = crate::control::ControlClient::connect(&socket)
+                    .map_err(|error| error.reason())?;
+                if expected_host
+                    .as_ref()
+                    .is_some_and(|proof| proof != client.proof())
+                {
+                    return Err(
+                        "The terminal service changed. Try starting the terminal again.".into(),
+                    );
+                }
+                session.transcript_path = client
+                    .prepare_terminal_transcript(session.id, None)
+                    .map_err(|error| error.reason())?;
+                expected_host = Some(client.proof().clone());
+            }
+            let mut launch = session.clone();
+            launch.launch = recipe;
             if let Some(capture) = retry_source {
                 HostedTerminalHandle::retry_shared_at(
                     socket,
-                    session,
+                    launch,
                     config,
-                    recovered.expected_host,
+                    expected_host,
                     capture,
                     wake,
                 )
             } else {
                 HostedTerminalHandle::attach_or_spawn_at(
                     socket,
-                    session,
+                    launch,
                     config,
-                    recovered.expected_host,
+                    expected_host,
                     wake,
                 )
             }

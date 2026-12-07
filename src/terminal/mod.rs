@@ -22,9 +22,13 @@ pub use theme::{TerminalPalette, TerminalTheme, ThemeColor};
 /// constantly, so an unbounded log turns one animated pane into endless writes.
 pub const DEFAULT_TRANSCRIPT_MAX_BYTES: u64 = 1 << 20;
 
-/// The directory this installation uses for terminal output.
-pub fn transcript_directory() -> Option<std::path::PathBuf> {
-    crate::instance::project_dirs().map(|dirs| dirs.data_dir().join("transcripts"))
+/// Where this installation records a terminal’s output.
+pub fn transcript_path(id: crate::model::TerminalId) -> Option<std::path::PathBuf> {
+    crate::instance::project_dirs().map(|dirs| {
+        dirs.data_dir()
+            .join("transcripts")
+            .join(format!("{id}.log"))
+    })
 }
 
 /// Appended once when a writer drops output at the cap. Pruning allows room

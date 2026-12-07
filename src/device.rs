@@ -59,7 +59,6 @@ struct ConnectionContext {
         >,
     >,
     home: OnceLock<PathBuf>,
-    terminal_transcripts: OnceLock<PathBuf>,
     shell: OnceLock<String>,
     // Existing-only readers and explicit starts keep separate transports.
     bridges: Mutex<[Option<Bridge>; 2]>,
@@ -74,7 +73,6 @@ impl ConnectionContext {
             no_start: crate::control::daemon_autostart_disabled(),
             environment: OnceLock::new(),
             home: OnceLock::new(),
-            terminal_transcripts: OnceLock::new(),
             shell: OnceLock::new(),
             bridges: Mutex::new([None, None]),
             closed: std::sync::atomic::AtomicBool::new(false),
@@ -1942,13 +1940,6 @@ fn copy_flushed<R: io::Read>(
 pub fn home() -> Option<&'static PathBuf> {
     SELECTED.get().and_then(|context| context.home.get())
 }
-pub fn terminal_transcript_directory() -> Option<&'static Path> {
-    SELECTED
-        .get()?
-        .terminal_transcripts
-        .get()
-        .map(PathBuf::as_path)
-}
 pub fn shell() -> Option<&'static str> {
     SELECTED
         .get()
@@ -1959,21 +1950,15 @@ pub fn prepare() -> io::Result<()> {
     if !is_remote() {
         return Ok(());
     }
-    match crate::device_service::request_home() {
-        Ok((
-            crate::device_service::Reply::Home {
-                path,
-                shell,
-                environment,
-            },
-            transcripts,
-        )) => {
+    match crate::device_service::request_refusable(crate::device_service::Operation::Home) {
+        Ok(crate::device_service::Reply::Home {
+            path,
+            shell,
+            environment,
+        }) => {
             let _ = SELECTED.get().unwrap().home.set(path);
             let _ = SELECTED.get().unwrap().environment.set(environment);
             let _ = SELECTED.get().unwrap().shell.set(shell);
-            if let Some(directory) = transcripts.filter(|directory| directory.is_absolute()) {
-                let _ = SELECTED.get().unwrap().terminal_transcripts.set(directory);
-            }
             Ok(())
         }
         Ok(_) => Err(io::Error::other(

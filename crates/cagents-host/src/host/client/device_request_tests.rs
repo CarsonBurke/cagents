@@ -35,17 +35,18 @@ fn fixture() -> SharedHost {
 }
 
 #[test]
-fn terminal_transcript_directory_comes_from_the_negotiated_daemon() {
+fn terminal_transcript_path_comes_from_the_negotiated_daemon() {
     use crate::terminal_ipc::{
         ClientEnvelope, FrameCodec, MAX_FRAME_BYTES, ServerEnvelope, ServerMessage,
         capabilities::Capabilities,
-        named::{Frame, NamedEnvelope, Operation, TerminalTranscriptDirectory},
+        named::{Frame, NamedEnvelope, Operation, PrepareTerminalTranscript},
         read_frame, write_frame,
     };
     use std::{os::unix::net::UnixStream, thread};
 
     let host = fixture();
     let proof = host.lock().unwrap().proof().clone();
+    let terminal = TerminalId::new();
     for (client, negotiated) in [(11, false), (12, true)] {
         let (mut stream, peer) = UnixStream::pair().unwrap();
         stream
@@ -72,8 +73,11 @@ fn terminal_transcript_directory_comes_from_the_negotiated_daemon() {
             connected.version,
             2,
             proof.clone(),
-            TerminalTranscriptDirectory::CAPABILITY,
-            TerminalTranscriptDirectory,
+            PrepareTerminalTranscript::CAPABILITY,
+            PrepareTerminalTranscript {
+                terminal,
+                pending_pane: None,
+            },
         )
         .unwrap();
         write_frame(&mut stream, &request.wire()).unwrap();
@@ -87,11 +91,11 @@ fn terminal_transcript_directory_comes_from_the_negotiated_daemon() {
                 assert_eq!(reply.proof, proof);
                 assert_eq!(
                     reply.capability(),
-                    Some(TerminalTranscriptDirectory::CAPABILITY)
+                    Some(PrepareTerminalTranscript::CAPABILITY)
                 );
                 assert_eq!(
                     reply.decode_payload::<Option<PathBuf>>().unwrap(),
-                    crate::terminal::transcript_directory()
+                    crate::terminal::transcript_path(terminal)
                 );
             }
             Frame::Baseline(refusal) if !negotiated => {
@@ -101,7 +105,7 @@ fn terminal_transcript_directory_comes_from_the_negotiated_daemon() {
                     ServerMessage::Error(error) if error.code == ProtocolErrorCode::InvalidRequest
                 ));
             }
-            _ => panic!("the transcript directory reply did not match negotiation {negotiated}"),
+            _ => panic!("the transcript path reply did not match negotiation {negotiated}"),
         }
         drop(stream);
         server.join().unwrap();
