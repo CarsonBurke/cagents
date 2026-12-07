@@ -3,7 +3,8 @@
 //! The text decides. An image whose reference leaves the draft, by any edit,
 //! leaves the attachments with it and waits here, so that the edit that
 //! brings the reference back (Undo, Redo, or pasting text cut from the
-//! draft) brings the same receipt back, at the place in the tray it left.
+//! draft) brings the same receipt back. Undo and Redo restore its tray place.
+//! A hand-edited reference returns beside the other references in the text.
 //! Nothing is renumbered: the label is the receipt's own.
 //!
 //! A reference is one piece of the draft, not nine characters: the caret
@@ -486,15 +487,15 @@ pub fn reconcile_by(
         !back
     });
     let mut refused = Vec::new();
+    let mut restored = Vec::new();
     for entry in returning.into_iter().rev() {
-        let id = entry
-            .attachment
-            .reference
-            .as_ref()
-            .map(|reference| reference.id);
+        let Some(reference) = entry.attachment.reference.as_ref() else {
+            continue;
+        };
+        let id = reference.id;
         if attachments
             .iter()
-            .any(|attachment| attachment.reference.as_ref().map(|r| r.id) == id)
+            .any(|attachment| attachment.reference.as_ref().is_some_and(|r| r.id == id))
         {
             continue;
         }
@@ -503,6 +504,7 @@ pub fn reconcile_by(
             continue;
         }
         attachments.insert(entry.index.min(attachments.len()), entry.attachment);
+        restored.push(id);
         changed = true;
     }
     let refused = refused
@@ -517,7 +519,70 @@ pub fn reconcile_by(
     if detached.len() > MAX_DETACHED {
         detached.drain(..detached.len() - MAX_DETACHED);
     }
-    Reconciled { changed, refused }
+    Reconciled {
+        changed,
+        refused,
+        restored,
+    }
+}
+
+/// Places the images that a hand edit just restored beside their references.
+/// Leave the order of the attachments that were already in the tray intact.
+pub fn place_restored(
+    content: &Content,
+    attachments: &mut Vec<Attachment>,
+    restored: &[uuid::Uuid],
+) {
+    if restored.is_empty() {
+        return;
+    }
+    let live = live_numbers(attachments);
+    let mut positions = HashMap::with_capacity(live.len());
+    for line in 0..content.line_count() {
+        content.with_line(line, |line| {
+            for (_, number) in numbered_spans(&line.text) {
+                if live.contains(&number) {
+                    let next = positions.len();
+                    positions.entry(number).or_insert(next);
+                }
+            }
+        });
+        if positions.len() == live.len() {
+            break;
+        }
+    }
+    let position = |attachment: &Attachment| {
+        positions
+            .get(&attachment.reference.as_ref()?.number)
+            .copied()
+    };
+    let mut moving = Vec::with_capacity(restored.len());
+    for (original, attachment) in std::mem::take(attachments).into_iter().enumerate() {
+        if attachment
+            .reference
+            .as_ref()
+            .is_some_and(|reference| restored.contains(&reference.id))
+            && let Some(order) = position(&attachment)
+        {
+            moving.push((order, original, attachment));
+        } else {
+            attachments.push(attachment);
+        }
+    }
+    moving.sort_by_key(|(order, _, _)| *order);
+    for (order, original, attachment) in moving {
+        let index = attachments
+            .iter()
+            .position(|other| position(other).is_some_and(|later| later > order))
+            .or_else(|| {
+                attachments
+                    .iter()
+                    .rposition(|other| position(other).is_some())
+                    .map(|earlier| earlier + 1)
+            })
+            .unwrap_or(original.min(attachments.len()));
+        attachments.insert(index, attachment);
+    }
 }
 
 /// Keeps `refused` images, whose references the draft holds as text, as
@@ -553,6 +618,8 @@ pub struct Reconciled {
     /// The labels of images whose references this edit brought back while
     /// the draft was full, in the order they were detached.
     pub refused: Vec<String>,
+    /// The images the edit brought back to the tray.
+    pub restored: Vec<uuid::Uuid>,
 }
 
 /// Forgets detached copies of images the draft holds again by other means.
@@ -918,6 +985,7 @@ mod tests {
                 Reconciled {
                     changed: false,
                     refused: vec![second.label()],
+                    restored: Vec::new(),
                 }
             );
             assert_eq!(attachments, [first.clone(), third.clone()]);

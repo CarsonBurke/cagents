@@ -5093,18 +5093,22 @@ impl Runtime {
             })
             .map(|reference| reference.id)
             .collect();
-        self.reconcile_named_references(&before);
+        self.reconcile_named_references(&before, true);
     }
 
     /// Brings the attachments in line with the text after a bulk edit.
     fn reconcile_references(&mut self, inline: Option<HashSet<uuid::Uuid>>) {
         self.refresh_reference_counts();
         if let Some(inline) = inline {
-            self.reconcile_named_references(&inline);
+            self.reconcile_named_references(&inline, false);
         }
     }
 
-    fn reconcile_named_references(&mut self, inline: &HashSet<uuid::Uuid>) {
+    fn reconcile_named_references(
+        &mut self,
+        inline: &HashSet<uuid::Uuid>,
+        place_at_reference: bool,
+    ) {
         let Some(counts) = self.reference_counts.as_ref() else {
             return;
         };
@@ -5121,6 +5125,13 @@ impl Runtime {
             capacity,
             |reference| counts.contains(reference.number),
         );
+        if place_at_reference {
+            draft_images::place_restored(
+                &self.composer,
+                &mut self.attachments,
+                &reconciled.restored,
+            );
+        }
         if let Some(note) = not_attached(reconciled.refused, ATTACHMENT_LIMIT_REACHED) {
             self.note_attempt(note);
         }
