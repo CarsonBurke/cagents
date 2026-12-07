@@ -3528,13 +3528,13 @@ class RemoteEvidence(unittest.TestCase):
             def children(pid: int) -> set[int]:
                 try:
                     return set(map(int, Path(f"/proc/{pid}/task/{pid}/children").read_text().split()))
-                except FileNotFoundError:
+                except (FileNotFoundError, ProcessLookupError):
                     return set()
 
             def comm(pid: int) -> str:
                 try:
                     return Path(f"/proc/{pid}/comm").read_text().strip()
-                except FileNotFoundError:
+                except (FileNotFoundError, ProcessLookupError):
                     return ""
 
             def watchers() -> list[int]:
@@ -3543,25 +3543,27 @@ class RemoteEvidence(unittest.TestCase):
 
             observed_watchers = wait_for(watchers)
             self.assertEqual(len(observed_watchers), 1, children(host))
-            watcher, = observed_watchers
+            (watcher,) = observed_watchers
             # The connection is the stand-in sshd above it; its client, the
             # ssh this machine runs, goes as if the network had.
             connection = host
             while Path(f"/proc/{connection}/comm").read_text().strip() != "sshd-session":
                 connection = parent(connection)
                 self.assertGreater(connection, 1, "no stand-in sshd above the host's work")
-            os.kill(parent(connection), signal.SIGKILL)
-            self.assertNotEqual(process.wait(timeout=HANG_GUARD), 0)
-            wait_for(lambda: (self.logs / "held-ended").exists())
-            self.assertTrue((self.logs / "held-ended").exists(), "the host's work outlived its connection")
-            # Ended by the watcher, for its connection's end, not by anything here.
-            self.assertEqual(int((self.logs / "held-ended").read_text()), watcher)
+            self.assertEqual(parent(connection), process.pid)
+            connection_exit = os.pidfd_open(connection)
             try:
-                connection_stat = Path(f"/proc/{connection}/stat").read_text()
-            except FileNotFoundError:
-                pass
-            else:
-                self.assertEqual(connection_stat.rsplit(")", 1)[1].split()[0], "Z")
+                watch = select.poll()
+                watch.register(connection_exit, select.POLLIN)
+                process.kill()
+                self.assertNotEqual(process.wait(timeout=HANG_GUARD), 0)
+                wait_for(lambda: (self.logs / "held-ended").exists())
+                self.assertTrue((self.logs / "held-ended").exists(), "the host's work outlived its connection")
+                # The recorded signal came from the watcher after the connection ended.
+                self.assertEqual(int((self.logs / "held-ended").read_text()), watcher)
+                self.assertTrue(watch.poll(0), "the watched connection did not exit")
+            finally:
+                os.close(connection_exit)
         finally:
             if process.poll() is None:
                 process.kill()
