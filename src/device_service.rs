@@ -3776,6 +3776,12 @@ impl ReadConnection {
         }
         .map_err(read_failure)
     }
+
+    /// The protocol of the daemon answering, for a reader that asks an
+    /// older one in the form it understands.
+    pub fn protocol(&self) -> u16 {
+        self.client.protocol()
+    }
 }
 
 /// Why [`request_since`] has no reply.
