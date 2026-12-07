@@ -4967,10 +4967,10 @@ impl Cagents {
                 else {
                     return Task::none();
                 };
-                let login = &self.account_ui.logins[index];
-                if login.phase.can_dismiss_blocked() || login.phase == LoginPhase::DiscardFailed {
+                let phase = self.account_ui.logins[index].phase;
+                if phase.can_dismiss_blocked() || phase == LoginPhase::DiscardFailed {
                     // Invalidate any preparation before the discard runs.
-                    if let LoginPhase::PreparingCode(request) = login.phase {
+                    if let LoginPhase::PreparingCode(request) = phase {
                         self.account_ui
                             .cancelled_code_preparations
                             .insert(BlockedCodeRecovery {
@@ -4978,15 +4978,16 @@ impl Cagents {
                                 request,
                             });
                     }
-                    let provider = login.provider;
                     let login = &mut self.account_ui.logins[index];
+                    let provider = login.provider;
                     login.phase = LoginPhase::Discarding;
                     login.discard_failures = 0;
                     return self.discard_home(key, provider);
                 }
-                if login.phase != LoginPhase::Waiting {
+                if phase != LoginPhase::Waiting {
                     return Task::none();
                 }
+                let login = &self.account_ui.logins[index];
                 match self.sign_in_card(login.provider, &login.home) {
                     // Closing the terminal ends the login; the next check
                     // settles its pending registration and retains the home.
@@ -5875,7 +5876,7 @@ impl Cagents {
         if crate::device::is_remote() {
             return Task::none();
         }
-        let Some(login) = self.account_ui.logins.iter_mut().find(|login| {
+        let Some(index) = self.account_ui.logins.iter().position(|login| {
             login.key == key
                 && login.provider == Provider::Codex
                 && login.phase == LoginPhase::CallbackBlocked
@@ -5893,7 +5894,7 @@ impl Cagents {
             return Task::none();
         };
         let request = uuid::Uuid::new_v4();
-        login.phase = LoginPhase::PreparingCode(request);
+        self.account_ui.logins[index].phase = LoginPhase::PreparingCode(request);
         self.prepare_account_home(
             homes,
             Provider::Codex,
