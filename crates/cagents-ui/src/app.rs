@@ -18611,7 +18611,7 @@ impl Cagents {
                 // actions pass, since the pane works on the device's files.
                 Message::ProjectUi(_) | Message::SubmitWorktree => {
                     self.status = Some(TransientNotice::warning(
-                        "Use Device files for remote files and Git operations",
+                        "Manage a device's projects and worktrees from the device menu",
                     ));
                     return ControlFlow::Break(Task::none());
                 }

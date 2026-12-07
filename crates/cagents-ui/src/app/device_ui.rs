@@ -214,8 +214,9 @@ pub(super) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRoute> {
         | SidebarAction::RetryWorktreeOperation(_) => SidebarRoute::Unavailable(
             "A device's worktrees are managed in Device worktrees, in the device menu.",
         ),
-        // Files lists the device's checkout as Changes does, and its rows
-        // open in the device's file viewer and browser.
+        // Files lists the device's checkout as Changes does. A file opens
+        // in a pane that reads it on the device; Reveal shows its folder in
+        // Device files.
         SidebarAction::FileCommand { .. }
         | SidebarAction::ToggleFilesFilter { .. }
         | SidebarAction::FilesPage { .. }
@@ -223,7 +224,7 @@ pub(super) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRoute> {
         | SidebarAction::ToggleDirectory { .. }
         | SidebarAction::OpenFile { .. } => return None,
         SidebarAction::OpenFileInEditor { .. } => SidebarRoute::Unavailable(
-            "External editors open files on this computer. Open the file from Files to edit it on the device.",
+            EXTERNAL_EDITORS_ARE_LOCAL,
         ),
     })
 }
@@ -233,7 +234,7 @@ const CHECKOUT_NOT_LOADED: &str =
 
 /// Why a device window opens no external editor.
 pub(super) const EXTERNAL_EDITORS_ARE_LOCAL: &str = "External editors open files on this computer. \
-     A file on the device opens for editing in a pane.";
+     Open a file from Files or Changes to edit it on the device here.";
 
 /// The status bar's device chooser control.
 pub(super) const MENU_CONTROL_ID: &str = "device.menu";
@@ -4579,13 +4580,35 @@ mod tests {
             ),
             "the pane reads the device's checkout"
         );
+        // Its save takes nothing into this computer's crash recovery: device
+        // paths aren't counted, so however many there are, the save starts.
+        let card = pending.card;
+        let others = (0..300)
+            .map(|index| {
+                let runtime = RepositoryRuntime::new_directory(RepositoryView {
+                    project: key.project_id,
+                    repository: format!("/remote/other-{index}").into(),
+                    worktree: format!("/remote/other-{index}").into(),
+                    selected_file: None,
+                });
+                let other = CardId::new();
+                app.cards
+                    .insert(other, CardRuntime::Repository(Box::new(runtime)));
+                other
+            })
+            .collect::<Vec<_>>();
+        app.status = None;
+        assert!(app.prepare_editor_save(card));
+        assert!(app.status.is_none(), "{:?}", app.status);
+        for other in others {
+            app.cards.remove(&other);
+        }
         let settle = |app: &mut Cagents| {
             app.device_ui.busy = false;
             app.device_ui.pending = None;
             app.device_ui.open = false;
         };
         settle(&mut app);
-        app.device_ui.linked_file = None;
 
         // This computer's file manager can't reach it; the device's browser
         // shows the file's folder, or the folder itself.
@@ -5027,7 +5050,10 @@ mod tests {
                 )
             })
         };
+        // A link from a pane that is gone opens nothing.
         drop(links.open_document_link(Some(CardId::new()), "file:///remote/other.txt"));
+        assert!(!device_pane(&links, "/remote", "other.txt"));
+        drop(links.open_document_link(Some(chat), "file:///remote/other.txt"));
         assert!(device_pane(&links, "/remote", "other.txt"));
         drop(links.open_document_link(Some(chat), "src/main.rs:2:3"));
         assert!(device_pane(

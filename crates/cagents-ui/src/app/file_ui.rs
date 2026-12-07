@@ -333,9 +333,7 @@ impl Cagents {
             return Task::none();
         }
         let Some((directory, name)) = path.parent().zip(path.file_name()) else {
-            self.status = Some(TransientNotice::error(
-                "The link does not name a local file",
-            ));
+            self.status = Some(TransientNotice::error("The link does not name a file"));
             return Task::none();
         };
         let source = source.or_else(|| self.placement_anchor());
