@@ -4548,7 +4548,7 @@ pub enum Message {
     AutomationReceived {
         sequence: u64,
         result: Arc<Result<crate::automations::Response, String>>,
-        host: Option<HostSessionProof>,
+        receipt_source: Option<(CardId, HostSessionProof)>,
     },
     WorkUi(crate::work_ui::Action),
     /// A new reading of this window's device's load.
@@ -21332,9 +21332,14 @@ impl Cagents {
             Message::AutomationUi(action) => self.update_automation_ui(action),
             Message::Commands(action) => self.update_commands(action),
             Message::PermissionReviewer(action) => self.update_permission_reviewer(action),
-            Message::AutomationReceived { sequence, result, host } => {
-                self.apply_automation_ui(crate::automation_ui::Action::Received { sequence, result }, host)
-            }
+            Message::AutomationReceived {
+                sequence,
+                result,
+                receipt_source,
+            } => self.apply_automation_ui(
+                crate::automation_ui::Action::Received { sequence, result },
+                receipt_source,
+            ),
             Message::WorkUi(action) => self.update_work_ui(action),
             Message::WorktreesUi(action) => self.update_worktrees_ui(action),
             Message::CandidatesUi(action) => self.update_candidates_ui(action),

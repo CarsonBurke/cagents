@@ -237,6 +237,7 @@ pub(super) struct State {
     pub testing: bool,
     lifecycle_activation: Option<LifecycleActivation>,
     lifecycle_read: Option<u64>,
+    pending_run_read: Option<(CardId, ViewedRun)>,
     viewed_runs: indexmap::IndexMap<RunId, ViewedRun>,
     host: Option<HostSessionProof>,
     // HostBound precedes its Snapshot on the one observer FIFO. Retained old
@@ -270,6 +271,7 @@ impl Default for State {
             testing: false,
             lifecycle_activation: None,
             lifecycle_read: None,
+            pending_run_read: None,
             viewed_runs: Default::default(),
             host: None,
             snapshot_host: None,
@@ -666,16 +668,45 @@ impl Cagents {
         }
     }
 
-    pub(super) fn read_run_attention(&mut self, run: RunRead, host: HostSessionProof) {
-        if !host.is_complete() {
+    pub(super) fn defer_run_attention(
+        &mut self,
+        card: CardId,
+        run: RunRead,
+        host: HostSessionProof,
+    ) {
+        self.notification_ui.pending_run_read = host
+            .is_complete()
+            .then_some((card, ViewedRun { run, host }));
+    }
+
+    fn sync_visible_run_attention(&mut self) {
+        let Some((card, read)) = self.notification_ui.pending_run_read.as_ref() else {
+            return;
+        };
+        if !self.automation_ui.shows_run_read(read.run)
+            || !self
+                .card_state(*card)
+                .is_some_and(|state| state.existence.is_open())
+        {
+            self.notification_ui.pending_run_read = None;
             return;
         }
+        if !self.pane_is_active(*card) || self.commands.shown() {
+            return;
+        }
+
+        let (_, read) = self
+            .notification_ui
+            .pending_run_read
+            .take()
+            .expect("checked above");
+        let run = read.run.id;
         let viewed = &mut self.notification_ui.viewed_runs;
-        viewed.shift_remove(&run.id);
+        viewed.shift_remove(&run);
         if viewed.len() == MAX_VIEWED_RUN_RECEIPTS {
             viewed.shift_remove_index(0);
         }
-        viewed.insert(run.id, ViewedRun { run, host });
+        viewed.insert(run, read);
         self.sync_read_run_attention();
     }
 
@@ -728,6 +759,7 @@ impl Cagents {
     }
 
     pub(super) fn sync_visible_attention(&mut self) -> Task<Message> {
+        self.sync_visible_run_attention();
         let visible = self.visible_attention_owner();
         if self.notification_ui.visible_pane == visible {
             return Task::none();

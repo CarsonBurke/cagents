@@ -98,6 +98,7 @@ fn run_notice(detail: &mut RunDetail, revision: u64, kind: Kind) -> Notice {
 fn open_automations() -> Cagents {
     let mut app = super::super::tests::context_inspector_test_app(false);
     drop(app.open_utility_card(CardKind::Automations));
+    app.refresh_ui.focused = true;
     app
 }
 
@@ -111,10 +112,20 @@ fn observe(app: &mut Cagents, notice: &Notice) {
 }
 
 fn reply(app: &mut Cagents, sequence: u64, detail: RunDetail, host: &HostSessionProof) {
+    let card = app.utility_card(&CardKind::Automations).unwrap();
+    reply_to(app, sequence, detail, (card, host.clone()));
+}
+
+fn reply_to(
+    app: &mut Cagents,
+    sequence: u64,
+    detail: RunDetail,
+    receipt_source: (CardId, HostSessionProof),
+) {
     drop(app.update(Message::AutomationReceived {
         sequence,
         result: Arc::new(Ok(Response::Detail(Box::new(detail)))),
-        host: Some(host.clone()),
+        receipt_source: Some(receipt_source),
     }));
 }
 
@@ -168,6 +179,7 @@ fn automatic_and_manual_receipt_refreshes_preserve_unread_attention() {
 fn notice_activation_acknowledges_late_evidence_from_the_receipt_host() {
     for kind in [Kind::Waiting, Kind::Succeeded] {
         let mut app = super::super::tests::context_inspector_test_app(true);
+        app.refresh_ui.focused = true;
         let card = app.workspace.focused().unwrap();
         let session = card_session(app.card_state(card).unwrap()).unwrap();
         let receipt_host = host("receipt-host");
@@ -207,5 +219,83 @@ fn receipt_with_a_lagging_status_preserves_the_outcome_notice() {
     drop(app.update_automation_ui(Action::Run(detail.firing.id)));
     observe(&mut app, &notice);
     reply(&mut app, 1, detail, &host);
+    assert!(!app.notification_ui.acknowledged_for_test(notice.id));
+}
+
+#[test]
+fn an_explicit_receipt_waits_for_pane_focus_and_an_uncovered_window() {
+    let mut app = open_automations();
+    let automation_card = app.workspace.focused().unwrap();
+    let host = host("receipt-host");
+    drop(app.update_notifications(NotificationAction::HostBound(host.clone())));
+    let mut detail = receipt();
+    let notice = run_notice(&mut detail, 3, Kind::Waiting);
+    observe(&mut app, &notice);
+    drop(app.update_automation_ui(Action::Run(detail.firing.id)));
+
+    drop(app.open_utility_card(CardKind::Work));
+    assert_ne!(app.workspace.focused(), Some(automation_card));
+    reply(&mut app, 1, detail, &host);
+    assert!(!app.notification_ui.acknowledged_for_test(notice.id));
+
+    let main = window::Id::RESERVED;
+    app.core.set_main_window_id(Some(main));
+    drop(app.update(Message::RefreshUi(refresh_ui::Action::Focused(main, false))));
+    drop(app.update(Message::FocusCard(automation_card)));
+    assert!(!app.notification_ui.acknowledged_for_test(notice.id));
+
+    app.device_ui.open = true;
+    drop(app.update(Message::RefreshUi(refresh_ui::Action::Focused(main, true))));
+    assert!(!app.notification_ui.acknowledged_for_test(notice.id));
+
+    drop(app.update(Message::Device(device_ui::Action::Close)));
+    assert!(app.notification_ui.acknowledged_for_test(notice.id));
+}
+
+#[test]
+fn replacing_a_hidden_receipt_discards_its_unseen_read_without_acking_new_evidence() {
+    let mut app = open_automations();
+    let host = host("receipt-host");
+    drop(app.update_notifications(NotificationAction::HostBound(host.clone())));
+    let mut detail = receipt();
+    let first = run_notice(&mut detail, 3, Kind::Waiting);
+    let mut refreshed = detail.clone();
+    let newer = run_notice(&mut refreshed, 5, Kind::Succeeded);
+    drop(
+        app.update_notifications(NotificationAction::Snapshot(Snapshot {
+            notices: vec![first.clone(), newer.clone()],
+            diagnostic: None,
+        })),
+    );
+
+    drop(app.update_automation_ui(Action::Run(detail.firing.id)));
+    app.device_ui.open = true;
+    reply(&mut app, 1, detail, &host);
+    drop(app.update_automation_ui(Action::Refresh));
+    reply(&mut app, 2, refreshed, &host);
+    drop(app.update(Message::Device(device_ui::Action::Close)));
+
+    assert!(!app.notification_ui.acknowledged_for_test(first.id));
+    assert!(!app.notification_ui.acknowledged_for_test(newer.id));
+}
+
+#[test]
+fn a_delayed_receipt_cannot_mark_attention_read_in_a_replacement_pane() {
+    let mut app = open_automations();
+    let original = app.workspace.focused().unwrap();
+    let host = host("receipt-host");
+    drop(app.update_notifications(NotificationAction::HostBound(host.clone())));
+    let mut detail = receipt();
+    let notice = run_notice(&mut detail, 3, Kind::Waiting);
+    observe(&mut app, &notice);
+    drop(app.update_automation_ui(Action::Run(detail.firing.id)));
+
+    drop(app.open_utility_card(CardKind::Work));
+    drop(app.update(Message::CloseCard(original)));
+    assert!(app.utility_card(&CardKind::Automations).is_none());
+    drop(app.open_utility_card(CardKind::Automations));
+    assert_ne!(app.workspace.focused(), Some(original));
+    reply_to(&mut app, 1, detail, (original, host));
+
     assert!(!app.notification_ui.acknowledged_for_test(notice.id));
 }
