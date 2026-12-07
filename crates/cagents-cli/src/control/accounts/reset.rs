@@ -1136,7 +1136,7 @@ mod tests {
             accounts: vec![account],
             diagnostics: vec![],
         };
-        let info = super::super::human(&report, false, true);
+        let info = super::super::human(&report, false, None, None);
         let outcome = ConsumeOutcome {
             status: ConsumeStatus::Reset,
             message: None,

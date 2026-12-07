@@ -44,7 +44,18 @@ impl std::str::FromStr for AccountRef {
                 .into_iter()
                 .find(|known| known.executable().eq_ignore_ascii_case(provider))
             {
-                Some(provider) => (Some(provider), name.trim()),
+                Some(provider) => {
+                    // An ID typed in another case, such as Claude/System.
+                    let key = match uuid::Uuid::parse_str(name.trim()) {
+                        Ok(uuid) => uuid.hyphenated().to_string(),
+                        Err(_) if name.trim().eq_ignore_ascii_case("system") => "system".into(),
+                        Err(_) => String::new(),
+                    };
+                    if let Ok(id) = format!("{}/{key}", provider.executable()).parse() {
+                        return Ok(Self::Id(id));
+                    }
+                    (Some(provider), name.trim())
+                }
                 None => (None, value),
             },
             None => (None, value),
@@ -144,11 +155,17 @@ impl AccountRef {
     /// The shortest reference that names `account` alone among `accounts`
     /// without a provider implied: the part of its email before `@`, its
     /// email or label, either after its provider, or else its ID.
-    pub fn shortest(account: &AccountInfo, accounts: &[AccountInfo]) -> String {
+    /// Only forms `shows_as_typed` accepts are offered, beside the built-in
+    /// refusal of space around a form and of characters that show nothing.
+    pub fn shortest(
+        account: &AccountInfo,
+        accounts: &[AccountInfo],
+        shows_as_typed: impl Fn(&str) -> bool,
+    ) -> String {
         let mut forms: Vec<String> = emails(account)
             .filter_map(|email| email.split_once('@').map(|(local, _)| local.to_owned()))
             .chain(names(account).map(str::to_owned))
-            .filter(|form| typeable(form))
+            .filter(|form| typeable(form) && shows_as_typed(form))
             .collect();
         let qualified: Vec<String> = forms
             .iter()
@@ -278,6 +295,12 @@ mod tests {
         assert_eq!(resolve("claude/system", None).unwrap(), "claude/system");
         let unlisted = "claude/00000000-0000-4000-8000-000000000001";
         assert_eq!(resolve(unlisted, None).unwrap(), unlisted);
+        // An ID typed in another case is still that ID.
+        assert_eq!(resolve("Claude/System", None).unwrap(), "claude/system");
+        assert_eq!(
+            resolve(&PLAN1.to_uppercase(), Some(Provider::Claude)).unwrap(),
+            PLAN1
+        );
     }
 
     #[test]
@@ -336,6 +359,31 @@ mod tests {
             panic!("ambiguous within one provider")
         };
         assert_eq!(found.len(), 2);
+
+        // Two of one provider's emails before @ alike name neither.
+        let mut accounts = self::accounts();
+        accounts.push(account(
+            "claude/b31315e3-0d3c-4b5e-9d6f-2f0c3f0e9a11",
+            None,
+            Some("plan1@elsewhere.invalid"),
+        ));
+        let Err(Unresolved::Ambiguous(found)) = "plan1"
+            .parse::<AccountRef>()
+            .unwrap()
+            .resolve(&accounts, Some(Provider::Claude))
+        else {
+            panic!("an email's local part two accounts share is ambiguous")
+        };
+        assert_eq!(found.len(), 2);
+        assert_eq!(
+            "plan1@elsewhere.invalid"
+                .parse::<AccountRef>()
+                .unwrap()
+                .resolve(&accounts, None)
+                .unwrap()
+                .as_str(),
+            "claude/b31315e3-0d3c-4b5e-9d6f-2f0c3f0e9a11"
+        );
     }
 
     #[test]
@@ -385,6 +433,7 @@ mod tests {
             AccountRef::shortest(
                 accounts.iter().find(|a| a.id.as_str() == id).unwrap(),
                 &accounts,
+                |_| true,
             )
         };
         assert_eq!(shortest(PLAN1), "plan1");
@@ -398,6 +447,11 @@ mod tests {
             Some("pl\u{200B}an"),
             Some("x\ny@example.invalid"),
         )];
-        assert_eq!(AccountRef::shortest(&hidden[0], &hidden), PLAN1);
+        assert_eq!(AccountRef::shortest(&hidden[0], &hidden, |_| true), PLAN1);
+        let plain = [account(PLAN1, None, Some("plan1@example.invalid"))];
+        assert_eq!(
+            AccountRef::shortest(&plain[0], &plain, |form| form != "plan1"),
+            "plan1@example.invalid"
+        );
     }
 }

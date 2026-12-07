@@ -371,16 +371,19 @@ impl Accounts {
         let remaining = usage.map_or_else(Vec::new, |usage| RemainingWindow::of(usage, self.now));
         // Named as `cagents account list` names it: its label, or else the
         // email it was added with, or else the one its CLI last reported.
-        let email = account
-            .registry_key()
-            .and_then(|key| self.registry.find(key)?.email.clone())
-            .or_else(|| entry?.identity.as_ref()?.email.clone());
+        let named = |name: &String| !name.trim().is_empty();
         let label = self
             .registry
             .label(&account)
             .map(str::to_owned)
-            .or(email)
-            .filter(|name| !name.trim().is_empty());
+            .filter(named)
+            .or_else(|| {
+                account
+                    .registry_key()
+                    .and_then(|key| self.registry.find(key)?.email.clone())
+                    .filter(named)
+            })
+            .or_else(|| entry?.identity.as_ref()?.email.clone().filter(named));
         Some(SessionAccount {
             id: account.id(),
             label,

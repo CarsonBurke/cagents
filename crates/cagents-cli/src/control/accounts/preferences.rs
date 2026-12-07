@@ -15,20 +15,24 @@ struct Snapshot {
     registry: Revision,
 }
 
+/// Sets `provider`'s default to `selection`, whose account the output names
+/// as it is `called` where the command named it.
 pub(super) fn execute(
     provider: Provider,
     selection: DefaultSelection,
+    called: Option<&str>,
 ) -> Result<CommandOutput, AppError> {
     let mut client = control_daemon_client()?;
     // Bind the real caller before preferences reads/writes. Device operations
     // remain user-only under the existing daemon token policy.
-    execute_with(&mut client, provider, selection)
+    execute_with(&mut client, provider, selection, called)
 }
 
 fn execute_with(
     client: &mut ControlClient,
     provider: Provider,
     selection: DefaultSelection,
+    called: Option<&str>,
 ) -> Result<CommandOutput, AppError> {
     client
         .authenticate(Authority::from_environment())
@@ -77,17 +81,26 @@ fn execute_with(
             "Unexpected saved account revision; inspect account settings before retrying",
         ));
     }
-    Ok(output(provider, &selection, saved.revision))
+    Ok(output(provider, &selection, called, saved.revision))
 }
 
-fn output(provider: Provider, selection: &DefaultSelection, revision: u64) -> CommandOutput {
+fn output(
+    provider: Provider,
+    selection: &DefaultSelection,
+    called: Option<&str>,
+    revision: u64,
+) -> CommandOutput {
     let selected = match selection {
         DefaultSelection::Automatic => "automatic".to_owned(),
         DefaultSelection::Account(id) => id.to_string(),
     };
     CommandOutput {
         command: "account.default",
-        human: format!("Default for {}: {selected}", provider.executable()),
+        human: format!(
+            "Default for {}: {}",
+            provider.executable(),
+            called.unwrap_or(&selected)
+        ),
         data: json!({"provider": provider.executable(), "selection": selected, "revision": revision}),
     }
 }
@@ -124,7 +137,7 @@ mod tests {
 
     #[test]
     fn account_default_output_contains_only_preference_metadata() {
-        let automatic = output(Provider::Claude, &DefaultSelection::Automatic, 7);
+        let automatic = output(Provider::Claude, &DefaultSelection::Automatic, None, 7);
         assert_eq!(automatic.human, "Default for claude: automatic");
         assert_eq!(
             automatic.data,
@@ -133,7 +146,12 @@ mod tests {
         let explicit = output(
             Provider::Codex,
             &DefaultSelection::Account("codex/system".parse().unwrap()),
+            Some("me@example.invalid (system login)"),
             8,
+        );
+        assert_eq!(
+            explicit.human,
+            "Default for codex: me@example.invalid (system login)"
         );
         assert_eq!(
             explicit.data,
@@ -231,6 +249,7 @@ mod tests {
                     client,
                     Provider::Codex,
                     DefaultSelection::Account("codex/system".parse().unwrap()),
+                    None,
                 ),
                 Err(_) => Err(AppError::new("fixture", "private handshake failed")),
             };

@@ -144,7 +144,7 @@ pub(super) fn output(report: &Report, limited: Option<Provider>, ids: bool) -> C
         })
     {
         human.push_str(&format!(
-            "\n\nhint: --account and `account default` take an account as listed, or the part of its email before @, such as --account {}",
+            "\n\nhint: --account and `account default` take an account by the email or label shown, or the part of an email before @, such as --account {}",
             super::super::format::shell_word(example)
         ));
     }
@@ -354,7 +354,7 @@ mod tests {
                 "observed_at": null, "stale": false,
             })
         );
-        assert!(output.human.starts_with("ACCOUNT"));
+        assert!(output.human.starts_with("PROVIDER"));
         // An archived row keeps the column that says so.
         assert!(output.human.lines().next().unwrap().contains("ARCHIVED"));
         assert!(
@@ -579,7 +579,7 @@ mod tests {
         assert_eq!(accounts[5]["left"], Value::Null);
 
         // `account info` names the same plans, in its text and its JSON.
-        let info = super::super::human(&report, false, true);
+        let info = super::super::human(&report, false, None, None);
         assert!(
             info.contains("\nclaude  system login\n  Plan: Max 20x (reported tier default_claude_max_20x)\n  Usage: ok, as of 1 min ago (from a usage probe)\n  Session: 75% left; resets in 3 hr ("),
             "{info}"

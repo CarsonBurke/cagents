@@ -9,53 +9,128 @@ use cagents::{
     agent::Provider,
 };
 
+/// An account a command named, with how its output names it back.
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::control) struct Resolved {
+    pub id: AccountId,
+    /// Its provider and name where it was named by name, or the ID it was
+    /// given as.
+    pub shown: String,
+    /// Its name alone, where its provider goes without saying.
+    pub called: String,
+}
+
+impl From<AccountId> for Resolved {
+    fn from(id: AccountId) -> Self {
+        Self {
+            shown: id.to_string(),
+            called: id.to_string(),
+            id,
+        }
+    }
+}
+
 /// The account `reference` names, within `provider` where the command
 /// implies one. An ID is used as it is, without asking the daemon; a name is
 /// looked up among the accounts the selected daemon reports.
 pub(in crate::control) fn resolve(
     reference: AccountRef,
     provider: Option<Provider>,
-) -> Result<AccountId, AppError> {
-    if let AccountRef::Id(id) = reference {
-        return Ok(id);
+) -> Result<Resolved, AppError> {
+    let named = match &reference {
+        AccountRef::Id(id) => return Ok(id.clone().into()),
+        AccountRef::Name { provider, .. } => *provider,
+    };
+    if let (Some(named), Some(implied)) = (named, provider)
+        && named != implied
+    {
+        return Err(mismatch(&reference, named, implied));
     }
+    let limited = named.or(provider);
     let mut client = control_daemon_client()?;
     let report = read_report(
         &mut client,
         Authority::from_environment(),
         Query {
-            provider: None,
+            provider: limited,
             account: None,
             refresh: false,
         },
     )?;
-    resolve_in(&report.accounts, &reference, provider)
+    resolve_in(&report.accounts, &reference, provider, limited)
 }
 
-/// [`resolve`] for an optional `--account`.
+/// The provider and name of the account `id` on the selected daemon, for a
+/// message that would otherwise give only its ID.
+pub(in crate::control) fn name_of(id: &AccountId) -> Option<String> {
+    let mut client = control_daemon_client().ok()?;
+    let report = read_report(
+        &mut client,
+        Authority::from_environment(),
+        Query {
+            provider: None,
+            account: Some(id.clone()),
+            refresh: false,
+        },
+    )
+    .ok()?;
+    let account = report.accounts.iter().find(|account| account.id == *id)?;
+    Some(format!(
+        "{} {}",
+        account.provider.executable(),
+        called(account, &report.accounts)
+    ))
+}
+
+/// [`resolve`] for an optional `--account`, to its ID.
 pub(in crate::control) fn resolve_optional(
     reference: Option<AccountRef>,
     provider: Option<Provider>,
 ) -> Result<Option<AccountId>, AppError> {
     reference
-        .map(|reference| resolve(reference, provider))
+        .map(|reference| resolve(reference, provider).map(|resolved| resolved.id))
         .transpose()
 }
 
-/// [`resolve`] among `accounts` the daemon reported. A refusal lists the
-/// accounts the reference could have meant, each by name and by a
-/// reference that names it alone.
+fn mismatch(reference: &AccountRef, named: Provider, implied: Provider) -> AppError {
+    AppError::new(
+        "unknown_account",
+        format!(
+            "\"{}\" names a {} account, but this command uses {} accounts",
+            super::super::format::visible(&reference.to_string()),
+            named.executable(),
+            implied.executable()
+        ),
+    )
+}
+
+/// [`resolve`] among `accounts` the daemon reported, which it `limited` to
+/// one provider's where it was. A refusal lists the accounts the reference
+/// could have meant, each by name and by a reference that names it alone.
 pub(super) fn resolve_in(
     accounts: &[AccountInfo],
     reference: &AccountRef,
     provider: Option<Provider>,
-) -> Result<AccountId, AppError> {
+    limited: Option<Provider>,
+) -> Result<Resolved, AppError> {
     let within = provider
         .map(|provider| format!(" among {} accounts", provider.executable()))
         .unwrap_or_default();
     let shown = super::super::format::visible(&reference.to_string());
     let (kind, mut message, listed) = match reference.resolve(accounts, provider) {
-        Ok(id) => return Ok(id),
+        Ok(id) => {
+            return Ok(match accounts.iter().find(|account| account.id == id) {
+                Some(account) => {
+                    let called = called(account, accounts);
+                    Resolved {
+                        shown: format!("{} {called}", account.provider.executable()),
+                        called,
+                        id,
+                    }
+                }
+                None => id.into(),
+            });
+        }
         Err(Unresolved::Unknown(candidates)) if candidates.is_empty() => {
             return Err(AppError::new(
                 "unknown_account",
@@ -66,30 +141,22 @@ pub(super) fn resolve_in(
         }
         Err(Unresolved::Unknown(candidates)) => (
             "unknown_account",
-            format!("No account is called \"{shown}\"{within}. Use one of these:"),
+            format!("No account is called \"{shown}\"{within}. Name one of these:"),
             candidates,
         ),
         Err(Unresolved::Ambiguous(found)) => (
             "ambiguous_account",
-            format!("\"{shown}\" names more than one account{within}. Use one of these:"),
+            format!("\"{shown}\" names more than one account{within}. Name one of these:"),
             found,
         ),
     };
-    let rows: Vec<[String; 3]> = listed
-        .iter()
-        .map(|account| {
-            [
-                account.provider.executable().to_owned(),
-                called(account, accounts),
-                format!(
-                    "--account {}",
-                    super::super::format::shell_word(&AccountRef::shortest(account, accounts))
-                ),
-            ]
-        })
-        .collect();
-    for row in &rows {
-        message.push_str(&format!("\n  {}  {}  {}", row[0], row[1], row[2]));
+    for account in &listed {
+        message.push_str(&format!(
+            "\n  {}  {}  as {}",
+            account.provider.executable(),
+            called(account, accounts),
+            super::super::format::shell_word(&typeable(account, accounts, limited))
+        ));
     }
     Err(AppError {
         kind,
@@ -101,7 +168,7 @@ pub(super) fn resolve_in(
                     "id": account.id,
                     "provider": account.provider.executable(),
                     "name": super::raw_name(account),
-                    "reference": AccountRef::shortest(account, accounts),
+                    "reference": typeable(account, accounts, limited),
                 }))
                 .collect::<Vec<_>>(),
         })),
@@ -112,12 +179,15 @@ pub(super) fn resolve_in(
 /// `accounts` the daemon reported. A report limited to one provider is
 /// only that provider's accounts, so a name it gives is qualified by that
 /// provider, which keeps it from naming another's account of that name.
+/// Only a name that reads as it is typed is offered; otherwise the ID is.
 pub(in crate::control) fn typeable(
     account: &AccountInfo,
     accounts: &[AccountInfo],
     limited: Option<Provider>,
 ) -> String {
-    let shortest = AccountRef::shortest(account, accounts);
+    let shortest = AccountRef::shortest(account, accounts, |form| {
+        super::super::format::visible(form) == form
+    });
     match (limited, shortest.parse::<AccountRef>()) {
         (
             Some(provider),
@@ -127,15 +197,6 @@ pub(in crate::control) fn typeable(
             }),
         ) => format!("{}/{name}", provider.executable()),
         _ => shortest,
-    }
-}
-
-/// A reference to `account` that needs no other accounts to check it
-/// against: its name after its provider, or its ID when nothing names it.
-pub(in crate::control) fn qualified(account: &AccountInfo) -> String {
-    match super::raw_name(account).filter(|name| name.trim() == *name) {
-        Some(name) => format!("{}/{name}", account.provider.executable()),
-        None => account.id.to_string(),
     }
 }
 
@@ -208,11 +269,11 @@ mod tests {
     #[test]
     fn a_refusal_names_each_account_it_could_mean_by_a_reference_that_works() {
         let accounts = accounts();
-        let ambiguous = resolve_in(&accounts, &"shared".parse().unwrap(), None).unwrap_err();
+        let ambiguous = resolve_in(&accounts, &"shared".parse().unwrap(), None, None).unwrap_err();
         assert_eq!(ambiguous.kind, "ambiguous_account");
         assert_eq!(
             ambiguous.message,
-            "\"shared\" names more than one account. Use one of these:\n  codex  shared@example.invalid (system login)  --account codex/shared\n  claude  shared@example.invalid  --account claude/shared"
+            "\"shared\" names more than one account. Name one of these:\n  codex  shared@example.invalid (system login)  as codex/shared\n  claude  shared@example.invalid  as claude/shared"
         );
         assert!(!ambiguous.message.contains("d67d88ca"), "no UUIDs");
         let details = ambiguous.details.unwrap();
@@ -222,36 +283,84 @@ mod tests {
         );
         assert_eq!(details["accounts"][1]["reference"], "claude/shared");
 
-        let unknown =
-            resolve_in(&accounts, &"plan9".parse().unwrap(), Some(Provider::Claude)).unwrap_err();
+        let unknown = resolve_in(
+            &accounts,
+            &"plan9".parse().unwrap(),
+            Some(Provider::Claude),
+            None,
+        )
+        .unwrap_err();
         assert_eq!(unknown.kind, "unknown_account");
         assert!(
             unknown
                 .message
-                .starts_with("No account is called \"plan9\" among claude accounts. Use one of these:\n  claude  me@example.invalid (system login)  --account me\n"),
+                .starts_with("No account is called \"plan9\" among claude accounts. Name one of these:\n  claude  me@example.invalid (system login)  as me\n"),
             "{}",
             unknown.message
         );
         assert!(
             unknown
                 .message
-                .contains("  claude  plan1@example.invalid  --account plan1")
+                .contains("  claude  plan1@example.invalid  as plan1")
         );
         assert!(!unknown.message.contains("codex"), "{}", unknown.message);
 
-        let none =
-            resolve_in(&accounts, &"plan1".parse().unwrap(), Some(Provider::Omp)).unwrap_err();
+        let none = resolve_in(
+            &accounts,
+            &"plan1".parse().unwrap(),
+            Some(Provider::Omp),
+            None,
+        )
+        .unwrap_err();
         assert!(
             none.message.contains("there are none to choose from"),
             "{}",
             none.message
         );
 
+        let resolved = resolve_in(
+            &accounts,
+            &"PLAN1".parse().unwrap(),
+            Some(Provider::Claude),
+            None,
+        )
+        .unwrap();
         assert_eq!(
-            resolve_in(&accounts, &"PLAN1".parse().unwrap(), Some(Provider::Claude))
-                .unwrap()
-                .as_str(),
+            resolved.id.as_str(),
             "claude/98e4e119-5b1f-4657-a63c-7b3e581dca83"
+        );
+        assert_eq!(resolved.shown, "claude plan1@example.invalid");
+
+        // A report the daemon limited to one provider has only its
+        // accounts, so a reference offered from it carries the provider.
+        let claude: Vec<_> = accounts
+            .iter()
+            .filter(|account| account.provider == Provider::Claude)
+            .cloned()
+            .collect();
+        let limited = resolve_in(
+            &claude,
+            &"plan9".parse().unwrap(),
+            Some(Provider::Claude),
+            Some(Provider::Claude),
+        )
+        .unwrap_err();
+        assert!(
+            limited
+                .message
+                .contains("  claude  plan1@example.invalid  as claude/plan1"),
+            "{}",
+            limited.message
+        );
+
+        let mismatched = mismatch(
+            &"claude/plan1".parse().unwrap(),
+            Provider::Claude,
+            Provider::Codex,
+        );
+        assert_eq!(
+            mismatched.message,
+            "\"claude/plan1\" names a claude account, but this command uses codex accounts"
         );
     }
 

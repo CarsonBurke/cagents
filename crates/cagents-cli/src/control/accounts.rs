@@ -33,7 +33,7 @@ pub(super) fn hosted_refusal(command: &AccountCommand) -> Option<AppError> {
 }
 
 pub(super) fn execute(command: AccountCommand) -> Result<CommandOutput, AppError> {
-    let (query, ids) = match command {
+    let (query, ids, typed) = match command {
         AccountCommand::Reset {
             account,
             scope,
@@ -42,20 +42,21 @@ pub(super) fn execute(command: AccountCommand) -> Result<CommandOutput, AppError
             idempotency_key,
         } => {
             let account = reference::resolve(account, None)?;
-            return reset::execute(account, scope, reset_id, yes, idempotency_key);
+            return reset::execute(account.id, scope, reset_id, yes, idempotency_key);
         }
         AccountCommand::Link { provider, home } => return link::execute(provider, home),
         AccountCommand::Default {
             provider,
             selection,
         } => {
-            let selection = match selection {
-                DefaultChoice::Automatic => DefaultSelection::Automatic,
+            let (selection, called) = match selection {
+                DefaultChoice::Automatic => (DefaultSelection::Automatic, None),
                 DefaultChoice::Account(account) => {
-                    DefaultSelection::Account(reference::resolve(account, Some(provider))?)
+                    let account = reference::resolve(account, Some(provider))?;
+                    (DefaultSelection::Account(account.id), Some(account.called))
                 }
             };
-            return preferences::execute(provider, selection);
+            return preferences::execute(provider, selection, called.as_deref());
         }
         AccountCommand::Remove { account, yes } => {
             return removal::execute(reference::resolve(account, None)?, yes);
@@ -70,7 +71,10 @@ pub(super) fn execute(command: AccountCommand) -> Result<CommandOutput, AppError
         } => {
             let account = reference::resolve(account, None)?;
             // Conversations move only to another account of the same provider.
-            let move_to = reference::resolve_optional(move_to, provider_of(&account))?;
+            let move_to = match move_to {
+                Some(move_to) => Some(reference::resolve(move_to, provider_of(&account.id))?),
+                None => None,
+            };
             return removal::archive(account, move_to, yes);
         }
         AccountCommand::List { provider, ids } => {
@@ -87,21 +91,40 @@ pub(super) fn execute(command: AccountCommand) -> Result<CommandOutput, AppError
             account,
             refresh,
             ids,
-        } => (
-            Query {
-                account: reference::resolve_optional(account, provider)?,
-                provider,
-                refresh,
-            },
-            ids,
-        ),
+        } => {
+            let account = account
+                .map(|account| {
+                    // The reference to repeat in a hint: as typed, unless it
+                    // would not read as it was typed.
+                    let typed = account.to_string();
+                    reference::resolve(account, provider).map(|resolved| {
+                        let typed = if super::format::visible(&typed) == typed {
+                            typed
+                        } else {
+                            resolved.id.to_string()
+                        };
+                        (resolved.id, typed)
+                    })
+                })
+                .transpose()?;
+            let (account, typed) = account.unzip();
+            (
+                Query {
+                    account,
+                    provider,
+                    refresh,
+                },
+                ids,
+                typed,
+            )
+        }
     };
-    let query_complete = query.provider.is_none() && query.account.is_none();
+    let limited = query.provider;
     let mut client = control_daemon_client()?;
     let report = read_report(&mut client, Authority::from_environment(), query)?;
     Ok(CommandOutput {
         command: "account.info",
-        human: human(&report, ids, query_complete),
+        human: human(&report, ids, typed.as_deref(), limited),
         data: info_json(&report)?,
     })
 }
@@ -155,9 +178,16 @@ fn read_report(
     Ok(report)
 }
 
-/// `account info` as text. `complete` says whether `report` holds every
-/// account, so that a shorter reference can be checked to name one alone.
-fn human(report: &Report, ids: bool, complete: bool) -> String {
+/// `account info` as text. A hint names an account as `typed` where the
+/// command named it, and otherwise by a reference checked against the
+/// accounts in `report`, which the daemon `limited` to one provider's where
+/// the command did.
+fn human(
+    report: &Report,
+    ids: bool,
+    typed: Option<&str>,
+    limited: Option<cagents::agent::Provider>,
+) -> String {
     let mut lines = Vec::new();
     if let Some(caller) = &report.caller {
         lines.push(format!(
@@ -166,7 +196,20 @@ fn human(report: &Report, ids: bool, complete: bool) -> String {
             caller
                 .account
                 .as_ref()
-                .map(ToString::to_string)
+                .map(|id| {
+                    report
+                        .accounts
+                        .iter()
+                        .find(|account| account.id == *id)
+                        .map(|account| {
+                            format!(
+                                "{} {}",
+                                account.provider.executable(),
+                                reference::called(account, &report.accounts)
+                            )
+                        })
+                        .unwrap_or_else(|| id.to_string())
+                })
                 .unwrap_or_else(|| "unknown".into())
         ));
         lines.push(match (caller.context_tokens, caller.context_limit) {
@@ -234,10 +277,9 @@ fn human(report: &Report, ids: bool, complete: bool) -> String {
                 if account.stale {
                     format!(
                         "; stale, read it again with `cagents account info --account {} --refresh`",
-                        super::format::shell_word(&if complete {
-                            reference::typeable(account, &report.accounts, None)
-                        } else {
-                            reference::qualified(account)
+                        super::format::shell_word(&match typed {
+                            Some(typed) => typed.to_owned(),
+                            None => reference::typeable(account, &report.accounts, limited),
                         })
                     )
                 } else {
@@ -427,7 +469,7 @@ mod tests {
             accounts: vec![],
             diagnostics: vec!["OMP has no recorded account usage".into()],
         };
-        let output = human(&report, false, true);
+        let output = human(&report, false, None, None);
         assert!(output.contains("account unknown"));
         assert!(output.contains("Context: unavailable"));
         assert!(!output.contains("0%"));
@@ -467,7 +509,7 @@ mod tests {
             ],
             diagnostics: vec![],
         };
-        let info = human(&report, false, true);
+        let info = human(&report, false, None, None);
         assert!(
             info.contains("\nclaude  team plan (system login)\n"),
             "{info}"
