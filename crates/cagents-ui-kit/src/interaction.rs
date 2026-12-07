@@ -2824,12 +2824,17 @@ fn tip_label_surface<'a, Message: 'a>(label: Cow<'a, str>) -> Element<'a, Messag
     // The shell's type scale owns this size. Tooltip text is the whole
     // content of its surface rather than secondary metadata beside something
     // else, so it takes the body role; `design::caption` also mutes its
-    // color, which an overlay with its own background must not do.
-    cosmic::widget::container(crate::design::body(label))
-        .class(crate::design::transparent())
-        .padding([space::XS, space::S])
-        .max_width(TIP_MAX_WIDTH)
-        .into()
+    // color, which an overlay with its own background must not do. A label
+    // is often one long name, such as a file's or a path, which has no word
+    // break to wrap at: it breaks between glyphs rather than running past
+    // the tip's edge, where it would be cut off.
+    cosmic::widget::container(
+        crate::design::body(label).wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph),
+    )
+    .class(crate::design::transparent())
+    .padding([space::XS, space::S])
+    .max_width(TIP_MAX_WIDTH)
+    .into()
 }
 
 // Distinct tags prevent a positional diff from reusing a tooltip's clock as a
