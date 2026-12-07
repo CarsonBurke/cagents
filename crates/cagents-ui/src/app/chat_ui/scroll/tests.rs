@@ -835,16 +835,38 @@ fn wheel_during_cold_reveal_moves_from_saved_reader_not_provisional_end() {
 
 #[test]
 fn cold_reader_wheel_reports_saved_geometry_and_dispatches_real_history_edges() {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Next {
+        Remount,
+        OtherParts,
+        ColdChild,
+        Find,
+    }
+
     let renderer = crate::app::tests::headless_renderer();
     let viewport = Rectangle::with_size(Size::new(720.0, 400.0));
     let limits = layout::Limits::new(Size::ZERO, viewport.size());
+    let answer = "answer segment\n".repeat(crate::chat::TRANSCRIPT_PART_BYTES / 3);
+    let source = crate::chat::TextCopySource {
+        cache: uuid::Uuid::new_v4(),
+        scope: crate::chat::TextCopyScope::Conversation,
+        token: 1,
+        revision: 1,
+        bytes: answer.len() as u64,
+    };
+    let answer_window = |snapshot: &mut crate::chat::Snapshot, range| {
+        snapshot.items = logical_prose::parts("answer", &answer, range);
+        snapshot.text_copy_sources.conversation = vec![Some(source.clone()); snapshot.items.len()];
+    };
     // The third case's conflicting axes require the modifier cached while
     // source-pending; using the old unshifted y would miss Earlier.
-    for (bottom, shifted, replaced) in [
-        (false, false, false),
-        (true, false, false),
-        (false, true, false),
-        (false, false, true),
+    for (bottom, shifted, next) in [
+        (false, false, Next::Remount),
+        (true, false, Next::Remount),
+        (false, true, Next::Remount),
+        (false, false, Next::OtherParts),
+        (false, false, Next::ColdChild),
+        (false, false, Next::Find),
     ] {
         if shifted && cfg!(target_os = "macos") {
             continue;
@@ -858,6 +880,22 @@ fn cold_reader_wheel_reports_saved_geometry_and_dispatches_real_history_edges() 
         let mut snapshot = (*handle.snapshot()).clone();
         snapshot.has_earlier = true;
         snapshot.has_later = true;
+        if next == Next::OtherParts {
+            answer_window(&mut snapshot, 1..3);
+        }
+        if next == Next::ColdChild {
+            snapshot.subagents.push(crate::chat::Subagent {
+                id: "cold-child".into(),
+                kind: "review".into(),
+                description: "An unloaded child".into(),
+                model: None,
+                status: crate::chat::ToolStatus::Succeeded,
+                waiting: false,
+                detail: String::new(),
+                background: true,
+                items: Vec::new(),
+            });
+        }
         handle.replace_snapshot_for_test(snapshot);
         live.refresh();
         let original_layout = live.history_layout();
@@ -957,22 +995,59 @@ fn cold_reader_wheel_reports_saved_geometry_and_dispatches_real_history_edges() 
         drop(app.update(reports.into_iter().next().unwrap()));
         assert!(app.chat_runtime_mut(target).unwrap().commands.is_idle());
 
+        match next {
+            Next::ColdChild => {
+                drop(app.update(Message::ChatUi(Action::SelectSubagent(
+                    target,
+                    Some("cold-child".into()),
+                ))));
+                let mut child = Observed {
+                    subagent: Some("cold-child"),
+                    pending: true,
+                    memory: memory.clone(),
+                    ..Observed::new(target)
+                }
+                .view(widget::Space::new());
+                let mut child_tree = Tree::new(&child);
+                let _ = child
+                    .as_widget_mut()
+                    .layout(&mut child_tree, &renderer, &limits);
+                {
+                    let anchor = memory.0.borrow();
+                    let active = anchor.active.expect("Main was the last settled source");
+                    assert!(anchor.contexts[active].subagent.is_none());
+                }
+                drop(app.update(Message::ChatUi(Action::SelectSubagent(target, None))));
+            }
+            Next::Find => {
+                app.chat_runtime_mut(target).unwrap().find = Some("needle".into());
+                let find = app.begin_find_navigation(target, None);
+                let runtime = app.chat_runtime_mut(target).unwrap();
+                assert!(runtime.find_navigation.pending());
+                drop(find);
+            }
+            Next::Remount | Next::OtherParts => {}
+        }
         let runtime = app.chat_runtime_mut(target).unwrap();
         runtime.release_transcript_caches();
-        if replaced {
+        if next == Next::OtherParts {
+            assert_eq!(runtime.snapshot.items.len(), 1);
+            assert_eq!(runtime.snapshot.items[0].id, "answer");
             let mut snapshot = (*handle.snapshot()).clone();
             snapshot.generation += 1;
-            snapshot.items = vec![super::super::tests::presentation_text(
-                "replacement-part",
-                "The next page at the same ordinal",
-            )];
+            answer_window(&mut snapshot, 2..4);
             handle.replace_snapshot_for_test(snapshot);
             runtime.refresh();
+            assert_eq!(runtime.snapshot.items.len(), 1);
+            assert_eq!(runtime.snapshot.items[0].id, "answer");
         }
         let current_layout = runtime.history_layout();
         assert_ne!(original_layout, current_layout);
         assert_eq!(original_layout.extent, current_layout.extent);
-        assert_eq!(original_layout.same_window(current_layout), !replaced);
+        assert_eq!(
+            original_layout.same_window(current_layout),
+            next != Next::OtherParts
+        );
 
         let mut settled = make(false, 2_000.0, current_layout);
         tree.diff(settled.as_widget_mut());
@@ -1001,13 +1076,16 @@ fn cold_reader_wheel_reports_saved_geometry_and_dispatches_real_history_edges() 
                 .commands
                 .in_flight()
                 .and_then(|pending| pending.page),
-            (!replaced).then_some(if bottom {
+            (next == Next::Remount).then_some(if bottom {
                 view::Page::Newer
             } else {
                 view::Page::Earlier
             }),
             "actual App consumes the emitted wheel intent and starts the matching provider page"
         );
+        if next == Next::Find {
+            assert!(runtime.find_navigation.pending());
+        }
     }
 }
 

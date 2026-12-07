@@ -92,6 +92,18 @@ impl Memory {
         anchor.contexts[index].edge = Some(edge);
         anchor.contexts[index].pending_wheel = None;
     }
+    /// Clear a deferred Main wheel before a different reader action owns it.
+    pub(super) fn cancel_history_wheel(&self) {
+        if let Some(main) = self
+            .0
+            .borrow_mut()
+            .contexts
+            .iter_mut()
+            .find(|context| context.subagent.is_none())
+        {
+            main.pending_wheel = None;
+        }
+    }
     /// Have the conversation's item at `index` start `at` below the
     /// viewport's top once a window holding it is laid out. Moving to history
     /// that is not loaded replaces every row, so no row survives to anchor the

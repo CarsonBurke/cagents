@@ -2787,7 +2787,12 @@ impl Runtime {
 
     pub(super) fn history_layout(&self) -> HistoryLayout {
         use std::hash::{Hash, Hasher};
-        let items = &self.snapshot.items;
+        // Projection joins byte ranges of one answer under a single row ID.
+        // The page still belongs to the actual parts the daemon loaded.
+        let items = self
+            .logical_prose
+            .raw_items()
+            .unwrap_or(&self.snapshot.items);
         let mut boundary = crate::fingerprint::hasher();
         (
             items.first().map(|item| item.id.as_str()),
