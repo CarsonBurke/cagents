@@ -130,6 +130,8 @@ struct Fixture {
     _root: TempDir,
     journal: Journal,
     phone: Enrolment,
+    /// The urgency of each wake sent, in order.
+    urgencies: Vec<Urgency>,
 }
 
 impl Fixture {
@@ -140,20 +142,12 @@ impl Fixture {
             _root: root,
             journal,
             phone: enrolment("https://fcm.googleapis.com/fcm/send/phone"),
+            urgencies: Vec::new(),
         }
     }
 
     fn record(&mut self, kind: Kind) -> Notice {
-        let event = Event::session(
-            TerminalId::new(),
-            Provider::Claude,
-            PathBuf::from("/private/workspace"),
-            Evidence {
-                key: "evidence".into(),
-                kind,
-            },
-        );
-        self.journal.record(event, false).unwrap().unwrap()
+        record(&mut self.journal, kind)
     }
 
     /// One pass at `now`, returning the wakes it sent and the registrations
@@ -166,14 +160,16 @@ impl Fixture {
         mut answer: impl FnMut(Wake) -> Result<(), Failure>,
     ) -> (Vec<Wake>, Vec<Enrolment>) {
         let mut sent = Vec::new();
+        let urgencies = &mut self.urgencies;
         let gone = wakes
             .poll(
                 now,
                 &mut self.journal,
                 std::slice::from_ref(&self.phone),
                 finished,
-                |_, wake| {
+                |_, wake, urgency| {
                     sent.push(wake);
+                    urgencies.push(urgency);
                     answer(wake)
                 },
             )
@@ -182,14 +178,30 @@ impl Fixture {
     }
 }
 
+fn record(journal: &mut Journal, kind: Kind) -> Notice {
+    let event = Event::session(
+        TerminalId::new(),
+        Provider::Claude,
+        PathBuf::from("/private/workspace"),
+        Evidence {
+            key: "evidence".into(),
+            kind,
+        },
+    );
+    journal.record(event, false).unwrap().unwrap()
+}
+
+const P256DH: &str =
+    "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4";
+const AUTH: &str = "BTBZMqHH6r4Tts7J_aSIgg";
+
 fn enrolment(endpoint: &str) -> Enrolment {
     Enrolment {
         phone: "SHA256:phone".into(),
         generation: uuid::Uuid::nil(),
         endpoint: Url::parse(endpoint).unwrap(),
-        p256dh: "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4"
-            .into(),
-        auth: "BTBZMqHH6r4Tts7J_aSIgg".into(),
+        p256dh: P256DH.into(),
+        auth: AUTH.into(),
         registered_at_ms: 0,
     }
 }
@@ -211,23 +223,78 @@ fn a_burst_of_attention_is_one_high_wake_and_reading_it_one_normal_wake() {
     let second = fixture.record(Kind::Failed);
     fixture.record(Kind::Interrupted);
     assert_eq!(fixture.poll(&mut wakes, start, false, ok).0, []);
-    assert_eq!(
-        fixture.poll(&mut wakes, start + COALESCE, false, ok).0,
-        [Wake::Needs]
-    );
-    let later = start + COALESCE + MIN_INTERVAL;
-    assert_eq!(fixture.poll(&mut wakes, later, false, ok).0, []);
+    let woke = start + URGENT_COALESCE;
+    assert_eq!(fixture.poll(&mut wakes, woke, false, ok).0, [Wake::Needs]);
+    assert_eq!(fixture.urgencies, [Urgency::High]);
 
-    fixture.journal.acknowledge(first.id).unwrap();
-    fixture.journal.acknowledge(second.id).unwrap();
-    assert_eq!(fixture.poll(&mut wakes, later, false, ok).0, []);
+    // Another request soon after waits out the least interval.
+    let third = fixture.record(Kind::Waiting);
+    assert_eq!(fixture.poll(&mut wakes, woke, false, ok).0, []);
     assert_eq!(
-        fixture.poll(&mut wakes, later + COALESCE, false, ok).0,
+        fixture
+            .poll(&mut wakes, woke + URGENT_COALESCE, false, ok)
+            .0,
+        []
+    );
+    let later = woke + MIN_INTERVAL;
+    assert_eq!(fixture.poll(&mut wakes, later, false, ok).0, [Wake::Needs]);
+
+    // Reading them gathers changes for a while, then is one normal wake.
+    for notice in [first, second, third] {
+        fixture.journal.acknowledge(notice.id).unwrap();
+    }
+    let read = later + MIN_INTERVAL;
+    assert_eq!(fixture.poll(&mut wakes, read, false, ok).0, []);
+    assert_eq!(
+        fixture
+            .poll(
+                &mut wakes,
+                read + QUIET_COALESCE - URGENT_COALESCE,
+                false,
+                ok
+            )
+            .0,
+        []
+    );
+    assert_eq!(
+        fixture.poll(&mut wakes, read + QUIET_COALESCE, false, ok).0,
         [Wake::Clear]
     );
+    assert_eq!(fixture.urgencies[2], Urgency::Normal);
     // Nothing changed since.
-    let quiet = later + COALESCE + MIN_INTERVAL * 4;
+    let quiet = read + QUIET_COALESCE + MIN_INTERVAL * 4;
     assert_eq!(fixture.poll(&mut wakes, quiet, false, ok).0, []);
+}
+
+#[test]
+fn a_request_answered_before_its_wake_goes_sends_none() {
+    let mut fixture = Fixture::new();
+    let mut wakes = Wakes::default();
+    let start = Instant::now();
+    let shown = fixture.record(Kind::Waiting);
+    fixture.poll(&mut wakes, start, false, ok);
+
+    let answered = fixture.record(Kind::Waiting);
+    assert_eq!(fixture.poll(&mut wakes, start, false, ok).0, []);
+    fixture.journal.acknowledge(answered.id).unwrap();
+    let due = start + URGENT_COALESCE;
+    assert_eq!(fixture.poll(&mut wakes, due, false, ok).0, []);
+    assert_eq!(fixture.poll(&mut wakes, due + HOUR, false, ok).0, []);
+
+    // When what was already shown is read meanwhile too, only the clear
+    // goes, at normal urgency.
+    let answered = fixture.record(Kind::Waiting);
+    let later = due + HOUR;
+    fixture.poll(&mut wakes, later, false, ok);
+    fixture.journal.acknowledge(answered.id).unwrap();
+    fixture.journal.acknowledge(shown.id).unwrap();
+    assert_eq!(
+        fixture
+            .poll(&mut wakes, later + URGENT_COALESCE, false, ok)
+            .0,
+        [Wake::Clear]
+    );
+    assert_eq!(fixture.urgencies, [Urgency::Normal]);
 }
 
 #[test]
@@ -241,12 +308,18 @@ fn startup_attention_read_later_clears_but_never_woken_notices_do_not() {
     // A finished agent is no wake unless the person asked for those, and
     // reading it is none either.
     fixture.journal.acknowledge(finished.id).unwrap();
-    assert_eq!(fixture.poll(&mut wakes, start + COALESCE, false, ok).0, []);
+    assert_eq!(
+        fixture
+            .poll(&mut wakes, start + QUIET_COALESCE, false, ok)
+            .0,
+        []
+    );
     // The waiting one may show on the phone from before the daemon started.
     fixture.journal.acknowledge(shown.id).unwrap();
-    fixture.poll(&mut wakes, start + COALESCE, false, ok);
+    let read = start + QUIET_COALESCE;
+    fixture.poll(&mut wakes, read, false, ok);
     assert_eq!(
-        fixture.poll(&mut wakes, start + COALESCE * 2, false, ok).0,
+        fixture.poll(&mut wakes, read + QUIET_COALESCE, false, ok).0,
         [Wake::Clear]
     );
 }
@@ -259,27 +332,30 @@ fn finished_agents_wake_only_when_asked_for_and_reading_them_clears() {
     fixture.poll(&mut wakes, start, true, ok);
     fixture.record(Kind::Succeeded);
     fixture.poll(&mut wakes, start, false, ok);
-    assert_eq!(fixture.poll(&mut wakes, start + COALESCE, false, ok).0, []);
+    assert_eq!(
+        fixture
+            .poll(&mut wakes, start + QUIET_COALESCE, false, ok)
+            .0,
+        []
+    );
 
     let done = fixture.record(Kind::Succeeded);
-    fixture.poll(&mut wakes, start + COALESCE, true, ok);
-    let (sent, _) = fixture.poll(&mut wakes, start + COALESCE * 2, true, ok);
-    assert_eq!(sent, [Wake::Done]);
+    let recorded = start + QUIET_COALESCE;
+    fixture.poll(&mut wakes, recorded, true, ok);
+    let woke = recorded + QUIET_COALESCE;
+    assert_eq!(fixture.poll(&mut wakes, woke, true, ok).0, [Wake::Done]);
+    assert_eq!(fixture.urgencies, [Urgency::Normal]);
     // Reading it elsewhere withdraws what the phone showed for it.
     fixture.journal.acknowledge(done.id).unwrap();
-    let later = start + COALESCE * 2 + MIN_INTERVAL;
-    fixture.poll(&mut wakes, later, true, ok);
+    let read = woke + MIN_INTERVAL;
+    fixture.poll(&mut wakes, read, true, ok);
     assert_eq!(
-        fixture.poll(&mut wakes, later + COALESCE, true, ok).0,
+        fixture.poll(&mut wakes, read + QUIET_COALESCE, true, ok).0,
         [Wake::Clear]
     );
     assert_eq!(
-        (Wake::Done.urgency(), Wake::Done.topic()),
-        ("normal", "done")
-    );
-    assert_eq!(
-        (Wake::Needs.urgency(), Wake::Needs.topic()),
-        ("high", "needs")
+        (Wake::Done.topic(), Wake::Needs.topic(), Wake::Clear.topic()),
+        ("done", "needs", "clear")
     );
 }
 
@@ -291,40 +367,168 @@ fn a_gone_registration_is_dropped_and_a_rate_limit_waits() {
     fixture.poll(&mut wakes, start, false, ok);
     fixture.record(Kind::Waiting);
     assert_eq!(fixture.poll(&mut wakes, start, false, ok).0, []);
-    let (sent, _) = fixture.poll(&mut wakes, start + COALESCE, false, |_| {
+    let due = start + URGENT_COALESCE;
+    let (sent, _) = fixture.poll(&mut wakes, due, false, |_| {
         Err(Failure::Later(Duration::from_secs(120)))
     });
     assert_eq!(sent, [Wake::Needs]);
     // Not again before the push service's wait is over.
-    let waiting = start + COALESCE + Duration::from_secs(119);
+    let waiting = due + Duration::from_secs(119);
     assert_eq!(fixture.poll(&mut wakes, waiting, false, ok).0, []);
-    let (sent, gone) = fixture.poll(
-        &mut wakes,
-        start + COALESCE + Duration::from_secs(120),
-        false,
-        |_| Err(Failure::Gone),
-    );
+    let (sent, gone) = fixture.poll(&mut wakes, due + Duration::from_secs(120), false, |_| {
+        Err(Failure::Gone)
+    });
     assert_eq!(sent, [Wake::Needs]);
     assert_eq!(gone, [fixture.phone.clone()]);
 }
 
+/// Attempts `fixture`'s pending wake every minute for two hours, all of
+/// them failing, and returns when each went, from `start`.
+fn fail_for_two_hours(
+    fixture: &mut Fixture,
+    wakes: &mut Wakes,
+    start: Instant,
+    finished: bool,
+) -> Vec<Duration> {
+    let mut attempts = Vec::new();
+    let mut now = start;
+    while now < start + 2 * HOUR {
+        if !fixture
+            .poll(wakes, now, finished, |_| Err(Failure::Retry))
+            .0
+            .is_empty()
+        {
+            attempts.push(now - start);
+        }
+        now += Duration::from_secs(60);
+    }
+    attempts
+}
+
 #[test]
-fn failures_are_retried_a_bounded_number_of_times() {
+fn a_needs_wake_is_retried_until_it_expires_and_others_a_few_times() {
+    let mut fixture = Fixture::new();
+    let mut wakes = Wakes::default();
+    let start = Instant::now();
+    fixture.poll(&mut wakes, start, true, ok);
+    fixture.record(Kind::Waiting);
+    fixture.poll(&mut wakes, start, true, ok);
+    let attempts = fail_for_two_hours(&mut fixture, &mut wakes, start + URGENT_COALESCE, true);
+    // Backing off to five minutes, over the hour the push service would
+    // have kept it.
+    assert!(attempts.len() > 10, "{attempts:?}");
+    assert!(attempts.iter().all(|at| *at < HOUR), "{attempts:?}");
+    assert!(
+        attempts
+            .windows(2)
+            .all(|pair| pair[1] - pair[0] <= MAX_BACKOFF + Duration::from_secs(60))
+    );
+
+    let later = start + 3 * HOUR;
+    fixture.record(Kind::Succeeded);
+    fixture.poll(&mut wakes, later, true, ok);
+    let attempts = fail_for_two_hours(&mut fixture, &mut wakes, later + QUIET_COALESCE, true);
+    assert_eq!(attempts.len(), QUIET_ATTEMPTS as usize);
+}
+
+#[test]
+fn past_an_hourly_budget_needs_wakes_go_at_normal_urgency() {
     let mut fixture = Fixture::new();
     let mut wakes = Wakes::default();
     let mut now = Instant::now();
     fixture.poll(&mut wakes, now, false, ok);
-    fixture.record(Kind::Waiting);
-    now += COALESCE;
-    let mut attempts = 0;
-    for _ in 0..10 {
-        attempts += fixture
-            .poll(&mut wakes, now, false, |_| Err(Failure::Retry))
-            .0
-            .len();
-        now += Duration::from_secs(60);
+    for _ in 0..HIGH_PER_HOUR + 2 {
+        fixture.record(Kind::Waiting);
+        fixture.poll(&mut wakes, now, false, ok);
+        now += MIN_INTERVAL;
+        assert_eq!(fixture.poll(&mut wakes, now, false, ok).0, [Wake::Needs]);
     }
-    assert_eq!(attempts, MAX_ATTEMPTS as usize);
+    let high = fixture
+        .urgencies
+        .iter()
+        .filter(|urgency| **urgency == Urgency::High)
+        .count();
+    assert_eq!(high, HIGH_PER_HOUR);
+    assert_eq!(fixture.urgencies.last(), Some(&Urgency::Normal));
+
+    // An hour on, the budget is back.
+    now += HOUR;
+    fixture.record(Kind::Waiting);
+    fixture.poll(&mut wakes, now, false, ok);
+    fixture.poll(&mut wakes, now + URGENT_COALESCE, false, ok);
+    assert_eq!(fixture.urgencies.last(), Some(&Urgency::High));
+}
+
+#[test]
+fn a_refused_key_drops_the_wake_without_dropping_the_registration() {
+    let mut fixture = Fixture::new();
+    let mut wakes = Wakes::default();
+    let start = Instant::now();
+    fixture.poll(&mut wakes, start, false, ok);
+    fixture.record(Kind::Waiting);
+    fixture.poll(&mut wakes, start, false, ok);
+    let due = start + URGENT_COALESCE;
+    let (sent, gone) = fixture.poll(&mut wakes, due, false, |_| Err(Failure::Unauthorized));
+    assert_eq!((sent, gone), (vec![Wake::Needs], Vec::new()));
+    assert_eq!(fixture.poll(&mut wakes, due + HOUR, false, ok).0, []);
+}
+
+#[test]
+fn the_worker_keeps_reading_after_the_journal_fails_to_open() {
+    use crate::mobile::{pairing::PublicKey, push::enrol};
+
+    let root = tempfile::tempdir().unwrap();
+    let keys = AuthorizedKeys::in_home(root.path());
+    let phone = PublicKey::ed25519(&[7; 32]);
+    keys.add_phone(&phone, "Phone", "/fixture/cagents daemon bridge --mobile")
+        .unwrap();
+    let paths = Paths {
+        settings: root.path().join("config/mobile-notify.json"),
+        enrolments: root.path().join("config/mobile-push.json"),
+        vapid: root.path().join("config/mobile-push-vapid.key"),
+        journal: root.path().join("agent-attention.sqlite3"),
+    };
+    enrol(
+        &keys,
+        &paths.enrolments,
+        &phone,
+        Url::parse("https://fcm.googleapis.com/fcm/send/phone").unwrap(),
+        P256DH,
+        AUTH,
+        0,
+    )
+    .unwrap();
+    let journal_path = paths.journal.clone();
+    let (stop, stopping) = bounded(1);
+    let (sent, woken) = crossbeam_channel::unbounded();
+    let worker = thread::spawn(move || {
+        run(
+            &paths,
+            &keys,
+            stopping,
+            Duration::from_millis(20),
+            |_, wake, _| {
+                let _ = sent.send(wake);
+                Ok(())
+            },
+        );
+    });
+    // The journal doesn't exist yet, so the first reads fail.
+    thread::sleep(Duration::from_millis(200));
+    let mut journal = Journal::open(&journal_path).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let woke = loop {
+        record(&mut journal, Kind::Waiting);
+        if let Ok(wake) = woken.recv_timeout(Duration::from_millis(500)) {
+            break Some(wake);
+        }
+        if Instant::now() > deadline {
+            break None;
+        }
+    };
+    stop.send(()).unwrap();
+    worker.join().unwrap();
+    assert_eq!(woke, Some(Wake::Needs));
 }
 
 /// A one-request HTTP peer that records the request's headers and body.
@@ -379,7 +583,15 @@ fn a_wake_is_its_class_and_a_random_marker_encrypted_with_its_urgency_and_topic(
     let key = VapidKey::load_or_create(&root.path().join("vapid.key")).unwrap();
     let (url, peer) = endpoint("201 Created", "");
     let phone = enrolment(url.as_str());
-    post(&local_agent(), &key, &phone, Wake::Needs, 1_000).unwrap();
+    post(
+        &local_agent(),
+        &key,
+        &phone,
+        Wake::Needs,
+        Urgency::High,
+        1_000,
+    )
+    .unwrap();
     let (lines, body) = peer.join().unwrap();
     let header = |name: &str| {
         lines
@@ -424,6 +636,13 @@ fn the_push_services_answers_are_read_as_failures() {
             Failure::Later(Duration::from_secs(30)),
         ),
         ("503 Service Unavailable", "", Failure::Retry),
+        (
+            "503 Service Unavailable",
+            "Retry-After: 90\r\n",
+            Failure::Later(Duration::from_secs(90)),
+        ),
+        ("401 Unauthorized", "", Failure::Unauthorized),
+        ("403 Forbidden", "", Failure::Unauthorized),
         ("400 Bad Request", "", Failure::Refused),
     ] {
         let (url, peer) = endpoint(status, headers);
@@ -432,6 +651,7 @@ fn the_push_services_answers_are_read_as_failures() {
             &key,
             &enrolment(url.as_str()),
             Wake::Clear,
+            Urgency::Normal,
             1_000,
         );
         peer.join().unwrap();

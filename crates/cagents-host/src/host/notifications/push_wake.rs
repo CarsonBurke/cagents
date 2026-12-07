@@ -3,16 +3,16 @@
 //!
 //! A wake says nothing but "look" and why: its encrypted body is its class
 //! and a random marker. Its urgency and topic are all the push service
-//! learns from it. A wake for something
-//! the person must act on, an agent waiting on them or failing, goes `high`,
-//! which Android delivers at once even in Doze; the app always posts a
-//! notification for it. Anything that can wait for the phone to be awake
-//! anyway, a finished agent or a notice read elsewhere, goes `normal`. The
-//! phone is never polled, and the computer sends nothing while attention is
-//! unchanged.
+//! learns from it. A wake for something the person must act on, an agent
+//! waiting on them or failing, goes `high`, which Android delivers at once
+//! even in Doze, and is sent only while that notice is unread, so the app
+//! has something to show for it. Anything that can wait for the phone to be
+//! awake anyway, a finished agent or a notice read elsewhere, goes `normal`
+//! and gathers changes for longer. The computer sends nothing while
+//! attention is unchanged.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     io,
     path::PathBuf,
     sync::{
@@ -38,13 +38,26 @@ use crate::{
 };
 
 const BASE64: base64::engine::GeneralPurpose = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+/// How often the journal is read while a phone is registered.
 const POLL: Duration = Duration::from_secs(1);
+/// The longest wait between attempts to read a journal that keeps failing.
+const MAX_POLL_BACKOFF: Duration = Duration::from_secs(60);
 const WATCH_RETRY: Duration = Duration::from_secs(60);
-/// How long a wake waits for the rest of a burst of attention.
-const COALESCE: Duration = Duration::from_secs(2);
-/// The least time between two wakes of one phone.
-const MIN_INTERVAL: Duration = Duration::from_secs(5);
-const MAX_ATTEMPTS: u32 = 3;
+/// How long a `high` wake waits for the rest of a burst of attention.
+const URGENT_COALESCE: Duration = Duration::from_secs(2);
+/// How long a `normal` wake gathers changes; the phone has no hurry for it.
+const QUIET_COALESCE: Duration = Duration::from_secs(30);
+/// The least time between two wakes of one phone. The app fetches at most
+/// this often anyway.
+const MIN_INTERVAL: Duration = Duration::from_secs(10);
+/// `high` wakes a phone gets in an hour; later ones in that hour go
+/// `normal`, so a noisy agent can't keep the phone out of Doze.
+const HIGH_PER_HOUR: usize = 20;
+const HOUR: Duration = Duration::from_secs(60 * 60);
+/// Attempts at a `normal` wake before it is dropped. A `high` one is tried
+/// until its time to live is over.
+const QUIET_ATTEMPTS: u32 = 3;
+const MAX_BACKOFF: Duration = Duration::from_secs(5 * 60);
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(15 * 60);
 /// The `sub` claim of every push: a contact the push service may use, which
 /// must not identify the person.
@@ -68,13 +81,6 @@ pub(super) enum Wake {
 }
 
 impl Wake {
-    fn urgency(self) -> &'static str {
-        match self {
-            Self::Needs => "high",
-            Self::Done | Self::Clear => "normal",
-        }
-    }
-
     /// The class the phone reads from the wake's body, so that it can still
     /// alert for a `Needs` wake when it can't reach the computer.
     fn kind(self) -> &'static str {
@@ -93,11 +99,34 @@ impl Wake {
         }
     }
 
-    /// How long the push service keeps an undelivered wake.
+    /// How long the push service keeps an undelivered wake, and how long a
+    /// `Needs` wake is retried.
     fn ttl(self) -> Duration {
         match self {
-            Self::Needs => Duration::from_secs(60 * 60),
-            Self::Done | Self::Clear => Duration::from_secs(6 * 60 * 60),
+            Self::Needs => HOUR,
+            Self::Done | Self::Clear => 6 * HOUR,
+        }
+    }
+
+    fn coalesce(self) -> Duration {
+        match self {
+            Self::Needs => URGENT_COALESCE,
+            Self::Done | Self::Clear => QUIET_COALESCE,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Urgency {
+    High,
+    Normal,
+}
+
+impl Urgency {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::High => "high",
+            Self::Normal => "normal",
         }
     }
 }
@@ -110,6 +139,9 @@ pub(super) enum Failure {
     Later(Duration),
     /// The push service or network failed; another attempt may succeed.
     Retry,
+    /// The push service doesn't accept this computer's key (401 or 403),
+    /// such as after the key was made again; the phone must register again.
+    Unauthorized,
     /// The push service refused this wake for good.
     Refused,
 }
@@ -134,14 +166,14 @@ impl Worker {
             .spawn(move || {
                 let http = mobile_relay::Http::new();
                 let mut counts = Counts::default();
-                run(&paths, &keys, stopping, |enrolment, wake| {
+                run(&paths, &keys, stopping, POLL, |enrolment, wake, urgency| {
                     let key = VapidKey::load_or_create(&paths.vapid).map_err(|_| {
                         tracing::warn!("Could not read this computer's push key");
                         Failure::Retry
                     })?;
-                    let result = post(http.agent(), &key, enrolment, wake, now_seconds());
+                    let result = post(http.agent(), &key, enrolment, wake, urgency, now_seconds());
                     if result.is_ok() {
-                        counts.sent(wake);
+                        counts.sent(urgency);
                     }
                     result
                 });
@@ -181,14 +213,14 @@ impl Default for Counts {
 }
 
 impl Counts {
-    fn sent(&mut self, wake: Wake) {
-        match wake {
-            Wake::Needs => self.high += 1,
-            Wake::Done | Wake::Clear => self.normal += 1,
+    fn sent(&mut self, urgency: Urgency) {
+        match urgency {
+            Urgency::High => self.high += 1,
+            Urgency::Normal => self.normal += 1,
         }
         let hours = self.since.elapsed().as_secs_f64() / 3600.0;
         tracing::info!(
-            urgency = wake.urgency(),
+            urgency = urgency.as_str(),
             high = self.high,
             normal = self.normal,
             per_hour = format!("{:.1}", (self.high + self.normal) as f64 / hours.max(1.0)),
@@ -207,10 +239,14 @@ fn run(
     paths: &Paths,
     keys: &AuthorizedKeys,
     stopping: Receiver<()>,
-    mut send: impl FnMut(&Enrolment, Wake) -> Result<(), Failure>,
+    poll: Duration,
+    mut send: impl FnMut(&Enrolment, Wake, Urgency) -> Result<(), Failure>,
 ) {
     let mut wakes = Wakes::default();
     let mut journal = None;
+    // Journal reads that failed in a row, which lengthen the wait before
+    // the next.
+    let mut failures = 0u32;
     let (wake, changed) = bounded(1);
     let watch_failed = Arc::new(AtomicBool::new(false));
     let watch = || {
@@ -225,14 +261,24 @@ fn run(
             (watching, watch_retry) = watch();
         }
         let enrolments = Enrolments::load(&paths.enrolments).unwrap_or_default();
-        if enrolments.phones.is_empty() {
+        let enrolled = !enrolments.phones.is_empty();
+        if !enrolled {
             // Nothing to wake: forget the journal, so registering starts
             // from the attention of that moment.
             journal = None;
             wakes = Wakes::default();
+            failures = 0;
         } else {
             if journal.is_none() {
-                journal = Journal::open_reader(&paths.journal).ok();
+                match Journal::open_reader(&paths.journal) {
+                    Ok(reader) => journal = Some(reader),
+                    Err(error) => {
+                        if failures == 0 {
+                            tracing::warn!(%error, "Could not read attention to wake phones");
+                        }
+                        failures += 1;
+                    }
+                }
             }
             let finished = Settings::load(&paths.settings).is_ok_and(|settings| settings.finished);
             if let Some(reader) = &mut journal {
@@ -241,30 +287,41 @@ fn run(
                     reader,
                     &enrolments.phones,
                     finished,
-                    |phone, wake| match still_paired(keys, phone) {
-                        Ok(true) => send(phone, wake),
+                    |phone, wake, urgency| match still_paired(keys, phone) {
+                        Ok(true) => send(phone, wake, urgency),
                         Ok(false) => Err(Failure::Gone),
                         Err(_) => Err(Failure::Retry),
                     },
                 );
                 match outcome {
-                    Ok(gone) if !gone.is_empty() => {
-                        let _ = Enrolments::update(&paths.enrolments, |enrolments| {
-                            enrolments.phones.retain(|phone| {
-                                !gone.iter().any(|gone| {
-                                    gone.phone == phone.phone && gone.endpoint == phone.endpoint
+                    Ok(gone) => {
+                        failures = 0;
+                        if !gone.is_empty() {
+                            let _ = Enrolments::update(&paths.enrolments, |enrolments| {
+                                enrolments.phones.retain(|phone| {
+                                    !gone.iter().any(|gone| {
+                                        gone.phone == phone.phone && gone.endpoint == phone.endpoint
+                                    })
                                 })
-                            })
-                        });
+                            });
+                        }
                     }
-                    Ok(_) => {}
-                    // Reopen on the next pass; nothing was sent on a failed read.
-                    Err(_) => journal = None,
+                    Err(error) => {
+                        if failures == 0 {
+                            tracing::warn!(%error, "Could not read attention to wake phones");
+                        }
+                        failures += 1;
+                        // Reopen on the next pass.
+                        journal = None;
+                    }
                 }
             }
         }
-        let tick = if journal.is_some() {
-            after(POLL)
+        let tick = if enrolled {
+            after(
+                poll.saturating_mul(1 << failures.min(16))
+                    .min(MAX_POLL_BACKOFF.max(poll)),
+            )
         } else if watching.is_some() {
             never()
         } else {
@@ -301,14 +358,38 @@ struct Lane {
     endpoint: Option<Url>,
     pending: Option<Pending>,
     ready_at: Option<Instant>,
+    /// When this phone's `high` wakes of the last hour went.
+    high: VecDeque<Instant>,
+    /// Whether the push service's refusal of this computer's key was logged.
+    unauthorized: bool,
 }
 
 struct Pending {
-    wake: Wake,
+    since: Instant,
     due: Instant,
     attempts: u32,
-    /// The notices this wake is for; a `Clear` wake is for none.
-    notices: BTreeSet<i64>,
+    /// The notices this wake is for, with the wake each calls for.
+    notices: BTreeMap<i64, Wake>,
+    /// Whether a notice the phone was woken for has been read since.
+    clear: bool,
+}
+
+impl Pending {
+    fn wake(&self) -> Option<Wake> {
+        self.notices
+            .values()
+            .copied()
+            .max()
+            .or(self.clear.then_some(Wake::Clear))
+    }
+
+    /// Whether to stop trying `wake` after an attempt that failed.
+    fn exhausted(&self, wake: Wake, now: Instant) -> bool {
+        match wake {
+            Wake::Needs => now >= self.since + wake.ttl(),
+            Wake::Done | Wake::Clear => self.attempts >= QUIET_ATTEMPTS,
+        }
+    }
 }
 
 impl Wakes {
@@ -320,7 +401,7 @@ impl Wakes {
         journal: &mut Journal,
         phones: &[Enrolment],
         finished: bool,
-        mut send: impl FnMut(&Enrolment, Wake) -> Result<(), Failure>,
+        mut send: impl FnMut(&Enrolment, Wake, Urgency) -> Result<(), Failure>,
     ) -> Result<Vec<Enrolment>, diesel::result::Error> {
         let latest = journal.latest_ordinal()?;
         let Some(through) = self.through else {
@@ -332,28 +413,34 @@ impl Wakes {
                 .filter(|(_, event)| classify(event, finished).is_some())
                 .map(|(ordinal, _)| ordinal)
                 .collect();
+            while self.woken.len() > MAX_WOKEN {
+                self.woken.pop_first();
+            }
             self.through = Some(latest);
             return Ok(Vec::new());
         };
-        let mut wake = None;
-        let mut notices = BTreeSet::new();
+        let mut news = BTreeMap::new();
         if latest > through {
             for (ordinal, event) in journal.unread_notices_since(through, latest)? {
-                let Some(class) = classify(&event, finished) else {
-                    continue;
-                };
-                notices.insert(ordinal);
-                wake = wake.max(Some(class));
+                if let Some(wake) = classify(&event, finished) {
+                    news.insert(ordinal, wake);
+                }
             }
             self.through = Some(latest);
         }
+        let mut cleared = false;
         if !self.woken.is_empty() {
             let unread = journal.unread_among(&self.woken)?;
             if unread.len() < self.woken.len() {
                 self.woken = unread;
-                wake = wake.max(Some(Wake::Clear));
+                cleared = true;
             }
         }
+        let incoming = news
+            .values()
+            .copied()
+            .max()
+            .or(cleared.then_some(Wake::Clear));
 
         self.phones
             .retain(|phone, _| phones.iter().any(|enrolment| enrolment.phone == *phone));
@@ -367,15 +454,18 @@ impl Wakes {
                     ..Lane::default()
                 };
             }
-            if let Some(wake) = wake {
-                let pending = lane.pending.get_or_insert(Pending {
-                    wake,
-                    due: now + COALESCE,
+            if let Some(incoming) = incoming {
+                let due = now + incoming.coalesce();
+                let pending = lane.pending.get_or_insert_with(|| Pending {
+                    since: now,
+                    due,
                     attempts: 0,
-                    notices: BTreeSet::new(),
+                    notices: BTreeMap::new(),
+                    clear: false,
                 });
-                pending.wake = pending.wake.max(wake);
-                pending.notices.extend(&notices);
+                pending.due = pending.due.min(due);
+                pending.notices.extend(&news);
+                pending.clear |= cleared;
             }
             let Some(pending) = &mut lane.pending else {
                 continue;
@@ -383,37 +473,73 @@ impl Wakes {
             if now < pending.due || lane.ready_at.is_some_and(|ready| now < ready) {
                 continue;
             }
+            // A notice read while its wake waited needs no alert any more.
+            if !pending.notices.is_empty() {
+                let unread = journal.unread_among(&pending.notices.keys().copied().collect())?;
+                pending
+                    .notices
+                    .retain(|ordinal, _| unread.contains(ordinal));
+            }
+            let Some(wake) = pending.wake() else {
+                lane.pending = None;
+                continue;
+            };
+            while lane
+                .high
+                .front()
+                .is_some_and(|sent| now.saturating_duration_since(*sent) >= HOUR)
+            {
+                lane.high.pop_front();
+            }
+            let urgency = if wake == Wake::Needs && lane.high.len() < HIGH_PER_HOUR {
+                Urgency::High
+            } else {
+                Urgency::Normal
+            };
             pending.attempts += 1;
-            match send(enrolment, pending.wake) {
+            let wait = match send(enrolment, wake, urgency) {
                 Ok(()) => {
-                    self.woken.extend(&pending.notices);
+                    self.woken.extend(pending.notices.keys());
                     while self.woken.len() > MAX_WOKEN {
                         self.woken.pop_first();
                     }
+                    if urgency == Urgency::High {
+                        lane.high.push_back(now);
+                    }
                     lane.pending = None;
                     lane.ready_at = Some(now + MIN_INTERVAL);
+                    continue;
                 }
                 Err(Failure::Gone) => {
                     gone.push(enrolment.clone());
                     self.phones.remove(&enrolment.phone);
+                    continue;
                 }
-                Err(Failure::Refused) => {
+                Err(failure @ (Failure::Refused | Failure::Unauthorized)) => {
+                    if failure == Failure::Unauthorized && !lane.unauthorized {
+                        lane.unauthorized = true;
+                        tracing::warn!(
+                            "A push service refused this computer's key; the phone must register again"
+                        );
+                    }
+                    tracing::warn!(kind = wake.kind(), "A push service refused a wake");
                     lane.pending = None;
                     lane.ready_at = Some(now + MIN_INTERVAL);
+                    continue;
                 }
-                Err(Failure::Later(wait)) => {
-                    lane.ready_at = Some(now + wait.clamp(MIN_INTERVAL, MAX_RETRY_AFTER));
-                    if pending.attempts >= MAX_ATTEMPTS {
-                        lane.pending = None;
-                    }
-                }
-                Err(Failure::Retry) => {
-                    lane.ready_at =
-                        Some(now + MIN_INTERVAL.max(Duration::from_secs(1 << pending.attempts)));
-                    if pending.attempts >= MAX_ATTEMPTS {
-                        lane.pending = None;
-                    }
-                }
+                Err(Failure::Later(wait)) => wait.clamp(MIN_INTERVAL, MAX_RETRY_AFTER),
+                Err(Failure::Retry) => MIN_INTERVAL
+                    .saturating_mul(1 << (pending.attempts - 1).min(16))
+                    .min(MAX_BACKOFF),
+            };
+            lane.ready_at = Some(now + wait);
+            if pending.exhausted(wake, now + wait) {
+                tracing::warn!(
+                    kind = wake.kind(),
+                    attempts = pending.attempts,
+                    "Gave up waking a paired phone"
+                );
+                lane.pending = None;
             }
         }
         Ok(gone)
@@ -440,6 +566,7 @@ fn post(
     key: &VapidKey,
     enrolment: &Enrolment,
     wake: Wake,
+    urgency: Urgency,
     now_seconds: u64,
 ) -> Result<(), Failure> {
     let (public, auth) = enrolment.keys().map_err(|_| Failure::Gone)?;
@@ -460,7 +587,7 @@ fn post(
                 .header("Content-Encoding", "aes128gcm")
                 .header("Content-Type", "application/octet-stream")
                 .header("TTL", wake.ttl().as_secs().to_string())
-                .header("Urgency", wake.urgency())
+                .header("Urgency", urgency.as_str())
                 .header("Topic", wake.topic())
                 .header("Authorization", authorization)
                 .send(&body[..])
@@ -470,17 +597,19 @@ fn post(
     if status.is_success() {
         return Ok(());
     }
+    let retry_after = || {
+        response
+            .headers()
+            .get("retry-after")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .map(Duration::from_secs)
+    };
     Err(match status.as_u16() {
         404 | 410 => Failure::Gone,
-        429 => Failure::Later(Duration::from_secs(
-            response
-                .headers()
-                .get("retry-after")
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.trim().parse::<u64>().ok())
-                .unwrap_or(60),
-        )),
-        _ if status.is_server_error() => Failure::Retry,
+        401 | 403 => Failure::Unauthorized,
+        429 => Failure::Later(retry_after().unwrap_or(Duration::from_secs(60))),
+        _ if status.is_server_error() => retry_after().map_or(Failure::Retry, Failure::Later),
         _ => Failure::Refused,
     })
 }
