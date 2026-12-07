@@ -349,7 +349,7 @@ fn large_literal_pathspec_mutations_roundtrip_without_argv_limits() {
                 .unwrap()
                 .map(|entry| entry.unwrap().path())
                 .collect();
-            assert_eq!(remaining, [neighbor.clone()]);
+            assert_eq!(remaining.as_slice(), std::slice::from_ref(&neighbor));
             drop(current);
             // Exercise the >ARG_MAX tracked restore path as well as unlinking
             // untracked files: all three Git mutation operations use stdin.
