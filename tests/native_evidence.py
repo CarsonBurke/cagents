@@ -1264,8 +1264,8 @@ class Evidence(unittest.TestCase):
             ("UI trace", ["--ui-trace"], {"CAGENTS_UI_TRACE": "1"}),
             ("launch handshake", ["--launch-handshake"], {"CAGENTS_UI_LAUNCH_HANDSHAKE": "1"}),
             ("projection oracle", ["--projection-oracle"], {"CAGENTS_PROJECTION_ORACLE": "1"}),
-            ("workspace trace", ["--workspace-trace"], {"RUST_LOG": workspace_filter}),
             ("daemon trace", ["--daemon-trace", daemon_filter], {"RUST_LOG": daemon_filter}),
+            ("workspace trace", ["--workspace-trace"], {"RUST_LOG": workspace_filter}),
             ("reset", [], {}),
         )
         # Every launch verifies all these flags, including the previous
@@ -1284,8 +1284,7 @@ class Evidence(unittest.TestCase):
                     self.assertEqual(arguments[arguments.index("--daemon-log") + 1], log)
                 else:
                     self.assertNotIn("--daemon-log", arguments)
-                if "RUST_LOG" in expected:
-                    self.assertNotIn("RUST_LOG=", self.run_tool("cli", "print-env").stdout)
+                self.assertNotIn("RUST_LOG=", self.run_tool("cli", "print-env").stdout)
                 self.run_tool("stop")
 
     def test_scoped_ui_fixture_leaves_daemon_env_and_cli_as_user_and_resets_on_next_start(self) -> None:
