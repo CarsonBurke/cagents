@@ -430,6 +430,8 @@ enum NoticeKey {
     ChatReattach,
     /// A window whose first startup could not verify its recovered workspace.
     StartupRecovery,
+    /// Saved panes that still need attention after the window opens.
+    StartupPaneRecovery,
     ClipboardRead,
     /// A job whose update could not be verified.
     UpdateVerification(String),
@@ -18941,6 +18943,9 @@ impl Cagents {
                     tracing::enabled!(target: "cagents::terminal_pipeline", tracing::Level::DEBUG)
                         .then(Instant::now);
                 let (task, wake_projection) = self.drain_terminal_update(card, generation);
+                if wake_projection != Projection::Full {
+                    self.reconcile_startup_terminal_notice(card);
+                }
                 projection = wake_projection;
                 if let Some(started) = started {
                     let activity_sequence = match self.cards.get(&card) {
@@ -21462,6 +21467,9 @@ impl Cagents {
         self.sync_popup_keyboard_nav();
         self.report_status_notice();
         self.resolve_card_notices();
+        if projection == Projection::Full && !camera_only {
+            self.reconcile_startup_pane_notice();
+        }
         self.retire_pane_follow_notice();
         // A canonical save can arrive before the retry reply. Restore input
         // after either path retires the focused Retry save control.

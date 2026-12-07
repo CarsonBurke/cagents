@@ -53,6 +53,8 @@ pub(super) struct State {
     /// What this window last reported, so a failed update's notice that only
     /// repeats it is not shown twice.
     reported_notice: Option<String>,
+    /// Panes named by this window's standing startup warning.
+    pane_notice: HashSet<CardId>,
     /// The last accepted restore state for the daemon, independent of which
     /// panes still need verification in the launch report.
     restoring: Option<RestoreProgress>,
@@ -161,15 +163,33 @@ pub(super) struct Pending {
 }
 
 enum StartupReport {
-    PaneNotes(String),
+    PaneNotes(PaneNotes),
     Incomplete(String),
+}
+
+struct PaneNotes {
+    message: String,
+    panes: HashSet<CardId>,
 }
 
 impl StartupReport {
     fn message(&self) -> &str {
         match self {
-            Self::PaneNotes(message) | Self::Incomplete(message) => message,
+            Self::PaneNotes(notes) => &notes.message,
+            Self::Incomplete(message) => message,
         }
+    }
+}
+
+impl Scan {
+    fn unresolved_panes(&self) -> HashSet<CardId> {
+        self.panes
+            .iter()
+            .chain(&self.failures)
+            .chain(&self.out_of_step)
+            .chain(&self.fenced)
+            .copied()
+            .collect()
     }
 }
 
@@ -304,7 +324,10 @@ impl Cagents {
                         instance::UI_LAUNCH_RECOVERY_INCOMPLETE_PREFIX
                     ))
                 } else {
-                    StartupReport::PaneNotes(report)
+                    StartupReport::PaneNotes(PaneNotes {
+                        message: report,
+                        panes: scan.unresolved_panes(),
+                    })
                 },
             );
         }
@@ -321,6 +344,10 @@ impl Cagents {
     }
 
     fn startup_scan(&self) -> Scan {
+        self.scan_startup_panes(|_| true)
+    }
+
+    fn scan_startup_panes(&self, includes: impl Fn(CardId) -> bool) -> Scan {
         // A native window opens independently of the observer/SeedView task.
         // Wait for that actual admission boundary before judging saved chats
         // or declaring a formerly shared workspace recovered.
@@ -347,7 +374,7 @@ impl Cagents {
             .durable
             .cards
             .iter()
-            .filter(|card| card.existence.is_open())
+            .filter(|card| card.existence.is_open() && includes(card.id))
         {
             if self.shared_views.quarantined.contains(&card.id) {
                 fenced.push(card.id);
@@ -636,8 +663,7 @@ impl Cagents {
 
     /// Panes that had already stopped waiting when the time ran out, as a
     /// sentence following a report about the ones still waiting.
-    fn startup_settled_alongside(&self) -> String {
-        let scan = self.startup_scan();
+    fn startup_settled_alongside(&self, scan: &Scan) -> String {
         if scan.failures.is_empty() && scan.out_of_step.is_empty() && scan.fenced.is_empty() {
             return String::new();
         }
@@ -997,7 +1023,8 @@ impl Cagents {
 
     fn reconnecting_report(&self, pending: &Pending) -> StartupReport {
         let detail = self.startup_waiting_details(pending);
-        let settled = self.startup_settled_alongside();
+        let scan = self.startup_scan();
+        let settled = self.startup_settled_alongside(&scan);
         if pending.panes.is_empty() {
             return StartupReport::Incomplete(format!(
                 "recovery-incomplete: this window's shared workspace did not finish loading in time. The window and its saved panes remain available.{settled} The update has not been verified.{detail}"
@@ -1005,12 +1032,13 @@ impl Cagents {
         }
         let waiting =
             self.startup_waiting_sentences(&pending.panes, "did not reconnect in time".into());
-        self.pane_timeout_report(format!("{waiting}{settled}{detail}"))
+        self.pane_timeout_report(format!("{waiting}{settled}{detail}"), &scan)
     }
 
     fn stalled_report(&self, pending: &Pending) -> StartupReport {
         let detail = self.startup_waiting_details(pending);
-        let settled = self.startup_settled_alongside();
+        let scan = self.startup_scan();
+        let settled = self.startup_settled_alongside(&scan);
         if pending.panes.is_empty() {
             return StartupReport::Incomplete(format!(
                 "recovery-incomplete: this window's shared workspace made no progress loading for {} seconds. The window and its saved panes remain available.{settled} The update has not been verified.{detail}",
@@ -1024,10 +1052,10 @@ impl Cagents {
                 NO_PROGRESS.as_secs()
             ),
         );
-        self.pane_timeout_report(format!("{waiting}{settled}{detail}"))
+        self.pane_timeout_report(format!("{waiting}{settled}{detail}"), &scan)
     }
 
-    fn pane_timeout_report(&self, notes: String) -> StartupReport {
+    fn pane_timeout_report(&self, notes: String, scan: &Scan) -> StartupReport {
         if let Some(hold) = self.shared_views_startup_hold() {
             if self.shared_views.registry_unavailable {
                 return StartupReport::Incomplete(format!(
@@ -1043,7 +1071,10 @@ impl Cagents {
                 return StartupReport::Incomplete(format!("{} {notes}", views_incomplete(hold)));
             }
         }
-        StartupReport::PaneNotes(notes)
+        StartupReport::PaneNotes(PaneNotes {
+            message: notes,
+            panes: scan.unresolved_panes(),
+        })
     }
 
     fn retire_stale_observation(&mut self, pending: Option<&Pending>) {
@@ -1305,8 +1336,9 @@ impl Cagents {
         };
         let report = match report {
             StartupReport::PaneNotes(notes) => StartupReport::Incomplete(format!(
-                "{}{notes}",
-                instance::UI_LAUNCH_RECOVERY_INCOMPLETE_PREFIX
+                "{}{}",
+                instance::UI_LAUNCH_RECOVERY_INCOMPLETE_PREFIX,
+                notes.message,
             )),
             report => report,
         };
@@ -1379,12 +1411,73 @@ impl Cagents {
     }
 
     fn finish_startup_with_notice(&mut self, outcome: StartupReport) -> Task<Message> {
-        let notice = incomplete_notice(outcome.message());
-        let result = match outcome {
-            StartupReport::PaneNotes(notes) => Ok(Some(notes)),
-            StartupReport::Incomplete(reason) => Err(reason),
+        let (result, notice) = match outcome {
+            StartupReport::PaneNotes(notes) => {
+                let notice = self.startup_pane_notice(&notes);
+                (Ok(Some(notes.message)), notice)
+            }
+            StartupReport::Incomplete(reason) => {
+                let notice = incomplete_notice(&reason);
+                (Err(reason), notice)
+            }
         };
         self.report_startup_notice(result, notice)
+    }
+
+    fn startup_pane_notice(&mut self, notes: &PaneNotes) -> TransientNotice {
+        self.startup_gate.pane_notice.clone_from(&notes.panes);
+        incomplete_notice(&notes.message).with_key(NoticeKey::StartupPaneRecovery)
+    }
+
+    pub(super) fn reconcile_startup_terminal_notice(&mut self, card: CardId) {
+        if self.startup_gate.pane_notice.contains(&card) {
+            self.reconcile_startup_pane_notice();
+        }
+    }
+
+    /// Once a pane qualifies or closes, remove it from the window's warning.
+    /// The party that launched this window keeps its original verification result.
+    pub(super) fn reconcile_startup_pane_notice(&mut self) {
+        if self.startup_gate.pane_notice.is_empty() {
+            return;
+        }
+        let key = NoticeKey::StartupPaneRecovery;
+        if !self.notice_stands(key.clone()) {
+            self.startup_gate.pane_notice.clear();
+            return;
+        }
+        let scan = self.scan_startup_panes(|id| self.startup_gate.pane_notice.contains(&id));
+        if scan.admission {
+            return;
+        }
+        let remaining = scan.unresolved_panes();
+        if remaining == self.startup_gate.pane_notice {
+            return;
+        }
+        self.startup_gate.pane_notice = remaining;
+        if self.startup_gate.pane_notice.is_empty() {
+            self.resolve_notice(key);
+            return;
+        }
+        let unsettled = self.startup_incomplete(
+            &scan.failures,
+            &scan.out_of_step,
+            &scan.fenced,
+            scan.reasons.first(),
+        );
+        let message = if scan.panes.is_empty() {
+            unsettled
+        } else {
+            let waiting =
+                self.startup_waiting_sentences(&scan.panes, "still need to reconnect".into());
+            if scan.failures.is_empty() && scan.out_of_step.is_empty() && scan.fenced.is_empty() {
+                waiting
+            } else {
+                format!("{waiting} {unsettled}")
+            }
+        };
+        self.resolve_notice(key.clone());
+        self.report_notice(incomplete_notice(&message).with_key(key));
     }
 
     /// `result` answers the launcher; `notice` is what this window shows.
@@ -1454,25 +1547,28 @@ impl Cagents {
         {
             self.startup_gate.rechecked_job = Some(job);
             if let Ok(Some(notes)) = &result {
-                self.status = Some(incomplete_notice(notes));
+                self.status = Some(self.startup_pane_notice(notes));
             }
         }
         request.answer_recheck(
             result
                 .as_ref()
-                .map(|notes| notes.as_deref())
+                .map(|notes| notes.as_ref().map(|notes| notes.message.as_str()))
                 .map_err(String::as_str),
         );
     }
 
     #[cfg(target_os = "linux")]
-    fn current_startup_verdict(&self) -> Result<Option<String>, String> {
+    fn current_startup_verdict(&self) -> Result<Option<PaneNotes>, String> {
         if self.update_prepared || self.exit.is_some() || !self.startup_gate.reported {
             return Err("the window is still changing its update state".into());
         }
         match self.inspect_startup_panes() {
             Ok(None) => Ok(None),
-            Err(StartupReport::PaneNotes(notes)) => Ok(Some(bounded_report(notes))),
+            Err(StartupReport::PaneNotes(mut notes)) => {
+                notes.message = bounded_report(notes.message);
+                Ok(Some(notes))
+            }
             Err(StartupReport::Incomplete(reason)) => Err(bounded_report(reason)),
             Ok(Some(pending)) => Err(bounded_report(
                 self.reconnecting_report(&pending).message().to_owned(),
