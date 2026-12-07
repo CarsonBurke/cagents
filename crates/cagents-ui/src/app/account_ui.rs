@@ -1195,26 +1195,14 @@ impl AccountState {
         if self.probe.profile_pending() {
             return None;
         }
-        let subscription = self
-            .usage()
-            .snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.plan.as_deref())
-            .or_else(|| self.usage().identity.as_ref()?.plan.as_deref())
-            .map(account::plan_label);
-        if self.account.provider != Provider::Claude {
-            return subscription;
-        }
-        account::claude::plan_name(
-            subscription.as_deref(),
-            self.usage()
-                .snapshot
-                .as_ref()
-                .and_then(|snapshot| snapshot.plan_display_name.as_deref()),
-            self.usage()
-                .snapshot
-                .as_ref()
-                .and_then(|snapshot| snapshot.rate_limit_tier.as_deref()),
+        let snapshot = self.usage().snapshot.as_ref();
+        account::plan_display(
+            self.account.provider,
+            snapshot
+                .and_then(|snapshot| snapshot.plan.as_deref())
+                .or_else(|| self.usage().identity.as_ref()?.plan.as_deref()),
+            snapshot.and_then(|snapshot| snapshot.plan_display_name.as_deref()),
+            snapshot.and_then(|snapshot| snapshot.rate_limit_tier.as_deref()),
         )
     }
 
