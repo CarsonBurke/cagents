@@ -5612,6 +5612,21 @@ impl Cagents {
 
     /// `listed` holds every pane the registry's raw views list, which
     /// projecting a view leaves as it is.
+    fn retained_editor_guidance(&self, card: CardId) -> Option<&'static str> {
+        let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
+            return None;
+        };
+        if runtime.is_saving() {
+            Some("Wait for the editor's save to finish.")
+        } else if runtime.has_editor_recovery() {
+            Some("Resolve the file recovery in the editor.")
+        } else if runtime.has_durability_warning() {
+            Some("Resolve the save warning in the editor.")
+        } else {
+            None
+        }
+    }
+
     fn project_shared_view_with_cards(
         &mut self,
         view: &View,
@@ -5697,9 +5712,7 @@ impl Cagents {
             let (pending, saved_copy) = self.preserve_pending_shared_upgrade(id);
             tasks.push(pending);
             retained_upgrades.extend(saved_copy);
-            if matches!(self.cards.get(&id), Some(CardRuntime::Repository(runtime)) if runtime.is_dirty() || runtime.is_saving())
-                || self.shared_chat_has_local_work(id)
-            {
+            if self.editor_holds_unsaved_work(id) || self.shared_chat_has_local_work(id) {
                 // Each later read finds the same local pane absent again;
                 // only the read that first kept it here reports a close.
                 let newly_local = !self.shared_views.retained.contains(&id);
@@ -5718,10 +5731,19 @@ impl Cagents {
                 // Only a canonical removal retires a pane. One merely absent
                 // was never shared, so nothing else closed it.
                 if newly_local {
+                    let guidance = self.retained_editor_guidance(id);
                     self.status = Some(TransientNotice::warning(if view.retired.contains(&id) {
-                        "A pane was closed in another client. Its unsaved edits are retained here; save or discard them before closing it.".to_string()
+                        match guidance {
+                            Some(guidance) => format!(
+                                "A pane was closed in another client. The editor stays open here. {guidance}"
+                            ),
+                            None => "A pane was closed in another client. Its unsaved edits are retained here; save or discard them before closing it.".to_owned(),
+                        }
                     } else {
-                        self.kept_here_notice(id, "Its unsaved edits stay here.")
+                        self.kept_here_notice(
+                            id,
+                            guidance.unwrap_or("Its unsaved edits stay here."),
+                        )
                     }));
                 }
                 continue;
@@ -5978,12 +6000,13 @@ impl Cagents {
                             || (session.is_unstarted()
                                 && matches!(self.card_state(pane.id).and_then(|card| self.shared_first_send_source(card)),
                                     Some(CardKind::Chat(source)) if source.id == session.id)));
-                    if *saved != pane.kind
-                        && matches!(self.cards.get(&pane.id), Some(CardRuntime::Repository(runtime)) if runtime.is_dirty() || runtime.is_saving())
-                    {
-                        self.status = Some(TransientNotice::warning(
-                            "Another client changed this pane. Save or discard its unsaved edits before adopting that change.",
-                        ));
+                    if *saved != pane.kind && self.editor_holds_unsaved_work(pane.id) {
+                        let guidance = self.retained_editor_guidance(pane.id).unwrap_or(
+                            "Save or discard its unsaved edits before adopting that change.",
+                        );
+                        self.status = Some(TransientNotice::warning(format!(
+                            "Another client changed this pane. {guidance}"
+                        )));
                         continue;
                     }
                     // Start a new conversation keeps the pane's allocation, so
