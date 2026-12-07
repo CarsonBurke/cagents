@@ -19139,6 +19139,23 @@ impl Cagents {
                         if let Some(CardRuntime::Chat(runtime)) = self.cards.get(&target.card) {
                             session = runtime.session.clone();
                         }
+                        if attempt.intent == chat::Intent::Start
+                            && self.is_saved_history_reader(target.card, &attempt.session)
+                            && session.id == attempt.session.id
+                            && session.launch.session_id == attempt.session.launch.session_id
+                            && session.native_continuity.retains_provider()
+                            && session
+                                .proof
+                                .as_ref()
+                                .is_some_and(HostSessionProof::is_complete)
+                            && snapshot.read_only_reason.is_none()
+                        {
+                            // Only a confirmed provider replacement turns the
+                            // saved reader back into an ordinary conversation.
+                            Arc::make_mut(&mut self.durable)
+                                .history_chat_readers
+                                .remove(&target.card);
+                        }
                         self.chat_ui.explicit_starts.remove(&target.card);
                         self.resolve_notice(NoticeKey::ChatAttach(target.card));
                         if account_source.is_some()
@@ -20264,8 +20281,11 @@ impl Cagents {
                 {
                     return Task::none();
                 }
+                let saved_reader = self.is_saved_history_reader(target.card, &session);
                 let retry = self.chat_retry_intent(target.card, &session);
-                if matches!(retry, chat::Intent::RetryStart | chat::Intent::OpenHistory) {
+                if !saved_reader
+                    && matches!(retry, chat::Intent::RetryStart | chat::Intent::OpenHistory)
+                {
                     return self.start_chat(target.card, session, retry, None, false);
                 }
                 let Some(runtime) = self.chat_runtime_mut(target) else {
@@ -20299,7 +20319,23 @@ impl Cagents {
                 // admission fences run before any provider starts. Keep the
                 // issued allocation/proof and the Runtime's unsent content;
                 // this action neither sends the draft nor creates a new chat.
-                let session = runtime.session.clone();
+                if saved_reader {
+                    // This local pane can leave history only through an
+                    // explicit Resume on its connected, settled reader.
+                    if self.chat_awaiting_admission(target.card) || self.holds_reopen(target.card) {
+                        return Task::none();
+                    }
+                    return self.start_chat_with_upgrade(
+                        target.card,
+                        session,
+                        chat::Intent::Start,
+                        None,
+                        false,
+                        None,
+                        None,
+                        None,
+                    );
+                }
                 return self.start_chat(target.card, session, chat::Intent::Start, None, false);
             }
             Action::StartFresh(card) => return self.begin_fresh_conversation(card),

@@ -878,8 +878,14 @@ pub(in crate::host) fn open_saved_history(
     }
     let attachment = {
         let mut state = host.lock().unwrap_or_else(|poison| poison.into_inner());
-        if let Some(proof) = &session.proof {
-            validate_proof(Some(proof), state.proof())?;
+        // The named request already authenticated this daemon. An exact
+        // saved transcript can outlive its former daemon; reissue its proof
+        // only for this read-only attachment, under the fences below.
+        if let Some(proof) = &session.proof
+            && let Err(mismatch) = validate_proof(Some(proof), state.proof())
+            && !session.is_saved_claude_history()
+        {
+            return Err(mismatch);
         }
         session.proof = Some(state.proof().clone());
         if state.shutting_down
@@ -2959,6 +2965,83 @@ printf '{"type":"control_response","response":{"subtype":"success","request_id":
         drop(first);
         retry_server.join().unwrap();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn explicit_history_reattaches_the_exact_saved_reader_after_daemon_restart() {
+        use std::os::unix::net::UnixStream;
+
+        let previous = host();
+        let (fixture, source, _) = history_reader(&previous, false);
+        let registry = previous.lock().unwrap().execution_registry.clone();
+        let connect = |host: &SharedHost, client_id, session: Session| {
+            let (client, server) = UnixStream::pair().unwrap();
+            let host = host.clone();
+            let server = thread::spawn(move || {
+                super::super::super::client::serve_fixture_user(server, client_id, host);
+            });
+            let result = chat::client::ClientHandle::fixture_connect(
+                client,
+                session,
+                chat::Intent::OpenHistory,
+                None,
+            );
+            (result, server)
+        };
+        let (first, server) = connect(&previous, 71, source.clone());
+        let first = first.unwrap();
+        wait_for_client_history(&first, true);
+        let saved = first.session();
+        assert_eq!(saved, source);
+        drop(first);
+        server.join().unwrap();
+        drop(previous);
+
+        std::fs::create_dir(&saved.launch.recipe.working_directory).unwrap();
+        let proof = HostSessionProof {
+            host_session_id: HostSessionId::new("restarted-capacity-test"),
+            boot_id: BootId::new("new-boot"),
+            host_incarnation: HostIncarnation::new("new-incarnation"),
+        };
+        let mut state = HostState::new(proof.clone());
+        state.execution_registry = registry;
+        let current = Arc::new(HostLock::new(state));
+        let (restored, restored_server) = connect(&current, 72, saved.clone());
+        let restored = restored.unwrap();
+        wait_for_client_history(&restored, true);
+        let mut expected = saved.clone();
+        expected.proof = Some(proof);
+        assert_eq!(restored.session(), expected);
+        let execution = current.lock().unwrap().chats[&saved.id].execution_instance;
+
+        let mut other_account = saved.clone();
+        other_account.launch.recipe.environment.insert(
+            "CLAUDE_CONFIG_DIR".into(),
+            fixture
+                .path()
+                .join("another-account")
+                .to_str()
+                .unwrap()
+                .into(),
+        );
+        let (wrong, wrong_server) = connect(&current, 73, other_account);
+        assert!(
+            wrong.is_err(),
+            "the old proof must not bypass exact matching"
+        );
+        wrong_server.join().unwrap();
+
+        let (retry, retry_server) = connect(&current, 74, saved.clone());
+        let retry = retry.unwrap();
+        assert_eq!(retry.session(), expected);
+        let state = current.lock().unwrap();
+        assert_eq!(state.chats[&saved.id].execution_instance, execution);
+        assert!(!state.chats[&saved.id].handle.owns_work());
+        drop(state);
+        drop(retry);
+        drop(restored);
+        retry_server.join().unwrap();
+        restored_server.join().unwrap();
     }
 
     #[test]
