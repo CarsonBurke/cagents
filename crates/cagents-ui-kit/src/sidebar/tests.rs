@@ -4492,7 +4492,7 @@ fn project_hover_commands_preserve_disclosure_position_and_reserve_only_visible_
                 Id::new("test.worktree"),
             ),
         ],
-        project_icon_action(
+        icon_action(
             Icon::ChevronDown,
             "Collapse",
             None,
