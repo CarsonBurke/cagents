@@ -9250,6 +9250,7 @@ fn local_return_launch(
         let mut fresh = session.clone();
         fresh.reset_owned_codex_listener();
         let mut recipe = fresh.launch.recipe;
+        recipe.environment.remove(REMEMBERED_DRAFT_PERMISSION);
         if session.launch.provider == Provider::Codex {
             // The native launch reserves a local server before one exists.
             // An interactive fresh CLI creates its own managed server.
@@ -9415,6 +9416,11 @@ fn draft_permission_modes(provider: Provider) -> Vec<String> {
     }
 }
 
+/// A remembered preference belongs to the draft until the reader chooses a
+/// mode or the first Send checkpoints its launch. The recipe carries it
+/// across saved drafts and shared windows, without exporting it on launch.
+const REMEMBERED_DRAFT_PERMISSION: &str = "CAGENTS_REMEMBERED_DRAFT_PERMISSION";
+
 /// Sets the new draft `session` to start in `mode`, if a draft of its
 /// provider offers it and the launch then reads as that mode, so the composer
 /// shows what will run. Otherwise the provider's own default stays.
@@ -9427,6 +9433,16 @@ fn start_in_permission_mode(session: &mut chat::Session, mode: Option<&str>) {
     }) else {
         return;
     };
+    if !crate::device::is_remote() && matches!(provider, Provider::Claude | Provider::Codex) {
+        session
+            .launch
+            .recipe
+            .environment
+            .insert(REMEMBERED_DRAFT_PERMISSION.into(), mode.into());
+        if chat::draft_permission::forbids_mode(&session.launch.recipe, provider, mode) {
+            return;
+        }
+    }
     let mut recipe = session.launch.recipe.clone();
     set_draft_permission_mode(&mut recipe, provider, mode);
     if matches!(
@@ -9435,6 +9451,32 @@ fn start_in_permission_mode(session: &mut chat::Session, mode: Option<&str>) {
     ) {
         session.launch.recipe = recipe;
     }
+}
+
+fn restore_provider_draft_permission(recipe: &mut LaunchRecipe, provider: Provider) {
+    match provider {
+        Provider::Claude => {
+            chat::clear_claude_permission_mode(recipe);
+            if let Some(mode) = chat::claude_configured_default_mode(recipe) {
+                chat::apply_claude_permission_mode(recipe, &mode);
+            }
+        }
+        Provider::Codex => clear_codex_draft_permission_mode(recipe),
+        Provider::Antigravity | Provider::Muse | Provider::Omp => {}
+    }
+}
+
+fn draft_permission_preserves_authority(
+    provider: Provider,
+    preview: Option<&str>,
+    effective: Option<&str>,
+) -> bool {
+    effective.is_some()
+        && (effective == preview
+            || matches!(
+                (provider, preview),
+                (Provider::Claude, Some("bypassPermissions")) | (Provider::Codex, Some("yolo"))
+            ))
 }
 
 /// The recipe last considered for a preview, including a resolved absence.
@@ -9514,22 +9556,10 @@ fn set_draft_permission_mode(recipe: &mut LaunchRecipe, provider: Provider, mode
     if provider != Provider::Codex || !matches!(mode, "yolo" | "readOnly" | "workspaceWrite") {
         return;
     }
-    let mut arguments = Vec::with_capacity(recipe.arguments.len() + 2);
-    let mut original = recipe.arguments.iter();
-    while let Some(argument) = original.next() {
-        match argument.as_str() {
-            "-a" | "--ask-for-approval" | "-s" | "--sandbox" => {
-                original.next();
-            }
-            "--yolo" | "--dangerously-bypass-approvals-and-sandbox" => {}
-            value
-                if value.starts_with("--ask-for-approval=") || value.starts_with("--sandbox=") => {}
-            _ => arguments.push(argument.clone()),
-        }
-    }
+    clear_codex_draft_permission_mode(recipe);
     match mode {
-        "yolo" => arguments.push("--yolo".into()),
-        "readOnly" | "workspaceWrite" => arguments.extend([
+        "yolo" => recipe.arguments.push("--yolo".into()),
+        "readOnly" | "workspaceWrite" => recipe.arguments.extend([
             "--ask-for-approval".into(),
             "on-request".into(),
             "--sandbox".into(),
@@ -9541,6 +9571,22 @@ fn set_draft_permission_mode(recipe: &mut LaunchRecipe, provider: Provider, mode
             .into(),
         ]),
         _ => {}
+    }
+}
+
+fn clear_codex_draft_permission_mode(recipe: &mut LaunchRecipe) {
+    let mut arguments = Vec::with_capacity(recipe.arguments.len());
+    let mut original = std::mem::take(&mut recipe.arguments).into_iter();
+    while let Some(argument) = original.next() {
+        match argument.as_str() {
+            "-a" | "--ask-for-approval" | "-s" | "--sandbox" => {
+                original.next();
+            }
+            "--yolo" | "--dangerously-bypass-approvals-and-sandbox" => {}
+            value
+                if value.starts_with("--ask-for-approval=") || value.starts_with("--sandbox=") => {}
+            _ => arguments.push(argument),
+        }
     }
     recipe.arguments = arguments;
 }
@@ -10408,6 +10454,43 @@ impl Cagents {
             ) {
                 return None;
             }
+        }
+        if changed_home
+            && let Some(mode) = session
+                .launch
+                .recipe
+                .environment
+                .get(REMEMBERED_DRAFT_PERMISSION)
+                .cloned()
+        {
+            // Automatic routing is part of Send. Revalidate the mode the
+            // composer actually showed, including an earlier policy fallback.
+            let preview = runtime.chosen_permission_mode();
+            let requested = if automatic {
+                preview
+            } else {
+                Some(mode.as_str())
+            };
+            restore_provider_draft_permission(&mut session.launch.recipe, account.provider);
+            start_in_permission_mode(&mut session, requested);
+            if automatic {
+                let effective = draft_permission_mode(&session.launch.recipe, account.provider);
+                if !draft_permission_preserves_authority(
+                    account.provider,
+                    preview,
+                    effective.as_deref(),
+                ) {
+                    runtime.note_attempt(
+                        "The available account couldn't keep this draft's permission mode. Your message wasn’t sent.",
+                    );
+                    return None;
+                }
+            }
+            session
+                .launch
+                .recipe
+                .environment
+                .insert(REMEMBERED_DRAFT_PERMISSION.into(), mode);
         }
         if session == runtime.session {
             return Some(Task::none());
@@ -15536,6 +15619,27 @@ impl Cagents {
         // start was already returned to A behind its own write.
         let mut candidate = source.clone();
         candidate.id = TerminalId::new();
+        let provider = candidate.launch.provider;
+        let recipe = &mut candidate.launch.recipe;
+        if recipe
+            .environment
+            .remove(REMEMBERED_DRAFT_PERMISSION)
+            .is_some()
+            && !crate::device::is_remote()
+            && let PermissionPreview::Known(Some(mode)) = recipe_permission_mode(recipe, provider)
+            && chat::draft_permission::forbids_mode(recipe, provider, &mode)
+        {
+            // The remembered preference can differ from the explicit mode
+            // carried by account routing. Recheck what this recipe launches.
+            restore_provider_draft_permission(recipe, provider);
+            let effective = draft_permission_mode(recipe, provider);
+            if !draft_permission_preserves_authority(provider, Some(&mode), effective.as_deref()) {
+                return self.decline_send(
+                    target,
+                    "The account's permission policy changed. Choose a permission mode, then send again.",
+                );
+            }
+        }
         if candidate.launch.provider == Provider::Antigravity {
             // Persist and send the same mode the composer shows. A later
             // settings edit, account route, or checkpoint delay cannot change it.
@@ -22600,6 +22704,12 @@ impl Cagents {
                 if draft {
                     let provider = runtime.session.launch.provider;
                     let before = runtime.session.launch.recipe.clone();
+                    runtime
+                        .session
+                        .launch
+                        .recipe
+                        .environment
+                        .remove(REMEMBERED_DRAFT_PERMISSION);
                     set_draft_permission_mode(&mut runtime.session.launch.recipe, provider, &mode);
                     if runtime.session.launch.recipe != before {
                         if provider == Provider::Antigravity {
