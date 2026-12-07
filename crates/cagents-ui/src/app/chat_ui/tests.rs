@@ -2894,6 +2894,43 @@ fn provider_drops(
     });
 }
 
+/// A message already with the agent, as Antigravity lists one steered into
+/// its turn until it reads it, cannot be taken back, moved, removed or sent
+/// again, and only the rest of the queue goes early.
+#[test]
+fn a_message_with_the_agent_has_nothing_to_take_back_or_send() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target, handle) = history_fixture_for_provider(&mut app, Provider::Antigravity);
+    let mut steered = provider_message("steered", "Only the unit tests.");
+    steered.delivery = chat::QueueDelivery::WithAgent;
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.busy = true;
+        snapshot.capabilities.queue_remove = true;
+        snapshot.capabilities.queue_start = true;
+        snapshot.capabilities.send_queued_now = true;
+        snapshot.queued_messages = vec![steered];
+    });
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.newest_take_back(), None);
+    assert_eq!(runtime.send_now_count(), 0);
+    assert_eq!(
+        runtime.queue_title(1),
+        "Sent · 1 · Antigravity reads it at its next step"
+    );
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot
+            .queued_messages
+            .push(provider_message("queued", "Then the docs."));
+    });
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(
+        runtime.newest_take_back(),
+        Some(QueueEntry::Provider("queued".into()))
+    );
+    assert_eq!(runtime.send_now_count(), 1);
+    assert_eq!(runtime.queue_title(2), "Queued · 2");
+}
+
 #[test]
 fn a_provider_queued_message_returns_to_the_composer_once_the_provider_lets_go() {
     let mut app = crate::app::tests::context_inspector_test_app(false);

@@ -43,6 +43,8 @@ const BUNDLED: &[&str] = &[
     "832a0edf850ae484f75062c052e7ae52b1581b86f8c4289cd76b2eed089e75a6",
     // #6630: a pane moves to any open project's channel.
     "7899c1780aabf50350e887aa506e22ae8b5a7db8abeec6c13258e399723dbb2b",
+    // #7049: account list and account info say where plans and allowances are.
+    "2f2055140f4c9fbfaddb949d38e92b3cc614b770489d58737943e6fa285c02a3",
 ];
 
 /// Recognized copies of the retired cagents-agents skill, used only for cleanup.

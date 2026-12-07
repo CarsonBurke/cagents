@@ -28,6 +28,7 @@ pub mod code_fence;
 pub mod command_ui;
 #[doc(hidden)]
 pub mod desktop_cursor_blink;
+pub mod device_folders;
 pub mod dialog_ui;
 pub mod dictation;
 pub mod diff_view;

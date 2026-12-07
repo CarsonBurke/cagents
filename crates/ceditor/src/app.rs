@@ -1034,6 +1034,42 @@ fn untitled_directory(settings_path: &Path) -> Option<PathBuf> {
     Some(parent.join("untitled"))
 }
 
+/// The sidebar's row for the tab's checkout: the branch its snapshot read,
+/// so the header names it and offers to copy it. Only a detached `HEAD` is
+/// called detached; a folder without a snapshot has no branch, and its
+/// header names the folder instead of this row.
+fn checkout_row(
+    id: WorktreeId,
+    root: PathBuf,
+    snapshot: Option<&RepositorySnapshot>,
+) -> SidebarWorktree {
+    let Some(status) = snapshot.map(|snapshot| &snapshot.status) else {
+        return SidebarWorktree::from_durable(id, root, None);
+    };
+    SidebarWorktree::new(
+        id,
+        root,
+        status.branch().map(str::to_owned),
+        matches!(status.head, cagents::repository::HeadState::Detached { .. }),
+        false,
+        None,
+        None,
+        None,
+    )
+}
+
+/// What the folder that keeps untitled notes is called in the sidebar; its
+/// directory name is where ceditor stores them, not a name anyone gave it.
+const UNTITLED_FOLDER_TITLE: &str = "Untitled notes";
+
+fn untitled_title(source: SourceControlModel, untitled: bool) -> SourceControlModel {
+    if untitled {
+        source.with_folder_title(UNTITLED_FOLDER_TITLE)
+    } else {
+        source
+    }
+}
+
 fn untitled_tab_title(file_name: &str) -> String {
     match file_name.strip_prefix("Untitled-") {
         Some(index) if index.chars().all(|character| character.is_ascii_digit()) => {
@@ -1664,10 +1700,10 @@ impl Editor {
                 RepositoryId::new(),
                 title.clone(),
                 opened.root.clone(),
-                vec![SidebarWorktree::from_durable(
+                vec![checkout_row(
                     worktree,
                     opened.root.clone(),
-                    None,
+                    opened.snapshot.as_deref(),
                 )],
                 Vec::new(),
             )],
@@ -1675,7 +1711,7 @@ impl Editor {
         sidebar.file_management = true;
         sidebar.source_control = Some(match &opened.snapshot {
             Some(snapshot) => SourceControlModel::ready(key, snapshot),
-            None => SourceControlModel::loading(key),
+            None => self.folder_title(SourceControlModel::loading_folder(key)),
         });
         let mutation = self
             .tabs
@@ -1767,6 +1803,13 @@ impl Editor {
 
     fn untitled_root(&self) -> Option<PathBuf> {
         untitled_directory(&self.settings_path)
+    }
+
+    /// `source` named for what its folder is to the person editing: the
+    /// directory that keeps untitled notes is not a place they chose.
+    fn folder_title(&self, source: SourceControlModel) -> SourceControlModel {
+        let untitled = self.is_untitled_root(&source.key.canonical_path);
+        untitled_title(source, untitled)
     }
 
     fn is_untitled_root(&self, root: &Path) -> bool {
@@ -4026,6 +4069,7 @@ impl Application for Editor {
                             | RepositoryAction::RetainedSaveFinished { .. }
                     );
                     let back_to_files = matches!(action, RepositoryAction::BackToFiles { .. });
+                    let untitled = self.tab(id).is_some_and(|tab| self.tab_is_untitled(tab));
                     let Some(tab) = self.tab_mut(id) else {
                         return Task::none();
                     };
@@ -4065,12 +4109,15 @@ impl Application for Editor {
                             .as_ref()
                             .map(|source| source.file_search.clone())
                             .unwrap_or_default();
-                        let mut model = SourceControlModel::directory_listing(
-                            key,
-                            std::sync::Arc::new(FolderListing {
-                                files: tab.runtime.listed_files().to_vec(),
-                                ..FolderListing::default()
-                            }),
+                        let mut model = untitled_title(
+                            SourceControlModel::directory_listing(
+                                key,
+                                std::sync::Arc::new(FolderListing {
+                                    files: tab.runtime.listed_files().to_vec(),
+                                    ..FolderListing::default()
+                                }),
+                            ),
+                            untitled,
                         );
                         model.set_file_search(search);
                         tab.sidebar.source_control = Some(model);
@@ -4523,6 +4570,37 @@ impl Application for Editor {
                         match result {
                             Ok(snapshot) => {
                                 if let Some(key) = tab.navigation.active_worktree().cloned() {
+                                    // The header names the branch from this
+                                    // row, which a checkout or commit moves.
+                                    let row = checkout_row(
+                                        key.worktree_id,
+                                        key.canonical_path.clone(),
+                                        Some(&snapshot),
+                                    );
+                                    // Writing the projects marks them changed,
+                                    // so only a moved branch does.
+                                    let moved = |worktree: &SidebarWorktree| {
+                                        worktree.id == row.id
+                                            && (worktree.branch != row.branch
+                                                || worktree.detached != row.detached)
+                                    };
+                                    if tab
+                                        .sidebar
+                                        .projects
+                                        .iter()
+                                        .any(|project| project.worktrees.iter().any(moved))
+                                    {
+                                        for worktree in tab
+                                            .sidebar
+                                            .projects
+                                            .iter_mut()
+                                            .flat_map(|project| project.worktrees.iter_mut())
+                                        {
+                                            if moved(worktree) {
+                                                *worktree = row.clone();
+                                            }
+                                        }
+                                    }
                                     let mut source = SourceControlModel::ready(key, &snapshot);
                                     source.set_mutation(tab.mutation);
                                     tab.navigation.adopt_operation_message(&source);
@@ -9365,6 +9443,50 @@ mod tests {
         assert!(failure.contains("toolchain unavailable\ninfinite recursion detected"));
     }
 
+    /// A Git tab's header names its branch from the sidebar's row, which
+    /// follows each snapshot; only a detached `HEAD` is called detached.
+    #[test]
+    fn a_git_tab_names_the_branch_each_snapshot_reads() {
+        use cagents::repository::HeadState;
+        let branch = |name: &str| {
+            let mut snapshot = changes_snapshot(Vec::new());
+            snapshot.status.head = HeadState::Branch {
+                name: name.into(),
+                oid: "11".repeat(20),
+            };
+            snapshot
+        };
+        let row = |app: &Editor, id: CardId| {
+            let tab = app.tab(id).unwrap();
+            let worktree = &tab.sidebar.projects[0].worktrees[0];
+            (worktree.branch.clone(), worktree.detached)
+        };
+        let mut app = editor();
+        let id = add(&mut app, "/workspace", None);
+        app.tab_mut(id).unwrap().git = true;
+        drop(app.refresh_snapshot(id, false));
+        drop(app.update(Message::Snapshot(id, Ok(branch("main")))));
+        assert_eq!(row(&app, id), (Some("main".into()), false));
+        drop(app.refresh_snapshot(id, false));
+        drop(app.update(Message::Snapshot(id, Ok(branch("feature")))));
+        assert_eq!(row(&app, id), (Some("feature".into()), false));
+
+        let mut unborn = changes_snapshot(Vec::new());
+        unborn.status.head = HeadState::Unborn {
+            branch: Some("main".into()),
+        };
+        let fresh = checkout_row(WorktreeId::new(), "/fresh".into(), Some(&unborn));
+        assert_eq!(
+            (fresh.branch.as_deref(), fresh.detached),
+            (Some("main"), false)
+        );
+        let mut detached = changes_snapshot(Vec::new());
+        detached.status.head = HeadState::Detached {
+            oid: "22".repeat(20),
+        };
+        assert!(checkout_row(WorktreeId::new(), "/d".into(), Some(&detached)).detached);
+    }
+
     #[test]
     fn mutation_refresh_discards_superseded_snapshot_results() {
         let mut app = editor();
@@ -10267,6 +10389,18 @@ mod tests {
         let first = app.active.unwrap();
         assert_eq!(app.tab(first).unwrap().title, "Untitled");
         assert!(app.tab_is_untitled(app.tab(first).unwrap()));
+        // The notes' directory is no repository and has no name anyone gave
+        // it: the sidebar shows a folder called what the notes are.
+        let source = app
+            .tab(first)
+            .unwrap()
+            .sidebar
+            .source_control
+            .as_ref()
+            .unwrap();
+        assert!(source.is_folder());
+        assert_eq!(source.heading(), UNTITLED_FOLDER_TITLE);
+        assert_eq!(source.unpushable_reason(), None);
         let scratch = directory.path().join("untitled").join("Untitled");
         assert!(scratch.is_file());
         load_selected(&mut app, first);
@@ -10275,6 +10409,16 @@ mod tests {
             "Untitled",
             "opening the scratch file must not rename the tab to the on-disk name"
         );
+        // The listing that replaces the loading panel keeps the name.
+        let source = app
+            .tab(first)
+            .unwrap()
+            .sidebar
+            .source_control
+            .as_ref()
+            .unwrap();
+        assert!(source.folder_listing().is_some(), "the listing was applied");
+        assert_eq!(source.heading(), UNTITLED_FOLDER_TITLE);
         drop(app.update(Message::NewTab));
         assert_eq!(app.tabs.len(), 2);
         assert_eq!(app.tabs[1].title, "Untitled 2");

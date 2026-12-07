@@ -245,6 +245,7 @@ pub fn conversation_state(snapshot: &chat::Snapshot) -> api::ConversationState {
             .map(|message| api::QueuedMessage {
                 id: message.id.clone(),
                 text: message.text.clone(),
+                with_agent: message.delivery == chat::QueueDelivery::WithAgent,
             })
             .collect(),
         plan: snapshot

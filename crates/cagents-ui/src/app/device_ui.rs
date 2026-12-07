@@ -12,7 +12,6 @@ pub(super) fn device_label(name: &str) -> &str {
 }
 
 mod diff;
-pub(super) use diff::working_request as working_diff_request;
 
 pub(super) fn file_editor_id() -> widget::Id {
     widget::Id::new("device-file-editor")
@@ -215,8 +214,9 @@ pub(super) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRoute> {
         | SidebarAction::RetryWorktreeOperation(_) => SidebarRoute::Unavailable(
             "A device's worktrees are managed in Device worktrees, in the device menu.",
         ),
-        // Files lists the device's checkout as Changes does, and its rows
-        // open in the device's file viewer and browser.
+        // Files lists the device's checkout as Changes does. A file opens
+        // in a pane that reads it on the device; Reveal shows its folder in
+        // Device files.
         SidebarAction::FileCommand { .. }
         | SidebarAction::ToggleFilesFilter { .. }
         | SidebarAction::FilesPage { .. }
@@ -224,7 +224,7 @@ pub(super) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRoute> {
         | SidebarAction::ToggleDirectory { .. }
         | SidebarAction::OpenFile { .. } => return None,
         SidebarAction::OpenFileInEditor { .. } => SidebarRoute::Unavailable(
-            "External editors open files on this computer. Open the file from Files to edit it on the device.",
+            EXTERNAL_EDITORS_ARE_LOCAL,
         ),
     })
 }
@@ -234,7 +234,7 @@ const CHECKOUT_NOT_LOADED: &str =
 
 /// Why a device window opens no external editor.
 pub(super) const EXTERNAL_EDITORS_ARE_LOCAL: &str = "External editors open files on this computer. \
-     To edit a file on the device, use Browse device files in the device menu.";
+     Open a file from Files or Changes to edit it on the device here.";
 
 /// The status bar's device chooser control.
 pub(super) const MENU_CONTROL_ID: &str = "device.menu";
@@ -4454,12 +4454,12 @@ mod tests {
     /// status, keeps it current on the device timer, and opens its rows on
     /// the device rather than on this computer.
     #[test]
-    fn a_device_windows_files_lists_the_checkout_and_opens_rows_on_the_device() {
+    fn a_device_windows_files_lists_the_checkout_and_opens_rows_in_device_panes() {
         use super::super::context_sections::{Action as ContextAction, WorkspaceView};
         use crate::repository::{ChangeArea, ChangeKind, ChangedPath, RepoPath, WorkingFiles};
 
         const CHILD: &str = "CAGENTS_TEST_DEVICE_FILES";
-        const TEST: &str = "app::device_ui::tests::a_device_windows_files_lists_the_checkout_and_opens_rows_on_the_device";
+        const TEST: &str = "app::device_ui::tests::a_device_windows_files_lists_the_checkout_and_opens_rows_in_device_panes";
         if std::env::var_os(CHILD).is_none() {
             let root = tempfile::tempdir().unwrap();
             let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -4559,30 +4559,56 @@ mod tests {
             "with no watcher on the device, shown Files are read again on a timer"
         );
 
-        // A file opens in the device's file viewer, at the device's path.
+        // A file opens in a pane that reads it on the device, at the
+        // device's path, rather than in the Device files dialog.
         drop(app.update(Message::Sidebar(SidebarAction::OpenFile {
             key: key.clone(),
             path: path("src/main.rs"),
         })));
-        assert!(app.device_ui.open);
-        assert_eq!(app.device_ui.panel, Panel::Files);
-        assert_eq!(
-            app.device_ui.linked_file.as_deref(),
-            Some(Path::new("main.rs"))
+        assert!(!app.device_ui.open);
+        let pending = app
+            .pending_panel_open
+            .as_ref()
+            .expect("the file opens in a pane");
+        assert_eq!(pending.path, Path::new("src/main.rs"));
+        assert!(
+            matches!(
+                app.cards.get(&pending.card),
+                Some(CardRuntime::Repository(runtime))
+                    if runtime.files_on_device()
+                        && runtime.descriptor.worktree == key.canonical_path
+            ),
+            "the pane reads the device's checkout"
         );
-        assert_eq!(
-            PathBuf::from(&app.device_ui.path),
-            key.canonical_path.join("src")
-        );
-        // The listing it asked for lands before the next row is pressed;
-        // the dialog is modal until it closes.
+        // Its save takes nothing into this computer's crash recovery: device
+        // paths aren't counted, so however many there are, the save starts.
+        let card = pending.card;
+        let others = (0..300)
+            .map(|index| {
+                let runtime = RepositoryRuntime::new_directory(RepositoryView {
+                    project: key.project_id,
+                    repository: format!("/remote/other-{index}").into(),
+                    worktree: format!("/remote/other-{index}").into(),
+                    selected_file: None,
+                });
+                let other = CardId::new();
+                app.cards
+                    .insert(other, CardRuntime::Repository(Box::new(runtime)));
+                other
+            })
+            .collect::<Vec<_>>();
+        app.status = None;
+        assert!(app.prepare_editor_save(card));
+        assert!(app.status.is_none(), "{:?}", app.status);
+        for other in others {
+            app.cards.remove(&other);
+        }
         let settle = |app: &mut Cagents| {
             app.device_ui.busy = false;
             app.device_ui.pending = None;
             app.device_ui.open = false;
         };
         settle(&mut app);
-        app.device_ui.linked_file = None;
 
         // This computer's file manager can't reach it; the device's browser
         // shows the file's folder, or the folder itself.
@@ -4778,7 +4804,7 @@ mod tests {
             ]
         };
         let listed = |follow_links| {
-            source_control_ui::device_listing_files(Path::new("sub"), entries(), follow_links)
+            crate::device_folders::device_listing_files(Path::new("sub"), entries(), follow_links)
                 .into_iter()
                 .map(|file| (file.path, file.directory))
                 .collect::<Vec<_>>()
@@ -5011,19 +5037,32 @@ mod tests {
         drop(links.new_native_chat(Provider::Codex, Some(directory)));
         let chat = links.workspace.focused().unwrap();
         assert!(matches!(links.cards.get(&chat), Some(CardRuntime::Chat(_))));
+        // A device file a link names opens in a pane that reads it on the
+        // device, never in Device files.
+        let device_pane = |app: &Cagents, directory: &str, file: &str| {
+            app.cards.values().any(|runtime| {
+                matches!(
+                    runtime,
+                    CardRuntime::Repository(runtime)
+                        if runtime.files_on_device()
+                            && runtime.descriptor.worktree == Path::new(directory)
+                            && runtime.descriptor.selected_file.as_deref() == Some(Path::new(file))
+                )
+            })
+        };
+        // A link from a pane that is gone opens nothing.
         drop(links.open_document_link(Some(CardId::new()), "file:///remote/other.txt"));
+        assert!(!device_pane(&links, "/remote", "other.txt"));
+        drop(links.open_document_link(Some(chat), "file:///remote/other.txt"));
+        assert!(device_pane(&links, "/remote", "other.txt"));
+        drop(links.open_document_link(Some(chat), "src/main.rs:2:3"));
+        assert!(device_pane(
+            &links,
+            "/remote/chat-only-project/src",
+            "main.rs"
+        ));
         assert!(!links.device_ui.open);
         assert!(links.device_ui.pending.is_none());
-        drop(links.open_document_link(Some(chat), "src/main.rs:2:3"));
-        assert_eq!(
-            links.device_ui.linked_file.as_deref(),
-            Some(Path::new("main.rs"))
-        );
-        assert_eq!(links.device_ui.linked_fragment.as_deref(), Some("L2:3"));
-        assert!(
-            matches!(&links.device_ui.pending, Some(Operation::List { path })
-            if path == Path::new("/remote/chat-only-project/src"))
-        );
 
         let mut navigation = super::super::tests::context_inspector_test_app(false);
         drop(
