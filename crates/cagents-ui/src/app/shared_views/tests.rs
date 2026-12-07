@@ -1,5 +1,6 @@
 mod closed_stays_closed;
 mod editor_placement;
+mod editor_recovery;
 mod history_start;
 mod pane_follow;
 mod published_card_edits;
