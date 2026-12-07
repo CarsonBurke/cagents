@@ -19,6 +19,7 @@ mod census;
 mod conversations;
 mod forge;
 mod items;
+mod private_index;
 mod removal;
 mod scan;
 mod store;
