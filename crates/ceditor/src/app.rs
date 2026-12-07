@@ -2553,10 +2553,12 @@ impl Editor {
                 ))
                 .height(280)
                 .into(),
-                widget::button::standard("Dismiss notices")
-                    .on_press_maybe(has_notices.then_some(Message::Dismiss))
-                    .into(),
             ])
+            // A notice that clears itself while the popover is open leaves
+            // nothing to dismiss, so the command goes rather than greying out.
+            .push_maybe(has_notices.then(|| {
+                ui_controls::button::secondary("Dismiss notices").on_press(Message::Dismiss)
+            }))
             .spacing(12)
             .padding(10)
             .width(420)
@@ -5399,28 +5401,35 @@ impl Application for Editor {
                 let stale = !presented.rows.is_empty() && !self.diagnostics_are_current(tab.id);
                 let withheld = presented.withheld;
                 for row in presented.rows {
+                    let copy = icon_button(
+                        Icon::Copy,
+                        format!("Copy full diagnostic: {}", row.label),
+                    )
+                    .compact()
+                    .on_press(Message::Repository(RepositoryAction::CopyDiagnostic {
+                        card: tab.id,
+                        diagnostic: row.diagnostic.clone(),
+                    }));
                     results.push(
-                        widget::button::custom(
-                            widget::column::with_children(vec![
-                                design::caption(row.label).into(),
-                                design::body(row.message.into_owned())
-                                    .wrapping(iced::widget::text::Wrapping::Word)
-                                    .into(),
-                            ])
-                            .spacing(2),
-                        )
-                        .class(cosmic::theme::Button::Text)
-                        .width(Length::Fill)
-                        .on_press(Message::Jump(tab.id, row.at))
-                        .into(),
-                    );
-                    results.push(
-                        widget::button::text("Copy full diagnostic")
-                            .on_press(Message::Repository(RepositoryAction::CopyDiagnostic {
-                                card: tab.id,
-                                diagnostic: row.diagnostic.clone(),
-                            }))
+                        widget::row::with_children(vec![
+                            widget::button::custom(
+                                widget::column::with_children(vec![
+                                    design::caption(row.label).into(),
+                                    design::body(row.message.into_owned())
+                                        .wrapping(iced::widget::text::Wrapping::Word)
+                                        .into(),
+                                ])
+                                .spacing(2),
+                            )
+                            .class(cosmic::theme::Button::Text)
+                            .width(Length::Fill)
+                            .on_press(Message::Jump(tab.id, row.at))
                             .into(),
+                            copy.into(),
+                        ])
+                        .spacing(design::space::XS)
+                        .align_y(iced::Alignment::Start)
+                        .into(),
                     );
                 }
                 if withheld > 0 {
@@ -5794,13 +5803,10 @@ impl Editor {
                         settings_field(
                             "Reset all settings",
                             "Restore default editor preferences and keyboard shortcuts. Open files and saved tabs are preserved.",
-                            widget::button::standard(if self.settings_reset_confirm {
-                                "Confirm reset all settings"
-                            } else {
-                                "Reset all settings"
-                            })
-                            .on_press(Message::ResetSettings)
-                            .into(),
+                            ui_controls::button::destructive("Reset all settings")
+                                .instead("Confirm reset all settings", self.settings_reset_confirm)
+                                .on_press(Message::ResetSettings)
+                                .into(),
                         ),
                     ],
                 )],
@@ -6800,6 +6806,82 @@ mod tests {
         );
         assert!(app.checkout_view().is_some());
         assert!(app.checkout_journal.is_none());
+    }
+
+    /// The accessible names of the open dialog's controls.
+    fn dialog_names(app: &Editor) -> Vec<String> {
+        use iced::advanced::{Layout, layout, mouse, widget::Tree};
+        let renderer = cagents_ui_kit::ui_controls::accessibility_probe::headless_renderer();
+        let mut view = app.dialog().expect("a dialog is open");
+        let mut tree = Tree::new(view.as_widget());
+        let node = view.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(1000.0, 800.0)),
+        );
+        let nodes = view
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        nodes
+            .root()
+            .iter()
+            .chain(nodes.children())
+            .filter_map(|node| node.node().label().map(ToOwned::to_owned))
+            .collect()
+    }
+
+    /// Each recorded worktree that can be opened has its own command, named
+    /// for its branch; one still being created has none.
+    #[test]
+    fn checkout_history_rows_name_the_worktree_they_open() {
+        use cagents::repository::{
+            BaseRevision, CreateWorktreeRequest, ValidatedBranchName, WorktreeOperationReport,
+            WorktreeOperationState,
+        };
+        let report = |branch: &str, state| WorktreeOperationReport {
+            operation_id: cagents::model::OperationId::new(),
+            generation: 1,
+            request: Some(CreateWorktreeRequest {
+                repository: PathBuf::from("/review"),
+                managed_root: PathBuf::from("/review/.worktrees"),
+                managed_ignore_root: None,
+                destination: PathBuf::from(format!("/review/.worktrees/{branch}")),
+                branch: ValidatedBranchName::parse(branch).unwrap(),
+                base: BaseRevision::LocalBranch(ValidatedBranchName::parse("main").unwrap()),
+                track: false,
+                operation_id: cagents::model::OperationId::new(),
+                setup_intent: None,
+                resolution_warnings: Vec::new(),
+                replaces_missing: false,
+            }),
+            state,
+            outcome: None,
+            detail: String::new(),
+            created_at_unix_ms: 0,
+        };
+        let mut app = editor();
+        app.checkout_history_open = true;
+        app.checkout_history = vec![
+            report("feature", WorktreeOperationState::Created),
+            report("fix", WorktreeOperationState::Prepared),
+        ];
+        let names = dialog_names(&app);
+        assert!(names.iter().any(|name| name == "Open worktree feature"), "{names:?}");
+        assert!(!names.iter().any(|name| name == "Open worktree fix"), "{names:?}");
+        assert!(names.iter().any(|name| name == "Close"), "{names:?}");
+    }
+
+    /// Reset all settings keeps its place while it asks for confirmation.
+    #[test]
+    fn reset_all_settings_asks_for_confirmation_in_place() {
+        let mut app = editor();
+        app.settings_open = true;
+        app.settings_category = SettingsCategory::General;
+        let names = dialog_names(&app);
+        assert!(names.iter().any(|name| name == "Reset all settings"), "{names:?}");
+        app.settings_reset_confirm = true;
+        let names = dialog_names(&app);
+        assert!(names.iter().any(|name| name == "Confirm reset all settings"), "{names:?}");
     }
 
     /// Execute actual application tasks, including mutation completion and
