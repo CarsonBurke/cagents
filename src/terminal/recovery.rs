@@ -203,6 +203,22 @@ enum Reached<'a> {
     Lineage(&'a TerminalDescriptor),
 }
 
+/// The original session, still live under the same authenticated daemon.
+pub fn live_on_original_host<'a>(
+    session: &TerminalSession,
+    proof: &HostSessionProof,
+    terminals: &'a [TerminalDescriptor],
+) -> Option<&'a TerminalDescriptor> {
+    if !session.continuity.can_resume_live(proof) {
+        return None;
+    }
+    terminals.iter().find(|terminal| {
+        terminal.session.id == session.id
+            && terminal.session.launch == session.launch
+            && terminal.session.continuity.can_resume_live(proof)
+    })
+}
+
 /// What Retry reaches in this inventory. A lineage conflict is an answer too:
 /// a terminal the daemon lists already holds this work.
 fn reached<'a>(
@@ -211,12 +227,7 @@ fn reached<'a>(
     proof: &HostSessionProof,
     terminals: &'a [TerminalDescriptor],
 ) -> Result<Option<Reached<'a>>, String> {
-    if proof == expected
-        && let Some(terminal) = terminals.iter().find(|terminal| {
-            terminal.session.id == session.id && terminal.session.launch == session.launch
-        })
-        && terminal.session.continuity.can_resume_live(expected)
-    {
+    if let Some(terminal) = live_on_original_host(session, proof, terminals) {
         return Ok(Some(Reached::Live(terminal)));
     }
     Ok(adoptable_lineage(session, expected, proof, terminals)?.map(Reached::Lineage))
@@ -227,13 +238,11 @@ pub fn recovery_terminal_id(
     source: crate::model::TerminalId,
     proof: &HostSessionProof,
 ) -> crate::model::TerminalId {
-    use sha2::{Digest, Sha256};
-    let mut hash = Sha256::new();
-    hash.update(b"cagents terminal recovery identity v1\0");
+    let mut hash = blake3::Hasher::new_derive_key("cagents terminal recovery identity v1");
     hash.update(source.as_uuid().as_bytes());
-    hash.update(serde_json::to_vec(proof).expect("host proof contains only strings"));
+    hash.update(&serde_json::to_vec(proof).expect("host proof contains only strings"));
     let mut bytes = [0; 16];
-    bytes.copy_from_slice(&hash.finalize()[..16]);
+    bytes.copy_from_slice(&hash.finalize().as_bytes()[..16]);
     crate::model::TerminalId::from_uuid(uuid::Uuid::from_bytes(bytes))
 }
 

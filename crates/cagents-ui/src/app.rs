@@ -22088,7 +22088,7 @@ fn recover_device_terminal(
     source: TerminalSession,
     open: Option<crate::terminal_ipc::named::TerminalRecoveryOpen>,
 ) -> Result<Option<(daemon_recovery::RecoveredTerminal, TerminalStartMode)>, String> {
-    let crate::terminal::ReadyDaemon { socket, mut client } = if open.is_some() {
+    let daemon = if open.is_some() {
         crate::terminal::connect_ready_daemon_for_explicit_action()
             .map_err(|error| error.to_string())?
     } else {
@@ -22098,12 +22098,39 @@ fn recover_device_terminal(
             crate::control::ControlClient::connect(&socket).map_err(|error| error.to_string())?;
         crate::terminal::ReadyDaemon { socket, client }
     };
+    recover_device_terminal_on(daemon, source, open)
+}
+
+fn recover_device_terminal_on(
+    crate::terminal::ReadyDaemon { socket, mut client }: crate::terminal::ReadyDaemon,
+    source: TerminalSession,
+    open: Option<crate::terminal_ipc::named::TerminalRecoveryOpen>,
+) -> Result<Option<(daemon_recovery::RecoveredTerminal, TerminalStartMode)>, String> {
+    use crate::{control::ControlError, terminal_ipc::capabilities::Capability};
+
+    if !client.supports(Capability::RecoverTerminal) {
+        let update_required =
+            "Update cagents on the selected device to recover this saved terminal";
+        let proof = client.proof().clone();
+        if !source.continuity.can_resume_live(&proof) {
+            return Err(update_required.into());
+        }
+        let terminals = client.list().map_err(ControlError::reason)?;
+        let existing =
+            crate::terminal::recovery::live_on_original_host(&source, &proof, &terminals)
+                .ok_or(update_required)?;
+        return Ok(Some(shared_terminal_attachment(
+            existing.session.clone(),
+            proof,
+            socket,
+        )));
+    }
     let recovered = client
         .recover_terminal_on_device(crate::terminal_ipc::named::RecoverTerminal {
             source,
             open: open.map(Box::new),
         })
-        .map_err(|error| error.to_string())?;
+        .map_err(ControlError::reason)?;
     Ok(recovered.map(|recovered| {
         let proof = client.proof().clone();
         (

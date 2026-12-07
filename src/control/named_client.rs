@@ -16,16 +16,18 @@ impl ControlClient {
         &mut self,
         recovery: RecoverTerminal,
     ) -> Result<Option<Box<TerminalRecoveryAttachment>>, ControlError> {
-        self.request_named_until(
+        let reply = self.request_named_until(
             recovery,
             sign_here,
             Some(Instant::now() + super::TERMINAL_SPAWN_REPLY_TIMEOUT),
-        )?
-        .ok_or_else(|| ControlError::Remote {
-            code: ProtocolErrorCode::InvalidRequest,
-            message: "Update cagents on the selected device to recover this saved terminal".into(),
-            retryable: false,
-        })
+        );
+        self.restore_request_timeouts(reply)?
+            .ok_or_else(|| ControlError::Remote {
+                code: ProtocolErrorCode::InvalidRequest,
+                message: "Update cagents on the selected device to recover this saved terminal"
+                    .into(),
+                retryable: false,
+            })
     }
 
     pub(super) fn request_named<R: Operation>(

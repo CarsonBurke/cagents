@@ -5660,8 +5660,12 @@ fn named_device_terminal_recovery_replays_once_and_binds_both_reads_to_its_worke
     use crate::{
         control::ControlClient,
         daemon::{HostLease, RuntimePaths},
-        model::{LaunchRecipe, TerminalContinuity, TerminalSession},
+        model::{CardId, CardKind, LaunchRecipe, TerminalContinuity, TerminalSession},
         terminal_ipc::named::{RecoverTerminal, TerminalRecoveryOpen},
+        workspace_model::{
+            ModelEdit,
+            views::{CapturedTerminalSource, Pane, Scope},
+        },
     };
 
     let name = thread::current().name().unwrap().to_owned();
@@ -5691,7 +5695,7 @@ fn named_device_terminal_recovery_replays_once_and_binds_both_reads_to_its_worke
         launch: LaunchRecipe {
             program: "/bin/cat".into(),
             arguments: Vec::new(),
-            working_directory: root,
+            working_directory: root.clone(),
             environment: Default::default(),
             unset_environment: Default::default(),
         },
@@ -5700,11 +5704,58 @@ fn named_device_terminal_recovery_replays_once_and_binds_both_reads_to_its_worke
         owned_codex_listener: None,
         predecessor: None,
         recovery_origin: None,
-        continuity: TerminalContinuity::DetachedSameBoot {
+        continuity: TerminalContinuity::Live {
             host_session_id: "departed".into(),
             boot_id: proof.boot_id.clone(),
             host_incarnation: "departed".into(),
         },
+    };
+    let saved_proof = source.continuity.live_proof().unwrap();
+    let detached = TerminalSession {
+        continuity: TerminalContinuity::DetachedSameBoot {
+            host_session_id: saved_proof.host_session_id,
+            boot_id: saved_proof.boot_id,
+            host_incarnation: saved_proof.host_incarnation,
+        },
+        ..source.clone()
+    };
+    let scope = Scope::Worktree {
+        repository: root.clone(),
+        path: root.clone(),
+    };
+    let pane = CardId::new();
+    client
+        .edit_workspace_model(ModelEdit::OpenProject {
+            repository: root.clone(),
+            name: "recovery fixture".into(),
+            kind: Default::default(),
+        })
+        .unwrap();
+    client
+        .edit_workspace_model(ModelEdit::SeedView {
+            scope: scope.clone(),
+            panes: vec![Pane {
+                id: pane,
+                title: "recovery fixture".into(),
+                user_title: None,
+                pending_terminal_start: false,
+                width_fraction: 1.0,
+                scope: None,
+                kind: CardKind::Terminal(detached.clone()),
+            }],
+            closed: Vec::new(),
+        })
+        .unwrap();
+    let model = client.read_workspace_model().unwrap();
+    let view = model.views.iter().find(|view| view.scope == scope).unwrap();
+    assert_eq!(view.panes[0].kind, CardKind::Terminal(detached));
+    let capture = CapturedTerminalSource {
+        registry: model.identity,
+        repository: root,
+        scope: scope.clone(),
+        view_revision: view.revision,
+        model_sequence: model.sequence,
+        before: Box::new(view.panes[0].clone()),
     };
     let inspect = || RecoverTerminal {
         source: source.clone(),
@@ -5715,7 +5766,7 @@ fn named_device_terminal_recovery_replays_once_and_binds_both_reads_to_its_worke
         open: Some(Box::new(TerminalRecoveryOpen {
             explicit_retry: true,
             options: Default::default(),
-            capture: None,
+            capture: Some(capture.clone()),
         })),
     };
     assert!(
@@ -5748,6 +5799,30 @@ fn named_device_terminal_recovery_replays_once_and_binds_both_reads_to_its_worke
     );
     assert!(client.list().unwrap().is_empty());
     std::fs::remove_dir_all(possible_survivor).unwrap();
+    let mut altered_launch = replay();
+    altered_launch
+        .source
+        .launch
+        .arguments
+        .push("different".into());
+    let mut altered_proof = replay();
+    let TerminalContinuity::Live {
+        host_incarnation, ..
+    } = &mut altered_proof.source.continuity
+    else {
+        unreachable!()
+    };
+    *host_incarnation = "different".into();
+    for altered in [altered_launch, altered_proof] {
+        let Err(crate::control::ControlError::Remote { code, message, .. }) =
+            client.recover_terminal_on_device(altered)
+        else {
+            panic!("only the attached form of the exact saved terminal can replay");
+        };
+        assert_eq!(code, ProtocolErrorCode::InvalidRequest);
+        assert!(message.contains("captured terminal differs"));
+        assert!(client.list().unwrap().is_empty());
+    }
     let worker = client
         .recover_terminal_on_device(replay())
         .unwrap()
@@ -5755,6 +5830,14 @@ fn named_device_terminal_recovery_replays_once_and_binds_both_reads_to_its_worke
     assert!(worker.started_here);
     assert_eq!(worker.session.predecessor, Some(source.id));
     assert!(!worker.worker.is_nil());
+    let model = client.read_workspace_model().unwrap();
+    assert!(model.views.iter().any(|view| {
+        view.scope == scope
+            && view.panes.iter().any(|row| {
+                row.id == pane
+                    && matches!(&row.kind, CardKind::Terminal(session) if session.id == worker.session.id)
+            })
+    }));
     assert_eq!(client.list().unwrap().len(), 1);
     assert!(
         !client.list().unwrap()[0].attached,

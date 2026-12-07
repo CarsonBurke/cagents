@@ -69,7 +69,7 @@ pub(super) fn answer(
     stream: &UnixStream,
 ) -> Result<Option<Box<TerminalRecoveryAttachment>>, WireFailure> {
     let source = &request.source;
-    recovery::require_live_proof(source).map_err(unavailable)?;
+    let source_proof = recovery::require_live_proof(source).map_err(unavailable)?;
     {
         let gate = super::control_gate(host);
         let _shared = gate.shared();
@@ -150,7 +150,7 @@ pub(super) fn answer(
             let replacement = recovery::replacement_session(source, id, recipe, transcript);
             let spawn = match open.capture.as_ref() {
                 Some(capture) => {
-                    validate_capture(source, capture)?;
+                    validate_capture(source, &source_proof, capture)?;
                     ClientRequest::SpawnTerminalRetry {
                         capture: capture.clone(),
                         session: replacement,
@@ -191,15 +191,26 @@ pub(super) fn answer(
 
 fn validate_capture(
     source: &TerminalSession,
+    source_proof: &HostSessionProof,
     capture: &CapturedTerminalSource,
 ) -> Result<(), ProtocolError> {
-    if matches!(&capture.before.kind, crate::model::CardKind::Terminal(saved) if saved == source) {
-        Ok(())
-    } else {
-        Err(ProtocolError::new(
-            ProtocolErrorCode::InvalidRequest,
-            "The shared pane's captured terminal differs from the terminal being recovered",
-            false,
-        ))
+    if let crate::model::CardKind::Terminal(saved) = &capture.before.kind
+        && saved.continuity.can_resume_live(source_proof)
+    {
+        // The registry keeps a detached descriptor while the attached window
+        // sees the same terminal as live. The proof and every other field
+        // still identify the exact source of this recovery.
+        let attached = TerminalSession {
+            continuity: source.continuity.clone(),
+            ..saved.clone()
+        };
+        if &attached == source {
+            return Ok(());
+        }
     }
+    Err(ProtocolError::new(
+        ProtocolErrorCode::InvalidRequest,
+        "The shared pane's captured terminal differs from the terminal being recovered",
+        false,
+    ))
 }

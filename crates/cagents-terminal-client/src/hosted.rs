@@ -1955,10 +1955,27 @@ fn checked_attachment(
             ),
         ));
     }
-    if correlation != Some(request_id) {
-        return Err(invalid("Checked attachment returned an uncorrelated reply"));
-    }
     match response {
+        Frame::Baseline(ServerEnvelope {
+            request_id: None,
+            message: ServerMessage::HostShuttingDown,
+            ..
+        }) => Err(ConnectionEnd::Retry),
+        Frame::Baseline(ServerEnvelope {
+            message: ServerMessage::Error(error),
+            ..
+        }) if correlation.is_none() || correlation == Some(request_id) => {
+            if error.retryable && error.code != ProtocolErrorCode::ProofMismatch {
+                // No worker was confirmed. A failure event could reach the
+                // pane after this transport retry has already attached it.
+                Err(ConnectionEnd::Retry)
+            } else {
+                Err(reject_handshake(events, published, stop, error))
+            }
+        }
+        _ if correlation != Some(request_id) => {
+            Err(invalid("Checked attachment returned an uncorrelated reply"))
+        }
         Frame::Named(reply) if reply.capability() == Some(AttachCheckedTerminal::CAPABILITY) => {
             let reply = reply
                 .decode_payload::<AttachCheckedTerminalReply>()
@@ -1980,10 +1997,6 @@ fn checked_attachment(
             }
             Ok(reply.terminal)
         }
-        Frame::Baseline(ServerEnvelope {
-            message: ServerMessage::Error(error),
-            ..
-        }) => Err(reject_handshake(events, published, stop, error)),
         _ => Err(invalid("Unexpected checked terminal attachment reply")),
     }
 }
@@ -4335,6 +4348,107 @@ mod tests {
                 "{error}"
             );
             assert!(read_frame::<ClientEnvelope>(&mut stream).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn checked_attachment_retries_transport_refusals_with_its_original_worker_and_cursor() {
+        use cagents::terminal::ipc::capabilities::read_hello;
+
+        let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+        let socket = directory.path().join("daemon.sock");
+        let listener = cagents::descriptor::bind(&socket).unwrap();
+        let pinned = proof("recovery-daemon");
+        let session = session();
+        let worker = uuid::Uuid::new_v4();
+        let handle = HostedTerminalHandle::connect_recovered_at(
+            socket,
+            session.id,
+            pinned.clone(),
+            worker,
+            |_| {},
+        )
+        .unwrap();
+        let capability = AttachCheckedTerminal::CAPABILITY;
+        let mut first_cursors = None;
+        for failure in [
+            Some(ServerMessage::Error(ProtocolError::new(
+                ProtocolErrorCode::QueueFull,
+                "terminal replay queue is full",
+                true,
+            ))),
+            Some(ServerMessage::HostShuttingDown),
+            None,
+        ] {
+            let mut stream = accept_connection(&listener);
+            let hello = read_hello::<ClientEnvelope>(&mut stream, MAX_FRAME_BYTES)
+                .unwrap()
+                .unwrap();
+            assert!(matches!(hello.envelope.request, ClientRequest::Connect {
+                expected_host: Some(ref expected), ref resume,
+            } if expected == &pinned && resume.is_empty()));
+            let welcome = ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: Some(hello.envelope.request_id),
+                proof: pinned.clone(),
+                message: ServerMessage::Response {
+                    response: ServerResponse::Connected {
+                        proof: pinned.clone(),
+                        resumed: Vec::new(),
+                    },
+                },
+            };
+            write_frame(
+                &mut stream,
+                &Capabilities::only(capability).with_frame(welcome),
+            )
+            .unwrap();
+            let Frame::Named(request) = FrameCodec::new(MAX_FRAME_BYTES)
+                .read_decoding(&mut stream, Frame::<ClientEnvelope>::decode)
+                .unwrap()
+                .unwrap()
+            else {
+                panic!("the reconnect must check the recovered worker");
+            };
+            let selection: AttachCheckedTerminal = request.decode_payload().unwrap();
+            assert_eq!(selection.terminal_id, session.id);
+            assert_eq!(selection.worker, worker);
+            let cursors = (selection.after_generation, selection.after_event_sequence);
+            assert_eq!(*first_cursors.get_or_insert(cursors), cursors);
+
+            if let Some(message) = failure {
+                write_frame(
+                    &mut stream,
+                    &ServerEnvelope {
+                        version: PROTOCOL_VERSION,
+                        request_id: None,
+                        proof: pinned.clone(),
+                        message,
+                    },
+                )
+                .unwrap();
+                assert!(read_frame::<ClientEnvelope>(&mut stream).unwrap().is_none());
+            } else {
+                let mut terminal =
+                    TerminalDescriptor::relaunchable(session.id, session.launch.clone(), None);
+                terminal.attached = true;
+                let reply = NamedEnvelope::new(
+                    PROTOCOL_VERSION,
+                    request.request_id,
+                    pinned.clone(),
+                    capability,
+                    AttachCheckedTerminalReply { terminal, worker },
+                )
+                .unwrap();
+                write_frame(&mut stream, &reply.wire()).unwrap();
+                handle.wait_until_attached(Duration::from_secs(2)).unwrap();
+                assert!(
+                    handle
+                        .events()
+                        .try_iter()
+                        .all(|event| { !matches!(event, TerminalEvent::Error { .. }) })
+                );
+            }
         }
     }
 

@@ -6925,6 +6925,93 @@ fn restored_live_terminal(program: &str) -> CardState {
     card
 }
 
+#[test]
+fn an_older_device_can_only_attach_an_exact_live_terminal_on_its_original_daemon() {
+    use crate::terminal::ipc::{
+        ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ServerEnvelope, ServerMessage,
+        ServerResponse, TerminalDescriptor, read_frame, write_frame,
+    };
+    use std::os::unix::net::UnixStream;
+
+    for (original_daemon, live) in [(true, true), (true, false), (false, true)] {
+        let CardKind::Terminal(source) = restored_live_terminal("/bin/sh").kind else {
+            unreachable!()
+        };
+        let mut proof = source.continuity.live_proof().unwrap();
+        if !original_daemon {
+            proof.host_incarnation = "another-daemon".into();
+        }
+        let mut terminal = TerminalDescriptor::relaunchable(source.id, source.launch.clone(), None);
+        if live {
+            terminal.session = source.clone();
+        }
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let server_proof = proof.clone();
+        let server = std::thread::spawn(move || {
+            let connect: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
+            assert!(matches!(connect.request, ClientRequest::Connect { .. }));
+            let respond = |peer: &mut UnixStream, request_id, response| {
+                write_frame(
+                    peer,
+                    &ServerEnvelope {
+                        version: PROTOCOL_VERSION,
+                        request_id: Some(request_id),
+                        proof: server_proof.clone(),
+                        message: ServerMessage::Response { response },
+                    },
+                )
+                .unwrap();
+            };
+            respond(
+                &mut peer,
+                connect.request_id,
+                ServerResponse::Connected {
+                    proof: server_proof.clone(),
+                    resumed: Vec::new(),
+                },
+            );
+            if original_daemon {
+                let list: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
+                assert!(matches!(list.request, ClientRequest::List));
+                respond(
+                    &mut peer,
+                    list.request_id,
+                    ServerResponse::Listed {
+                        terminals: vec![terminal],
+                    },
+                );
+            }
+            assert!(read_frame::<ClientEnvelope>(&mut peer).unwrap().is_none());
+        });
+        let client = crate::control::ControlClient::from_stream(stream).unwrap();
+        let socket = PathBuf::from("/device/legacy-daemon.sock");
+        let selected = recover_device_terminal_on(
+            crate::terminal::ReadyDaemon {
+                socket: socket.clone(),
+                client,
+            },
+            source.clone(),
+            Some(crate::terminal::ipc::named::TerminalRecoveryOpen {
+                explicit_retry: true,
+                options: Default::default(),
+                capture: None,
+            }),
+        );
+        if original_daemon && live {
+            let Ok(Some((recovered, TerminalStartMode::Attach(attached)))) = selected else {
+                panic!("an exact live terminal should keep its legacy attach path");
+            };
+            assert_eq!(recovered.session, source);
+            assert_eq!(recovered.socket, Some(socket));
+            assert_eq!(attached, proof);
+        } else {
+            assert!(matches!(selected, Err(message) if message.contains("Update cagents")));
+        }
+        server.join().unwrap();
+    }
+}
+
 /// All saved owners, including plain shells, use one metadata-only lane.
 #[test]
 fn restored_agents_attach_one_at_a_time_after_visible_cards_start() {
