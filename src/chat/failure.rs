@@ -474,6 +474,22 @@ impl<'a> Failure<'a> {
     }
 }
 
+pub const MISSING_CLAUDE_TRANSCRIPT: &str =
+    "The saved Claude transcript is missing. Restore it to reopen this conversation.";
+
+#[cfg(feature = "host")]
+pub fn missing_claude_transcript(diagnostic: &str) -> String {
+    format!("{MISSING_CLAUDE_TRANSCRIPT}\n\n{diagnostic}")
+}
+
+/// Display the reason and diagnostic separately. This does not assign retry
+/// authority, which is carried by the startup refusal.
+#[cfg(feature = "ui")]
+pub fn missing_claude_transcript_details(message: &str) -> Option<&str> {
+    let (summary, diagnostic) = message.split_once("\n\n")?;
+    (summary == MISSING_CLAUDE_TRANSCRIPT).then_some(diagnostic)
+}
+
 /// A failure's message in one line: its first line of prose, or "Request
 /// failed" for a raw provider payload, which reads as nothing.
 pub fn headline(message: &str) -> &str {

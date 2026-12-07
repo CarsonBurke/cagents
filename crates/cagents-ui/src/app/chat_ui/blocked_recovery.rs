@@ -306,12 +306,8 @@ impl Cagents {
         ))
     }
 
-    pub(in crate::app) fn blocked_failure_source(&self, card: CardId) -> Option<&chat::Session> {
-        self.blocked_failure(card).map(|blocked| &blocked.source)
-    }
-
-    pub(in crate::app) fn blocked_failure_diagnostics(&self, card: CardId) -> Element<'_, Message> {
-        let Some(source) = self.blocked_failure_source(card) else {
+    pub(in crate::app) fn chat_start_diagnostics(&self, card: CardId) -> Element<'_, Message> {
+        let Some(source) = self.blocked_details_source(card) else {
             return iced::widget::Space::new().into();
         };
         let open = self.chat_ui.blocked_details.get(&card) == Some(source);
@@ -327,13 +323,11 @@ impl Cagents {
             .spacing(space::S)
             .into(),
         ];
-        if open && let Some(CardRuntime::Failed(failure)) = self.cards.get(&card) {
+        if open && let Some(details) = self.blocked_details_text(card) {
             rows.push(
-                widget::container(widget::scrollable(widget::selectable_text(
-                    failure.message(),
-                )))
-                .max_height(240)
-                .into(),
+                widget::container(widget::scrollable(widget::selectable_text(details)))
+                    .max_height(240)
+                    .into(),
             );
         }
         widget::column::with_children(rows).spacing(space::S).into()
@@ -370,15 +364,40 @@ impl Cagents {
         (current && shown).then_some(blocked)
     }
 
+    fn missing_transcript_diagnostic(&self, card: CardId) -> Option<(&chat::Session, &str)> {
+        let CardKind::Chat(current) = &self.card_state(card)?.kind else {
+            return None;
+        };
+        let (source, message) = match self.cards.get(&card)? {
+            CardRuntime::Failed(crate::app::terminal_failure::Failure::ChatStart {
+                source,
+                message,
+            }) => (source.as_ref(), message.as_str()),
+            CardRuntime::Chat(runtime) => (&runtime.session, runtime.error.as_deref()?),
+            _ => return None,
+        };
+        if source != current || source.launch.provider != Provider::Claude {
+            return None;
+        }
+        chat::failure::missing_claude_transcript_details(message).map(|details| (source, details))
+    }
+
     /// The refusal whose Details a press may show or copy: a press for a
     /// conversation the card no longer names reveals nothing.
     pub(in crate::app) fn blocked_details_source(&self, card: CardId) -> Option<&chat::Session> {
         self.blocked_failure(card)
             .or_else(|| self.unnamed_agent(card))
             .map(|blocked| &blocked.source)
+            .or_else(|| {
+                self.missing_transcript_diagnostic(card)
+                    .map(|(source, _)| source)
+            })
     }
 
     pub(in crate::app) fn blocked_details_text(&self, card: CardId) -> Option<&str> {
+        if let Some((_, details)) = self.missing_transcript_diagnostic(card) {
+            return Some(details);
+        }
         self.blocked_details_source(card)?;
         match self.cards.get(&card)? {
             CardRuntime::Failed(failure) => Some(failure.message()),

@@ -70,6 +70,8 @@ pub enum Request {
     /// provider configuration chooses it
     /// ([`crate::chat::draft_permission::draft`]).
     DraftPermission { launch: chat::Launch },
+    /// The exact path listed by this device's history catalog.
+    TranscriptMissing { path: PathBuf },
 }
 
 /// Conversations one [`Request::Advanced`] asks about at most.
@@ -97,6 +99,7 @@ pub enum Reply {
     /// One answer per check, in request order.
     Advanced(Vec<bool>),
     DraftPermission(Option<String>),
+    TranscriptMissing(bool),
 }
 
 fn yes() -> bool {

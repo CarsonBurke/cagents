@@ -71,6 +71,7 @@ pub(super) struct State {
     pub(super) loading: bool,
     queued_draft_check: Option<u64>,
     kept_draft_recovery: Option<KeptDraftRecovery>,
+    transcript_check: Option<TranscriptCheck>,
     held_completions: Vec<(uuid::Uuid, ResumeCompletion)>,
     ask_agents_when_writable: bool,
     /// Panes put in place for conversations still being prepared to resume.
@@ -105,6 +106,13 @@ struct KeptDraftRecovery {
     view_generation: u64,
     registry: uuid::Uuid,
     device: crate::device::Device,
+}
+
+struct TranscriptCheck {
+    attempt: u64,
+    card: CardId,
+    path: PathBuf,
+    device: Option<crate::device::Device>,
 }
 
 struct Selection {
@@ -495,6 +503,11 @@ pub enum Action {
     /// What an agent answered when asked for its conversations.
     Listed(Box<Listened>),
     Resume(CardId),
+    TranscriptChecked {
+        generation: u64,
+        attempt: u64,
+        missing: bool,
+    },
     Submit,
     /// The pointer entered the row at this position among the matches, which
     /// becomes the selection.
@@ -1531,20 +1544,24 @@ impl Cagents {
             }
             Action::Listed(listened) => self.resume_listed(*listened),
             Action::Resume(card) => {
-                if !self.resume_ui.open {
+                if !self.resume_ui.open || self.refuse_busy_resume() {
                     return Task::none();
                 }
                 let Some(row) = self.resume_ui.rows.iter().find(|row| row.card == card) else {
                     return Task::none();
                 };
-                let Some(entry) = self.resume_row_entry(row) else {
-                    self.resume_error("This conversation can no longer be resumed.");
-                    return Task::none();
-                };
-                let read_history = entry.session.launch.reads_history_once_gone()
-                    && self.resume_ui.missing.contains(&row.directory);
-                self.resume_saved_conversation_with_intent(entry, read_history)
+                if row.provider == Provider::Claude
+                    && let Source::Found(found) = &row.source
+                {
+                    return self.check_resume_transcript(card, found.path.clone());
+                }
+                self.resume_picked_row(card)
             }
+            Action::TranscriptChecked {
+                generation,
+                attempt,
+                missing,
+            } => self.finish_resume_transcript_check(generation, attempt, missing),
             Action::Submit => {
                 let card = self.resume_ui.selected_row().map(|row| row.card);
                 card.map_or_else(Task::none, |card| self.update_resume(Action::Resume(card)))
@@ -1567,6 +1584,98 @@ impl Cagents {
                     card, attempt, recipient, account, returned,
                 )),
         }
+    }
+
+    fn check_resume_transcript(&mut self, card: CardId, path: PathBuf) -> Task<Message> {
+        let state = &mut self.resume_ui;
+        let device = crate::device::selected().cloned();
+        let remote = device.is_some();
+        state.attempts = state.attempts.wrapping_add(1);
+        let attempt = state.attempts;
+        let generation = state.generation;
+        state.transcript_check = Some(TranscriptCheck {
+            attempt,
+            card,
+            path: path.clone(),
+            device,
+        });
+        state.error = None;
+        state.loading = true;
+        cosmic::task::future(async move {
+            let missing = tokio::task::spawn_blocking(move || {
+                if remote {
+                    history::remote::transcript_missing(path)
+                } else {
+                    history::transcript_missing(&path)
+                }
+            })
+            .await
+            .unwrap_or(false);
+            Message::ResumeConversation(Action::TranscriptChecked {
+                generation,
+                attempt,
+                missing,
+            })
+        })
+    }
+
+    fn finish_resume_transcript_check(
+        &mut self,
+        generation: u64,
+        attempt: u64,
+        missing: bool,
+    ) -> Task<Message> {
+        let state = &mut self.resume_ui;
+        if !state.open
+            || state.generation != generation
+            || state
+                .transcript_check
+                .as_ref()
+                .is_none_or(|check| check.attempt != attempt)
+        {
+            return Task::none();
+        }
+        let check = state.transcript_check.take().unwrap();
+        state.loading = false;
+        if check.device.as_ref() != crate::device::selected() {
+            return Task::none();
+        }
+        let Some(row) = state.rows.iter().find(|row| {
+            row.card == check.card
+                && matches!(&row.source, Source::Found(found) if found.path == check.path)
+        }) else {
+            return Task::none();
+        };
+        // A live attachment or ongoing close can have appeared while the
+        // check ran. Its existing owner decides whether reopening is possible.
+        let has_attachment = self.resume_row_entry(row).is_some_and(|entry| {
+            self.existing_conversation_card(&entry.session, None)
+                .is_some()
+                || self.has_background_close(&entry.session)
+        });
+        if !missing || has_attachment {
+            return self.resume_picked_row(check.card);
+        }
+        let state = &mut self.resume_ui;
+        let selected = state.selection_to_keep();
+        state.rows.retain(|row| row.card != check.card);
+        state.preview = None;
+        self.resume_rows_changed(selected);
+        self.resume_error(chat::failure::MISSING_CLAUDE_TRANSCRIPT);
+        self.reveal_resume_selection()
+    }
+
+    fn resume_picked_row(&mut self, card: CardId) -> Task<Message> {
+        let Some(row) = self.resume_ui.rows.iter().find(|row| row.card == card) else {
+            return Task::none();
+        };
+        let Some(entry) = self.resume_row_entry(row) else {
+            self.resume_error("This conversation can no longer be resumed.");
+            return Task::none();
+        };
+        let read_history = entry.session.launch.reads_history_once_gone()
+            && self.resume_ui.missing.contains(&row.directory);
+        self.resume_saved_conversation_with_intent(entry, read_history)
     }
 
     fn resume_row_entry(&self, row: &Row) -> Option<SavedConversation> {
@@ -3524,7 +3633,8 @@ impl Cagents {
         let state = &mut self.resume_ui;
         let checking_queue = state.queued_draft_check.take().is_some();
         let checking_destination = state.kept_draft_recovery.take().is_some();
-        if checking_queue || checking_destination {
+        let checking_transcript = state.transcript_check.take().is_some();
+        if checking_queue || checking_destination || checking_transcript {
             state.loading = false;
         }
         state.open = false;
@@ -3708,6 +3818,69 @@ mod tests {
             open: false,
             updated_at_unix_ms: 1,
         }
+    }
+
+    #[tokio::test]
+    async fn a_removed_claude_transcript_withdraws_only_its_discovered_row() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("discovered.jsonl");
+        std::fs::write(&path, "fixture transcript").unwrap();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.resume_ui.open = true;
+        let row = Row::found(
+            catalog::Found {
+                seed: 0,
+                path: path.clone(),
+                title: "Discovered conversation".into(),
+                summary: Arc::new(scan::Summary {
+                    directory: directory.path().into(),
+                    ..Default::default()
+                }),
+                bytes: 10,
+                titled: true,
+                named: true,
+                updated_at_unix_ms: 2,
+            },
+            Provider::Claude,
+            "Fixture".into(),
+            "Project".into(),
+        );
+        let discovered = row.card;
+        let saved = Row::saved(saved(directory.path()), "Fixture".into(), "Project".into());
+        let retained = saved.card;
+        app.resume_ui.rows = vec![row, saved];
+        app.refilter_resume();
+        std::fs::remove_file(&path).unwrap();
+
+        let check = app.update_resume(Action::Resume(discovered));
+        assert!(app.resume_ui.loading);
+        let mut replies = iced::runtime::task::into_stream(check).unwrap();
+        let Some(iced::runtime::Action::Output(cosmic::Action::App(Message::ResumeConversation(
+            reply @ Action::TranscriptChecked { missing: true, .. },
+        )))) = replies.next().await
+        else {
+            panic!("the real check must confirm the missing transcript");
+        };
+        let old = reply.clone();
+        drop(app.update_resume(reply));
+        assert!(app.resume_ui.open);
+        assert!(!app.resume_ui.loading);
+        assert_eq!(app.resume_ui.rows.len(), 1);
+        assert_eq!(app.resume_ui.rows[0].card, retained);
+        assert_eq!(
+            app.resume_ui.error.as_deref(),
+            Some(chat::failure::MISSING_CLAUDE_TRANSCRIPT)
+        );
+        assert!(app.card_state(discovered).is_none());
+
+        drop(app.update_resume(Action::Close));
+        app.resume_ui.open = true;
+        app.resume_ui.error = None;
+        drop(app.update_resume(old));
+        assert!(
+            app.resume_ui.error.is_none(),
+            "a closed picker does not accept an old receipt"
+        );
     }
 
     /// Delivers `entries` to an open picker as indexing would.

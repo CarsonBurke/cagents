@@ -485,6 +485,43 @@ fn a_stopped_pane_follows_a_new_conversation_another_window_started() {
 }
 
 #[test]
+fn missing_claude_transcript_details_keep_retry_and_follow_the_exact_chat() {
+    let (mut app, card) = blocked_app(true, true, true);
+    let CardKind::Chat(source) = &mut app.card_state_mut(card).unwrap().kind else {
+        panic!("the fixture must have a saved chat");
+    };
+    source.launch.provider = Provider::Claude;
+    let source = source.clone();
+    app.chat_ui.blocked_starts.remove(&card);
+    let diagnostic = "/fixture/claude/projects/project/transcript.jsonl";
+    app.cards.insert(
+        card,
+        CardRuntime::Failed(terminal_failure::Failure::ChatStart {
+            source: Box::new(source.clone()),
+            message: format!(
+                "{}\n\n{diagnostic}",
+                chat::failure::MISSING_CLAUDE_TRANSCRIPT
+            ),
+        }),
+    );
+    assert_eq!(app.blocked_details_text(card), Some(diagnostic));
+    assert!(!app.chat_retry_blocked(card));
+    let (_, clicks) = frame(app.chat_start_diagnostics(card), 520.0, Some("Details"));
+    assert!(
+        matches!(&clicks[..], [Message::ChatUi(Action::ToggleBlockedDetails(found, original))] if *found == card && *original == source)
+    );
+    for click in clicks {
+        drop(app.update(click));
+    }
+    assert_eq!(app.chat_ui.blocked_details.get(&card), Some(&source));
+    let CardKind::Chat(replacement) = &mut app.card_state_mut(card).unwrap().kind else {
+        panic!("the replacement retains the pane's allocation");
+    };
+    replacement.id = TerminalId::new();
+    assert!(app.blocked_details_text(card).is_none());
+}
+
+#[test]
 fn a_startup_refusal_follows_the_peers_fresh_chat_on_either_side_of_projection() {
     for peer_first in [false, true] {
         let (mut app, card) = shared_blocked_app();

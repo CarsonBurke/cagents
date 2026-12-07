@@ -52,6 +52,28 @@ fn ask(request: &Request) -> Result<Reply, String> {
     Ok(serde_json::from_str(&reply).unwrap())
 }
 
+#[test]
+fn checking_one_transcript_distinguishes_removal_from_a_dangling_link() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("transcript.jsonl");
+    let request = Request::TranscriptMissing { path: path.clone() };
+    std::fs::write(&path, "saved record").unwrap();
+    assert!(matches!(
+        ask(&request).unwrap(),
+        Reply::TranscriptMissing(false)
+    ));
+    std::fs::remove_file(&path).unwrap();
+    assert!(matches!(
+        ask(&request).unwrap(),
+        Reply::TranscriptMissing(true)
+    ));
+    std::os::unix::fs::symlink("absent.jsonl", &path).unwrap();
+    assert!(matches!(
+        ask(&request).unwrap(),
+        Reply::TranscriptMissing(false)
+    ));
+}
+
 fn open(seeds: Vec<crate::chat::Launch>, check: Vec<PathBuf>) -> (String, usize, Vec<PathBuf>) {
     match ask(&Request::Open {
         seeds,

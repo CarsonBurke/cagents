@@ -68,6 +68,16 @@ pub fn missing_directories<'a>(
         .collect()
 }
 
+/// Verify the absence of a discovered transcript without following its leaf.
+/// An unreadable file or a dangling link still needs the normal open path.
+pub fn transcript_missing(path: &Path) -> bool {
+    path.is_absolute()
+        && path
+            .extension()
+            .is_some_and(|extension| extension == "jsonl")
+        && matches!(std::fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+}
+
 /// What one page of a listing read: the conversations among its
 /// transcripts, newest first, how far into the listing it read, and the
 /// directories those conversations ran in that no longer exist.
