@@ -10,6 +10,7 @@ import dev.cagents.mobile.client.RemoteController
 import dev.cagents.mobile.client.RequestFailed
 import dev.cagents.mobile.protocol.Call
 import dev.cagents.mobile.protocol.Feature
+import dev.cagents.mobile.protocol.PushProof
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -45,7 +46,12 @@ class PushRegistrar(
 ) {
     private val allowed = MutableStateFlow(notifications.allowed)
     private val fingerprint = MutableStateFlow<String?>(null)
-    private val connected = controller.state.map { it.connection == ConnectionState.Connected }.distinctUntilChanged()
+
+    /** This connection's challenge, as its welcome gave it; null while not connected. */
+    private val challenge = MutableStateFlow<String?>(null)
+
+    /** The challenge of the connection the computer last took the registration on. */
+    private val registeredOn = MutableStateFlow<String?>(null)
 
     private data class Local(val enabled: Boolean, val allowed: Boolean, val unavailable: Boolean, val fingerprint: String?)
 
@@ -54,9 +60,9 @@ class PushRegistrar(
         settings,
         store.offer,
         combine(store.subscription, store.receipt, ::Pair),
-        connected,
-    ) { local, settings, offer, (subscription, receipt), connected ->
-        facts(local, settings, offer, subscription, receipt, connected)
+        combine(challenge, registeredOn, ::Pair),
+    ) { local, settings, offer, (subscription, receipt), (challenge, registeredOn) ->
+        facts(local, settings, offer, subscription, receipt, challenge, registeredOn)
     }.stateIn(scope, SharingStarted.Eagerly, currentFacts())
 
     private fun currentFacts() = facts(
@@ -65,7 +71,8 @@ class PushRegistrar(
         store.offer.value,
         store.subscription.value,
         store.receipt.value,
-        controller.state.value.connection == ConnectionState.Connected,
+        challenge.value,
+        registeredOn.value,
     )
 
     private fun facts(
@@ -74,7 +81,8 @@ class PushRegistrar(
         offer: Offer?,
         subscription: Subscription?,
         receipt: Receipt?,
-        connected: Boolean,
+        challenge: String?,
+        registeredOn: String?,
     ): PushFacts {
         val instance = settings.computerId.takeIf { settings.isComplete }
         return PushFacts(
@@ -84,7 +92,8 @@ class PushRegistrar(
             vapid = offer?.takeIf { it.instance == instance }?.vapid,
             subscription = subscription,
             unavailable = local.unavailable,
-            connected = connected,
+            challenge = challenge,
+            registeredOn = registeredOn,
             fingerprint = local.fingerprint,
             receipt = receipt,
         )
@@ -112,12 +121,18 @@ class PushRegistrar(
                 .map { state -> state.welcome.takeIf { state.connection == ConnectionState.Connected } }
                 .distinctUntilChanged()
                 .collect { welcome ->
-                    welcome ?: return@collect
-                    val vapid = welcome.push?.vapid?.takeIf { welcome.supports(Feature.PushWake) && it.isNotBlank() }
+                    // Steps refused on another connection may be taken on this one.
+                    synchronized(refused) { refused.clear() }
+                    if (welcome == null) {
+                        challenge.value = null
+                        return@collect
+                    }
+                    val push = welcome.push?.takeIf { welcome.supports(Feature.PushWake) }
+                    val vapid = push?.vapid?.takeIf { it.isNotBlank() }
                     store.setOffer(Offer(settings.value.computerId, vapid))
+                    challenge.value = push?.challenge?.takeIf { PushProof.challenge(it) != null }
                 }
         }
-        scope.launch { connected.collect { if (!it) synchronized(refused) { refused.clear() } } }
         scope.launch {
             facts.collectLatest { facts ->
                 val step = PushPlan.next(facts) ?: return@collectLatest
@@ -172,16 +187,36 @@ class PushRegistrar(
             }
             is PushStep.Register -> tell(step) {
                 val subscription = step.subscription
-                controller.registerPush(
-                    Call.RegisterPush(step.fingerprint, subscription.endpoint!!, subscription.p256dh!!, subscription.auth!!),
-                )
+                val endpoint = subscription.endpoint!!
+                val p256dh = subscription.p256dh!!
+                val auth = subscription.auth!!
+                val proof = PushProof.register(PushProof.challenge(step.challenge)!!, step.fingerprint, endpoint, p256dh, auth)
+                val signature = sign(step.fingerprint, proof) ?: return@tell
+                controller.registerPush(Call.RegisterPush(step.fingerprint, endpoint, p256dh, auth, signature))
                 store.setReceipt(subscription.receipt(step.fingerprint))
+                registeredOn.value = step.challenge
             }
             is PushStep.Unregister -> tell(step) {
-                controller.unregisterPush(step.fingerprint)
+                val proof = PushProof.unregister(PushProof.challenge(step.challenge)!!, step.fingerprint)
+                val signature = sign(step.fingerprint, proof) ?: return@tell
+                controller.unregisterPush(Call.UnregisterPush(step.fingerprint, signature))
                 store.setReceipt(null)
             }
         }
+    }
+
+    /**
+     * The phone key's signature over [proof], as the computer reads it, or
+     * null when the key isn't the one [fingerprint] names any more: a
+     * registration made with the old key is the computer's to forget.
+     */
+    private suspend fun sign(fingerprint: String, proof: ByteArray): String? = withContext(Dispatchers.IO) {
+        val key = PhoneKey.get(context)
+        if (key.fingerprint != fingerprint) {
+            Log.w(TAG, "The phone's key changed; not signing for the old one")
+            return@withContext null
+        }
+        PushProof.ed25519(key.sign(proof))
     }
 
     private suspend fun tell(step: PushStep, request: suspend () -> Unit) {

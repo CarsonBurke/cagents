@@ -63,9 +63,11 @@ enum class Feature(override val wire: String) : WireEnum {
 /**
  * What the phone registers with its push service: [vapid] is the computer's
  * P-256 public key, base64url, which signs every wake it sends.
+ * [challenge], drawn for this connection, is what the phone signs to tell
+ * the computer its endpoint; see [PushProof].
  */
 @Serializable
-data class PushOffer(val vapid: String)
+data class PushOffer(val vapid: String, val challenge: String? = null)
 
 @Serializable
 data class RemoteError(

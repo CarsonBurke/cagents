@@ -20,7 +20,8 @@ class PushPlanTest {
         vapid = "key",
         subscription = null,
         unavailable = false,
-        connected = true,
+        challenge = "c1",
+        registeredOn = null,
         fingerprint = "SHA256:phone",
         receipt = null,
     )
@@ -34,21 +35,24 @@ class PushPlanTest {
     @Test
     fun theComputerHearsOfTheEndpointOnceItIsReady() {
         assertNull(PushPlan.next(on.copy(subscription = Subscription("pc", "key"))))
-        assertEquals(PushStep.Register(ready, "SHA256:phone"), PushPlan.next(on.copy(subscription = ready)))
+        assertEquals(PushStep.Register(ready, "SHA256:phone", "c1"), PushPlan.next(on.copy(subscription = ready)))
         assertEquals(PushStatus.On, PushPlan.status(on.copy(subscription = ready)))
     }
 
     @Test
-    fun theComputerHearsOnlyWhileConnectedAndOnlyOnce() {
-        assertNull(PushPlan.next(on.copy(subscription = ready, connected = false)))
-        assertNull(PushPlan.next(on.copy(subscription = ready, receipt = ready.receipt("SHA256:phone"))))
+    fun theComputerHearsOnlyWhileConnectedAndOncePerConnection() {
+        assertNull(PushPlan.next(on.copy(subscription = ready, challenge = null)))
+        val registered = on.copy(subscription = ready, receipt = ready.receipt("SHA256:phone"), registeredOn = "c1")
+        assertNull(PushPlan.next(registered))
+        // The next connection hears of it again, signed for that connection.
+        assertEquals(PushStep.Register(ready, "SHA256:phone", "c2"), PushPlan.next(registered.copy(challenge = "c2")))
         // A new endpoint, or a new phone key, is news to it.
         assertEquals(
-            PushStep.Register(ready, "SHA256:phone"),
+            PushStep.Register(ready, "SHA256:phone", "c1"),
             PushPlan.next(on.copy(subscription = ready, receipt = Receipt("pc", "SHA256:phone", "https://push.example/0"))),
         )
         assertEquals(
-            PushStep.Register(ready, "SHA256:phone"),
+            PushStep.Register(ready, "SHA256:phone", "c1"),
             PushPlan.next(on.copy(subscription = ready, receipt = Receipt("pc", "SHA256:old", ready.endpoint!!))),
         )
     }
@@ -64,8 +68,8 @@ class PushPlanTest {
     fun turningOffUndoesBothAndTellsTheComputerWhenItCan() {
         val off = on.copy(enabled = false, subscription = ready, receipt = ready.receipt("SHA256:phone"))
         assertEquals(PushStep.Unsubscribe("pc"), PushPlan.next(off))
-        assertEquals(PushStep.Unregister("SHA256:phone"), PushPlan.next(off.copy(subscription = null)))
-        assertNull(PushPlan.next(off.copy(subscription = null, connected = false)))
+        assertEquals(PushStep.Unregister("SHA256:phone", "c1"), PushPlan.next(off.copy(subscription = null)))
+        assertNull(PushPlan.next(off.copy(subscription = null, challenge = null)))
         assertNull(PushPlan.next(off.copy(subscription = null, receipt = null)))
         assertEquals(PushStatus.Off, PushPlan.status(off))
     }
@@ -78,7 +82,7 @@ class PushPlanTest {
         // Blocked after registering: undone, and the computer told.
         val since = blocked.copy(subscription = ready, receipt = ready.receipt("SHA256:phone"))
         assertEquals(PushStep.Unsubscribe("pc"), PushPlan.next(since))
-        assertEquals(PushStep.Unregister("SHA256:phone"), PushPlan.next(since.copy(subscription = null)))
+        assertEquals(PushStep.Unregister("SHA256:phone", "c1"), PushPlan.next(since.copy(subscription = null)))
     }
 
     @Test

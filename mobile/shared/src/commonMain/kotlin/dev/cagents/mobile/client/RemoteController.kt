@@ -449,8 +449,8 @@ class RemoteController(
     /** Asks the computer to wake this phone; see [Call.RegisterPush]. */
     suspend fun registerPush(request: Call.RegisterPush) = call(request)
 
-    /** Asks the computer to stop waking the phone whose key is [fingerprint]. */
-    suspend fun unregisterPush(fingerprint: String) = call(Call.UnregisterPush(fingerprint))
+    /** Asks the computer to stop waking this phone; see [Call.UnregisterPush]. */
+    suspend fun unregisterPush(request: Call.UnregisterPush) = call(request)
 
     private suspend fun call(call: Call) {
         val bridge = current ?: throw ConnectionLost("Not connected to the computer.")

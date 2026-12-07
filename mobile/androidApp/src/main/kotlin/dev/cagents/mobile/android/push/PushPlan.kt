@@ -40,8 +40,17 @@ data class PushFacts(
     val subscription: Subscription?,
     /** Whether the distributor turned the phone down, as without Google Play services. */
     val unavailable: Boolean,
-    /** Whether the app is connected to the paired computer now. */
-    val connected: Boolean,
+    /**
+     * The challenge the paired computer drew for this connection, which
+     * the phone signs to register or unregister; null while not connected.
+     */
+    val challenge: String?,
+    /**
+     * The challenge of the connection the computer last took the
+     * registration on. The computer forgets a registration when the phone
+     * pairs again, so the phone registers once on every connection.
+     */
+    val registeredOn: String?,
     /** The phone's key; null until it has loaded. */
     val fingerprint: String?,
     val receipt: Receipt?,
@@ -54,11 +63,11 @@ sealed interface PushStep {
     /** Give up the distributor's endpoint for [instance]. */
     data class Unsubscribe(val instance: String) : PushStep
 
-    /** Ask the computer to wake the phone at [subscription]'s endpoint. */
-    data class Register(val subscription: Subscription, val fingerprint: String) : PushStep
+    /** Ask the computer to wake the phone at [subscription]'s endpoint, signing [challenge]. */
+    data class Register(val subscription: Subscription, val fingerprint: String, val challenge: String) : PushStep
 
-    /** Ask the computer to stop waking the phone whose key is [fingerprint]. */
-    data class Unregister(val fingerprint: String) : PushStep
+    /** Ask the computer to stop waking the phone whose key is [fingerprint], signing [challenge]. */
+    data class Unregister(val fingerprint: String, val challenge: String) : PushStep
 }
 
 /** What Settings says of notifications. */
@@ -86,16 +95,17 @@ object PushPlan {
         val current = subscription != null && subscription.instance == facts.instance && subscription.vapid == facts.vapid
         if (subscription != null && (!wanted || !current)) return PushStep.Unsubscribe(subscription.instance)
         if (wanted && subscription == null) return PushStep.Subscribe(facts.instance!!, facts.vapid!!)
-        if (!facts.connected) return null
+        val challenge = facts.challenge ?: return null
         val receipt = facts.receipt?.takeIf { it.instance == facts.instance }
         if (wanted) {
             val fingerprint = facts.fingerprint ?: return null
-            if (subscription != null && subscription.ready && receipt != subscription.receipt(fingerprint)) {
-                return PushStep.Register(subscription, fingerprint)
+            if (subscription == null || !subscription.ready) return null
+            if (receipt != subscription.receipt(fingerprint) || facts.registeredOn != challenge) {
+                return PushStep.Register(subscription, fingerprint, challenge)
             }
             return null
         }
-        return receipt?.let { PushStep.Unregister(it.fingerprint) }
+        return receipt?.let { PushStep.Unregister(it.fingerprint, challenge) }
     }
 
     fun status(facts: PushFacts): PushStatus = when {

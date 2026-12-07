@@ -172,24 +172,39 @@ sealed class Call(val op: String) {
      * Asks the computer to wake this phone at [endpoint], encrypting each
      * wake to [p256dh] and [auth]. [fingerprint], sent as `phone`, is the
      * phone's SSH key, as the computer's authorized_keys shows it, which the
-     * registration belongs to.
+     * registration belongs to; [signature] is that key's over
+     * [PushProof.register] with this connection's challenge.
      */
-    data class RegisterPush(val fingerprint: String, val endpoint: String, val p256dh: String, val auth: String) :
-        Call("notifications.register") {
+    data class RegisterPush(
+        val fingerprint: String,
+        val endpoint: String,
+        val p256dh: String,
+        val auth: String,
+        val signature: String,
+    ) : Call("notifications.register") {
         override fun params() = buildJsonObject {
             put("phone", fingerprint)
             put("endpoint", endpoint)
             put("p256dh", p256dh)
             put("auth", auth)
+            put("signature", signature)
         }
 
         // The endpoint and keys address this phone; they stay out of logs.
         override fun toString() = "RegisterPush($fingerprint)"
     }
 
-    /** Asks the computer to stop waking the phone whose SSH key is [fingerprint]. */
-    data class UnregisterPush(val fingerprint: String) : Call("notifications.unregister") {
-        override fun params() = buildJsonObject { put("phone", fingerprint) }
+    /**
+     * Asks the computer to stop waking the phone whose SSH key is
+     * [fingerprint]; [signature] is that key's over [PushProof.unregister].
+     */
+    data class UnregisterPush(val fingerprint: String, val signature: String) : Call("notifications.unregister") {
+        override fun params() = buildJsonObject {
+            put("phone", fingerprint)
+            put("signature", signature)
+        }
+
+        override fun toString() = "UnregisterPush($fingerprint)"
     }
 
     sealed class OnSession(op: String) : Call(op) {
