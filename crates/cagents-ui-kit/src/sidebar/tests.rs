@@ -12021,9 +12021,15 @@ fn a_row_being_deleted_is_inert_and_a_failed_one_offers_a_retry() {
         }
     }
 
-    entry.worktrees[1].deletion = Some(RowDeletion::Failed("The worktree has changes".into()));
-    entry.channels[0].deletion = Some(RowDeletion::Failed("Daemon unreachable".into()));
-    let model = SidebarModel::ready(SidebarMode::Expanded, vec![entry]);
+    entry.worktrees[1].deletion = Some(RowDeletion::Failed {
+        reason: "The worktree has changes".into(),
+        can_keep: true,
+    });
+    entry.channels[0].deletion = Some(RowDeletion::Failed {
+        reason: "Daemon unreachable".into(),
+        can_keep: true,
+    });
+    let model = SidebarModel::ready(SidebarMode::Expanded, vec![entry.clone()]);
     let actions = frame_enter_presses(&renderer, body(&model, &state, false, false));
     assert!(
         opens(&actions, doomed),
@@ -12069,6 +12075,18 @@ fn a_row_being_deleted_is_inert_and_a_failed_one_offers_a_retry() {
             .any(|name| name.ends_with("could not be deleted: The worktree has changes")),
         "{names:?}"
     );
+    entry.channels[0].deletion = Some(RowDeletion::Failed {
+        reason: "Daemon unreachable".into(),
+        can_keep: false,
+    });
+    let model = SidebarModel::ready(SidebarMode::Expanded, vec![entry]);
+    let actions = frame_enter_presses(&renderer, body(&model, &state, false, false));
+    assert!(actions.contains(&SidebarAction::RetryChannelDeletion {
+        channel_id: channel
+    }));
+    assert!(!actions.contains(&SidebarAction::DismissChannelDeletion {
+        channel_id: channel
+    }));
 }
 
 #[test]

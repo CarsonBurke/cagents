@@ -534,7 +534,11 @@ pub struct WorktreeOperationRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RowDeletion {
     Deleting,
-    Failed(Box<str>),
+    Failed {
+        reason: Box<str>,
+        /// The user may keep this row only while its parent remains open.
+        can_keep: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9579,7 +9583,7 @@ fn rail_deletion_badges(
 ) -> rail::Badges {
     match deletion {
         Some(RowDeletion::Deleting) => rail::Badges::busy(),
-        Some(RowDeletion::Failed(_)) => rail::Badges::warning(),
+        Some(RowDeletion::Failed { .. }) => rail::Badges::warning(),
         None => rail::Badges::attention(attention),
     }
 }
@@ -9594,7 +9598,7 @@ fn rail_tooltip(
     let tip = crate::interaction::RichTip::new(tooltip.to_owned());
     match deletion.filter(|_| compact) {
         Some(RowDeletion::Deleting) => tip.note("Deleting…").into(),
-        Some(RowDeletion::Failed(reason)) => {
+        Some(RowDeletion::Failed { reason, .. }) => {
             tip.error(format!("Could not delete: {reason}")).into()
         }
         None => tooltip.to_owned().into(),
@@ -9628,10 +9632,10 @@ fn with_failed_deletion_answers(
     label: &str,
     answers: FailedDeletionAnswers,
 ) -> Element<'static, SidebarAction> {
-    if compact || !matches!(deletion, Some(RowDeletion::Failed(_))) {
+    let Some(RowDeletion::Failed { can_keep, .. }) = deletion.filter(|_| !compact) else {
         return row;
-    }
-    widget::row::with_capacity(3)
+    };
+    let mut row = widget::row::with_capacity(3)
         .align_y(Alignment::Center)
         .push(row)
         .push(icon_action(
@@ -9639,14 +9643,16 @@ fn with_failed_deletion_answers(
             format!("Retry deleting {label}"),
             answers.retry,
             answers.retry_id,
-        ))
-        .push(icon_action(
+        ));
+    if *can_keep {
+        row = row.push(icon_action(
             Icon::Close,
             format!("Keep {label} and dismiss the failed deletion"),
             answers.dismiss,
             answers.dismiss_id,
-        ))
-        .into()
+        ));
+    }
+    row.into()
 }
 
 /// A row's accessible name with the deletion it is part of.
@@ -9659,7 +9665,7 @@ fn with_deletion_name(
     match deletion {
         None => name,
         Some(RowDeletion::Deleting) => Cow::Owned(format!("Deleting {kind} {label}")),
-        Some(RowDeletion::Failed(reason)) => {
+        Some(RowDeletion::Failed { reason, .. }) => {
             Cow::Owned(format!("{name}, could not be deleted: {reason}"))
         }
     }
@@ -9732,7 +9738,7 @@ fn channel_view(
     if !compact {
         match deletion {
             Some(RowDeletion::Deleting) => content = content.push(design::caption("Deleting…")),
-            Some(RowDeletion::Failed(reason)) => {
+            Some(RowDeletion::Failed { reason, .. }) => {
                 content = content.push(deletion_failed_badge(reason))
             }
             None => {}
@@ -10423,7 +10429,7 @@ fn worktree_view(
     if !compact {
         match deletion {
             Some(RowDeletion::Deleting) => content = content.push(design::caption("Deleting…")),
-            Some(RowDeletion::Failed(reason)) => {
+            Some(RowDeletion::Failed { reason, .. }) => {
                 content = content.push(deletion_failed_badge(reason))
             }
             None => {}

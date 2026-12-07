@@ -795,13 +795,16 @@ impl State {
         self.dialog.is_some()
     }
 
-    fn row_deletion(&self, id: ChannelId) -> Option<crate::sidebar::RowDeletion> {
+    fn row_deletion(&self, id: ChannelId, can_keep: bool) -> Option<crate::sidebar::RowDeletion> {
         if self.deleting.contains_key(&id) {
             return Some(crate::sidebar::RowDeletion::Deleting);
         }
         self.failed
             .get(&id)
-            .map(|reason| crate::sidebar::RowDeletion::Failed(reason.as_str().into()))
+            .map(|reason| crate::sidebar::RowDeletion::Failed {
+                reason: reason.as_str().into(),
+                can_keep,
+            })
     }
 
     #[cfg(test)]
@@ -1047,7 +1050,9 @@ impl Cagents {
                 self.delete_channel(id)
             }
             Action::DismissFailed(id) => {
-                if self.channel_ui.failed.remove(&id).is_some() {
+                if self.can_keep_channel_after_failed_delete(id)
+                    && self.channel_ui.failed.remove(&id).is_some()
+                {
                     self.resolve_notice(NoticeKey::ChannelDelete(id));
                     self.refresh_sidebar_channels();
                 }
@@ -1098,6 +1103,7 @@ impl Cagents {
                 // Declining to delete a channel whose deletion failed is the
                 // answer to that failure, so its row stops asking.
                 if let Some(dismissed) = self.channel_ui.dialog.take()
+                    && self.can_keep_channel_after_failed_delete(dismissed.channel)
                     && self.channel_ui.failed.remove(&dismissed.channel).is_some()
                 {
                     self.refresh_sidebar_channels();
@@ -2777,6 +2783,14 @@ impl Cagents {
         (!ready.is_empty()).then(|| self.delete_channels(ready, false))
     }
 
+    fn can_keep_channel_after_failed_delete(&self, id: ChannelId) -> bool {
+        !self.durable.channels.iter().any(|channel| {
+            channel.id == id
+                && channel.shared
+                && self.project_ui.closing.contains_key(&channel.project_id)
+        })
+    }
+
     /// A closing project has already lost its registry channels. Keep local
     /// cleanup available until it succeeds.
     pub(super) fn keeps_registry_removed_channel(&self, id: ChannelId) -> bool {
@@ -3271,6 +3285,7 @@ impl Cagents {
             // Only the oldest such channel is the checkout's, as the host
             // decides; this loop meets channels oldest first.
             let mut main_checkout_found = false;
+            let project_is_closing = self.project_ui.closing.contains_key(&project.id);
             // Only a channel with an explicit checkout needs the index.
             // Share it among the project's channels, so status refreshes
             // never walk all worktrees once per channel.
@@ -3292,7 +3307,8 @@ impl Cagents {
                     Cow::Borrowed(channel.title.as_str())
                 };
                 let selected = durable.active_channel == Some(channel.id);
-                let deletion = channel_ui.row_deletion(channel.id);
+                let deletion =
+                    channel_ui.row_deletion(channel.id, !(project_is_closing && channel.shared));
                 let mut conversations = BTreeMap::<_, sidebar::AttentionSummary>::new();
                 let mut chats = 0;
                 let mut has_panes = false;
@@ -5351,8 +5367,24 @@ pub(in crate::app) mod tests {
         assert!(channel_exists(&app, doomed));
         drop(app.retire_registry_removed_channel(doomed));
         assert!(channel_exists(&app, doomed));
+        let deletion = app.sidebar_model.projects[0]
+            .channels
+            .iter()
+            .find(|row| row.id == doomed)
+            .unwrap()
+            .deletion
+            .clone();
+        assert!(matches!(
+            deletion,
+            Some(RowDeletion::Failed {
+                can_keep: false,
+                ..
+            })
+        ));
+        drop(app.handle_channel_ui(Action::DismissFailed(doomed)));
         assert!(app.channel_ui.failed.contains_key(&doomed));
         assert!(app.card_state(card).unwrap().existence.is_open());
+        assert!(app.project_ui.close_in_flight.is_empty());
         drop(app.finish_terminal_start(card));
         drop(app.handle_channel_ui(Action::RetryFailed(doomed)));
         assert!(app.channel_ui.closing_sessions(doomed));
@@ -5951,7 +5983,10 @@ pub(in crate::app) mod tests {
         assert!(!app.channel_ui.is_deleting(doomed));
         assert_eq!(
             deletion(&app),
-            Some(RowDeletion::Failed("the daemon is unreachable".into()))
+            Some(RowDeletion::Failed {
+                reason: "the daemon is unreachable".into(),
+                can_keep: true,
+            })
         );
         assert_eq!(
             app.status
@@ -6086,7 +6121,7 @@ pub(in crate::app) mod tests {
             app.channel_ui.close_operation(doomed),
             Err("the daemon is unreachable".into()),
         ));
-        assert!(matches!(deletion(&app), Some(RowDeletion::Failed(_))));
+        assert!(matches!(deletion(&app), Some(RowDeletion::Failed { .. })));
 
         let _ = app.handle_channel_ui(Action::DismissFailed(doomed));
         assert_eq!(deletion(&app), None);

@@ -360,7 +360,10 @@ impl State {
             .get(&worktree)
             .map(|deletion| match &deletion.failure {
                 None => crate::sidebar::RowDeletion::Deleting,
-                Some(reason) => crate::sidebar::RowDeletion::Failed(reason.as_str().into()),
+                Some(reason) => crate::sidebar::RowDeletion::Failed {
+                    reason: reason.as_str().into(),
+                    can_keep: true,
+                },
             })
     }
 
@@ -6418,7 +6421,10 @@ pub(in crate::app) mod tests {
             target: target.clone(),
             result: Err("fatal: cannot remove".into()),
         });
-        let failed = Some(RowDeletion::Failed("fatal: cannot remove".into()));
+        let failed = Some(RowDeletion::Failed {
+            reason: "fatal: cannot remove".into(),
+            can_keep: true,
+        });
         assert_eq!(row(&app, id).unwrap().deletion, failed);
         assert!(!app.project_ui.deleting_directory(&linked.path));
         assert!(
@@ -6490,7 +6496,7 @@ pub(in crate::app) mod tests {
         });
         assert!(matches!(
             row(&app, id).unwrap().deletion,
-            Some(RowDeletion::Failed(_))
+            Some(RowDeletion::Failed { .. })
         ));
 
         let _ = app.handle_project_action(Action::DismissFailedDelete(id));
