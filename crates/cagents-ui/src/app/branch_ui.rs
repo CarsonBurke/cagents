@@ -338,9 +338,9 @@ impl Cagents {
                 .group(area)
                 .and_then(|group| group.rows().iter().find(|row| row.entry.path == path))
         };
-        let Some(row) = find(area) else {
+        if find(area).is_none() {
             return Task::none();
-        };
+        }
         let staged = find(ChangeArea::Staged);
         let unstaged = find(ChangeArea::Unstaged)
             .or_else(|| find(ChangeArea::Untracked))

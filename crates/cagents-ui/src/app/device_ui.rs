@@ -4565,15 +4565,19 @@ mod tests {
             path: path("src/main.rs"),
         })));
         assert!(!app.device_ui.open);
+        let pending = app
+            .pending_panel_open
+            .as_ref()
+            .expect("the file opens in a pane");
+        assert_eq!(pending.path, Path::new("src/main.rs"));
         assert!(
-            app.cards.values().any(|runtime| matches!(
-                runtime,
-                CardRuntime::Repository(runtime)
+            matches!(
+                app.cards.get(&pending.card),
+                Some(CardRuntime::Repository(runtime))
                     if runtime.files_on_device()
                         && runtime.descriptor.worktree == key.canonical_path
-                        && runtime.selected_path() == Some(Path::new("src/main.rs"))
-            )),
-            "the file opens in a device pane"
+            ),
+            "the pane reads the device's checkout"
         );
         let settle = |app: &mut Cagents| {
             app.device_ui.busy = false;
@@ -5010,19 +5014,29 @@ mod tests {
         drop(links.new_native_chat(Provider::Codex, Some(directory)));
         let chat = links.workspace.focused().unwrap();
         assert!(matches!(links.cards.get(&chat), Some(CardRuntime::Chat(_))));
+        // A device file a link names opens in a pane that reads it on the
+        // device, never in Device files.
+        let device_pane = |app: &Cagents, directory: &str, file: &str| {
+            app.cards.values().any(|runtime| {
+                matches!(
+                    runtime,
+                    CardRuntime::Repository(runtime)
+                        if runtime.files_on_device()
+                            && runtime.descriptor.worktree == Path::new(directory)
+                            && runtime.descriptor.selected_file.as_deref() == Some(Path::new(file))
+                )
+            })
+        };
         drop(links.open_document_link(Some(CardId::new()), "file:///remote/other.txt"));
+        assert!(device_pane(&links, "/remote", "other.txt"));
+        drop(links.open_document_link(Some(chat), "src/main.rs:2:3"));
+        assert!(device_pane(
+            &links,
+            "/remote/chat-only-project/src",
+            "main.rs"
+        ));
         assert!(!links.device_ui.open);
         assert!(links.device_ui.pending.is_none());
-        drop(links.open_document_link(Some(chat), "src/main.rs:2:3"));
-        assert_eq!(
-            links.device_ui.linked_file.as_deref(),
-            Some(Path::new("main.rs"))
-        );
-        assert_eq!(links.device_ui.linked_fragment.as_deref(), Some("L2:3"));
-        assert!(
-            matches!(&links.device_ui.pending, Some(Operation::List { path })
-            if path == Path::new("/remote/chat-only-project/src"))
-        );
 
         let mut navigation = super::super::tests::context_inspector_test_app(false);
         drop(

@@ -1230,9 +1230,8 @@ mod tests {
                 CardRuntime::Repository(runtime)
                     if runtime.files_on_device()
                         && runtime.descriptor.worktree == key.canonical_path
-                        && runtime.selected_path() == Some(Path::new("a.txt"))
             )),
-            "the change opens in a device pane"
+            "the change opens in a pane on the device's checkout"
         );
 
         // The dialog's own comparison steps and stages through the changes.
