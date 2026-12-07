@@ -1,6 +1,7 @@
 use super::{ClientId, error, retryable_unavailable};
 use crate::{
     chat::{ExitedQueue, Session},
+    fs_safety::{self, Root},
     model::{BootId, TerminalId},
     terminal_ipc::{
         EXITED_QUEUE_PAGE_BYTES, ExitedQueuePage, FrameError, MAX_EXITED_QUEUE_BYTES,
@@ -10,6 +11,7 @@ use crate::{
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
     fs::{self, File},
     io::{self, Read, Seek, Write},
     os::unix::fs::{FileExt, MetadataExt},
@@ -977,6 +979,74 @@ mod tests {
     }
 
     #[test]
+    fn upgrade_refuses_until_every_archived_queue_remains_addressable() {
+        use crate::host::state::{HostLock, HostState, prepare_upgrade_with};
+        use crate::upgrade::handoff::Store;
+        use std::sync::Arc;
+
+        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        let source = archived_source();
+        let proof = source.proof.as_ref().unwrap().clone();
+        let archive = Arc::new(Archive::new(root.path(), proof.boot_id.clone()));
+        let first = Uuid::new_v4();
+        let later = Uuid::new_v4();
+        for (execution, body) in [
+            (first, b"first receipt".as_slice()),
+            (later, b"later receipt"),
+        ] {
+            archive
+                .retain(source.clone(), source.clone(), execution, [0; 32], body)
+                .unwrap();
+        }
+        let directory = &archive.storage.as_ref().unwrap().directory;
+        let first_path = directory.join(format!("{first}.receipt"));
+        let later_path = directory.join(format!("{later}.receipt"));
+        fs::remove_file(&later_path).unwrap();
+        BEFORE_RECEIPT_REPUBLICATION.with(|hook| {
+            hook.replace(Some(Box::new(move || fs::remove_file(first_path).unwrap())));
+        });
+
+        let mut state = HostState::new(proof.clone());
+        state.exited_queue_archive = Arc::clone(&archive);
+        let host = Arc::new(HostLock::new(state));
+        let checkpoint = root.path().join("checkpoint");
+        let attempt = || {
+            let capability = host
+                .lock()
+                .unwrap()
+                .shutdown_preflight(Instant::now())
+                .unwrap()
+                .capability;
+            prepare_upgrade_with(&host, capability, || Store::open(&checkpoint))
+        };
+        let failure = attempt().unwrap_err();
+        assert!(
+            failure
+                .message
+                .contains("completed queue receipt changed during recovery")
+        );
+        assert!(Store::open(&checkpoint).unwrap().load().unwrap().is_none());
+        assert!(later_path.is_file());
+        assert_eq!(
+            archive.read(&source, Some(first)).unwrap(),
+            ReceiptLookup::Found(b"first receipt".to_vec())
+        );
+        assert_eq!(attempt().unwrap(), (0, 0));
+        assert!(Store::open(&checkpoint).unwrap().load().unwrap().is_some());
+        drop((host, archive));
+
+        let successor = Archive::new(root.path(), proof.boot_id);
+        assert_eq!(
+            successor.read(&source, Some(first)).unwrap(),
+            ReceiptLookup::Found(b"first receipt".to_vec())
+        );
+        assert_eq!(
+            successor.read(&source, Some(later)).unwrap(),
+            ReceiptLookup::Found(b"later receipt".to_vec())
+        );
+    }
+
+    #[test]
     fn archive_evicts_returned_receipts_then_its_oldest_at_capacity() {
         let root = tempfile::tempdir_in("/var/tmp").unwrap();
         let archive = Archive::new(root.path(), "b".into());
@@ -1228,7 +1298,7 @@ const CHECKSUM_BYTES: usize = 32;
 
 #[derive(Default)]
 struct ArchiveState {
-    directory: Option<File>,
+    directory: Option<Root>,
     entries: Vec<ArchivedTransfer>,
     returned: BTreeSet<Uuid>,
     bytes: usize,
@@ -1474,19 +1544,41 @@ impl Storage {
             .tempfile_in(&self.directory)
     }
 
-    fn republish(&self, mut file: File, size: usize, path: &Path) -> io::Result<File> {
-        let mut staged = self.temporary()?;
-        file.rewind()?;
-        if io::copy(&mut (&mut file).take(size as u64), &mut staged)? != size as u64 {
-            return Err(invalid_receipt("truncated completed queue receipt"));
-        }
-        staged
-            .as_file()
-            .set_times(fs::FileTimes::new().set_modified(file.metadata()?.modified()?))?;
-        staged.as_file().sync_all()?;
-        staged
-            .persist_noclobber(path)
-            .map_err(|failure| failure.error)
+    fn republish(directory: &Root, mut file: File, size: usize, name: &OsStr) -> io::Result<File> {
+        use rustix::fs::{self as rfs, AtFlags, Mode, OFlags};
+
+        #[cfg(test)]
+        BEFORE_RECEIPT_REPUBLICATION.with(|hook| {
+            if let Some(run) = hook.take() {
+                run();
+            }
+        });
+
+        let staging_name = format!("{STAGING_PREFIX}{}", Uuid::new_v4());
+        let mut staged = File::from(rfs::openat(
+            directory,
+            staging_name.as_str(),
+            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )?);
+        let published = (|| {
+            file.rewind()?;
+            if io::copy(&mut (&mut file).take(size as u64), &mut staged)? != size as u64 {
+                return Err(invalid_receipt("truncated completed queue receipt"));
+            }
+            staged.set_times(fs::FileTimes::new().set_modified(file.metadata()?.modified()?))?;
+            staged.sync_all()?;
+            rfs::linkat(
+                directory,
+                staging_name.as_str(),
+                directory,
+                name,
+                AtFlags::empty(),
+            )?;
+            Ok(staged)
+        })();
+        let _ = rfs::unlinkat(directory, staging_name.as_str(), AtFlags::empty());
+        published
     }
 
     fn discard_invalid(path: &Path, error: &io::Error) {
@@ -1541,7 +1633,7 @@ impl Archive {
             && !self.is_loaded()
         {
             crate::secure_file::prepare_private_directory(&storage.directory)?;
-            let directory = File::open(&storage.directory)?;
+            let directory = Root::open(&storage.directory)?;
             let entries = storage.load(MAX_PENDING_BYTES)?;
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.bytes = entries.iter().map(ArchivedTransfer::disk_bytes).sum();
@@ -1584,7 +1676,7 @@ impl Archive {
             }
             Err(error) => return Err(error),
         }
-        let directory = File::open(&storage.directory)?;
+        let directory = Root::open(&storage.directory)?;
         let named = directory.metadata()?;
         let previous = self
             .state
@@ -1622,11 +1714,12 @@ impl Archive {
                     entry.receipt.execution,
                 )
             };
-            let recovered = is_named(&path, &file).and_then(|named| {
+            let name = receipt_name(&path)?;
+            let recovered = receipt_is_named(&directory, name, &file).and_then(|named| {
                 if named || self.returned(execution) {
                     Ok(file)
                 } else {
-                    storage.republish(file, size, &path)
+                    Storage::republish(&directory, file, size, name)
                 }
             });
             match recovered {
@@ -1641,14 +1734,34 @@ impl Archive {
         if let Some(error) = failure {
             return Err(error);
         }
+        fs_safety::sync_directory(&directory)?;
+        if replaced && let Some(parent) = storage.directory.parent() {
+            fs_safety::sync_directory(&Root::open(parent)?)?;
+        }
+        // An entry checked earlier may disappear while a later one is
+        // republished. Retain custody unless every outstanding name still
+        // identifies the exact receipt on the synced directory.
+        let entries = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state
+                .entries
+                .iter()
+                .filter(|entry| !state.returned.contains(&entry.receipt.execution))
+                .map(|entry| Ok((entry.path.clone(), entry.file.try_clone()?)))
+                .collect::<io::Result<Vec<_>>>()?
+        };
+        for (path, file) in &entries {
+            if !receipt_is_named(&directory, receipt_name(path)?, file)? {
+                return Err(io::Error::other(format!(
+                    "completed queue receipt changed during recovery: {}",
+                    path.display()
+                )));
+            }
+        }
         if !same_inode(&named, &fs::symlink_metadata(&storage.directory)?) {
             return Err(io::Error::other(
                 "completed queue archive changed during recovery",
             ));
-        }
-        directory.sync_all()?;
-        if replaced && let Some(parent) = storage.directory.parent() {
-            File::open(parent)?.sync_all()?;
         }
         self.state
             .lock()
@@ -1906,6 +2019,25 @@ impl Archive {
 
 fn same_inode(left: &fs::Metadata, right: &fs::Metadata) -> bool {
     left.dev() == right.dev() && left.ino() == right.ino()
+}
+
+fn receipt_name(path: &Path) -> io::Result<&OsStr> {
+    path.file_name()
+        .ok_or_else(|| invalid_receipt("completed queue receipt has no file name"))
+}
+
+fn receipt_is_named(directory: &Root, name: &OsStr, file: &File) -> io::Result<bool> {
+    match fs_safety::metadata_beneath(directory, Path::new(name)) {
+        Ok(named) => Ok(same_inode(&named, &file.metadata()?)),
+        Err(error) if error.is_not_found() => Ok(false),
+        Err(error) => Err(io::Error::other(error)),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_RECEIPT_REPUBLICATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 fn is_named(path: &Path, file: &File) -> io::Result<bool> {
