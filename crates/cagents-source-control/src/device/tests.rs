@@ -202,7 +202,7 @@ fn source_control_requests_are_answered_by_the_devices_git() {
         let Operation::Repository(request) = operation else {
             panic!("a serialized repository request must decode as a repository request");
         };
-        let reply = execute(request).unwrap();
+        let reply = execute(request, None).unwrap();
         let reply: Reply = postcard::from_bytes(&postcard::to_allocvec(&reply).unwrap()).unwrap();
         let Reply::Repository(encoded) = reply else {
             panic!("a repository request has a repository reply");
@@ -376,7 +376,8 @@ fn a_device_reads_github_through_its_checkouts_remotes() {
         revalidate: false,
         branches: vec![(root.clone(), "main".into())],
     };
-    let Reply::Repository(encoded) = execute(serde_json::to_string(&request).unwrap()).unwrap()
+    let Reply::Repository(encoded) =
+        execute(serde_json::to_string(&request).unwrap(), None).unwrap()
     else {
         panic!("a repository request has a repository reply");
     };
@@ -397,7 +398,7 @@ fn a_device_reads_github_through_its_checkouts_remotes() {
 /// recognizes, so it can say to update the device.
 #[test]
 fn an_unknown_request_says_the_device_predates_it() {
-    let error = execute(r#"{"Later":{"worktree":"/srv"}}"#.into()).unwrap_err();
+    let error = execute(r#"{"Later":{"worktree":"/srv"}}"#.into(), None).unwrap_err();
     assert!(crate::predates_request(&error), "{error}");
     assert!(!crate::predates_request("gh: connection refused"));
 }
