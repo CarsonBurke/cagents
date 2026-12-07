@@ -5454,10 +5454,12 @@ mod tests {
             let mut app = super::super::tests::context_inspector_test_app(false);
             app.device_ui.open = true;
             app.device_ui.directory = "/remote/old-project".into();
+            app.device_ui.path = "/remote/old-project".into();
             drop(app.update_device(action));
             assert!(matches!(
-                app.device_ui.pending,
-                Some(Operation::Read { .. } | Operation::Discover { .. })
+                &app.device_ui.pending,
+                Some(Operation::Read { path, .. } | Operation::Discover { path })
+                    if path.starts_with("/remote/old-project")
             ));
             assert!(app.device_ui.busy && app.device_ui.can_close());
             let abandoned = app.device_ui.generation;
