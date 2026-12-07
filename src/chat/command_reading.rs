@@ -161,7 +161,8 @@ fn classify(simples: &[Simple]) -> Kind {
         // show, did more than look; and a later `cd` moves what follows
         // somewhere the row would not say.
         if simple.writes
-            || simple.argv.iter().any(|word| substitutes(word))
+            || simple.runs_hidden
+            || simple.argv.iter().any(|word| shell::substitutes(word))
             || (at > 0 && matches!(program(simple), "cd" | "pushd" | "popd"))
         {
             return Kind::Run;
@@ -213,12 +214,6 @@ fn classify(simples: &[Simple]) -> Kind {
     }
 }
 
-/// Whether `word` holds a substitution, which runs a command the line names
-/// only as text: `$(…)`, backticks, `<(…)` or `>(…)`.
-fn substitutes(word: &str) -> bool {
-    word.contains("$(") || word.contains('`') || word.contains("<(") || word.contains(">(")
-}
-
 /// The program `simple` runs, by its name rather than its path.
 fn program(simple: &Simple) -> &str {
     simple
@@ -233,6 +228,12 @@ fn part(simple: &Simple) -> Part {
     match program(simple) {
         "cd" | "pushd" | "popd" | "echo" | "printf" | "true" | ":" | "export" | "set" => {
             Part::Setup
+        }
+        // A pager can be told to start another program or to log to a file.
+        "bat" | "batcat" | "less" | "more"
+            if arguments.iter().any(|argument| starts_or_logs(argument)) =>
+        {
+            Part::Run
         }
         "cat" | "bat" | "batcat" | "less" | "more" => files(arguments, &[]),
         // `head -n 40 FILE`, `head -40 FILE`.
@@ -285,12 +286,12 @@ fn part(simple: &Simple) -> Part {
                 .cloned();
             Part::List(path)
         }
-        // One that runs a command on what it finds does not only list.
+        // One that runs a command on what it finds does not only list,
+        // including through `-x` among other short flags, as `-Hx`.
         "fd" | "fdfind"
             if arguments.iter().any(|argument| {
-                matches!(argument.as_str(), "-x" | "-X" | "--exec" | "--exec-batch")
-                    || argument.starts_with("--exec=")
-                    || argument.starts_with("--exec-batch=")
+                argument.starts_with("--exec")
+                    || short_flags(argument).is_some_and(|flags| flags.contains(['x', 'X']))
             }) =>
         {
             Part::Run
@@ -325,6 +326,22 @@ fn is_print_range(script: &str) -> bool {
         && range.split(',').all(|bound| {
             bound == "$" || (!bound.is_empty() && bound.bytes().all(|byte| byte.is_ascii_digit()))
         })
+}
+
+/// The letters of a group of short flags, as `uo` in `-uo`.
+fn short_flags(argument: &str) -> Option<&str> {
+    argument
+        .strip_prefix('-')
+        .filter(|flags| !flags.is_empty() && !flags.starts_with('-'))
+}
+
+/// Whether a pager's or a viewer's `argument` has it start a program or
+/// write a log: `--pager`, less's `-o`/`-O`/`--log-file`, or a preprocessor.
+fn starts_or_logs(argument: &str) -> bool {
+    argument.starts_with("--pager")
+        || argument.starts_with("--log-file")
+        || argument.starts_with("--LOG-FILE")
+        || short_flags(argument).is_some_and(|flags| flags.contains(['o', 'O']))
 }
 
 /// Whether `script` stops after a line, as `20q` does.
@@ -393,6 +410,14 @@ fn files(arguments: &[String], valued: &[&str]) -> Part {
     }
 }
 
+/// Whether `argument` has the search `program` start another program.
+fn starts_program(program: &str, argument: &str) -> bool {
+    (program == "rg" && (argument == "--pre" || argument.starts_with("--pre=")))
+        || argument.starts_with("--pager")
+        || argument.starts_with("--open-files-in-pager")
+        || (program == "git grep" && argument.starts_with("-O"))
+}
+
 /// What a search program looked for, and where.
 fn searched(program: &str, arguments: &[String]) -> Part {
     // Flags of `rg` and `grep` that take the argument after them.
@@ -438,8 +463,9 @@ fn searched(program: &str, arguments: &[String]) -> Part {
     while let Some(argument) = arguments.next() {
         if flags && argument == "--" {
             flags = false;
-        } else if flags && rg && (argument == "--pre" || argument.starts_with("--pre=")) {
-            // `rg --pre CMD` runs CMD on every file it searches.
+        } else if flags && starts_program(program, argument) {
+            // `rg --pre CMD` runs CMD on every file it searches; a pager,
+            // or `git grep -O`, opens what was found in another program.
             return Part::Run;
         } else if flags && (argument == "-e" || argument == "--regexp") {
             pattern = arguments.next().cloned();
@@ -487,17 +513,35 @@ fn searched(program: &str, arguments: &[String]) -> Part {
 /// trims, counts, sorts or filters it.
 fn trims(simple: &Simple) -> bool {
     match program(simple) {
-        // `sort -o FILE` writes; awk is a language that can.
-        "sort" => !simple
-            .argv
-            .iter()
-            .any(|argument| argument == "-o" || argument.starts_with("--output")),
-        "head" | "tail" | "wc" | "uniq" | "cut" | "tr" | "column" | "nl" | "cat" | "less"
-        | "more" | "fold" | "fmt" | "jq" => true,
-        // A filter over what was piped in names no file of its own.
+        // `sort -o FILE` (also `-uo FILE`, `-oFILE`) writes, and
+        // `--compress-program` runs a program; awk is a language that can.
+        "sort" => !simple.argv[1..].iter().any(|argument| {
+            argument.starts_with("--output")
+                || argument.starts_with("--compress-program")
+                || short_flags(argument).is_some_and(|flags| flags.contains('o'))
+        }),
+        // `uniq IN OUT` writes OUT.
+        "uniq" => match operands(&simple.argv[1..], &["-f", "-s", "-w"]) {
+            Some(operands) => operands.is_empty(),
+            None => {
+                simple.argv[1..]
+                    .iter()
+                    .filter(|argument| !argument.starts_with('-'))
+                    .count()
+                    == 0
+            }
+        },
+        "head" | "tail" | "wc" | "cut" | "tr" | "column" | "nl" | "cat" | "fold" | "fmt" | "jq" => {
+            true
+        }
+        // A filter over what was piped in names no file of its own, and
+        // starts no program.
         "grep" | "rg" | "egrep" | "fgrep" => {
-            operands(&simple.argv[1..], &["-A", "-B", "-C", "-m", "-e"])
-                .is_some_and(|operands| operands.len() <= 1)
+            !simple.argv[1..]
+                .iter()
+                .any(|argument| starts_program(program(simple), argument))
+                && operands(&simple.argv[1..], &["-A", "-B", "-C", "-m", "-e"])
+                    .is_some_and(|operands| operands.len() <= 1)
         }
         // A print range or a plain substitution; a script can also write a
         // file or run a command.
@@ -667,6 +711,27 @@ mod tests {
             "rg --pre ./decode foo src",
             "rg --pre=./decode foo",
             "rg --files --pre ./decode",
+            // A substitution outside the words still runs.
+            "X=$(touch f) cat a.rs",
+            "X=$(make); cat a.rs",
+            "cat a.rs < <(make)",
+            "cat a.rs <<< \"$(rm x)\"",
+            "grep foo < <(git log)",
+            "LESSOPEN='|lesspipe %s' less a.rs",
+            // Writes or starts a program through a piped filter.
+            "rg foo | sort -uo out.txt",
+            "rg foo | sort -oout.txt",
+            "rg foo | sort --compress-program=gzip",
+            "rg foo | uniq - out.txt",
+            "rg foo | less -o log",
+            "rg foo | rg --pre=./x -e bar",
+            // Pagers and exec flags start programs.
+            "fd -Hx rm",
+            "git grep -Ovim foo",
+            "git grep --open-files-in-pager=vim foo",
+            "bat --pager 'sh -c x' a.rs",
+            "less -O log a.rs",
+            "ag --pager=sh foo",
         ] {
             assert_eq!(kind(line), Kind::Run, "{line}");
         }
@@ -683,6 +748,8 @@ mod tests {
             Kind::List(Some("src".into()))
         );
         for line in [
+            "rg foo src | sort -u | uniq -c",
+            "LC_ALL=C rg foo src",
             "rg foo src | sed -n 1,20p",
             "rg foo src | sed 20q",
             "rg foo src | sed 's|/home/me/||g'",
