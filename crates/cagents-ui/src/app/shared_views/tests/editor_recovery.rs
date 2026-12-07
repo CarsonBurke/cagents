@@ -123,6 +123,20 @@ fn peer_replacement_keeps_the_document_until_its_recovery_is_resolved() {
                 current.has_durability_warning(),
                 matches!(state, FileState::Durability)
             );
+            assert!(
+                app.shared_views
+                    .retained_editor_changes
+                    .contains_key(&pane.id)
+            );
+            drop(app.update_repository(RepositoryAction::ApplyMarkdownMode {
+                card: pane.id,
+                preview: false,
+            }));
+            assert!(
+                app.shared_views
+                    .retained_editor_changes
+                    .contains_key(&pane.id)
+            );
         }
     }
 }

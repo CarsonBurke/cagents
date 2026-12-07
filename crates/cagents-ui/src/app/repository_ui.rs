@@ -223,7 +223,7 @@ impl Cagents {
             self.persist();
         }
         if let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) {
-            let settled = !runtime.is_dirty() && !runtime.is_saving();
+            let settled = !runtime.blocks_navigation();
             let navigation = runtime.navigation();
             let stored = self.durable.repository_navigation.get(&card);
             if stored != navigation.as_ref() {
