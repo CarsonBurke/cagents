@@ -198,7 +198,13 @@ fn refused_seed_is_reported_to_the_window() {
 fn an_empty_presentation_receipt_reads_the_new_owner_only_if_the_source_lost_the_pane() {
     use crate::workspace_model::views::{Change, Pane, Scope, View};
 
-    for (moved, prior_send) in [(false, false), (true, false), (true, true)] {
+    for (moved, prior_send, read_sequence) in [
+        (false, false, 2),
+        (true, false, 2),
+        (true, true, 2),
+        (true, false, 4),
+    ] {
+        let proves_move = moved && !prior_send && read_sequence == 2;
         let app = super::super::tests::context_inspector_test_app(true);
         let before = Pane::from_card(&app.durable.cards[0], None).unwrap();
         let mut desired = before.clone();
@@ -255,11 +261,11 @@ fn an_empty_presentation_receipt_reads_the_new_owner_only_if_the_source_lost_the
                 ServerMessage::Response {
                     response: ServerResponse::WorkspaceView {
                         view: Some(source.clone()),
-                        sequence: 2,
+                        sequence: read_sequence,
                     },
                 },
             );
-            if moved && !prior_send {
+            if proves_move {
                 let read: ClientEnvelope = read_frame(peer).unwrap().unwrap();
                 assert_eq!(read.request, ClientRequest::ReadWorkspaceModel);
                 let mut successor = View::empty(Scope::Channel(ChannelId::new()));
@@ -293,7 +299,7 @@ fn an_empty_presentation_receipt_reads_the_new_owner_only_if_the_source_lost_the
             &mut Mirror::default(),
         )
         .unwrap();
-        if moved && !prior_send {
+        if proves_move {
             assert!(matches!(
                 updates.try_recv().unwrap(),
                 ModelUpdate::Read(model) if model.identity == identity && model.views.len() == 2

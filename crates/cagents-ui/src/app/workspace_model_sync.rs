@@ -1694,13 +1694,14 @@ fn send_with_mirror(
         let (view, read_sequence) = client.read_workspace_view(scope.clone())?;
         if moved_presentation.is_some_and(|(source, card)| {
             source == &scope
+                && read_sequence == receipt.sequence
                 && view
                     .as_ref()
                     .is_none_or(|view| !view.panes.iter().any(|pane| pane.id == card))
         }) {
-            // An empty receipt can acknowledge a presentation edit against
-            // the pane's former owner. Only a complete read can identify its
-            // new owner when the observer has not reported the move yet.
+            // Prove the old owner lacked the pane when the write ran. A
+            // later read could instead reflect a move after a legitimate
+            // no-op. Once proved, a complete read identifies the new owner.
             let model = client.read_workspace_model()?;
             let _ = updates.send_blocking(ModelUpdate::Read(model));
             moved_noop = true;

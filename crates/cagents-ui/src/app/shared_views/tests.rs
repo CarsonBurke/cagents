@@ -754,6 +754,76 @@ fn a_pending_title_or_width_follows_two_peer_moves_and_ignores_old_receipts() {
 }
 
 #[test]
+fn peer_move_retries_keep_two_queued_renames_in_order() {
+    use super::super::chrome_ui::Action;
+
+    let (mut app, source, destination, pane) = channel_move_fixture();
+    let (tx, rx) = test_model_channel();
+    app.workspace_model_tx = tx;
+    let scopes = [Scope::Channel(source), Scope::Channel(destination)];
+    let titles = ["First local rename", "Second local rename"];
+    let mut model = app.workspace_model.clone();
+    drop(app.update(Message::FocusCard(pane.id)));
+
+    let requests = titles.map(|title| {
+        drop(app.update(Message::ChromeUi(Action::Rename(pane.id))));
+        drop(app.update(Message::ChromeUi(Action::RenameChanged(title.into()))));
+        drop(app.update(Message::ChromeUi(Action::RenameSubmit)));
+        let request = rx.try_recv_request().unwrap();
+        assert!(
+            matches!(&request.edit, ModelEdit::ChangeView { scope, .. } if scope == &scopes[0])
+        );
+        request
+    });
+    views::transfer(&mut model.views, &scopes[0], pane.id, &scopes[1], None).unwrap();
+    advance_views(&mut model, &scopes);
+
+    // The publisher finishes both original requests before it can run the
+    // destination retries which are queued behind them.
+    let retries = requests.map(|request| {
+        let events = test_server::published_events(
+            request,
+            EditReceipt {
+                identity: model.identity,
+                sequence: model.sequence,
+                effects: EditEffects::default(),
+            },
+            vec![view_in(&model, &scopes[0]).unwrap().clone()],
+            model.clone(),
+        );
+        for event in events {
+            drop(app.update(Message::WorkspaceModelObserved(event)));
+        }
+        rx.try_recv_request().unwrap()
+    });
+    let ModelEdit::ChangeView {
+        scope,
+        change: Change::Update { before, pane },
+        ..
+    } = &retries[1].edit
+    else {
+        panic!("the second retry must retain its change");
+    };
+    assert_eq!(scope, &scopes[1]);
+    assert_eq!(before.user_title.as_deref(), Some(titles[0]));
+    assert_eq!(pane.user_title.as_deref(), Some(titles[1]));
+    for retry in retries {
+        drop(
+            app.update(Message::WorkspaceModelObserved(commit_fixture_view_edit(
+                &mut model, retry,
+            ))),
+        );
+    }
+    assert_eq!(
+        view_in(&model, &scopes[1]).unwrap().panes[0]
+            .user_title
+            .as_deref(),
+        Some(titles[1])
+    );
+    assert!(app.shared_views.pending.is_empty());
+}
+
+#[test]
 fn a_delayed_success_cannot_replay_over_a_peers_newer_destination_title() {
     use super::super::chrome_ui::Action;
 
