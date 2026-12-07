@@ -130,18 +130,22 @@ pub enum Call {
     /// Wake this phone with Web Push when its attention changes, at the
     /// `endpoint` its push distributor gave it, encrypting to `p256dh` and
     /// `auth`. `phone` is the fingerprint of the SSH key the phone paired
-    /// with; registering again replaces the earlier registration. Under
-    /// [`Feature::PushWake`].
+    /// with, and `signature` that key's SSH signature over this
+    /// connection's [`PushKey::challenge`] and these fields, base64url;
+    /// docs/mobile-api.md lays out what is signed. Registering again
+    /// replaces the earlier registration. Under [`Feature::PushWake`].
     #[serde(rename = "notifications.register")]
     RegisterPush {
         phone: String,
         endpoint: String,
         p256dh: String,
         auth: String,
+        signature: String,
     },
-    /// Stop waking this phone. Under [`Feature::PushWake`].
+    /// Stop waking this phone, signed as [`Call::RegisterPush`] is. Under
+    /// [`Feature::PushWake`].
     #[serde(rename = "notifications.unregister")]
-    UnregisterPush { phone: String },
+    UnregisterPush { phone: String, signature: String },
     /// Send a [`Event::Conversation`] with `reset` now, then one for each
     /// change. Only sessions with `watchable` set can be watched.
     #[serde(rename = "conversation.watch")]
@@ -405,12 +409,16 @@ pub struct Welcome {
 }
 
 /// The key a phone registers with its push distributor, so that only this
-/// computer can push to the endpoint it is given.
+/// computer can push to the endpoint it is given, and what the phone signs
+/// to prove which paired phone registers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PushKey {
     /// The computer's VAPID public key: an uncompressed P-256 point,
     /// base64url without padding.
     pub vapid: String,
+    /// 32 random bytes, base64url without padding, new for each
+    /// connection, that the phone signs to register or unregister.
+    pub challenge: String,
 }
 
 /// An optional capability, advertised in [`Welcome::features`].

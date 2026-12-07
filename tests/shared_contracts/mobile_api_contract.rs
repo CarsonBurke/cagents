@@ -1121,10 +1121,11 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
             request(
                 40,
                 Call::RegisterPush {
-                    phone: "SHA256:Hm9yDqCdtVb2FqDJ6QG3cWh0wC2lQK6kKcY0uZ1rT0E".into(),
-                    endpoint: "https://fcm.googleapis.com/fcm/send/dQw4w9WgXcQ".into(),
+                    phone: "SHA256:lbmsoA0yIEcEiVDRnMWuzm+nV+3ZEEpVIURqFoeSspg".into(),
+                    endpoint: "https://fcm.googleapis.com/fcm/send/dSHQ9ZDV2wk:APA91bG".into(),
                     p256dh: "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4".into(),
                     auth: "BTBZMqHH6r4Tts7J_aSIgg".into(),
+                    signature: "AAAAC3NzaC1lZDI1NTE5AAAAQMrOBiS3PRPJJ3sOSSCu0l0DKHXiu955AiGXOe35oHowDpgXTP0MUbrxldbJ7lY6sR_01S7YaITspxO3-g01fwU".into(),
                 },
             ),
         ),
@@ -1133,7 +1134,8 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
             request(
                 41,
                 Call::UnregisterPush {
-                    phone: "SHA256:Hm9yDqCdtVb2FqDJ6QG3cWh0wC2lQK6kKcY0uZ1rT0E".into(),
+                    phone: "SHA256:lbmsoA0yIEcEiVDRnMWuzm+nV+3ZEEpVIURqFoeSspg".into(),
+                    signature: "AAAAC3NzaC1lZDI1NTE5AAAAQBcaHcZrBaMongbVk6AkH0ScqsaNYGs5LoTbs_DIDIf9pZy2f1qJS6a8lgVM98tyxJN4uyoNW2YWkGpo4wPJaAc".into(),
                 },
             ),
         ),
@@ -1147,6 +1149,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 features: vec![Feature::ConversationDetails, Feature::PushWake],
                 push: Some(PushKey {
                     vapid: "BDd3_hVL9fZi9Ybo2UUzA284WG5FZR30_95YeZJsiApwXKpNcF1rRPF3foIiBHXRdJI2Qhumhf6_LFTeZaNndIo".into(),
+                    challenge: "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8".into(),
                 }),
             })),
         ),

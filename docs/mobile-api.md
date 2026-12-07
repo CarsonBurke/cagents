@@ -28,7 +28,22 @@ Restrict the phone's key to that command in `~/.ssh/authorized_keys`, so the
 key can do nothing else:
 
 ```text
-command="/home/person/.local/bin/cagents daemon bridge --mobile",restrict ssh-ed25519 AAAA... phone
+00000018636167656e74732d707573682d72656769737465722d7631
+
+00000020a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babb
+bcbdbebf
+
+000000325348413235363a6c626d736f41307949456345695644526e4d57757a
+6d2b6e562b335a4545705649555271466f6553737067
+
+0000003768747470733a2f2f66636d2e676f6f676c65617069732e636f6d2f66
+636d2f73656e642f64534851395a445632776b3a41504139316247
+
+00000057424356787372374e5f654e6756527176487444307a545a734563362d
+56562d4a764c65786871557a4f526378614f7a69362d41595758765442486d34
+626a79506a7337566438705a4748365352706b4e746f4941697734
+
+000000164254425a4d714848367234547473374a5f6153496767
 ```
 
 Use the absolute path of the installed `cagents`. `restrict` disables port,
@@ -310,13 +325,20 @@ conversation has its own ID.
 ### Push wake
 
 With `push_wake`, the computer can wake the phone through its push service
-while the app isn't connected. The welcome's `push.vapid` is the computer's
-VAPID public key (RFC 8292): an uncompressed P-256 point, base64url without
-padding. Subscribe with it as the application server key, then send the
-subscription:
+while the app isn't connected. The welcome's `push` says how:
+
+- `vapid` is the computer's VAPID public key (RFC 8292): an uncompressed P-256
+  point, base64url without padding. Subscribe with it as the application
+  server key. When it differs from the key a subscription was made with,
+  subscribe again; the push service refuses the computer's wakes to the old
+  subscription.
+- `challenge` is 32 random bytes, base64url without padding, new for each
+  connection. The phone signs it to prove which paired phone it is.
+
+Register the subscription on every connection:
 
 ```json
-{"type":"request","id":9,"op":"notifications.register","params":{"phone":"SHA256:Hm9y…","endpoint":"https://fcm.googleapis.com/fcm/send/…","p256dh":"BCVx…","auth":"BTBZ…"}}
+{"type":"request","id":9,"op":"notifications.register","params":{"phone":"SHA256:lbms…","endpoint":"https://fcm.googleapis.com/fcm/send/…","p256dh":"BCVx…","auth":"BTBZ…","signature":"AAAAC3Nz…"}}
 ```
 
 - `phone` is the SHA-256 fingerprint of the phone's pairing key, as
@@ -324,9 +346,53 @@ subscription:
   is paired with this computer for the app.
 - `endpoint` is the subscription's public HTTPS URL, at most 1024 bytes.
 - `p256dh` is the subscription's uncompressed P-256 public key and `auth` its
-  16-byte secret, both base64url. A malformed value fails with `bad_request`.
-- Registering again replaces the phone's subscription. `notifications.unregister`
-  with the same `phone` removes it and succeeds when there is none.
+  16-byte secret, both base64url.
+- `signature` is the pairing key's SSH signature, base64url, over the bytes
+  below. A signature by another key, or over another connection's challenge or
+  other fields, fails with `not_allowed`.
+- A malformed endpoint, key or signature fails with `bad_request`, and a
+  connection whose welcome had no `push` gets `unavailable`.
+- Registering again replaces the phone's subscription.
+  `notifications.unregister {phone, signature}` removes it, and succeeds when
+  there is none.
+
+What the phone signs is a series of SSH strings, each its length as four
+big-endian bytes followed by its bytes:
+
+| Op | Strings, in order |
+| --- | --- |
+| `notifications.register` | `cagents-push-register-v1`, the challenge's 32 decoded bytes, then `phone`, `endpoint`, `p256dh` and `auth` exactly as sent, in UTF-8 |
+| `notifications.unregister` | `cagents-push-unregister-v1`, the challenge's 32 decoded bytes, then `phone` |
+
+`signature` is the signature as SSH public key authentication sends it: the
+string `ssh-ed25519` or `ecdsa-sha2-nistp256`, then the string holding the
+signature. For Ed25519 that is the 64-byte signature of the bytes above. For
+P-256 it is `mpint r, mpint s` of an ECDSA signature over their SHA-256.
+
+For example, the Ed25519 key whose 32-byte seed is the bytes 0 to 31 has the
+public key `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAOhB7/zzhC+HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4`
+and the fingerprint `SHA256:lbmsoA0yIEcEiVDRnMWuzm+nV+3ZEEpVIURqFoeSspg`. With
+the challenge `oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8` (the bytes `a0`
+to `bf`), the endpoint `https://fcm.googleapis.com/fcm/send/dSHQ9ZDV2wk:APA91bG`,
+and RFC 8291's example `p256dh` and `auth`, registering signs these 294 bytes,
+in hex, a blank line between strings:
+
+```text
+00000018636167656e74732d707573682d72656769737465722d7631
+00000020a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf
+000000325348413235363a6c626d736f41307949456345695644526e4d57757a6d2b6e
+562b335a4545705649555271466f6553737067
+0000003768747470733a2f2f66636d2e676f6f676c65617069732e636f6d2f66636d2f
+73656e642f64534851395a445632776b3a4150413931624700000057424356787372
+374e5f654e6756527176487444307a545a734563362d56562d4a764c657868715
+57a4f526378614f7a69362d41595758765442486d34626a79506a7337566438705a
+4748365352706b4e746f4941697734000000164254425a4d714848367234547473
+374a5f6153496767
+```
+
+and sends the `signature`
+`AAAAC3NzaC1lZDI1NTE5AAAAQMrOBiS3PRPJJ3sOSSCu0l0DKHXiu955AiGXOe35oHowDpgXTP0MUbrxldbJ7lY6sR_01S7YaITspxO3-g01fwU`.
+`crates/mobile-api/fixtures/v1.jsonl` records that request.
 
 Each wake is an RFC 8291 `aes128gcm` message whose plaintext is its kind, a
 colon and 16 random bytes in base64url, such as `n:3q2-7wAAAAAAAAAAAAAAAA`. It
@@ -335,18 +401,19 @@ carries no notice. On any wake, connect and read the notices with
 
 | Kind | `Topic` | `Urgency` | Sent when |
 | --- | --- | --- | --- |
-| `n` | `needs` | `high` | An agent waits on the person or failed. |
+| `n` | `needs` | `high` | An agent waits on the person or failed, and the notice is still unread. Past 20 in an hour, `normal`. |
 | `d` | `done` | `normal` | An agent finished, when the person asked to hear about that. |
 | `c` | `clear` | `normal` | A notice that woke the phone was read or resolved elsewhere. |
 
 Only after an `n` wake should a failed fetch post a generic alert, such as
 “An agent needs you”. Ignore a kind you don't know. A push service may or may
 not collapse undelivered wakes that share a `Topic`, so the phone can receive
-several wakes for one change; each just means fetch again.
+several wakes for one change; each just means fetch again. Wakes to one phone
+are at least 10 seconds apart.
 
 The computer stops waking a phone whose pairing is removed or replaced, and
-forgets a subscription its push service reports gone. Register again after
-pairing again, and whenever the push service gives the app a new subscription.
+forgets a subscription its push service reports gone. Registering on every
+connection covers pairing again, a new subscription and a new `vapid` key.
 
 ### Sessions
 
