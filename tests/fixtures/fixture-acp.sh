@@ -22,7 +22,9 @@
 # never answer, as one that times out. `acp/AGENT/background-seconds` holds
 # how long a `background` prompt's command runs, and `acp/AGENT/cancel-seconds`
 # how long a stopped turn takes to end, and `acp/AGENT/long-steps` how many
-# rounds a `long` prompt's turn runs.
+# rounds a `long` prompt's turn runs. `acp/AGENT/foreground-seconds` holds how
+# long a `foreground` prompt's command runs; `acp/AGENT/release-foreground`
+# ends it at once.
 #
 # `acp/muse/initial-model` sets the model Muse reports when opening a session.
 # `acp/muse/spark-low-reasoning` adds Low as Spark's default, alongside XHigh.
@@ -54,6 +56,10 @@ mkdir -p -- "$FAKE_ACP_STATE"
 if [ -z "${FAKE_ACP_BACKGROUND_SECONDS:-}" ] && [ -s "$FAKE_ACP_STATE/background-seconds" ]; then
     FAKE_ACP_BACKGROUND_SECONDS=$(cat -- "$FAKE_ACP_STATE/background-seconds")
     export FAKE_ACP_BACKGROUND_SECONDS
+fi
+if [ -z "${FAKE_ACP_FOREGROUND_SECONDS:-}" ] && [ -s "$FAKE_ACP_STATE/foreground-seconds" ]; then
+    FAKE_ACP_FOREGROUND_SECONDS=$(cat -- "$FAKE_ACP_STATE/foreground-seconds")
+    export FAKE_ACP_FOREGROUND_SECONDS
 fi
 if [ -z "${FAKE_ACP_LONG_STEPS:-}" ] && [ -s "$FAKE_ACP_STATE/long-steps" ]; then
     FAKE_ACP_LONG_STEPS=$(cat -- "$FAKE_ACP_STATE/long-steps")

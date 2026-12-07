@@ -6245,6 +6245,122 @@ fn an_acp_first_model_switch_requires_the_native_peers_confirmation() {
     }
 }
 
+/// Antigravity reads a message sent into a running turn only when its next
+/// model response begins, after the command it is waiting on returns. Until
+/// then the message waits in the queue; then it joins the transcript after
+/// the command, ahead of the answer to it.
+#[test]
+fn an_antigravity_steer_waits_in_the_queue_until_the_agent_reads_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    prepare_python_provider_fixture(directory.path());
+    let agent = directory.path().join("fake-acp-agent");
+    std::fs::write(
+        &agent,
+        include_str!("../../../../../tests/fixtures/fake-acp-agent.py"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let state = directory.path().join("state");
+    let launch = super::super::Launch {
+        provider: crate::agent::Provider::Omp,
+        recipe: crate::model::LaunchRecipe {
+            program: agent.to_string_lossy().into_owned(),
+            arguments: Vec::new(),
+            working_directory: directory.path().into(),
+            environment: BTreeMap::from([
+                (
+                    "HOME".into(),
+                    directory.path().to_string_lossy().into_owned(),
+                ),
+                (
+                    "FAKE_ACP_STATE".into(),
+                    state.to_string_lossy().into_owned(),
+                ),
+                // Released by the test, not by time.
+                ("FAKE_ACP_FOREGROUND_SECONDS".into(), "60".into()),
+            ]),
+            unset_environment: Default::default(),
+        },
+        session_id: None,
+        draft_model: None,
+    };
+    let (spec, mut adapter) =
+        super::super::protocol::acp::create(&super::super::protocol::acp::TEST_PROFILE, &launch)
+            .unwrap();
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
+    until(&handle, |snapshot| snapshot.ready);
+    let send = |text: &str, mode| {
+        handle
+            .command(Command::Prompt {
+                text: text.into(),
+                attachments: Vec::new(),
+                mode,
+            })
+            .unwrap()
+    };
+    const STEER: &str = "Run only the unit tests.";
+    let running = |item: &Item| matches!(&item.content, ItemContent::Command { command, .. } if command == "cargo test --quiet");
+    let user_says = |item: &Item, wanted: &str| {
+        item.role == super::super::Role::User
+            && matches!(&item.content, ItemContent::Text { text, .. } if text == wanted)
+    };
+    send(
+        "Run the tests in the foreground.",
+        super::super::PromptMode::Send,
+    );
+    until(&handle, |snapshot| {
+        snapshot.items.iter().any(|item| running(item))
+    });
+    send(STEER, super::super::PromptMode::Steer);
+    let waiting = until(&handle, |snapshot| {
+        snapshot
+            .queued_messages
+            .iter()
+            .any(|queued| queued.text == STEER)
+    });
+    assert_eq!(
+        waiting.queued_messages[0].delivery,
+        crate::chat::QueueDelivery::NextStep
+    );
+    assert!(waiting.busy);
+    // Give the agent's echo, if any, time to arrive: the message is still
+    // only queued while the command runs.
+    thread::sleep(Duration::from_millis(300));
+    let still = handle.snapshot(None).unwrap();
+    assert!(!still.items.iter().any(|item| user_says(item, STEER)));
+    assert_eq!(still.queued_messages.len(), 1);
+
+    std::fs::write(state.join("release-foreground"), b"").unwrap();
+    let done = until(&handle, |snapshot| {
+        !snapshot.busy && snapshot.queued_messages.is_empty()
+    });
+    let position = |wanted: &dyn Fn(&Item) -> bool| {
+        done.items
+            .iter()
+            .position(|item| wanted(item))
+            .unwrap_or_else(|| panic!("missing item: {:?}", done.items))
+    };
+    let command = position(&|item| running(item));
+    let steer = position(&|item| user_says(item, STEER));
+    let answer = position(&|item| {
+        matches!(&item.content, ItemContent::Text { text, thinking: false, .. }
+            if text == &format!("Fake answer to: {STEER}"))
+    });
+    assert!(command < steer && steer < answer, "{:?}", done.items);
+    assert_eq!(
+        done.items
+            .iter()
+            .filter(|item| user_says(item, STEER))
+            .count(),
+        1
+    );
+    handle.close().unwrap();
+    assert!(handle.failure().is_none());
+}
+
 #[test]
 fn an_acp_agent_works_answers_stops_and_resumes_through_the_real_pipe() {
     use std::os::unix::fs::PermissionsExt;

@@ -22,7 +22,9 @@
 //! whose profile [steers](Profile::steers) also takes a message mid-turn:
 //! Antigravity 1.5.17 answers the running `session/prompt` at once, as
 //! `end_turn`, and carries on with its work, background commands included,
-//! under the new one, whose reply then ends the turn.
+//! under the new one, whose reply then ends the turn. The model reads such a
+//! message only when its next response begins, so until then it stays in the
+//! queue, and it joins the transcript there; see [`Steered`].
 //!
 //! Antigravity's subagents are listed apart from the parent, with the steps
 //! of theirs that reach its session; see [`subagents`].
@@ -114,6 +116,9 @@ pub struct Profile {
     /// without stopping it. ACP v1 does not say what an agent does with one;
     /// Antigravity 1.5.17 answers the running prompt at once and goes on
     /// with the new one, its tools and background commands still running.
+    /// Antigravity 1.5.25 gives its model the message when the next model
+    /// response begins, after the running step's tools return, and drops it
+    /// if the turn is stopped first.
     pub steers: bool,
     /// Whether `session/cancel` also ends the commands the agent left
     /// running in the background, as Antigravity 1.5.17's does.
@@ -431,7 +436,8 @@ struct Turn {
     /// A later steer may be refused. Hold the newest result from a prompt
     /// that did run until we know what happened to the later requests.
     latest_result: Option<PromptResult>,
-    /// The newest request that could not run without sign-in or allowance.
+    /// The newest request that could not run without sign-in or allowance,
+    /// or that was a steer the agent refused, back in the queue.
     queue_blocked_at: Option<u64>,
     key: String,
     phase: TurnPhase,
@@ -475,6 +481,26 @@ struct Queued {
 struct StagedQueue {
     inputs: Vec<QueuedInput>,
     bytes: usize,
+}
+
+/// A message sent into the running turn that the agent has yet to read.
+///
+/// Antigravity answers the turn's earlier prompt as soon as a steer arrives,
+/// echoes nothing of it, and gives it to the model only when the next model
+/// response begins: its own record of the conversation puts the message after
+/// the results of the tools that were running when it was sent. So the
+/// message stays in the queue, as going in at the agent's next step, until a
+/// response that began after it shows: the first words of one, or, for one
+/// that only calls tools, the usage it reports as it ends. A stop, or a
+/// refusal of the steer, before then returns it to the queue, held for the
+/// reader: Antigravity 1.5.25 forgets a steer it had not read when stopped.
+struct Steered {
+    /// The `session/prompt` that carried it.
+    request: u64,
+    message: Queued,
+    /// It was sent while a model response was streaming. That response had
+    /// begun without it, so the one after it reads it.
+    after_response: bool,
 }
 
 /// A text stream being written into one item.
@@ -637,6 +663,12 @@ struct Acp {
     next_permission: u64,
     usage: chat::Usage,
     queued: Vec<Queued>,
+    /// Messages sent into the running turn that the agent has yet to read,
+    /// in the order they were sent.
+    steered: Vec<Steered>,
+    /// A model response of the running turn is streaming: the agent has
+    /// written of it since the last response reported its usage.
+    responding: bool,
     queued_turn_reserved: bool,
     /// A reply can arrive before its request is fully written. Keep transport
     /// custody separate from settlement, ordered by ACP request ID.
@@ -699,6 +731,8 @@ impl Acp {
             next_permission: 0,
             usage: chat::Usage::default(),
             queued: Vec::new(),
+            steered: Vec::new(),
+            responding: false,
             queued_turn_reserved: false,
             staged_queue: BTreeMap::new(),
             next_queued: 0,
@@ -1542,6 +1576,7 @@ impl Acp {
         self.first_reasoning = None;
         self.first_run_mode = None;
         self.segment = None;
+        self.responding = false;
         let reserved = self.activity.reserve_turn();
         debug_assert!(reserved);
         self.activity.set_reserved(false);
@@ -1580,18 +1615,72 @@ impl Acp {
         }
     }
 
-    /// Sends `blocks` into the running turn, which the agent goes on with;
-    /// see [`Profile::steers`].
-    fn steer(&mut self, blocks: Vec<Value>, items: Vec<Item>, step: &mut Step) {
+    /// Sends `messages` into the running turn as one prompt, which the agent
+    /// goes on with; see [`Profile::steers`]. They wait in the queue until
+    /// the agent reads them; see [`Steered`].
+    fn steer(&mut self, messages: Vec<Queued>, step: &mut Step) {
+        let blocks = messages
+            .iter()
+            .flat_map(|message| message.blocks.iter().cloned())
+            .collect::<Vec<_>>();
         let params = json!({"sessionId": self.session_id(), "prompt": blocks});
         let (id, frame) = self.request("session/prompt", params, Pending::Prompt);
         step.writes.push(frame);
-        self.segment = None;
-        step.events.extend(items.into_iter().map(Event::Item));
         if let Some(turn) = &mut self.turn {
             turn.requests.push(id);
         }
+        let after_response = self.responding;
+        self.steered.extend(messages.into_iter().map(|mut message| {
+            message.input.preview.delivery = chat::QueueDelivery::NextStep;
+            Steered {
+                request: id,
+                message,
+                after_response,
+            }
+        }));
+        self.queue_changed(step);
         self.at_work(&mut step.events);
+    }
+
+    /// A model response began after the messages steered into the turn
+    /// before it: the agent has read them, and they join the transcript here.
+    fn read_steered(&mut self, events: &mut Vec<Event>) {
+        if self.steered.iter().all(|steered| steered.after_response) {
+            return;
+        }
+        let (read, waiting) = std::mem::take(&mut self.steered)
+            .into_iter()
+            .partition::<Vec<_>, _>(|steered| !steered.after_response);
+        self.steered = waiting;
+        self.segment = None;
+        events.extend(
+            read.into_iter()
+                .flat_map(|steered| steered.message.items)
+                .map(Event::Item),
+        );
+        events.push(self.queue_listing());
+    }
+
+    /// Returns the steered messages `which` selects to the front of the
+    /// queue, unread, to go as the next turn, and says whether there were any.
+    fn unread_steered(&mut self, which: impl Fn(&Steered) -> bool, step: &mut Step) -> bool {
+        let (unread, kept) = std::mem::take(&mut self.steered)
+            .into_iter()
+            .partition::<Vec<_>, _>(|steered| which(steered));
+        self.steered = kept;
+        if unread.is_empty() {
+            return false;
+        }
+        self.queued.splice(
+            0..0,
+            unread.into_iter().map(|steered| {
+                let mut message = steered.message;
+                message.input.preview.delivery = chat::QueueDelivery::NextTurn;
+                message
+            }),
+        );
+        self.queue_changed(step);
+        true
     }
 
     /// The agent is at work again after waiting on its background commands.
@@ -1641,14 +1730,34 @@ impl Acp {
         blocks: Vec<Value>,
         items: Vec<Item>,
     ) -> Result<Step, String> {
+        let message = self.waiting_message(text, attachments, blocks, items)?;
+        self.queued.push(message);
+        let mut step = Step::default();
+        self.queue_changed(&mut step);
+        Ok(step)
+    }
+
+    /// A message to wait in the queue, for the next turn or, steered, until
+    /// the agent reads it, if the queue has room for it.
+    fn waiting_message(
+        &mut self,
+        text: String,
+        attachments: Vec<chat::Attachment>,
+        blocks: Vec<Value>,
+        items: Vec<Item>,
+    ) -> Result<Queued, String> {
         let bytes = blocks
             .iter()
             .map(|block| encoded_len(block, usize::MAX).unwrap_or_default())
             .sum::<usize>();
         let (count, held) = self.staged_queue.values().fold(
             (
-                self.queued.len(),
-                self.queued.iter().map(|queued| queued.bytes).sum::<usize>(),
+                self.queued.len() + self.steered.len(),
+                self.queued
+                    .iter()
+                    .chain(self.steered.iter().map(|steered| &steered.message))
+                    .map(|queued| queued.bytes)
+                    .sum::<usize>(),
             ),
             |(count, held), staged| (count + staged.inputs.len(), held + staged.bytes),
         );
@@ -1665,15 +1774,12 @@ impl Acp {
             attachments,
             chat::QueueDelivery::NextTurn,
         );
-        self.queued.push(Queued {
+        Ok(Queued {
             input,
             blocks,
             items,
             bytes,
-        });
-        let mut step = Step::default();
-        self.queue_changed(&mut step);
-        Ok(step)
+        })
     }
 
     fn queued_id(&self, number: u64) -> String {
@@ -1691,12 +1797,20 @@ impl Acp {
     }
 
     fn queue_changed(&self, step: &mut Step) {
-        step.events.push(Event::QueueChanged(
-            self.queued
+        step.events.push(self.queue_listing());
+    }
+
+    /// What waits for the agent: first what it has yet to read of the
+    /// running turn, then the queue for the next.
+    fn queue_listing(&self) -> Event {
+        Event::QueueChanged(
+            self.steered
                 .iter()
+                .map(|steered| &steered.message)
+                .chain(&self.queued)
                 .map(|queued| queued.input.preview.clone())
                 .collect(),
-        ));
+        )
     }
 
     /// Everything queued, as one prompt: each message's blocks in the order
@@ -1764,9 +1878,13 @@ impl Acp {
                 fatal: false,
             });
         }
+        // A refused steer never reached the agent. It waits in the queue,
+        // held for the reader unless later work shows the agent takes more.
+        let returned =
+            refused_steer && self.unread_steered(|steered| steered.request == request, step);
         let turn = self.turn.as_mut().expect("active prompt");
         turn.requests.retain(|pending| *pending != request);
-        if blocks_queue {
+        if blocks_queue || returned {
             turn.queue_blocked_at = Some(turn.queue_blocked_at.unwrap_or(request).max(request));
         }
         // Antigravity may answer only one of several prompts after
@@ -1846,6 +1964,17 @@ impl Acp {
             return;
         };
         self.activity.end_turn();
+        // A stop forgets what the agent had yet to read, which waits for the
+        // next turn. Otherwise the agent took the turn to its end under it.
+        if kind == Kind::Cancelled {
+            self.unread_steered(|_| true, step);
+        } else {
+            for steered in &mut self.steered {
+                steered.after_response = false;
+            }
+            self.read_steered(&mut step.events);
+        }
+        self.responding = false;
         self.segment = None;
         let cancelling = turn.phase == TurnPhase::Cancelling;
         // Ending a steered turn can settle it through a different
@@ -2605,6 +2734,12 @@ impl Acp {
                 if live {
                     self.went_on();
                     self.at_work(&mut events);
+                    // The first words of a model response: one that began
+                    // after a steer has read it.
+                    if !self.responding {
+                        self.read_steered(&mut events);
+                        self.responding = true;
+                    }
                 }
                 let voice = match kind {
                     "agent_thought_chunk" if self.profile.thoughts_narrate => Voice::Narration,
@@ -2754,6 +2889,15 @@ impl Acp {
                 // A model response ended: what it left running runs on in
                 // the background, and may be all the turn waits for.
                 if live {
+                    // One that wrote nothing, only calling tools, began after
+                    // a steer sent while no response streamed, and read it.
+                    if !self.responding {
+                        self.read_steered(&mut events);
+                    }
+                    self.responding = false;
+                    for steered in &mut self.steered {
+                        steered.after_response = false;
+                    }
                     self.went_on();
                     self.awaits_background(&mut events);
                 }
@@ -3026,8 +3170,10 @@ impl Acp {
                         self.queue(text, attachments, prompt.blocks, prompt.items)?
                     }
                     PromptMode::Steer => {
+                        let message =
+                            self.waiting_message(text, attachments, prompt.blocks, prompt.items)?;
                         let mut step = Step::default();
-                        self.steer(prompt.blocks, prompt.items, &mut step);
+                        self.steer(vec![message], &mut step);
                         step
                     }
                 };
@@ -3322,14 +3468,24 @@ impl Acp {
                         return Err(RUN_TURN_REFUSAL.into());
                     }
                     Some(_) => {
-                        if let Some((blocks, items)) = self.take_queued(&mut step) {
-                            self.steer(blocks, items, &mut step);
+                        if !self.queued.is_empty() {
+                            let queued = std::mem::take(&mut self.queued);
+                            self.steer(queued, &mut step);
                         }
                     }
                 }
                 Ok(step)
             }
             Command::StartQueued { id } => {
+                if self
+                    .steered
+                    .iter()
+                    .any(|steered| steered.message.input.preview.id == id)
+                {
+                    return Err(format!(
+                        "{label} already has that message; it reads it at its next step."
+                    ));
+                }
                 let position = self
                     .queued
                     .iter()
