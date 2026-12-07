@@ -5495,7 +5495,11 @@ fn automatic_draft_routing_keeps_launch_choices_or_leaves_the_draft_unsent() {
             // window reads asynchronously before displaying its effective mode.
             if let Some(read) = runtime.draft_permission.pending {
                 let mode = draft_permission_mode(&runtime.session.launch.recipe, provider);
-                drop(app.handle_chat_ui(Action::DraftPermissionResolved(target, read, mode)));
+                drop(app.handle_chat_ui(Action::DraftPermissionResolved(
+                    target,
+                    read,
+                    mode.into(),
+                )));
             }
             let runtime = chat_runtime(&app, card);
             assert_eq!(runtime.chosen_permission_mode(), Some(mode));
@@ -18659,13 +18663,13 @@ fn a_returned_draft_can_restart_a_preview_in_flight_during_first_send() {
     let _ = app.update(action(Action::DraftPermissionResolved(
         target,
         old_read,
-        Some("yolo".into()),
+        Some("yolo".into()).into(),
     )));
     assert_eq!(chat_runtime(&app, card).snapshot.permission_mode, None);
     let _ = app.update(action(Action::DraftPermissionResolved(
         new_target,
         new_read,
-        Some("manual".into()),
+        Some("manual".into()).into(),
     )));
     assert_eq!(
         chat_runtime(&app, card).snapshot.permission_mode.as_deref(),

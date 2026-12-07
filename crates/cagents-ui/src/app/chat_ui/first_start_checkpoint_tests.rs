@@ -169,6 +169,80 @@ fn no_starter(app: &Cagents, card: CardId) {
 }
 
 #[test]
+fn a_device_first_send_waits_for_the_current_permission_answer() {
+    use cagents_conversation_history::wire::DraftPermissionResolution;
+
+    for (mode, apply_remembered) in [("acceptEdits", false), ("bypassPermissions", true)] {
+        let (mut app, _directory, card, target) = fixture_for_provider(Provider::Claude);
+        let mut source = runtime(&app, card).session.clone();
+        let provider = source.launch.provider;
+        let recipe = &mut source.launch.recipe;
+        recipe.environment.insert(
+            REMEMBERED_DRAFT_PERMISSION.into(),
+            "bypassPermissions".into(),
+        );
+        // A draft saved by an older window may already carry the override.
+        set_draft_permission_mode(recipe, provider, "bypassPermissions");
+        let draft = app.chat_card_runtime_mut(target).unwrap();
+        draft.session = source.clone();
+        draft
+            .draft_permission
+            .select(provider, &source.launch.recipe, None);
+        draft.draft_permission.pending = Some(2);
+        Arc::make_mut(&mut draft.snapshot).permission_mode = None;
+        let attachments = draft.attachments.clone();
+        app.replace_chat_conversation(card, source.clone());
+        let backend = Some(("device".into(), "fixture-host".into(), "fixture-key".into()));
+
+        // A read started for a previous recipe must fulfill neither this
+        // draft's preview nor its authority to start a conversation.
+        drop(app.handle_chat_ui(Action::DraftPermissionResolved(
+            target,
+            1,
+            DraftPermissionReading::Device(DraftPermissionResolution {
+                mode: Some("bypassPermissions".into()),
+                apply_remembered: true,
+            }),
+        )));
+        drop(app.start_chat_draft_on(target, None, backend.clone()));
+        let draft = runtime(&app, card);
+        assert_eq!(draft.snapshot.permission_mode, None);
+        assert_eq!(draft.composer.text(), "First prompt remains local");
+        assert_eq!(draft.attachments, attachments);
+        assert!(!app.chat_ui.draft_checkpoints.contains_key(&card));
+        no_starter(&app, card);
+
+        drop(app.handle_chat_ui(Action::DraftPermissionResolved(
+            target,
+            2,
+            DraftPermissionReading::Device(DraftPermissionResolution {
+                mode: Some(mode.into()),
+                apply_remembered,
+            }),
+        )));
+        assert_eq!(runtime(&app, card).chosen_permission_mode(), Some(mode));
+        assert_eq!(runtime(&app, card).session, source);
+        drop(app.start_chat_draft_on(target, None, backend));
+        let pending = &app.chat_ui.draft_checkpoints[&card];
+        assert_eq!(pending.source, source);
+        assert_ne!(pending.candidate.id, source.id);
+        assert_eq!(pending.text, "First prompt remains local");
+        assert_eq!(pending.attachments, attachments);
+        assert_eq!(pending.device_permission.as_deref(), Some(mode));
+        let candidate = &pending.candidate.launch.recipe;
+        assert_eq!(
+            recipe_permission_mode(candidate, provider),
+            PermissionPreview::Known(Some(mode.into())),
+        );
+        assert!(
+            !candidate
+                .environment
+                .contains_key(REMEMBERED_DRAFT_PERMISSION)
+        );
+    }
+}
+
+#[test]
 fn an_unavailable_registry_returns_first_messages_and_keeps_their_saved_drafts() {
     for (waiting_for_channel, reconnects_before_receipt) in
         [(false, false), (false, true), (true, false)]

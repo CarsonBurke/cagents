@@ -114,9 +114,24 @@ pub fn execute<Admitted>(
                     .collect(),
             )
         }
-        Request::DraftPermission { launch } => Reply::DraftPermission(
-            crate::chat::draft_permission::draft(&launch.recipe, launch.provider),
-        ),
+        Request::DraftPermission { launch, remembered } => {
+            use crate::chat::draft_permission::{draft, forbids_mode};
+            match remembered {
+                Some(mode) => {
+                    let apply_remembered = !forbids_mode(&launch.recipe, launch.provider, &mode);
+                    let mode = if apply_remembered {
+                        Some(mode)
+                    } else {
+                        draft(&launch.recipe, launch.provider)
+                    };
+                    Reply::DraftPermissionResolved(wire::DraftPermissionResolution {
+                        mode,
+                        apply_remembered,
+                    })
+                }
+                None => Reply::DraftPermission(draft(&launch.recipe, launch.provider)),
+            }
+        }
     };
     serde_json::to_string(&reply).map_err(|error| {
         tracing::warn!(%error, "a conversation history reply could not be written");

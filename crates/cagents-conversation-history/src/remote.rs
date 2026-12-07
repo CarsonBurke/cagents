@@ -221,8 +221,37 @@ pub fn advanced(
 /// the device's provider configuration as
 /// [`crate::chat::draft_permission::draft`] reads this computer's.
 pub fn draft_permission(launch: crate::chat::Launch) -> Result<Option<String>, String> {
-    match ask(&mut connect()?, &Request::DraftPermission { launch })? {
+    match ask(
+        &mut connect()?,
+        &Request::DraftPermission {
+            launch,
+            remembered: None,
+        },
+    )? {
         Reply::DraftPermission(mode) => Ok(mode),
+        _ => Err(unexpected()),
+    }
+}
+
+/// Resolve an inherited permission against policy on the selected device.
+/// A daemon that supplies only the ordinary preview has approved no override.
+pub fn remembered_draft_permission(
+    launch: crate::chat::Launch,
+    remembered: String,
+) -> Result<crate::wire::DraftPermissionResolution, String> {
+    let reply = ask(
+        &mut connect()?,
+        &Request::DraftPermission {
+            launch,
+            remembered: Some(remembered),
+        },
+    )?;
+    match reply {
+        Reply::DraftPermissionResolved(resolution) => Ok(resolution),
+        Reply::DraftPermission(mode) => Ok(crate::wire::DraftPermissionResolution {
+            mode,
+            apply_remembered: false,
+        }),
         _ => Err(unexpected()),
     }
 }
