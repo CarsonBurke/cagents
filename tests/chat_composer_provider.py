@@ -610,6 +610,32 @@ esac
         self.assertEqual([record.get("uuid") for record in records[-2:]], ["steer-a", "fixture-stop-1"])
         self.assertNotIn("later-a", [record.get("uuid") for record in records])
 
+    def test_a_stop_withdraws_the_requests_the_frames_left_waiting_first(self):
+        # As Claude Code 2.1.296 does: without the withdrawal, the request
+        # keeps the turn busy, and closing the conversation waits on it.
+        def asks(request_id):
+            return {"type": "control_request", "request_id": request_id,
+                    "request": {"subtype": "can_use_tool", "tool_name": "Bash",
+                                "tool_use_id": f"tool-{request_id}", "input": {"command": "true"}}}
+
+        self.frames(asks("ask-@TURN@-a"), asks("ask-@TURN@-b"), {"_sleep": 30})
+        answered = {"type": "control_response",
+                    "response": {"subtype": "success", "request_id": "ask-1-a",
+                                 "response": {"behavior": "allow", "updatedInput": {}}}}
+        interrupt = {"type": "control_request", "request_id": "stop",
+                     "request": {"subtype": "interrupt"}}
+        result, output, elapsed = self.run_provider(frames=(prompt(1), answered, interrupt))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertLess(elapsed, 30)
+        cancels = [index for index, frame in enumerate(output)
+                   if frame.get("type") == "control_cancel_request"]
+        # Only the one still waiting, and before the stop's answer and result.
+        self.assertEqual([output[index]["request_id"] for index in cancels], ["ask-1-b"])
+        answer = next(index for index, frame in enumerate(output)
+                      if frame.get("type") == "control_response")
+        settled = next(index for index, frame in enumerate(output) if frame.get("type") == "result")
+        self.assertLess(cancels[0], min(answer, settled))
+
     def test_a_stop_answer_delay_that_is_not_seconds_is_refused(self):
         (self.config / "fixture-stop-answer-seconds").write_text("soon\n")
         interrupt = {"type": "control_request", "request_id": "stop",
