@@ -1,5 +1,5 @@
 use super::*;
-use cagents_ui_composer::history::{Draft, History, Step};
+use cagents_ui_composer::history::{Draft, History, Prompt, Step};
 
 pub(super) type PromptHistory = History<EditorDraft>;
 
@@ -37,14 +37,45 @@ impl Runtime {
     /// Restores the draft so incoming content replaces it rather than the
     /// sent prompt temporarily shown in the editor.
     pub(in crate::app) fn restore_unsent_after_recall(&mut self) {
+        self.keep_recalled_submission();
         if let Some(draft) = self.history.take_draft() {
             self.restore_history_draft(draft);
         }
     }
 
-    /// Makes the prompt now shown the unsent draft.
+    /// Editing a sent prompt replaces the parked draft. A recovered
+    /// submission is separate, so edits keep the parked draft available.
     pub(super) fn end_history_walk(&mut self) {
-        drop(self.history.take_draft());
+        if !self.history.recalling_recoverable() {
+            drop(self.history.take_draft());
+        }
+    }
+
+    fn keep_recalled_submission(&mut self) {
+        if self.history.recalling_recoverable() {
+            self.history
+                .update_recalled_submission(self.composer.text(), self.attachments.clone());
+        }
+    }
+
+    pub(super) fn show_refused_prompt(&mut self, text: String, attachments: Vec<Attachment>) {
+        let composer = text_editor::Content::with_text(&text);
+        self.history.show_recoverable(
+            Prompt {
+                text,
+                attachments: attachments.clone(),
+            },
+            Draft {
+                editor: EditorDraft {
+                    composer: std::mem::take(&mut self.composer),
+                    undo: std::mem::replace(&mut self.composer_undo, draft_images::History::new()),
+                    detached: std::mem::take(&mut self.detached_attachments),
+                },
+                attachments: std::mem::take(&mut self.attachments),
+            },
+        );
+        self.replace_attachments(attachments);
+        self.replace_draft(composer);
     }
 
     /// Replaces the unsent draft, including any draft set aside during recall.
@@ -66,6 +97,7 @@ impl Runtime {
 
     /// Moves to the next sent prompt, or restores the unsent draft after the newest.
     pub(super) fn recall(&mut self, older: bool) {
+        self.keep_recalled_submission();
         match self.history.step(older, || Draft {
             editor: EditorDraft {
                 composer: std::mem::take(&mut self.composer),

@@ -1,9 +1,18 @@
 use super::*;
 use crate::model::{BootId, HostIncarnation, HostSessionId, LaunchRecipe};
+use crate::repository::test_fixture::isolated_fixture_case;
 use std::os::unix::fs::DirBuilderExt;
 
 #[test]
 fn failed_upgrade_stop_requires_its_listener_to_be_unserved() {
+    // An unrelated fork can hold the listener open until it execs, even
+    // with close-on-exec. Only this fixture may own the kernel listener.
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::failed_upgrade_stop_requires_its_listener_to_be_unserved"
+    )) {
+        return;
+    }
     let root = tempfile::tempdir().unwrap();
     let proof = HostSessionProof {
         host_session_id: HostSessionId::new("failed-upgrade-stop"),

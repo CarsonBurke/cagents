@@ -1,5 +1,23 @@
 [
   {
+    "tag": "v0.2.9",
+    "date": "2026-12-06",
+    "headline": "Direct your agents from your phone, let a reviewer answer permission prompts while you're away, and resume another computer's conversations in its window.",
+    "new": [
+      "From the phone app, steer or queue a message while an agent works, change its model, reasoning and permission mode, compact the conversation, and run its commands and skills.",
+      "The phone app follows the desktop's sidebar, gathers agents waiting on you in an Attention inbox, and answers approvals and questions from a sheet.",
+      "Turn on the Permission reviewer in Automations and an agent answers permission prompts while you're away, records why, and leaves the ones it can't judge for you.",
+      "Windows connected to another computer can resume its conversations, show and create its pull requests, and attach any file from this computer to its chats.",
+      "Chat replies render LaTeX math, and Resume conversation works like the Alt+Tab switcher, with a compact list and a readable preview."
+    ],
+    "fixed": [
+      "Updating from 0.2.8 installs in place, keeping your agents and terminals running.",
+      "Closing cagents no longer sometimes crashes after it saves your session.",
+      "Crowded pane tabs shrink evenly to fill the strip instead of all collapsing to a few characters, and a terminal tab names the agent running in it.",
+      "Ctrl+A selects all again, with the account picker moved to Ctrl+E, and pasting or deleting thousands of lines in the editor is about ten times faster."
+    ]
+  },
+  {
     "tag": "v0.2.8",
     "date": "2026-12-05",
     "headline": "Review agents' work as candidates before it becomes a pull request, run saved commands with Ctrl+P, and reach agents in the middle of a turn.",

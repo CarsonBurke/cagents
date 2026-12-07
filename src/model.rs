@@ -1212,7 +1212,7 @@ impl TerminalSession {
             }
             // Current recognition-only evidence withholds exact identity:
             // the original argv may still name a conversation since cleared.
-            if agent_recovery::observed_launch_from_hint(hint).is_some() {
+            if agent_recovery::withholds_original_resume(hint) {
                 return None;
             }
         }

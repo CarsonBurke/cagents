@@ -95,6 +95,7 @@ impl<T> HostMutex<T> {
     }
 
     /// Try to read host state while holding a lock that host work may need.
+    /// Leave acquisition to foreground callers that are already waiting.
     #[track_caller]
     pub(crate) fn try_lock(&self) -> Option<HostGuard<'_, T>> {
         let guard = match self.inner.try_lock() {
@@ -102,6 +103,9 @@ impl<T> HostMutex<T> {
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             Err(TryLockError::WouldBlock) => return None,
         };
+        if self.waiters.load(Ordering::Acquire) != 0 {
+            return None;
+        }
         Some(self.acquired(guard, current_thread()))
     }
 
@@ -289,6 +293,15 @@ mod tests {
     use std::sync::mpsc;
 
     use super::*;
+
+    #[test]
+    fn background_reads_leave_the_lock_for_registered_waiters() {
+        let host = HostMutex::new(());
+        let waiting = host.register_waiter();
+        assert!(host.try_lock().is_none());
+        drop(waiting);
+        assert!(host.try_lock().is_some());
+    }
 
     #[test]
     fn relocking_on_the_holding_thread_panics_and_leaves_the_host_usable() {

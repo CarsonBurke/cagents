@@ -51,6 +51,7 @@ pub(super) fn read(host: &SharedHost, authority: &Authority, query: Query) -> Re
         true,
     )?;
     let durable_consoles = add_saved_consoles(host, authority, &mut listing, &query.session)?;
+    add_exited_terminals(host, &mut listing)?;
     // A conversation is also named by its provider's own ID, as the
     // provider's files and resume commands show it.
     let mut conversations: HashMap<TerminalId, String> = listing
@@ -76,6 +77,22 @@ pub(super) fn read(host: &SharedHost, authority: &Authority, query: Query) -> Re
                 .or_else(|| record.session.launch.session_id.clone())
             {
                 conversations.insert(*id, conversation);
+            }
+        }
+        // A terminal's agent is named by the conversation it was last seen in.
+        for (id, record) in &state.terminals {
+            if let Some(conversation) = record
+                .session
+                .resume_hint
+                .as_deref()
+                .and_then(crate::model::agent_recovery::recipe_from_hint)
+                .and_then(|recipe| {
+                    Provider::recognize_launch(&recipe)?
+                        .resume_id(&recipe.arguments)
+                        .map(str::to_owned)
+                })
+            {
+                conversations.entry(*id).or_insert(conversation);
             }
         }
     }
@@ -416,6 +433,86 @@ fn add_saved_consoles(
     Ok(durable_consoles)
 }
 
+/// Add the terminals whose agent has exited, which the directory leaves out
+/// though the panes still show them, each named by the conversation its
+/// agent was last seen in, as an exited chat is by its own.
+fn add_exited_terminals(host: &SharedHost, listing: &mut directory::Listing) -> Result<(), String> {
+    let exited: Vec<_> = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .terminals
+            .iter()
+            .filter(|(id, record)| {
+                record.handle.is_completed()
+                    && !state.chats.contains_key(id)
+                    // A managed agent's console is read through its binding.
+                    && crate::agent_execution::console_agent(&record.session.launch).is_none()
+            })
+            .filter_map(|(id, record)| {
+                let recipe = record
+                    .session
+                    .resume_hint
+                    .as_deref()
+                    .and_then(crate::model::agent_recovery::recipe_from_hint)?;
+                let provider = Provider::recognize_launch(&recipe)?;
+                provider.resume_id(&recipe.arguments)?;
+                Some((
+                    *id,
+                    provider,
+                    record.conversation_title().map(str::to_owned),
+                    record.current_directory().to_path_buf(),
+                ))
+            })
+            .collect()
+    };
+    if exited.is_empty() {
+        return Ok(());
+    }
+    // A relaunch shares its lineage, so a handle that names both settles on
+    // the live one.
+    let lineages = super::registry(host)?
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .session_lineages(exited.iter().map(|(id, ..)| *id))?;
+    for (id, provider, title, directory) in exited {
+        if listing.members().any(|member| member.session.id == id) {
+            continue;
+        }
+        listing.sessions.push(Member {
+            session: DirectoryEntry {
+                id,
+                surface: DirectorySurface::Terminal,
+                provider: Some(provider),
+                title,
+                channel: None,
+                view_scope: None,
+                channel_repository: None,
+                lineage_channel: None,
+                state: crate::agent::ActivityState::Idle,
+                directory: Some(directory),
+                worktree: None,
+                project: None,
+                project_name: None,
+                delegation: None,
+                relation: Relation::Peer,
+                lineage: lineages
+                    .get(&id)
+                    .copied()
+                    .unwrap_or(crate::agent_execution::Lineage(id)),
+            },
+            exited: true,
+            failure: None,
+            active_at: None,
+            limit: None,
+            account: None,
+            cache: None,
+            context: None,
+            request: None,
+        });
+    }
+    Ok(())
+}
+
 /// What locates a session's saved provider history.
 pub(super) struct Source {
     launch: Launch,
@@ -423,7 +520,8 @@ pub(super) struct Source {
 
 /// The history of `id`, located from its launch. A terminal's provider
 /// conversation is observed afresh when `observe` is set, which waits on its
-/// PTY owner; otherwise its last recorded resume hint is used. A chat this
+/// PTY owner and, for a live Antigravity CLI, reads the lock it holds;
+/// otherwise its last recorded resume hint is used. A chat this
 /// daemon is not hosting is located from `saved`, its pane's saved launch.
 pub(super) fn source(
     host: &SharedHost,
@@ -472,19 +570,7 @@ pub(super) fn source(
             } else {
                 recorded
             };
-            let recipe = hint
-                .as_deref()
-                .and_then(crate::model::agent_recovery::recipe_from_hint)
-                .ok_or("cagents does not know which conversation this terminal's agent is in")?;
-            let provider = Provider::recognize_launch(&recipe)
-                .ok_or("cagents does not recognize this terminal's agent")?;
-            let session_id = provider.resume_id(&recipe.arguments).map(str::to_owned);
-            Launch {
-                provider,
-                recipe,
-                session_id,
-                draft_model: None,
-            }
+            terminal_launch(&handle, hint.as_deref(), observe)?
         }
     };
     if launch.session_id.is_none() {
@@ -498,6 +584,67 @@ pub(super) fn source(
         launch.recipe.environment.insert("HOME".into(), home);
     }
     Ok(Source { launch })
+}
+
+/// The launch that locates the conversation of the agent in `terminal`,
+/// whose last observation was `hint`, or why there is none, said so its
+/// person knows what to do next. Only when `observe` is set is a live
+/// Antigravity CLI's lock read, which scans its open files.
+fn terminal_launch(
+    terminal: &crate::terminal::TerminalHandle,
+    hint: Option<&str>,
+    observe: bool,
+) -> Result<Launch, String> {
+    use crate::model::agent_recovery::{observed_launch_from_hint, recipe_from_hint};
+    let launch = |recipe: crate::model::LaunchRecipe,
+                  session_id: Option<String>|
+     -> Result<Launch, String> {
+        let provider = Provider::recognize_launch(&recipe)
+            .ok_or("cagents doesn't recognize the agent in this terminal, so it can't read its conversation.")?;
+        let session_id =
+            session_id.or_else(|| provider.resume_id(&recipe.arguments).map(str::to_owned));
+        Ok(Launch {
+            provider,
+            recipe,
+            session_id,
+            draft_model: None,
+        })
+    };
+    if let Some(recipe) = hint.and_then(recipe_from_hint) {
+        return launch(recipe, None);
+    }
+    let Some((provider, recipe)) = hint
+        .and_then(observed_launch_from_hint)
+        .and_then(|recipe| Some((Provider::recognize_launch(&recipe)?, recipe)))
+    else {
+        return Err(
+            "No agent is running in this terminal now, so it has no conversation to read. \
+            Retry while its agent is in the foreground."
+                .into(),
+        );
+    };
+    if observe
+        && provider == Provider::Antigravity
+        && let Some(process) = terminal
+            .cached_agent_process()
+            .filter(|process| process.provider == provider)
+    {
+        // Its held presence lock names its conversation even when its launch
+        // carries an option a resume could not replay.
+        return match crate::agent::observe::exact_session(&process)? {
+            Some(id) => launch(recipe, Some(id)),
+            None => Err(
+                "Antigravity in this terminal has not started a conversation yet. \
+                Send it a message, then retry."
+                    .into(),
+            ),
+        };
+    }
+    Err(format!(
+        "cagents can't tell which {} conversation this terminal is in. If it hasn't had \
+        a message yet, send it one, then retry.",
+        provider.label()
+    ))
 }
 
 impl Source {

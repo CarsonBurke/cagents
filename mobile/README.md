@@ -194,7 +194,7 @@ The emulator reaches the fixture at 10.0.2.2. The code also comes as
 
 To test a computer set up by hand, start the fixture with the host key to
 test, such as `--host-key ecdsa`, or `--certificate` for an Ed25519 host
-certificate. Set the app up with address 10.0.2.2 and port 2244. After
+certificate. Set the app up with address 10.0.2.2 and the port `start` printed. After
 trusting the key, authorize the phone with the key line from the app's
 Settings:
 

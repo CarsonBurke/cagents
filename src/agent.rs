@@ -351,7 +351,12 @@ fn shared_background_command(argument: &str) -> bool {
 /// asked, not only the one being launched, because a Codex conversation started
 /// from a Claude session must not find that session's socket either.
 pub fn is_session_variable(name: &str) -> bool {
-    ADAPTERS
+    matches!(
+        name,
+        "CAGENTS_CONVERSATION_REPORTER"
+            | "CAGENTS_CONVERSATION_SOCKET"
+            | "CAGENTS_CONVERSATION_TOKEN"
+    ) || ADAPTERS
         .iter()
         .any(|adapter| (adapter.session_environment)(name))
 }

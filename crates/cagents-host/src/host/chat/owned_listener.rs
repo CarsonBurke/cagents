@@ -349,6 +349,7 @@ pub(super) fn served_before_retire(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::repository::test_fixture::isolated_fixture_case;
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 
     /// A private allocation directory and the runtime directory Codex binds in.
@@ -373,6 +374,9 @@ mod tests {
 
     #[test]
     fn a_stopped_socket_is_retired() {
+        if isolated_fixture_case(concat!(module_path!(), "::a_stopped_socket_is_retired")) {
+            return;
+        }
         let (_root, allocation, _) = directories();
         let socket = allocation.join("control.sock");
         drop(crate::descriptor::bind(&socket).unwrap());
@@ -382,6 +386,12 @@ mod tests {
 
     #[test]
     fn a_symlink_to_a_stopped_socket_is_retired_without_touching_its_target() {
+        if isolated_fixture_case(concat!(
+            module_path!(),
+            "::a_symlink_to_a_stopped_socket_is_retired_without_touching_its_target"
+        )) {
+            return;
+        }
         let (_root, allocation, runtime) = directories();
         let socket = allocation.join("control.sock");
         let target = runtime.join("bound");
@@ -595,6 +605,12 @@ mod tests {
 
     #[test]
     fn only_served_allocations_in_the_temporary_directory_are_refreshed() {
+        if isolated_fixture_case(concat!(
+            module_path!(),
+            "::only_served_allocations_in_the_temporary_directory_are_refreshed"
+        )) {
+            return;
+        }
         let (root, served_allocation, runtime) = directories();
         let target = runtime.join("bound");
         let _server = crate::descriptor::bind(&target).unwrap();

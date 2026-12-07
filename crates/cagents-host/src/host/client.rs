@@ -15,7 +15,10 @@ use crate::{
         PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode, ResumeCursor, SHUTDOWN_VERSION,
         ServerEnvelope, ServerEnvelopeRef, ServerMessage, ServerResponse, ShutdownOperation,
         ShutdownOutcome, TerminalDescriptor, TerminalScroll, TerminalSnapshot, TerminalVisibility,
-        WireTerminalEvent, read_frame_with_limit, validate_proof,
+        WireTerminalEvent,
+        capabilities::{Capabilities, Hello, read_hello},
+        named::Frame as RequestFrame,
+        validate_proof,
     },
 };
 
@@ -31,6 +34,7 @@ use super::{
 pub(super) mod older_clients;
 use older_clients::{is_cli_peer, older_client};
 
+mod named;
 mod project_sessions;
 #[cfg(any(test, feature = "development"))]
 mod reply_fixture;
@@ -68,8 +72,8 @@ impl Read for HandshakeReader<'_> {
 fn read_handshake_frame(
     stream: &mut UnixStream,
     deadline: Instant,
-) -> Result<Option<ClientEnvelope>, FrameError> {
-    read_frame_with_limit(
+) -> Result<Option<Hello<ClientEnvelope>>, FrameError> {
+    read_hello(
         &mut HandshakeReader { stream, deadline },
         MAX_CLIENT_FRAME_BYTES,
     )
@@ -338,20 +342,36 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
     // an update. Any other older client is refused as before.
     let mut protocol = None;
     let mut older = None;
+    let mut negotiated = Capabilities::default();
     #[cfg(feature = "development")]
     let mut fixture_peer = None;
     loop {
-        let frame = if connected {
+        let (envelope, offer) = if connected {
             // An older CLI's requests are read as it encoded them; see
             // `REQUEST_FIELDS_DECODED_WITHOUT`.
-            crate::terminal_ipc::decoding_from(protocol.unwrap_or(PROTOCOL_VERSION), || {
-                codec.read::<ClientEnvelope>(&mut reader)
-            })
+            let frame =
+                crate::terminal_ipc::decoding_from(protocol.unwrap_or(PROTOCOL_VERSION), || {
+                    codec.read_decoding(&mut reader, RequestFrame::decode)
+                });
+            match frame {
+                Ok(Some(RequestFrame::Baseline(envelope))) => (envelope, Ok(None)),
+                Ok(Some(RequestFrame::Named(frame))) => {
+                    if !named::serve(&host, client_id, &reader, &delivery, frame, negotiated) {
+                        break;
+                    }
+                    continue;
+                }
+                _ => break,
+            }
         } else {
-            read_handshake_frame(&mut reader, handshake_deadline)
-        };
-        let Ok(Some(envelope)) = frame else {
-            break;
+            let Ok(Some(Hello {
+                envelope,
+                capabilities,
+            })) = read_handshake_frame(&mut reader, handshake_deadline)
+            else {
+                break;
+            };
+            (envelope, capabilities)
         };
         if protocol.is_none() {
             // After the first frame, Darwin's peer PID names the process that
@@ -439,6 +459,26 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
                 break;
             }
             connected = true;
+            // Resuming terminal clients use the original handshake. Its reply
+            // was sized without room for a trailer.
+            let capabilities = if older.is_none() && resume.is_empty() {
+                let Ok(offer) = offer else {
+                    let _ = push_error(
+                        &delivery,
+                        &host,
+                        envelope.request_id,
+                        ProtocolError::new(
+                            ProtocolErrorCode::InvalidRequest,
+                            "invalid capability offer",
+                            false,
+                        ),
+                    );
+                    break;
+                };
+                offer.map(|offer| Capabilities::supported().intersect(offer))
+            } else {
+                None
+            };
             let hold = (!resume.is_empty()).then(|| delivery.replay_hold());
             let (resumed, replay) = match prepare_resume(
                 &host,
@@ -454,19 +494,24 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
                     break;
                 }
             };
-            if push_response(
-                &delivery,
-                &proof,
-                envelope.request_id,
-                ServerResponse::Connected {
-                    proof: proof.clone(),
-                    resumed,
-                },
-            )
-            .is_err()
+            let response = ServerResponse::Connected {
+                proof: proof.clone(),
+                resumed,
+            };
+            if delivery
+                .push(
+                    super::delivery::Outbound::response(
+                        &proof,
+                        envelope.request_id,
+                        response.into(),
+                    )
+                    .with_capabilities(capabilities),
+                )
+                .is_err()
             {
                 break;
             }
+            negotiated = capabilities.unwrap_or_default();
             for message in replay {
                 let message = ServerEnvelope {
                     version: PROTOCOL_VERSION,

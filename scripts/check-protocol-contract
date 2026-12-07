@@ -14,6 +14,8 @@ import sys
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURES = "tests/fixtures/protocol-contract"
+CAPABILITY_FIXTURES = "tests/fixtures/wire-formats/capabilities"
+CAPABILITY_WIRE_SOURCE = "src/terminal/ipc/named.rs"
 SELECTION = {
     "src/terminal/ipc.rs": ("ClientRequest", "ServerMessage", "ServerResponse"),
     "src/agent.rs": ("Provider",),
@@ -109,6 +111,30 @@ def snapshot_files(root):
     return files
 
 
+def capability_fixtures(root):
+    directory = root / CAPABILITY_FIXTURES
+    if not directory.exists() and not directory.is_symlink():
+        return
+    real_directory(root, CAPABILITY_FIXTURES)
+    for path in sorted(directory.iterdir()):
+        if not re.fullmatch(r"[a-z][a-z0-9_]*(?:\.[a-z0-9_]+)+\.v[1-9][0-9]*\.json", path.name):
+            raise ContractError(f"Unexpected capability fixture: {path}")
+        fixture = json.loads(regular_file(root, path.relative_to(root)).read_text())
+        if (
+            not isinstance(fixture, dict)
+            or set(fixture) != {"feature", "request", "response"}
+            or fixture["feature"] != path.stem
+        ):
+            raise ContractError(f"Malformed capability fixture: {path}")
+        for direction in ("request", "response"):
+            frame = fixture[direction]
+            if not isinstance(frame, str) or not re.fullmatch(r"(?:[0-9a-f]{2})+", frame):
+                raise ContractError(f"{path}: {direction} must be a frame in lowercase hex")
+            data = bytes.fromhex(frame)
+            if len(data) <= 5 or data[4] != 0 or int.from_bytes(data[:4], "big") != len(data) - 4:
+                raise ContractError(f"{path}: {direction} is missing its length or capability marker")
+
+
 def real_directory(root, relative):
     current = root
     for part in Path(relative).parts:
@@ -126,13 +152,19 @@ def git(root, *arguments):
 
 def compare_base(root, base, current):
     resolved = git(root, "rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}").decode().strip()
-    names = {raw.decode() for raw in git(root, "ls-tree", "-rz", "--name-only", resolved, "--", f"{FIXTURES}/").split(b"\0") if raw}
+    names = {
+        raw.decode()
+        for raw in git(root, "ls-tree", "-rz", "--name-only", resolved, "--", f"{FIXTURES}/", f"{CAPABILITY_FIXTURES}/").split(b"\0")
+        if raw
+    }
     for path in sorted(names):
         try:
             actual = regular_file(root, path).read_bytes()
         except FileNotFoundError as error:
             raise ContractError(f"Recorded protocol snapshots are immutable; restore {path}") from error
         if actual != git(root, "show", f"{resolved}:{path}"):
+            if path.startswith(f"{CAPABILITY_FIXTURES}/"):
+                raise ContractError(f"Recorded capability frames are immutable; restore {path} and use a new capability revision")
             raise ContractError(f"Recorded protocol snapshots are immutable; restore {path} and choose a new protocol number")
     # This also protects the first adoption of the guard, when the base has
     # no snapshot yet. The base is supplied by CI, not read from a head file.
@@ -147,7 +179,12 @@ def compare_base(root, base, current):
             else contract(lambda path: git(root, "show", f"{resolved}:{path}").decode())
         )
         if current["items"] != previous["items"]:
-            raise ContractError(f"Selected IPC declarations changed without a new protocol number relative to the comparison base: {changed_items(previous['items'], current['items'])}. Choose an unused higher PROTOCOL_VERSION and run scripts/check-protocol-contract --record")
+            raise ContractError(f"Selected IPC declarations changed without a new protocol number relative to the comparison base: {changed_items(previous['items'], current['items'])}. Use a named capability for an optional operation, or choose an unused higher PROTOCOL_VERSION and run scripts/check-protocol-contract --record for a baseline change")
+        if any(path.startswith(f"{CAPABILITY_FIXTURES}/") for path in names):
+            before = git(root, "show", f"{resolved}:{CAPABILITY_WIRE_SOURCE}").decode()
+            after = regular_file(root, CAPABILITY_WIRE_SOURCE).read_text()
+            if SOURCE.selected_items(before, ("NamedEnvelope",)) != SOURCE.selected_items(after, ("NamedEnvelope",)):
+                raise ContractError("The named capability envelope changed without a new baseline protocol number")
     print(f"Trusted comparison base: {resolved}")
 
 
@@ -163,6 +200,7 @@ def main():
         SOURCE = source_module()
         current = contract(lambda path: regular_file(root, path).read_text())
         files = snapshot_files(root)
+        capability_fixtures(root)
         version = current["protocol"]
         if not 0 < version <= 65535:
             raise ContractError("The protocol snapshot requires a nonzero u16 version")
@@ -174,7 +212,7 @@ def main():
         if existing:
             if existing[1] != current:
                 changes = changed_items(existing[1]["items"], current["items"])
-                raise ContractError(f"Protocol {version} already has a different selected source contract: {changes}. Choose an unused higher PROTOCOL_VERSION and run scripts/check-protocol-contract --record; preserve {FIXTURES}/{version}.json")
+                raise ContractError(f"Protocol {version} already has a different selected source contract: {changes}. Use a named capability for an optional operation, or choose an unused higher PROTOCOL_VERSION and run scripts/check-protocol-contract --record for a baseline change; preserve {FIXTURES}/{version}.json")
         elif args.record:
             directory = root / FIXTURES
             directory.mkdir(exist_ok=True)

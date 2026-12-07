@@ -7,6 +7,8 @@ pub(in crate::app) const RESTART_HEADLINE: &str =
 pub(super) const DRAFT_HEADLINE: &str = "This conversation couldn't start.";
 pub(in crate::app) const REPLACED_ELSEWHERE: &str = "Another window started a new conversation in this tab. The earlier conversation is still in History.";
 pub(in crate::app) const REPLACED_KEEPS_MESSAGE: &str = "Your unsent message is kept.";
+pub(super) const REPLACED_CONVERSATION: &str =
+    "This tab now shows a different conversation. Look in History for the earlier one.";
 pub(super) const DRAFT_GUIDANCE: &str = "Your message is kept. Copy it into a new conversation, or see Details for why this one couldn't start.";
 pub(super) const FRESH_EXPLANATION: &str = "Starts a new conversation in this tab, keeping any unsent message; closing the tab discards it. The old conversation isn't deleted, but this tab stops pointing at it.";
 pub(super) const RESTART_GUIDANCE: &str = "Leave this tab open and restart this computer when convenient. The next time cagents starts, it reopens the conversation here, with any unsent message.";
@@ -861,14 +863,20 @@ impl Cagents {
         {
             return false;
         }
-        let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
-            return false;
+        let shown = match self.cards.get(&card) {
+            Some(CardRuntime::Chat(runtime))
+                if runtime.start_blocked.is_some()
+                    || runtime.disconnected
+                    || runtime.provider_stopped() =>
+            {
+                &runtime.session
+            }
+            Some(CardRuntime::Failed(terminal_failure::Failure::ChatStart { source, .. })) => {
+                source
+            }
+            _ => return false,
         };
-        let shown = &runtime.session;
-        let stopped =
-            runtime.start_blocked.is_some() || runtime.disconnected || runtime.provider_stopped();
-        stopped
-            && shown.id == canonical.id
+        shown.id == canonical.id
             && shown.launch.session_id.is_some()
             && shown.launch.session_id != canonical.launch.session_id
             && !chat::is_confirmed_identity_update(shown, canonical)
@@ -881,19 +889,54 @@ impl Cagents {
     /// Start a new conversation in this window would keep it. The notice
     /// carries no key: attaching the new conversation settles the card's
     /// attach notices, and this one explains that attachment.
-    pub(in crate::app) fn release_replaced_conversation(&mut self, card: CardId) {
+    pub(in crate::app) fn release_replaced_conversation(&mut self, card: CardId, fresh: bool) {
         self.chat_ui.blocked_starts.remove(&card);
+        self.chat_ui.blocked_details.remove(&card);
         self.chat_ui.fresh_offers.remove(&card);
         self.chat_ui.capacity_offers.remove(&card);
+        self.clear_chat_account_recovery(card);
+        self.resolve_notice(NoticeKey::ChatAttach(card));
         // The text was written to a different conversation, so it is never
         // mistaken for a repeat of the new conversation's first message.
         self.carry_unsent_chat(card, false);
+        self.chat_ui.draft_deliveries.remove(&card);
+        self.chat_ui.resuming_on_attach.remove(&card);
+        // Update-held prompts belong to the replaced conversation. The new
+        // runtime must receive them as draft text, never as a send queue.
+        let resume = self.chat_ui.held_for_start.remove(&card);
+        let held = self
+            .chat_ui
+            .held_for_update
+            .remove(&card)
+            .unwrap_or_default();
+        if resume.is_some() || !held.is_empty() {
+            let draft = self.chat_ui.drafts.entry(card).or_default();
+            *draft = resume
+                .iter()
+                .map(|resume| resume.text.as_str())
+                .chain(held.iter().map(|prompt| prompt.text.as_str()))
+                .chain(std::iter::once(draft.as_str()))
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            for attachment in held.into_iter().flat_map(|prompt| prompt.attachments) {
+                let attachments = self.chat_ui.draft_attachments.entry(card).or_default();
+                if !attachments.contains(&attachment) {
+                    attachments.push(attachment);
+                }
+            }
+        }
         let kept = self.chat_ui.drafts.contains_key(&card)
             || self.chat_ui.draft_attachments.contains_key(&card);
-        self.status = Some(TransientNotice::warning(if kept {
-            format!("{REPLACED_ELSEWHERE} {REPLACED_KEEPS_MESSAGE}")
+        let explanation = if fresh {
+            REPLACED_ELSEWHERE
         } else {
-            REPLACED_ELSEWHERE.to_owned()
+            REPLACED_CONVERSATION
+        };
+        self.status = Some(TransientNotice::warning(if kept {
+            format!("{explanation} {REPLACED_KEEPS_MESSAGE}")
+        } else {
+            explanation.to_owned()
         }));
     }
 

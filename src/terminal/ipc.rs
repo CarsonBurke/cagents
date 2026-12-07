@@ -7,7 +7,9 @@ use std::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 
+pub mod capabilities;
 pub(crate) mod client_session;
+pub mod named;
 
 use crate::{
     instance,
@@ -3150,6 +3152,14 @@ impl FrameCodec {
         &mut self,
         reader: &mut impl Read,
     ) -> Result<Option<T>, FrameError> {
+        self.read_decoding(reader, |payload| Ok(postcard::from_bytes(payload)?))
+    }
+
+    pub fn read_decoding<T>(
+        &mut self,
+        reader: &mut impl Read,
+        decode: impl FnOnce(&[u8]) -> Result<T, FrameError>,
+    ) -> Result<Option<T>, FrameError> {
         let length = if let Some(length) = self.payload_length {
             length
         } else {
@@ -3196,7 +3206,7 @@ impl FrameCodec {
         let started =
             tracing::enabled!(target: "cagents::terminal_pipeline", tracing::Level::TRACE)
                 .then(std::time::Instant::now);
-        let value = postcard::from_bytes(&self.read_buffer[..length]);
+        let value = decode(&self.read_buffer[..length]);
         self.prefix_read = 0;
         self.payload_length = None;
         self.payload_read = 0;
@@ -3326,6 +3336,16 @@ pub fn read_frame_with_limit<T: DeserializeOwned>(
     reader: &mut impl Read,
     maximum: usize,
 ) -> Result<Option<T>, FrameError> {
+    read_frame_decoding(reader, maximum, |payload| {
+        Ok(postcard::from_bytes(payload)?)
+    })
+}
+
+fn read_frame_decoding<T>(
+    reader: &mut impl Read,
+    maximum: usize,
+    decode: impl FnOnce(&[u8]) -> Result<T, FrameError>,
+) -> Result<Option<T>, FrameError> {
     let Some(length) = read_frame_length(reader)? else {
         return Ok(None);
     };
@@ -3336,7 +3356,7 @@ pub fn read_frame_with_limit<T: DeserializeOwned>(
         .map_err(|_| FrameError::Allocation { requested: length })?;
     payload.resize(length, 0);
     reader.read_exact(&mut payload)?;
-    Ok(Some(postcard::from_bytes(&payload)?))
+    decode(&payload).map(Some)
 }
 
 /// Reads the big-endian length prefix, returning `None` only for a clean

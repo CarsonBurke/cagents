@@ -9,6 +9,7 @@ use crate::{
     terminal_ipc::{
         EncodedFrame, FrameCodec, FrameError, PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode,
         ServerEnvelope, ServerEnvelopeRef, ServerMessage, ServerResponse,
+        capabilities::Capabilities, named::NamedEnvelope,
     },
 };
 
@@ -50,6 +51,14 @@ pub(crate) struct Outbound {
     proof: Arc<HostSessionProof>,
     payload: Payload,
     encoded_response: Option<Vec<u8>>,
+    encoding: Encoding,
+}
+
+#[derive(Debug)]
+enum Encoding {
+    Baseline,
+    Hello(Capabilities),
+    Named(Box<NamedEnvelope>),
 }
 
 /// Delivers one identical notification to its recipients. Only a fan-out
@@ -92,6 +101,7 @@ impl Outbound {
             proof: Arc::clone(proof),
             payload,
             encoded_response: None,
+            encoding: Encoding::Baseline,
         }
     }
 
@@ -125,7 +135,7 @@ impl Outbound {
                 Err(_) => ServerMessage::Error(client.refusal()),
             });
         }
-        if !client.admits_message(self.message()) {
+        if matches!(self.encoding, Encoding::Named(_)) || !client.admits_message(self.message()) {
             self.request_id?;
             tracing::debug!(
                 protocol = client.protocol,
@@ -133,6 +143,7 @@ impl Outbound {
             );
             self.payload = Payload::Direct(ServerMessage::Error(client.refusal()));
             self.encoded_response = None;
+            self.encoding = Encoding::Baseline;
         }
         self.version = client.protocol;
         Some(self)
@@ -159,14 +170,42 @@ impl Outbound {
             proof: Arc::new(proof.clone()),
             payload: Payload::Direct(ServerMessage::Response { response }),
             encoded_response,
+            encoding: Encoding::Baseline,
         }
     }
+
+    pub(crate) fn with_capabilities(mut self, capabilities: Option<Capabilities>) -> Self {
+        if let Some(capabilities) = capabilities {
+            self.encoding = Encoding::Hello(capabilities);
+        }
+        self
+    }
+
+    pub(crate) fn named(reply: NamedEnvelope) -> Self {
+        Self {
+            version: reply.version,
+            request_id: Some(reply.request_id),
+            proof: Arc::new(reply.proof.clone()),
+            // The queue only uses this to classify the reply as non-bulk.
+            // Encoding::Named supplies the complete wire frame.
+            payload: Payload::Direct(ServerMessage::Response {
+                response: ServerResponse::Accepted,
+            }),
+            encoded_response: None,
+            encoding: Encoding::Named(Box::new(reply)),
+        }
+    }
+
     pub(crate) fn write(
         &self,
         codec: &mut FrameCodec,
         writer: &mut impl io::Write,
     ) -> Result<(), String> {
-        let result = if let Payload::Shared(publication) = &self.payload
+        let result = if let Encoding::Hello(capabilities) = self.encoding {
+            codec.write(writer, &capabilities.with_frame(self.wire()))
+        } else if let Encoding::Named(reply) = &self.encoding {
+            codec.write(writer, &reply.wire())
+        } else if let Payload::Shared(publication) = &self.payload
             && self.version == PROTOCOL_VERSION
         {
             match publication
@@ -272,6 +311,7 @@ impl From<ServerEnvelope> for Outbound {
             proof: Arc::new(value.proof),
             payload: Payload::Direct(value.message),
             encoded_response: None,
+            encoding: Encoding::Baseline,
         }
     }
 }
@@ -730,6 +770,7 @@ impl DeliveryQueue {
         state.discarded = discarded;
         state.ready.enqueue(Outbound {
             encoded_response: None,
+            encoding: Encoding::Baseline,
             version: PROTOCOL_VERSION,
             request_id: None,
             proof,
