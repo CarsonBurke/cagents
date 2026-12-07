@@ -3465,7 +3465,7 @@ pub fn request_editor_save(
     operation: Operation,
     revision: Option<crate::fs_safety::FileRevision>,
 ) -> Result<editor::Saved, FileSaveFailure> {
-    use crate::terminal_ipc::{ProtocolErrorCode, capabilities::Capability};
+    use crate::terminal_ipc::capabilities::Capability;
 
     let unasked = |message: String| FileSaveFailure {
         message,
@@ -3495,24 +3495,39 @@ pub fn request_editor_save(
         revision,
         content,
     }) {
-        Ok(Some(editor::Reply::Saved(saved))) => Ok(saved),
-        Ok(_) => Err(FileSaveFailure {
+        Ok(Some(editor::Reply::Saved(saved))) if saved.revision.is_some() => Ok(saved),
+        Ok(Some(editor::Reply::Saved(saved))) => Err(FileSaveFailure {
+            message: saved.durability_error.unwrap_or_else(|| {
+                "Could not confirm the revision after saving on the device.".into()
+            }),
+            outcome_unknown: true,
+        }),
+        Ok(None) => Err(unasked(
+            "This device does not support versioned file saves.".into(),
+        )),
+        Ok(Some(_)) => Err(FileSaveFailure {
             message: "Unexpected device editor reply".into(),
             outcome_unknown: true,
         }),
-        Err(error) => {
-            let outcome_unknown = !matches!(
-                error,
-                crate::control::ControlError::Remote {
-                    code: ProtocolErrorCode::InvalidRequest,
-                    ..
-                }
-            );
-            Err(FileSaveFailure {
-                message: reader_message(error),
-                outcome_unknown,
-            })
-        }
+        Err(error) => Err(editor_save_failure(error)),
+    }
+}
+
+#[cfg(feature = "ui")]
+fn editor_save_failure(error: crate::control::ControlError) -> FileSaveFailure {
+    use crate::{control::ControlError, terminal_ipc::ProtocolErrorCode};
+
+    let outcome_unknown = match &error {
+        // The named editor handler can report Internal after writing, for
+        // example when it fails to encode the completed receipt. Its other
+        // refusals are before publication.
+        ControlError::Remote { code, .. } => *code == ProtocolErrorCode::Internal,
+        ControlError::DeviceAccess(_) => false,
+        _ => true,
+    };
+    FileSaveFailure {
+        message: reader_message(error),
+        outcome_unknown,
     }
 }
 

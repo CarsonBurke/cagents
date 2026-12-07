@@ -30,7 +30,8 @@ impl ControlClient {
         request: R,
         deadline: Instant,
     ) -> Result<Option<R::Reply>, ControlError> {
-        self.request_named_at(request, sign_here, Some(deadline))
+        let result = self.request_named_at(request, sign_here, Some(deadline));
+        self.restore_request_timeouts(result)
     }
 
     fn request_named_at<R: Operation>(
@@ -147,6 +148,101 @@ mod tests {
         workspace_model::metadata,
     };
     use std::{os::unix::net::UnixStream, thread};
+
+    #[test]
+    fn named_deadlines_restore_socket_timeouts_after_success_and_refusal() {
+        use crate::terminal_ipc::{ProtocolError, ProtocolErrorCode};
+        use std::time::Duration;
+
+        let (stream, mut daemon) = UnixStream::pair().unwrap();
+        daemon
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let peer = thread::spawn(move || {
+            let proof = HostSessionProof {
+                host_session_id: "session".into(),
+                boot_id: "boot".into(),
+                host_incarnation: "incarnation".into(),
+            };
+            let connect: ClientEnvelope = read_frame(&mut daemon).unwrap().unwrap();
+            let welcome = ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: Some(connect.request_id),
+                proof: proof.clone(),
+                message: ServerMessage::Response {
+                    response: ServerResponse::Connected {
+                        proof: proof.clone(),
+                        resumed: Vec::new(),
+                    },
+                },
+            };
+            write_frame(&mut daemon, &Capabilities::supported().with_frame(welcome)).unwrap();
+
+            let mut codec = FrameCodec::new(MAX_FRAME_BYTES);
+            for success in [true, false] {
+                let Frame::Named(request) = codec
+                    .read_decoding(&mut daemon, Frame::<ClientEnvelope>::decode)
+                    .unwrap()
+                    .unwrap()
+                else {
+                    panic!("the peer negotiated the named request");
+                };
+                assert_eq!(request.capability(), Some(WorkspaceSequence::CAPABILITY));
+                if success {
+                    let reply = NamedEnvelope::new(
+                        PROTOCOL_VERSION,
+                        request.request_id,
+                        proof.clone(),
+                        WorkspaceSequence::CAPABILITY,
+                        WorkspaceSequenceReply {
+                            identity: uuid::Uuid::nil(),
+                            sequence: 19,
+                        },
+                    )
+                    .unwrap();
+                    write_frame(&mut daemon, &reply.wire()).unwrap();
+                } else {
+                    write_frame(
+                        &mut daemon,
+                        &ServerEnvelope {
+                            version: PROTOCOL_VERSION,
+                            request_id: Some(request.request_id),
+                            proof: proof.clone(),
+                            message: ServerMessage::Error(ProtocolError::new(
+                                ProtocolErrorCode::DaemonShutdownCommitted,
+                                "the daemon refused before admission",
+                                false,
+                            )),
+                        },
+                    )
+                    .unwrap();
+                }
+            }
+        });
+        let mut client = ControlClient::from_stream(stream).unwrap();
+        let timeouts = |client: &ControlClient| {
+            (
+                client.stream.read_timeout().unwrap(),
+                client.stream.write_timeout().unwrap(),
+            )
+        };
+        let initial = timeouts(&client);
+        let confirmed =
+            client.request_named_until(WorkspaceSequence, Instant::now() + Duration::from_secs(1));
+        assert_eq!(confirmed.unwrap().unwrap().sequence, 19);
+        assert_eq!(timeouts(&client), initial);
+        let refused =
+            client.request_named_until(WorkspaceSequence, Instant::now() + Duration::from_secs(1));
+        assert!(matches!(
+            refused,
+            Err(ControlError::Remote {
+                code: ProtocolErrorCode::DaemonShutdownCommitted,
+                ..
+            })
+        ));
+        assert_eq!(timeouts(&client), initial);
+        peer.join().unwrap();
+    }
 
     #[test]
     fn a_legacy_hello_never_receives_an_editor_write() {

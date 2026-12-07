@@ -155,6 +155,27 @@ fn successful_user(peer: &mut UnixStream) {
     );
 }
 
+#[cfg(feature = "ui")]
+#[test]
+fn a_definite_device_save_refusal_cannot_become_a_verification_candidate() {
+    use crate::control::ControlError;
+
+    for (code, unknown) in [
+        (ProtocolErrorCode::DaemonShutdownCommitted, false),
+        (ProtocolErrorCode::TerminalUnavailable, false),
+        (ProtocolErrorCode::InvalidRequest, false),
+        (ProtocolErrorCode::Internal, true),
+    ] {
+        let failure = super::editor_save_failure(ControlError::Remote {
+            code,
+            message: "the device editor refused the request".into(),
+            retryable: false,
+        });
+        assert_eq!(failure.outcome_unknown, unknown, "{code:?}");
+    }
+    assert!(super::editor_save_failure(ControlError::ConnectionClosed).outcome_unknown);
+}
+
 #[test]
 fn user_request_keeps_readiness_and_authenticates_before_one_device_operation() {
     let (_directory, socket, worker) = server(successful_user);
