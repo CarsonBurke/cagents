@@ -2371,7 +2371,6 @@ fn a_working_turn_shows_one_activity_indicator_on_its_newest_live_row() {
         Some(disclosure::Status::Working)
     );
     runtime.tool_groups_expanded = false;
-    let turn = runtime.turns.last().unwrap();
     assert!(runtime.work_shown(None));
     assert_eq!(closing(&runtime), blank);
     assert_eq!(
