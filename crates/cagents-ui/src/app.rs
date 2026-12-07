@@ -3442,6 +3442,7 @@ fn repository_action_allowed_while_modal(action: &RepositoryAction) -> bool {
             | RepositoryAction::DiffBasisResolved { .. }
             | RepositoryAction::DiffBasisRefreshed { .. }
             | RepositoryAction::SaveFinished { .. }
+            | RepositoryAction::DeviceSaveFinished { .. }
             | RepositoryAction::RetainedSaveFinished { .. }
             // A dropped page render leaves the viewer reading "Rendering
             // page" for a page it will never draw, because the fence that

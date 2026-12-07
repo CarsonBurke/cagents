@@ -714,7 +714,6 @@ fn write_with_sync(
     sync_parent: impl FnOnce(&crate::fs_safety::Root) -> std::io::Result<()>,
 ) -> Result<Reply, String> {
     use crate::fs_safety;
-    use std::io::Write;
     let canonical_root = std::fs::canonicalize(root).map_err(|error| error.to_string())?;
     let lock = mutation_lock(canonical_root.join(path));
     let _guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
@@ -725,46 +724,24 @@ fn write_with_sync(
     if read(&root, path)? != expected {
         return Err("file changed on the device; reload before saving".into());
     }
-    let original = fs_safety::open_beneath(&root, path).map_err(|error| error.to_string())?;
-    let metadata = original.metadata().map_err(|error| error.to_string())?;
-    let (parent, target) =
-        fs_safety::open_parent_beneath(&root, path).map_err(|error| error.to_string())?;
-    let (mut file, temporary) =
-        fs_safety::create_temporary_in(&parent, 0o600).map_err(|error| error.to_string())?;
-    let published = (|| {
-        // Keep the replacement private until the source's access rules
-        // are installed, before writing any sensitive content.
-        fs_safety::copy_ownership(&original, &file).map_err(|error| error.to_string())?;
-        fs_safety::copy_access_acl(&original, &file).map_err(|error| error.to_string())?;
-        file.write_all(content.as_bytes())
-            .map_err(|error| error.to_string())?;
-        // Creation applies the daemon's umask and writing can clear set-ID bits.
-        // Restore the exact source mode after writing, then its ACL because
-        // chmod rewrites the ACL mask.
-        file.set_permissions(metadata.permissions())
-            .map_err(|error| error.to_string())?;
-        fs_safety::copy_access_acl(&original, &file).map_err(|error| error.to_string())?;
-        if !fs_safety::copy_extended_attributes(&original, &file).is_empty() {
-            return Err("remote save cannot preserve this file's extended attributes".into());
-        }
-        file.sync_all().map_err(|error| error.to_string())?;
+    let published = crate::repository::editor_file::publish_replacement(
+        &root,
+        path,
+        content.as_bytes(),
         // Recheck after writing the temporary, before replacing disk bytes.
-        if read(&root, path)? != expected {
-            return Err("file changed on the device; reload before saving".into());
-        }
-        fs_safety::rename_within(&parent, &temporary, &target).map_err(|error| error.to_string())
-    })();
-    if let Err(error) = published {
-        let _ = fs_safety::unlink_within(&parent, &temporary);
-        return Err(error);
-    }
+        || {
+            if read(&root, path)? != expected {
+                return Err("file changed on the device; reload before saving".into());
+            }
+            Ok(())
+        },
+        sync_parent,
+    )?;
     // The new bytes are visible after rename. A directory-sync failure cannot
     // undo publication or leave callers comparing against their old baseline.
-    Ok(match sync_parent(&parent) {
-        Ok(()) => Reply::Saved,
-        Err(error) => Reply::SavedUnconfirmed {
-            error: error.to_string(),
-        },
+    Ok(match published {
+        None => Reply::Saved,
+        Some(error) => Reply::SavedUnconfirmed { error },
     })
 }
 #[cfg(feature = "host")]

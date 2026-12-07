@@ -6781,6 +6781,7 @@ fn document_runtime(card: CardId, pages: usize) -> RepositoryRuntime {
             content: FileContent::Pdf {
                 pages,
                 page: rendered_document_page(0, pages).page,
+                copy: None,
             },
         }),
     }));
@@ -7148,6 +7149,7 @@ fn a_theme_change_while_the_first_page_rendered_is_reconciled_when_it_arrives() 
             content: FileContent::Pdf {
                 pages: 4,
                 page: rendered_document_page(0, 4).page,
+                copy: None,
             },
         }),
     }));
