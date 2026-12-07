@@ -5401,15 +5401,13 @@ impl Application for Editor {
                 let stale = !presented.rows.is_empty() && !self.diagnostics_are_current(tab.id);
                 let withheld = presented.withheld;
                 for row in presented.rows {
-                    let copy = icon_button(
-                        Icon::Copy,
-                        format!("Copy full diagnostic: {}", row.label),
-                    )
-                    .compact()
-                    .on_press(Message::Repository(RepositoryAction::CopyDiagnostic {
-                        card: tab.id,
-                        diagnostic: row.diagnostic.clone(),
-                    }));
+                    let copy =
+                        icon_button(Icon::Copy, format!("Copy full diagnostic: {}", row.label))
+                            .compact()
+                            .on_press(Message::Repository(RepositoryAction::CopyDiagnostic {
+                                card: tab.id,
+                                diagnostic: row.diagnostic.clone(),
+                            }));
                     results.push(
                         widget::row::with_children(vec![
                             widget::button::custom(
@@ -6819,9 +6817,9 @@ mod tests {
             &renderer,
             &layout::Limits::new(iced::Size::ZERO, iced::Size::new(1000.0, 800.0)),
         );
-        let nodes = view
-            .as_widget()
-            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        let nodes =
+            view.as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
         nodes
             .root()
             .iter()
@@ -6866,8 +6864,14 @@ mod tests {
             report("fix", WorktreeOperationState::Prepared),
         ];
         let names = dialog_names(&app);
-        assert!(names.iter().any(|name| name == "Open worktree feature"), "{names:?}");
-        assert!(!names.iter().any(|name| name == "Open worktree fix"), "{names:?}");
+        assert!(
+            names.iter().any(|name| name == "Open worktree feature"),
+            "{names:?}"
+        );
+        assert!(
+            !names.iter().any(|name| name == "Open worktree fix"),
+            "{names:?}"
+        );
         assert!(names.iter().any(|name| name == "Close"), "{names:?}");
     }
 
@@ -6878,10 +6882,18 @@ mod tests {
         app.settings_open = true;
         app.settings_category = SettingsCategory::General;
         let names = dialog_names(&app);
-        assert!(names.iter().any(|name| name == "Reset all settings"), "{names:?}");
+        assert!(
+            names.iter().any(|name| name == "Reset all settings"),
+            "{names:?}"
+        );
         app.settings_reset_confirm = true;
         let names = dialog_names(&app);
-        assert!(names.iter().any(|name| name == "Confirm reset all settings"), "{names:?}");
+        assert!(
+            names
+                .iter()
+                .any(|name| name == "Confirm reset all settings"),
+            "{names:?}"
+        );
     }
 
     /// Execute actual application tasks, including mutation completion and
