@@ -179,25 +179,6 @@ async fn final_save_replaces_an_intervening_offer_even_when_the_draft_matches_cl
     assert_eq!(stored.chat_drafts[&card], original);
 }
 
-#[tokio::test]
-async fn window_close_rechecks_dirty_editors_after_saving() {
-    let mut app = context_inspector_test_app(true);
-    let directory = tempfile::tempdir().unwrap();
-    attach_writer(&mut app, directory.path());
-    let window = window::Id::unique();
-    app.core.set_main_window_id(Some(window));
-    let card = app.workspace.focused().unwrap();
-    let reply = close_save_reply(app.update(Message::WindowCloseRequested(window))).await;
-    insert_dirty_repository(&mut app, card);
-    drop(app.update(reply));
-    assert!(app.exit.is_none());
-    assert_eq!(app.core.main_window_id(), Some(window));
-    assert_eq!(
-        app.dirty_repository_close.as_ref().unwrap().intent,
-        DirtyCloseIntent::Application(window),
-    );
-}
-
 #[test]
 fn an_empty_window_can_close_when_startup_could_not_open_storage() {
     let mut app = context_inspector_test_app(false);

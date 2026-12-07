@@ -15733,12 +15733,7 @@ impl Cagents {
             return self.begin_window_close_save(save.window);
         }
         self.verified_exit_snapshot = Some((save.revision, current));
-        let close = self.close_application(None);
-        // The regular update already published attention before the save
-        // was verified. Withdraw it as soon as the window commits to close.
-        let visibility = self.sync_visible_attention();
-        self.sync_notification_presence();
-        Task::batch([close, visibility])
+        self.close_application(None)
     }
 
     fn commit_application_exit(
@@ -18734,7 +18729,12 @@ impl Application for Cagents {
             .as_ref()
             .is_some_and(|save| save.ready)
         {
-            Task::batch([task, self.finish_window_close_save()])
+            let close = self.finish_window_close_save();
+            // Finishing the save can close the window or open a newly
+            // required confirmation. Publish the resulting attention state.
+            let visibility = self.sync_visible_attention();
+            self.sync_notification_presence();
+            Task::batch([task, close, visibility])
         } else {
             task
         };

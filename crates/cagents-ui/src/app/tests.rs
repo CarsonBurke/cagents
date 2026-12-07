@@ -1866,7 +1866,7 @@ fn source_control_mutated(
 }
 
 /// Installs a repository runtime with unsaved edits on `card`.
-fn insert_dirty_repository(app: &mut Cagents, card: CardId) {
+pub(super) fn insert_dirty_repository(app: &mut Cagents, card: CardId) {
     app.cards.insert(
         card,
         CardRuntime::Repository(Box::new(RepositoryRuntime::dirty_fixture(card))),
