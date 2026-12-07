@@ -4415,7 +4415,11 @@ impl Cagents {
                     .get(&worktree)
                     .map(String::as_str)
                     != Some(fingerprint);
-                notice_visibility::observe(body, entry.id, self.refresh_ui.focused && unread)
+                notice_visibility::observe(
+                    body,
+                    entry.id,
+                    self.refresh_ui.focused && unread && !self.modal_is_open(),
+                )
             } else {
                 body
             };

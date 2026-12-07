@@ -19,16 +19,9 @@ struct NoticeVisibility<'a> {
     enabled: bool,
 }
 
-#[derive(Default)]
-struct Reported(Option<u64>);
-
 impl Widget<Message, Theme, Renderer> for NoticeVisibility<'_> {
     fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<Reported>()
-    }
-
-    fn state(&self) -> tree::State {
-        tree::State::new(Reported::default())
+        tree::Tag::of::<NoticeVisibility<'static>>()
     }
 
     fn children(&self) -> Vec<Tree> {
@@ -73,13 +66,12 @@ impl Widget<Message, Theme, Renderer> for NoticeVisibility<'_> {
             && matches!(event, Event::Window(window::Event::RedrawRequested(_)))
             && layout.bounds().is_within(viewport)
         {
-            let Reported(reported) = tree.state.downcast_mut::<Reported>();
-            if *reported != Some(self.id) {
-                *reported = Some(self.id);
-                shell.publish(Message::ChromeUi(Action::MergedWorktreeNoticeVisible(
-                    self.id,
-                )));
-            }
+            // The application owns acknowledgment. A focus change queued
+            // before this frame can reject the report, so a later redraw
+            // must still report a notice the application considers unread.
+            shell.publish(Message::ChromeUi(Action::MergedWorktreeNoticeVisible(
+                self.id,
+            )));
         }
         self.body.as_widget_mut().update(
             &mut tree.children[0],
@@ -299,21 +291,52 @@ mod tests {
                 _ => None,
             })
             .expect("the visible notice reports its acknowledgment");
+        // Focus can be lost before the application receives a report. A
+        // focus round trip may complete before another widget tree is built.
+        app.refresh_ui.focused = false;
         let _ = app.update_chrome(visible);
+        assert!(
+            !app.project_ui
+                .acknowledged_merged_worktree_notices
+                .contains_key(&worktree)
+        );
+        app.refresh_ui.focused = true;
+
+        let redraw = Event::Window(window::Event::RedrawRequested(std::time::Instant::now()));
+        let mut ui = UserInterface::build(app.notices_list(), size, cache, &mut renderer);
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            std::slice::from_ref(&redraw),
+            cursor,
+            &mut renderer,
+            &mut copied,
+            &mut messages,
+        );
+        let cache = ui.into_cache();
+        assert!(matches!(
+            messages.as_slice(),
+            [Message::ChromeUi(Action::MergedWorktreeNoticeVisible(id))] if *id == notice
+        ));
+        let _ = app.update_chrome(Action::MergedWorktreeNoticeVisible(notice));
         assert_eq!(
             app.project_ui.acknowledged_merged_worktree_notices[&worktree],
             "merged-changes"
         );
 
         let mut ui = UserInterface::build(app.notices_list(), size, cache, &mut renderer);
+        let mut messages = Vec::new();
         let _ = ui.update(
-            &[command("c")],
+            &[command("c"), redraw],
             cursor,
             &mut renderer,
             &mut copied,
-            &mut Vec::new(),
+            &mut messages,
         );
         assert_eq!(copied.0, [TEXT, TEXT]);
+        assert!(
+            messages.is_empty(),
+            "the acknowledged notice stops reporting"
+        );
     }
 
     #[test]
@@ -397,9 +420,5 @@ mod tests {
         );
         let fully_visible = offset + clipped_bounds.height / 2.0 + 2.0;
         assert_eq!(redraw(fully_visible), vec![clipped]);
-        assert!(
-            redraw(fully_visible).is_empty(),
-            "an unchanged notice only reports once"
-        );
     }
 }
