@@ -4,6 +4,38 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 pub const MAX_TEXT_BYTES: u64 = 512 * 1024;
+
+/// Why [`Operation::Read`] refused a regular file as text the device's
+/// editor can show. Each is told by the daemon's message, which daemons of
+/// every version send unchanged, so a window can offer to open the file in
+/// its computer's app instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadRefusal {
+    Binary,
+    NotUtf8,
+    TooLarge,
+}
+
+impl ReadRefusal {
+    const ALL: [Self; 3] = [Self::Binary, Self::NotUtf8, Self::TooLarge];
+
+    /// What the daemon says, the wire contract a window recognizes.
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::Binary => "binary files cannot be edited",
+            Self::NotUtf8 => "file is not UTF-8 text",
+            Self::TooLarge => "text exceeds remote editor limit (512 KiB)",
+        }
+    }
+
+    /// The refusal a Read's error reports, after whatever the connection
+    /// put before the daemon's message.
+    pub fn recognize(error: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|refusal| error.ends_with(refusal.message()))
+    }
+}
 /// Leave room for the response envelope without increasing the IPC frame cap.
 pub const MAX_DEVICE_IMAGE_BYTES: usize = crate::terminal::ipc::MAX_FRAME_BYTES - 4096;
 pub mod file_download;
@@ -718,7 +750,7 @@ fn write_with_sync(
     let lock = mutation_lock(canonical_root.join(path));
     let _guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
     if content.len() as u64 > MAX_TEXT_BYTES {
-        return Err("text exceeds remote editor limit (512 KiB)".into());
+        return Err(ReadRefusal::TooLarge.message().into());
     }
     let root = fs_safety::Root::open(root).map_err(|error| error.to_string())?;
     if read(&root, path)? != expected {
@@ -861,12 +893,12 @@ fn read(root: &crate::fs_safety::Root, path: &std::path::Path) -> Result<String,
         .read_up_to(MAX_TEXT_BYTES + 1)
         .map_err(|error| error.to_string())?;
     if bytes.len() as u64 > MAX_TEXT_BYTES {
-        return Err("text exceeds remote editor limit (512 KiB)".into());
+        return Err(ReadRefusal::TooLarge.message().into());
     }
     if bytes.contains(&0) {
-        return Err("binary files cannot be edited".into());
+        return Err(ReadRefusal::Binary.message().into());
     }
-    String::from_utf8(bytes).map_err(|_| "file is not UTF-8 text".into())
+    String::from_utf8(bytes).map_err(|_| ReadRefusal::NotUtf8.message().into())
 }
 #[cfg(feature = "host")]
 fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
@@ -2240,6 +2272,37 @@ mod tests {
         std::fs::write(directory.path().join(&path), b"binary\0text").unwrap();
         assert!(load().unwrap_err().contains("binary"));
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    /// A window tells which refusals another app can open from the daemon's
+    /// message, whatever the connection puts before it; other failures,
+    /// such as a missing file, are not among them.
+    #[test]
+    fn read_refusals_are_recognized_from_the_daemons_message() {
+        let directory = tempfile::tempdir().unwrap();
+        let load = |name: &str, bytes: &[u8]| {
+            std::fs::write(directory.path().join(name), bytes).unwrap();
+            let error = execute(Operation::Read {
+                root: directory.path().into(),
+                path: name.into(),
+            })
+            .unwrap_err();
+            ReadRefusal::recognize(&format!(
+                "daemon rejected the request (invalid_request): {error}"
+            ))
+        };
+        assert_eq!(load("report.pdf", b"%PDF-1.7\0"), Some(ReadRefusal::Binary));
+        assert_eq!(load("latin1.txt", b"caf\xe9"), Some(ReadRefusal::NotUtf8));
+        assert_eq!(
+            load("large.log", &vec![b'x'; MAX_TEXT_BYTES as usize + 1]),
+            Some(ReadRefusal::TooLarge)
+        );
+        let missing = execute(Operation::Read {
+            root: directory.path().into(),
+            path: "missing".into(),
+        })
+        .unwrap_err();
+        assert_eq!(ReadRefusal::recognize(&missing), None);
     }
 
     #[test]
