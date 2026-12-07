@@ -2083,7 +2083,7 @@ fn a_steered_message_takes_the_turn_over_until_the_last_reply() {
     assert!(user_texts(&step).is_empty());
     assert_eq!(
         queue_timing(&step),
-        Some(vec![("Also: what is 3+3?", chat::QueueDelivery::NextStep)])
+        Some(vec![("Also: what is 3+3?", chat::QueueDelivery::WithAgent)])
     );
     assert!(!step.events.contains(&Event::TurnStarted));
     let step = acp
@@ -2366,8 +2366,8 @@ fn send_now_steers_everything_queued_into_the_running_turn() {
     assert_eq!(
         queue_timing(&step),
         Some(vec![
-            ("one", chat::QueueDelivery::NextStep),
-            ("two", chat::QueueDelivery::NextStep),
+            ("one", chat::QueueDelivery::WithAgent),
+            ("two", chat::QueueDelivery::WithAgent),
         ])
     );
     assert!(user_texts(&step).is_empty());
@@ -2413,7 +2413,7 @@ fn a_steer_sent_mid_response_is_read_by_the_next_response() {
         queue_timing(&steered),
         Some(vec![(
             "Use the release profile.",
-            chat::QueueDelivery::NextStep
+            chat::QueueDelivery::WithAgent
         )])
     );
     // The rest of the response, its usage, and the tools it called, as
@@ -2548,7 +2548,7 @@ fn a_steer_waiting_to_be_read_cannot_be_removed_or_moved() {
     );
     assert_eq!(
         queue_timing(&step),
-        Some(vec![("more", chat::QueueDelivery::NextStep)])
+        Some(vec![("more", chat::QueueDelivery::WithAgent)])
     );
     assert!(acp.command(Command::StartQueued { id }).is_err());
 }
@@ -2584,13 +2584,14 @@ fn a_steer_sent_before_the_response_shows_is_read_by_the_next_one() {
     assert_eq!(user_texts(&step), ["Use the release profile."]);
 }
 
-/// Usage reported while the agent waits on a foreground call, as a
-/// subagent's may be, is no model response of the turn's, and reads nothing.
+/// Usage reported while the agent waits on a foreground call that is no
+/// command, such as a page it fetches, is no model response of the turn's,
+/// and reads nothing.
 #[test]
 fn usage_while_the_agent_waits_on_its_tools_reads_no_steer() {
     let mut acp = adapter(&[], None);
     let session = ready(&mut acp);
-    prompt(&mut acp, "Run the tests.");
+    prompt(&mut acp, "Read the release notes.");
     let usage = || {
         update(
             &session,
@@ -2600,15 +2601,101 @@ fn usage_while_the_agent_waits_on_its_tools_reads_no_steer() {
     acp.receive(usage()).unwrap();
     acp.receive(update(
         &session,
-        json!({"sessionUpdate": "tool_call", "toolCallId": "tests", "kind": "execute",
-            "title": "cargo test", "status": "in_progress"}),
+        json!({"sessionUpdate": "tool_call", "toolCallId": "notes", "kind": "fetch",
+            "title": "https://example.com/notes", "status": "in_progress"}),
     ))
     .unwrap();
-    acp.command(send("Only the unit tests.", PromptMode::Steer))
+    acp.command(send("Only the last release.", PromptMode::Steer))
         .unwrap();
     let step = acp.receive(usage()).unwrap();
     assert!(user_texts(&step).is_empty());
-    assert_eq!(listed(&acp).len(), 1);
+    assert_eq!(queue_texts(&acp).len(), 1);
+    // The fetch returns and the next response, which only calls tools,
+    // reports its usage: that one read it.
+    acp.receive(update(
+        &session,
+        json!({"sessionUpdate": "tool_call_update", "toolCallId": "notes",
+            "status": "completed"}),
+    ))
+    .unwrap();
+    let step = acp.receive(usage()).unwrap();
+    assert_eq!(user_texts(&step), ["Only the last release."]);
+}
+
+/// A command past its wait before going async runs on in the background,
+/// and the agent goes on under it: the response that reports its usage as
+/// it does, writing nothing, read what was steered while it waited.
+#[test]
+fn a_response_that_goes_on_from_a_command_reads_the_steer_it_waited_under() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    prompt(&mut acp, "Build it.");
+    let usage = || {
+        update(
+            &session,
+            json!({"sessionUpdate": "usage_update", "used": 12000, "size": 1048576}),
+        )
+    };
+    acp.receive(usage()).unwrap();
+    acp.receive(update(
+        &session,
+        json!({"sessionUpdate": "tool_call", "toolCallId": "build", "kind": "execute",
+            "title": "cargo build", "status": "in_progress"}),
+    ))
+    .unwrap();
+    acp.command(send("Use the release profile.", PromptMode::Steer))
+        .unwrap();
+    let step = acp.receive(usage()).unwrap();
+    assert_eq!(user_texts(&step), ["Use the release profile."]);
+    assert!(queue_texts(&acp).is_empty());
+}
+
+/// Usage while only the agent's subagents work, and the agent has written
+/// nothing since, may be theirs: whether Antigravity sends a subagent's on
+/// the parent's session is not known. It reads nothing; the agent's own
+/// next words do.
+#[test]
+fn usage_while_only_subagents_work_reads_no_steer() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    prompt(&mut acp, "Have a subagent list the files.");
+    let call = "call_12362618081845022504";
+    let usage = || {
+        update(
+            &session,
+            json!({"sessionUpdate": "usage_update", "used": 12000, "size": 1048576}),
+        )
+    };
+    acp.receive(usage()).unwrap();
+    acp.receive(update(
+        &session,
+        invoke(call, "File Lister", "List the files.", "in_progress"),
+    ))
+    .unwrap();
+    acp.command(send("Only the source files.", PromptMode::Steer))
+        .unwrap();
+    acp.receive(update(
+        &session,
+        invoke(call, "File Lister", "List the files.", "completed"),
+    ))
+    .unwrap();
+    acp.receive(update(
+        &session,
+        child_command(CHILD, "call_6533409358328079481", "ls -la", "in_progress"),
+    ))
+    .unwrap();
+    assert!(acp.subagents.working());
+    let step = acp.receive(usage()).unwrap();
+    assert!(user_texts(&step).is_empty());
+    assert_eq!(queue_texts(&acp).len(), 1);
+    let step = acp
+        .receive(update(
+            &session,
+            json!({"sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "Only the source files, then."}}),
+        ))
+        .unwrap();
+    assert_eq!(user_texts(&step), ["Only the source files."]);
 }
 
 /// Only a turn the agent finished took what it had yet to read. One that
@@ -2684,7 +2771,7 @@ fn an_unread_steer_is_recovered_held_when_the_agent_exits() {
 }
 
 /// The text of each message the queue lists now.
-fn listed(acp: &Acp) -> Vec<String> {
+fn queue_texts(acp: &Acp) -> Vec<String> {
     match acp.queue_listing() {
         Event::QueueChanged(messages) => messages.into_iter().map(|message| message.text).collect(),
         _ => unreachable!(),
@@ -2723,7 +2810,7 @@ fn a_courier_steer_is_delivered_when_the_agent_reads_it() {
         ["From the lead: stop early."]
     );
     assert!(queue_listing(&step).is_none());
-    assert!(listed(&acp).is_empty());
+    assert!(queue_texts(&acp).is_empty());
     assert!(acp.courier_steer_pending());
     assert!(!acp.courier_steers(), "one at a time");
     assert!(acp.take_courier_steer().is_none());
@@ -2779,7 +2866,7 @@ fn a_courier_steer_the_agent_never_read_goes_back_to_the_courier() {
         let ended = acp.receive(reply(&steered, result.clone())).unwrap();
         assert!(finished(&ended).is_some(), "{result}");
         assert!(user_texts(&ended).is_empty(), "{result}");
-        assert!(listed(&acp).is_empty(), "{result}");
+        assert!(queue_texts(&acp).is_empty(), "{result}");
         assert!(!acp.courier_steer_pending(), "{result}");
         let answer = acp.take_courier_steer();
         if stop {
@@ -2827,7 +2914,7 @@ fn a_refused_courier_steer_is_refused_and_leaves_the_queue_alone() {
         acp.take_courier_steer(),
         Some(Err(Rejection::Refused(_)))
     ));
-    assert_eq!(listed(&acp), ["queued"]);
+    assert_eq!(queue_texts(&acp), ["queued"]);
     assert!(acp.turn.as_ref().unwrap().queue_blocked_at.is_none());
 }
 

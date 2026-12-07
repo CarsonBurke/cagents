@@ -1061,6 +1061,8 @@ impl QueueTiming {
         send_now: Option<chat::SendNow>,
     ) -> Self {
         match (delivery, send_now) {
+            // Already sent, it goes nowhere else, whatever else is asked.
+            (chat::QueueDelivery::WithAgent, _) => Self::WithAgent,
             _ if recalling => Self::Leaving,
             (_, Some(chat::SendNow::Delivering)) => Self::NextStep,
             (_, Some(chat::SendNow::Requested | chat::SendNow::Stopped)) => Self::Leaving,
@@ -3384,7 +3386,7 @@ impl Runtime {
             .filter(|queued| {
                 !self.queue_taken_back(&queued.id)
                     && !self.is_recalling(&queued.id)
-                    && !self.with_agent(queued)
+                    && queued.delivery != chat::QueueDelivery::WithAgent
             })
             .count()
     }
@@ -3454,7 +3456,7 @@ impl Runtime {
                 .snapshot
                 .queued_messages
                 .iter()
-                .filter(|queued| self.with_agent(queued))
+                .filter(|queued| queued.delivery == chat::QueueDelivery::WithAgent)
                 .count()
                 == count =>
             {
@@ -8412,7 +8414,7 @@ impl Runtime {
                 .into_iter()
                 .collect();
             // Already sent, it can only be copied.
-            let with_agent = self.with_agent(queued);
+            let with_agent = queued.delivery == chat::QueueDelivery::WithAgent;
             if caps.queue_remove && !with_agent {
                 // An entry the composer cannot hold whole keeps the control,
                 // so its absence is not left to be wondered at.
@@ -8458,11 +8460,7 @@ impl Runtime {
                 ));
             }
             rows.push(queue_row(
-                if with_agent {
-                    QueueTiming::WithAgent
-                } else {
-                    QueueTiming::of_provider_message(queued.delivery, recalling, held, send_now)
-                },
+                QueueTiming::of_provider_message(queued.delivery, recalling, held, send_now),
                 preview.as_ref().map_or_else(
                     || Cow::Borrowed("Message…"),
                     |preview| Cow::Owned(preview.preview.to_string()),

@@ -5621,17 +5621,10 @@ impl Runtime {
             .any(|pending| pending.followups.contains(&id))
     }
 
-    /// Whether `message`, listed by the provider, is already with the agent:
-    /// an ACP agent lists a message steered into the running turn as going
-    /// at its next step until it reads it, and it cannot be withdrawn.
-    pub(super) fn with_agent(&self, message: &chat::QueuedMessage) -> bool {
-        self.session.launch.provider.speaks_acp()
-            && message.delivery == chat::QueueDelivery::NextStep
-    }
-
     /// Whether `message`, held by the provider, can return to the composer.
+    /// One already with the agent cannot be withdrawn.
     fn provider_take_back(&self, message: &chat::QueuedMessage) -> bool {
-        !self.with_agent(message)
+        message.delivery != chat::QueueDelivery::WithAgent
             && !self.provider_stopped()
             && self.snapshot.capabilities.queue_remove
             && message.editable
@@ -5665,7 +5658,9 @@ impl Runtime {
                 Some(removal) if removal.removed && !recall.returns => {}
                 Some(removal) if removal.removed => {
                     let queued = match recall.message.delivery {
-                        chat::QueueDelivery::NextStep => PromptMode::Steer,
+                        chat::QueueDelivery::NextStep | chat::QueueDelivery::WithAgent => {
+                            PromptMode::Steer
+                        }
                         chat::QueueDelivery::NextTurn => PromptMode::Queue,
                     };
                     self.take_back(&recall.message.text, recall.message.attachments, queued);

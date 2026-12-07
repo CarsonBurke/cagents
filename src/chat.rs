@@ -2777,13 +2777,38 @@ impl HistoryExtent {
 }
 
 /// When a provider takes a message it is holding.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 pub enum QueueDelivery {
     /// At the provider's next delivery boundary inside the running turn.
     NextStep,
     /// As a turn of its own, once the running one has ended.
     #[default]
     NextTurn,
+    /// Already sent into the running turn, for the agent to read at its next
+    /// step; it can no longer be taken back, moved or removed. Antigravity
+    /// lists a message it was sent mid-turn this way until it reads it.
+    WithAgent,
+}
+
+/// As derived, except that a client from before `WithAgent` was added is sent
+/// `NextStep`, which it shows as going in at the agent's next step.
+impl Serialize for QueueDelivery {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let delivery = match self {
+            Self::WithAgent
+                if crate::terminal_ipc::encoding_before(crate::terminal_ipc::QUEUE_WITH_AGENT) =>
+            {
+                Self::NextStep
+            }
+            delivery => *delivery,
+        };
+        let name = match delivery {
+            Self::NextStep => "NextStep",
+            Self::NextTurn => "NextTurn",
+            Self::WithAgent => "WithAgent",
+        };
+        serializer.serialize_unit_variant("QueueDelivery", delivery as u32, name)
+    }
 }
 
 /// The provider's answer to a request to remove a queued message.
@@ -3113,7 +3138,11 @@ impl Snapshot {
     /// it has.
     pub fn send_now_askable(&self) -> bool {
         self.queue_can_go_early()
-            && !self.queued_messages.is_empty()
+            // What is already with the agent has nowhere earlier to go.
+            && self
+                .queued_messages
+                .iter()
+                .any(|message| message.delivery != QueueDelivery::WithAgent)
             && self.send_now.is_none()
             && !self.stopping()
             && !self.exited

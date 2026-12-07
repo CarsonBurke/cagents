@@ -2894,24 +2894,23 @@ fn provider_drops(
     });
 }
 
-/// An ACP agent lists a message steered into its turn until it reads it.
-/// That one is already with the agent: it cannot be taken back, moved,
-/// removed or sent again, and only the rest of the queue goes early.
+/// A message already with the agent, as Antigravity lists one steered into
+/// its turn until it reads it, cannot be taken back, moved, removed or sent
+/// again, and only the rest of the queue goes early.
 #[test]
-fn a_message_steered_into_an_acp_turn_is_listed_as_with_the_agent() {
+fn a_message_with_the_agent_has_nothing_to_take_back_or_send() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let (card, target, handle) = history_fixture_for_provider(&mut app, Provider::Antigravity);
     let mut steered = provider_message("steered", "Only the unit tests.");
-    steered.delivery = chat::QueueDelivery::NextStep;
+    steered.delivery = chat::QueueDelivery::WithAgent;
     publish(&mut app, target, &handle, |snapshot| {
         snapshot.busy = true;
         snapshot.capabilities.queue_remove = true;
         snapshot.capabilities.queue_start = true;
         snapshot.capabilities.send_queued_now = true;
-        snapshot.queued_messages = vec![steered.clone()];
+        snapshot.queued_messages = vec![steered];
     });
     let runtime = chat_runtime(&app, card);
-    assert!(runtime.with_agent(&steered));
     assert_eq!(runtime.newest_take_back(), None);
     assert_eq!(runtime.send_now_count(), 0);
     assert_eq!(
@@ -2930,11 +2929,6 @@ fn a_message_steered_into_an_acp_turn_is_listed_as_with_the_agent() {
     );
     assert_eq!(runtime.send_now_count(), 1);
     assert_eq!(runtime.queue_title(2), "Queued · 2");
-    // Claude's next-step messages are its own to give back until it starts
-    // them, so they keep their controls.
-    let runtime = app.chat_runtime_mut(target).unwrap();
-    runtime.session.launch.provider = Provider::Claude;
-    assert!(!runtime.with_agent(&steered));
 }
 
 #[test]

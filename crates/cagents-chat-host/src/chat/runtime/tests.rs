@@ -6323,7 +6323,7 @@ fn an_antigravity_steer_waits_in_the_queue_until_the_agent_reads_it() {
     });
     assert_eq!(
         waiting.queued_messages[0].delivery,
-        crate::chat::QueueDelivery::NextStep
+        crate::chat::QueueDelivery::WithAgent
     );
     assert!(waiting.busy);
     // Give the agent's echo, if any, time to arrive: the message is still

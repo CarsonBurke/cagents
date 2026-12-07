@@ -24,6 +24,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material.icons.outlined.ChecklistRtl
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
@@ -644,13 +645,18 @@ private fun BottomPanel(
 private fun QueuedMessages(vm: MainViewModel, session: String, state: ConversationState, caps: Capabilities, connected: Boolean) {
     val controls = state.controls?.takeIf { caps.can(Feature.QueueControl) }
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    // Sent into the turn already: the agent reads them at its next step.
+    val withAgent = state.queued.count { it.withAgent }
+    val waiting = state.queued.size - withAgent
     Column(Modifier.padding(start = 16.dp, end = 4.dp, top = 4.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.heightIn(min = 40.dp)) {
             Text(
                 when {
+                    waiting == 0 && withAgent == 1 -> "Sent, read at the agent's next step"
+                    waiting == 0 -> "$withAgent sent, read at the agent's next step"
                     !state.busy -> "${state.queued.size} queued, waiting for you"
-                    state.queued.size == 1 -> "Queued for after this turn"
-                    else -> "${state.queued.size} queued for after this turn"
+                    waiting == 1 -> "Queued for after this turn"
+                    else -> "$waiting queued for after this turn"
                 },
                 style = MaterialTheme.typography.labelMedium,
                 color = muted,
@@ -659,7 +665,7 @@ private fun QueuedMessages(vm: MainViewModel, session: String, state: Conversati
             // The computer says when Send now can be asked for: into the turn, or a queue held after a stop.
             if (controls?.sendQueuedNow == true) {
                 TextButton(onClick = { vm.sendQueuedNow(session) }, enabled = connected) {
-                    Text(sendQueueNowLabel(state.queued.size))
+                    Text(sendQueueNowLabel(waiting))
                 }
             }
         }
@@ -668,7 +674,11 @@ private fun QueuedMessages(vm: MainViewModel, session: String, state: Conversati
         }
         state.queued.forEach { queued ->
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.heightIn(min = 40.dp)) {
-                Icon(Icons.Outlined.Schedule, null, Modifier.size(14.dp), tint = muted)
+                if (queued.withAgent) {
+                    Icon(Icons.AutoMirrored.Outlined.Send, "With the agent", Modifier.size(14.dp), tint = muted)
+                } else {
+                    Icon(Icons.Outlined.Schedule, null, Modifier.size(14.dp), tint = muted)
+                }
                 Spacer(Modifier.width(8.dp))
                 Text(
                     queued.text,
@@ -678,7 +688,7 @@ private fun QueuedMessages(vm: MainViewModel, session: String, state: Conversati
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                if (controls?.removeQueued == true) {
+                if (controls?.removeQueued == true && !queued.withAgent) {
                     IconButton(onClick = { vm.removeQueued(session, queued.id) }, enabled = connected) {
                         Icon(Icons.Outlined.Close, "Remove “${queued.text.take(40)}” from the queue", Modifier.size(18.dp))
                     }

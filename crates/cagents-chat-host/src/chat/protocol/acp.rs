@@ -1647,7 +1647,7 @@ impl Acp {
         }
         let after_response = self.generating;
         self.steered.extend(messages.into_iter().map(|mut message| {
-            message.input.preview.delivery = chat::QueueDelivery::NextStep;
+            message.input.preview.delivery = chat::QueueDelivery::WithAgent;
             Steered {
                 request: id,
                 message,
@@ -2902,11 +2902,10 @@ impl Acp {
                     // the response has ended, and begins the next response
                     // once those it waits on finish, though that may not
                     // show for a while.
-                    if live && self.calls.foreground_live() {
-                        if new_parent_call {
-                            self.response_ended();
-                        }
-                    } else if live && (waited || new_parent_call) {
+                    if live && new_parent_call {
+                        self.response_ended();
+                    }
+                    if live && (waited || new_parent_call) && !self.calls.foreground_live() {
                         self.generating = true;
                     }
                     if new_parent_call {
@@ -3002,15 +3001,27 @@ impl Acp {
                 // A model response ended: what it left running runs on in
                 // the background, and may be all the turn waits for.
                 if live {
-                    // One that wrote nothing, only calling tools, began after
-                    // a steer sent while none was under way, and read it.
-                    // Usage while the agent waits on its tools, such as a
-                    // subagent's, says nothing of a response.
-                    if self.generating && !self.responding {
-                        self.read_steered(&mut events);
-                    }
-                    self.response_ended();
+                    // Commands the agent went on from run in the background:
+                    // a response began as it stopped waiting on them.
+                    let waited = self.calls.foreground_live();
                     self.went_on();
+                    let began = self.generating || (waited && !self.calls.foreground_live());
+                    // Subagents working while the agent waits on no call of
+                    // its own, and has written nothing since, may report
+                    // their usage here: it is not known whether Antigravity
+                    // sends theirs on the parent's session. That says
+                    // nothing of the parent's response.
+                    let child_may_report = self.subagents.working() && !waited && !self.responding;
+                    if !child_may_report {
+                        // One that wrote nothing, only calling tools, began
+                        // after a steer sent while none was under way, and
+                        // read it. Usage while the agent waits on its tools,
+                        // such as a subagent's, says nothing of a response.
+                        if began && !self.responding {
+                            self.read_steered(&mut events);
+                        }
+                        self.response_ended();
+                    }
                     self.awaits_background(&mut events);
                 }
             }
