@@ -1341,14 +1341,16 @@ impl Page {
                                 muted(format!("{}:{}", draft.file.display(), draft.line))
                                     .width(Length::Fill)
                                     .into(),
-                                crate::ui_controls::button::quiet("Edit")
+                                icon_button(Icon::Edit, "Edit draft comment")
+                                    .compact()
                                     .on_press_maybe(self.gated(context, Action::EditDraft(index)))
                                     .into(),
-                                crate::ui_controls::button::quiet("Remove")
+                                icon_button(Icon::Delete, "Remove draft comment")
+                                    .compact()
                                     .on_press_maybe(self.gated(context, Action::RemoveDraft(index)))
                                     .into(),
                             ])
-                            .spacing(space::S)
+                            .spacing(space::XS)
                             .align_y(Alignment::Center)
                             .into(),
                             design::body(draft.text.as_str()).into(),

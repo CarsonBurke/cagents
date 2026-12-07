@@ -1,5 +1,7 @@
 //! Compact, keyboard-accessible icon targets and the flat surface they share.
 
+use std::borrow::Cow;
+
 use cosmic::{
     Element,
     iced::{self, Length},
@@ -17,6 +19,9 @@ enum Scale {
     /// A toolbar or row control.
     #[default]
     Regular,
+    /// A control in a dense list, such as a source-control row: as tall as
+    /// the row, with the row's leading glyph size.
+    Dense,
     /// A control that belongs to a message rather than to a toolbar, drawn at
     /// caption scale.
     Compact,
@@ -26,6 +31,7 @@ impl Scale {
     fn target(self) -> f32 {
         match self {
             Self::Regular => design::PRIMARY_CONTROL_SIZE,
+            Self::Dense => design::DENSE_ROW_HEIGHT,
             Self::Compact => design::COMPACT_CONTROL_SIZE,
         }
     }
@@ -33,6 +39,7 @@ impl Scale {
     fn glyph(self) -> u16 {
         match self {
             Self::Regular => design::ROW_ICON_SIZE,
+            Self::Dense => design::LEADING_ICON_SIZE,
             Self::Compact => design::COMPACT_ICON_SIZE,
         }
     }
@@ -47,6 +54,14 @@ pub struct IconButton<'a, Message> {
     label: TipBody<'a>,
     scale: Scale,
     selected: bool,
+    /// Whether a toggle is on, announced as well as drawn; `None` for a
+    /// command.
+    pressed: Option<bool>,
+    /// The accessible name, where it differs from the tooltip's title.
+    name: Option<Cow<'a, str>>,
+    /// What the tooltip says, and the description announces, while the
+    /// control can't be pressed.
+    disabled_reason: Option<Cow<'a, str>>,
     focus_stop: bool,
     tone: Option<Tone>,
     on_press: Option<Message>,
@@ -85,6 +100,9 @@ fn control<'a, Message>(glyph: Glyph, label: TipBody<'a>) -> IconButton<'a, Mess
         label,
         scale: Scale::default(),
         selected: false,
+        pressed: None,
+        name: None,
+        disabled_reason: None,
         focus_stop: false,
         tone: None,
         on_press: None,
@@ -116,6 +134,37 @@ impl<'a, Message> IconButton<'a, Message> {
     /// Marks the control as the current choice of its group.
     pub fn selected(mut self, selected: bool) -> Self {
         self.selected = selected;
+        self
+    }
+
+    /// Makes the control a toggle that is on while `pressed`: drawn as the
+    /// selected control is, and announced as pressed, so a toggle with a
+    /// fixed name reads differently in its two states.
+    pub fn pressed(mut self, pressed: bool) -> Self {
+        self.pressed = Some(pressed);
+        self.selected = pressed;
+        self
+    }
+
+    /// The accessible name, for a toggle whose tooltip says what a press
+    /// does ("Show all projects") while its name stays the same in either
+    /// state. Defaults to the tooltip's title.
+    pub fn name(mut self, name: impl Into<Cow<'a, str>>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    /// Why the control can't be pressed while it has no press message: its
+    /// tooltip says this instead of hiding, and it is the control's
+    /// accessible description. Ignored while the control can be pressed.
+    pub fn disabled_reason(mut self, reason: impl Into<Cow<'a, str>>) -> Self {
+        self.disabled_reason = Some(reason.into());
+        self
+    }
+
+    /// Draws the control at a dense list's scale, as tall as its rows.
+    pub fn dense(mut self) -> Self {
+        self.scale = Scale::Dense;
         self
     }
 
@@ -166,6 +215,9 @@ impl<'a, Message: Clone + 'a> From<IconButton<'a, Message>> for Element<'a, Mess
             label,
             scale,
             selected,
+            pressed,
+            name,
+            disabled_reason,
             focus_stop,
             tone,
             on_press,
@@ -186,7 +238,7 @@ impl<'a, Message: Clone + 'a> From<IconButton<'a, Message>> for Element<'a, Mess
             .class(design::transparent())
             .center(Length::Fill);
         let mut button = widget::button::custom(content)
-            .name(label.title().to_owned())
+            .name(name.unwrap_or_else(|| Cow::Owned(label.title().to_owned())))
             .selected(selected)
             .focus_stop(focus_stop)
             .class(control_style(selected, tone))
@@ -194,16 +246,29 @@ impl<'a, Message: Clone + 'a> From<IconButton<'a, Message>> for Element<'a, Mess
             .height(scale.target())
             .padding(0)
             .on_press_maybe(on_press);
-        if let Some(description) = label.description() {
+        let disabled_reason = disabled_reason.filter(|_| !enabled);
+        if let Some(description) = disabled_reason
+            .as_deref()
+            .filter(|reason| *reason != label.title())
+            .map(str::to_owned)
+            .or_else(|| label.description())
+        {
             button = button.description(description);
         }
         if let Some(id) = id {
             button = button.id(id);
         }
+        let button: Element<'a, Message> = match pressed {
+            Some(pressed) => crate::interaction::pressed(button, pressed),
+            None => button.into(),
+        };
         // The style answers the pointer by itself. A hover overlay around it
         // would lay a second tint on that one, and a hovered peer would read
         // as more chosen than the selected control.
-        tooltip(button, label)
+        match disabled_reason {
+            Some(reason) => crate::interaction::disabled_tooltip(button, reason),
+            None => tooltip(button, label),
+        }
     }
 }
 
@@ -626,6 +691,83 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The accessible node a lone control publishes.
+    fn published(element: Element<'static, ()>) -> iced_accessibility::accesskit::Node {
+        use cosmic::iced::Size;
+        use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut element = element;
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(100.0, 100.0)),
+        );
+        let nodes =
+            element
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        nodes
+            .root()
+            .iter()
+            .chain(nodes.children())
+            .map(|node| node.node().clone())
+            .find(|node| node.label().is_some())
+            .expect("a named control")
+    }
+
+    /// A toggle keeps its name in both states while its tooltip says what a
+    /// press does, and announces whether it is on.
+    #[test]
+    fn a_toggle_keeps_its_name_and_announces_its_state() {
+        use iced_accessibility::accesskit::Toggled;
+        for (pressed, tip, toggled) in [
+            (false, "Show projects needing attention", Toggled::False),
+            (true, "Show all projects", Toggled::True),
+        ] {
+            let node = published(
+                icon_button(crate::ui_controls::Icon::Attention, tip)
+                    .name("Show projects needing attention")
+                    .pressed(pressed)
+                    .on_press(())
+                    .into(),
+            );
+            assert_eq!(node.label(), Some("Show projects needing attention"));
+            assert_eq!(node.toggled(), Some(toggled), "pressed: {pressed}");
+        }
+        let command = published(
+            icon_button(crate::ui_controls::Icon::Refresh, "Check now")
+                .on_press(())
+                .into(),
+        );
+        assert_eq!(command.toggled(), None, "a command is not a toggle");
+    }
+
+    /// A disabled control's reason is its description, and only while it
+    /// can't be pressed; a reason that repeats the name isn't said twice.
+    #[test]
+    fn a_disabled_reason_describes_the_control_only_while_disabled() {
+        let reason = "Wait for the GitHub write to finish";
+        let control = |enabled: bool| {
+            published(
+                icon_button(crate::ui_controls::Icon::Delete, "Delete draft comment")
+                    .disabled_reason(reason)
+                    .on_press_maybe(enabled.then_some(()))
+                    .into(),
+            )
+        };
+        assert_eq!(control(false).label(), Some("Delete draft comment"));
+        assert_eq!(control(false).description(), Some(reason));
+        assert_eq!(control(true).description(), None);
+        let busy = published(
+            activity_button(design::muted_color, "Opening agent…")
+                .disabled_reason("Opening agent…")
+                .into(),
+        );
+        assert_eq!(busy.label(), Some("Opening agent…"));
+        assert_eq!(busy.description(), None);
     }
 
     /// The style's hover fill is the only tint a hovered control takes: a

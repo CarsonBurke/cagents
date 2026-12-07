@@ -1223,19 +1223,19 @@ impl<'a> View<'a> {
         let id = operation.id;
         if failed && operation.reopenable {
             row.push(
-                widget::button::standard("Edit…")
+                crate::ui_controls::button::secondary("Edit…")
                     .on_press_maybe(self.sidebar(SidebarAction::EditWorktreeOperation(id)))
                     .into(),
             );
             row.push(
-                widget::button::standard("Retry")
+                crate::ui_controls::button::secondary("Retry")
                     .on_press_maybe(self.sidebar(SidebarAction::RetryWorktreeOperation(id)))
                     .into(),
             );
         }
         if operation.cancellable {
             row.push(
-                widget::button::standard("Cancel")
+                crate::ui_controls::button::secondary("Cancel")
                     .on_press_maybe(self.sidebar(SidebarAction::CancelWorktreeOperation(id)))
                     .into(),
             );
@@ -1411,7 +1411,7 @@ impl<'a> View<'a> {
                     reason.to_string(),
                 ));
                 second.push(
-                    widget::button::standard("Retry delete")
+                    crate::ui_controls::button::secondary("Retry delete")
                         .on_press_maybe(self.sidebar(SidebarAction::RetryWorktreeDeletion {
                             project_id: project.id,
                             worktree_id: worktree.id,

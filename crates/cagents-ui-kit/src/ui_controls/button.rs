@@ -64,6 +64,22 @@ pub fn quiet<'a, Message>(label: impl Into<Cow<'a, str>>) -> Button<'a, Message>
     Button::new(label, Weight::Quiet)
 }
 
+/// A quiet control that shows or hides the section below it: led by a
+/// chevron that points into the section while it is open, and named for
+/// what pressing it does, so the state is read aloud as well as drawn. It
+/// keeps the room of both labels, so it never moves as it toggles.
+pub fn disclosure<'a, Message>(
+    show: impl Into<Cow<'a, str>>,
+    hide: impl Into<Cow<'a, str>>,
+    open: bool,
+) -> Button<'a, Message> {
+    quiet(show).instead(hide, open).icon(if open {
+        super::Icon::ChevronDown
+    } else {
+        super::Icon::ChevronRight
+    })
+}
+
 impl<'a, Message> Button<'a, Message> {
     fn new(label: impl Into<Cow<'a, str>>, weight: Weight) -> Self {
         Self {
