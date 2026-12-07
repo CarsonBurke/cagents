@@ -4422,17 +4422,20 @@ impl Cagents {
                     .width(Length::Fill)
                     .into()
             };
-            let body = if self.refresh_ui.focused
-                && let Some((worktree, fingerprint)) =
-                    entry.notice.merged_worktree_acknowledgement()
-                && self
+            let body = if let Some((worktree, fingerprint)) =
+                entry.notice.merged_worktree_acknowledgement()
+            {
+                let unread = self
                     .project_ui
                     .acknowledged_merged_worktree_notices
                     .get(&worktree)
                     .map(String::as_str)
-                    != Some(fingerprint)
-            {
-                notice_visibility::observe(body, entry.id)
+                    != Some(fingerprint);
+                notice_visibility::observe(
+                    body,
+                    entry.id,
+                    self.refresh_ui.focused && unread && !self.modal_is_open(),
+                )
             } else {
                 body
             };
