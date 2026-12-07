@@ -1640,7 +1640,7 @@ impl Cagents {
         if check.device.as_ref() != crate::device::selected() {
             return Task::none();
         }
-        let Some(row) = state.rows.iter().find(|row| {
+        let Some(row) = self.resume_ui.rows.iter().find(|row| {
             row.card == check.card
                 && matches!(&row.source, Source::Found(found) if found.path == check.path)
         }) else {
