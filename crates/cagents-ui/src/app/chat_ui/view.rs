@@ -1612,6 +1612,8 @@ pub struct Scroll {
     kept: Option<Kept>,
     /// The space standing for history before and after the loaded window.
     unloaded: Unloaded,
+    /// The first history index in the main window whose layout this measured.
+    history_start: Option<u64>,
 }
 
 /// Where the halves a page keeps end, in the transcript's laid-out
@@ -1678,7 +1680,17 @@ impl Scroll {
             window,
             kept: None,
             unloaded: Unloaded::default(),
+            history_start: None,
         }
+    }
+    pub(super) fn with_history_start(self, history_start: Option<u64>) -> Self {
+        Self {
+            history_start,
+            ..self
+        }
+    }
+    pub(super) fn history_start(self) -> Option<u64> {
+        self.history_start
     }
     pub(super) fn with_kept(self, kept: Option<Kept>) -> Self {
         Self { kept, ..self }
@@ -4777,6 +4789,8 @@ impl Runtime {
                             unloaded,
                             landing: self.landing_item(),
                             earlier_failure: self.earlier_page_failed.then_some(snapshot.history),
+                            window_start: Some(snapshot.history.before),
+                            awaiting_hold: self.deferred_hold.is_some(),
                         }
                     } else {
                         scroll::History::default()

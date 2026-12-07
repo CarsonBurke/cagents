@@ -448,6 +448,10 @@ pub(super) struct History<'a> {
     pub landing: Option<&'a str>,
     /// The provider extent when a page failure can be retried in its placeholder.
     pub earlier_failure: Option<crate::chat::HistoryExtent>,
+    /// The main history window this viewport presents.
+    pub window_start: Option<u64>,
+    /// A reader's request to hold history can now resume on a new layout.
+    pub awaiting_hold: bool,
 }
 
 /// The item a page slides the window around, by its place among the
@@ -1412,6 +1416,7 @@ struct Report {
     subagent: Option<String>,
     top: f32,
     geometry: Geometry,
+    window_start: Option<u64>,
 }
 
 #[derive(Default)]
@@ -1945,6 +1950,7 @@ impl Anchored<'_> {
         shell: &mut Shell<'_, Message>,
         scroll: Scroll,
         direction: Option<view::Page>,
+        settled_hold: bool,
     ) {
         let subagent = self.subagent.map(str::to_owned);
         let retry_changed = self.observations.as_ref().is_some_and(|observations| {
@@ -1956,15 +1962,15 @@ impl Anchored<'_> {
                     != scroll.unfetched_target(history).is_some()
             })
         });
-        // Geometry is shared without a model update except when a reading
-        // gesture needs history or crosses the recovery control's boundary.
+        // Share viewport geometry directly. Notify the model when a gesture requests
+        // history, a retry control changes, or a deferred hold has a new layout.
         if let Some(target) = self.target {
             if self.observations.is_none() || direction.is_some() {
                 shell.publish(action(Action::Scrolled(
                     target, subagent, scroll, direction,
                 )));
-            } else if retry_changed {
-                shell.publish(action(Action::HistoryRetryViewportChanged(target)));
+            } else if retry_changed || settled_hold {
+                shell.publish(action(Action::HistoryViewportChanged(target)));
             }
         }
     }
@@ -2585,8 +2591,9 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                         subagent: self.subagent.map(str::to_owned),
                         top,
                         geometry: saved_geometry,
+                        window_start: None,
                     });
-                    self.report_scroll(shell, scroll, direction);
+                    self.report_scroll(shell, scroll, direction, false);
                 }
                 // Preserve row-relative restoration across the remaining cold
                 // measurements, including a fitting placeholder's zero delta.
@@ -2634,11 +2641,19 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                     }
                 }
             }
-            let changed = anchor.reported.as_ref().is_none_or(|previous| {
-                previous.subagent.as_deref() != self.subagent
-                    || previous.top != top
-                    || previous.geometry != geometry
-            });
+            let window_start = (!self.restoration_pending && !state.needs_layout)
+                .then_some(self.history.window_start)
+                .flatten();
+            let window_changed = anchor
+                .reported
+                .as_ref()
+                .is_none_or(|previous| previous.window_start != window_start);
+            let changed = window_changed
+                || anchor.reported.as_ref().is_none_or(|previous| {
+                    previous.subagent.as_deref() != self.subagent
+                        || previous.top != top
+                        || previous.geometry != geometry
+                });
             // Only navigation toward an edge can request its page. Content
             // scrollables own their gestures, including retries at their ends.
             let wheel = match event {
@@ -2668,7 +2683,8 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                 return;
             }
             let scroll = self.with_page_geometry(
-                Scroll::new(top, geometry.content.height, geometry.viewport.height),
+                Scroll::new(top, geometry.content.height, geometry.viewport.height)
+                    .with_history_start(window_start),
                 &anchor,
             );
             let direction = navigation_input(
@@ -2688,8 +2704,11 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                     subagent: self.subagent.map(str::to_owned),
                     top,
                     geometry,
+                    window_start,
                 });
-                self.report_scroll(shell, scroll, direction);
+                let settled_hold =
+                    self.history.awaiting_hold && window_changed && window_start.is_some();
+                self.report_scroll(shell, scroll, direction, settled_hold);
             }
         }
     }

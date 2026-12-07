@@ -3184,9 +3184,62 @@ fn wheeling_out_of_failed_unfetched_history_reports_the_retry_visibility_change(
     );
     assert!(matches!(
         messages.as_slice(),
-        [Message::ChatUi(Action::HistoryRetryViewportChanged(found))] if *found == target
+        [Message::ChatUi(Action::HistoryViewportChanged(found))] if *found == target
     ));
     assert_eq!(observations.borrow()[&None].unfetched_target(history), None);
+}
+
+#[test]
+fn a_replaced_history_window_wakes_a_deferred_hold_once_without_a_scroll() {
+    use iced::runtime::{UserInterface, user_interface::Cache};
+
+    let target = Target {
+        card: CardId::new(),
+        generation: 0,
+    };
+    let observations = Observations::default();
+    let memory = Memory::default();
+    let mut renderer = crate::app::tests::headless_renderer();
+    let mut cache = Cache::new();
+    for (window_start, awaiting_hold, wakes) in
+        [(200, false, false), (329, true, true), (329, true, false)]
+    {
+        let view = Observed {
+            observations: observations.clone(),
+            memory: memory.clone(),
+            history: History {
+                window_start: Some(window_start),
+                awaiting_hold,
+                ..History::default()
+            },
+            ..Observed::new(target)
+        }
+        .view(widget::Space::new().height(1_400.0).width(Length::Fill));
+        let mut ui = UserInterface::build(view, Size::new(400.0, 400.0), cache, &mut renderer);
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            &[Event::Window(iced::window::Event::RedrawRequested(
+                Instant::now(),
+            ))],
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut messages,
+        );
+        assert_eq!(
+            observations.borrow()[&None].history_start(),
+            Some(window_start)
+        );
+        if wakes {
+            assert!(matches!(
+                messages.as_slice(),
+                [Message::ChatUi(Action::HistoryViewportChanged(found))] if *found == target
+            ));
+        } else {
+            assert!(messages.is_empty());
+        }
+        cache = ui.into_cache();
+    }
 }
 
 #[test]
