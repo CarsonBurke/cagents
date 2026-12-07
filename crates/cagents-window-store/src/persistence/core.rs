@@ -5005,7 +5005,7 @@ fn save_workspace_transaction(
                         || state.chat_draft_attachments.contains_key(recipient)
                         || waiting
                             .get(recipient)
-                            .is_some_and(|queue| !queue.messages.is_empty()))
+                            .is_some_and(|queue| !queue.queue.messages.is_empty()))
                 {
                     changed |= checkpoint.execute(params![
                         origin.to_string(),
