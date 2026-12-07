@@ -123,6 +123,9 @@ case $command in
 start)
     [ $# -ge 1 ] || die "start needs CAGENTS_BIN_DIR"
     bin=$(cd "$1" && pwd)
+    # It goes into authorized_keys command="..." lines unquoted.
+    [[ $bin =~ ^[A-Za-z0-9._/-]+$ ]] ||
+        die "CAGENTS_BIN_DIR's path may hold only letters, digits, dots, dashes, underscores and slashes"
     shift
     [ -x "$bin/cagents" ] && [ -x "$bin/cagentsd" ] || die "$bin needs both cagents and cagentsd"
     hosts=()
@@ -353,6 +356,14 @@ allow | decline)
     [ -e "$base/pairing" ] || die "no pairing; run code first"
     # shellcheck source=/dev/null
     source "$state"
+    if [ "$command" = allow ]; then
+        # The desktop pairs the phone before it answers, so a phone that
+        # registers as soon as it connects finds itself paired.
+        directory=$(head -n1 "$base/pairing")
+        request=$(/usr/bin/python3 -I -c 'import json, sys; r = json.load(open(sys.argv[1])); print(r["key"]); print(r["name"])' \
+            "$directory/request.json")
+        pair_phone "$(sed -n 1p <<<"$request")" "$(sed -n 2p <<<"$request")"
+    fi
     /usr/bin/python3 -I - "$base" "$command" "$(bridge_command)" <<'PY'
 import json, os, sys, tempfile
 base, outcome, bridge = sys.argv[1:]
@@ -370,10 +381,6 @@ with tempfile.NamedTemporaryFile("w", dir=directory, delete=False) as f:
 os.rename(f.name, os.path.join(directory, "decision"))
 print(f"{word}: {request['name']}")
 PY
-    if [ "$command" = allow ]; then
-        directory=$(head -n1 "$base/pairing")
-        pair_phone "$(jq -r .key "$directory/request.json")" "$(jq -r .name "$directory/request.json")"
-    fi
     rm -f "$base/pairing"
     ;;
 authorize)
