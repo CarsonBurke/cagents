@@ -95,7 +95,8 @@ CASES = (
 )
 
 SCENES = (
-    "activity-timeline-scene.sh", "account-switch-busy-scene.sh", "automation-request-scene.sh", "account-usage-scene.sh", "courier-steer-scene.sh", "interrupt-scene.sh",
+    "account-forecast-scene.sh", "activity-timeline-scene.sh", "account-switch-busy-scene.sh",
+    "automation-request-scene.sh", "account-usage-scene.sh", "courier-steer-scene.sh", "interrupt-scene.sh",
     "live-agent-status-scene.sh",
     "message-card-scene.sh", "mobile-scene.sh", "nested-agents-scene.sh", "reasoning-row-scene.sh",
     "seed-refusal-scene.sh", "sidebar-rail-scene.sh", "spawn-label-attention-scene.sh",
