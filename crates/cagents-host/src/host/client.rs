@@ -41,6 +41,7 @@ mod named;
 mod project_sessions;
 #[cfg(any(test, feature = "development"))]
 mod reply_fixture;
+mod terminal_recovery;
 mod terminal_retained_close;
 
 #[cfg(test)]
@@ -3194,30 +3195,14 @@ fn process_admitted_request(
             terminal_id,
             after_generation,
             after_event_sequence,
-        } => {
-            let (terminal, events, worker) = {
-                let mut state = host.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                let terminal = attach_for_replay(&mut state, client_id, terminal_id)?;
-                let terminal =
-                    DescriptorProjection::new(terminal, &state.terminals[&terminal_id].handle);
-                state.resume_presentation(client_id, terminal_id, after_generation);
-                let events = state.replay_events(terminal_id, after_event_sequence)?;
-                let worker = state.worker_marker(terminal_id)?;
-                (terminal, events, worker)
-            };
-            let snapshot =
-                super::state::client_snapshot(host, client_id, terminal_id, after_generation)?;
-            let terminal = terminal.resolve_transcript();
-            let mut extras = replay_messages(
-                terminal_id,
-                events,
-                snapshot,
-                terminal.generation,
-                terminal.event_sequence,
-            );
-            extras.insert(0, worker);
-            Ok((ServerResponse::Attached { terminal }, extras, false))
-        }
+        } => attach_terminal_for_replay(
+            host,
+            client_id,
+            terminal_id,
+            after_generation,
+            after_event_sequence,
+            None,
+        ),
         ClientRequest::Detach { terminal_id } => {
             host.lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -3948,6 +3933,51 @@ fn replay_messages(
         event_sequence,
     });
     messages
+}
+
+fn attach_terminal_for_replay(
+    host: &SharedHost,
+    client_id: ClientId,
+    terminal_id: crate::model::TerminalId,
+    after_generation: u64,
+    after_event_sequence: u64,
+    expected_worker: Option<uuid::Uuid>,
+) -> Result<RequestOutcome, ProtocolError> {
+    let (terminal, events, worker) = {
+        let mut state = host.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(instance) = expected_worker
+            && !state.current_metadata_worker(
+                terminal_id,
+                &crate::workspace_model::views::TerminalRemovalBasis::Worker {
+                    owner: state.proof().clone(),
+                    instance,
+                },
+            )
+        {
+            return Err(ProtocolError::new(
+                ProtocolErrorCode::ProofMismatch,
+                "The device no longer hosts the recovered terminal worker",
+                false,
+            ));
+        }
+        let terminal = attach_for_replay(&mut state, client_id, terminal_id)?;
+        let terminal = DescriptorProjection::new(terminal, &state.terminals[&terminal_id].handle);
+        state.resume_presentation(client_id, terminal_id, after_generation);
+        let events = state.replay_events(terminal_id, after_event_sequence)?;
+        let worker = state.worker_marker(terminal_id)?;
+        (terminal, events, worker)
+    };
+    let snapshot = super::state::client_snapshot(host, client_id, terminal_id, after_generation)?;
+    let terminal = terminal.resolve_transcript();
+    let mut extras = replay_messages(
+        terminal_id,
+        events,
+        snapshot,
+        terminal.generation,
+        terminal.event_sequence,
+    );
+    extras.insert(0, worker);
+    Ok((ServerResponse::Attached { terminal }, extras, false))
 }
 
 fn current_proof(host: &SharedHost) -> HostSessionProof {

@@ -3,7 +3,7 @@
 
 use std::io::Read;
 
-use crate::model::{CardId, HostSessionProof, TerminalId};
+use crate::model::{CardId, HostSessionProof, TerminalId, TerminalSession};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::{
@@ -105,6 +105,55 @@ impl ReopenObservedProjectReply {
             },
         }
     }
+}
+
+/// Inspection can return a retained worker. Only an explicit open can replay
+/// a saved launch after the daemon proves that its previous worker is gone.
+#[derive(Serialize, Deserialize)]
+pub struct RecoverTerminal {
+    pub source: TerminalSession,
+    pub open: Option<Box<TerminalRecoveryOpen>>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct TerminalRecoveryOpen {
+    pub explicit_retry: bool,
+    pub options: super::TerminalSpawnOptions,
+    pub capture: Option<Box<crate::workspace_model::views::CapturedTerminalSource>>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct TerminalRecoveryAttachment {
+    pub session: TerminalSession,
+    pub worker: uuid::Uuid,
+    pub completed: bool,
+    pub started_here: bool,
+}
+
+impl Operation for RecoverTerminal {
+    const CAPABILITY: Capability = Capability::RecoverTerminal;
+    type Reply = Option<Box<TerminalRecoveryAttachment>>;
+}
+
+/// Confirm the individual worker under the host lock before subscribing to
+/// its presentation. A matching terminal ID alone does not justify replay.
+#[derive(Serialize, Deserialize)]
+pub struct AttachCheckedTerminal {
+    pub terminal_id: TerminalId,
+    pub worker: uuid::Uuid,
+    pub after_generation: u64,
+    pub after_event_sequence: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct AttachCheckedTerminalReply {
+    pub terminal: super::TerminalDescriptor,
+    pub worker: uuid::Uuid,
+}
+
+impl Operation for AttachCheckedTerminal {
+    const CAPABILITY: Capability = Capability::AttachCheckedTerminal;
+    type Reply = AttachCheckedTerminalReply;
 }
 
 #[derive(Serialize, Deserialize)]
@@ -414,6 +463,110 @@ mod tests {
                 .unwrap(),
             response
         );
+    }
+
+    #[test]
+    fn terminal_recovery_named_frames_match_the_recordings() {
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let id = TerminalId::from_uuid(uuid::Uuid::from_u128(0x000102030405060708090a0b0c0d0e0f));
+        let worker = uuid::Uuid::from_u128(0x101112131415161718191a1b1c1d1e1f);
+        let launch = crate::model::LaunchRecipe {
+            program: "/bin/cat".into(),
+            arguments: Vec::new(),
+            working_directory: "/work".into(),
+            environment: Default::default(),
+            unset_environment: Default::default(),
+        };
+        let mut terminal = super::super::TerminalDescriptor::relaunchable(id, launch, None);
+        terminal.session.continuity = crate::model::TerminalContinuity::Live {
+            host_session_id: proof.host_session_id.clone(),
+            boot_id: proof.boot_id.clone(),
+            host_incarnation: proof.host_incarnation.clone(),
+        };
+        terminal.generation = 128;
+        terminal.event_sequence = 2;
+        terminal.attached = true;
+
+        let discovered = recorded_exchange(
+            include_str!(
+                "../../../tests/fixtures/wire-formats/capabilities/terminal.recover.v1.json"
+            ),
+            &proof,
+            RecoverTerminal {
+                source: terminal.session.clone(),
+                open: None,
+            },
+            Some(Box::new(TerminalRecoveryAttachment {
+                session: terminal.session.clone(),
+                worker,
+                completed: false,
+                started_here: false,
+            })),
+        )
+        .expect("the inspection found its worker");
+        assert_eq!(discovered.session, terminal.session);
+        assert_eq!(discovered.worker, worker);
+        let attached = recorded_exchange(
+            include_str!(
+                "../../../tests/fixtures/wire-formats/capabilities/terminal.attach_checked.v1.json"
+            ),
+            &proof,
+            AttachCheckedTerminal {
+                terminal_id: id,
+                worker,
+                after_generation: 128,
+                after_event_sequence: 2,
+            },
+            AttachCheckedTerminalReply {
+                terminal: terminal.clone(),
+                worker,
+            },
+        );
+        assert_eq!(attached.worker, worker);
+        assert_eq!(attached.terminal, terminal);
+    }
+
+    fn recorded_exchange<R: Operation>(
+        fixture: &str,
+        proof: &HostSessionProof,
+        request: R,
+        response: R::Reply,
+    ) -> R::Reply {
+        let fixture: serde_json::Value = serde_json::from_str(fixture).unwrap();
+        let capability = R::CAPABILITY;
+        assert_eq!(fixture["feature"], capability.name());
+        let frame = |name, envelope: NamedEnvelope| {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            let mut hex = String::new();
+            for byte in bytes.iter() {
+                write!(hex, "{byte:02x}").unwrap();
+            }
+            assert_eq!(hex, fixture[name].as_str().unwrap());
+            let Frame::<ClientEnvelope>::Named(decoded) = Frame::decode(&bytes[4..]).unwrap()
+            else {
+                panic!("expected a named frame")
+            };
+            assert_eq!(decoded.capability(), Some(capability));
+            assert_eq!(&decoded.proof, proof);
+            assert_eq!(decoded.request_id, 41);
+            decoded
+        };
+        let request = frame(
+            "request",
+            NamedEnvelope::new(283, 41, proof.clone(), capability, request).unwrap(),
+        );
+        request.decode_payload::<R>().unwrap();
+        frame(
+            "response",
+            NamedEnvelope::new(283, 41, proof.clone(), capability, response).unwrap(),
+        )
+        .decode_payload::<R::Reply>()
+        .unwrap()
     }
 
     #[test]

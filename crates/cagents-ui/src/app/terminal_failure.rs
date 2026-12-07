@@ -95,10 +95,7 @@ pub(super) const TERMINAL_MOVED: &str = "this shared terminal continues under an
 /// conversation. Recovery preserves that terminal, so Retry cannot help.
 pub(super) const TERMINAL_SUPERSEDED: &str =
     "another live terminal holds this shared terminal's work";
-/// The daemon is still restoring the terminals it adopted after a restart, so
-/// it refuses ordinary requests and its listing can't show this one is gone.
-pub(super) const TERMINALS_RESTORING: &str =
-    "the daemon is still restoring terminals after its restart";
+pub(super) use crate::terminal::recovery::TERMINALS_RESTORING;
 /// What applies to a terminal the daemon does not list. This asks the questions
 /// Retry's reconciliation asks, so what the pane says is what Retry will do.
 pub(super) fn missing_terminal_message(
@@ -181,7 +178,7 @@ fn retry_after_restoring_picker(provider: &str) -> String {
 const RETRY_SHELL: &str = "Retry starts a new shell in this pane.";
 /// Retry would refuse to start anything, so the pane disables it. The disabled
 /// Retry's accessible description repeats this.
-pub(super) const RETRY_UNAVAILABLE: &str = "cagents can't restart this agent. Its saved command may reopen a conversation the agent has since left, and cagents can't open the agent's conversation picker instead. Open a new terminal to keep working.";
+pub(super) use crate::terminal::recovery::RETRY_UNAVAILABLE;
 /// The title of a new terminal's pane when the terminal didn't open, naming
 /// the device it was to run on.
 pub(super) fn creation_title(pane: Option<&str>) -> Cow<'static, str> {

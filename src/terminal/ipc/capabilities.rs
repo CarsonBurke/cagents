@@ -18,6 +18,8 @@ pub enum Capability {
     ReopenObservedProject,
     DeviceEditorFile,
     PrepareTerminalTranscript,
+    RecoverTerminal,
+    AttachCheckedTerminal,
 }
 
 impl Capability {
@@ -28,6 +30,8 @@ impl Capability {
         Self::ReopenObservedProject,
         Self::DeviceEditorFile,
         Self::PrepareTerminalTranscript,
+        Self::RecoverTerminal,
+        Self::AttachCheckedTerminal,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -38,6 +42,8 @@ impl Capability {
             Self::ReopenObservedProject => "workspace.project.reopen_observed.v1",
             Self::DeviceEditorFile => "device.editor.file.v1",
             Self::PrepareTerminalTranscript => "terminal.prepare_transcript.v1",
+            Self::RecoverTerminal => "terminal.recover.v1",
+            Self::AttachCheckedTerminal => "terminal.attach_checked.v1",
         }
     }
 
@@ -55,6 +61,11 @@ impl Capability {
 pub struct Capabilities(u64);
 
 impl Capabilities {
+    /// The control connection does not handle streaming terminal replay.
+    pub fn for_control_client() -> Self {
+        Self(Self::supported().0 & !Capability::AttachCheckedTerminal.bit())
+    }
+
     pub fn supported() -> Self {
         Self(
             Capability::ALL
@@ -93,19 +104,23 @@ pub struct Hello<T> {
     pub capabilities: Result<Option<Capabilities>, postcard::Error>,
 }
 
+impl<T: DeserializeOwned> Hello<T> {
+    pub fn decode(payload: &[u8]) -> Result<Self, FrameError> {
+        let (envelope, trailing) = postcard::take_from_bytes(payload)?;
+        Ok(Self {
+            envelope,
+            capabilities: read_capabilities(trailing),
+        })
+    }
+}
+
 /// Read one handshake frame. Callers decide whether the envelope admits
 /// capability negotiation before consulting the result for its trailer.
 pub fn read_hello<T: DeserializeOwned>(
     reader: &mut impl Read,
     maximum: usize,
 ) -> Result<Option<Hello<T>>, FrameError> {
-    read_frame_decoding(reader, maximum, |payload| {
-        let (envelope, trailing) = postcard::take_from_bytes(payload)?;
-        Ok(Hello {
-            envelope,
-            capabilities: read_capabilities(trailing),
-        })
-    })
+    read_frame_decoding(reader, maximum, Hello::decode)
 }
 
 fn read_capabilities(trailing: &[u8]) -> Result<Option<Capabilities>, postcard::Error> {
@@ -172,6 +187,8 @@ mod tests {
         let names = hello.capabilities.unwrap().unwrap();
         assert!(names.contains(Capability::WorkspaceSequence));
         assert!(names.contains(Capability::WorkspaceSequenceNamed));
+        assert!(!names.contains(Capability::RecoverTerminal));
+        assert!(!names.contains(Capability::AttachCheckedTerminal));
         assert!(!names.contains(Capability::PrepareTerminalTranscript));
     }
 
