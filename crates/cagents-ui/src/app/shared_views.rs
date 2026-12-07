@@ -5651,7 +5651,7 @@ impl Cagents {
         );
     }
 
-    fn clear_retained_editor_change(&mut self, card: CardId) {
+    pub(super) fn clear_retained_editor_change(&mut self, card: CardId) {
         if self
             .shared_views
             .retained_editor_changes

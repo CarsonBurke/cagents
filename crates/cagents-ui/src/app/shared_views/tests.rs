@@ -6723,6 +6723,22 @@ fn a_retained_editor_notice_stays_dismissed_until_the_shared_change_changes() {
         app.notice_stands(key.clone()),
         "a later incident can report"
     );
+    drop(
+        app.update(Message::Repository(RepositoryAction::DiscardEdits {
+            card: pane.id,
+        })),
+    );
+    assert!(!app.notice_stands(key.clone()));
+    app.cards.insert(
+        pane.id,
+        CardRuntime::Repository(Box::new(RepositoryRuntime::dirty_fixture(pane.id))),
+    );
+    drop(app.project_shared_view(&view, &owned));
+    assert!(
+        app.notice_stands(key.clone()),
+        "the editor became dirty again"
+    );
+
     let _ = app.record_detached_close(pane.id);
     assert!(!app.notice_stands(key));
 }
