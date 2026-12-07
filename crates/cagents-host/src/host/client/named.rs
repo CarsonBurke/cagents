@@ -251,23 +251,14 @@ fn dispatch(
                     )
                 })?;
             let receipt = reopen_observed_project(host, client_id, stream, request)?;
-            let reply = ReopenObservedProjectReply::from_receipt(receipt).ok_or_else(|| {
+            let opened = ReopenObservedProjectReply::from_receipt(receipt).ok_or_else(|| {
                 ProtocolError::new(
                     ProtocolErrorCode::Internal,
                     "project reopen did not return its project row",
                     false,
                 )
             })?;
-            NamedEnvelope::new(
-                frame.version,
-                frame.request_id,
-                proof,
-                ReopenObservedProject::CAPABILITY,
-                reply,
-            )
-            .map_err(|error| {
-                ProtocolError::new(ProtocolErrorCode::Internal, error.to_string(), false)
-            })
+            reply::<ReopenObservedProject>(frame, proof, opened, Vec::new())
         }
         Some(PrepareTerminalTranscript::CAPABILITY) => {
             let request = frame
