@@ -2480,7 +2480,7 @@ fn tail_only_history_cannot_replace_a_channels_first_task() {
     assert_eq!(app.durable.channels[0].title, "My manual channel");
 }
 
-fn text(body: &str) -> ItemContent {
+pub(super) fn text(body: &str) -> ItemContent {
     ItemContent::Text {
         text: body.to_owned(),
         thinking: false,
@@ -7039,7 +7039,11 @@ fn presentation_child(id: &str, item: Arc<chat::Item>) -> chat::Subagent {
     }
 }
 /// An untimed transcript item.
-fn item(id: impl Into<String>, role: chat::Role, content: ItemContent) -> Arc<chat::Item> {
+pub(super) fn item(
+    id: impl Into<String>,
+    role: chat::Role,
+    content: ItemContent,
+) -> Arc<chat::Item> {
     Arc::new(chat::Item {
         id: id.into(),
         role,
@@ -16773,12 +16777,15 @@ fn published_removal(app: &mut Cagents, card: CardId) -> uuid::Uuid {
 /// `pane` holding another conversation, as another window may put in it.
 fn with_another_conversation(
     pane: &crate::workspace_model::views::Pane,
+    same_allocation: bool,
 ) -> (crate::workspace_model::views::Pane, chat::Session) {
     let mut pane = pane.clone();
     let CardKind::Chat(other) = &mut pane.kind else {
         unreachable!()
     };
-    other.id = TerminalId::new();
+    if !same_allocation {
+        other.id = TerminalId::new();
+    }
     other.launch.session_id = Some("019e0000-0000-7000-8000-0000000000bb".into());
     let other = other.clone();
     (pane, other)
@@ -16866,51 +16873,86 @@ fn a_chat_close_removes_the_pane_its_view_holds_and_keeps_its_confirmed_identity
 /// whether the stop succeeded or was refused.
 #[test]
 fn a_stop_leaves_a_returned_pane_another_window_gave_a_new_conversation() {
+    let prompt = "Keep the prompt from the closed conversation.";
     for refused in [false, true] {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = live_chat(&mut app, Some(KNOWN_THREAD));
-        let channel = active_shared_channel(&mut app, card);
-        let original = show_in_channel_view(&mut app, channel, card);
-        drop(app.update(Message::CloseCard(card)));
-        let target = app
-            .background_close_for_test(card)
-            .expect("it stops in the background");
-        // The view refuses the removal, and still shows the pane.
-        view_refuses_removal(&mut app, channel, card);
-        assert!(app.card_state(card).unwrap().existence.is_open());
-        assert!(app.holds_reopen(card), "refused={refused}");
-        assert!(
-            app.workspace.is_hidden(card),
-            "refused={refused}: out of sight"
-        );
-        // Another window puts a new conversation in that pane.
-        let (replacement, other) = with_another_conversation(&original);
-        view_publishes(&mut app, vec![replacement]);
-        assert!(app.chat_ui.attempt(card).is_none(), "refused={refused}");
+        for (same_allocation, named_thread) in [(false, true), (true, true), (true, false)] {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let card = live_chat(&mut app, Some(KNOWN_THREAD));
+            let channel = active_shared_channel(&mut app, card);
+            let original = show_in_channel_view(&mut app, channel, card);
+            drop(app.update(Message::CloseCard(card)));
+            let target = app
+                .background_close_for_test(card)
+                .expect("it stops in the background");
+            Arc::make_mut(&mut app.durable).kept_chat_drafts.insert(
+                card,
+                crate::model::KeptChatDraft {
+                    text: prompt.into(),
+                    sending: true,
+                    sent_after: SentAfter::Different,
+                    closed_at_unix_ms: unix_millis(),
+                    ..Default::default()
+                },
+            );
+            // The view refuses the removal, and still shows the pane.
+            view_refuses_removal(&mut app, channel, card);
+            assert!(app.card_state(card).unwrap().existence.is_open());
+            assert!(app.holds_reopen(card), "refused={refused}");
+            assert!(
+                app.workspace.is_hidden(card),
+                "refused={refused}: out of sight"
+            );
+            // Another window puts a new conversation in that pane.
+            assert_eq!(app.chat_ui.sending_on_close[&card], SentAfter::Different);
+            let (mut replacement, mut other) =
+                with_another_conversation(&original, same_allocation);
+            if !named_thread {
+                other.launch.session_id = None;
+                assert!(!other.is_unstarted(), "the peer already started the thread");
+                replacement.kind = CardKind::Chat(other.clone());
+            }
+            view_publishes(&mut app, vec![replacement]);
+            assert!(app.chat_ui.attempt(card).is_none(), "refused={refused}");
 
-        let result = if refused {
-            Err("the daemon kept it".to_owned())
-        } else {
-            Ok(())
-        };
-        drop(app.update(Message::ChatUi(Action::Retired(target, result))));
-        assert!(
-            app.card_state(card).unwrap().existence.is_open(),
-            "refused={refused}: the pane stays"
-        );
-        assert_eq!(
-            app.chat_return_session(card).map(|session| session.id),
-            Some(other.id),
-            "refused={refused}: it keeps the new conversation"
-        );
-        assert!(
-            app.chat_ui.attempt(card).is_some(),
-            "refused={refused}: and attaches to it"
-        );
-        assert!(
-            !app.workspace.is_hidden(card),
-            "refused={refused}: in sight"
-        );
+            let result = if refused {
+                Err("the daemon kept it".to_owned())
+            } else {
+                Ok(())
+            };
+            drop(app.update(Message::ChatUi(Action::Retired(target, result))));
+            assert!(
+                app.card_state(card).unwrap().existence.is_open(),
+                "refused={refused}: the pane stays"
+            );
+            assert_eq!(
+                app.chat_return_session(card)
+                    .map(|session| (session.id, session.launch.session_id)),
+                Some((other.id, other.launch.session_id.clone())),
+                "refused={refused}: it keeps the new conversation"
+            );
+            assert!(
+                app.chat_ui.attempt(card).is_some(),
+                "refused={refused}: and attaches to it"
+            );
+            assert!(
+                !app.workspace.is_hidden(card),
+                "refused={refused}: in sight"
+            );
+
+            let target = chat_runtime_attempt(&app, card);
+            let handle = fixture_handle(&app, card, other.launch.session_id.as_deref());
+            let mut snapshot = (*handle.snapshot()).clone();
+            snapshot.generation = 1;
+            snapshot.items = vec![item("identical-prompt", chat::Role::User, text(prompt))];
+            handle.publish_snapshot_for_test(snapshot);
+            answer_start(&mut app, target, Ok(handle));
+            assert_eq!(
+                app.chat_composer_text(card).as_deref(),
+                Some(prompt),
+                "refused={refused}, same allocation={same_allocation}"
+            );
+            assert!(!app.chat_ui.sending_on_close.contains_key(&card));
+        }
     }
 }
 
@@ -16957,41 +16999,79 @@ fn a_pane_a_view_brings_back_after_its_stop_goes_once_it_is_placed() {
     assert!(app.chat_ui.attempt(card).is_none());
 }
 
-/// A closed pane's conversation stopped, and another window then put a
-/// different conversation in the pane before the view refused the removal.
-/// The pane comes back with that conversation, which the stop was nothing
-/// to: it stays and attaches.
+/// Another window replaces the conversation in a closed pane before the
+/// view refuses its removal. The new conversation opens with the local
+/// draft while the original conversation keeps its queue and any refusal.
 #[test]
 fn a_pane_given_a_new_conversation_after_its_stop_stays_when_it_comes_back() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some(KNOWN_THREAD));
-    let channel = active_shared_channel(&mut app, card);
-    let original = show_in_channel_view(&mut app, channel, card);
-    drop(app.update(Message::CloseCard(card)));
-    let target = app.background_close_for_test(card).unwrap();
-    drop(app.update(Message::ChatUi(Action::Retired(target, Ok(())))));
+    let prompt = "Keep this local draft after the pane comes back.";
+    let attachment = chat::Attachment::file("/fixture/handoff-note.txt");
+    for (same_allocation, refused) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat(&mut app, Some(KNOWN_THREAD));
+        let channel = active_shared_channel(&mut app, card);
+        let original = show_in_channel_view(&mut app, channel, card);
+        let CardKind::Chat(source) = original.kind.clone() else {
+            unreachable!();
+        };
+        drop(app.update(Message::CloseCard(card)));
+        let target = app.background_close_for_test(card).unwrap();
+        let outcome = if refused {
+            Err("the daemon kept the old conversation".into())
+        } else {
+            Ok(())
+        };
+        drop(app.update(Message::ChatUi(Action::Retired(target, outcome))));
+        assert_eq!(app.has_close_failure_notices(), refused);
+        let queued =
+            chat::QueuedMessage::new("old-waiting".into(), "Waiting on the old thread".into());
+        Arc::make_mut(&mut app.durable).kept_chat_drafts.insert(
+            card,
+            crate::model::KeptChatDraft {
+                text: prompt.into(),
+                attachments: vec![attachment.clone()],
+                waiting: vec![queued.clone()],
+                sending: true,
+                sent_after: SentAfter::Different,
+                closed_at_unix_ms: unix_millis(),
+                ..Default::default()
+            },
+        );
 
-    let (replacement, other) = with_another_conversation(&original);
-    view_refuses_removal_showing(&mut app, channel, card, Some(replacement));
-    assert!(
-        app.card_state(card)
-            .is_some_and(|state| state.existence.is_open()),
-        "the pane stays"
-    );
-    assert_eq!(
-        app.chat_return_session(card).map(|session| session.id),
-        Some(other.id)
-    );
-    assert!(app.chat_ui.attempt(card).is_some(), "and attaches");
-    app.publish_view_changes();
-    assert!(
-        !app.shared_views.pending.iter().any(|(_, _, change)| {
-            use crate::workspace_model::views::Change;
-            matches!(change, Change::Remove { id, .. } if *id == card)
-                || matches!(change, Change::RemoveSource { before, .. } if before.id == card)
-        }),
-        "nothing removes it"
-    );
+        let (replacement, other) = with_another_conversation(&original, same_allocation);
+        view_refuses_removal_showing(&mut app, channel, card, Some(replacement));
+        assert!(
+            app.card_state(card)
+                .is_some_and(|state| state.existence.is_open()),
+            "the pane stays"
+        );
+        assert_eq!(app.chat_return_session(card), Some(other.clone()));
+        assert!(app.chat_ui.attempt(card).is_some(), "and attaches");
+        let attempt = chat_runtime_attempt(&app, card);
+        let handle = fixture_handle(&app, card, other.launch.session_id.as_deref());
+        let mut snapshot = (*handle.snapshot()).clone();
+        snapshot.generation = 1;
+        snapshot.items = vec![item("same-text", chat::Role::User, text(prompt))];
+        handle.publish_snapshot_for_test(snapshot);
+        answer_start(&mut app, attempt, Ok(handle));
+        assert_eq!(app.chat_composer_text(card).as_deref(), Some(prompt));
+        assert_eq!(chat_runtime(&app, card).attachments, [attachment.clone()]);
+        assert!(!app.chat_ui.waiting.contains_key(&card));
+        assert!(!app.durable.kept_chat_drafts.contains_key(&card));
+        let (archive, draft) = app.durable.kept_chat_drafts.iter().next().unwrap();
+        assert_eq!(app.kept_chat_entry(*archive).unwrap().session, source);
+        assert_eq!(draft.waiting, vec![queued]);
+        assert_eq!(app.has_close_failure_notices(), refused);
+        app.publish_view_changes();
+        assert!(
+            !app.shared_views.pending.iter().any(|(_, _, change)| {
+                use crate::workspace_model::views::Change;
+                matches!(change, Change::Remove { id, .. } if *id == card)
+                    || matches!(change, Change::RemoveSource { before, .. } if before.id == card)
+            }),
+            "nothing removes it"
+        );
+    }
 }
 
 /// A refused close's pane a view brings back under a successor's identity,
