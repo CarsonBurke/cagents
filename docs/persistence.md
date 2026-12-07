@@ -450,6 +450,7 @@ files.
 | Transcript cache, drained | until its store drops | deleted (today) |
 | Transcript cache, undrained, unleased | 24 hours after the newest write in the directory | deleted |
 | `native_actor_ownerships`, `native_actor_retirements`, `native_actor_cursors` | while the actor may still run (this boot, no committed retirement), a console relaunch names it, or a saved pane, open agent, window card (closed conversations included, since they reopen under their allocation) or update record names its allocation | deleted by the runtime collector once two passes in a row find it unreferenced, at most 512 actors a pass, after removing a current-boot actor's receipts. Census reads narrow by indexed `allocation` and `boot` columns (schema 50), so earlier boots' rows no longer count toward this boot's 4096-row census bound |
+| `agent_runs` of a closed agent, with their dispatch claims | 30 days after the run finished; always the agent's first, newest and interrupted runs; any run a command run, automation firing or attention, message, continuation or update record names; every run of an agent whose conversation a pending retained actor claims, since archived history compares its complete run list | deleted by the runtime collector once a day, 1000 runs a transaction |
 
 Collection runs in the daemon on a background thread every 10 minutes and
 once at start, each pass bounded in rows so a large backlog drains over a few
