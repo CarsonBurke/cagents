@@ -486,12 +486,13 @@ fn shown_columns(state: &State, providers: &[Provider]) -> Vec<Column> {
 
 /// Pane visibility is separate from a successful account or quota reading:
 /// a system account whose check failed stays listed for its retry control,
-/// unless its CLI is missing, which the group explains with its remedy.
+/// unless discovery found its home or CLI missing.
 pub(super) fn listed(state: &State, account: &AccountState) -> bool {
-    account.usage().present
-        || !account.account.is_system()
-        || (account.usage().failure.is_some()
-            && state.installed.get(&account.account.provider) != Some(&false))
+    let usage = account.usage();
+    !account.account.is_system()
+        || (usage.absent_since.is_none()
+            && !state.cli_missing(account.account.provider)
+            && (usage.present || usage.failure.is_some()))
 }
 
 /// The accounts the pane lists for `provider`, in `sort` order: every

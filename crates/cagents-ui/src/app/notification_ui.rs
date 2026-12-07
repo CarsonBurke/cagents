@@ -2662,9 +2662,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn attention_committed_window_close_stops_claiming_viewed_content_during_exit_reap() {
+    #[tokio::test]
+    async fn attention_committed_window_close_stops_claiming_viewed_content_during_exit_reap() {
+        use crate::app::tests::window_close::{attach_writer, close_save_reply};
+
+        let directory = tempfile::tempdir().unwrap();
         let mut app = crate::app::tests::context_inspector_test_app(true);
+        attach_writer(&mut app, directory.path());
         let session = live_session(&mut app);
         let card = app.workspace.focused().unwrap();
         let window = window::Id::unique();
@@ -2675,11 +2679,16 @@ mod tests {
             app.notification_ui.focused_session_for_test(),
             Some(session.id)
         );
-        drop(app.update(Message::WindowCloseRequested(window)));
-        assert!(
-            app.exit.is_some(),
-            "hold the real committed exit before reap completion"
-        );
+        let close = app.update(Message::WindowCloseRequested(window));
+        assert!(app.exit.is_none());
+        let receipt = close_save_reply(close).await;
+        assert!(matches!(
+            &receipt,
+            Message::WindowCloseSaved { result: Ok(()), .. }
+        ));
+        // Deliver the real save receipt and hold the reap task it returns.
+        drop(app.update(receipt));
+        assert!(app.exit.is_some());
         assert!(app.core.main_window_id().is_none());
         assert!(
             app.refresh_ui.focused,
@@ -2713,6 +2722,46 @@ mod tests {
         assert_eq!(app.notification_ui.focused_session_for_test(), None);
         assert!(!app.notification_ui.acknowledged_for_test(id));
         assert!(app.sidebar_state.has_card_update(card));
+    }
+
+    #[tokio::test]
+    async fn window_close_receipt_rechecks_background_edits_and_withdraws_attention() {
+        use crate::app::tests::{
+            context_inspector_test_app, insert_dirty_repository, terminal_card_state,
+            window_close::{attach_writer, close_save_reply},
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = context_inspector_test_app(true);
+        attach_writer(&mut app, directory.path());
+        let session = live_session(&mut app);
+        let focused = app.workspace.focused().unwrap();
+        let background = terminal_card_state();
+        let editor = background.id;
+        std::sync::Arc::make_mut(&mut app.durable)
+            .cards
+            .push(background);
+        app.workspace = Cagents::rebuild_workspace(&app.durable);
+        assert_eq!(app.workspace.focused(), Some(focused));
+        let window = window::Id::unique();
+        app.core.set_main_window_id(Some(window));
+        app.refresh_ui.focused = true;
+
+        let receipt = close_save_reply(app.update(Message::WindowCloseRequested(window))).await;
+        assert_eq!(
+            app.notification_ui.focused_session_for_test(),
+            Some(session.id)
+        );
+        insert_dirty_repository(&mut app, editor);
+        drop(app.update(receipt));
+
+        assert!(app.exit.is_none());
+        assert_eq!(app.core.main_window_id(), Some(window));
+        assert_eq!(
+            app.dirty_repository_close.as_ref().unwrap().intent,
+            crate::app::DirtyCloseIntent::Application(window)
+        );
+        assert_eq!(app.notification_ui.focused_session_for_test(), None);
     }
 
     #[test]
