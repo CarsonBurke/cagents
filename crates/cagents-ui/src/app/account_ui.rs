@@ -17479,6 +17479,54 @@ mod app_tests {
     }
 
     #[test]
+    fn a_failed_system_check_cannot_keep_a_missing_account_in_the_table() {
+        let provider = Provider::Claude;
+        let id = Account::system(provider).id();
+        let mut app = context_inspector_test_app(false);
+        let managed = app.account_ui.add_managed_fixture(provider, 2226);
+        app.account_ui.set_cli_for_test(provider, true);
+        let listed = |app: &Cagents| table::row_ids_for_test(&app.account_ui, provider);
+        let fail = |ticket: Request| {
+            Message::AccountUi(Action::ProbeFinished(ticket.answered(
+                Outcome::Failed("The provider returned no usable quota".into()),
+                false,
+            )))
+        };
+        // The first failed check still gives the reader a row with a retry.
+        let before = now_ms().saturating_sub(60_000);
+        let initial = app
+            .account_ui
+            .begin_probe_for_test(&id, Trigger::Manual, before);
+        drop(app.update(fail(initial)));
+        assert!(listed(&app).contains(&id));
+
+        let pending = app
+            .account_ui
+            .begin_probe_for_test(&id, Trigger::Manual, before + 1_000);
+        let discover = |app: &mut Cagents, home_present| {
+            drop(app.locate_accounts());
+            drop(app.update(Message::AccountUi(Action::Located {
+                generation: app.account_ui.discovery_generation,
+                owners: app.account_ui.discovery_owners(),
+                restored: vec![Restored {
+                    id: id.clone(),
+                    present: home_present,
+                    entry: None,
+                }],
+                installed: BTreeMap::from([(provider, true)]),
+            })));
+        };
+        discover(&mut app, false);
+        assert!(!listed(&app).contains(&id));
+        drop(app.update(fail(pending)));
+        assert!(!listed(&app).contains(&id));
+        assert!(listed(&app).contains(&managed));
+
+        discover(&mut app, true);
+        assert!(listed(&app).contains(&id));
+    }
+
+    #[test]
     fn only_a_probe_started_after_discovery_can_restore_a_missing_home() {
         let mut app = context_inspector_test_app(false);
         let id = app.account_ui.add_managed_fixture(Provider::Claude, 913);
