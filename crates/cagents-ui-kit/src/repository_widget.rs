@@ -734,6 +734,7 @@ pub enum RepositoryAction {
         revision: u64,
         saved_text: String,
         result: Result<SaveOutcome, FileIoError>,
+        device_revision: Option<crate::fs_safety::FileRevision>,
         unconfirmed: bool,
     },
     RetainedSaveFinished {
@@ -1125,6 +1126,10 @@ struct EditorDocument {
     saved_history_revision: u64,
     saved_snapshot: text_editor::TextSnapshot,
     disk_hash: blake3::Hash,
+    device_revision: Option<crate::fs_safety::FileRevision>,
+    /// A disconnected save may yet publish even if Undo returns the buffer
+    /// to the last acknowledged bytes.
+    device_unconfirmed: bool,
     /// Whether the buffer reads as Markdown, as [`EditorDocument::language`]
     /// last decided.
     markdown: bool,
@@ -1197,6 +1202,7 @@ const DEVICE_SAVE_CONFLICT: &str = "The file changed on the device after it was 
 struct DiskVersion {
     text: String,
     disk_hash: blake3::Hash,
+    device_revision: Option<crate::fs_safety::FileRevision>,
     /// The reader undid a reload, rather than the file changing under
     /// their edits.
     undone: bool,
@@ -1262,6 +1268,8 @@ impl EditorDocument {
             saved_text: text,
             saved_history_revision: 0,
             disk_hash,
+            device_revision: None,
+            device_unconfirmed: false,
             markdown,
             language,
             _markdown_grammar: markdown_grammar,
@@ -1450,6 +1458,7 @@ impl EditorDocument {
             self.disk_version = Some(DiskVersion {
                 text: self.saved_text.clone(),
                 disk_hash: self.disk_hash,
+                device_revision: self.device_revision,
                 undone: true,
             });
         } else if !self.dirty
@@ -1513,13 +1522,20 @@ impl EditorDocument {
     /// A buffer that already reads exactly `text` is simply in step with the
     /// file again, such as after an agent wrote the same edit, and needs no
     /// choice.
-    fn observe_disk(&mut self, text: String, disk_hash: blake3::Hash) {
+    fn observe_disk(
+        &mut self,
+        text: String,
+        disk_hash: blake3::Hash,
+        device_revision: Option<crate::fs_safety::FileRevision>,
+    ) {
         if self.durability_warning.is_none()
             && (self.error.is_none() || self.error_from_document_watch || self.conflict)
             && content_matches(&self.content, &text)
         {
             self.saved_text = text;
             self.disk_hash = disk_hash;
+            self.device_revision = device_revision;
+            self.device_unconfirmed = false;
             self.saved_snapshot = self.content.text_snapshot();
             self.saved_history_revision = self.history.revision();
             self.dirty = false;
@@ -1533,6 +1549,7 @@ impl EditorDocument {
         self.disk_version = Some(DiskVersion {
             text,
             disk_hash,
+            device_revision,
             undone: false,
         });
     }
@@ -1546,7 +1563,10 @@ impl EditorDocument {
     /// be the baseline.
     fn keep_buffer(&mut self) -> bool {
         let Some(DiskVersion {
-            text, disk_hash, ..
+            text,
+            disk_hash,
+            device_revision,
+            ..
         }) = self.disk_version.take()
         else {
             return false;
@@ -1558,6 +1578,8 @@ impl EditorDocument {
             text_editor::Content::<cosmic::Renderer>::with_text(&text).text_snapshot();
         self.saved_text = text;
         self.disk_hash = disk_hash;
+        self.device_revision = device_revision;
+        self.device_unconfirmed = false;
         // No state in the history holds the disk's bytes, so none may claim
         // to be saved until it is shown to match.
         self.saved_history_revision = self.history.reserve_revision();
@@ -2853,9 +2875,6 @@ pub struct RepositoryRuntime {
     /// Whose disk and Git answer this pane's reads, listings and
     /// comparisons.
     host: FileHost,
-    /// A device pane's saves the device never confirmed, which the file may
-    /// hold now, so the next save takes any of them as what it read.
-    device_unconfirmed: Vec<blake3::Hash>,
     original_editor_root: Option<Arc<crate::fs_safety::Root>>,
     original_read_attested: bool,
     save_recovery_window: Option<crate::operation_recovery::Shared>,
@@ -3152,7 +3171,6 @@ impl RepositoryRuntime {
             directory_only: descriptor.selected_file.is_some(),
             descriptor,
             host: FileHost::for_this_window(),
-            device_unconfirmed: Vec::new(),
             original_editor_root: None,
             original_read_attested: false,
             save_recovery_window: None,
@@ -6489,7 +6507,9 @@ impl RepositoryRuntime {
     }
 
     pub fn can_save(&self) -> bool {
-        matches!(&self.document, DocumentState::Editable(document) if (document.dirty || document.durability_warning().is_some()) && document.active_save.is_none())
+        matches!(&self.document, DocumentState::Editable(document)
+            if (document.dirty || document.durability_warning().is_some() || document.device_unconfirmed)
+                && document.active_save.is_none())
     }
 
     fn can_discard_edits(&self) -> bool {
@@ -7077,24 +7097,37 @@ impl RepositoryRuntime {
             }
             return Task::none();
         }
-        let (path, destination, text, disk_hash, revision, history_revision, snapshot_source) =
-            match &self.document {
-                DocumentState::Editable(document)
-                    if (document.dirty || document.durability_warning().is_some())
-                        && document.active_save.is_none() =>
-                {
-                    (
-                        document.path.clone(),
-                        document.source.clone(),
-                        document.content.text(),
-                        document.disk_hash,
-                        document.revision,
-                        document.history.revision(),
-                        document.content.text_snapshot(),
-                    )
-                }
-                _ => return Task::none(),
-            };
+        let (
+            path,
+            destination,
+            text,
+            disk_hash,
+            disk_revision,
+            unconfirmed,
+            revision,
+            history_revision,
+            snapshot_source,
+        ) = match &self.document {
+            DocumentState::Editable(document)
+                if (document.dirty
+                    || document.durability_warning().is_some()
+                    || document.device_unconfirmed)
+                    && document.active_save.is_none() =>
+            {
+                (
+                    document.path.clone(),
+                    document.source.clone(),
+                    document.content.text(),
+                    document.disk_hash,
+                    document.device_revision,
+                    document.device_unconfirmed,
+                    document.revision,
+                    document.history.revision(),
+                    document.content.text_snapshot(),
+                )
+            }
+            _ => return Task::none(),
+        };
         let identity = self.current_identity(card, path);
         self.next_save_ticket = self.next_save_ticket.wrapping_add(1).max(1);
         let ticket = SaveTicket {
@@ -7119,7 +7152,8 @@ impl RepositoryRuntime {
             destination,
             text: text.clone(),
             disk_hash,
-            unconfirmed: self.device_unconfirmed.clone(),
+            disk_revision,
+            unconfirmed,
             overwrite,
         };
         cosmic::task::future(async move {
@@ -7128,7 +7162,8 @@ impl RepositoryRuntime {
                     .await
                     .unwrap_or_else(|error| device_host::DeviceSaved {
                         result: Err(FileIoError::Io(format!("save worker failed: {error}"))),
-                        unconfirmed: false,
+                        revision: None,
+                        unconfirmed: true,
                     });
             RepositoryAction::DeviceSaveFinished {
                 identity,
@@ -7136,6 +7171,7 @@ impl RepositoryRuntime {
                 revision,
                 saved_text: text,
                 result: saved.result,
+                device_revision: saved.revision,
                 unconfirmed: saved.unconfirmed,
             }
         })
@@ -7520,9 +7556,13 @@ impl RepositoryRuntime {
                     self.document_reload_pending = true;
                     return Task::none();
                 }
+                let mut device_revision = None;
                 let result = match result {
                     Ok(read) if read.worktree() == identity.worktree => {
                         let (origin, result) = read.into_parts();
+                        if let crate::editor::ReadOrigin::Device { revision } = origin {
+                            device_revision = revision;
+                        }
                         if let crate::editor::ReadOrigin::Local(root) = origin
                             && !self.set_original_editor_root(root)
                         {
@@ -7545,7 +7585,9 @@ impl RepositoryRuntime {
                 if background {
                     let comparing = self.current_disk_comparison().is_some();
                     if let DocumentState::Editable(document) = &mut self.document {
-                        let unchanged = matches!(&result, Ok(LoadedFile { source, content: FileContent::Editable { content_hash, .. } }) if *content_hash == document.disk_hash && *source == document.source);
+                        let unchanged = matches!(&result, Ok(LoadedFile { source, content: FileContent::Editable { content_hash, .. } })
+                            if *content_hash == document.disk_hash && *source == document.source
+                                && device_revision == document.device_revision);
                         if unchanged {
                             // The validated original-root read may recover a
                             // failed explicit Reload without replacing its
@@ -7566,6 +7608,7 @@ impl RepositoryRuntime {
                                 })
                             );
                         let held = document.dirty
+                            || document.device_unconfirmed
                             || document.durability_warning().is_some()
                             || (document.error.is_some() && !document.error_from_document_watch);
                         // Still the same file and still text, so the buffer
@@ -7586,6 +7629,7 @@ impl RepositoryRuntime {
                             // A change on disk is not a foreground navigation,
                             // and must not take the keyboard.
                             self.pending_editor_focus = None;
+                            document.device_revision = device_revision;
                             return self.reload_in_place(identity.card, text, content_hash);
                         }
                         if unavailable || held {
@@ -7594,10 +7638,10 @@ impl RepositoryRuntime {
                                 ..
                             }) = &result
                                 && in_place
-                                && document
-                                    .disk_version
-                                    .as_ref()
-                                    .is_some_and(|version| version.disk_hash == *content_hash)
+                                && document.disk_version.as_ref().is_some_and(|version| {
+                                    version.disk_hash == *content_hash
+                                        && version.device_revision == device_revision
+                                })
                             {
                                 // Already the version the reader is deciding
                                 // about.
@@ -7610,7 +7654,7 @@ impl RepositoryRuntime {
                                             text, content_hash, ..
                                         },
                                     ..
-                                }) if in_place => document.observe_disk(text, content_hash),
+                                }) if in_place => document.observe_disk(text, content_hash, device_revision),
                                 Err(error) => document.note_document_watch_error(format!("File unavailable on disk: {error}. Your text is preserved. Reload to retry.")),
                                 Ok(LoadedFile { source, content: FileContent::ReadOnly(reason @ ReadOnlyReason::Symlink { .. }) }) => document.note_document_watch_error(format!("File unavailable on disk: {} Your text is preserved. Reload to retry.", read_only_detail(&source, &reason))),
                                 Ok(LoadedFile { content: FileContent::Editable { .. }, .. }) => document.note_document_watch_error("The link now points to a different file. Your edits are kept. Reload to open the file it points to now.".into()),
@@ -7641,6 +7685,9 @@ impl RepositoryRuntime {
                 let card = identity.card;
                 let task = self.update_inner(RepositoryAction::FileLoaded { identity, result });
                 self.original_read_attested = attested;
+                if attested && let DocumentState::Editable(document) = &mut self.document {
+                    document.device_revision = device_revision;
+                }
                 if background {
                     // Restoring the caret is not a foreground navigation.
                     self.pending_editor_focus = None;
@@ -8195,16 +8242,21 @@ impl RepositoryRuntime {
                 revision,
                 saved_text,
                 result,
+                device_revision,
                 unconfirmed,
             } => {
-                if unconfirmed {
-                    let hash = blake3::hash(saved_text.as_bytes());
-                    if !self.device_unconfirmed.contains(&hash) {
-                        self.device_unconfirmed.push(hash);
+                if let DocumentState::Editable(document) = &mut self.document
+                    && document.active_save.as_ref().is_some_and(|active| {
+                        active.id == ticket
+                            && active.identity == identity
+                            && active.revision == revision
+                            && active.snapshot == saved_text
+                    })
+                {
+                    document.device_unconfirmed = unconfirmed;
+                    if matches!(result, Ok(SaveOutcome::Saved { .. })) {
+                        document.device_revision = device_revision;
                     }
-                } else if result.is_ok() {
-                    // The device said what the file holds now.
-                    self.device_unconfirmed.clear();
                 }
                 self.update_inner(RepositoryAction::SaveFinished {
                     identity,
@@ -8277,6 +8329,7 @@ impl RepositoryRuntime {
                                 document.disk_version = Some(DiskVersion {
                                     text: document.saved_text.clone(),
                                     disk_hash: content_hash,
+                                    device_revision: document.device_revision,
                                     undone: true,
                                 });
                             }
@@ -8372,9 +8425,14 @@ impl RepositoryRuntime {
                 if !self.has_editor_recovery()
                     && let DocumentState::Editable(document) = &mut self.document
                     && let Some(DiskVersion {
-                        text, disk_hash, ..
+                        text,
+                        disk_hash,
+                        device_revision,
+                        ..
                     }) = document.disk_version.take()
                 {
+                    document.device_revision = device_revision;
+                    document.device_unconfirmed = false;
                     let reload = self.reload_in_place(card, text, disk_hash);
                     // Find keeps the keyboard while it is open.
                     if self.search_mode {
@@ -9519,7 +9577,6 @@ impl RepositoryRuntime {
         // A watch is on this computer's files; a device's are not here.
         let watch = self.host.is_local().then(DocumentWatch::new);
         self.document_watch = watch.clone();
-        self.device_unconfirmed.clear();
         self.document_reading = true;
         self.document_reload_pending = false;
         file_task(

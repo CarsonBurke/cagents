@@ -256,7 +256,12 @@ impl Reader {
     /// Read a bounded snapshot and version from the same descriptor.
     #[cfg(feature = "host")]
     pub(crate) fn read_versioned(self, bytes: u64) -> io::Result<(Vec<u8>, FileRevision)> {
-        let (contents, revision) = self.read_bounded(None, bytes, true)?;
+        self.read_at_versioned(0, bytes)
+    }
+
+    /// Returns the requested part and the revision of the descriptor that supplied it.
+    pub fn read_at_versioned(self, offset: u64, bytes: u64) -> io::Result<(Vec<u8>, FileRevision)> {
+        let (contents, revision) = self.read_bounded(Some(offset), bytes, true)?;
         let revision = revision.ok_or_else(|| io::Error::other("missing file revision"))?;
         Ok((contents, revision))
     }
@@ -406,7 +411,7 @@ fn serve() -> io::Result<()> {
                     if let Some(revision) = revision
                         && FileRevision::of(&file)? != revision
                     {
-                        return Err(io::Error::other("file changed while it was being read"));
+                        return Err(io::Error::from_raw_os_error(libc::EAGAIN));
                     }
                     Ok((read, revision))
                 })()

@@ -4,7 +4,7 @@
 //! computer holds its own.
 
 use cagents::file_read::Reader;
-use cagents::fs_safety::{ResolveError, Root};
+use cagents::fs_safety::{FileRevision, ResolveError, Root};
 use cagents::repository::editor_file::{
     EditorSource, FILE_PART_BYTES, FileReadReply, FileReadRequest, FileWriteOutcome,
     FileWriteRequest, SaveExpectation, publish_replacement, resolve_editor_source,
@@ -98,9 +98,13 @@ pub(crate) fn read(request: &FileReadRequest) -> Result<FileReadReply, Repositor
         return Ok(FileReadReply::Changed);
     }
     let want = (total - request.offset).min(FILE_PART_BYTES as u64);
-    let bytes = reader
-        .read_at(request.offset, want)
-        .map_err(|error| failure(format!("Couldn't read {}: {error}", name(&source))))?;
+    let (bytes, revision) = match reader.read_at_versioned(request.offset, want) {
+        Ok(read) => read,
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+            return Ok(FileReadReply::Changed);
+        }
+        Err(error) => return Err(failure(format!("Couldn't read {}: {error}", name(&source)))),
+    };
     // A file that shrank after it was opened is a different version.
     if (bytes.len() as u64) < want {
         return Ok(FileReadReply::Changed);
@@ -108,15 +112,15 @@ pub(crate) fn read(request: &FileReadRequest) -> Result<FileReadReply, Repositor
     Ok(FileReadReply::Part {
         source,
         fingerprint,
+        revision: Some(revision),
         total,
         bytes,
     })
 }
 
-/// The BLAKE3 hash of what the file at `path` holds now, or of its first
-/// [`MAX_SAVED_OVER_BYTES`] and one more when it is larger, which then
-/// matches no buffer.
-fn current_hash(root: &Root, path: &Path) -> Result<[u8; 32], RepositoryError> {
+/// The exact version and BLAKE3 hash of the current file, capped at one
+/// byte more than any editable buffer can contain.
+fn current_version(root: &Root, path: &Path) -> Result<(FileRevision, [u8; 32]), RepositoryError> {
     let reader = Reader::open_beneath(root, path).map_err(|error| resolve_failure(path, &error))?;
     if !reader.info.regular {
         return Err(failure(format!(
@@ -124,10 +128,10 @@ fn current_hash(root: &Root, path: &Path) -> Result<[u8; 32], RepositoryError> {
             name(path)
         )));
     }
-    let bytes = reader
-        .read_up_to(MAX_SAVED_OVER_BYTES + 1)
+    let (bytes, revision) = reader
+        .read_at_versioned(0, MAX_SAVED_OVER_BYTES + 1)
         .map_err(|error| failure(format!("Couldn't read {}: {error}", name(path))))?;
-    Ok(*blake3::hash(&bytes).as_bytes())
+    Ok((revision, *blake3::hash(&bytes).as_bytes()))
 }
 
 /// Saves `request`'s content over the file it was read from, if that still
@@ -162,12 +166,16 @@ pub(crate) fn write(
             )));
         }
     }
-    let expected = |hash: &[u8; 32]| match &request.expected {
+    let expected = |current: FileRevision, hash: &[u8; 32]| match &request.expected {
         SaveExpectation::Any => true,
         SaveExpectation::OneOf(hashes) => hashes.contains(hash),
+        SaveExpectation::Observed {
+            revision,
+            content_hash,
+        } => current == *revision && content_hash.is_none_or(|expected| expected == *hash),
     };
-    let disk_hash = current_hash(root, &request.path)?;
-    if !expected(&disk_hash) {
+    let (current, disk_hash) = current_version(root, &request.path)?;
+    if !expected(current, &disk_hash) {
         return Ok(FileWriteOutcome::Conflict { disk_hash });
     }
     let mut changed = None;
@@ -176,8 +184,9 @@ pub(crate) fn write(
         &request.path,
         request.content.as_bytes(),
         || {
-            let now = current_hash(root, &request.path).map_err(|error| error.to_string())?;
-            if expected(&now) {
+            let (current, now) =
+                current_version(root, &request.path).map_err(|error| error.to_string())?;
+            if expected(current, &now) {
                 return Ok(());
             }
             changed = Some(now);
@@ -190,6 +199,12 @@ pub(crate) fn write(
     }
     let published = published
         .map_err(|error| failure(format!("Couldn't save {}: {error}", name(&request.path))))?;
+    if matches!(request.expected, SaveExpectation::Observed { .. }) {
+        return Ok(FileWriteOutcome::SavedObserved {
+            revision: FileRevision::of(&published.file).ok(),
+            durability_error: published.durability_error,
+        });
+    }
     Ok(match published.durability_error {
         None => FileWriteOutcome::Saved,
         Some(error) => FileWriteOutcome::SavedUnconfirmed { error },

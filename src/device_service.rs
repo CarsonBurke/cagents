@@ -893,9 +893,13 @@ fn read_editor_text(
     if !file.info.regular {
         return Err("only regular text files can be edited".into());
     }
-    let (bytes, revision) = file
-        .read_versioned(MAX_TEXT_BYTES + 1)
-        .map_err(|error| error.to_string())?;
+    let (bytes, revision) = file.read_versioned(MAX_TEXT_BYTES + 1).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::WouldBlock {
+            "file changed while it was being read".into()
+        } else {
+            error.to_string()
+        }
+    })?;
     Ok((decode_editor_text(bytes)?, revision))
 }
 

@@ -19,6 +19,7 @@ fn part(reply: FileReadReply) -> (PathBuf, FileFingerprint, u64, Vec<u8>) {
             fingerprint,
             total,
             bytes,
+            ..
         } => (source, fingerprint, total, bytes),
         other => panic!("expected a part, got {other:?}"),
     }
