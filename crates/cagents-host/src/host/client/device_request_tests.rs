@@ -34,6 +34,76 @@ fn fixture() -> SharedHost {
     Arc::new(HostLock::new(state))
 }
 
+#[test]
+fn terminal_transcript_directory_comes_from_the_negotiated_daemon() {
+    use crate::terminal_ipc::{
+        ClientEnvelope, ServerEnvelope, ServerMessage,
+        capabilities::Capabilities,
+        named::{Frame, NamedEnvelope, Operation, TerminalTranscriptDirectory, read_response},
+        read_frame, write_frame,
+    };
+    use std::{os::unix::net::UnixStream, thread};
+
+    let host = fixture();
+    let proof = host.lock().unwrap().proof().clone();
+    for (client, negotiated) in [(11, false), (12, true)] {
+        let (mut stream, peer) = UnixStream::pair().unwrap();
+        stream
+            .set_read_timeout(Some(super::HANDSHAKE_TIMEOUT))
+            .unwrap();
+        let daemon = Arc::clone(&host);
+        let server = thread::spawn(move || super::serve(peer, client, daemon));
+        let connect = ClientEnvelope {
+            version: crate::terminal_ipc::PROTOCOL_VERSION,
+            request_id: 1,
+            proof: None,
+            request: ClientRequest::Connect {
+                expected_host: Some(proof.clone()),
+                resume: Vec::new(),
+            },
+        };
+        if negotiated {
+            write_frame(&mut stream, &Capabilities::supported().with_frame(connect)).unwrap();
+        } else {
+            write_frame(&mut stream, &connect).unwrap();
+        }
+        let connected: ServerEnvelope = read_frame(&mut stream).unwrap().unwrap();
+        let request = NamedEnvelope::new(
+            connected.version,
+            2,
+            proof.clone(),
+            TerminalTranscriptDirectory::CAPABILITY,
+            TerminalTranscriptDirectory,
+        )
+        .unwrap();
+        write_frame(&mut stream, &request.wire()).unwrap();
+        match read_response(&mut stream).unwrap().unwrap() {
+            Frame::Named(reply) if negotiated => {
+                assert_eq!(reply.request_id, 2);
+                assert_eq!(reply.proof, proof);
+                assert_eq!(
+                    reply.capability(),
+                    Some(TerminalTranscriptDirectory::CAPABILITY)
+                );
+                assert_eq!(
+                    reply.decode_payload::<Option<PathBuf>>().unwrap(),
+                    crate::terminal::transcript_directory()
+                );
+            }
+            Frame::Baseline(refusal) if !negotiated => {
+                assert_eq!(refusal.request_id, Some(2));
+                assert!(matches!(
+                    refusal.message,
+                    ServerMessage::Error(error) if error.code == ProtocolErrorCode::InvalidRequest
+                ));
+            }
+            _ => panic!("the transcript directory reply did not match negotiation {negotiated}"),
+        }
+        drop(stream);
+        server.join().unwrap();
+    }
+}
+
 fn invalid_removal(root: &Path) -> ClientRequest {
     let source = GitHubRepoKey::new("github.com", None, "fixture", "repository").unwrap();
     ClientRequest::DeviceOperation {

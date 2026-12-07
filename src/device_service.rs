@@ -3672,16 +3672,26 @@ impl From<String> for Failure {
     }
 }
 
-/// [`request`] that tells a refusal from a failure to reach the device.
-pub(crate) fn request_refusable(operation: Operation) -> Result<Reply, Failure> {
-    request_described(
-        operation,
+/// Opens the selected device's home on the same connection that supplies
+/// the terminal recording directory for a window.
+pub(crate) fn request_home() -> Result<(Reply, Option<PathBuf>), Failure> {
+    let mut client = connect_described(
         crate::agent_execution::Authority::from_environment(),
         crate::control::daemon_autostart_disabled(),
         || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
         ready_client,
         refusable,
-    )
+    )?;
+    let home = client
+        .device_operation(Operation::Home)
+        .map_err(refusable)?;
+    #[cfg(feature = "ui")]
+    let transcripts = client
+        .device_terminal_transcript_directory()
+        .map_err(refusable)?;
+    #[cfg(not(feature = "ui"))]
+    let transcripts = None;
+    Ok((home, transcripts))
 }
 
 fn refusable(error: crate::control::ControlError) -> Failure {

@@ -2,7 +2,8 @@
 
 use super::*;
 use crate::terminal_ipc::named::{
-    NamedEnvelope, Operation, WorkspaceSequence, WorkspaceSequenceReply,
+    NamedEnvelope, Operation, TerminalTranscriptDirectory, WorkspaceSequence,
+    WorkspaceSequenceReply,
 };
 
 pub(super) fn serve(
@@ -101,6 +102,35 @@ fn dispatch(
                     false,
                 )),
             }
+        }
+        Some(TerminalTranscriptDirectory::CAPABILITY) => {
+            frame
+                .decode_payload::<TerminalTranscriptDirectory>()
+                .map_err(|_| {
+                    ProtocolError::new(
+                        ProtocolErrorCode::InvalidRequest,
+                        "invalid terminal transcript directory request payload",
+                        false,
+                    )
+                })?;
+            let gate = control_gate(host);
+            let _shared = gate.shared();
+            let home = ClientRequest::DeviceOperation {
+                operation: crate::device_service::Operation::Home,
+            };
+            ensure_request_open(host, &home)?;
+            ensure_startup_recovery_request(host, &home)?;
+            super::super::agent_execution::terminals::admit(host, client_id, &home)?;
+            NamedEnvelope::new(
+                frame.version,
+                frame.request_id,
+                proof,
+                TerminalTranscriptDirectory::CAPABILITY,
+                crate::terminal::transcript_directory(),
+            )
+            .map_err(|error| {
+                ProtocolError::new(ProtocolErrorCode::Internal, error.to_string(), false)
+            })
         }
         _ => Err(ProtocolError::new(
             ProtocolErrorCode::InvalidRequest,

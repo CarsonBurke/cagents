@@ -2339,11 +2339,12 @@ fn terminal_session_with_id(launch: LaunchRecipe, id: TerminalId) -> TerminalSes
 }
 
 fn terminal_transcript_path(id: TerminalId) -> Option<PathBuf> {
-    instance::project_dirs().map(|dirs| {
-        dirs.data_dir()
-            .join("transcripts")
-            .join(format!("{id}.log"))
-    })
+    let name = format!("{id}.log");
+    if crate::device::is_remote() {
+        return crate::device::terminal_transcript_directory()
+            .map(|directory| directory.join(name));
+    }
+    crate::terminal::transcript_directory().map(|directory| directory.join(name))
 }
 
 fn terminal_exit(exit_code: u32, signal: Option<&str>) -> TerminalExit {

@@ -3204,6 +3204,14 @@ impl ControlClient {
         }
     }
 
+    #[cfg(feature = "ui")]
+    pub(crate) fn device_terminal_transcript_directory(
+        &mut self,
+    ) -> Result<Option<PathBuf>, ControlError> {
+        self.request_named(crate::terminal_ipc::named::TerminalTranscriptDirectory)
+            .map(Option::flatten)
+    }
+
     /// Exercises the public control wire in host integration fixtures.
     #[cfg(all(any(test, feature = "test-support"), feature = "host"))]
     pub fn fixture_request(

@@ -30,6 +30,14 @@ impl Operation for WorkspaceSequence {
     type Reply = WorkspaceSequenceReply;
 }
 
+#[derive(Serialize, Deserialize)]
+pub struct TerminalTranscriptDirectory;
+
+impl Operation for TerminalTranscriptDirectory {
+    const CAPABILITY: Capability = Capability::TerminalTranscriptDirectory;
+    type Reply = Option<std::path::PathBuf>;
+}
+
 /// A valid legacy envelope starts with a positive postcard protocol number.
 /// Zero is reserved for this separate, capability-gated envelope.
 const MARKER: u8 = 0;
@@ -118,6 +126,38 @@ mod tests {
     use super::*;
     use crate::terminal_ipc::{ClientEnvelope, write_frame};
     use std::fmt::Write as _;
+
+    #[test]
+    fn terminal_transcript_directory_frames_match_the_recording() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/wire-formats/capabilities/terminal.transcript_directory.v1.json"
+        ))
+        .unwrap();
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = TerminalTranscriptDirectory::CAPABILITY;
+        assert_eq!(fixture["feature"], feature.name());
+        let directory = Some(std::path::PathBuf::from("/device/data/cagents/transcripts"));
+        let request =
+            NamedEnvelope::new(283, 41, proof.clone(), feature, TerminalTranscriptDirectory)
+                .unwrap();
+        let response = NamedEnvelope::new(283, 41, proof, feature, directory.clone()).unwrap();
+        for (key, envelope) in [("request", &request), ("response", &response)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            let mut hex = String::new();
+            for byte in bytes {
+                write!(hex, "{byte:02x}").unwrap();
+            }
+            assert_eq!(hex, fixture[key].as_str().unwrap());
+        }
+        let decoded: <TerminalTranscriptDirectory as Operation>::Reply =
+            response.decode_payload().unwrap();
+        assert_eq!(decoded, directory);
+    }
 
     #[test]
     fn workspace_sequence_named_frames_match_the_recording() {
