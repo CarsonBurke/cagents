@@ -222,7 +222,8 @@ class Admission(BuildHostFixture):
         status, _, stderr = self.finish(build)
         self.assertEqual(status, 0, stderr)
         records = dict(json.loads(line) for line in journal.read_text().splitlines())
-        self.assertEqual(set(records), {"share_wait_ms", "build_ms", "run_started_ns"})
+        self.assertEqual(set(records), {"share_wait_ms", "build_ms", "run_started_ns", "conditional_shares"})
+        self.assertEqual(records["conditional_shares"], 0)
         self.assertGreaterEqual(records["share_wait_ms"], 0)
 
     def test_a_build_needing_two_waits_while_one_is_free_and_starts_when_freed(self):
