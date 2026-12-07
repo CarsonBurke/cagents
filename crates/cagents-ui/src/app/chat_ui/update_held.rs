@@ -236,7 +236,7 @@ impl Runtime {
         // A device window asks the device, whose history it is; one that
         // couldn't say waits for the conversation to show them instead.
         let remote = crate::device::is_remote();
-        if !(remote && matches!(self.restored_wait, Some(RestoredWait::Publication { .. })))
+        if !matches!(self.restored_wait, Some(RestoredWait::Publication { .. }))
             && let Some(batch) = self.restored_history_batch()
         {
             if matches!(&self.restored_wait, Some(RestoredWait::History(_))) {
@@ -262,17 +262,17 @@ impl Runtime {
                         .inspect_err(|error| {
                             tracing::warn!(%error, "the device couldn't say whether held messages were sent");
                         })
-                        .ok()
+                        .unwrap_or(false)
                     } else {
-                        Some(held_prompt_history::delivered(
+                        held_prompt_history::delivered(
                             &session,
                             &batch.anchors,
                             &batch.text,
-                        ))
+                        )
                     }
                 })
                 .await
-                .unwrap_or_else(|_| (!remote).then_some(false));
+                .unwrap_or(false);
                 Message::ChatUi(Action::RestoredPromptHistory(target, id, delivered))
             }));
         }
@@ -324,13 +324,13 @@ impl Runtime {
         })
     }
 
-    /// Records what the saved history said of the restored prompts: sent,
-    /// not sent, or nothing, when a device couldn't say, which leaves them to
-    /// wait for the conversation to show them. Says whether they were let go.
+    /// Saved history can prove delivery. An inconclusive read leaves the
+    /// prompts held until the latest provider messages can settle them.
+    /// Returns whether the prompts were let go.
     pub(super) fn accept_restored_history(
         &mut self,
         id: uuid::Uuid,
-        delivered: Option<bool>,
+        delivered: bool,
     ) -> Option<bool> {
         let Some(RestoredWait::History(wait)) = self.restored_wait.as_ref() else {
             return None;
@@ -338,13 +338,6 @@ impl Runtime {
         if wait.id != id {
             return None;
         }
-        let Some(delivered) = delivered else {
-            self.restored_wait = Some(RestoredWait::Publication {
-                since: Instant::now(),
-                rechecking: false,
-            });
-            return Some(false);
-        };
         let latest = self.handle().map(|handle| handle.snapshot())?;
         let matches = latest.ready
             && !latest.busy
@@ -355,15 +348,31 @@ impl Runtime {
                 .restored_history_batch()
                 .is_some_and(|batch| batch == *wait.batch);
         self.restored_wait = None;
-        Some(
-            matches
-                && matches!(
-                    self.finish_restored_prompts(
-                        delivered || self.restored_arrived(&latest) == Some(true)
-                    ),
-                    Settled::Dropped
-                ),
-        )
+        if !matches {
+            return Some(false);
+        }
+        let arrived = if delivered {
+            Some(true)
+        } else {
+            self.restored_arrived(&latest)
+        };
+        match arrived {
+            Some(true) => {
+                self.finish_restored_prompts(true);
+                Some(true)
+            }
+            Some(false) => {
+                self.finish_restored_prompts(false);
+                Some(false)
+            }
+            None => {
+                self.restored_wait = Some(RestoredWait::Publication {
+                    since: Instant::now(),
+                    rechecking: false,
+                });
+                Some(false)
+            }
+        }
     }
 
     fn finish_restored_prompts(&mut self, arrived: bool) -> Settled {

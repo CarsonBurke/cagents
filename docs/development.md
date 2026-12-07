@@ -1418,7 +1418,12 @@ For a direct offloaded `build`, `check`, `clippy` or `test` lease,
 `phases`. `sync_ms` covers the client source-copy pipeline. `prepare_ms`
 covers host preparation before the command, including the wait for a slot
 trim. `share_wait_ms` is memory admission after the lease and is independent
-of the own-slot wait in `leases.log`. `probe_ms` covers a freshness probe
+of the own-slot wait in `leases.log`. `conditional_shares` counts extra shares
+granted over the lease. `conditional_blockers` lists the limits encountered
+when extra shares were free and could have completed an admission. Several
+limits may apply to one lease. A lease can record both a blocker and a grant
+if its admission retries, and its wait time can also include the share queue.
+`probe_ms` covers a freshness probe
 when used. `build_ms` covers the admitted Cargo build and any matched helper.
 `run_ms` covers the subsequent Cargo test phase, including its freshness
 check. An explicit doctest request records `combined_ms` because Cargo builds

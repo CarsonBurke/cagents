@@ -856,6 +856,55 @@ fn require_unmanaged_for_start(
 /// A saved read-only descriptor can outlive its resident paging worker. This
 /// path never resumes a provider: the constructor must prove History transport
 /// again, even if the working directory changes while the request is admitted.
+/// Opens a picker selection without any provider execution authority. If the
+/// first answer was lost, a retry may reattach only this exact saved reader.
+pub(in crate::host) fn open_saved_history(
+    host: &SharedHost,
+    client: ClientId,
+    mut session: Session,
+) -> Result<ServerResponse, ProtocolError> {
+    if !session.launch.reads_history_once_gone()
+        || session.terminal.is_some()
+        || session.owned_codex_listener.is_some()
+        || session.native_continuity.retains_provider()
+    {
+        return Err(error(
+            "Read-only history must name a saved Claude conversation",
+        ));
+    }
+    let attachment = {
+        let mut state = host.lock().unwrap_or_else(|poison| poison.into_inner());
+        if let Some(proof) = &session.proof {
+            validate_proof(Some(proof), state.proof())?;
+        }
+        session.proof = Some(state.proof().clone());
+        if state.shutting_down
+            || state.chat_spawning.contains_key(&session.id)
+            || state.native_closing.contains_key(&session.id)
+            || state.chat_handoffs.contains_key(&session.id)
+        {
+            return Err(retryable_unavailable("The saved history is changing"));
+        }
+        if let Some(record) = state.chats.get_mut(&session.id) {
+            if record.session != session
+                || !record.handle.is_read_only_history()
+                || record.handle.session_id() != session.launch.session_id
+                || record.handle.owns_work()
+                || record.returning_terminal
+            {
+                return Err(error("The exact saved-history reader changed"));
+            }
+            Some(record.subscribe(client))
+        } else {
+            None
+        }
+    };
+    if let Some((session, handle, execution)) = attachment {
+        return current_session_snapshot(host, session, handle, execution);
+    }
+    restore_saved_history(host, client, session)
+}
+
 pub(super) fn restore_saved_history(
     host: &SharedHost,
     client: ClientId,
@@ -2835,6 +2884,124 @@ printf '{"type":"control_response","response":{"subtype":"success","request_id":
                 && snapshot.items.iter().any(|item| matches!(&item.content, chat::ItemContent::Text { text, .. } if text.contains("durable history body"))))
             .then_some(())
         });
+    }
+
+    #[test]
+    fn explicit_history_opens_read_only_when_its_checkout_returns() {
+        use std::os::unix::{fs::PermissionsExt, net::UnixStream};
+
+        let host = host();
+        let (fixture, mut source, _) = history_reader(&host, true);
+        host.lock().unwrap().chats.remove(&source.id);
+        source.id = TerminalId::new();
+        source.proof = None;
+        let marker = fixture.path().join("provider-started");
+        let program = fixture.path().join("provider");
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\nprintf started > '{}'\nexit 91\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        source.launch.recipe.program = program.to_str().unwrap().into();
+
+        assert!(!source.launch.recipe.working_directory.exists());
+        let (client, server) = UnixStream::pair().unwrap();
+        let selected = source.clone();
+        let requester = thread::spawn(move || {
+            chat::client::ClientHandle::fixture_connect(
+                client,
+                selected,
+                chat::Intent::OpenHistory,
+                None,
+            )
+        });
+        std::fs::create_dir(&source.launch.recipe.working_directory).unwrap();
+        let server_host = host.clone();
+        let server = thread::spawn(move || {
+            super::super::super::client::serve_fixture_user(server, 71, server_host);
+        });
+        let first = requester.join().unwrap().unwrap();
+        wait_for_client_history(&first, true);
+        let execution = host.lock().unwrap().chats[&source.id].execution_instance;
+
+        let (client, retry_server) = UnixStream::pair().unwrap();
+        let server_host = host.clone();
+        let retry_server = thread::spawn(move || {
+            super::super::super::client::serve_fixture_user(retry_server, 72, server_host);
+        });
+        let retry = chat::client::ClientHandle::fixture_connect(
+            client,
+            source.clone(),
+            chat::Intent::OpenHistory,
+            None,
+        )
+        .unwrap();
+        assert_eq!(first.session(), retry.session());
+        assert_eq!(
+            host.lock().unwrap().chats[&source.id].execution_instance,
+            execution
+        );
+        assert!(!marker.exists());
+        drop(retry);
+        drop(first);
+        retry_server.join().unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn explicit_history_does_not_send_a_start_to_a_legacy_daemon() {
+        use crate::terminal_ipc::{
+            ClientEnvelope, PROTOCOL_VERSION, ServerEnvelope, ServerMessage, read_frame,
+            write_frame,
+        };
+        use std::{io::Read, os::unix::net::UnixStream, time::Duration};
+
+        let host = host();
+        let (_fixture, mut source, _) = history_reader(&host, true);
+        source.proof = None;
+        let proof = host.lock().unwrap().proof().clone();
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let legacy = thread::spawn(move || {
+            let hello: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
+            assert!(matches!(hello.request, ClientRequest::Connect { .. }));
+            write_frame(
+                &mut peer,
+                &ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: Some(hello.request_id),
+                    proof: proof.clone(),
+                    message: ServerMessage::Response {
+                        response: ServerResponse::Connected {
+                            proof,
+                            resumed: Vec::new(),
+                        },
+                    },
+                },
+            )
+            .unwrap();
+            let mut byte = [0];
+            assert_eq!(peer.read(&mut byte).unwrap(), 0);
+        });
+
+        let failure = chat::client::ClientHandle::fixture_connect(
+            client,
+            source,
+            chat::Intent::OpenHistory,
+            None,
+        )
+        .err()
+        .unwrap();
+        assert!(
+            failure
+                .message
+                .contains("open this saved conversation read-only")
+        );
+        legacy.join().unwrap();
     }
 
     #[test]

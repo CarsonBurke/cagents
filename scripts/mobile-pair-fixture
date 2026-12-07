@@ -26,7 +26,10 @@
 # the code as a QR code, for an emulator's camera:
 #   emulator -avd NAME -camera-back virtualscene -virtualscene-poster wall=.../code.png
 # allow does what `Pairing::allow` does: it replaces the one-time line with
-# the phone's restricted `--mobile` line and writes the decision.
+# the phone's restricted `--mobile` line and writes the decision. It, and
+# authorize, also write that line where the desktop would, in the bridge's
+# HOME (the fixture's, or the evidence task's), since the bridge and daemon
+# read it to know the phones they serve, as to take a push registration.
 #
 # --evidence-task TASK runs the phone's bridges in that native-evidence
 # task's fixture instead, through `native-evidence --task TASK cli`, so the
@@ -90,6 +93,28 @@ end_processes() {
         if grep -qx "HOME=$base/home" < <(tr '\0' '\n' <"/proc/$pid/environ" 2>/dev/null); then kill "$pid" || true; fi
     done
 }
+# The bridge's own authorized_keys, in the HOME it runs with: where the
+# desktop would pair the phone, and where the bridge and daemon look for
+# the phones they serve, as to register for push wakes.
+paired_keys() {
+    if [ -n "${evidence_task:-}" ]; then
+        printf '%s/fixture/home/.ssh/authorized_keys' "$evidence_task"
+    else
+        printf '%s/home/.ssh/authorized_keys' "$base"
+    fi
+}
+
+# pair KEY NAME: the phone's line as the desktop writes it, in paired_keys,
+# once, as the desktop doesn't pair a key twice.
+pair_phone() {
+    local keys
+    keys=$(paired_keys)
+    mkdir -p "$(dirname "$keys")"
+    chmod 700 "$(dirname "$keys")"
+    if [ -f "$keys" ] && grep -qF -- " $1 " "$keys"; then return; fi
+    printf 'command="%s/cagents daemon bridge --mobile",restrict %s %s\n' "$bin" "$1" "$2" >>"$keys"
+    chmod 600 "$keys"
+}
 [ $# -ge 1 ] || die "usage: see the comment at the top of $0"
 command=$1
 shift
@@ -98,6 +123,9 @@ case $command in
 start)
     [ $# -ge 1 ] || die "start needs CAGENTS_BIN_DIR"
     bin=$(cd "$1" && pwd)
+    # It goes into authorized_keys command="..." lines unquoted.
+    [[ $bin =~ ^[A-Za-z0-9._/-]+$ ]] ||
+        die "CAGENTS_BIN_DIR's path may hold only letters, digits, dots, dashes, underscores and slashes"
     shift
     [ -x "$bin/cagents" ] && [ -x "$bin/cagentsd" ] || die "$bin needs both cagents and cagentsd"
     hosts=()
@@ -328,6 +356,14 @@ allow | decline)
     [ -e "$base/pairing" ] || die "no pairing; run code first"
     # shellcheck source=/dev/null
     source "$state"
+    if [ "$command" = allow ]; then
+        # The desktop pairs the phone before it answers, so a phone that
+        # registers as soon as it connects finds itself paired.
+        directory=$(head -n1 "$base/pairing")
+        request=$(/usr/bin/python3 -I -c 'import json, sys; r = json.load(open(sys.argv[1])); print(r["key"]); print(r["name"])' \
+            "$directory/request.json")
+        pair_phone "$(sed -n 1p <<<"$request")" "$(sed -n 2p <<<"$request")"
+    fi
     /usr/bin/python3 -I - "$base" "$command" "$(bridge_command)" <<'PY'
 import json, os, sys, tempfile
 base, outcome, bridge = sys.argv[1:]
@@ -356,6 +392,7 @@ authorize)
     key="${BASH_REMATCH[2]} ${BASH_REMATCH[3]}"
     ssh-keygen -lf /dev/stdin <<<"$key" >/dev/null 2>&1 || die "invalid phone public key"
     printf 'command="%s",restrict %s phone-by-hand\n' "$(bridge_command)" "$key" >>"$base/authorized_keys"
+    pair_phone "$key" phone-by-hand
     echo "authorized $key"
     ;;
 watch)

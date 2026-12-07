@@ -2177,6 +2177,7 @@ impl Cagents {
         self.observed_run = enclosing;
         if enclosing.is_none() {
             tasks.push(self.settle_fresh_chat_starts());
+            tasks.push(self.settle_pane_resumes());
         }
         (Task::batch(tasks), projection)
     }
@@ -2250,10 +2251,11 @@ impl Cagents {
             task
         } else {
             let fresh = self.settle_fresh_chat_starts();
-            if fresh.units() == 0 {
+            let resumed = self.settle_pane_resumes();
+            if fresh.units() == 0 && resumed.units() == 0 {
                 task
             } else {
-                Task::batch([task, fresh])
+                Task::batch([task, fresh, resumed])
             }
         };
         (task, projection.widen(settled_projection))
@@ -3290,6 +3292,7 @@ impl Cagents {
             // A later edge in this run may restore the same descriptor after
             // a transfer or replacement that revoked the original attachment.
             self.validate_reopening_chat_panes();
+            self.validate_deferred_pane_resumes();
         }
         if sequence < self.shared_views.snapshot_sequence {
             // A later snapshot can show the absence without telling us that
@@ -5483,7 +5486,7 @@ impl Cagents {
         let edit = &request.edit;
         #[cfg(test)]
         super::reconcile_oracle::published();
-        self.capture_view_update_source(edit);
+        let source_operation = self.capture_view_update_source(edit);
         let navigation = matches!(
             edit,
             ModelEdit::ReorderNavigation { .. }
@@ -5530,6 +5533,9 @@ impl Cagents {
             None
         };
         if let Err(error) = self.workspace_model_tx.enqueue(admission, request) {
+            if let Some(operation) = source_operation {
+                self.forget_unqueued_view_update(operation);
+            }
             if let Some((scope, attempt)) = seed {
                 self.refuse_view_seed(
                     scope,

@@ -318,8 +318,8 @@ class CacheTrimmer:
             self.leading.close()
 
 
-def memory_allows(peak, slice_memory, outstanding=None):
-    """Check both memory limits after budgeting the incoming build and prior admissions."""
+def memory_blockers(peak, slice_memory, outstanding=None):
+    """Report the limits that bar extras after budgeting each admitted build."""
     proc = os.environ.get("CAGENTS_BUILD_PROC") or "/proc"
     try:
         before = outstanding() if outstanding is not None else {}
@@ -339,10 +339,11 @@ def memory_allows(peak, slice_memory, outstanding=None):
                 # it is looked for; elsewhere the slice is not known.
                 manager = os.path.dirname(os.path.dirname(os.path.dirname(slice_memory)))
                 if not os.path.isdir(manager):
-                    return False
+                    return {"memory_unavailable"}
         after = outstanding() if outstanding is not None else {}
+        limit = budget()
     except (OSError, StopIteration, ValueError, IndexError):
-        return False
+        return {"memory_unavailable"}
     # Cgroup readings are not atomic. Keep each scope's larger reservation
     # across the live readings so one scope's growth cannot hide another's shrink.
     for_host = for_slice = peak
@@ -351,8 +352,11 @@ def memory_allows(peak, slice_memory, outstanding=None):
         new_host, new_slice = after.get(name, (0, 0))
         for_host += max(old_host, new_host)
         for_slice += max(old_slice, new_slice)
-    return (available >= for_host + EXTRA_FLOOR and current + for_slice <= budget()
-            and pressure <= EXTRA_PRESSURE)
+    return {name for name, fits in (
+        ("host_memory", available >= for_host + EXTRA_FLOOR),
+        ("slice_memory", current + for_slice <= limit),
+        ("pressure", pressure <= EXTRA_PRESSURE),
+    ) if not fits}
 
 
 class Reservation:
@@ -497,8 +501,14 @@ class LockUnavailable(Exception):
     """A lock file this caller can neither open nor create."""
 
 
+class ShareAdmission:
+    def __init__(self):
+        self.conditional_shares = 0
+        self.conditional_blockers = set()
+
+
 @contextlib.contextmanager
-def shares(needed, deadline, queue_up=True, peak=None):
+def shares(needed, deadline, queue_up=True, peak=None, observation=None):
     """Holds `needed` of the host's shares until the block ends. Waiters line
     up on a queue lock, and the one at its head takes shares as they free, so
     a build needing two is not passed over by builds needing one. A command
@@ -510,6 +520,8 @@ def shares(needed, deadline, queue_up=True, peak=None):
     total = share_count()
     needed = max(1, min(needed, total))
     peak = needed * SHARE if peak is None else peak
+    if observation is None:
+        observation = ShareAdmission()
     paths = share_paths(lock, total + extra_share_count())
     extras = paths[total:]
     directory = slice_directory() if extras else None
@@ -583,16 +595,21 @@ def shares(needed, deadline, queue_up=True, peak=None):
                 if len(held) + len(taken) >= needed:
                     try:
                         reservation.prepare()
-                        fits = memory_allows(peak, slice_memory, outstanding=reserved)
                     except (OSError, ValueError):
-                        fits = False
-                    if fits and reservation.register():
+                        blockers = {"reservation"}
+                    else:
+                        blockers = memory_blockers(peak, slice_memory, outstanding=reserved)
+                        if not blockers and not reservation.register():
+                            blockers.add("reservation")
+                    if not blockers:
                         extra = needed - len(held)
+                        observation.conditional_shares = extra
                         held.extend(taken[:extra])
                         taken = taken[extra:]
                         say(f"admitted on {extra} extra build memory "
                             f"share{'s' if extra > 1 else ''}, as memory allows")
                     else:
+                        observation.conditional_blockers.update(blockers)
                         short[0] = True
                 for _, share in taken:
                     share.close()
@@ -1474,11 +1491,13 @@ class Build:
         queue_up = queue_up and not yielding()
         started = time.monotonic()
         acquired = False
+        observation = ShareAdmission()
         try:
             # None for a command within the shares of a build that started it.
             estimate = self.shares and not idle() and self.build_event != "combined_ms"
             peak = estimated_peak(self.cohort, self.shares) if estimate else None
-            admission = shares(self.shares, self.deadline, queue_up, peak) if self.shares else contextlib.nullcontext()
+            admission = (shares(self.shares, self.deadline, queue_up, peak, observation)
+                         if self.shares else contextlib.nullcontext())
             with admission as self.reservation:
                 acquired = True
                 waited = time.monotonic() - started
@@ -1520,6 +1539,10 @@ class Build:
         finally:
             if queue_up and not acquired:
                 self.mark("share_wait_ms", round((time.monotonic() - started) * 1000))
+            if self.shares:
+                self.mark("conditional_shares", observation.conditional_shares)
+                for blocker in sorted(observation.conditional_blockers):
+                    self.mark("conditional_blocker", blocker)
 
     def run(self, command, capture=False):
         environment = os.environ

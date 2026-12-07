@@ -1049,9 +1049,17 @@ pub fn apply_claude_permission_mode(recipe: &mut LaunchRecipe, mode: &str) -> bo
     ) {
         return false;
     }
+    clear_claude_permission_mode(recipe);
+    recipe
+        .arguments
+        .extend(["--permission-mode".into(), mode.into()]);
+    true
+}
+
+pub fn clear_claude_permission_mode(recipe: &mut LaunchRecipe) {
     recipe.environment.remove("CLAUDE_CODE_PERMISSION_MODE");
-    let mut arguments = Vec::with_capacity(recipe.arguments.len() + 2);
-    let mut original = recipe.arguments.iter();
+    let mut arguments = Vec::with_capacity(recipe.arguments.len());
+    let mut original = std::mem::take(&mut recipe.arguments).into_iter();
     while let Some(argument) = original.next() {
         match argument.as_str() {
             "--permission-mode" => {
@@ -1059,12 +1067,10 @@ pub fn apply_claude_permission_mode(recipe: &mut LaunchRecipe, mode: &str) -> bo
             }
             "--dangerously-skip-permissions" | "--allow-dangerously-skip-permissions" => {}
             value if value.starts_with("--permission-mode=") => {}
-            _ => arguments.push(argument.clone()),
+            _ => arguments.push(argument),
         }
     }
-    arguments.extend(["--permission-mode".into(), mode.into()]);
     recipe.arguments = arguments;
-    true
 }
 
 /// Apply a native chat's mode to a terminal launch, or check the recorded
@@ -1335,6 +1341,8 @@ pub enum Intent {
     /// Begin this launch. A conversation the launch names by id is resumed by
     /// the provider's own argv rather than by attaching to a daemon writer.
     Start,
+    /// Mount the selected saved transcript without launching its provider.
+    OpenHistory,
     /// Retry an exact, explicitly requested named launch. Resolve any existing
     /// owner first so a lost start reply cannot create a second provider.
     RetryStart,
@@ -6923,12 +6931,16 @@ pub fn antigravity_configured_bypass(recipe: &LaunchRecipe) -> bool {
 
 #[cfg(any(feature = "host", feature = "ui"))]
 pub fn claude_configured_default_mode(recipe: &LaunchRecipe) -> Option<String> {
-    if crate::device::is_remote() {
+    if crate::device::is_remote()
+        || launch_variable(recipe, "CLAUDE_CODE_PERMISSION_MODE").is_some()
+    {
         return None;
     }
-    let homes = crate::account::home::Homes::installation();
-    let system_home = crate::account::Account::system(Provider::Claude).resolved_home();
-    claude_configured_default_mode_in(recipe, homes.as_ref(), system_home.as_deref())
+    draft_permission::claude_configured_mode(recipe, || {
+        let homes = crate::account::home::Homes::installation();
+        let system_home = crate::account::Account::system(Provider::Claude).resolved_home();
+        claude_configured_default_mode_in(recipe, homes.as_ref(), system_home.as_deref())
+    })
 }
 
 /// The `permissions.defaultMode` a Claude CLI reads itself under `recipe`:

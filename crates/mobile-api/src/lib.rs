@@ -127,6 +127,25 @@ pub enum Call {
     /// Dismiss a notice everywhere, including on the desktop.
     #[serde(rename = "notification.acknowledge")]
     AcknowledgeNotification { id: String },
+    /// Wake this phone with Web Push when its attention changes, at the
+    /// `endpoint` its push distributor gave it, encrypting to `p256dh` and
+    /// `auth`. `phone` is the fingerprint of the SSH key the phone paired
+    /// with, and `signature` that key's SSH signature over this
+    /// connection's [`PushKey::challenge`] and these fields, base64url;
+    /// docs/mobile-api.md lays out what is signed. Registering again
+    /// replaces the earlier registration. Under [`Feature::PushWake`].
+    #[serde(rename = "notifications.register")]
+    RegisterPush {
+        phone: String,
+        endpoint: String,
+        p256dh: String,
+        auth: String,
+        signature: String,
+    },
+    /// Stop waking this phone, signed as [`Call::RegisterPush`] is. Under
+    /// [`Feature::PushWake`].
+    #[serde(rename = "notifications.unregister")]
+    UnregisterPush { phone: String, signature: String },
     /// Send a [`Event::Conversation`] with `reset` now, then one for each
     /// change. Only sessions with `watchable` set can be watched.
     #[serde(rename = "conversation.watch")]
@@ -283,6 +302,8 @@ impl Call {
         "notifications.watch",
         "notifications.unwatch",
         "notification.acknowledge",
+        "notifications.register",
+        "notifications.unregister",
         "conversation.watch",
         "conversation.unwatch",
         "terminal.watch",
@@ -381,6 +402,23 @@ pub struct Welcome {
     /// this field sends none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub features: Vec<Feature>,
+    /// How this computer signs its pushes, when it serves
+    /// [`Feature::PushWake`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push: Option<PushKey>,
+}
+
+/// The key a phone registers with its push distributor, so that only this
+/// computer can push to the endpoint it is given, and what the phone signs
+/// to prove which paired phone registers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushKey {
+    /// The computer's VAPID public key: an uncompressed P-256 point,
+    /// base64url without padding.
+    pub vapid: String,
+    /// 32 random bytes, base64url without padding, new for each
+    /// connection, that the phone signs to register or unregister.
+    pub challenge: String,
 }
 
 /// An optional capability, advertised in [`Welcome::features`].
@@ -423,6 +461,10 @@ pub enum Feature {
     /// [`Catalog`], and `conversation.send` running a message that names a
     /// command and spelling each skill as the provider invokes it.
     SlashCommands,
+    /// [`Welcome::push`] and the `notifications.register` and
+    /// `notifications.unregister` ops: the computer wakes the phone with a
+    /// content-free Web Push when its attention changes.
+    PushWake,
     /// A feature from a newer server.
     #[serde(other)]
     Unknown,

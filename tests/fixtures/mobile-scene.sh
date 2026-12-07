@@ -235,6 +235,11 @@ All four rounding tests pass now. Next I'll run the tax export comparison and
 report any invoice whose total moved.
 MD
     printf '0.25\n6\n' >"$config/fixture-stream-reply"
+    # The release lets the answer stream. The fixture needs an explicit
+    # first-turn settlement to report success after the last text delta.
+    if [ ! -e "$config/fixture-first-turn-seconds" ]; then
+        printf '0\n' >"$config/fixture-first-turn-seconds"
+    fi
     rm -f -- "$config/fixture-release.mobile-stream"
     chat billing-service "Invoice rounding" "Fix the invoice rounding drift on large invoices" working
     rm -f -- "$frames"

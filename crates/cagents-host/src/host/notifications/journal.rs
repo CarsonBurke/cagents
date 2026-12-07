@@ -389,6 +389,43 @@ impl Journal {
             .load(&mut self.0)
     }
 
+    /// Like [`Self::unread_events_since`], with each notice's ordinal.
+    pub(super) fn unread_notices_since(
+        &mut self,
+        after: i64,
+        through: i64,
+    ) -> Result<Vec<(i64, String)>, diesel::result::Error> {
+        notices::table
+            .filter(notices::acknowledged.eq(false))
+            .filter(notices::ordinal.gt(after))
+            .filter(notices::ordinal.le(through))
+            .order(notices::ordinal.desc())
+            .select((notices::ordinal, notices::event))
+            .limit(MAX_SESSIONS)
+            .load(&mut self.0)
+    }
+
+    /// Which of `ordinals` are notices still unread. A retired notice is
+    /// gone, so it is not among them.
+    pub(super) fn unread_among(
+        &mut self,
+        ordinals: &std::collections::BTreeSet<i64>,
+    ) -> Result<std::collections::BTreeSet<i64>, diesel::result::Error> {
+        let mut unread = std::collections::BTreeSet::new();
+        let ordinals: Vec<i64> = ordinals.iter().copied().collect();
+        // Within SQLite's bound-parameter limit.
+        for chunk in ordinals.chunks(500) {
+            unread.extend(
+                notices::table
+                    .filter(notices::acknowledged.eq(false))
+                    .filter(notices::ordinal.eq_any(chunk))
+                    .select(notices::ordinal)
+                    .load::<i64>(&mut self.0)?,
+            );
+        }
+        Ok(unread)
+    }
+
     pub fn remember_review_watch(&mut self, repository: &str, seconds: i64) -> Result<(), String> {
         diesel::sql_query(
             "INSERT INTO review_watches(repository,watched) VALUES (?1,?2)

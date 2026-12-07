@@ -1128,7 +1128,9 @@ fn group<'a>(
         }
     }
     widget::column::with_children(vec![
-        widget::container(header).padding([0.0, space::XS]).into(),
+        // The provider's glyph and name stand on its accounts' glyph and
+        // name columns inside the card beneath.
+        widget::container(header).padding([0.0, ROW_INSET]).into(),
         widget::container(widget::column::with_children(lines))
             .width(Length::Fill)
             .class(design::surface(
@@ -1174,7 +1176,7 @@ fn line<'a>(
             .spacing(COLUMN_SPACING)
             .height(height),
     )
-    .padding([0.0, space::M])
+    .padding([0.0, ROW_INSET])
     .into()
 }
 
@@ -1193,8 +1195,10 @@ fn column_titles<'a>(layout: &Layout, provider: Provider, pools: &[&str]) -> Ele
 const ROW_HEIGHT: f32 = 52.0;
 /// Where an account's name begins in its row: past the line's padding and
 /// the provider icon before the name.
-const NAME_INSET: f32 = space::M + design::ROW_ICON_SIZE as f32 + NAME_SPACING;
-const NAME_SPACING: f32 = design::GRID_UNIT * 2.5;
+const NAME_INSET: f32 = ROW_INSET + design::ROW_ICON_SIZE as f32 + NAME_SPACING;
+const NAME_SPACING: f32 = space::S;
+/// From the card's edge to an account's icon.
+const ROW_INSET: f32 = space::M;
 
 /// A plan as its badge shows it under its provider's heading, which already
 /// says whose plan it is: Antigravity's "Google AI Pro" is "Pro". The

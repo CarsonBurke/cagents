@@ -105,6 +105,7 @@ const ROW_TEXT_LINE: f32 = 21.0;
 /// spacing, because `row_interaction`'s pointer regions and the rail's
 /// row width are derived from it and neither of those can ask a theme.
 const ROW_GUTTER: f32 = space::XS;
+const _: () = assert!(ROW_ICON_WIDTH + ROW_GUTTER == design::list::TEXT_INDENT);
 /// The column a live indicator takes at a row's end while it has one. A
 /// spinner, a state's mark, and a one-figure unread or chat count all fit
 /// in it, so indicators line up down the list; a count of ten or more, or
@@ -3852,6 +3853,8 @@ pub struct SidebarState {
     hide_worktree_changes_icons: bool,
     agent_updates: BTreeMap<CardId, Option<(ProjectId, WorktreeId)>>,
     failed_updates: BTreeSet<CardId>,
+    /// Cards whose agent asked for scheduled work the user has not decided.
+    approval_requests: BTreeSet<CardId>,
     worktree_attention: BTreeMap<(ProjectId, WorktreeId), AttentionSummary>,
     raw_project_attention: BTreeMap<ProjectId, AttentionSummary>,
     attention_projection: Option<AttentionProjection>,
@@ -4527,6 +4530,7 @@ impl SidebarState {
         self.change_attention(card, |state| {
             state.agent_updates.remove(&card);
             state.failed_updates.remove(&card);
+            state.approval_requests.remove(&card);
             state.agent_activity.remove(&card);
         });
     }
@@ -4677,6 +4681,29 @@ impl SidebarState {
             self.failed_updates.contains(&card),
         )
         .limited(activity.is_some_and(|entry| entry.limited))
+        .requesting(self.approval_requests.contains(&card))
+    }
+
+    /// Replaces the cards whose agent waits on the user to review a request
+    /// outside its provider's prompts, such as scheduled work. Returns
+    /// whether any card's attention changed.
+    pub fn set_approval_requests(&mut self, cards: BTreeSet<CardId>) -> bool {
+        let changed: Vec<_> = self
+            .approval_requests
+            .symmetric_difference(&cards)
+            .copied()
+            .collect();
+        for card in &changed {
+            let card = *card;
+            self.change_attention(card, |state| {
+                if cards.contains(&card) {
+                    state.approval_requests.insert(card);
+                } else {
+                    state.approval_requests.remove(&card);
+                }
+            });
+        }
+        !changed.is_empty()
     }
 
     /// Whether a usage limit stops `card`'s agent. A pane reporting no
@@ -7089,7 +7116,12 @@ fn view_inner<'a>(
         content = content.push(
             widget::container(search(state, modal_open))
                 .class(theme::Container::Primary)
-                .padding(space::S),
+                // The field's edges are the rows' highlight edges below
+                // it, which keep the scrollbar's rail at their end.
+                .padding(design::with_vertical_rail(Padding::from([
+                    space::S,
+                    ROW_GUTTER,
+                ]))),
         );
     }
 
@@ -7509,6 +7541,12 @@ fn search<'a>(state: &'a SidebarState, modal_open: bool) -> Element<'a, SidebarA
     let width = Length::Fill;
     let mut input =
         crate::ui_controls::field::search("Search projects, branches, channels", &state.query)
+            // The rows' inset rather than the list grid's, so the field's
+            // placeholder starts on the rows' label column. COSMIC keeps 8px
+            // between a field's glyph and its text, where the rows keep 4px
+            // after a wider icon column, so the glyph's centre sits 2px
+            // before the row icons' centres; the text lines up exactly.
+            .padding([crate::ui_controls::field::INSET_Y, ROW_GUTTER])
             .width(width);
     if !modal_open {
         input = input
