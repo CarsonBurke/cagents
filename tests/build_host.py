@@ -630,8 +630,9 @@ class ExtraShares(BuildHostFixture):
         amount = (4 * self.GiB,) * 2
         readings = iter(({"a": amount, "b": (0, 0)}, {"a": (0, 0), "b": amount}))
         with unittest.mock.patch.dict(os.environ, {"CAGENTS_BUILD_PROC": str(self.proc)}):
-            self.assertTrue(build_host.memory_allows(4 * self.GiB, None))
-            self.assertFalse(build_host.memory_allows(4 * self.GiB, None, outstanding=lambda: next(readings)))
+            self.assertEqual(build_host.memory_blockers(4 * self.GiB, None), set())
+            self.assertEqual(build_host.memory_blockers(4 * self.GiB, None, outstanding=lambda: next(readings)),
+                             {"host_memory"})
 
     def test_legacy_share_range_and_new_extras_share_the_same_locks(self):
         for index in range(self.slots, self.slots + 2):
@@ -726,36 +727,53 @@ class ExtraShares(BuildHostFixture):
                "CAGENTS_BUILD_PROC": str(self.proc)}
         said = io.StringIO()
         with unittest.mock.patch.dict(os.environ, env), contextlib.redirect_stderr(said):
+            build = build_host.Build(1, None)
+            records = []
+            build.mark = lambda event, value: records.append((event, value))
             self.memory(available=(4 + 8) * self.GiB - 1)
             with self.assertRaises(build_host.Busy):
-                with build_host.shares(1, None, queue_up=False):
+                with build.admitted(queue_up=False):
                     self.fail("admitted without the memory for an extra share")
             self.assertFalse(self.is_locked(self.share(2)))
+            self.assertEqual(records, [("conditional_shares", 0), ("conditional_blocker", "host_memory")])
+            records.clear()
             self.memory(available=(4 + 8) * self.GiB)
-            with build_host.shares(1, None, queue_up=False):
+            with build.admitted(queue_up=False):
                 self.assertTrue(self.is_locked(self.share(2)))
             self.assertFalse(self.is_locked(self.share(2)))
+            self.assertIn(("conditional_shares", 1), records)
+            self.assertNotIn(("conditional_blocker", "host_memory"), records)
         self.assertIn("admitted on 1 extra build memory share", said.getvalue())
 
     def test_the_build_slices_room_under_its_cap_bounds_extra_shares(self):
         stat = self.root / "memory.current"
         budget = 32 * self.GiB
         with unittest.mock.patch.object(build_host, "budget", return_value=budget):
-            for current, allowed in ((budget - 8 * self.GiB, True), (budget - 8 * self.GiB + 1, False)):
+            for current, expected in ((budget - 8 * self.GiB, set()), (budget - 8 * self.GiB + 1, {"slice_memory"})):
                 with self.subTest(current=current):
                     self.write(stat, str(current))
                     with unittest.mock.patch.dict(os.environ, {"CAGENTS_BUILD_PROC": str(self.proc)}):
-                        self.assertEqual(build_host.memory_allows(8 * self.GiB, str(stat)), allowed)
+                        self.assertEqual(build_host.memory_blockers(8 * self.GiB, str(stat)), expected)
             with unittest.mock.patch.dict(os.environ, {"CAGENTS_BUILD_PROC": str(self.proc)}):
                 # A slice no build has started holds nothing; one where no
                 # user manager is, or an unreadable one, bars them.
                 (self.root / "manager/background.slice").mkdir(parents=True)
-                self.assertTrue(build_host.memory_allows(
-                    8 * self.GiB, str(self.root / "manager/background.slice/builds.slice/memory.current")))
-                self.assertFalse(build_host.memory_allows(
-                    8 * self.GiB, str(self.root / "elsewhere/background.slice/builds.slice/memory.current")))
+                self.assertEqual(build_host.memory_blockers(
+                    8 * self.GiB, str(self.root / "manager/background.slice/builds.slice/memory.current")), set())
+                self.assertEqual(build_host.memory_blockers(
+                    8 * self.GiB, str(self.root / "elsewhere/background.slice/builds.slice/memory.current")),
+                    {"memory_unavailable"})
                 self.write(stat, "file 1\n")
-                self.assertFalse(build_host.memory_allows(8 * self.GiB, str(stat)))
+                self.assertEqual(build_host.memory_blockers(8 * self.GiB, str(stat)), {"memory_unavailable"})
+
+    def test_admission_reports_overlapping_memory_limits(self):
+        stat = self.root / "memory.current"
+        self.write(stat, str(31 * self.GiB))
+        self.memory(available=12 * self.GiB, pressure=2)
+        with unittest.mock.patch.object(build_host, "budget", return_value=32 * self.GiB), \
+                unittest.mock.patch.dict(os.environ, {"CAGENTS_BUILD_PROC": str(self.proc)}):
+            self.assertEqual(build_host.memory_blockers(8 * self.GiB, str(stat)),
+                             {"host_memory", "slice_memory", "pressure"})
 
     def test_the_host_has_six_extra_shares_unless_its_share_count_is_configured(self):
         for env, extra in (({}, 6), ({"CAGENTS_BUILD_SLOTS": "1"}, 0),
