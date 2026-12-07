@@ -17,6 +17,7 @@ use cosmic::iced::advanced::{
     Layout, Widget, layout, renderer,
     widget::{Operation, Tree},
 };
+use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{Alignment, Color, Length, Point, Rectangle, Size, mouse};
 use cosmic::{Element, Renderer, Theme, widget};
 
@@ -406,10 +407,14 @@ pub(super) fn surface<'a, Message: 'a>(tip: RichTip<'a>) -> Element<'a, Message>
     let detailed = !rows.is_empty() || !notes.is_empty();
     // A tip with details names its control in the heading weight, so the
     // title stands apart from the figures under it.
+    // Like a plain tip's label, text breaks between glyphs where a long
+    // name has no word break, rather than running past the tip's edge.
     let title: Element<'a, Message> = if detailed {
-        design::heading(title).into()
+        design::heading(title)
+            .wrapping(Wrapping::WordOrGlyph)
+            .into()
     } else {
-        design::body(title).into()
+        design::body(title).wrapping(Wrapping::WordOrGlyph).into()
     };
     let head: Element<'a, Message> = match shortcut {
         Some(chord) => widget::row::with_children(vec![title, key_caps(&chord)])
@@ -425,7 +430,7 @@ pub(super) fn surface<'a, Message: 'a>(tip: RichTip<'a>) -> Element<'a, Message>
     sections.extend(
         notes
             .into_iter()
-            .map(|(text, tone)| ink(design::body(text), tone)),
+            .map(|(text, tone)| ink(design::body(text).wrapping(Wrapping::WordOrGlyph), tone)),
     );
     // A title alone sits as a plain tip does; details take a little more
     // room around them.
@@ -460,8 +465,6 @@ fn ink<'a, Message: 'a>(
 }
 
 fn table<'a, Message: 'a>(rows: Vec<TipRow<'a>>) -> Element<'a, Message> {
-    use cosmic::iced::widget::text::Wrapping;
-
     let body = |text| design::body(text).wrapping(Wrapping::WordOrGlyph);
     let mut cells = Vec::with_capacity(rows.len() * COLUMNS);
     for row in rows {
