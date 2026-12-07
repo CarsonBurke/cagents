@@ -1,8 +1,8 @@
 use super::*;
 
 pub(crate) use crate::dialog_ui::{
-    MAX_HEIGHT, confirmation_actions, scrolled_region, scrolling_surface,
-    scrolling_surface_with_actions, scrolling_with_actions, surface,
+    MAX_HEIGHT, confirmation_actions, scrolled_region, scrolling_surface_with_actions,
+    scrolling_with_actions, surface,
 };
 
 pub(crate) use crate::question::{
@@ -267,6 +267,7 @@ fn overlay_placed<'a>(
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::dialog_ui::scrolling_surface;
     /// Feed Enter to the real mounted native control after its focus operation.
     pub(in crate::app) fn enter_control(element: Element<'_, Message>, id: widget::Id) -> Message {
         let (mut messages, _) = key_control(element, id, key_press(keyboard::key::Named::Enter));
