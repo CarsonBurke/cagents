@@ -3548,19 +3548,22 @@ mod tests {
         )
         .unwrap();
         let old_head = snapshot.worktrees[0].0.head_oid.clone().unwrap();
-        let pr: crate::github::PullRequest = serde_json::from_value(serde_json::json!({
+        // GitHub's answer to the batched branch lookup.
+        let pr = serde_json::json!({
             "number":7,"title":"Previous feature","state":"MERGED",
-            "headRepository":{"name":repository_name},"headRepositoryOwner":{"login":"acme"},
+            "headRepository":{"name":repository_name,"owner":{"login":"acme"}},
             "headRefName":"feature","headRefOid":old_head,"baseRefName":"main",
             "updatedAt":"2026-01-01T00:00:00Z",
             "url":format!("https://github.com/acme/{repository_name}/pull/7")
-        }))
-        .unwrap();
+        });
         // Only the external GitHub response is a fixture. Historical lookup,
         // local Git reads and the application's result handlers are real.
         fs::write(
             directory.path().join("prs.json"),
-            serde_json::to_vec(&vec![pr]).unwrap(),
+            serde_json::to_vec(&serde_json::json!({
+                "data": {"repository": {"b0": {"nodes": [pr]}}}
+            }))
+            .unwrap(),
         )
         .unwrap();
         let executable = directory.path().join("gh");
@@ -3579,6 +3582,28 @@ mod tests {
             &CancellationToken::default(),
         );
         assert_eq!(archived.associations.len(), 1);
+        // A merged pull request stays its commit's: however much later, a
+        // refresh proves it again without asking GitHub.
+        fs::write(&executable, "#!/bin/sh\nexit 1\n").unwrap();
+        for ((repository, ..), (at, ..)) in
+            super::super::WORKTREE_PR_CACHE.lock().unwrap().iter_mut()
+        {
+            if *repository == key {
+                *at = at
+                    .checked_sub(super::super::WORKTREE_PR_CLOSED_TTL)
+                    .unwrap_or(*at);
+            }
+        }
+        let again = attached_worktree_pull_requests(
+            &GitHubService::system(&executable),
+            &key,
+            &snapshot.worktrees,
+            &[],
+            &snapshot.heads,
+            &CancellationToken::default(),
+        );
+        assert_eq!(again.associations.len(), 1);
+        assert!(again.unanswered.is_empty());
         let (mut app, project) = catalog_app(&snapshot);
         app.sidebar_model.projects[0].worktrees[0].head_repository = Some(key.clone());
         drop(app.update_git(Action::Remote {
@@ -4233,18 +4258,21 @@ mod tests {
         let executable = directory.path().join("gh");
         fs::write(
             &executable,
+            // GitHub's batched branch lookup, which leaves `feature`
+            // unanswered until its answer is written.
             r#"#!/bin/sh
+out=
 for arg do
-    if [ "$arg" = feature ]; then
-        result="$(dirname "$0")/feature.json"
-        if [ -f "$result" ]; then
-            exec cat "$result"
-        fi
-        printf 'fixture branch lookup failed\n' >&2
-        exit 1
-    fi
+    case $arg in
+        b[0-9]*=feature)
+            result="$(dirname "$0")/feature.json"
+            [ -f "$result" ] || continue
+            out="$out\"${arg%%=*}\":{\"nodes\":$(cat "$result")},"
+            ;;
+        b[0-9]*=*) out="$out\"${arg%%=*}\":{\"nodes\":[]}," ;;
+    esac
 done
-printf '[]\n'
+printf '{"data":{"repository":{%s}}}\n' "${out%,}"
 "#,
         )
         .unwrap();

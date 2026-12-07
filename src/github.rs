@@ -25,6 +25,7 @@ use crate::repository::{
 mod authored;
 #[cfg(feature = "ui")]
 pub mod avatar;
+mod branch_heads;
 pub mod checkout;
 #[cfg(feature = "host")]
 mod command_context;
@@ -38,6 +39,7 @@ pub mod review_requests;
 mod sidebar;
 mod work;
 pub use authored::AuthoredPullRequests;
+pub use branch_heads::{BRANCH_HEAD_BATCH, BranchHead, BranchPullRequest};
 pub use conditional::{Revalidation, checks_settling};
 pub use review_batches::VIEWED_BATCH_SIZE;
 pub use review_refresh::ReviewRefresh;
@@ -1396,8 +1398,6 @@ pub enum GitHubError {
         checks: Vec<PullRequestCheck>,
         process: ProcessOutput,
     },
-    #[error("Several pull requests match this checkout's branch and commit")]
-    AmbiguousBranchHead,
     #[error("{0}")]
     Inspection(String),
 }
@@ -2025,37 +2025,6 @@ impl<E: ProcessExecutor> GitHubService<E> {
     ) -> Result<Option<PullRequest>, GitHubError> {
         let candidates = self.branch_candidates(repository, branch, cancellation)?;
         Ok(select_branch_pull_request(&candidates, head_repository, branch, head_oid)?.cloned())
-    }
-
-    /// Resolve an attached checkout's PR. Exact commits win; a unique PR from
-    /// the proven source repository also matches after a local tip has moved.
-    pub fn resolve_branch_head(
-        &self,
-        repository: &GitHubRepoKey,
-        head_repository: &GitHubRepoKey,
-        branch: &str,
-        head_oid: &str,
-        cancellation: &CancellationToken,
-    ) -> Result<Option<PullRequest>, GitHubError> {
-        let candidates = self.branch_candidates(repository, branch, cancellation)?;
-        if candidates.len() >= 100 {
-            return Err(GitHubError::Inspection(
-                "This branch has too many pull requests to resolve safely".into(),
-            ));
-        }
-        let matching = candidates
-            .into_iter()
-            .filter(|pr| pr.head_ref_name == branch && pr.belongs_to_head(head_repository))
-            .collect::<Vec<_>>();
-        let mut exact = matching.iter().filter(|pr| pr.head_ref_oid == head_oid);
-        let first = exact.next();
-        if exact.next().is_some() {
-            return Err(GitHubError::AmbiguousBranchHead);
-        }
-        if let Some(first) = first {
-            return Ok(Some(first.clone()));
-        }
-        Ok((matching.len() == 1).then(|| matching[0].clone()))
     }
 
     fn branch_candidates(
@@ -4707,65 +4676,6 @@ mod tests {
         );
         assert!(
             select_branch_pull_request(&candidates, &repository(), "unrelated", Some("def"))
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn exact_head_lookup_finds_older_merged_pr_on_reused_branch() {
-        let fake = Arc::new(FakeExecutor::with_outputs(vec![success(
-            br#"[{"number":9,"title":"New","state":"OPEN","headRefName":"feature","headRefOid":"new","headRepository":{"name":"repo"},"headRepositoryOwner":{"login":"owner"},"baseRefName":"main","updatedAt":"2026-09-01","url":"https://github.com/owner/repo/pull/9"},{"number":7,"title":"Old","state":"MERGED","headRefName":"feature","headRefOid":"old","headRepository":{"name":"repo"},"headRepositoryOwner":{"login":"owner"},"baseRefName":"main","updatedAt":"2026-01-01","url":"https://github.com/owner/repo/pull/7"}]"#,
-        )]));
-        let service = GitHubService::new("gh", fake);
-        let pr = service
-            .resolve_branch_head(
-                &repository(),
-                &repository(),
-                "feature",
-                "old",
-                &CancellationToken::new(),
-            )
-            .unwrap()
-            .unwrap();
-        assert_eq!(pr.number, 7);
-        assert_eq!(pr.state.0, "MERGED");
-    }
-
-    #[test]
-    fn unique_same_repository_branch_survives_a_moved_local_tip() {
-        let same_repo = br#"[{"number":7,"title":"Old","state":"MERGED","headRefName":"feature","headRefOid":"old","headRepository":{"name":"repo"},"headRepositoryOwner":{"login":"owner"},"baseRefName":"main","updatedAt":"2026-01-01","url":"https://github.com/owner/repo/pull/7"}]"#;
-        let fork = br#"[{"number":8,"title":"Fork","state":"MERGED","headRefName":"feature","headRefOid":"old","headRepository":{"name":"fork"},"headRepositoryOwner":{"login":"someone"},"baseRefName":"main","updatedAt":"2026-01-01","url":"https://github.com/owner/repo/pull/8"}]"#;
-        let service = GitHubService::new(
-            "gh",
-            Arc::new(FakeExecutor::with_outputs(vec![
-                success(same_repo),
-                success(fork),
-            ])),
-        );
-        assert_eq!(
-            service
-                .resolve_branch_head(
-                    &repository(),
-                    &repository(),
-                    "feature",
-                    "local-tip",
-                    &CancellationToken::new()
-                )
-                .unwrap()
-                .unwrap()
-                .number,
-            7
-        );
-        assert!(
-            service
-                .resolve_branch_head(
-                    &repository(),
-                    &repository(),
-                    "feature",
-                    "local-tip",
-                    &CancellationToken::new()
-                )
                 .unwrap()
                 .is_none()
         );
