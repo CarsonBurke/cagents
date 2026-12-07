@@ -12223,18 +12223,14 @@ fn editable_document_view<'a>(
                 .hover_diagnostic
                 .as_ref()
                 .map(|diagnostic| {
-                    // Last in the card, at its trailing edge, where a
-                    // reader finishes the message.
-                    widget::container(
-                        icon_button(Icon::Copy, "Copy full diagnostic")
-                            .compact()
-                            .on_press(RepositoryAction::CopyDiagnostic {
-                                card,
-                                diagnostic: diagnostic.clone(),
-                            }),
-                    )
-                    .align_right(Length::Fill)
-                    .into()
+                    // Under the message, as in the inspector's diagnostics.
+                    icon_button(Icon::Copy, "Copy full diagnostic")
+                        .compact()
+                        .on_press(RepositoryAction::CopyDiagnostic {
+                            card,
+                            diagnostic: diagnostic.clone(),
+                        })
+                        .into()
                 });
             let rows: Vec<Element<'_, RepositoryAction>> =
                 if let Some(diagnostic) = &runtime.language.hover_diagnostic {

@@ -366,21 +366,20 @@ impl State {
         self.target.is_some() && self.context.is_some()
     }
 
-    /// Gives a thread control the cached review's read-only reason while it
-    /// waits for GitHub, so a disabled control says why. Without authority
-    /// every discussion write is disabled, so the tooltip is the one that
-    /// shows on a disabled control.
+    /// Gives a discussion write control the reason no write can start now,
+    /// such as the cached review's read-only state or a write in flight, so
+    /// a disabled control says why. Every control this wraps is disabled
+    /// while there is one, so the tooltip is the one that shows on a
+    /// disabled control.
     fn read_only_reason<'a>(&self, control: impl Into<Element<'a, Action>>) -> Element<'a, Action> {
-        if self.has_discussion_authority() {
-            control.into()
-        } else {
-            crate::interaction::disabled_tooltip(control, READ_ONLY_UNTIL_REFRESH)
+        match self.discussion_write_blocker() {
+            Some(reason) => crate::interaction::disabled_tooltip(control, reason),
+            None => control.into(),
         }
     }
 
     /// Why no discussion write can start now, in the order the reader can
-    /// act on them; `None` while one can. The reasons follow
-    /// [`Self::can_mutate_discussion`].
+    /// act on them; `None` while one can.
     fn discussion_write_blocker(&self) -> Option<&'static str> {
         if !self.has_discussion_authority() {
             Some(READ_ONLY_UNTIL_REFRESH)
@@ -396,10 +395,7 @@ impl State {
     }
 
     fn can_mutate_discussion(&self) -> bool {
-        self.load == LoadState::Ready
-            && self.has_discussion_authority()
-            && !self.discussion.busy
-            && self.discussion.unknown.is_none()
+        self.discussion_write_blocker().is_none()
     }
 
     fn can_discard_draft(&self) -> bool {
@@ -1868,32 +1864,38 @@ impl State {
                     && comment.is_pending()
                     && let Some(id) = &comment.id
                 {
+                    // Waiting doesn't help where GitHub refuses, so that
+                    // reason comes first.
                     let blocker = self.discussion_write_blocker();
-                    actions.push(
-                        crate::ui_controls::icon_button(Icon::Edit, "Edit draft comment")
+                    let control = |icon: Icon,
+                                   name: &'static str,
+                                   allowed: bool,
+                                   refusal: &'static str,
+                                   action: Action|
+                     -> Element<'a, Action> {
+                        let control = crate::ui_controls::icon_button(icon, name)
                             .compact()
-                            .disabled_reason(
-                                blocker.unwrap_or("GitHub doesn't allow you to edit this comment"),
-                            )
-                            .on_press_maybe(
-                                (enabled && comment.viewer_can_update)
-                                    .then_some(Action::Edit(id.clone())),
-                            )
-                            .into(),
-                    );
-                    actions.push(
-                        crate::ui_controls::icon_button(Icon::Delete, "Delete draft comment")
-                            .compact()
-                            .disabled_reason(
-                                blocker
-                                    .unwrap_or("GitHub doesn't allow you to delete this comment"),
-                            )
-                            .on_press_maybe(
-                                (enabled && comment.viewer_can_delete)
-                                    .then_some(Action::Delete(id.clone())),
-                            )
-                            .into(),
-                    );
+                            .on_press_maybe((enabled && allowed).then_some(action));
+                        match (!allowed).then_some(refusal).or(blocker) {
+                            Some(reason) => control.disabled_reason(reason),
+                            None => control,
+                        }
+                        .into()
+                    };
+                    actions.push(control(
+                        Icon::Edit,
+                        "Edit draft comment",
+                        comment.viewer_can_update,
+                        "GitHub doesn't allow you to edit this comment",
+                        Action::Edit(id.clone()),
+                    ));
+                    actions.push(control(
+                        Icon::Delete,
+                        "Delete draft comment",
+                        comment.viewer_can_delete,
+                        "GitHub doesn't allow you to delete this comment",
+                        Action::Delete(id.clone()),
+                    ));
                 }
                 rows.push(crate::ui_controls::comment_card(
                     comment
@@ -1902,8 +1904,10 @@ impl State {
                         .map_or("Deleted account", |author| author.login.as_str()),
                     &comment.created_at,
                     body,
+                    // Apart enough that Delete, which reaches GitHub at
+                    // once, isn't pressed for Edit.
                     widget::row::with_children(actions)
-                        .spacing(space::XS)
+                        .spacing(space::S)
                         .align_y(Alignment::Center)
                         .into(),
                 ));
@@ -3227,14 +3231,17 @@ pub(crate) mod tests {
             None,
             "it can be deleted"
         );
+        // Waiting wouldn't let the reader edit it, so GitHub's refusal
+        // stays the reason while a write is in flight.
         state.discussion.busy = true;
-        for name in ["Edit draft comment", "Delete draft comment"] {
-            assert_eq!(
-                described(&state, name).as_deref(),
-                Some("Wait for the GitHub write to finish"),
-                "{name}"
-            );
-        }
+        assert_eq!(
+            described(&state, "Edit draft comment").as_deref(),
+            Some("GitHub doesn't allow you to edit this comment")
+        );
+        assert_eq!(
+            described(&state, "Delete draft comment").as_deref(),
+            Some("Wait for the GitHub write to finish")
+        );
     }
 
     #[test]

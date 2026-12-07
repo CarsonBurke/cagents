@@ -139,10 +139,10 @@ impl<'a, Message> IconButton<'a, Message> {
 
     /// Makes the control a toggle that is on while `pressed`: drawn as the
     /// selected control is, and announced as pressed, so a toggle with a
-    /// fixed name reads differently in its two states.
+    /// fixed name reads differently in its two states. A toggle that is on
+    /// still shows it, muted, while it can't be pressed.
     pub fn pressed(mut self, pressed: bool) -> Self {
         self.pressed = Some(pressed);
-        self.selected = pressed;
         self
     }
 
@@ -224,7 +224,10 @@ impl<'a, Message: Clone + 'a> From<IconButton<'a, Message>> for Element<'a, Mess
             id,
         } = control;
         let enabled = on_press.is_some();
-        let selected = selected && enabled;
+        // A disabled toggle that is on keeps its state in sight, as it is
+        // still announced; a disabled choice of a group isn't one.
+        let on = pressed == Some(true);
+        let selected = (selected && enabled) || on;
         let glyph: Element<'a, Message> = match glyph {
             Glyph::Icon(icon) => widget::icon(icon).size(scale.glyph()).into(),
             // The spinner draws its own colour, so it takes the disabled
@@ -234,11 +237,12 @@ impl<'a, Message: Clone + 'a> From<IconButton<'a, Message>> for Element<'a, Mess
                 if enabled { tone } else { disabled_icon_color },
             ),
         };
+        let name = name.unwrap_or_else(|| Cow::Owned(label.title().to_owned()));
         let content = widget::container(glyph)
             .class(design::transparent())
             .center(Length::Fill);
         let mut button = widget::button::custom(content)
-            .name(name.unwrap_or_else(|| Cow::Owned(label.title().to_owned())))
+            .name(name.clone())
             .selected(selected)
             .focus_stop(focus_stop)
             .class(control_style(selected, tone))
@@ -249,7 +253,7 @@ impl<'a, Message: Clone + 'a> From<IconButton<'a, Message>> for Element<'a, Mess
         let disabled_reason = disabled_reason.filter(|_| !enabled);
         if let Some(description) = disabled_reason
             .as_deref()
-            .filter(|reason| *reason != label.title())
+            .filter(|reason| *reason != name)
             .map(str::to_owned)
             .or_else(|| label.description())
         {
@@ -349,9 +353,11 @@ fn styled_control(selected: bool, tone: Option<Tone>, outlined: bool) -> cosmic:
     };
     cosmic::theme::Button::Custom {
         active: Box::new(appearance),
+        // Selected while disabled is only a toggle that is on: its state
+        // stays in sight at a hover's strength, below an enabled selection.
         disabled: Box::new(move |theme| widget::button::Style {
             icon_color: Some(disabled_icon_color(theme)),
-            background: None,
+            background: selected.then(|| iced::Background::Color(hover_fill(theme))),
             ..appearance(false, theme)
         }),
         hovered: Box::new(move |focused, theme| {
@@ -737,6 +743,13 @@ mod tests {
             assert_eq!(node.label(), Some("Show projects needing attention"));
             assert_eq!(node.toggled(), Some(toggled), "pressed: {pressed}");
         }
+        let disabled = published(
+            icon_button(crate::ui_controls::Icon::Attention, "Show all projects")
+                .name("Show projects needing attention")
+                .pressed(true)
+                .into(),
+        );
+        assert_eq!(disabled.toggled(), Some(Toggled::True), "disabled and on");
         let command = published(
             icon_button(crate::ui_controls::Icon::Refresh, "Check now")
                 .on_press(())
