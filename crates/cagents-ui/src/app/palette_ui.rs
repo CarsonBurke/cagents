@@ -1587,8 +1587,12 @@ impl Cagents {
                 .class(palette_row_style(selected == Some(index)))
                 // A row's highlight spans the search field's width and its
                 // label starts on the field's text column, past the column
-                // the field's glyph takes; see `design::list`.
-                .padding([0.0, design::list::label_offset()])
+                // the field's glyph takes, while its shortcut ends the row's
+                // inset from the trailing edge; see `design::list`.
+                .padding(
+                    iced::Padding::from([0.0, design::list::INSET])
+                        .left(design::list::label_offset()),
+                )
                 .width(Length::Fill)
                 .height(ROW_HEIGHT)
                 .on_press_maybe(hold.is_none().then(|| {
