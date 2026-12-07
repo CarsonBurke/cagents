@@ -12701,7 +12701,8 @@ impl Cagents {
         // that is the pane the person was in, not one the pointer crossed.
         let home_focus = (self.durable.active_channel.is_none() && self.active_workspace.is_none())
             .then(|| self.remembered_focus())
-            .filter(|focus| *focus != self.durable.focused);
+            .flatten()
+            .filter(|focus| Some(*focus) != self.durable.focused);
         if defaults.is_empty()
             && draft_starts.is_empty()
             && admission_sources.is_empty()
@@ -12711,7 +12712,7 @@ impl Cagents {
         }
         let mut saved = (*self.durable).clone();
         if let Some(focus) = home_focus {
-            saved.focused = focus;
+            saved.focused = Some(focus);
         }
         for card in &mut saved.cards {
             if let Some(pending) = draft_starts.get(&card.id) {

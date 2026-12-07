@@ -1249,6 +1249,11 @@ pub struct Events<ViewportMessage, ReadsOnScroll> {
     /// wheel publishes [`WorkspaceViewportEvent::PointerScrolled`] only for
     /// those panes rather than on every turn over any pane.
     pub reads_on_scroll: ReadsOnScroll,
+    /// The pane whose [`WorkspaceViewportEvent::PointerRested`] the owner
+    /// wants: one holding focus only because the pointer entered it, and not
+    /// yet rested on. No other pane reports a rest, which would change
+    /// nothing.
+    pub rests_on: Option<CardId>,
 }
 
 /// Renders the workspace strip.
@@ -1289,6 +1294,7 @@ where
     let Events {
         viewport: on_viewport,
         reads_on_scroll,
+        rests_on,
     } = events;
     let projection = workspace.projection(viewport_width);
     let strip =
@@ -1332,11 +1338,11 @@ where
                             .on_pointer_enter((focus_follows_mouse && !focused).then(|| {
                                 on_viewport(WorkspaceViewportEvent::PointerEntered(card.id))
                             }))
-                            // A rest matters only on the pane holding focus,
-                            // which the pointer's entry just gave it.
-                            .on_pointer_rest((focus_follows_mouse && focused).then(|| {
-                                on_viewport(WorkspaceViewportEvent::PointerRested(card.id))
-                            }))
+                            .on_pointer_rest(
+                                (focus_follows_mouse && rests_on == Some(card.id)).then(|| {
+                                    on_viewport(WorkspaceViewportEvent::PointerRested(card.id))
+                                }),
+                            )
                             .on_pointer_scroll(reads_on_scroll(card.id).then(|| {
                                 on_viewport(WorkspaceViewportEvent::PointerScrolled(card.id))
                             }))
@@ -1504,17 +1510,22 @@ enum RestStep {
 }
 
 /// What a frame drawn at `now` makes of a pointer that crossed into the pane
-/// at `resting_since`. A pointer no longer over the pane rested nowhere: the
-/// motion that took it away cleared `resting_since` already, and this
-/// catches a pane that moved away from under it instead.
+/// at `resting_since`. A pointer no longer over the pane (or on its resize
+/// handle) rested nowhere: the motion that took it away cleared
+/// `resting_since` already, and this catches a pane that moved away from
+/// under it instead. A frame long after the deadline, as a pane scrolled out
+/// of the mounted band gets on its return, says nothing about what the
+/// pointer did meanwhile, and reports nothing.
 fn rest_step(resting_since: Option<Instant>, now: Instant, over: bool) -> RestStep {
     match resting_since {
         Some(since) if over => {
             let due = since + HOVER_REST;
-            if now >= due {
+            if now < due {
+                RestStep::WakeAt(due)
+            } else if now <= due + HOVER_ACTIVATION_LATENESS {
                 RestStep::Rested
             } else {
-                RestStep::WakeAt(due)
+                RestStep::None
             }
         }
         _ => RestStep::None,
@@ -1671,8 +1682,10 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for CardSurface<'_, Messag
                         shell.publish(message.clone());
                     }
                 }
-                let over = clipped_viewport(layout.bounds(), viewport)
-                    .is_some_and(|clip| cursor.is_over(clip));
+                let over = pointer.resting_since.is_some()
+                    && !crate::input_trace::on_resize_handle()
+                    && clipped_viewport(layout.bounds(), viewport)
+                        .is_some_and(|clip| cursor.is_over(clip));
                 match rest_step(pointer.resting_since, *now, over) {
                     RestStep::None => pointer.resting_since = None,
                     RestStep::WakeAt(due) => shell.request_redraw_at(due),

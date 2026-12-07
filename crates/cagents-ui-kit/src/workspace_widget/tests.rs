@@ -692,6 +692,14 @@ fn a_pane_reports_a_rest_only_once_the_pointer_has_stayed_over_it() {
     probe.frame(HOVER_REST * 2);
     assert!(probe.messages.is_empty());
 
+    // A first frame long after the deadline, as a pane scrolled out of the
+    // mounted band gets on its return, says nothing about the pointer.
+    let mut probe = EntryProbe::resting();
+    crossed_in(&mut probe);
+    probe.frame(HOVER_REST + HOVER_ACTIVATION_LATENESS + Duration::from_millis(100));
+    probe.frame(HOVER_REST * 4);
+    assert!(probe.messages.is_empty());
+
     // A press chooses the pane outright, and no rest follows it.
     let mut probe = EntryProbe::resting();
     crossed_in(&mut probe);
@@ -2163,6 +2171,7 @@ fn wheel_scrolls_card_content_without_moving_the_workspace() {
         Events {
             viewport: Observation::Workspace,
             reads_on_scroll: |_| true,
+            rests_on: None,
         },
     );
     let mut tree = Tree::new(&element);
@@ -2315,6 +2324,7 @@ fn keys_typed_while_the_camera_travels_reach_the_pane_it_is_travelling_to() {
         Events {
             viewport: |_| None,
             reads_on_scroll: |_| false,
+            rests_on: None,
         },
     );
     let mut tree = Tree::new(&element);
@@ -2511,6 +2521,7 @@ fn a_reported_viewport_width_is_not_reported_twice_in_one_frame() {
                 Events {
                     viewport: |event| event,
                     reads_on_scroll: |_| false,
+                    rests_on: None,
                 },
             ),
             Size::new(900.0, height),
@@ -2789,6 +2800,7 @@ fn opening_card_contents_are_built_before_their_space_is_ready() {
             Events {
                 viewport: |_| (),
                 reads_on_scroll: |_| false,
+                rests_on: None,
             },
         );
         drop(element);
@@ -2849,6 +2861,7 @@ fn composed_workspace_view_exposes_only_visible_card_bodies_to_a_screen_reader()
         Events {
             viewport: |_| (),
             reads_on_scroll: |_| false,
+            rests_on: None,
         },
     );
     let mut tree = Tree::new(&composed);
@@ -3979,6 +3992,7 @@ fn restored_camera_initializes_native_scroll_once_before_the_first_frame() {
         Events {
             viewport: |_| (),
             reads_on_scroll: |_| false,
+            rests_on: None,
         },
     );
     let mut tree = Tree::new(&element);

@@ -2613,9 +2613,15 @@ mod tests {
     fn home_and_rested_panes_are_remembered_and_crossed_panes_are_not() {
         let mut app = super::super::tests::context_inspector_test_app(false);
         app.settings.focus_follows_mouse = true;
-        let [chosen, read, crossed] = std::array::from_fn(|_| terminal("/scratch"));
+        let [chosen, read, crossed, parked] = std::array::from_fn(|_| terminal("/scratch"));
         app.durable = Arc::new(WorkspaceState {
-            cards: vec![chosen.clone(), read.clone(), crossed.clone()].into(),
+            cards: vec![
+                chosen.clone(),
+                read.clone(),
+                crossed.clone(),
+                parked.clone(),
+            ]
+            .into(),
             focused: Some(chosen.id),
             ..WorkspaceState::default()
         });
@@ -2653,8 +2659,10 @@ mod tests {
         // stopping on it does.
         viewport(&mut app, WorkspaceViewportEvent::PointerEntered(read.id));
         assert_eq!(app.remembered_focus(), Some(chosen.id));
+        assert_eq!(app.rest_wanted(), Some(read.id));
         viewport(&mut app, WorkspaceViewportEvent::PointerRested(read.id));
         assert_eq!(app.remembered_focus(), Some(read.id));
+        assert_eq!(app.rest_wanted(), None, "a pane is rested on once");
         // Nor does a rest reported for a pane the pointer has since left.
         viewport(&mut app, WorkspaceViewportEvent::PointerEntered(crossed.id));
         viewport(&mut app, WorkspaceViewportEvent::PointerRested(read.id));
@@ -2664,6 +2672,15 @@ mod tests {
         // A rest remembers the pane without choosing it: news there stays
         // unread, and new panes still open beside the pane last clicked.
         assert_eq!(app.placement_anchor(), Some(chosen.id));
+
+        // Parking the pointer on a pane while typing elsewhere, such as in
+        // sidebar search, is not stopping there to read it.
+        viewport(&mut app, WorkspaceViewportEvent::PointerEntered(parked.id));
+        drop(app.update(Message::HoverKeyboardHeldOutside(parked.id)));
+        assert_eq!(app.rest_wanted(), None);
+        viewport(&mut app, WorkspaceViewportEvent::PointerRested(parked.id));
+        assert_eq!(app.workspace.focused(), Some(parked.id));
+        assert_eq!(app.remembered_focus(), Some(read.id));
     }
 
     #[test]
@@ -3219,6 +3236,7 @@ mod tests {
                 workspace_widget::Events {
                     viewport: |_| (),
                     reads_on_scroll: |_| false,
+                    rests_on: None,
                 },
             )
         };

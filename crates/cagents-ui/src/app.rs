@@ -10703,11 +10703,14 @@ impl Cagents {
                 });
             }
             WorkspaceViewportEvent::PointerFocused { .. } => self.hover_focus = None,
+            // Parking the pointer on a pane while typing elsewhere, such
+            // as in sidebar search, is not stopping there to read it.
             WorkspaceViewportEvent::PointerRested(card) => {
                 let focused = self.workspace.focused();
                 if let Some(hover) = &mut self.hover_focus
                     && hover.card == card
                     && focused == Some(card)
+                    && !hover.keyboard_outside
                 {
                     hover.rested = true;
                 }
@@ -10720,6 +10723,19 @@ impl Cagents {
     /// it. Such a pane is neither where a new pane opens nor read.
     fn hover_focused(&self, card: CardId) -> bool {
         self.hover_focus.is_some_and(|hover| hover.card == card)
+    }
+
+    /// The pane whose rest would change what is remembered: the one holding
+    /// focus only because the pointer entered it, while the keyboard is in
+    /// it and it has not been rested on yet.
+    fn rest_wanted(&self) -> Option<CardId> {
+        self.hover_focus
+            .filter(|hover| {
+                !hover.rested
+                    && !hover.keyboard_outside
+                    && self.workspace.focused() == Some(hover.card)
+            })
+            .map(|hover| hover.card)
     }
 
     /// The pane a new pane opens after when nothing more specific opened it:
@@ -18631,6 +18647,7 @@ impl Application for Cagents {
                         move |event| Message::Viewport { generation, event }
                     },
                     reads_on_scroll: |id| self.reads_on_scroll(id),
+                    rests_on: self.rest_wanted(),
                 },
             )
         };
@@ -19763,6 +19780,7 @@ impl Cagents {
             Message::HoverKeyboardHeldOutside(card) => {
                 if let Some(hover) = self.hover_focus.as_mut().filter(|hover| hover.card == card) {
                     hover.keyboard_outside = true;
+                    hover.rested = false;
                 }
                 Task::none()
             }
@@ -20423,6 +20441,7 @@ impl Cagents {
                     WorkspaceViewportEvent::PointerFocused { .. }
                         | WorkspaceViewportEvent::PointerEntered(_)
                         | WorkspaceViewportEvent::PointerScrolled(_)
+                        | WorkspaceViewportEvent::PointerRested(_)
                 ) && self.workspace_inputs_blocked()
                 {
                     return Task::none();
@@ -20430,9 +20449,11 @@ impl Cagents {
                 if let WorkspaceViewportEvent::PointerScrolled(card) = event {
                     return self.read_scrolled_pane(card);
                 }
-                // A rest changes only which pane is remembered.
+                // A rest changes only which pane is remembered, which
+                // nothing draws, though it ends this pane's wish for one.
                 if let WorkspaceViewportEvent::PointerRested(_) = event {
                     self.note_viewport_focus(event, self.workspace.focused());
+                    projection = Projection::Unchanged;
                     return Task::none();
                 }
                 if matches!(event, WorkspaceViewportEvent::PointerEntered(_))
