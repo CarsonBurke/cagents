@@ -3906,15 +3906,16 @@ impl Cagents {
             )
         });
         widget::column::with_children(vec![
+            // On the items' icon column.
             widget::container(design::heading("New tab"))
-                .padding([6.0, space::S])
+                .padding([space::XS + space::XXS, space::S])
                 .into(),
             crate::design::horizontal_rule(),
             widget::column::with_children(items)
                 .spacing(space::XXS)
                 .into(),
         ])
-        .spacing(6)
+        .spacing(space::XS + space::XXS)
         .width(design::COMMAND_POPOVER_WIDTH)
         .into()
     }

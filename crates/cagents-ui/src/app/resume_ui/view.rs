@@ -18,10 +18,15 @@ use cosmic::widget::markdown;
 
 /// One row each: the conversation's title, then where it ran, with when
 /// and its state at the trailing edge. The switcher's rows are as tall.
+/// The rows keep the list grid's gutter, with the scrollbar's rail inside
+/// it, as the search field above them does, so the field's edges, glyph and
+/// placeholder line up with the rows' highlights, icons and titles; see
+/// `design::list`.
 pub(super) const ROWS: UniformRows = UniformRows {
     height: 52.0,
     gap: space::XXS,
-    padding: space::XS,
+    padding: design::list::GUTTER,
+    rail_in_padding: true,
 };
 /// The list beside a preview: a share of the panel, so titles get the room a
 /// wide panel has, between these widths. Without a preview it takes the
@@ -231,6 +236,8 @@ impl Cagents {
             ])
             .align_y(Alignment::Center)
             .spacing(space::S)
+            // The title starts on the rows' icon column.
+            .padding([0.0, design::list::INSET])
             .into(),
             search.into(),
         ])
@@ -239,13 +246,24 @@ impl Cagents {
             header = header.push(resume_reaches(scope, &state.counts));
         }
         for unlisted in self.resume_unlisted() {
+            // Text, so on the title's column; the field and the reach
+            // control keep the edge they share with the rows' highlights.
             header = header.push(
-                design::caption(unlisted).class(cosmic::theme::Text::Custom(design::warning_text)),
+                widget::container(
+                    design::caption(unlisted)
+                        .class(cosmic::theme::Text::Custom(design::warning_text)),
+                )
+                .padding([0.0, design::list::INSET]),
             );
         }
         widget::column::with_children(vec![
             widget::container(header)
-                .padding([space::M, space::M, space::S, space::M])
+                .padding([
+                    space::M,
+                    design::list::GUTTER,
+                    space::S,
+                    design::list::GUTTER,
+                ])
                 .width(Length::Fill)
                 .into(),
             workspace_switcher::rule(Length::Fill, Length::Fixed(design::BORDER_WIDTH)),
@@ -292,7 +310,13 @@ impl Cagents {
             list.into(),
             workspace_switcher::rule(Length::Fill, Length::Fixed(design::BORDER_WIDTH)),
             widget::container(details)
-                .padding([space::XXS, space::M, space::S, space::M])
+                // From the rows' icon column, as the title above is.
+                .padding([
+                    space::XXS,
+                    design::list::icon_x(),
+                    space::S,
+                    design::list::icon_x(),
+                ])
                 .width(Length::Fill)
                 .height(Length::Fixed(DETAILS_HEIGHT - design::BORDER_WIDTH))
                 .into(),
@@ -347,11 +371,10 @@ impl Cagents {
         selected: bool,
         now: i64,
     ) -> Element<'a, Message> {
-        let mark = widget::container(crate::ui_controls::passive_icon(
+        let mark = crate::ui_controls::icon_slot(crate::ui_controls::passive_icon(
             crate::ui_controls::provider_icon(row.provider),
             design::ROW_ICON_SIZE,
-        ))
-        .center_x(Length::Fixed(design::ROW_ICON_SIZE as f32 + space::XS));
+        ));
         let caption = |text: String| FadeText::caption(text).width(Length::Fill);
         // An agent need not say when a conversation was last active.
         let when: Option<Element<'a, Message>> = (row.updated_at_unix_ms > 0).then(|| {
@@ -384,11 +407,11 @@ impl Cagents {
         .spacing(space::XXS)
         .width(Length::Fill);
         let content = widget::container(
-            widget::row::with_children(vec![mark.into(), text.into()])
-                .spacing(space::S)
+            widget::row::with_children(vec![mark, text.into()])
+                .spacing(design::list::GAP)
                 .align_y(Alignment::Center),
         )
-        .padding([0.0, space::S])
+        .padding([0.0, design::list::INSET])
         .height(ROWS.height)
         .width(Length::Fill)
         .align_y(Alignment::Center);

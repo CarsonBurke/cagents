@@ -105,6 +105,7 @@ const ROW_TEXT_LINE: f32 = 21.0;
 /// spacing, because `row_interaction`'s pointer regions and the rail's
 /// row width are derived from it and neither of those can ask a theme.
 const ROW_GUTTER: f32 = space::XS;
+const _: () = assert!(ROW_ICON_WIDTH + ROW_GUTTER == design::list::TEXT_INDENT);
 /// The column a live indicator takes at a row's end while it has one. A
 /// spinner, a state's mark, and a one-figure unread or chat count all fit
 /// in it, so indicators line up down the list; a count of ten or more, or
@@ -7089,7 +7090,12 @@ fn view_inner<'a>(
         content = content.push(
             widget::container(search(state, modal_open))
                 .class(theme::Container::Primary)
-                .padding(space::S),
+                // The field's edges are the rows' highlight edges below
+                // it, which keep the scrollbar's rail at their end.
+                .padding(design::with_vertical_rail(Padding::from([
+                    space::S,
+                    ROW_GUTTER,
+                ]))),
         );
     }
 
@@ -7509,6 +7515,12 @@ fn search<'a>(state: &'a SidebarState, modal_open: bool) -> Element<'a, SidebarA
     let width = Length::Fill;
     let mut input =
         crate::ui_controls::field::search("Search projects, branches, channels", &state.query)
+            // The rows' inset rather than the list grid's, so the field's
+            // placeholder starts on the rows' label column. COSMIC keeps 8px
+            // between a field's glyph and its text, where the rows keep 4px
+            // after a wider icon column, so the glyph's centre sits 2px
+            // before the row icons' centres; the text lines up exactly.
+            .padding([crate::ui_controls::field::INSET_Y, ROW_GUTTER])
             .width(width);
     if !modal_open {
         input = input

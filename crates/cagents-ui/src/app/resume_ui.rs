@@ -4790,10 +4790,10 @@ mod tests {
 
     #[test]
     fn resume_selection_uses_the_actual_viewport_and_preserves_visible_rows() {
-        // Rows are 52 px with 2 px between, inside 4 px: the fourth ends at
-        // 4 + 3 * 54 + 52 = 218, and is revealed with the 24 px fade beneath.
+        // Rows are 52 px with 2 px between, inside 8 px: the fourth ends at
+        // 8 + 3 * 54 + 52 = 222, and is revealed with the 24 px fade beneath.
         let reveal = |selected, view, current| view::ROWS.reveal(selected, view, 20, current);
-        assert_eq!(reveal(3, 160.0, 0.0), 218.0 + 24.0 - 160.0);
+        assert_eq!(reveal(3, 160.0, 0.0), 222.0 + 24.0 - 160.0);
         assert_eq!(reveal(3, 420.0, 0.0), 0.0);
         assert_eq!(reveal(0, 160.0, 248.0), 0.0);
         // The last row sits flush with the end: nothing fades past it.
