@@ -199,10 +199,7 @@ rm -f "$config/fixture-frames.jsonl" "$config/fixture-release.activity-hold"
 
 label=light
 relaunch light
-# The app reopens the conversation it showed; open it only where it did not.
-if ! evidence drive wait 'Make charts available' --timeout 10 >/dev/null 2>&1; then
-    open_channel
-fi
+# The app reopens the conversation it showed, at its end.
 sleep 3
 shot finished
 evidence drive scroll --at 400,400 v -- -60 >/dev/null
