@@ -660,8 +660,9 @@ impl Editor {
                 rows.push(widget::text::body("No worktree operations yet.").into());
             }
             for report in &self.checkout_history {
+                let mut summary = Vec::with_capacity(2);
                 if let Some(request) = &report.request {
-                    rows.push(
+                    summary.push(
                         widget::text::body(format!(
                             "{} · {}",
                             request.branch.as_str(),
@@ -670,14 +671,31 @@ impl Editor {
                         .into(),
                     );
                 }
-                rows.push(design::caption(&report.detail).into());
-                if report.state == WorktreeOperationState::Created && report.request.is_some() {
-                    rows.push(
-                        widget::button::standard("Open worktree")
-                            .on_press(Message::Checkout(Action::OpenRecorded(report.operation_id)))
-                            .into(),
-                    );
-                }
+                summary.push(design::caption(&report.detail).into());
+                let summary = widget::column::with_children(summary)
+                    .spacing(2)
+                    .width(Length::Fill);
+                // The command sits at the end of the row it opens, so each
+                // is named for its own branch.
+                let open: Option<Element<'_, Message>> = report
+                    .request
+                    .as_ref()
+                    .filter(|_| report.state == WorktreeOperationState::Created)
+                    .map(|request| {
+                        icon_button(
+                            Icon::Open,
+                            format!("Open worktree {}", request.branch.as_str()),
+                        )
+                        .on_press(Message::Checkout(Action::OpenRecorded(report.operation_id)))
+                        .into()
+                    });
+                rows.push(
+                    widget::row::with_children(vec![summary.into()])
+                        .push_maybe(open)
+                        .spacing(design::space::S)
+                        .align_y(iced::Alignment::Center)
+                        .into(),
+                );
             }
             rows.push(
                 widget::button::standard("Close")

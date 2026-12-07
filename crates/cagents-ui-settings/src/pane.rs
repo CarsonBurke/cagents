@@ -1689,23 +1689,35 @@ fn dictation_group<'a>(
                 field: SettingsField::DictationModel,
                 value: model.id.to_owned(),
             });
+            // The caption beside the command already says where the model
+            // stands ("120 MB to download", "Downloaded"), so the command is
+            // its verb alone, at one width in every row.
             let command: Element<'a, Action> = if downloading.is_some() {
-                ui_controls::button::quiet("Cancel")
+                ui_controls::icon_button(Icon::Cancel, format!("Cancel downloading {}", model.name))
                     .on_press(Action::CancelDictationDownload)
                     .into()
             } else if installed {
-                ui_controls::button::quiet("Remove")
+                ui_controls::icon_button(Icon::Delete, format!("Remove {}", model.name))
                     .on_press(Action::RemoveDictationModel(model.id))
                     .into()
             } else {
-                ui_controls::button::secondary("Download")
-                    .on_press_maybe(
-                        dictation
-                            .downloading
-                            .is_none()
-                            .then_some(Action::InstallDictationModel(model.id)),
+                let title = format!("Download {}", model.name);
+                match dictation.downloading {
+                    // One model downloads at a time; the keyboard can still
+                    // land here and read why.
+                    Some((other, _, _)) => ui_controls::icon_button(
+                        Icon::Download,
+                        interaction::RichTip::new(title).note(format!(
+                            "Available once {} finishes downloading",
+                            catalog::find(other).map_or("the other model", |other| other.name)
+                        )),
                     )
-                    .into()
+                    .focus_stop()
+                    .into(),
+                    None => ui_controls::icon_button(Icon::Download, title)
+                        .on_press(Action::InstallDictationModel(model.id))
+                        .into(),
+                }
             };
             widget::row::with_children(vec![choice.into(), command])
                 .spacing(space::S)
@@ -1838,28 +1850,26 @@ fn keyboard_groups<'a>(
         preview
     };
     let warnings = shortcut_conflicts::warnings(&parsed, pressed_key, preview, active_layout);
-    let (filter_label, filter_action) = if conflicts_only {
-        (
-            "All shortcuts",
-            Action::SelectSettingsCategory(SettingsCategory::Keyboard),
-        )
+    // Filtering by a key opens a capture, and the key it catches goes to the
+    // search field, which shows and clears it, so that control is a command.
+    // The conflicts filter is a toggle: pressed again, it returns to every
+    // shortcut.
+    let conflicts_action = if conflicts_only {
+        Action::SelectSettingsCategory(SettingsCategory::Keyboard)
     } else {
-        (
-            "Conflicts",
-            Action::SelectConflictLayout(ConflictLayout::Active),
-        )
+        Action::SelectConflictLayout(ConflictLayout::Active)
     };
-    let filter_controls = widget::row::with_children(vec![
-        widget::button::text("Filter by pressed key")
+    let filter_controls = ui_controls::toolbar_actions(vec![
+        ui_controls::icon_button(Icon::Keyboard, "Filter by pressed key")
             .on_press(Action::FilterByKey)
             .into(),
-        widget::button::text(filter_label)
-            .on_press(filter_action)
+        ui_controls::icon_button(Icon::Filter, "Show only conflicts")
+            .selected(conflicts_only)
+            .on_press(conflicts_action)
             .into(),
-    ])
-    .spacing(space::S);
+    ]);
     let mut controls =
-        vec![setting_field("Filter shortcuts", "", filter_controls.into()).label_in_control()];
+        vec![setting_field("Filter shortcuts", "", filter_controls).label_in_control()];
     // The main page and the pressed-key filter always check the active layout
     // or the pressed key, so the picker belongs to the Conflicts view alone.
     if conflicts_only && pressed_key.is_none() {
@@ -1989,7 +1999,9 @@ fn shortcut_input<'a>(
                 widget::container(
                     widget::row::with_children(vec![
                         interaction::key_caps(&keys),
-                        design::body("×").into(),
+                        widget::icon(Icon::Close.handle())
+                            .size(design::COMPACT_ICON_SIZE)
+                            .into(),
                     ])
                     .spacing(space::XS)
                     .align_y(Alignment::Center),
@@ -2589,13 +2601,36 @@ mod keyboard_table_tests {
         let renderer = ui_controls::accessibility_probe::headless_renderer();
         let draft = SettingsDraft::from_settings(&AppSettings::default());
         let invalid = HashMap::new();
-        let context = SettingsContext {
-            feedback,
-            invalid: &invalid,
+        let mut context = test_context(&invalid, DictationSettings::default());
+        context.feedback = feedback;
+        context.active_layout = active_layout;
+        context.conflict_layout = conflict_layout;
+        context.device = device;
+        let mut element = settings_layout(category, &draft, query, &context, width);
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 2000.0)),
+        );
+        let mut found = Focusables::default();
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut found);
+        found
+    }
+
+    fn test_context<'a>(
+        invalid: &'a HashMap<SettingsField, String>,
+        dictation: DictationSettings<'a>,
+    ) -> SettingsContext<'a> {
+        SettingsContext {
+            feedback: None,
+            invalid,
             pressed_key: None,
-            active_layout,
-            conflict_layout,
-            device,
+            active_layout: None,
+            conflict_layout: ConflictLayout::Active,
+            device: None,
             accounts: Vec::new(),
             providers: account::Account::REPORTED
                 .into_iter()
@@ -2611,20 +2646,139 @@ mod keyboard_table_tests {
                 detail: String::new(),
             },
             testing_notification: false,
-            dictation: DictationSettings::default(),
-        };
-        let mut element = settings_layout(category, &draft, query, &context, width);
+            dictation,
+        }
+    }
+
+    /// One control as assistive technology reads it.
+    #[derive(Debug)]
+    struct Announced {
+        name: String,
+        description: Option<String>,
+        enabled: bool,
+    }
+
+    /// Every named node of a settings page, as assistive technology reads it.
+    fn announced(
+        category: SettingsCategory,
+        query: &str,
+        dictation: DictationSettings<'_>,
+    ) -> Vec<Announced> {
+        use iced::advanced::{Layout, layout, mouse, widget::Tree};
+        let renderer = ui_controls::accessibility_probe::headless_renderer();
+        let draft = SettingsDraft::from_settings(&AppSettings::default());
+        let invalid = HashMap::new();
+        let context = test_context(&invalid, dictation);
+        let mut element = settings_layout(category, &draft, query, &context, 900.0);
         let mut tree = Tree::new(element.as_widget());
         let node = element.as_widget_mut().layout(
             &mut tree,
             &renderer,
-            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 2000.0)),
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(900.0, 4000.0)),
         );
-        let mut found = Focusables::default();
-        element
-            .as_widget_mut()
-            .operate(&mut tree, Layout::new(&node), &renderer, &mut found);
-        found
+        let nodes =
+            element
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        nodes
+            .root()
+            .iter()
+            .chain(nodes.children())
+            .filter_map(|node| {
+                let node = node.node();
+                Some(Announced {
+                    name: node.label()?.to_owned(),
+                    description: node.description().map(ToOwned::to_owned),
+                    enabled: !node.is_disabled(),
+                })
+            })
+            .collect()
+    }
+
+    fn find<'a>(controls: &'a [Announced], name: &str) -> &'a Announced {
+        controls
+            .iter()
+            .find(|control| control.name == name)
+            .unwrap_or_else(|| panic!("no control named {name:?} in {controls:#?}"))
+    }
+
+    /// The filters are icon controls named for what they do, and the
+    /// conflicts filter stays in the conflicts view, where pressing it again
+    /// returns to every shortcut.
+    #[test]
+    fn shortcut_filters_are_named_icon_controls() {
+        for query in ["", "conflicts"] {
+            let controls = announced(
+                SettingsCategory::Keyboard,
+                query,
+                DictationSettings::default(),
+            );
+            assert!(
+                find(&controls, "Filter by pressed key").enabled,
+                "{query:?}"
+            );
+            assert!(find(&controls, "Show only conflicts").enabled, "{query:?}");
+            assert!(
+                !controls
+                    .iter()
+                    .any(|control| control.name == "Conflicts" || control.name == "All shortcuts"),
+                "{query:?}"
+            );
+        }
+    }
+
+    /// A shortcut's key chip removes that chord, and says which one.
+    #[test]
+    fn shortcut_chips_name_the_chord_they_remove() {
+        let controls = announced(SettingsCategory::Keyboard, "", DictationSettings::default());
+        assert!(
+            controls
+                .iter()
+                .any(|control| control.name.starts_with("Remove ")
+                    && control.name.contains(" shortcut for ")
+                    && control.enabled),
+            "{controls:#?}"
+        );
+        assert!(!controls.iter().any(|control| control.name.contains('×')));
+    }
+
+    /// Each model's command is named for its model, and a download that has
+    /// to wait for another says why instead of only greying out.
+    #[test]
+    fn dictation_model_commands_name_their_model_and_explain_a_wait() {
+        let v3 = "parakeet-tdt-0.6b-v3";
+        let v2 = "parakeet-tdt-0.6b-v2";
+        let idle = announced(
+            SettingsCategory::NativeChat,
+            "",
+            DictationSettings {
+                available: true,
+                installed: &[v2],
+                downloading: None,
+                problem: None,
+            },
+        );
+        let download = find(&idle, "Download Parakeet TDT 0.6B v3");
+        assert!(download.enabled && download.description.is_none());
+        assert!(find(&idle, "Remove Parakeet TDT 0.6B v2").enabled);
+
+        let busy = announced(
+            SettingsCategory::NativeChat,
+            "",
+            DictationSettings {
+                available: true,
+                installed: &[],
+                downloading: Some((v3, 10, 100)),
+                problem: None,
+            },
+        );
+        assert!(find(&busy, "Cancel downloading Parakeet TDT 0.6B v3").enabled);
+        let waiting = find(&busy, "Download Parakeet TDT 0.6B v2");
+        assert!(!waiting.enabled);
+        assert_eq!(
+            waiting.description.as_deref(),
+            Some("Available once Parakeet TDT 0.6B v3 finishes downloading")
+        );
     }
 
     #[test]
