@@ -117,10 +117,32 @@ relaunch() {
         touch "$settings"
         sed -i "/^app_theme *=/d" "$settings"
         printf "app_theme = \"%s\"\n%s\n" "$1" "$(cat "$settings")" >"$settings"' sh "$1"
-    evidence relaunch >"$CAGENTS_EVIDENCE_TASK/relaunch-$1.log" 2>&1 &
-    evidence drive wait Projects --timeout 60 >/dev/null
-    sleep 2
+    # The last relaunch runs its app in the background and holds the relaunch
+    # lock until that app has exited, a moment after its window went away.
+    if [ -n "$relaunched" ]; then
+        for _ in $(seq 30); do
+            kill -0 "$relaunched" 2>/dev/null || break
+            sleep 1
+        done
+        wait "$relaunched" 2>/dev/null || :
+    fi
+    local log=$CAGENTS_EVIDENCE_TASK/relaunch-$1.log
+    for _ in 1 2 3; do
+        evidence relaunch >"$log" 2>&1 &
+        relaunched=$!
+        if evidence drive wait Projects --timeout 60 >/dev/null 2>&1; then
+            sleep 2
+            return 0
+        fi
+        # Retry only a relaunch that gave up; one still starting has failed.
+        kill -0 "$relaunched" 2>/dev/null && break
+        sleep 2
+    done
+    printf 'activity-timeline-scene: the app did not relaunch:\n' >&2
+    cat -- "$log" >&2
+    exit 1
 }
+relaunched=
 
 relaunch dark
 rm -f "$config/fixture-release.activity-hold"
