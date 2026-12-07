@@ -786,6 +786,13 @@ esac
         else:
             (self.config / "fixture-release.compacted").touch()
         peer.result()
+        if stop:
+            # Keep stdin open and compaction unreleased. A stopped provider
+            # starts this prompt immediately, while a stuck one queues it.
+            peer.send(dict(prompt(4), uuid="after-stop"))
+            lifecycle = peer.until(lambda frame: frame.get("command_uuid") == "after-stop")
+            self.assertEqual(lifecycle["state"], "started")
+            peer.result()
         return peer.finish()
 
     def test_a_queued_turn_compacts_first_and_a_send_now_meanwhile_goes_in_after_it(self):
@@ -823,8 +830,9 @@ esac
         self.assertEqual([frame.get("status") for frame in output
                           if frame.get("subtype") == "status"], ["compacting"])
         self.assertFalse(any(frame.get("isReplay") for frame in output))
-        self.assertEqual(output[-1]["type"], "result")
-        self.assertEqual(output[-1]["subtype"], "error_during_execution")
+        results = [frame for frame in output if frame.get("type") == "result"]
+        self.assertEqual(results[-2]["subtype"], "error_during_execution")
+        self.assertFalse(results[-1]["is_error"])
 
     def test_send_now_with_nothing_waiting_leaves_the_turn_running(self):
         _, answer, after = self.send_now("nothing_waiting")
