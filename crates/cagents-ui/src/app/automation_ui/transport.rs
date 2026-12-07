@@ -61,6 +61,24 @@ impl Connection {
             .permission_reviewer(self.authority.clone(), request)
     }
 
+    /// Every live session the captured caller may list, with the lineage
+    /// each continues.
+    pub(in crate::app) fn directory(
+        &mut self,
+    ) -> Result<crate::agent_execution::directory::Directory, crate::control::ControlError> {
+        use crate::agent_execution::{Operation, Reply, directory::Scope};
+        match self
+            .client
+            .agent(self.authority.clone(), Operation::Directory(Scope::All))?
+        {
+            Reply::Directory(directory) => Ok(directory),
+            _ => Err(crate::control::ControlError::UnexpectedResponse {
+                expected: "session directory",
+                actual: "another agent reply",
+            }),
+        }
+    }
+
     /// Stable agent names, read on the same captured connection, so an
     /// explicit Open names its agent before adoption.
     pub(in crate::app) fn read_agent_labels(

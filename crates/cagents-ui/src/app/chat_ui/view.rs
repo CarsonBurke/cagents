@@ -4943,13 +4943,24 @@ impl Runtime {
             );
         }
         // The agent's requests of the application wait in the same place as
-        // its provider's: between the conversation and the composer.
+        // its provider's: between the conversation and the composer, and
+        // past the same height they scroll.
         if !app_requests.is_empty() {
             content.push(
-                widget::column::with_children(app_requests)
-                    .spacing(step::GAP_M)
-                    .padding(design::with_vertical_rail(iced::Padding::ZERO))
-                    .into(),
+                widget::container(crate::interaction::overflow_fade_y(
+                    widget::scrollable(
+                        widget::column::with_children(app_requests)
+                            .spacing(step::GAP_M)
+                            .padding(design::with_vertical_rail(iced::Padding::ZERO)),
+                    )
+                    .direction(iced::widget::scrollable::Direction::Vertical(
+                        design::scrollbar(),
+                    ))
+                    .height(Length::Shrink),
+                    design::base,
+                ))
+                .max_height(REQUEST_CEILING)
+                .into(),
             );
         }
         if !snapshot.subagents.is_empty() {

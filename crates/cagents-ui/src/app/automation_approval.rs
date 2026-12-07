@@ -16,6 +16,8 @@ pub(super) struct State {
     /// conversation that asked for it. A request whose conversation no pane
     /// here holds has none.
     request_cards: HashMap<uuid::Uuid, CardId>,
+    /// The live sessions continuing each asking conversation, as last read.
+    askers: HashMap<crate::agent_execution::Lineage, Vec<crate::model::TerminalId>>,
     reading: bool,
     /// The daemon connection every read of pending requests reuses, rather
     /// than having the daemon accept and authenticate one per read.
@@ -103,7 +105,7 @@ pub enum Action {
     },
     Read {
         generation: u64,
-        result: Arc<Result<Vec<Proposal>, String>>,
+        result: Arc<Result<Pending, String>>,
     },
     Dismiss {
         id: uuid::Uuid,
@@ -122,32 +124,95 @@ pub enum Action {
     },
 }
 
-/// The pending requests of `repositories` a window offers for review.
+/// What one read of pending requests found.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Pending {
+    proposals: Vec<Proposal>,
+    /// The listed projects whose requests the daemon refused to read this
+    /// time. Their requests as last read stay offered.
+    unread: Vec<PathBuf>,
+    /// The live sessions continuing each asking conversation, which a
+    /// relaunch or recovery gives a new ID.
+    askers: HashMap<crate::agent_execution::Lineage, Vec<crate::model::TerminalId>>,
+}
+
+impl From<Vec<Proposal>> for Pending {
+    fn from(proposals: Vec<Proposal>) -> Self {
+        Self {
+            proposals,
+            ..Self::default()
+        }
+    }
+}
+
+/// The pending requests of `repositories` a window offers for review. One
+/// project's refusal leaves the others readable; when every project refuses,
+/// the read fails with the first refusal.
 fn pending_proposals(
     client: &mut transport::Connection,
     repositories: &[PathBuf],
-) -> Result<Vec<Proposal>, ControlError> {
+) -> Result<Pending, ControlError> {
     let unexpected = |actual| ControlError::UnexpectedResponse {
         expected: "automation approval listing",
         actual,
     };
-    let mut pending = Vec::new();
+    let mut pending = Pending::default();
+    let mut refusal = None;
     for repository in repositories {
-        let Response::Proposals(proposals) = client.request(Request::PendingProposals {
+        let listed = client.request(Request::PendingProposals {
             repository: repository.clone(),
             after: None,
             limit: PER_PROJECT,
-        })?
-        else {
-            return Err(unexpected("another automation response"));
+        });
+        let proposals = match listed {
+            Ok(Response::Proposals(proposals)) => proposals,
+            Ok(_) => return Err(unexpected("another automation response")),
+            Err(error @ ControlError::Remote { .. }) => {
+                pending.unread.push(repository.clone());
+                refusal.get_or_insert(error);
+                continue;
+            }
+            Err(error) => return Err(error),
         };
         for visible in proposals {
-            let Response::Proposal(proposal) =
-                client.request(Request::Proposal { id: visible.id })?
-            else {
-                return Err(unexpected("another automation response"));
-            };
-            pending.push(*proposal);
+            match client.request(Request::Proposal { id: visible.id }) {
+                Ok(Response::Proposal(proposal)) => pending.proposals.push(*proposal),
+                Ok(_) => return Err(unexpected("another automation response")),
+                // Decided or withdrawn since it was listed.
+                Err(ControlError::Remote { .. }) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    if let Some(error) = refusal
+        && pending.unread.len() == repositories.len()
+    {
+        return Err(error);
+    }
+    let lineages: HashSet<_> = pending
+        .proposals
+        .iter()
+        .filter_map(|proposal| match &proposal.owner {
+            crate::agent_execution::Origin::Child { parent } => Some(*parent),
+            _ => None,
+        })
+        .collect();
+    if !lineages.is_empty() {
+        match client.directory() {
+            Ok(directory) => {
+                for entry in directory.caller.into_iter().chain(directory.sessions) {
+                    if lineages.contains(&entry.lineage) {
+                        pending
+                            .askers
+                            .entry(entry.lineage)
+                            .or_default()
+                            .push(entry.id);
+                    }
+                }
+            }
+            // The asking conversations are then found by their first IDs.
+            Err(ControlError::Remote { .. }) => {}
+            Err(error) => return Err(error),
         }
     }
     Ok(pending)
@@ -360,17 +425,26 @@ impl Cagents {
             if self.automation_approval.available.is_empty() {
                 HashMap::new()
             } else {
-                let cards = self.notification_attention_cards();
-                self.automation_approval
+                let cards = self.request_attention_cards();
+                let state = &self.automation_approval;
+                state
                     .available
                     .iter()
-                    .filter_map(|proposal| match &proposal.owner {
-                        crate::agent_execution::Origin::Child { parent } => cards
-                            .get(&parent.0)
-                            .copied()
+                    .filter_map(|proposal| {
+                        let crate::agent_execution::Origin::Child { parent } = &proposal.owner
+                        else {
+                            return None;
+                        };
+                        // The live sessions continuing the conversation that
+                        // asked, then the session it began as.
+                        let card = state
+                            .askers
+                            .get(parent)
+                            .into_iter()
                             .flatten()
-                            .map(|card| (proposal.id, card)),
-                        _ => None,
+                            .chain(std::iter::once(&parent.0))
+                            .find_map(|session| cards.get(session).copied().flatten())?;
+                        Some((proposal.id, card))
                     })
                     .collect()
             };
@@ -379,6 +453,42 @@ impl Cagents {
         if self.sidebar_state.set_approval_requests(marked) {
             self.refresh_sidebar_channels();
         }
+    }
+
+    /// The open pane holding each session, as [`Self::notification_attention_cards`]
+    /// finds it, and each terminal pane also by the sessions it was relaunched
+    /// or recovered from, which a request read before the relaunch names.
+    fn request_attention_cards(&self) -> HashMap<TerminalId, Option<CardId>> {
+        let mut cards = self.notification_attention_cards();
+        let mut earlier: HashMap<TerminalId, Option<CardId>> = HashMap::new();
+        for card in self
+            .durable
+            .cards
+            .iter()
+            .filter(|card| card.existence.is_open())
+        {
+            let CardKind::Terminal(session) = &card.kind else {
+                continue;
+            };
+            for id in [session.recovery_origin, session.predecessor]
+                .into_iter()
+                .flatten()
+                .filter(|id| *id != session.id)
+            {
+                earlier
+                    .entry(id)
+                    .and_modify(|entry| {
+                        if *entry != Some(card.id) {
+                            *entry = None;
+                        }
+                    })
+                    .or_insert(Some(card.id));
+            }
+        }
+        for (id, card) in earlier {
+            cards.entry(id).or_insert(card);
+        }
+        cards
     }
 
     /// The requests the pane `card` shows, as cards beside its agent's other
@@ -489,11 +599,13 @@ impl Cagents {
     fn unplaced_automation_request(&self) -> Option<&Proposal> {
         let repository = self.approval_repository()?;
         self.automation_approval.available.iter().find(|proposal| {
-            !self
-                .automation_approval
-                .request_cards
-                .contains_key(&proposal.id)
-                && proposal.definition.agent.target.repository == repository
+            proposal.definition.agent.target.repository == repository
+                && !self
+                    .automation_approval
+                    .request_cards
+                    .get(&proposal.id)
+                    .and_then(|card| self.card_state(*card))
+                    .is_some_and(|card| card.existence.is_open())
         })
     }
 
@@ -686,7 +798,7 @@ impl Cagents {
                 }
                 self.automation_approval.reading = false;
                 let read_for = self.automation_approval.reading_for.take();
-                let Ok(proposals) = result.as_ref() else {
+                let Ok(pending) = result.as_ref() else {
                     // The read stays owed, and is tried again less often.
                     if let Some((repositories, _)) = read_for {
                         let failed = self
@@ -697,7 +809,6 @@ impl Cagents {
                     }
                     return Task::none();
                 };
-                self.automation_approval.failed_reads = None;
                 // Not offered now, so still owed for when it can be.
                 if self.modal_is_open()
                     || !self.refresh_ui.focused
@@ -705,12 +816,35 @@ impl Cagents {
                 {
                     return Task::none();
                 }
-                self.automation_approval.read_for = read_for;
-                let mut available: Vec<Proposal> = proposals
+                if pending.unread.is_empty() {
+                    self.automation_approval.failed_reads = None;
+                    self.automation_approval.read_for = read_for;
+                } else if let Some((repositories, _)) = read_for {
+                    // A project that refused stays owed, tried again less
+                    // often; what was read of it before stays offered.
+                    let failed = self
+                        .automation_approval
+                        .failed_reads(&repositories)
+                        .saturating_add(1);
+                    self.automation_approval.failed_reads = Some((repositories, failed));
+                }
+                let kept = self
+                    .automation_approval
+                    .available
                     .iter()
+                    .filter(|proposal| {
+                        pending
+                            .unread
+                            .contains(&proposal.definition.agent.target.repository)
+                    });
+                let mut available: Vec<Proposal> = pending
+                    .proposals
+                    .iter()
+                    .chain(kept)
                     .filter(|proposal| self.offers(proposal))
                     .cloned()
                     .collect();
+                self.automation_approval.askers = pending.askers.clone();
                 available.sort_by_key(|proposal| (proposal.created_ms, proposal.id));
                 self.automation_approval.available = available;
                 self.reproject_automation_requests();
@@ -1225,7 +1359,7 @@ mod tests {
             let generation = app.automation_approval.generation;
             drop(app.update_automation_approval(Action::Read {
                 generation,
-                result: Arc::new(result),
+                result: Arc::new(result.map(Pending::from)),
             }));
         };
         let reads = |app: &mut Cagents| {
@@ -1351,7 +1485,7 @@ mod tests {
         let generation = app.automation_approval.generation;
         drop(app.update_automation_approval(Action::Read {
             generation,
-            result: Arc::new(Ok(vec![offered.clone()])),
+            result: Arc::new(Ok(vec![offered.clone()].into())),
         }));
         assert!(!app.automation_approval.available.is_empty());
 
@@ -1365,7 +1499,7 @@ mod tests {
         assert!(app.automation_approval_open());
         drop(app.update_automation_approval(Action::Read {
             generation: in_flight,
-            result: Arc::new(Ok(Vec::new())),
+            result: Arc::new(Ok(Pending::default())),
         }));
         assert!(
             app.automation_approval_read_owed(),
@@ -1439,13 +1573,13 @@ mod tests {
         drop(app.read_owed_automation_requests());
         drop(app.update_automation_approval(Action::Read {
             generation: app.automation_approval.generation,
-            result: Arc::new(Ok(vec![unrelated])),
+            result: Arc::new(Ok(vec![unrelated].into())),
         }));
         assert!(app.automation_approval.available.is_empty());
         drop(app.automation_requests_changed(Some(Path::new("/fixture"))));
         let task = app.update_automation_approval(Action::Read {
             generation: app.automation_approval.generation,
-            result: Arc::new(Ok(vec![proposal.clone()])),
+            result: Arc::new(Ok(vec![proposal.clone()].into())),
         });
         assert!(
             iced::runtime::task::into_stream(task).is_none(),
@@ -1484,7 +1618,7 @@ mod tests {
         // A read begun before the review is set aside.
         drop(app.update_automation_approval(Action::Read {
             generation: 0,
-            result: Arc::new(Ok(vec![proposal])),
+            result: Arc::new(Ok(vec![proposal].into())),
         }));
         assert!(!app.automation_approval_open());
         assert!(app.automation_approval.available.is_empty());
@@ -1513,7 +1647,7 @@ mod tests {
         drop(app.read_owed_automation_requests());
         drop(app.update_automation_approval(Action::Read {
             generation: app.automation_approval.generation,
-            result: Arc::new(Ok(vec![unplaced.clone(), asked.clone()])),
+            result: Arc::new(Ok(vec![unplaced.clone(), asked.clone()].into())),
         }));
         assert_eq!(
             app.automation_approval
@@ -1561,6 +1695,70 @@ mod tests {
             Some(crate::sidebar::AttentionState::Approval)
         );
         assert_eq!(app.automation_approval.available, vec![unplaced]);
+    }
+
+    /// A conversation relaunched or recovered since it asked continues under
+    /// a new session ID, and its request still shows in its pane. A project
+    /// the daemon refused to read this time keeps the requests read of it
+    /// before, and stays owed.
+    #[test]
+    fn a_request_follows_its_conversation_through_a_relaunch_and_survives_a_refused_project() {
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        list_project(&mut app, "/fixture");
+        list_project(&mut app, "/second");
+        app.active_workspace = Some("/fixture".into());
+        app.refresh_ui.focused = true;
+        let card = app.durable.cards[0].id;
+        let current = super::super::notification_ui::card_session(&app.durable.cards[0]).unwrap();
+        let first = crate::agent_execution::Lineage(crate::model::TerminalId::new());
+        let mut asked = proposal();
+        asked.owner = Origin::Child { parent: first };
+        let mut elsewhere = proposal();
+        elsewhere.definition.agent.target.repository = "/second".into();
+        drop(app.read_owed_automation_requests());
+        drop(app.update_automation_approval(Action::Read {
+            generation: app.automation_approval.generation,
+            result: Arc::new(Ok(Pending {
+                proposals: vec![asked.clone(), elsewhere.clone()],
+                unread: Vec::new(),
+                askers: HashMap::from([(first, vec![current])]),
+            })),
+        }));
+        assert_eq!(
+            app.automation_approval
+                .requests_in(card)
+                .map(|proposal| proposal.id)
+                .collect::<Vec<_>>(),
+            [asked.id]
+        );
+        assert!(app.unplaced_automation_request().is_none());
+        assert!(!app.automation_approval_read_owed());
+
+        // The second project refuses: its request stays offered, and the
+        // read stays owed, retried later rather than at once.
+        drop(app.automation_requests_changed(None));
+        assert!(app.automation_approval.reading);
+        drop(app.update_automation_approval(Action::Read {
+            generation: app.automation_approval.generation,
+            result: Arc::new(Ok(Pending {
+                proposals: vec![asked.clone()],
+                unread: vec!["/second".into()],
+                askers: HashMap::from([(first, vec![current])]),
+            })),
+        }));
+        assert!(
+            app.automation_approval
+                .available
+                .iter()
+                .any(|proposal| proposal.id == elsewhere.id)
+        );
+        assert!(app.automation_approval_read_owed());
+        assert!(!app.automation_approval.reading);
+        assert!(
+            app.automation_approval
+                .failed_reads(&app.approval_repositories())
+                > 0
+        );
     }
 
     fn reviewing() -> (Cagents, Proposal) {

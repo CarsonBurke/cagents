@@ -344,7 +344,10 @@ fn exercise_app() {
                         "This window's agent session isn't allowed to view automation requests."
                     );
                 } else {
-                    assert_eq!(result.as_ref().as_ref().unwrap(), &vec![proposal.clone()]);
+                    assert_eq!(
+                        result.as_ref().as_ref().unwrap().proposals,
+                        vec![proposal.clone()]
+                    );
                 }
             }
             Action::Finished { result, .. } => {
@@ -519,7 +522,10 @@ fn exercise_cache(role: &str) {
                 "This window's agent session isn't allowed to view automation requests."
             );
         } else {
-            assert_eq!(result.as_ref().as_ref().unwrap(), &vec![proposal.clone()]);
+            assert_eq!(
+                result.as_ref().as_ref().unwrap().proposals,
+                vec![proposal.clone()]
+            );
         }
         drop(app.update_automation_approval(completion));
         assert!(!app.automation_approval.reading);
