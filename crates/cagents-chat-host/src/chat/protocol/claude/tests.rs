@@ -1467,6 +1467,22 @@ fn confirmed_claude_session_observes_saved_names_and_idle_updates() {
 }
 
 #[test]
+fn an_opening_with_an_image_block_names_its_short_question() {
+    let frame = json!({
+        "type": "user",
+        "message": {
+            "content": [
+                {"type": "text", "text": "status?"},
+                {"type": "image", "source": {"type": "base64", "data": "AGg="}},
+            ],
+        },
+    });
+    let title = opening_title(&frame).unwrap();
+    assert!(!title.provisional());
+    assert_eq!(title.text(), "status?");
+}
+
+#[test]
 fn confirmed_claude_resume_names_the_opening_before_the_loaded_page() {
     let mut file = tempfile::tempfile().unwrap();
     let id = "00000000-0000-4000-8000-000000000001";

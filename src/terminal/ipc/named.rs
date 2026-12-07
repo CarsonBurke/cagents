@@ -47,6 +47,66 @@ impl Operation for ChatOpenHistory {
     type Reply = ChatOpenHistoryReply;
 }
 
+/// Reopen a project only through the close this window observed at selection.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ReopenObservedProject {
+    pub repository: std::path::PathBuf,
+    pub name: String,
+    pub kind: crate::model::ProjectKind,
+    pub observed: crate::workspace_model::ProjectCloseObservation,
+}
+
+impl Operation for ReopenObservedProject {
+    const CAPABILITY: Capability = Capability::ReopenObservedProject;
+    type Reply = ReopenObservedProjectReply;
+}
+
+/// The canonical project row, including when a peer already reopened it.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct ReopenObservedProjectReply {
+    pub identity: uuid::Uuid,
+    pub sequence: u64,
+    pub repository: std::path::PathBuf,
+    pub name: String,
+    pub kind: crate::model::ProjectKind,
+    pub ordinal: u32,
+}
+
+impl ReopenObservedProjectReply {
+    pub fn from_receipt(receipt: crate::workspace_model::delta::EditReceipt) -> Option<Self> {
+        let [project]: [crate::workspace_model::ModelProject; 1] =
+            receipt.effects.projects.try_into().ok()?;
+        Some(Self {
+            identity: receipt.identity,
+            sequence: receipt.sequence,
+            repository: project.repository,
+            name: project.name,
+            kind: project.kind,
+            ordinal: project.ordinal,
+        })
+    }
+
+    pub fn into_receipt(self) -> crate::workspace_model::delta::EditReceipt {
+        use crate::workspace_model::{
+            ModelProject,
+            delta::{EditEffects, EditReceipt},
+        };
+        EditReceipt {
+            identity: self.identity,
+            sequence: self.sequence,
+            effects: EditEffects {
+                projects: vec![ModelProject {
+                    repository: self.repository,
+                    name: self.name,
+                    kind: self.kind,
+                    ordinal: self.ordinal,
+                }],
+                ..EditEffects::default()
+            },
+        }
+    }
+}
+
 /// Inspection can return a retained worker. Only an explicit open can replay
 /// a saved launch after the daemon proves that its previous worker is gone.
 #[derive(Serialize, Deserialize)]
@@ -340,6 +400,69 @@ mod tests {
         };
         let reply: <WorkspaceSequence as Operation>::Reply = decoded.decode_payload().unwrap();
         assert_eq!((reply.identity, reply.sequence), (identity, 12));
+    }
+
+    #[test]
+    fn observed_project_reopen_frames_match_the_recording() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/wire-formats/capabilities/workspace.project.reopen_observed.v1.json"
+        ))
+        .unwrap();
+        let feature = ReopenObservedProject::CAPABILITY;
+        assert_eq!(fixture["feature"], feature.name());
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let registry = uuid::Uuid::from_u128(0x000102030405060708090a0b0c0d0e0f);
+        let request = ReopenObservedProject {
+            repository: "/project".into(),
+            name: "Working tree".into(),
+            kind: crate::model::ProjectKind::Folder,
+            observed: crate::workspace_model::ProjectCloseObservation {
+                registry,
+                through: 7,
+            },
+        };
+        let response = ReopenObservedProjectReply {
+            identity: registry,
+            sequence: 8,
+            repository: request.repository.clone(),
+            name: request.name.clone(),
+            kind: request.kind,
+            ordinal: 3,
+        };
+        let request_frame = NamedEnvelope::new(283, 41, proof.clone(), feature, &request).unwrap();
+        let reply_frame = NamedEnvelope::new(283, 41, proof.clone(), feature, &response).unwrap();
+        for (name, envelope) in [("request", &request_frame), ("response", &reply_frame)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            let mut hex = String::new();
+            for byte in &bytes {
+                write!(hex, "{byte:02x}").unwrap();
+            }
+            assert_eq!(hex, fixture[name].as_str().unwrap());
+            let Frame::<ClientEnvelope>::Named(decoded) = Frame::decode(&bytes[4..]).unwrap()
+            else {
+                panic!("expected a named frame");
+            };
+            assert_eq!(decoded.capability(), Some(feature));
+            assert_eq!(decoded.proof, proof);
+            assert_eq!(decoded.request_id, 41);
+        }
+        assert_eq!(
+            request_frame
+                .decode_payload::<ReopenObservedProject>()
+                .unwrap(),
+            request
+        );
+        assert_eq!(
+            reply_frame
+                .decode_payload::<ReopenObservedProjectReply>()
+                .unwrap(),
+            response
+        );
     }
 
     #[test]

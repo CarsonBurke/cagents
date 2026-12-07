@@ -3502,6 +3502,59 @@ pub fn request_for_reader(operation: Operation) -> Result<Reply, String> {
     )
 }
 
+/// Reads from the selected device using one deadline for connection,
+/// authentication, and the reply. The connection closes before returning.
+#[cfg(feature = "ui")]
+pub fn request_read_until(
+    operation: Operation,
+    deadline: std::time::Instant,
+) -> Result<Reply, crate::control::ControlError> {
+    let socket =
+        crate::terminal_ipc::daemon_socket_path().map_err(crate::control::ControlError::Connect)?;
+    request_read_on_socket_until(
+        &socket,
+        crate::agent_execution::Authority::from_environment(),
+        operation,
+        deadline,
+    )
+}
+
+#[cfg(feature = "ui")]
+fn request_read_on_socket_until(
+    socket: &std::path::Path,
+    authority: crate::agent_execution::Authority,
+    operation: Operation,
+    deadline: std::time::Instant,
+) -> Result<Reply, crate::control::ControlError> {
+    let mut client = connect_read_socket_until(socket, deadline)?;
+    client.authenticate_for_device_read(authority, deadline)?;
+    client.device_read_until(operation, deadline)
+}
+
+#[cfg(feature = "ui")]
+fn connect_read_socket_until(
+    socket: &std::path::Path,
+    deadline: std::time::Instant,
+) -> Result<crate::control::ControlClient, crate::control::ControlError> {
+    use crate::control::{ControlClient, ControlError};
+    use crate::terminal_ipc::client_session::connect_until;
+
+    let stream = connect_until(socket, deadline, || false).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::TimedOut {
+            ControlError::DeviceReadTimeout
+        } else {
+            ControlError::Connect(error)
+        }
+    })?;
+    ControlClient::from_stream_with_deadline(stream, deadline).map_err(|error| {
+        if crate::control::is_timeout_error(&error) {
+            ControlError::DeviceReadTimeout
+        } else {
+            error
+        }
+    })
+}
+
 /// Asks the selected device's daemon whether the terminal of a pane is gone
 /// from that device, so Close can retire the pane (see [`crate::close_proof`]).
 /// `Err` is the sentence for the person: the question got no answer, and the
@@ -3617,7 +3670,7 @@ fn connection_lost(error: &crate::control::ControlError) -> bool {
         || matches!(
             error,
             crate::control::ControlError::Connect(_)
-                | crate::control::ControlError::DeviceHistoryTimeout
+                | crate::control::ControlError::DeviceReadTimeout
         )
 }
 
@@ -3713,22 +3766,10 @@ impl ReadConnection {
         outdated: impl FnOnce(Option<&str>) -> String,
         deadline: std::time::Instant,
     ) -> Result<Self, ReadFailure> {
-        use crate::control::{ControlClient, ControlError};
-        use crate::terminal_ipc::client_session::connect_until;
-
-        let stream = connect_until(socket, deadline, || false)
-            .map_err(|error| read_failure(ControlError::Connect(error)))?;
-        let client =
-            ControlClient::from_stream_with_deadline(stream, deadline).map_err(|error| {
-                if crate::control::is_timeout_error(&error) {
-                    read_failure(ControlError::DeviceHistoryTimeout)
-                } else {
-                    read_failure(error)
-                }
-            })?;
+        let client = connect_read_socket_until(socket, deadline).map_err(read_failure)?;
         let mut read = Self::after_handshake(client, since, outdated, Some(deadline))?;
         read.client
-            .authenticate_for_device_history(authority, deadline)
+            .authenticate_for_device_read(authority, deadline)
             .map_err(read_failure)?;
         Ok(read)
     }
@@ -3748,7 +3789,7 @@ impl ReadConnection {
 
     pub fn request(&mut self, operation: Operation) -> Result<Reply, ReadFailure> {
         match self.deadline {
-            Some(deadline) => self.client.read_device_history_until(operation, deadline),
+            Some(deadline) => self.client.device_read_until(operation, deadline),
             None => self.client.device_operation(operation),
         }
         .map_err(read_failure)

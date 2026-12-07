@@ -1023,6 +1023,7 @@ impl SctkEvent {
                             theme::Mode::None, // TODO do we really need to track the system theme here?
                             0,
                         );
+                        window.state.set_overlay();
                         window.state.set_ready(false);
                         let logical_size = window.logical_size();
 

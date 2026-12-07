@@ -624,11 +624,13 @@ async fn check_dedicated_fallback(cause: SplitCause, replace_daemon: bool) {
         recv(&inventory_updates).await,
         InventoryObservation::Snapshot(terminals) if terminals.len() == 1
     ));
-    drop(updates);
-    drop(inventory_updates);
+    // Keep both observers connected until the fixture peers have written
+    // their final shutdown frames.
     for peer in peers {
         peer.join().unwrap();
     }
+    drop(updates);
+    drop(inventory_updates);
     reader.join().unwrap();
 }
 

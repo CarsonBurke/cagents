@@ -215,7 +215,9 @@ fn execute_with(
                 project,
                 agent,
                 idempotency_key: idempotency_key.unwrap_or_else(Uuid::new_v4),
-                account,
+                // The command's provider is chosen when it runs, so a name is
+                // looked up among every provider's accounts.
+                account: super::accounts::reference::resolve_optional(account, None)?,
             };
             return run(request, wait, transport);
         }
@@ -307,12 +309,23 @@ fn unexpected(expected: &str) -> AppError {
 
 fn checked(response: Response) -> Result<Response, AppError> {
     match response {
-        Response::Refused(error) => Err(refusal(error)),
+        Response::Refused(error) => {
+            // A refusal names an account by ID; say what it is called.
+            let named = match &error {
+                RunError::NoEligibleAccount {
+                    earliest: Some(reset),
+                } => super::accounts::reference::name_of(&reset.account),
+                _ => None,
+            };
+            Err(refusal(error, named))
+        }
         response => Ok(response),
     }
 }
 
-fn refusal(error: RunError) -> AppError {
+/// `error` as the CLI reports it, naming the account it concerns as `named`
+/// where that is known.
+fn refusal(error: RunError, named: Option<String>) -> AppError {
     let mut message = error.to_string();
     let kind = match &error {
         RunError::Unsupported => "command_unsupported",
@@ -336,7 +349,10 @@ fn refusal(error: RunError) -> AppError {
         RunError::NoFocusedProject => "no_focused_project",
         RunError::NoEligibleAccount { earliest } => {
             if let Some(reset) = earliest {
-                message.push_str(&format!(" ({})", reset.account));
+                message.push_str(&format!(
+                    " ({})",
+                    named.unwrap_or_else(|| reset.account.to_string())
+                ));
             }
             "no_eligible_account"
         }

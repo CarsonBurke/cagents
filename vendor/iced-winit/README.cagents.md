@@ -199,3 +199,15 @@ loop's own exit, as during shutdown, otherwise polled the finished
 `async fn` again and aborted the process with "`async fn` resumed after
 completion" after the session had already been saved. Remove this backport
 when the pinned dependency fuses the instance future.
+
+## Popups clear to transparent
+
+The application's style is one for every surface, and libcosmic's makes the
+background opaque while the main window is maximized. Popups took that
+style, so a popup cleared to the window's opaque background. A small
+popover's corners showed it, and a cagents dialog, a popup as large as the
+window with a translucent scrim, hid the whole window behind that scrim:
+the reader saw an opaque near-black backdrop. A popup's state is now marked
+as an overlay, and `State::background_color` returns transparent for it;
+the toplevel keeps the application's style. Remove this backport when the
+pinned dependency styles surfaces separately.

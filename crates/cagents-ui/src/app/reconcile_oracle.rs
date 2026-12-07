@@ -79,7 +79,9 @@ pub(super) fn check_skipped(app: &mut Cagents, kind: &str) {
     let skipped = Snapshot::capture(app);
     // An unchanged edge checks structural reconciliation without reopening
     // unavailable checkouts, which wait for an actual refresh.
-    let started = app.reconcile_workspace_model_in(None, None).units();
+    let started = app
+        .reconcile_workspace_model_in(None, None, Default::default())
+        .units();
     VERIFYING.set(false);
     let reconciled = Snapshot::capture(app);
     if skipped != reconciled || started != 0 {

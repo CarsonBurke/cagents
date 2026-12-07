@@ -167,15 +167,12 @@ impl Cagents {
                 }
             }
             Ok(DocumentLink::Local { path, fragment }) => {
+                // A device's folder opens in Device files; its file opens in
+                // a pane, which reads it on the device.
                 if remote && path.as_os_str().as_encoded_bytes().ends_with(b"/") {
                     self.update_device(super::device_ui::Action::OpenAt(path))
-                } else if remote {
-                    self.update_device(super::device_ui::Action::OpenFile {
-                        path,
-                        fragment: position.or(fragment),
-                    })
                 } else {
-                    self.open_local_file(source, path, position.or(fragment))
+                    self.open_file_in_pane(source, path, position.or(fragment))
                 }
             }
             Ok(DocumentLink::External(url)) => self.open_clicked_link(url),
@@ -321,17 +318,12 @@ impl Cagents {
         if self.refuse_in_deleting_worktree(&path) {
             return Task::none();
         }
-        if crate::device::is_remote() {
-            self.update_device(super::device_ui::Action::OpenFile {
-                path,
-                fragment: None,
-            })
-        } else {
-            self.open_local_file(Some(source), path, None)
-        }
+        self.open_file_in_pane(Some(source), path, None)
     }
 
-    fn open_local_file(
+    /// Opens `path` in a file pane. In a device window the pane reads and
+    /// saves the device's file.
+    pub(super) fn open_file_in_pane(
         &mut self,
         source: Option<CardId>,
         path: PathBuf,
@@ -341,9 +333,7 @@ impl Cagents {
             return Task::none();
         }
         let Some((directory, name)) = path.parent().zip(path.file_name()) else {
-            self.status = Some(TransientNotice::error(
-                "The link does not name a local file",
-            ));
+            self.status = Some(TransientNotice::error("The link does not name a file"));
             return Task::none();
         };
         let source = source.or_else(|| self.placement_anchor());
@@ -531,6 +521,10 @@ impl Cagents {
         let Some(path) = runtime.selected_path() else {
             return Task::none();
         };
+        // The preview loads the page from this computer's disk.
+        if runtime.files_on_device() {
+            return Task::none();
+        }
         if runtime.blocks_navigation() {
             self.status = Some(TransientNotice::warning(
                 "Save the file before previewing it",

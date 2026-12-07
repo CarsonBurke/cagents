@@ -86,5 +86,6 @@
   "update rehearsal staging": 1,
   "update rehearsal retry": 1,
   "update rehearsal startup bind fixture": 2,
-  "update rehearsal Codex peer": 1
+  "update rehearsal Codex peer": 1,
+  "account usage history fixture": 1
 }

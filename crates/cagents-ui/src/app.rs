@@ -429,6 +429,8 @@ enum NoticeKey {
     TerminalStart(CardId),
     /// Restoring this card from the window's saved state at startup.
     CardRestore(CardId),
+    /// An incoming shared change held behind this editor's unsaved work.
+    SharedEditorChange(CardId),
     /// Closing this pane, which waits for another pane's close to finish.
     CloseWaiting(CardId),
     /// Putting the conversations that lost their connection back on it.
@@ -7788,14 +7790,8 @@ impl Cagents {
 
     /// Repository panes have no engine surface to hydrate. Start their reads
     /// when attached, including when a shared descriptor replaces a local one.
+    /// In a device window the pane reads, lists and saves on the device.
     fn attach_repository_pane(&mut self, card: CardId, view: RepositoryView) -> Task<Message> {
-        if crate::device::is_remote() {
-            self.cards.insert(
-                card,
-                CardRuntime::Failed("File viewing is unavailable on remote devices.".into()),
-            );
-            return Task::none();
-        }
         let mut runtime = if self
             .sidebar_model
             .project(view.project)
@@ -13349,13 +13345,16 @@ impl Cagents {
         let closing_terminal =
             self.closed_terminal_cards.contains(&id) || self.terminal_close_pending(id);
         if let Some(CardRuntime::Repository(runtime)) = self.cards.get(&id) {
-            let html = runtime
-                .selected_path()
-                .and_then(Path::extension)
-                .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| {
-                    extension.eq_ignore_ascii_case("html") || extension.eq_ignore_ascii_case("htm")
-                });
+            // A device's page can't be loaded from this computer's disk.
+            let html = !runtime.files_on_device()
+                && runtime
+                    .selected_path()
+                    .and_then(Path::extension)
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| {
+                        extension.eq_ignore_ascii_case("html")
+                            || extension.eq_ignore_ascii_case("htm")
+                    });
             let preview = html.then(|| {
                 crate::ui_controls::icon_button(Icon::Browser, "Preview HTML")
                     .on_press_maybe(
@@ -13698,7 +13697,11 @@ impl Cagents {
             self.sidebar_model.source_control = None;
             return Task::none();
         };
-        let mut source = SourceControlModel::loading(key.clone());
+        let mut source = if self.folder_scope(&key) {
+            SourceControlModel::loading_folder(key.clone())
+        } else {
+            SourceControlModel::loading(key.clone())
+        };
         source.set_mutation(
             self.source_control_mutations
                 .get(&key.canonical_path)
@@ -16823,6 +16826,7 @@ impl Cagents {
                 tasks.push(repository_task(runtime.refresh_diff_presentation(card)));
             }
             tasks.push(self.chat_ui.set_parked_syntax_theme(syntax_theme));
+            self.device_ui.set_syntax_theme(syntax_theme);
         }
         if previous.diff_hide_unchanged != self.settings.diff_hide_unchanged {
             for runtime in self.cards.values_mut() {
@@ -18626,12 +18630,12 @@ impl Cagents {
                         self.update_device(device_ui::Action::ChooseProject),
                     );
                 }
-                Message::PreviewLocalFile(_) => {
-                    return ControlFlow::Break(self.update_device(device_ui::Action::Open));
-                }
-                Message::Repository(_) | Message::ProjectUi(_) | Message::SubmitWorktree => {
+                // Project and worktree management reads this computer's
+                // Git; a device's is in Device files. A repository pane's
+                // actions pass, since the pane works on the device's files.
+                Message::ProjectUi(_) | Message::SubmitWorktree => {
                     self.status = Some(TransientNotice::warning(
-                        "Use Device files for remote files and Git operations",
+                        "Manage a device's projects and worktrees from the device menu",
                     ));
                     return ControlFlow::Break(Task::none());
                 }
@@ -19415,6 +19419,7 @@ impl Cagents {
                 if !self.project_ui.closing.is_empty() {
                     tasks.push(self.complete_closed_projects());
                 }
+                tasks.push(self.reconcile_released_editor_placements());
                 Task::batch(tasks)
             }
             Message::Repository(action) => {
@@ -21372,7 +21377,7 @@ impl Cagents {
                         true
                     }
                     Err(error) => {
-                        let source = SourceControlModel::failed(key, error);
+                        let source = SourceControlModel::failed_folder(key, error);
                         let changed = self.sidebar_model.source_control.as_ref() != Some(&source);
                         if changed {
                             self.sidebar_model.source_control = Some(source);

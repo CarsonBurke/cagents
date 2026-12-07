@@ -25,6 +25,9 @@ where
     theme_mode: theme::Mode,
     default_theme: P::Theme,
     style: theme::Style,
+    /// The surface is laid over another, such as a popup: it clears to
+    /// transparent whatever the application's style says.
+    overlay: bool,
     ready: bool,
     a11y_ready: bool,
 }
@@ -83,6 +86,7 @@ where
             theme_mode,
             default_theme,
             style,
+            overlay: false,
 
             ready: true,
             a11y_ready: cfg!(not(feature = "a11y")),
@@ -152,7 +156,20 @@ where
     }
 
     pub fn background_color(&self) -> Color {
-        self.style.background_color
+        if self.overlay {
+            Color::TRANSPARENT
+        } else {
+            self.style.background_color
+        }
+    }
+
+    /// Marks the surface as laid over another, so it clears to transparent
+    /// rather than the application's background. The application's style is
+    /// one for all its surfaces, and libcosmic's makes a maximized window's
+    /// background opaque; a popup as large as that window, as a dialog with
+    /// its scrim is, then hid the whole window behind the scrim.
+    pub(crate) fn set_overlay(&mut self) {
+        self.overlay = true;
     }
 
     pub fn text_color(&self) -> Color {

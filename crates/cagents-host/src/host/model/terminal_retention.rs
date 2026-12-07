@@ -798,7 +798,8 @@ mod tests {
             // chat-pane successions, schema 37 agent run continuations,
             // schema 39 agent browser panes and schema 42 local draft
             // provenance. Schemas 44 and 46 add saved commands, and schema 47
-            // prepared-resume receipts. These start empty for this fixture.
+            // prepared-resume receipts. Schema 49 adds project-close
+            // sequence stamps. These start empty for this fixture.
             for table in [
                 "pane_chat_starts",
                 "pane_chat_allocations",
@@ -815,6 +816,7 @@ mod tests {
                 "agent_run_update_suspensions",
                 "agent_run_update_resumptions",
                 "agent_run_update_forgone",
+                "project_close_sequences",
             ]
             .into_iter()
             .chain(super::super::command_schema::TABLE_NAMES)

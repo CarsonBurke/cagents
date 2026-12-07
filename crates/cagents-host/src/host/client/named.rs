@@ -3,8 +3,8 @@
 use super::*;
 use crate::terminal_ipc::named::{
     AttachCheckedTerminal, AttachCheckedTerminalReply, ChatOpenHistory, ChatOpenHistoryReply,
-    NamedEnvelope, Operation, PrepareTerminalTranscript, RecoverTerminal, WorkspaceSequence,
-    WorkspaceSequenceReply,
+    NamedEnvelope, Operation, PrepareTerminalTranscript, RecoverTerminal, ReopenObservedProject,
+    ReopenObservedProjectReply, WorkspaceSequence, WorkspaceSequenceReply,
 };
 
 /// One exact reservation may ask this connection’s daemon to choose its path.
@@ -240,6 +240,35 @@ fn dispatch(
                 extras,
             )
         }
+        Some(ReopenObservedProject::CAPABILITY) => {
+            let request = frame
+                .decode_payload::<ReopenObservedProject>()
+                .map_err(|_| {
+                    ProtocolError::new(
+                        ProtocolErrorCode::InvalidRequest,
+                        "invalid observed project reopen payload",
+                        false,
+                    )
+                })?;
+            let receipt = reopen_observed_project(host, client_id, stream, request)?;
+            let reply = ReopenObservedProjectReply::from_receipt(receipt).ok_or_else(|| {
+                ProtocolError::new(
+                    ProtocolErrorCode::Internal,
+                    "project reopen did not return its project row",
+                    false,
+                )
+            })?;
+            NamedEnvelope::new(
+                frame.version,
+                frame.request_id,
+                proof,
+                ReopenObservedProject::CAPABILITY,
+                reply,
+            )
+            .map_err(|error| {
+                ProtocolError::new(ProtocolErrorCode::Internal, error.to_string(), false)
+            })
+        }
         Some(PrepareTerminalTranscript::CAPABILITY) => {
             let request = frame
                 .decode_payload::<PrepareTerminalTranscript>()
@@ -275,6 +304,44 @@ fn dispatch(
             false,
         )),
     }
+}
+
+fn reopen_observed_project(
+    host: &SharedHost,
+    client: ClientId,
+    stream: &UnixStream,
+    request: ReopenObservedProject,
+) -> Result<crate::workspace_model::delta::EditReceipt, ProtocolError> {
+    let ReopenObservedProject {
+        repository,
+        name,
+        kind,
+        observed,
+    } = request;
+    let ordinary = ClientRequest::ApplyWorkspaceEdit {
+        edit: crate::workspace_model::ModelEdit::ReopenProject {
+            repository: repository.clone(),
+            name: name.clone(),
+            kind,
+        },
+    };
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    admission(&ordinary, || {
+        ensure_request_open(host, &ordinary)?;
+        ensure_startup_recovery_request(host, &ordinary)?;
+        super::super::agent_execution::terminals::admit(host, client, &ordinary)?;
+        super::super::account_lifecycle::admit(host, &ordinary)?;
+        super::super::worktree_removal::admit(host, &ordinary)
+    })?;
+    if request_abandoned(stream, false) {
+        return Err(WireFailure::Abandoned.reply());
+    }
+    let receipt = super::super::workspace::reopen_observed_project(
+        host, client, repository, name, kind, observed,
+    )?;
+    crate::daemon::wake();
+    Ok(receipt)
 }
 
 fn payload<R: Operation>(frame: &NamedEnvelope) -> Result<R, ProtocolError> {

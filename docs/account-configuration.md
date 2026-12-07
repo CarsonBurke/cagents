@@ -76,10 +76,11 @@ the windows it refills, and how many resets are left. A matching chat limit card
 offers the same action. A model reset only refills the windows its grant names;
 a Fable reset does not necessarily refill the account's weekly allowance.
 
-From a system terminal, use the stable account ID printed by `account list`:
+From a system terminal, name the account as `account list` shows it: by its
+email or label, the part of its email before `@`, or its stable ID:
 
 ```sh
-cagents account reset claude/system --scope Fable
+cagents account reset plan1 --scope Fable
 cagents account reset codex/system --yes
 ```
 
@@ -131,10 +132,13 @@ refreshing credentials. Normal sign-in remains the provider CLI's responsibility
 
 ## Choosing defaults from the CLI
 
-`cagents account list` prints the stable IDs accepted by
-`cagents account default claude claude/ACCOUNT-UUID`. Use `claude/system` to
-pin the system account, or `cagents account default claude automatic` to restore
-automatic routing. These commands use the selected daemon, including `--device`;
+`cagents account default claude plan1` makes the Claude account called
+`plan1@example.com` (or labelled `plan1`) the default. It accepts any name
+`cagents account list` shows, the part of an email before `@`, or a stable ID
+such as `claude/system`, looked up among that provider's accounts on the
+selected daemon. A name matching more than one account is refused with the
+candidates. `cagents account default claude automatic` restores automatic
+routing. These commands use the selected daemon, including `--device`;
 the client never supplies an account home or replaces the account registry.
 
 The daemon checks the current registry revision and refuses removed, archived,
@@ -445,7 +449,8 @@ device before retrying; linking does not automatically retry.
 
 ## Removing a linked account registration
 
-Use the stable account ID from `cagents account list` on the selected device:
+Name the account as `cagents account list` shows it on the selected device, or
+by its stable ID:
 
 ```sh
 cagents account remove claude/00000000-0000-4000-8000-000000000001 --yes
@@ -453,15 +458,16 @@ cagents account remove claude/00000000-0000-4000-8000-000000000001 --yes
 
 The selected daemon authenticates the caller and applies its existing account
 lifecycle admission. Agent tokens and live home owners cannot remove
-accounts. System accounts cannot be removed. The CLI sends the linked account ID
-to the selected daemon and requires `--yes` before contacting it. If the response
+accounts. System accounts cannot be removed. The CLI resolves a name to the
+linked account's ID on the selected daemon, sends that ID and requires `--yes` before contacting it. If the response
 is uncertain, inspect the account list before retrying.
 
 ## Archiving a managed account
 
 Use `account removal-plan` to count saved transcripts on the selected device.
 Then use one of the `account archive` commands from your own system terminal.
-Replace the example IDs with the IDs from `account list`. Use the same
+Replace the example IDs with names or IDs from `account list`; `--move-to` is
+looked up among the archived account's provider. Use the same
 `--device` on each command when the accounts are on another device.
 
 ```sh

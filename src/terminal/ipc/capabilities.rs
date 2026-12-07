@@ -15,9 +15,10 @@ pub enum Capability {
     WorkspaceSequence,
     WorkspaceSequenceNamed,
     ChatOpenHistory,
+    ReopenObservedProject,
+    PrepareTerminalTranscript,
     RecoverTerminal,
     AttachCheckedTerminal,
-    PrepareTerminalTranscript,
 }
 
 impl Capability {
@@ -25,9 +26,10 @@ impl Capability {
         Self::WorkspaceSequence,
         Self::WorkspaceSequenceNamed,
         Self::ChatOpenHistory,
+        Self::ReopenObservedProject,
+        Self::PrepareTerminalTranscript,
         Self::RecoverTerminal,
         Self::AttachCheckedTerminal,
-        Self::PrepareTerminalTranscript,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -35,9 +37,10 @@ impl Capability {
             Self::WorkspaceSequence => "workspace.sequence.v1",
             Self::WorkspaceSequenceNamed => "workspace.sequence.named.v1",
             Self::ChatOpenHistory => "chat.open_history.v1",
+            Self::ReopenObservedProject => "workspace.project.reopen_observed.v1",
+            Self::PrepareTerminalTranscript => "terminal.prepare_transcript.v1",
             Self::RecoverTerminal => "terminal.recover.v1",
             Self::AttachCheckedTerminal => "terminal.attach_checked.v1",
-            Self::PrepareTerminalTranscript => "terminal.prepare_transcript.v1",
         }
     }
 
@@ -70,6 +73,10 @@ impl Capabilities {
                 .iter()
                 .fold(0, |bits, name| bits | name.bit()),
         )
+    }
+
+    pub fn only(capability: Capability) -> Self {
+        Self(capability.bit())
     }
 
     pub fn contains(self, capability: Capability) -> bool {

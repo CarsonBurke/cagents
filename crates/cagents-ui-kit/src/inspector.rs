@@ -1229,8 +1229,12 @@ fn fact_element(fact: Fact) -> Element<'static, InspectorAction> {
             body,
             // Under the diagnostic's text rather than the row's edge.
             widget::container(
-                widget::button::text("Copy full diagnostic")
-                    .on_press(InspectorAction::CopyLspDiagnostic(diagnostic)),
+                crate::ui_controls::icon_button(
+                    crate::ui_controls::Icon::Copy,
+                    "Copy full diagnostic",
+                )
+                .compact()
+                .on_press(InspectorAction::CopyLspDiagnostic(diagnostic)),
             )
             .padding(cosmic::iced::Padding::ZERO.left(list::label_offset()))
             .into(),

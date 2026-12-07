@@ -234,6 +234,16 @@ pub fn first_prompt<T>(
     cancel: &AtomicBool,
     mut accept: impl FnMut(&str) -> Option<T>,
 ) -> Option<T> {
+    first_prompt_with_images(provider, path, limit, cancel, |prompt, _| accept(prompt))
+}
+
+pub(crate) fn first_prompt_with_images<T>(
+    provider: Provider,
+    path: &Path,
+    limit: u64,
+    cancel: &AtomicBool,
+    mut accept: impl FnMut(&str, bool) -> Option<T>,
+) -> Option<T> {
     use std::os::unix::fs::OpenOptionsExt;
     let mut file = std::fs::File::options()
         .read(true)
@@ -255,8 +265,9 @@ pub fn first_prompt<T>(
         HEAD_CHUNK,
         cancel,
         |reader| {
-            if let Some(prompt) = reader.newest_prompt.as_mut().and_then(Option::take) {
-                accepted = accept(&prompt);
+            if let Some((prompt, has_image)) = reader.newest_prompt.as_mut().and_then(Option::take)
+            {
+                accepted = accept(&prompt, has_image);
             }
             accepted.is_some() || reader.scan.settled_negative()
         },
@@ -341,7 +352,7 @@ struct Records<'a> {
     reply: Option<Vec<u8>>,
     /// The whole text of the prompt the last record held, when a reader
     /// wants each prompt as it is found rather than only the excerpts.
-    newest_prompt: Option<Option<String>>,
+    newest_prompt: Option<Option<(String, bool)>>,
     finder: Finders,
 }
 
@@ -516,10 +527,11 @@ impl<'a> Records<'a> {
                 let message = &value["message"];
                 match message["role"].as_str() {
                     Some("user") => {
-                        if let Some(prompt) = content_text(&message["content"])
+                        let content = &message["content"];
+                        if let Some(prompt) = content_text(content)
                             .and_then(|text| clean_prompt(Provider::Omp, &text))
                         {
-                            self.prompt(prompt);
+                            self.prompt(prompt, contains_image(content));
                         }
                     }
                     Some("assistant") => {
@@ -639,10 +651,11 @@ impl<'a> Records<'a> {
         if let Some(branch) = text(&value["gitBranch"]) {
             self.scan.found.branch = Some(branch);
         }
-        if let Some(prompt) = content_text(&value["message"]["content"])
-            .and_then(|text| clean_prompt(Provider::Claude, &text))
+        let content = &value["message"]["content"];
+        if let Some(prompt) =
+            content_text(content).and_then(|text| clean_prompt(Provider::Claude, &text))
         {
-            self.prompt(prompt);
+            self.prompt(prompt, contains_image(content));
         }
     }
 
@@ -658,10 +671,11 @@ impl<'a> Records<'a> {
                 let item = &payload["item"];
                 match item["type"].as_str() {
                     Some("UserMessage") => {
-                        if let Some(prompt) = content_text(&item["content"])
+                        let content = &item["content"];
+                        if let Some(prompt) = content_text(content)
                             .and_then(|text| clean_prompt(Provider::Codex, &text))
                         {
-                            self.prompt(prompt);
+                            self.prompt(prompt, contains_image(content));
                         }
                     }
                     Some("AgentMessage") => {
@@ -679,7 +693,7 @@ impl<'a> Records<'a> {
                     .as_str()
                     .and_then(|text| clean_prompt(Provider::Codex, text))
                 {
-                    self.prompt(prompt);
+                    self.prompt(prompt, false);
                 }
             }
             (Some("event_msg"), Some("agent_message")) => {
@@ -697,9 +711,9 @@ impl<'a> Records<'a> {
         }
     }
 
-    fn prompt(&mut self, prompt: String) {
+    fn prompt(&mut self, prompt: String, has_image: bool) {
         if let Some(newest) = &mut self.newest_prompt {
-            *newest = Some(prompt.clone());
+            *newest = Some((prompt.clone(), has_image));
         }
         let found = &mut self.scan.found;
         found.prompts += 1;
@@ -796,6 +810,17 @@ fn identity(header: &Value, key: &str) -> Option<(String, PathBuf)> {
 
 /// The text parts of a message's content, which is either text or a list of
 /// typed parts. Parts that are only provider or tool context are left out.
+fn contains_image(content: &Value) -> bool {
+    content.as_array().is_some_and(|parts| {
+        parts.iter().take(32).any(|part| {
+            matches!(
+                part["type"].as_str(),
+                Some("image" | "input_image" | "InputImage")
+            )
+        })
+    })
+}
+
 fn content_text(content: &Value) -> Option<String> {
     if let Some(text) = content.as_str() {
         return Some(text.to_owned());
