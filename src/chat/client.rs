@@ -1802,7 +1802,7 @@ fn read_history_attachment(
     request_id: u64,
 ) -> Result<ServerEnvelope, ipc::FrameError> {
     use ipc::named::{ChatOpenHistory, ChatOpenHistoryReply, Frame};
-    match Frame::decode(bytes)? {
+    match Frame::<ServerEnvelope>::decode(bytes)? {
         Frame::Named(reply)
             if reply.capability() == Some(ChatOpenHistory::CAPABILITY)
                 && reply.request_id == request_id =>
