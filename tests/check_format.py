@@ -25,6 +25,11 @@ CACHE_HELPER = ROOT / "scripts/check-format-cache.py"
 _cargo_spec = importlib.util.spec_from_file_location("cargo_fixture", ROOT / "tests/cargo_fixture.py")
 cargo_fixture = importlib.util.module_from_spec(_cargo_spec)
 _cargo_spec.loader.exec_module(cargo_fixture)
+_rust_spec = importlib.util.spec_from_file_location(
+    "protocol_contract_source", ROOT / "scripts/protocol_contract_source.py",
+)
+rust_source = importlib.util.module_from_spec(_rust_spec)
+_rust_spec.loader.exec_module(rust_source)
 # Bounds only a hang; a passing run returns as soon as the checker exits.
 HANG_GUARD = 60
 
@@ -35,12 +40,41 @@ def workspace_manifests(root):
         yield manifest, tomllib.loads(manifest.read_text())
 
 
-INCLUDE_LITERAL = re.compile(
-    r'(?<!\w)include\s*!\s*(?P<open>[({\[])\s*'
-    r'(?:"(?P<plain>(?:[^"\\]|\\.)*)"|r(?P<hashes>\#*)"(?P<raw>.*?)"(?P=hashes))'
-    r'\s*,?\s*(?P<close>[)}\]])',
-    re.DOTALL,
+RUST_STRING_ESCAPE = re.compile(
+    r'\\(?:u\{([0-9a-fA-F_]+)\}|x([0-9a-fA-F]{2})|(\n\s*)|(.))'
 )
+
+
+def include_paths(source):
+    delimiters = {"(": ")", "[": "]", "{": "}"}
+    if "include" not in source:
+        return
+    tokens = rust_source.rust_tokens(source)
+
+    def unescape(match):
+        unicode, byte, continuation, escaped = match.groups()
+        if unicode is not None:
+            return chr(int(unicode.replace("_", ""), 16))
+        if byte is not None:
+            return chr(int(byte, 16))
+        if continuation is not None:
+            return ""
+        return {"n": "\n", "r": "\r", "t": "\t", "0": "\0",
+                "\\": "\\", '"': '"', "'": "'"}[escaped]
+
+    for index, token in enumerate(tokens):
+        if token not in ("include", "r#include") or len(tokens) < index + 5:
+            continue
+        bang, opening, value, closing = tokens[index + 1:index + 5]
+        if closing == ",":
+            closing = tokens[index + 5] if index + 5 < len(tokens) else None
+        if bang != "!" or opening not in delimiters or closing != delimiters[opening]:
+            continue
+        if value.startswith('"'):
+            yield RUST_STRING_ESCAPE.sub(unescape, value[1:-1])
+        elif value.startswith(('r"', 'r#')):
+            quote = value.index('"')
+            yield value[quote + 1:-quote]
 
 
 def source_includes(root):
@@ -59,16 +93,8 @@ def source_includes(root):
                 for target in targets if "path" in target
             )
     includes = set()
-    delimiters = {"(": ")", "[": "]", "{": "}"}
-    for source in paths:
-        for match in INCLUDE_LITERAL.finditer(source.read_text()):
-            if delimiters[match["open"]] != match["close"]:
-                continue
-            target = match["raw"]
-            if target is None:
-                target = match["plain"]
-                if "\\" in target:
-                    raise ValueError(f"{source}: use a raw string for an escaped include path")
+    for source in sorted(paths):
+        for target in include_paths(source.read_text()):
             if target.endswith(".rs"):
                 includes.add((source.parent / target).resolve().relative_to(root).as_posix())
     return includes
@@ -182,8 +208,12 @@ sys.exit({status})
     def test_discovers_literal_includes_in_examples_and_explicit_workspace_targets(self):
         self.write("Cargo.toml", '[workspace]\nmembers = ["contract"]\n')
         self.write("contract/Cargo.toml", '[[test]]\npath = "../vendor/contract.rs"\n')
-        self.write("examples/first.rs", 'include ! [r##"../src/first.rs"##,];\n')
-        self.write("vendor/contract.rs", 'include! { "../src/contract.rs" }\n')
+        self.write("examples/first.rs", """
+            /// Document include!("not-a-document-target.rs").
+            const EXAMPLE: &str = r#"include!("not-a-string-target.rs")"#;
+            include /* outer /* nested */ comment */ ! [r##"../src/first.rs"##,];
+        """)
+        self.write("vendor/contract.rs", r'include! { /* local path */ "../src/contract\u{2e}rs" }')
         self.write("vendor/third_party.rs", 'include!("../src/ignore.rs");\n')
         subprocess.run(["git", "init", "-q", str(self.root)], check=True)
         subprocess.run(["git", "add", "."], cwd=self.root, check=True)
