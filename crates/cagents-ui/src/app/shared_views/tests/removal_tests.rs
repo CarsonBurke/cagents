@@ -923,6 +923,19 @@ fn a_replacement_registry_clears_refused_and_retrying_worktree_close_notices() {
         Arc::make_mut(&mut app.durable).workspace_model_identity =
             Some(app.workspace_model.identity);
         let (operation, scope, change) = published_close(&mut app, "worktree", &pane);
+        assert_eq!(
+            app.durable.pending_pane_closes[&pane.id]
+                .operation
+                .as_uuid(),
+            operation
+        );
+        let Existence::Closed { tombstone } = &app.card_state(pane.id).unwrap().existence else {
+            panic!("the source-bound close must have a local tombstone");
+        };
+        assert_eq!(
+            tombstone.operation_id.map(|id| id.as_uuid()),
+            Some(operation)
+        );
         let held = view_holding(&app, &scope);
         registry_refuses(&mut app, operation, change, held);
         let notice = app

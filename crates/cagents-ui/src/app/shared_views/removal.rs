@@ -314,6 +314,38 @@ impl Cagents {
         true
     }
 
+    fn record_worktree_close_source(&mut self, card: CardId) {
+        let Some(Some(source)) = self.shared_views.removals.get(&card) else {
+            return;
+        };
+        let (Scope::Worktree { .. }, Change::RemoveSource { registry, .. }) =
+            (&source.scope, &source.change)
+        else {
+            return;
+        };
+        if self.shared_views.detached_closes.contains_key(&card) {
+            return;
+        }
+        let revision = self
+            .workspace_model
+            .views
+            .iter()
+            .find(|view| view.scope == source.scope)
+            .map_or(0, |view| view.revision);
+        let close = PendingPaneClose {
+            registry: *registry,
+            scope: source.scope.clone(),
+            revision,
+            operation: crate::model::OperationId::new(),
+            change: source.change.clone(),
+            placement: None,
+        };
+        // Publish this close only through its source-bound outbox. A view
+        // seed in a new registry must not forward the generic tombstone.
+        self.shared_views.removals.remove(&card);
+        self.shared_views.detached_closes.insert(card, close);
+    }
+
     /// Save the outbox entry with the local tombstone. The publisher may
     /// still be waiting for a seed or a connection when the window exits.
     pub(in crate::app) fn record_detached_close(
@@ -321,6 +353,7 @@ impl Cagents {
         card: CardId,
     ) -> Option<crate::model::OperationId> {
         self.clear_retained_editor_change(card);
+        self.record_worktree_close_source(card);
         if let Some(close) = self.shared_views.detached_closes.get(&card) {
             Arc::make_mut(&mut self.durable)
                 .pending_pane_closes
