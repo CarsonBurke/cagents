@@ -261,25 +261,6 @@ fn checked_draft_permission(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_legacy_draft_preview_cannot_authorize_a_launch_mode() {
-        let legacy = Reply::DraftPermission(Some("bypassPermissions".into()));
-        assert!(checked_draft_permission(legacy).is_err());
-        let verified = crate::wire::DraftPermissionResolution {
-            mode: Some("acceptEdits".into()),
-            apply_remembered: false,
-        };
-        assert_eq!(
-            checked_draft_permission(Reply::DraftPermissionResolved(verified.clone())),
-            Ok(verified)
-        );
-    }
-}
-
 /// What a device's agent listed of its conversations, if it was asked to,
 /// which of them something holds, and the directories they ran in that are
 /// gone.
@@ -319,5 +300,24 @@ pub fn agent(
             missing,
         }),
         _ => Err(unexpected()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_legacy_draft_preview_cannot_authorize_a_launch_mode() {
+        let legacy = Reply::DraftPermission(Some("bypassPermissions".into()));
+        assert!(checked_draft_permission(legacy).is_err());
+        let verified = crate::wire::DraftPermissionResolution {
+            mode: Some("acceptEdits".into()),
+            apply_remembered: false,
+        };
+        assert_eq!(
+            checked_draft_permission(Reply::DraftPermissionResolved(verified.clone())),
+            Ok(verified)
+        );
     }
 }
