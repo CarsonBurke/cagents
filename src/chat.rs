@@ -1341,6 +1341,8 @@ pub enum Intent {
     /// Begin this launch. A conversation the launch names by id is resumed by
     /// the provider's own argv rather than by attaching to a daemon writer.
     Start,
+    /// Mount the selected saved transcript without launching its provider.
+    OpenHistory,
     /// Retry an exact, explicitly requested named launch. Resolve any existing
     /// owner first so a lost start reply cannot create a second provider.
     RetryStart,

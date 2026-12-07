@@ -1916,7 +1916,7 @@ pub(super) struct State {
     view_refusals: HashSet<CardId>,
     /// Transient user intent, never an execution proof. Automatic restoration
     /// cannot acquire this permission; an exact failed History start can retry.
-    explicit_starts: HashMap<CardId, chat::Session>,
+    explicit_starts: HashMap<CardId, (chat::Session, chat::Intent)>,
     /// Starts and restart closes still in flight for a card that has since
     /// been closed, with the conversation each one concerns.
     ///
@@ -10866,7 +10866,7 @@ impl Cagents {
         }
         draft_choice::set(&mut session, &model);
         let (card, task) =
-            self.insert_chat_card_as(session, Some(target.card), false, None, None, None);
+            self.insert_chat_card_as(session, Some(target.card), false, None, None, None, false);
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
             runtime.replace_draft(text_editor::Content::with_text(&draft));
             runtime.replace_attachments(attachments);
@@ -12760,8 +12760,17 @@ impl Cagents {
         user_title: Option<String>,
         draft_from: Option<CardId>,
         reopening: Option<resume_ui::Reopening>,
+        read_history: bool,
     ) -> (CardId, Task<Message>) {
-        self.insert_chat_card_as(session, beside, false, draft_from, user_title, reopening)
+        self.insert_chat_card_as(
+            session,
+            beside,
+            false,
+            draft_from,
+            user_title,
+            reopening,
+            read_history,
+        )
     }
 
     fn insert_chat_card_with_lifetime(
@@ -12772,8 +12781,10 @@ impl Cagents {
         draft_from: Option<CardId>,
         user_title: Option<String>,
     ) -> Task<Message> {
-        self.insert_chat_card_as(session, beside, ephemeral, draft_from, user_title, None)
-            .1
+        self.insert_chat_card_as(
+            session, beside, ephemeral, draft_from, user_title, None, false,
+        )
+        .1
     }
 
     fn insert_chat_card_as(
@@ -12784,6 +12795,7 @@ impl Cagents {
         draft_from: Option<CardId>,
         user_title: Option<String>,
         reopening: Option<resume_ui::Reopening>,
+        read_history: bool,
     ) -> (CardId, Task<Message>) {
         let beside = beside.and_then(|source| {
             let index = self.workspace.order().position(|id| id == source)?;
@@ -12842,8 +12854,9 @@ impl Cagents {
             self.chrome_ui.user_titles.insert(card_id, title);
         }
         if self.history_workspace().is_some()
-            && !session.native_continuity.retains_provider()
-            && session.launch.needs_read_only_history()
+            && (read_history
+                || (!session.native_continuity.retains_provider()
+                    && session.launch.needs_read_only_history()))
         {
             self.retain_local_pane(card_id);
         }
@@ -12869,6 +12882,7 @@ impl Cagents {
                 self.resume_ui.reopening.insert(card_id, reopening);
                 Task::none()
             }
+            None if read_history => self.open_chat(card_id, session, chat::Intent::OpenHistory),
             None => self.open_placed_chat(card_id, session),
         };
         // An automatic placeholder is neither saved nor shared until someone
@@ -12920,7 +12934,8 @@ impl Cagents {
 
     /// Preserve only the exact explicit launch the failed pane was trying.
     pub(super) fn chat_retry_intent(&self, card: CardId, session: &chat::Session) -> chat::Intent {
-        if self.chat_ui.explicit_starts.get(&card) == Some(session)
+        if let Some((request, retry)) = self.chat_ui.explicit_starts.get(&card)
+            && request == session
             && match self.cards.get(&card) {
                 Some(CardRuntime::Failed(_)) => true,
                 Some(CardRuntime::Chat(runtime)) => {
@@ -12929,7 +12944,7 @@ impl Cagents {
                 _ => false,
             }
         {
-            chat::Intent::RetryStart
+            *retry
         } else {
             chat::Intent::Restore
         }
@@ -15034,7 +15049,11 @@ impl Cagents {
             .startup_gate
             .initial_panes
             .chat_intent(card, initial_session, intent);
-        if matches!(intent, chat::Intent::Start | chat::Intent::RetryStart)
+        if intent == chat::Intent::OpenHistory {
+            self.chat_ui
+                .explicit_starts
+                .insert(card, (session.clone(), intent));
+        } else if matches!(intent, chat::Intent::Start | chat::Intent::RetryStart)
             && source.is_none()
             && !terminate_source
             && upgrade_admission.is_none()
@@ -15042,8 +15061,15 @@ impl Cagents {
             && session.launch.session_id.is_some()
             && !session.native_continuity.retains_provider()
         {
-            self.chat_ui.explicit_starts.insert(card, session.clone());
-        } else if self.chat_ui.explicit_starts.get(&card) != Some(&session) {
+            self.chat_ui
+                .explicit_starts
+                .insert(card, (session.clone(), chat::Intent::RetryStart));
+        } else if !self
+            .chat_ui
+            .explicit_starts
+            .get(&card)
+            .is_some_and(|(request, _)| request == &session)
+        {
             self.chat_ui.explicit_starts.remove(&card);
         }
         self.chat_ui.capacity_offers.remove(&card);
@@ -20207,14 +20233,9 @@ impl Cagents {
                 {
                     return Task::none();
                 }
-                if self.chat_retry_intent(target.card, &session) == chat::Intent::RetryStart {
-                    return self.start_chat(
-                        target.card,
-                        session,
-                        chat::Intent::RetryStart,
-                        None,
-                        false,
-                    );
+                let retry = self.chat_retry_intent(target.card, &session);
+                if matches!(retry, chat::Intent::RetryStart | chat::Intent::OpenHistory) {
+                    return self.start_chat(target.card, session, retry, None, false);
                 }
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
