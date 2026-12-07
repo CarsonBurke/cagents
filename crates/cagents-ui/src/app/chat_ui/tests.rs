@@ -7138,7 +7138,7 @@ pub(super) fn publish_runtime(
 }
 
 /// A foreground fixture subagent, "Child", showing `items`.
-fn subagent(
+pub(super) fn subagent(
     id: impl Into<String>,
     status: chat::ToolStatus,
     items: Vec<Arc<chat::Item>>,
