@@ -3730,7 +3730,7 @@ impl ReadConnection {
     }
 
     fn open_socket_until(
-        socket: &Path,
+        socket: &std::path::Path,
         authority: crate::agent_execution::Authority,
         since: u16,
         outdated: impl FnOnce(Option<&str>) -> String,
