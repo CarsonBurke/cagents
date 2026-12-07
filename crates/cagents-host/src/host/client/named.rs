@@ -99,7 +99,7 @@ fn dispatch(
     negotiated: Capabilities,
     pending_transcript: &mut Option<PendingTranscript>,
 ) -> Result<NamedEnvelope, ProtocolError> {
-    use crate::workspace_model::metadata;
+    use crate::{device_service, workspace_model::metadata};
 
     let capability = frame.capability().filter(|&name| negotiated.contains(name));
     match capability {
@@ -209,6 +209,49 @@ fn dispatch(
                 frame.request_id,
                 proof,
                 ReopenObservedProject::CAPABILITY,
+                reply,
+            )
+            .map_err(|error| {
+                ProtocolError::new(ProtocolErrorCode::Internal, error.to_string(), false)
+            })
+        }
+        Some(device_service::editor::Request::CAPABILITY) => {
+            use device_service::editor::Request;
+            let request = frame.decode_payload::<Request>().map_err(|_| {
+                ProtocolError::new(
+                    ProtocolErrorCode::InvalidRequest,
+                    "invalid Device editor request",
+                    false,
+                )
+            })?;
+            let (root, path) = match &request {
+                Request::Read { root, path } | Request::Write { root, path, .. } => (root, path),
+            };
+            // Both editor operations use the baseline Device file admission.
+            // The versioned operation itself runs only under that admission.
+            let baseline = ClientRequest::DeviceOperation {
+                operation: device_service::Operation::Read {
+                    root: root.clone(),
+                    path: path.clone(),
+                },
+            };
+            ensure_request_open(host, &baseline)?;
+            ensure_startup_recovery_request(host, &baseline)?;
+            let gate = control_gate(host);
+            let _shared = gate.shared();
+            ensure_request_open(host, &baseline)?;
+            ensure_startup_recovery_request(host, &baseline)?;
+            super::super::agent_execution::terminals::admit(host, client_id, &baseline)?;
+            super::super::account_lifecycle::admit(host, &baseline)?;
+            super::super::worktree_removal::admit(host, &baseline)?;
+            let reply = device_service::editor::execute(request).map_err(|error| {
+                ProtocolError::new(ProtocolErrorCode::InvalidRequest, error, false)
+            })?;
+            NamedEnvelope::new(
+                frame.version,
+                frame.request_id,
+                proof,
+                Request::CAPABILITY,
                 reply,
             )
             .map_err(|error| {

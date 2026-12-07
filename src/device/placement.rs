@@ -43,6 +43,12 @@ pub fn record(slot: &str, device: Option<&str>) -> io::Result<()> {
     record_at(&path()?, slot, device)
 }
 
+/// Forgets a confirmed local fallback only while `slot` still shows `device`.
+pub fn clear_if_device(slot: &str, device: &str) -> io::Result<()> {
+    super::validate_name(device)?;
+    change_at(&path()?, slot, Change::ClearIf(device))
+}
+
 /// The slot on this computer of the window that shows `device` as
 /// `scoped_slot`, if a switch put it there.
 pub fn origin(device: &str, scoped_slot: &str) -> io::Result<Option<String>> {
@@ -108,13 +114,22 @@ fn read(path: &Path) -> io::Result<Placements> {
 }
 
 fn record_at(path: &Path, slot: &str, device: Option<&str>) -> io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    validate_slot(slot)?;
     let device = device.filter(|device| *device != "local");
     if let Some(device) = device {
         super::validate_name(device)?;
     }
+    change_at(path, slot, Change::Set(device))
+}
+
+enum Change<'a> {
+    Set(Option<&'a str>),
+    ClearIf(&'a str),
+}
+
+fn change_at(path: &Path, slot: &str, change: Change<'_>) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    validate_slot(slot)?;
     let directory = path
         .parent()
         .ok_or_else(|| io::Error::other("window-devices.json has no parent directory"))?;
@@ -124,18 +139,29 @@ fn record_at(path: &Path, slot: &str, device: Option<&str>) -> io::Result<()> {
         crate::instance::owned_lock(&directory.join("window-devices.json.lock"), libc::LOCK_EX)?;
     // A damaged record only costs where windows reopen; start it again
     // rather than refuse every switch.
-    let mut placements = read(path).unwrap_or_else(|error| {
-        tracing::warn!(%error, "replacing an unreadable window device record");
-        Placements::default()
-    });
-    let changed = match device {
-        Some(device) => {
+    let mut placements = match read(path) {
+        Ok(placements) => placements,
+        Err(error) if matches!(change, Change::Set(_)) => {
+            tracing::warn!(%error, "replacing an unreadable window device record");
+            Placements::default()
+        }
+        Err(error) => return Err(error),
+    };
+    let changed = match change {
+        Change::Set(Some(device)) => {
             placements
                 .windows
                 .insert(slot.to_owned(), device.to_owned())
                 != Some(device.into())
         }
-        None => placements.windows.remove(slot).is_some(),
+        Change::Set(None) => placements.windows.remove(slot).is_some(),
+        Change::ClearIf(device) => {
+            placements
+                .windows
+                .get(slot)
+                .is_some_and(|current| current == device)
+                && placements.windows.remove(slot).is_some()
+        }
     };
     if !changed {
         return Ok(());
@@ -194,6 +220,24 @@ mod tests {
         let placements = read(&path).unwrap();
         assert!(!placements.windows.contains_key("primary"));
         assert_eq!(placements.windows["window-2"], "laptop");
+    }
+
+    #[test]
+    fn a_local_launch_only_clears_the_placement_that_triggered_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("window-devices.json");
+        record_at(&path, "primary", Some("old-device")).unwrap();
+        record_at(&path, "primary", Some("new-device")).unwrap();
+
+        change_at(&path, "primary", Change::ClearIf("old-device")).unwrap();
+        assert_eq!(read(&path).unwrap().windows["primary"], "new-device");
+
+        change_at(&path, "primary", Change::ClearIf("new-device")).unwrap();
+        assert!(read(&path).unwrap().windows.is_empty());
+
+        fs::write(&path, b"broken record").unwrap();
+        assert!(change_at(&path, "primary", Change::ClearIf("old-device")).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"broken record");
     }
 
     #[test]

@@ -297,16 +297,24 @@ pub(in crate::app) fn published(
     receipt: EditReceipt,
     after_views: Vec<View>,
 ) -> ModelUpdate {
+    let mut events = publish_updates(request, receipt, after_views);
+    let receipt = events.pop().expect("the publisher reports its receipt");
+    assert!(events.is_empty() || matches!(events.as_slice(), [ModelUpdate::Read(_)]));
+    receipt
+}
+
+pub(in crate::app) fn publish_updates(
+    request: ModelRequest,
+    receipt: EditReceipt,
+    after_views: Vec<View>,
+) -> Vec<ModelUpdate> {
     let model = WorkspaceModel {
         identity: receipt.identity,
         sequence: receipt.sequence,
         views: after_views.clone(),
         ..WorkspaceModel::default()
     };
-    let mut events = published_events(request, receipt, after_views, model);
-    let receipt = events.pop().expect("the publisher reports its receipt");
-    assert!(events.is_empty() || matches!(events.as_slice(), [ModelUpdate::Read(_)]));
-    receipt
+    published_events(request, receipt, after_views, model)
 }
 
 /// Every message from the publisher, including an ownership read before a receipt.

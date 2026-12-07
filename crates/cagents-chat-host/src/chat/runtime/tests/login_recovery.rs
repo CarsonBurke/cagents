@@ -1,10 +1,10 @@
-use super::{LocalHandle, Snapshot, preflight, prepare_python_provider_fixture, until};
+use super::{LocalHandle, Snapshot, Update, preflight, prepare_python_provider_fixture, until};
 use crate::{
     agent::Provider,
     chat::{Command, ItemContent, Launch, PromptMode, Role, Session, protocol},
     model::{LaunchRecipe, TerminalId},
 };
-use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt as _};
+use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt as _, time::Duration};
 
 #[test]
 fn an_antigravity_chat_checks_its_file_sign_in_without_replaying_the_prompt() {
@@ -56,6 +56,7 @@ fn an_antigravity_chat_checks_its_file_sign_in_without_replaying_the_prompt() {
     let (spec, mut adapter) = protocol::create(&source.launch).unwrap();
     let mut initial = adapter.initialize().unwrap();
     let store = preflight(&spec, &mut initial).unwrap();
+    let (finished, completed) = crossbeam_channel::unbounded();
     let handle = LocalHandle::start_owned(
         spec,
         adapter,
@@ -64,7 +65,11 @@ fn an_antigravity_chat_checks_its_file_sign_in_without_replaying_the_prompt() {
         source,
         BTreeMap::new(),
         None,
-        |_| {},
+        move |update| {
+            if let Update::LoginVerificationFinished { recovered } = update {
+                let _ = finished.send(recovered);
+            }
+        },
     )
     .unwrap();
     let original = until(&handle, |snapshot| snapshot.ready).session_id;
@@ -121,46 +126,45 @@ fn an_antigravity_chat_checks_its_file_sign_in_without_replaying_the_prompt() {
         Some(failure.as_str()),
     );
 
-    let verify = || {
+    let verify = |recovered: bool| {
         handle
             .command(Command::ResumeAfterLogin {
                 failure: failure.clone(),
                 expected: None,
             })
             .unwrap();
+        // The fixture changes the probe's inputs between checks. A generic
+        // snapshot generation can advance before this exact check finishes.
+        assert_eq!(
+            completed.recv_timeout(Duration::from_secs(5)).unwrap(),
+            recovered,
+        );
+        let snapshot = handle.snapshot(None).unwrap();
+        assert_eq!(
+            snapshot.error.as_deref(),
+            (!recovered).then_some(failure.as_str())
+        );
+        assert_eq!(snapshot.session_id, original);
+        assert_eq!(snapshot.turn_generation, refused.turn_generation);
+        snapshot
     };
-    verify();
-    let still_signed_out = until(&handle, |snapshot| snapshot.generation > refused.generation);
-    assert_eq!(still_signed_out.error.as_deref(), Some(failure.as_str()));
-    assert_eq!(still_signed_out.session_id, original);
-    assert_eq!(still_signed_out.turn_generation, refused.turn_generation);
+    verify(false);
 
     let incompatible = state.join("version");
     fs::write(&incompatible, b"1.5.23").unwrap();
     fs::remove_file(&signed_out).unwrap();
-    verify();
-    let wrong_version = until(&handle, |snapshot| {
-        snapshot.generation > still_signed_out.generation
-    });
-    assert_eq!(wrong_version.error.as_deref(), Some(failure.as_str()));
+    verify(false);
     fs::remove_file(incompatible).unwrap();
 
     let retired_home = root.join("retired-home");
     fs::rename(&home, &retired_home).unwrap();
     fs::create_dir_all(sign_in.parent().unwrap()).unwrap();
     fs::write(&sign_in, b"a different account's fixture sign-in").unwrap();
-    verify();
-    let replaced_home = until(&handle, |snapshot| {
-        snapshot.generation > wrong_version.generation
-    });
-    assert_eq!(replaced_home.error.as_deref(), Some(failure.as_str()));
+    verify(false);
     fs::remove_dir_all(&home).unwrap();
     fs::rename(retired_home, home).unwrap();
 
-    verify();
-    let recovered = until(&handle, |snapshot| snapshot.error.is_none());
-    assert_eq!(recovered.session_id, original);
-    assert_eq!(recovered.turn_generation, refused.turn_generation);
+    let recovered = verify(true);
     assert_eq!(
         recovered.items, refused.items,
         "the refused user message remains once"

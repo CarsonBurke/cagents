@@ -43,7 +43,7 @@ prepare() {
     figures
     "$ne" env sh -c 'echo first@invalid >"$HOME/.codex/fixture-account-email"
         echo second@invalid >"$HOME/$1/fixture-account-email"' sh "$alternate"
-    if [ "$("$ne" cli account list | awk '$1 ~ /^codex\// {n++} END {print n + 0}')" -lt 2 ]; then
+    if [ "$("$ne" cli --json account list | jq -r '.data.accounts[] | select(.provider == "codex") | .id' | wc -l)" -lt 2 ]; then
         "$ne" cli account link codex "~/$alternate" >/dev/null
     fi
 }
@@ -91,7 +91,7 @@ relaunch() { # theme
         printf "app_theme = \"%s\"\n%s\n" "$1" "$(cat "$settings")" >"$settings"' sh "$1"
     # Fresh figures, checked into the cache the app starts from.
     figures
-    for account in $("$ne" cli account list | awk '$1 ~ /^codex\// {print $1}'); do
+    for account in $("$ne" cli --json account list | jq -r '.data.accounts[] | select(.provider == "codex") | .id'); do
         "$ne" cli account info --account "$account" --refresh >/dev/null
     done
     "$ne" relaunch >/dev/null 2>&1 &

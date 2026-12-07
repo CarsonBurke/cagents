@@ -5997,7 +5997,8 @@ fn an_observed_reopen_cancels_an_outstanding_publication_for_the_previous_close(
                 repository.clone(),
                 remote.name,
                 remote.kind,
-                Some(observed)
+                Some(observed),
+                None,
             ));
         }
         let pending = requests.try_recv_request().expect("queued explicit reopen");
@@ -8994,6 +8995,7 @@ fn an_update_of_another_kind_meets_the_window_reconciled_after_the_edges_before_
         "repo".into(),
         ProjectKind::Git,
         Some(project_close_at(baseline.identity, baseline.sequence)),
+        None,
     ));
     let reopen = requests.try_recv_request().unwrap().reopen.unwrap();
     // A failed reopen reconciles nothing itself; one at a time, it would

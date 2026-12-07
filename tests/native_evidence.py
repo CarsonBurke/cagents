@@ -224,7 +224,6 @@ STUBS = {
                 esac
             done
             # Publish this launch's diagnostics before the harness can see its window.
-            printf '%s\\n' "${CAGENTS_UI_TRACE:-unset}" > "$STUB_LOG/ui-trace"
             env > "$STUB_LOG/ui-env"
             printf '%s\\n' "${RUST_LOG:-unset}" > "$STUB_LOG/ui-rust-log"
             # Replace atomically: a polling reader must never see it empty.
@@ -1252,33 +1251,40 @@ class Evidence(unittest.TestCase):
                 self.assertTrue((self.logs / "ui-ran").is_file())
                 self.run_tool("stop")
 
-    def test_ui_trace_reaches_only_the_session_that_asked_for_it(self) -> None:
+    def test_diagnostics_are_scoped_to_the_session_that_enabled_them(self) -> None:
         self.built()
-        for options, expected in (([], "unset"), (["--ui-trace"], "1"), ([], "unset")):
-            with self.subTest(options=options):
+        workspace_filter = (
+            "cagents=debug,cagentsd=debug,cagents::workspace_pipeline=debug,"
+            "cagents::workspace_projection=trace,warn"
+        )
+        daemon_filter = "cagents_chat_host::chat::runtime=debug,warn"
+        names = {"CAGENTS_UI_TRACE", "CAGENTS_UI_LAUNCH_HANDSHAKE", "CAGENTS_PROJECTION_ORACLE", "RUST_LOG"}
+        cases = (
+            ("default", [], {}),
+            ("UI trace", ["--ui-trace"], {"CAGENTS_UI_TRACE": "1"}),
+            ("launch handshake", ["--launch-handshake"], {"CAGENTS_UI_LAUNCH_HANDSHAKE": "1"}),
+            ("projection oracle", ["--projection-oracle"], {"CAGENTS_PROJECTION_ORACLE": "1"}),
+            ("daemon trace", ["--daemon-trace", daemon_filter], {"RUST_LOG": daemon_filter}),
+            ("workspace trace", ["--workspace-trace"], {"RUST_LOG": workspace_filter}),
+            ("reset", [], {}),
+        )
+        # Every launch verifies all these flags, including the previous
+        # launch's flag even when the next launch enables another one.
+        for mode, options, expected in cases:
+            with self.subTest(mode=mode):
                 (self.logs / "ui-ran").unlink(missing_ok=True)
                 self.run_tool("start", "after", *options)
-                self.assertEqual((self.logs / "ui-trace").read_text(), f"{expected}\n")
-                self.run_tool("stop")
-
-    def test_launch_handshake_reaches_only_the_session_that_asked_for_it(self) -> None:
-        self.built()
-        for options, expected in (([], False), (["--launch-handshake"], True), ([], False)):
-            with self.subTest(options=options):
-                (self.logs / "ui-ran").unlink(missing_ok=True)
-                self.run_tool("start", "after", *options)
-                environment = (self.logs / "ui-env").read_text().splitlines()
-                self.assertEqual("CAGENTS_UI_LAUNCH_HANDSHAKE=1" in environment, expected)
-                self.run_tool("stop")
-
-    def test_projection_oracle_reaches_only_the_session_that_asked_for_it(self) -> None:
-        self.built()
-        for options, expected in (([], False), (["--projection-oracle"], True), ([], False)):
-            with self.subTest(options=options):
-                (self.logs / "ui-ran").unlink(missing_ok=True)
-                self.run_tool("start", "after", *options)
-                environment = (self.logs / "ui-env").read_text().splitlines()
-                self.assertEqual("CAGENTS_PROJECTION_ORACLE=1" in environment, expected)
+                lines = (self.logs / "ui-env").read_text().splitlines()
+                actual = {name: value for name, _, value in (line.partition("=") for line in lines)
+                          if name in names}
+                self.assertEqual(actual, expected)
+                arguments = shlex.split((self.logs / "runner").read_text().splitlines()[-1])
+                if "--daemon-trace" in options:
+                    log = str(self.task / "logs/daemon-after.log")
+                    self.assertEqual(arguments[arguments.index("--daemon-log") + 1], log)
+                else:
+                    self.assertNotIn("--daemon-log", arguments)
+                self.assertNotIn("RUST_LOG=", self.run_tool("cli", "print-env").stdout)
                 self.run_tool("stop")
 
     def test_scoped_ui_fixture_leaves_daemon_env_and_cli_as_user_and_resets_on_next_start(self) -> None:
@@ -1325,32 +1331,7 @@ class Evidence(unittest.TestCase):
         self.assertFalse((self.logs / "runner").exists())
         self.assertTrue(self.lock_is_free(self.native_lock))
 
-    def test_workspace_trace_reaches_only_the_session_that_asked_for_it(self) -> None:
-        self.built()
-        tracing = "cagents=debug,cagentsd=debug,cagents::workspace_pipeline=debug,cagents::workspace_projection=trace,warn"
-        for options, expected in (([], "unset"), (["--workspace-trace"], tracing), ([], "unset")):
-            with self.subTest(options=options):
-                (self.logs / "ui-ran").unlink(missing_ok=True)
-                self.run_tool("start", "after", *options)
-                self.assertEqual((self.logs / "ui-rust-log").read_text(), f"{expected}\n")
-                self.assertNotIn("RUST_LOG=", self.run_tool("cli", "print-env").stdout)
-                self.run_tool("stop")
-
-    def test_daemon_trace_logs_the_daemon_of_only_the_session_that_asked_for_it(self) -> None:
-        self.built()
-        log = str(self.task / "logs/daemon-after.log")
-        for options, expected in (([], None), (["--daemon-trace", "cagents_chat_host::chat::runtime=debug,warn"], log), ([], None)):
-            with self.subTest(options=options):
-                (self.logs / "ui-ran").unlink(missing_ok=True)
-                self.run_tool("start", "after", *options)
-                arguments = shlex.split((self.logs / "runner").read_text().splitlines()[-1])
-                if expected is None:
-                    self.assertNotIn("--daemon-log", arguments)
-                    self.assertEqual((self.logs / "ui-rust-log").read_text(), "unset\n")
-                else:
-                    self.assertEqual(arguments[arguments.index("--daemon-log") + 1], expected)
-                    self.assertEqual((self.logs / "ui-rust-log").read_text(), "cagents_chat_host::chat::runtime=debug,warn\n")
-                self.run_tool("stop")
+    def test_daemon_trace_requires_its_log_filter(self) -> None:
         missing = self.run_tool("start", "after", "--daemon-trace", check=False)
         self.assertEqual(missing.returncode, 2)
         self.assertIn("--daemon-trace needs a RUST_LOG filter", missing.stderr)

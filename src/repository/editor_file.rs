@@ -183,6 +183,12 @@ fn link_target_beneath(root: &Root, link: &Path, target: &Path) -> Option<Option
     Some(Some(resolved.into_iter().collect()))
 }
 
+/// The installed descriptor and any durability failure after publication.
+pub struct PublishedReplacement {
+    pub file: std::fs::File,
+    pub durability_error: Option<String>,
+}
+
 /// Replaces the regular file at `path` beneath `root` with `content`,
 /// keeping its owner, mode, access ACL and extended attributes.
 ///
@@ -198,7 +204,7 @@ pub fn publish_replacement(
     content: &[u8],
     unchanged: impl FnOnce() -> Result<(), String>,
     sync_parent: impl FnOnce(&Root) -> std::io::Result<()>,
-) -> Result<Option<String>, String> {
+) -> Result<PublishedReplacement, String> {
     use std::io::Write;
     let original = fs_safety::open_beneath(root, path).map_err(|error| error.to_string())?;
     let metadata = original.metadata().map_err(|error| error.to_string())?;
@@ -229,7 +235,10 @@ pub fn publish_replacement(
         let _ = fs_safety::unlink_within(&parent, &temporary);
         return Err(error);
     }
-    Ok(sync_parent(&parent).err().map(|error| error.to_string()))
+    Ok(PublishedReplacement {
+        file,
+        durability_error: sync_parent(&parent).err().map(|error| error.to_string()),
+    })
 }
 
 /// Which version of a file a read saw: a different value means the file
