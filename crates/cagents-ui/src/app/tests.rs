@@ -1,5 +1,5 @@
 mod automation_work_authority;
-mod window_close;
+pub(super) mod window_close;
 
 pub(super) const DAEMON_OUTAGE_ERROR: &str = "the daemon closed the connection before responding";
 

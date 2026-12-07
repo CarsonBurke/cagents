@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn attach_writer(app: &mut Cagents, root: &Path) {
+pub(in crate::app) fn attach_writer(app: &mut Cagents, root: &Path) {
     let (writer, _) = SessionRuntime::open(
         root.join("window.sqlite3"),
         crate::model::BootId::new("window-close-save"),
@@ -10,7 +10,7 @@ pub(super) fn attach_writer(app: &mut Cagents, root: &Path) {
     app.session = Some(writer);
 }
 
-pub(super) async fn close_save_reply(task: Task<Message>) -> Message {
+pub(in crate::app) async fn close_save_reply(task: Task<Message>) -> Message {
     let mut stream = iced::runtime::task::into_stream(task).expect("window save task");
     while let Some(action) = stream.next().await {
         if let iced::runtime::Action::Output(cosmic::Action::App(

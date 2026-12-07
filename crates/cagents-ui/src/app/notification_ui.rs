@@ -2662,9 +2662,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn attention_committed_window_close_stops_claiming_viewed_content_during_exit_reap() {
+    #[tokio::test]
+    async fn attention_committed_window_close_stops_claiming_viewed_content_during_exit_reap() {
+        use crate::app::tests::window_close::{attach_writer, close_save_reply};
+
+        let directory = tempfile::tempdir().unwrap();
         let mut app = crate::app::tests::context_inspector_test_app(true);
+        attach_writer(&mut app, directory.path());
         let session = live_session(&mut app);
         let card = app.workspace.focused().unwrap();
         let window = window::Id::unique();
@@ -2675,11 +2679,16 @@ mod tests {
             app.notification_ui.focused_session_for_test(),
             Some(session.id)
         );
-        drop(app.update(Message::WindowCloseRequested(window)));
-        assert!(
-            app.exit.is_some(),
-            "hold the real committed exit before reap completion"
-        );
+        let close = app.update(Message::WindowCloseRequested(window));
+        assert!(app.exit.is_none());
+        let receipt = close_save_reply(close).await;
+        assert!(matches!(
+            &receipt,
+            Message::WindowCloseSaved { result: Ok(()), .. }
+        ));
+        // Deliver the real save receipt and hold the reap task it returns.
+        drop(app.update(receipt));
+        assert!(app.exit.is_some());
         assert!(app.core.main_window_id().is_none());
         assert!(
             app.refresh_ui.focused,
