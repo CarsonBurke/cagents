@@ -1516,6 +1516,31 @@ fn queue_listing(step: &Step) -> Option<Vec<(&str, &str)>> {
     })
 }
 
+/// What the queue lists, each with when it goes.
+fn queue_timing(step: &Step) -> Option<Vec<(&str, chat::QueueDelivery)>> {
+    step.events.iter().rev().find_map(|event| match event {
+        Event::QueueChanged(messages) => Some(
+            messages
+                .iter()
+                .map(|message| (message.text.as_str(), message.delivery))
+                .collect(),
+        ),
+        _ => None,
+    })
+}
+
+/// The text of each of the reader's messages `step` adds to the transcript.
+fn user_texts(step: &Step) -> Vec<&str> {
+    items(step)
+        .into_iter()
+        .filter(|item| item.role == Role::User)
+        .filter_map(|item| match &item.content {
+            ItemContent::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
 fn prompt_texts(frame: &Value) -> Vec<&str> {
     frame["params"]["prompt"]
         .as_array()
@@ -2054,7 +2079,12 @@ fn a_steered_message_takes_the_turn_over_until_the_last_reply() {
     let second = only_write(&step).clone();
     assert_eq!(second["method"], "session/prompt");
     assert_eq!(prompt_texts(&second), ["Also: what is 3+3?"]);
-    assert!(items(&step).iter().any(|item| item.role == Role::User));
+    // Sent, but not yet read: it waits for the agent's next step.
+    assert!(user_texts(&step).is_empty());
+    assert_eq!(
+        queue_timing(&step),
+        Some(vec![("Also: what is 3+3?", chat::QueueDelivery::WithAgent)])
+    );
     assert!(!step.events.contains(&Event::TurnStarted));
     let step = acp
         .receive(reply(
@@ -2090,6 +2120,20 @@ fn a_steered_message_takes_the_turn_over_until_the_last_reply() {
             ..
         }
     )));
+    // The command's result came before the agent read the message.
+    assert!(user_texts(&step).is_empty());
+    let step = acp
+        .receive(update(
+            &session,
+            json!({"sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "3+3 is 6."}}),
+        ))
+        .unwrap();
+    let shown = items(&step);
+    assert_eq!(shown.len(), 2, "{shown:?}");
+    assert_eq!(user_texts(&step), ["Also: what is 3+3?"]);
+    assert_eq!(shown[1].role, Role::Assistant);
+    assert_eq!(queue_timing(&step), Some(Vec::new()));
     let step = acp
         .receive(reply(
             &second,
@@ -2268,8 +2312,12 @@ fn a_steer_auth_or_allowance_refusal_holds_the_queue_after_older_success() {
             assert_eq!(statuses(&settled), [(false, "Ready")]);
             assert!(!acp.queued_turn_pending());
 
+            // The refused steer never reached the agent; it goes first.
             let next = acp.command(send("Retry", PromptMode::Send)).unwrap();
-            assert_eq!(prompt_texts(only_write(&next)), ["one", "two", "Retry"]);
+            assert_eq!(
+                prompt_texts(only_write(&next)),
+                ["More work", "one", "two", "Retry"]
+            );
         }
     }
 }
@@ -2302,7 +2350,7 @@ fn newer_work_can_release_the_queue_after_a_steer_refusal() {
         .iter()
         .find(|frame| frame["method"] == "session/prompt")
         .unwrap();
-    assert_eq!(prompt_texts(prompt), ["one"]);
+    assert_eq!(prompt_texts(prompt), ["More work", "one"]);
 }
 
 #[test]
@@ -2315,14 +2363,14 @@ fn send_now_steers_everything_queued_into_the_running_turn() {
     let step = acp.command(Command::SendQueuedNow).unwrap();
     let steered = only_write(&step).clone();
     assert_eq!(prompt_texts(&steered), ["one", "two"]);
-    assert_eq!(queue_listing(&step), Some(Vec::new()));
     assert_eq!(
-        items(&step)
-            .iter()
-            .filter(|item| item.role == Role::User)
-            .count(),
-        2
+        queue_timing(&step),
+        Some(vec![
+            ("one", chat::QueueDelivery::WithAgent),
+            ("two", chat::QueueDelivery::WithAgent),
+        ])
     );
+    assert!(user_texts(&step).is_empty());
     // Nothing is left for the end of the turn to start.
     let step = acp
         .receive(reply(&first, json!({"stopReason": "end_turn"})))
@@ -2337,6 +2385,585 @@ fn send_now_steers_everything_queued_into_the_running_turn() {
             .all(|frame| frame["method"] != "session/prompt")
     );
     assert_eq!(finished(&step), Some(Kind::Succeeded));
+    // The turn the agent finished under them had them.
+    assert_eq!(user_texts(&step), ["one", "two"]);
+    assert_eq!(queue_listing(&step), Some(Vec::new()));
+}
+
+/// A steer sent while a model response streams is not read by that
+/// response, which began without it, but by the next one, which begins only
+/// once the tools the first one called have returned.
+#[test]
+fn a_steer_sent_mid_response_is_read_by_the_next_response() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    prompt(&mut acp, "Fix the build.");
+    let say = |text: &str| {
+        update(
+            &session,
+            json!({"sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": text}}),
+        )
+    };
+    acp.receive(say("Looking at the error.")).unwrap();
+    let steered = acp
+        .command(send("Use the release profile.", PromptMode::Steer))
+        .unwrap();
+    assert_eq!(
+        queue_timing(&steered),
+        Some(vec![(
+            "Use the release profile.",
+            chat::QueueDelivery::WithAgent
+        )])
+    );
+    // The rest of the response, its usage, and the tools it called, as
+    // Antigravity reports them: none of it has read the message.
+    for frame in [
+        say(" It is a missing import."),
+        update(
+            &session,
+            json!({"sessionUpdate": "usage_update", "used": 12000, "size": 1048576}),
+        ),
+        update(
+            &session,
+            json!({"sessionUpdate": "tool_call", "toolCallId": "build", "kind": "execute",
+                "title": "cargo build", "status": "in_progress"}),
+        ),
+        update(
+            &session,
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "build",
+                "status": "completed", "rawOutput": {"output": "ok", "exit_code": 0}}),
+        ),
+    ] {
+        let step = acp.receive(frame).unwrap();
+        assert!(user_texts(&step).is_empty(), "{:?}", step.events);
+        assert!(queue_listing(&step).is_none());
+    }
+    let step = acp
+        .receive(say("Switching to the release profile."))
+        .unwrap();
+    let shown = items(&step);
+    assert_eq!(user_texts(&step), ["Use the release profile."]);
+    assert_eq!(shown.last().unwrap().role, Role::Assistant);
+    assert_eq!(queue_listing(&step), Some(Vec::new()));
+}
+
+/// A response that only calls tools writes nothing. It reads a steer sent
+/// while the tools before it ran, and shows that it began by its usage,
+/// which Antigravity reports before the calls it made.
+#[test]
+fn a_tool_only_response_reads_a_steer_as_it_reports_its_usage() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    prompt(&mut acp, "Run the tests.");
+    let usage = |used: u64| {
+        update(
+            &session,
+            json!({"sessionUpdate": "usage_update", "used": used, "size": 1048576}),
+        )
+    };
+    let call = |id: &str, status: &str| {
+        update(
+            &session,
+            json!({"sessionUpdate": "tool_call", "toolCallId": id, "kind": "execute",
+                "title": id, "status": status}),
+        )
+    };
+    acp.receive(usage(11000)).unwrap();
+    acp.receive(call("first", "in_progress")).unwrap();
+    acp.command(send("Only the unit tests.", PromptMode::Steer))
+        .unwrap();
+    let step = acp
+        .receive(update(
+            &session,
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "first",
+                "status": "completed"}),
+        ))
+        .unwrap();
+    assert!(user_texts(&step).is_empty());
+    let step = acp.receive(usage(12000)).unwrap();
+    assert_eq!(user_texts(&step), ["Only the unit tests."]);
+    assert_eq!(queue_listing(&step), Some(Vec::new()));
+    // The response's own call comes after the message it read.
+    let step = acp.receive(call("second", "in_progress")).unwrap();
+    assert!(user_texts(&step).is_empty());
+    assert_eq!(items(&step).len(), 1);
+}
+
+/// Antigravity 1.5.25, recorded: a turn stopped before the model read a
+/// steer forgets it. It waits in the queue, held for the reader, and goes
+/// first in their next message's turn.
+#[test]
+fn a_stop_returns_an_unread_steer_to_the_queue() {
+    let mut acp = adapter(&[], None);
+    ready(&mut acp);
+    let first = prompt(&mut acp, "Run `sleep 20; echo FIRST_DONE`.");
+    let steered = acp
+        .command(send("Also say BANANA.", PromptMode::Steer))
+        .unwrap();
+    let steered = only_write(&steered).clone();
+    acp.receive(reply(&first, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    acp.command(Command::Interrupt).unwrap();
+    let ended = acp
+        .receive(reply(&steered, json!({"stopReason": "cancelled"})))
+        .unwrap();
+    assert_eq!(finished(&ended), Some(Kind::Cancelled));
+    assert!(user_texts(&ended).is_empty());
+    assert_eq!(
+        queue_timing(&ended),
+        Some(vec![("Also say BANANA.", chat::QueueDelivery::NextTurn)])
+    );
+    assert!(!acp.queued_turn_pending());
+    let next = acp
+        .command(send("Quote my messages.", PromptMode::Send))
+        .unwrap();
+    assert_eq!(
+        prompt_texts(only_write(&next)),
+        ["Also say BANANA.", "Quote my messages."]
+    );
+    assert_eq!(
+        user_texts(&next),
+        ["Also say BANANA.", "Quote my messages."]
+    );
+}
+
+/// A steer the agent has is not the reader's to take back or move ahead.
+#[test]
+fn a_steer_waiting_to_be_read_cannot_be_removed_or_moved() {
+    let mut acp = adapter(&[], None);
+    ready(&mut acp);
+    prompt(&mut acp, "hold");
+    let step = acp.command(send("more", PromptMode::Steer)).unwrap();
+    let id = queue_listing(&step).unwrap()[0].0.to_owned();
+    let step = acp
+        .command(Command::RemoveQueued { id: id.clone() })
+        .unwrap();
+    assert!(
+        step.events
+            .contains(&Event::QueueRemoval(chat::QueueRemoval {
+                id: id.clone(),
+                removed: false,
+            }))
+    );
+    assert_eq!(
+        queue_timing(&step),
+        Some(vec![("more", chat::QueueDelivery::WithAgent)])
+    );
+    assert!(acp.command(Command::StartQueued { id }).is_err());
+}
+
+/// A response that began before a steer, but has yet to show, does not read
+/// it: Antigravity had sent the model its request without the message.
+#[test]
+fn a_steer_sent_before_the_response_shows_is_read_by_the_next_one() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    prompt(&mut acp, "Fix the build.");
+    acp.command(send("Use the release profile.", PromptMode::Steer))
+        .unwrap();
+    let frames = [
+        json!({"sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "Looking at the error."}}),
+        json!({"sessionUpdate": "usage_update", "used": 12000, "size": 1048576}),
+        json!({"sessionUpdate": "tool_call", "toolCallId": "build", "kind": "execute",
+            "title": "cargo build", "status": "in_progress"}),
+        json!({"sessionUpdate": "tool_call_update", "toolCallId": "build",
+            "status": "completed", "rawOutput": {"output": "ok", "exit_code": 0}}),
+    ];
+    for frame in frames {
+        let step = acp.receive(update(&session, frame)).unwrap();
+        assert!(user_texts(&step).is_empty(), "{:?}", step.events);
+    }
+    let step = acp
+        .receive(update(
+            &session,
+            json!({"sessionUpdate": "usage_update", "used": 13000, "size": 1048576}),
+        ))
+        .unwrap();
+    assert_eq!(user_texts(&step), ["Use the release profile."]);
+}
+
+/// Usage reported while the agent waits on a foreground call that is no
+/// command, such as a page it fetches, is no model response of the turn's,
+/// and reads nothing.
+#[test]
+fn usage_while_the_agent_waits_on_its_tools_reads_no_steer() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    prompt(&mut acp, "Read the release notes.");
+    let usage = || {
+        update(
+            &session,
+            json!({"sessionUpdate": "usage_update", "used": 12000, "size": 1048576}),
+        )
+    };
+    acp.receive(usage()).unwrap();
+    acp.receive(update(
+        &session,
+        json!({"sessionUpdate": "tool_call", "toolCallId": "notes", "kind": "fetch",
+            "title": "https://example.com/notes", "status": "in_progress"}),
+    ))
+    .unwrap();
+    acp.command(send("Only the last release.", PromptMode::Steer))
+        .unwrap();
+    let step = acp.receive(usage()).unwrap();
+    assert!(user_texts(&step).is_empty());
+    assert_eq!(queue_texts(&acp).len(), 1);
+    // The fetch returns and the next response, which only calls tools,
+    // reports its usage: that one read it.
+    acp.receive(update(
+        &session,
+        json!({"sessionUpdate": "tool_call_update", "toolCallId": "notes",
+            "status": "completed"}),
+    ))
+    .unwrap();
+    let step = acp.receive(usage()).unwrap();
+    assert_eq!(user_texts(&step), ["Only the last release."]);
+}
+
+/// A command past its wait before going async runs on in the background,
+/// and the agent goes on under it: the response that reports its usage as
+/// it does, writing nothing, read what was steered while it waited.
+#[test]
+fn a_response_that_goes_on_from_a_command_reads_the_steer_it_waited_under() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    prompt(&mut acp, "Build it.");
+    let usage = || {
+        update(
+            &session,
+            json!({"sessionUpdate": "usage_update", "used": 12000, "size": 1048576}),
+        )
+    };
+    acp.receive(usage()).unwrap();
+    acp.receive(update(
+        &session,
+        json!({"sessionUpdate": "tool_call", "toolCallId": "build", "kind": "execute",
+            "title": "cargo build", "status": "in_progress"}),
+    ))
+    .unwrap();
+    acp.command(send("Use the release profile.", PromptMode::Steer))
+        .unwrap();
+    let step = acp.receive(usage()).unwrap();
+    assert_eq!(user_texts(&step), ["Use the release profile."]);
+    assert!(queue_texts(&acp).is_empty());
+}
+
+/// Usage while only the agent's subagents work, and the agent has written
+/// nothing since, may be theirs: whether Antigravity sends a subagent's on
+/// the parent's session is not known. It reads nothing; the agent's own
+/// next words do.
+#[test]
+fn usage_while_only_subagents_work_reads_no_steer() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    prompt(&mut acp, "Have a subagent list the files.");
+    let call = "call_12362618081845022504";
+    let usage = || {
+        update(
+            &session,
+            json!({"sessionUpdate": "usage_update", "used": 12000, "size": 1048576}),
+        )
+    };
+    acp.receive(usage()).unwrap();
+    acp.receive(update(
+        &session,
+        invoke(call, "File Lister", "List the files.", "in_progress"),
+    ))
+    .unwrap();
+    acp.command(send("Only the source files.", PromptMode::Steer))
+        .unwrap();
+    acp.receive(update(
+        &session,
+        invoke(call, "File Lister", "List the files.", "completed"),
+    ))
+    .unwrap();
+    acp.receive(update(
+        &session,
+        child_command(CHILD, "call_6533409358328079481", "ls -la", "in_progress"),
+    ))
+    .unwrap();
+    assert!(acp.subagents.working());
+    let step = acp.receive(usage()).unwrap();
+    assert!(user_texts(&step).is_empty());
+    assert_eq!(queue_texts(&acp).len(), 1);
+    let step = acp
+        .receive(update(
+            &session,
+            json!({"sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "Only the source files, then."}}),
+        ))
+        .unwrap();
+    assert_eq!(user_texts(&step), ["Only the source files."]);
+}
+
+/// A response that only calls tools while a subagent works may report
+/// usage that is not taken for its own; the call it makes shows it began,
+/// and read what was sent before it.
+#[test]
+fn a_tool_only_response_while_a_subagent_works_reads_the_steer_at_its_call() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    prompt(&mut acp, "Have a subagent list the files.");
+    let call = "call_12362618081845022504";
+    let usage = || {
+        update(
+            &session,
+            json!({"sessionUpdate": "usage_update", "used": 12000, "size": 1048576}),
+        )
+    };
+    acp.receive(usage()).unwrap();
+    acp.receive(update(
+        &session,
+        invoke(call, "File Lister", "List the files.", "in_progress"),
+    ))
+    .unwrap();
+    acp.command(send("Only the source files.", PromptMode::Steer))
+        .unwrap();
+    acp.receive(update(
+        &session,
+        invoke(call, "File Lister", "List the files.", "completed"),
+    ))
+    .unwrap();
+    acp.receive(update(
+        &session,
+        child_command(CHILD, "call_6533409358328079481", "ls -la", "in_progress"),
+    ))
+    .unwrap();
+    acp.receive(usage()).unwrap();
+    assert_eq!(queue_texts(&acp).len(), 1);
+    let step = acp
+        .receive(update(
+            &session,
+            json!({"sessionUpdate": "tool_call", "toolCallId": "status", "kind": "execute",
+                "title": "git status", "status": "in_progress"}),
+        ))
+        .unwrap();
+    assert_eq!(user_texts(&step), ["Only the source files."]);
+    let shown = items(&step);
+    assert_eq!(shown.last().unwrap().role, Role::Assistant, "{shown:?}");
+    assert!(queue_texts(&acp).is_empty());
+}
+
+/// Only a turn the agent finished took what it had yet to read. One that
+/// failed, or that answered a stop as finished, returns it held.
+#[test]
+fn a_turn_that_does_not_finish_returns_an_unread_steer_held() {
+    for (stop, result) in [
+        (false, json!({"stopReason": "max_tokens"})),
+        (false, json!({"stopReason": "refusal"})),
+        (true, json!({"stopReason": "end_turn"})),
+    ] {
+        let mut acp = adapter(&[], None);
+        let session = ready(&mut acp);
+        let first = prompt(&mut acp, "Run the tests.");
+        acp.receive(update(
+            &session,
+            json!({"sessionUpdate": "tool_call", "toolCallId": "tests", "kind": "execute",
+                "title": "cargo test", "status": "in_progress"}),
+        ))
+        .unwrap();
+        acp.command(send("queued", PromptMode::Queue)).unwrap();
+        let steered = acp
+            .command(send("Only the unit tests.", PromptMode::Steer))
+            .unwrap();
+        let steered = only_write(&steered).clone();
+        acp.receive(reply(&first, json!({"stopReason": "end_turn"})))
+            .unwrap();
+        if stop {
+            acp.command(Command::Interrupt).unwrap();
+        }
+        let ended = acp.receive(reply(&steered, result.clone())).unwrap();
+        assert!(finished(&ended).is_some(), "{result}");
+        assert!(user_texts(&ended).is_empty(), "{result}");
+        assert_eq!(
+            queue_timing(&ended),
+            Some(vec![
+                ("Only the unit tests.", chat::QueueDelivery::NextTurn),
+                ("queued", chat::QueueDelivery::NextTurn),
+            ]),
+            "{result}"
+        );
+        assert!(
+            !ended
+                .writes
+                .iter()
+                .any(|frame| frame["method"] == "session/prompt"),
+            "{result}: the queue waits for the reader"
+        );
+        assert!(!acp.queued_turn_pending(), "{result}");
+    }
+}
+
+/// An agent that exits mid-turn forgets what it had yet to read: the
+/// recovered queue holds it, ahead of what was queued for the next turn.
+#[test]
+fn an_unread_steer_is_recovered_held_when_the_agent_exits() {
+    let mut acp = adapter(&[], None);
+    ready(&mut acp);
+    prompt(&mut acp, "hold");
+    acp.command(send("queued", PromptMode::Queue)).unwrap();
+    acp.command(send("steered", PromptMode::Steer)).unwrap();
+    let recovered = acp.recovery_queue().unwrap();
+    assert_eq!(
+        recovered
+            .iter()
+            .map(|message| (message.text.as_str(), message.delivery))
+            .collect::<Vec<_>>(),
+        [
+            ("steered", chat::QueueDelivery::NextTurn),
+            ("queued", chat::QueueDelivery::NextTurn),
+        ]
+    );
+}
+
+/// The text of each message the queue lists now.
+fn queue_texts(acp: &Acp) -> Vec<String> {
+    match acp.queue_listing() {
+        Event::QueueChanged(messages) => messages.into_iter().map(|message| message.text).collect(),
+        _ => unreachable!(),
+    }
+}
+
+fn courier(text: &str) -> Command {
+    send(text, PromptMode::Steer)
+}
+
+/// The courier's message steered into a turn is not the reader's: it stays
+/// out of their queue, and the courier hears it was delivered only once the
+/// agent reads it.
+#[test]
+fn a_courier_steer_is_delivered_when_the_agent_reads_it() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    prompt(&mut acp, "Run the tests.");
+    acp.receive(update(
+        &session,
+        json!({"sessionUpdate": "usage_update", "used": 12000, "size": 1048576}),
+    ))
+    .unwrap();
+    acp.receive(update(
+        &session,
+        json!({"sessionUpdate": "tool_call", "toolCallId": "tests", "kind": "execute",
+            "title": "cargo test", "status": "in_progress"}),
+    ))
+    .unwrap();
+    assert!(acp.courier_steers());
+    let step = acp
+        .courier_steer(courier("From the lead: stop early."))
+        .unwrap();
+    assert_eq!(
+        prompt_texts(only_write(&step)),
+        ["From the lead: stop early."]
+    );
+    assert!(queue_listing(&step).is_none());
+    assert!(queue_texts(&acp).is_empty());
+    assert!(acp.courier_steer_pending());
+    assert!(!acp.courier_steers(), "one at a time");
+    assert!(acp.take_courier_steer().is_none());
+    // Steered by the reader too, theirs alone is listed.
+    let step = acp.command(send("mine", PromptMode::Steer)).unwrap();
+    assert_eq!(queue_listing(&step).unwrap().len(), 1);
+    assert_eq!(acp.recovery_queue().unwrap().len(), 1);
+    acp.receive(update(
+        &session,
+        json!({"sessionUpdate": "tool_call_update", "toolCallId": "tests",
+            "status": "completed"}),
+    ))
+    .unwrap();
+    let step = acp
+        .receive(update(
+            &session,
+            json!({"sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "Stopping early."}}),
+        ))
+        .unwrap();
+    assert_eq!(user_texts(&step), ["From the lead: stop early.", "mine"]);
+    assert!(!acp.courier_steer_pending());
+    assert_eq!(acp.take_courier_steer(), Some(Ok(())));
+    assert!(acp.courier_steers());
+}
+
+/// A courier message the agent let go of unread goes back to the courier,
+/// never to the reader's queue: refused if the agent forgot it, unknown if
+/// the turn failed under it.
+#[test]
+fn a_courier_steer_the_agent_never_read_goes_back_to_the_courier() {
+    use crate::chat::runtime::Rejection;
+    for (stop, result) in [
+        (true, json!({"stopReason": "cancelled"})),
+        (false, json!({"stopReason": "max_tokens"})),
+    ] {
+        let mut acp = adapter(&[], None);
+        let session = ready(&mut acp);
+        let first = prompt(&mut acp, "Run the tests.");
+        acp.receive(update(
+            &session,
+            json!({"sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "Running them."}}),
+        ))
+        .unwrap();
+        let steered = acp.courier_steer(courier("From the lead.")).unwrap();
+        let steered = only_write(&steered).clone();
+        acp.receive(reply(&first, json!({"stopReason": "end_turn"})))
+            .unwrap();
+        if stop {
+            acp.command(Command::Interrupt).unwrap();
+        }
+        let ended = acp.receive(reply(&steered, result.clone())).unwrap();
+        assert!(finished(&ended).is_some(), "{result}");
+        assert!(user_texts(&ended).is_empty(), "{result}");
+        assert!(queue_texts(&acp).is_empty(), "{result}");
+        assert!(!acp.courier_steer_pending(), "{result}");
+        let answer = acp.take_courier_steer();
+        if stop {
+            assert!(
+                matches!(answer, Some(Err(Rejection::Refused(_)))),
+                "{answer:?}"
+            );
+        } else {
+            assert!(
+                matches!(answer, Some(Err(Rejection::Unacknowledged(_)))),
+                "{answer:?}"
+            );
+        }
+    }
+}
+
+/// An agent that refuses the courier's steer never ran it.
+#[test]
+fn a_refused_courier_steer_is_refused_and_leaves_the_queue_alone() {
+    use crate::chat::runtime::Rejection;
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    prompt(&mut acp, "Run the tests.");
+    acp.receive(update(
+        &session,
+        json!({"sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "Running them."}}),
+    ))
+    .unwrap();
+    acp.command(send("queued", PromptMode::Queue)).unwrap();
+    let steered = acp.courier_steer(courier("From the lead.")).unwrap();
+    let steered = only_write(&steered).clone();
+    let step = acp
+        .receive(json!({"jsonrpc": "2.0", "id": steered["id"],
+            "error": {"code": -32603, "message": "busy"}}))
+        .unwrap();
+    assert!(user_texts(&step).is_empty());
+    assert!(
+        !step
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Error { .. }))
+    );
+    assert!(matches!(
+        acp.take_courier_steer(),
+        Some(Err(Rejection::Refused(_)))
+    ));
+    assert_eq!(queue_texts(&acp), ["queued"]);
+    assert!(acp.turn.as_ref().unwrap().queue_blocked_at.is_none());
 }
 
 /// An agent stopped with two prompts open may answer only one of them.

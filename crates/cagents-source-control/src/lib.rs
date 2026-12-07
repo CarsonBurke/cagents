@@ -3,6 +3,7 @@
 
 #[cfg(feature = "host")]
 pub mod device;
+mod files;
 mod history_mutations;
 mod index;
 
@@ -26,14 +27,7 @@ use cagents::repository::{
 
 const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
 
-/// How a device's daemon begins its refusal of a request it can't read,
-/// which is how one from before a request was added answers it.
-pub const UNREADABLE_REQUEST: &str = "The device could not read this request";
-
-/// Whether `error`, a device's refusal, says it predates the request.
-pub fn predates_request(error: &str) -> bool {
-    error.starts_with(UNREADABLE_REQUEST)
-}
+pub use cagents::repository::{UNREADABLE_REQUEST, predates_request};
 
 /// Answers the request against the worktree it names. A device mutation carries
 /// the checkout it selected before acquiring the device lock.
@@ -147,6 +141,15 @@ fn run<E: ProcessExecutor>(
             &branches,
             cancellation,
         )),
+        RepositoryRequest::FileInventory { worktree, previous } => RepositoryReply::FileInventory(
+            service.file_inventory(&worktree, previous, cancellation)?,
+        ),
+        RepositoryRequest::ReadFile(request) => RepositoryReply::File(files::read(&request)?),
+        RepositoryRequest::WriteFile(request) => RepositoryReply::FileWritten(files::write(
+            &request,
+            checkout,
+            cagents::fs_safety::sync_directory,
+        )?),
         RepositoryRequest::CreatePullRequest { request, .. } => {
             RepositoryReply::PullRequestCreated(
                 service

@@ -92,13 +92,14 @@ fn server(
 }
 
 fn server_with_handshake(
-    handshake: ServerMessage,
+    handshake: impl Into<Option<ServerMessage>>,
     serve: impl FnOnce(&mut UnixStream) + Send + 'static,
 ) -> (tempfile::TempDir, PathBuf, JoinHandle<UnixListener>) {
     let directory = tempfile::Builder::new().prefix("dv-").tempdir().unwrap();
     let socket = directory.path().join("selected.sock");
     let listener = crate::descriptor::bind(&socket).unwrap();
     listener.set_nonblocking(true).unwrap();
+    let handshake = handshake.into();
     let worker = thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(3);
         let mut peer = loop {
@@ -116,7 +117,9 @@ fn server_with_handshake(
             .unwrap();
         let hello: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
         assert!(matches!(&hello.request, ClientRequest::Connect { .. }));
-        reply(&mut peer, &hello, handshake);
+        if let Some(handshake) = handshake {
+            reply(&mut peer, &hello, handshake);
+        }
         serve(&mut peer);
         assert!(
             read_frame::<ClientEnvelope>(&mut peer).unwrap().is_none(),
@@ -177,6 +180,106 @@ fn user_request_keeps_readiness_and_authenticates_before_one_device_operation() 
         home()
     );
     assert_eq!(starts.get(), 1);
+    finished(worker);
+}
+
+#[cfg(feature = "ui")]
+#[test]
+fn a_history_check_stops_waiting_for_the_device_handshake_at_its_deadline() {
+    use super::{ReadConnection, ReadFailure};
+
+    let (_directory, socket, worker) = server_with_handshake(None::<ServerMessage>, |_| {});
+    let failure = ReadConnection::open_socket_until(
+        &socket,
+        Authority::default(),
+        PROTOCOL_VERSION,
+        |_| panic!("the private peer did not respond"),
+        Instant::now() + Duration::from_secs(1),
+    )
+    .err()
+    .expect("the handshake must use the history deadline");
+    assert_eq!(
+        failure,
+        ReadFailure::Failed("the device did not answer before the history read deadline".into())
+    );
+    finished(worker);
+}
+
+#[cfg(feature = "ui")]
+#[test]
+fn a_history_check_stops_waiting_for_device_authentication_at_its_deadline() {
+    use super::{ReadConnection, ReadFailure};
+
+    let (_directory, socket, worker) = server(|peer| {
+        let _ = authenticate(peer, &Authority::default());
+        // Keep this exact connection open without acknowledging authentication.
+    });
+    let failure = ReadConnection::open_socket_until(
+        &socket,
+        Authority::default(),
+        PROTOCOL_VERSION,
+        |_| panic!("the private peer supports the history read"),
+        Instant::now() + Duration::from_secs(1),
+    )
+    .err()
+    .expect("authentication must use the history deadline");
+    assert_eq!(
+        failure,
+        ReadFailure::Failed("the device did not answer before the history read deadline".into())
+    );
+    finished(worker);
+}
+
+#[cfg(feature = "ui")]
+#[test]
+fn later_history_requests_use_the_deadline_of_the_same_connection() {
+    use super::{ReadConnection, ReadFailure};
+
+    let (_directory, socket, worker) = server(|peer| {
+        let auth = authenticate(peer, &Authority::default());
+        accepted(peer, &auth);
+        let first: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+        assert!(matches!(
+            &first.request,
+            ClientRequest::DeviceOperation { operation: Operation::ConversationHistory(value) }
+                if value == "first batch"
+        ));
+        reply(
+            peer,
+            &first,
+            ServerMessage::Response {
+                response: ServerResponse::DeviceOperation {
+                    reply: Reply::ConversationHistory("first reply".into()),
+                },
+            },
+        );
+        let second: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+        assert!(matches!(
+            second.request,
+            ClientRequest::DeviceOperation { operation: Operation::ConversationHistory(value) }
+                if value == "second batch"
+        ));
+        // Keep this exact connection open without responding to the second read.
+    });
+    let mut read = ReadConnection::open_socket_until(
+        &socket,
+        Authority::default(),
+        PROTOCOL_VERSION,
+        |_| panic!("the private peer supports the history read"),
+        Instant::now() + Duration::from_secs(1),
+    )
+    .unwrap();
+    assert_eq!(
+        read.request(Operation::ConversationHistory("first batch".into()))
+            .unwrap(),
+        Reply::ConversationHistory("first reply".into())
+    );
+    assert_eq!(
+        read.request(Operation::ConversationHistory("second batch".into()))
+            .unwrap_err(),
+        ReadFailure::Failed("the device did not answer before the history read deadline".into())
+    );
+    drop(read);
     finished(worker);
 }
 

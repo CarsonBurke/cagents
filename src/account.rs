@@ -1507,6 +1507,24 @@ pub fn plan_label(plan: &str) -> String {
     }
 }
 
+/// The plan a `provider`'s account is on, as the app's badge and the CLI
+/// name it: its reported `subscription` identifier made legible, and for
+/// Claude, the profile's `display_name` and any matching multiplier from its
+/// `rate_limit_tier` (see [`claude::plan_name`]). None when nothing names
+/// it; a plan is never inferred from anything else.
+pub fn plan_display(
+    provider: Provider,
+    subscription: Option<&str>,
+    display_name: Option<&str>,
+    rate_limit_tier: Option<&str>,
+) -> Option<String> {
+    let subscription = subscription.map(plan_label);
+    if provider != Provider::Claude {
+        return subscription;
+    }
+    claude::plan_name(subscription.as_deref(), display_name, rate_limit_tier)
+}
+
 /// `weekly_scoped` as `Weekly scoped`: a provider's identifier made legible
 /// for the one place it has to be shown verbatim.
 pub fn humanize(identifier: &str) -> String {
@@ -2481,6 +2499,30 @@ mod tests {
         assert_eq!(plan_label("Max 20x"), "Max 20x");
         assert_eq!(plan_label("Ultra"), "Ultra");
         assert_eq!(plan_label("Fixture-Horizon 37x"), "Fixture-Horizon 37x");
+        // Claude's profile name and matching tier make its badge; another
+        // provider's plan is its own identifier, and nothing names no plan.
+        assert_eq!(
+            plan_display(
+                Provider::Claude,
+                Some("max"),
+                Some("Max"),
+                Some("default_claude_max_20x")
+            )
+            .as_deref(),
+            Some("Max 20x")
+        );
+        assert_eq!(
+            plan_display(
+                Provider::Codex,
+                Some("prolite"),
+                Some("ignored"),
+                Some("default_claude_max_20x")
+            )
+            .as_deref(),
+            Some("Pro Lite")
+        );
+        assert_eq!(plan_display(Provider::Claude, None, None, None), None);
+        assert_eq!(plan_display(Provider::Codex, None, Some("Pro"), None), None);
         assert_eq!(span_label(300 * 60), "5h");
         assert_eq!(span_label(10_080 * 60), "Weekly");
         assert_eq!(span_label(30 * 86_400), "30d");

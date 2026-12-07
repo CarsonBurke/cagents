@@ -19,9 +19,30 @@ struct Entry<'a> {
     current: bool,
     archived: bool,
     identity_conflict: bool,
+    /// The plan as the app's badge names it; null when nothing reports one.
+    plan: Option<String>,
+    /// The provider's raw rate-limit tier, where it reports one.
+    rate_limit_tier: Option<&'a str>,
+    /// How the account stands in the daemon's last reading of it.
+    status: Option<Value>,
+    /// What is left of the window that limits the account most.
+    left: Option<Left<'a>>,
+    /// Unix milliseconds at which that reading was taken.
+    observed_at: Option<u64>,
+    /// The reading is too old, or a window has reset since, to plan on.
+    stale: bool,
+}
+
+#[derive(Serialize)]
+struct Left<'a> {
+    window: &'a str,
+    left_percent: u32,
+    /// Unix seconds, as the provider reports it.
+    resets_at: Option<i64>,
 }
 
 fn entry(account: &AccountInfo) -> Entry<'_> {
+    let usage = account.usage.as_ref();
     Entry {
         id: &account.id,
         provider: account.provider.executable(),
@@ -30,6 +51,18 @@ fn entry(account: &AccountInfo) -> Entry<'_> {
         current: account.selected_by_caller,
         archived: account.archived,
         identity_conflict: account.identity_conflict,
+        plan: account.plan(),
+        rate_limit_tier: usage
+            .and_then(|usage| usage.rate_limit_tier.as_deref())
+            .filter(|tier| !tier.trim().is_empty()),
+        status: usage.map(|usage| super::super::fields::word(usage.status)),
+        left: account.tightest().map(|window| Left {
+            window: &window.window.label,
+            left_percent: super::super::fields::percent(window.remaining_fraction),
+            resets_at: window.window.resets_at,
+        }),
+        observed_at: usage.map(|usage| usage.observed_at),
+        stale: usage.is_some() && account.stale,
     }
 }
 
@@ -42,35 +75,56 @@ pub(super) fn output(report: &Report) -> CommandOutput {
             "no".to_owned()
         }
     };
-    let mut human = super::super::format::table(
+    let rows: Vec<[String; 9]> = report
+        .accounts
+        .iter()
+        .zip(&accounts)
+        .map(|(info, account)| {
+            let (mut left, resets) = super::super::sessions::allowance(
+                &info.remaining,
+                info.usage.as_ref().map(|usage| usage.status),
+                report.sampled_at,
+            );
+            if account.left.is_some() && account.stale {
+                left.push_str(" (stale)");
+            }
+            [
+                account.id.to_string(),
+                account.provider.into(),
+                format!(
+                    "{}{}",
+                    super::display_name(info)
+                        .as_deref()
+                        .unwrap_or("identity unknown"),
+                    if account.identity_conflict {
+                        " (identity conflict)"
+                    } else {
+                        ""
+                    }
+                ),
+                yes_no(account.default),
+                yes_no(account.current),
+                yes_no(account.archived),
+                account
+                    .plan
+                    .as_deref()
+                    .and_then(super::super::format::shown)
+                    .unwrap_or_else(|| "unknown".into()),
+                left,
+                resets.unwrap_or_else(|| "-".into()),
+            ]
+        })
+        .collect();
+    // Only a retained caller account can be archived, so the column shows
+    // only when one is.
+    let archived = accounts.iter().any(|account| account.archived);
+    let mut human = super::super::format::table_of(
         [
-            "ACCOUNT", "PROVIDER", "NAME", "DEFAULT", "CURRENT", "ARCHIVED",
+            "ACCOUNT", "PROVIDER", "NAME", "DEFAULT", "CURRENT", "ARCHIVED", "PLAN", "LEFT",
+            "RESETS",
         ],
-        report
-            .accounts
-            .iter()
-            .map(|info| {
-                let account = entry(info);
-                [
-                    account.id.to_string(),
-                    account.provider.into(),
-                    format!(
-                        "{}{}",
-                        super::display_name(info)
-                            .as_deref()
-                            .unwrap_or("identity unknown"),
-                        if account.identity_conflict {
-                            " (identity conflict)"
-                        } else {
-                            ""
-                        }
-                    ),
-                    yes_no(account.default),
-                    yes_no(account.current),
-                    yes_no(account.archived),
-                ]
-            })
-            .collect(),
+        rows,
+        [true, true, true, true, true, archived, true, true, true],
         "No accounts",
     );
     if !report.diagnostics.is_empty() {
@@ -239,7 +293,7 @@ mod tests {
     }
 
     #[test]
-    fn account_list_preserves_default_and_archived_identity_without_usage_or_recipes() {
+    fn account_list_preserves_default_and_archived_identity_without_usage_bodies_or_recipes() {
         let account = AccountInfo {
             id: cagents::account::Account::system(Provider::Claude).id(),
             provider: Provider::Claude,
@@ -270,13 +324,240 @@ mod tests {
             json!({
                 "id": "claude/system", "provider": "claude", "name": "My account",
                 "default": true, "current": true, "archived": true, "identity_conflict": true,
+                "plan": null, "rate_limit_tier": null, "status": null, "left": null,
+                "observed_at": null, "stale": false,
             })
         );
         assert!(output.human.starts_with("ACCOUNT"));
+        // An archived row keeps the column that says so.
+        assert!(output.human.lines().next().unwrap().contains("ARCHIVED"));
         assert!(output.human.contains("My account (identity conflict)"));
         assert!(!output.human.contains("plan detail"));
         assert!(output.data.get("caller").is_none());
         assert!(output.data["accounts"][0].get("usage").is_none());
         assert!(output.data["accounts"][0].get("environment").is_none());
+    }
+
+    /// A reading from the daemon, as `set_usage` gives an account one: taken
+    /// at `observed` with `windows` of (label, used, resets_at, binding).
+    fn read(
+        account: &mut AccountInfo,
+        status: cagents::account::UsageStatus,
+        plan: (Option<&str>, Option<&str>, Option<&str>),
+        windows: &[(&str, f32, i64, bool)],
+        observed: u64,
+        now: u64,
+    ) {
+        let mut snapshot = cagents::account::UsageSnapshot::state(status, "", observed);
+        snapshot.detail = None;
+        (
+            snapshot.plan,
+            snapshot.plan_display_name,
+            snapshot.rate_limit_tier,
+        ) = (
+            plan.0.map(str::to_owned),
+            plan.1.map(str::to_owned),
+            plan.2.map(str::to_owned),
+        );
+        snapshot.windows = windows
+            .iter()
+            .map(
+                |&(label, used, resets_at, binding)| cagents::account::UsageWindow {
+                    key: label.to_lowercase(),
+                    kind: cagents::account::WindowKind::Weekly,
+                    label: label.into(),
+                    used,
+                    resets_at: Some(resets_at),
+                    span_secs: None,
+                    binding,
+                },
+            )
+            .collect();
+        account.set_usage(snapshot, now);
+    }
+
+    /// The question an agent asks of `account list`: which plan is each
+    /// account on, and how much is left. Plans are named as the app's badge
+    /// names them, an account nothing names reads unknown rather than a
+    /// guess, and another provider's plan is its own.
+    #[test]
+    fn account_list_names_each_plan_and_what_its_tightest_window_has_left() {
+        use cagents::account::UsageStatus;
+        // Unix milliseconds; the readings are a minute old.
+        let now = 1_800_000_000_000;
+        let hours = |n: i64| (now / 1000) as i64 + n * 3_600;
+        let mut max = super::super::account_info("claude/system");
+        read(
+            &mut max,
+            UsageStatus::Ok,
+            (Some("max"), Some("Max"), Some("default_claude_max_20x")),
+            &[
+                ("Session", 0.25, hours(3), false),
+                ("Weekly", 0.5, hours(50), false),
+            ],
+            now - 60_000,
+            now,
+        );
+        let mut ultra = super::super::account_info("claude/a84362d7-c93d-4130-af49-34e6fd23b531");
+        read(
+            &mut ultra,
+            UsageStatus::Limited,
+            (None, Some("Ultra"), Some("default_claude_max_20x")),
+            &[
+                ("Weekly", 1.0, hours(30), true),
+                ("Weekly · Fable", 0.0, hours(30), false),
+            ],
+            now - 60_000,
+            now,
+        );
+        let mut signed_out =
+            super::super::account_info("claude/b31315e3-0d3c-4b5e-9d6f-2f0c3f0e9a11");
+        read(
+            &mut signed_out,
+            UsageStatus::NeedsLogin,
+            (None, None, None),
+            &[],
+            now,
+            now,
+        );
+        let never_read = super::super::account_info("claude/c1d2e3f4-0d3c-4b5e-9d6f-2f0c3f0e9a11");
+        let mut codex = AccountInfo {
+            provider: Provider::Codex,
+            ..super::super::account_info("codex/system")
+        };
+        read(
+            &mut codex,
+            UsageStatus::Ok,
+            (Some("prolite"), None, None),
+            &[("Weekly", 0.625, hours(100), false)],
+            // Old enough that its figures are no basis for a plan.
+            now - 3 * 86_400_000,
+            now,
+        );
+        // Read before its only window reset, so what it has now is unknown.
+        let mut reset = super::super::account_info("claude/d1e2f3a4-0d3c-4b5e-9d6f-2f0c3f0e9a11");
+        read(
+            &mut reset,
+            UsageStatus::Limited,
+            (None, Some("Pro"), None),
+            &[("Session", 1.0, hours(-1), true)],
+            now - 2 * 3_600_000,
+            now,
+        );
+        let report = Report {
+            sampled_at: now,
+            caller: None,
+            accounts: vec![max, ultra, signed_out, never_read, codex, reset],
+            diagnostics: vec![],
+        };
+        let output = output(&report);
+        let accounts = &output.data["accounts"];
+        assert_eq!(accounts[0]["plan"], "Max 20x");
+        assert_eq!(accounts[0]["rate_limit_tier"], "default_claude_max_20x");
+        assert_eq!(accounts[0]["status"], "ok");
+        // The tightest window, since the provider named none binding.
+        assert_eq!(
+            accounts[0]["left"],
+            json!({"window": "Weekly", "left_percent": 50, "resets_at": hours(50)})
+        );
+        assert_eq!(accounts[0]["observed_at"], now - 60_000);
+        assert_eq!(accounts[0]["stale"], false);
+        // A legacy Max tier never renames a reported Ultra plan, and the
+        // window the provider named binding is the one shown.
+        assert_eq!(accounts[1]["plan"], "Ultra");
+        assert_eq!(accounts[1]["status"], "limited");
+        assert_eq!(accounts[1]["left"]["window"], "Weekly");
+        assert_eq!(accounts[1]["left"]["left_percent"], 0);
+        assert_eq!(accounts[2]["plan"], Value::Null);
+        assert_eq!(accounts[2]["status"], "needs_login");
+        assert_eq!(accounts[2]["left"], Value::Null);
+        assert_eq!(accounts[3]["plan"], Value::Null);
+        assert_eq!(accounts[3]["status"], Value::Null);
+        assert_eq!(accounts[3]["stale"], false);
+        assert_eq!(accounts[4]["plan"], "Pro Lite");
+        assert_eq!(accounts[4]["rate_limit_tier"], Value::Null);
+        assert_eq!(accounts[4]["stale"], true);
+
+        let rows: Vec<&str> = output.human.lines().collect();
+        assert_eq!(
+            rows[0].split_whitespace().collect::<Vec<_>>(),
+            [
+                "ACCOUNT", "PROVIDER", "NAME", "DEFAULT", "CURRENT", "PLAN", "LEFT", "RESETS"
+            ],
+            "no row is archived, so that column is left out: {}",
+            output.human
+        );
+        let cells = |row: &str| -> Vec<String> {
+            row.split("  ")
+                .map(str::trim)
+                .filter(|cell| !cell.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+        assert_eq!(
+            cells(rows[1])[5..],
+            ["Max 20x", "50% of Weekly", "in 2 days"],
+            "{}",
+            output.human
+        );
+        assert_eq!(cells(rows[2])[5..], ["Ultra", "0% of Weekly", "in 1 day"]);
+        assert_eq!(cells(rows[3])[5..], ["unknown", "needs sign-in", "-"]);
+        assert_eq!(cells(rows[4])[5..], ["unknown", "allowance unknown", "-"]);
+        assert_eq!(
+            cells(rows[5])[1..],
+            [
+                "codex",
+                "identity unknown",
+                "no",
+                "no",
+                "Pro Lite",
+                "37% of Weekly (stale)",
+                "in 4 days"
+            ]
+        );
+
+        assert_eq!(cells(rows[6])[5..], ["Pro", "reset since last read", "-"]);
+        assert_eq!(accounts[5]["left"], Value::Null);
+
+        // `account info` names the same plans, in its text and its JSON.
+        let info = super::super::human(&report);
+        assert!(
+            info.contains("\nclaude/system  identity unknown\n  Plan: Max 20x (reported tier default_claude_max_20x)\n  Usage: ok, as of 1 min ago (from a usage probe)\n  Session: 75% left; resets in 3 hr ("),
+            "{info}"
+        );
+        assert!(
+            info.contains("  Weekly: 0% left; resets in 1 day ("),
+            "{info}"
+        );
+        assert!(info.contains(") (limits this account)"), "{info}");
+        assert!(
+            info.contains(
+                "  Plan: Pro Lite\n  Usage: ok, as of 3 days ago (from a usage probe); stale"
+            ),
+            "{info}"
+        );
+        assert!(info.contains("claude/c1d2e3f4-0d3c-4b5e-9d6f-2f0c3f0e9a11  identity unknown\n  Plan: unknown\n  Usage: unknown (no cached reading)"), "{info}");
+        // Times read relative to now, never as Unix timestamps.
+        for text in [&info, &output.human] {
+            let longest_number = text
+                .split(|c: char| !c.is_ascii_digit())
+                .map(str::len)
+                .max()
+                .unwrap_or(0);
+            assert!(longest_number < 9, "no raw epochs: {text}");
+        }
+        assert!(
+            info.contains("; stale, read it again with `cagents account info --account codex/system --refresh`"),
+            "{info}"
+        );
+        assert!(
+            info.contains("  Session: 0% left; resets 1 hr ago ("),
+            "{info}"
+        );
+        assert!(info.contains(" (reset passed; refresh required)"), "{info}");
+        let data = super::super::info_json(&report).unwrap();
+        for (index, account) in accounts.as_array().unwrap().iter().enumerate() {
+            assert_eq!(data["accounts"][index]["plan"], account["plan"]);
+        }
     }
 }

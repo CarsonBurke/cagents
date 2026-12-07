@@ -32,6 +32,11 @@ word:
   background  starts a command in the background and waits, silent, for it
               to finish (FAKE_ACP_BACKGROUND_SECONDS, default 20); stopping
               the turn fails the command
+  foreground  runs a command in the foreground and waits for it
+              (FAKE_ACP_FOREGROUND_SECONDS, default 8, or until
+              `release-foreground` exists under FAKE_ACP_STATE), reading what
+              is sent meanwhile only once it returns; stopping the turn fails
+              the command
   subagent    starts a subagent, which asks to run `make check`; refusing
               it leaves the checks unrun, stopping the turn fails it. Add
               "recorded" for two invocations whose child link is on disk,
@@ -69,8 +74,11 @@ removed, allowing the fixture test to observe the closed input before exit.
 
 A prompt sent while a turn runs is answered as Antigravity 1.5.17 answers
 one: the running prompt ends at once with `end_turn`, and the turn goes on
-under the new prompt, answering it before the turn's own reply. Muse's shape
-refuses it as a prompt already running.
+under the new prompt, answering it before the turn's own reply. As Antigravity
+1.5.25 does, it echoes nothing of the new prompt, and reads it only at its
+next model response: once the running step's tools return, after reporting
+the usage of the response it was writing. Stopping the turn first forgets
+it. Muse's shape refuses it as a prompt already running.
 
 For a failed first prompt followed by a successful steer in Antigravity,
 send "Wait for a steer after a prompt failure", then steer with
@@ -89,6 +97,8 @@ Environment switches:
   FAKE_ACP_LOG=FILE         append every frame received, one per line
   FAKE_ACP_BACKGROUND_SECONDS=N
                             how long the `background` turn's command runs
+  FAKE_ACP_FOREGROUND_SECONDS=N
+                            how long the `foreground` turn's command runs
   FAKE_ACP_LONG_STEPS=N     how many rounds the `long` turn runs
   FAKE_ACP_WORK=FILE        Claude Code transcript lines the `work` turn
                             replays, as tests/fixtures/conversation-work.py
@@ -416,6 +426,8 @@ class Session:
             self.mode = (Path(MARKS) / "initial-mode").read_text().strip()
         self.title = None
         self.lock = None
+        # A model response is streaming: written of since its last usage.
+        self.streaming = False
 
     def hold_presence(self):
         """Locks the conversation as the agent does while it has it open."""
@@ -439,15 +451,20 @@ class Session:
     def path(self):
         return Path(STATE) / "sessions" / (self.id + ".jsonl")
 
-    def update(self, update, record=True):
+    def update(self, update, record=True, live=True):
         path = None
         if record and update["sessionUpdate"] in (
                 "user_message_chunk", "agent_message_chunk", "agent_thought_chunk",
                 "tool_call", "tool_call_update", "plan"):
             path = self.path()
             require_fixture_write_target("FAKE_ACP_STATE", path)
-        send({"jsonrpc": "2.0", "method": "session/update",
-              "params": {"sessionId": self.id, "update": update}})
+        if live:
+            send({"jsonrpc": "2.0", "method": "session/update",
+                  "params": {"sessionId": self.id, "update": update}})
+            if update["sessionUpdate"] in ("agent_message_chunk", "agent_thought_chunk"):
+                self.streaming = True
+            elif update["sessionUpdate"] == "usage_update":
+                self.streaming = False
         if path is not None:
             with open_fixture_write("FAKE_ACP_STATE", path, "a") as saved:
                 saved.write(json.dumps(update) + "\n")
@@ -645,20 +662,25 @@ class Agent:
         if SHAPE != "agy" or session is None or session.id not in self.owed:
             return fail(id, -32600, "A prompt is already running")
         blocks = params.get("prompt") or []
-        for block in blocks:
-            session.update({"sessionUpdate": "user_message_chunk", "content": block}, record=True)
         text = " ".join(b.get("text", "") for b in blocks if b.get("type") == "text")
         if text.strip() == "Continue after the first prompt fails":
             fail(self.owed[session.id], -32603, "The first prompt failed its offline check.")
         else:
             reply(self.owed[session.id], {"stopReason": "end_turn", "usage": USAGE})
         self.owed[session.id] = id
-        self.steered.setdefault(session.id, []).append(text)
+        self.steered.setdefault(session.id, []).append((text, blocks))
 
     def answer_steered(self, session):
         """Answers each message sent into the turn with a response of its
-        own."""
-        for text in self.steered.pop(session.id, []):
+        own. A response still streaming ends first, reporting its usage: the
+        model reads a message only as its next response begins, and only then
+        records it, unechoed, for a later load to replay. A stop forgets it."""
+        if self.steered.get(session.id) and session.streaming:
+            self.usage(session)
+        for text, blocks in self.steered.pop(session.id, []):
+            for block in blocks:
+                session.update({"sessionUpdate": "user_message_chunk", "content": block},
+                               live=False)
             self.say(session, "Fake answer to: " + (text.strip().splitlines() or [""])[0][:200])
             self.usage(session)
 
@@ -905,6 +927,8 @@ class Agent:
             stop = self.long(session)
         elif "background" in words:
             stop = self.background(session)
+        elif "foreground" in words:
+            stop = self.foreground(session)
         elif SHAPE == "agy" and {"subagent", "idle"} <= words:
             child = self.start_idle_child(session)
             if "question" in words:
@@ -1343,6 +1367,8 @@ class Agent:
             for start in range(0, len(thought), 16):
                 session.update({"sessionUpdate": "agent_thought_chunk",
                                 "content": {"type": "text", "text": thought[start:start + 16]}})
+            # Antigravity reports a response's usage before its tool calls.
+            self.usage(session)
             for line in (f"git status --short # round {round}",
                          f"cargo check --quiet # round {round}"):
                 call = "call_" + uuid.uuid4().hex[:12]
@@ -1384,6 +1410,32 @@ class Agent:
                         "status": "completed",
                         "rawOutput": {"output": "built\n", "exit_code": 0}})
         self.say(session, "The build finished.")
+        return "end_turn"
+
+    def foreground(self, session):
+        """Antigravity's `run_command` within its `WaitMsBeforeAsync`: the
+        model waits for the command, so what is sent into the turn meanwhile
+        is read only in the response after it returns."""
+        seconds = float(os.environ.get("FAKE_ACP_FOREGROUND_SECONDS", "8"))
+        line = "cargo test --quiet"
+        self.think(session, "Running the tests before answering.")
+        self.usage(session)
+        call = "call_" + str(uuid.uuid4().int)[:19]
+        session.update({"sessionUpdate": "tool_call", "toolCallId": call, "title": line,
+                        "kind": "execute", "status": "in_progress",
+                        "rawInput": {"CommandLine": line, "Cwd": session.cwd,
+                                     "WaitMsBeforeAsync": 600000}})
+        end = time.time() + seconds
+        while time.time() < end and not marked("release-foreground"):
+            if self.pause(0.1, session):
+                session.update({"sessionUpdate": "tool_call_update", "toolCallId": call,
+                                "status": "failed"})
+                return "cancelled"
+        session.update({"sessionUpdate": "tool_call_update", "toolCallId": call,
+                        "status": "completed",
+                        "rawOutput": {"output": "test result: ok. 214 passed\n", "exit_code": 0}})
+        self.answer_steered(session)
+        self.say(session, "The tests pass.")
         return "end_turn"
 
     def start_idle_child(self, session):

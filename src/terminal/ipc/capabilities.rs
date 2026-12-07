@@ -17,6 +17,7 @@ pub enum Capability {
     ChatOpenHistory,
     RecoverTerminal,
     AttachCheckedTerminal,
+    PrepareTerminalTranscript,
 }
 
 impl Capability {
@@ -26,6 +27,7 @@ impl Capability {
         Self::ChatOpenHistory,
         Self::RecoverTerminal,
         Self::AttachCheckedTerminal,
+        Self::PrepareTerminalTranscript,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -35,6 +37,7 @@ impl Capability {
             Self::ChatOpenHistory => "chat.open_history.v1",
             Self::RecoverTerminal => "terminal.recover.v1",
             Self::AttachCheckedTerminal => "terminal.attach_checked.v1",
+            Self::PrepareTerminalTranscript => "terminal.prepare_transcript.v1",
         }
     }
 
@@ -180,6 +183,7 @@ mod tests {
         assert!(names.contains(Capability::WorkspaceSequenceNamed));
         assert!(!names.contains(Capability::RecoverTerminal));
         assert!(!names.contains(Capability::AttachCheckedTerminal));
+        assert!(!names.contains(Capability::PrepareTerminalTranscript));
     }
 
     #[test]

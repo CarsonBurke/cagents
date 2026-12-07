@@ -3,8 +3,27 @@
 use super::*;
 use crate::terminal_ipc::named::{
     AttachCheckedTerminal, AttachCheckedTerminalReply, ChatOpenHistory, ChatOpenHistoryReply,
-    NamedEnvelope, Operation, RecoverTerminal, WorkspaceSequence, WorkspaceSequenceReply,
+    NamedEnvelope, Operation, PrepareTerminalTranscript, RecoverTerminal, WorkspaceSequence,
+    WorkspaceSequenceReply,
 };
+
+/// One exact reservation may ask this connection’s daemon to choose its path.
+pub(super) struct PendingTranscript {
+    pane: crate::model::CardId,
+    terminal: crate::model::TerminalId,
+    path: std::path::PathBuf,
+}
+
+impl PendingTranscript {
+    pub(super) fn for_request(&self, request: &ClientRequest) -> Option<&std::path::Path> {
+        match request {
+            ClientRequest::CompletePendingTerminal {
+                pane, terminal_id, ..
+            } if *pane == self.pane && *terminal_id == self.terminal => Some(&self.path),
+            _ => None,
+        }
+    }
+}
 
 pub(super) fn serve(
     host: &SharedHost,
@@ -13,6 +32,7 @@ pub(super) fn serve(
     delivery: &Arc<DeliveryQueue>,
     frame: NamedEnvelope,
     negotiated: Capabilities,
+    pending_transcript: &mut Option<PendingTranscript>,
 ) -> bool {
     let proof = current_proof(host);
     if let Err(error) = validate_proof(Some(&frame.proof), &proof) {
@@ -47,7 +67,15 @@ pub(super) fn serve(
         None
     };
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        dispatch(host, client_id, stream, &frame, &proof, capability)
+        dispatch(
+            host,
+            client_id,
+            stream,
+            &frame,
+            &proof,
+            capability,
+            pending_transcript,
+        )
     }))
     .unwrap_or_else(|_| {
         Err(ProtocolError::new(
@@ -87,6 +115,7 @@ fn dispatch(
     frame: &NamedEnvelope,
     proof: &HostSessionProof,
     capability: Option<crate::terminal_ipc::capabilities::Capability>,
+    pending_transcript: &mut Option<PendingTranscript>,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
     use crate::workspace_model::metadata;
 
@@ -104,8 +133,9 @@ fn dispatch(
             let request = ClientRequest::ReadWorkspaceMetadata {
                 query: metadata::Query::Sequence,
             };
-            let (response, _, _) = process_wire_request(host, client_id, request, Some(stream))
-                .map_err(WireFailure::reply)?;
+            let (response, _, _) =
+                process_wire_request(host, client_id, request, Some(stream), None)
+                    .map_err(WireFailure::reply)?;
             match response {
                 crate::terminal_ipc::PreparedResponse::Decoded(
                     ServerResponse::WorkspaceMetadata(metadata::Reply::Sequence {
@@ -209,6 +239,35 @@ fn dispatch(
                 },
                 extras,
             )
+        }
+        Some(PrepareTerminalTranscript::CAPABILITY) => {
+            let request = frame
+                .decode_payload::<PrepareTerminalTranscript>()
+                .map_err(|_| {
+                    ProtocolError::new(
+                        ProtocolErrorCode::InvalidRequest,
+                        "invalid terminal transcript request payload",
+                        false,
+                    )
+                })?;
+            let gate = control_gate(host);
+            let _shared = gate.shared();
+            let home = ClientRequest::DeviceOperation {
+                operation: crate::device_service::Operation::Home,
+            };
+            ensure_request_open(host, &home)?;
+            ensure_startup_recovery_request(host, &home)?;
+            super::super::agent_execution::terminals::admit(host, client_id, &home)?;
+            let path = crate::terminal::transcript_path(request.terminal)
+                .filter(|path| path.is_absolute());
+            if let Some(pane) = request.pending_pane {
+                *pending_transcript = path.clone().map(|path| PendingTranscript {
+                    pane,
+                    terminal: request.terminal,
+                    path,
+                });
+            }
+            reply::<PrepareTerminalTranscript>(frame, proof, path, Vec::new())
         }
         _ => Err(ProtocolError::new(
             ProtocolErrorCode::InvalidRequest,

@@ -72,8 +72,22 @@ pub(super) fn execute(command: AccountCommand) -> Result<CommandOutput, AppError
     Ok(CommandOutput {
         command: "account.info",
         human: human(&report),
-        data: serde_json::to_value(report).map_err(|e| AppError::new("account_info", e))?,
+        data: info_json(&report)?,
     })
+}
+
+/// The report as it is, with each account's `plan` named as `account list`
+/// and the app's badge name it.
+fn info_json(report: &Report) -> Result<Value, AppError> {
+    let mut data = serde_json::to_value(report).map_err(|e| AppError::new("account_info", e))?;
+    if let Some(accounts) = data.get_mut("accounts").and_then(Value::as_array_mut) {
+        for (value, account) in accounts.iter_mut().zip(&report.accounts) {
+            if let Some(value) = value.as_object_mut() {
+                value.insert("plan".into(), json!(account.plan()));
+            }
+        }
+    }
+    Ok(data)
 }
 
 fn read_report(
@@ -150,36 +164,76 @@ fn human(report: &Report) -> String {
                 ""
             }
         ));
+        let tier = account
+            .usage
+            .as_ref()
+            .and_then(|usage| usage.rate_limit_tier.as_deref())
+            .and_then(super::format::shown);
+        lines.push(format!(
+            "  Plan: {}{}",
+            account
+                .plan()
+                .as_deref()
+                .and_then(super::format::shown)
+                .unwrap_or_else(|| "unknown".into()),
+            tier.map(|tier| format!(" (reported tier {tier})"))
+                .unwrap_or_default()
+        ));
         if let Some(usage) = &account.usage {
             lines.push(format!(
-                "  {:?}; plan {}; source {:?}, observed {}{}",
-                usage.status,
-                usage.plan.as_deref().unwrap_or("unknown"),
-                usage.source,
-                usage.observed_at,
-                if account.stale { " (stale)" } else { "" }
+                "  Usage: {}, as of {} ({}){}",
+                status_words(usage.status),
+                // A reading is never dated after the report that carries it.
+                super::format::relative_time(
+                    usage.observed_at.min(report.sampled_at),
+                    report.sampled_at
+                ),
+                source_words(usage.source),
+                if account.stale {
+                    format!(
+                        "; stale, read it again with `cagents account info --account {} --refresh`",
+                        account.id
+                    )
+                } else {
+                    String::new()
+                }
             ));
-            if let Some(tier) = &usage.rate_limit_tier {
-                lines.push(format!("  Reported tier: {tier}"));
-            }
+            let tightest = account.tightest();
+            let now_secs = i64::try_from(report.sampled_at / 1000).unwrap_or(i64::MAX);
             for remaining in &account.remaining {
                 lines.push(format!(
-                    "  {}: {:.0}% remaining; resets {}{}",
+                    "  {}: {}% left; {}{}",
                     remaining.window.label,
-                    remaining.remaining_fraction * 100.0,
-                    remaining
-                        .window
-                        .resets_at
-                        .map(|at| at.to_string())
-                        .unwrap_or_else(|| "unknown".into()),
+                    super::fields::percent(remaining.remaining_fraction),
+                    match remaining.window.resets_at.filter(|at| *at >= 0) {
+                        Some(at) => {
+                            let moment = cagents::account::format_local_moment(at, now_secs);
+                            format!(
+                                "resets {}{}",
+                                super::format::relative_time(
+                                    (at as u64).saturating_mul(1000),
+                                    report.sampled_at
+                                ),
+                                if moment.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" ({moment})")
+                                }
+                            )
+                        }
+                        None => "reset time unknown".into(),
+                    },
                     if remaining.reset_elapsed {
                         " (reset passed; refresh required)"
+                    } else if account.remaining.len() > 1
+                        && tightest.is_some_and(|tightest| std::ptr::eq(tightest, remaining))
+                    {
+                        " (limits this account)"
                     } else {
                         ""
                     }
                 ));
             }
-            let now_secs = i64::try_from(report.sampled_at / 1000).unwrap_or(i64::MAX);
             lines.extend(
                 cagents::account::resets::cli_inventory_lines(&usage.resets, now_secs)
                     .into_iter()
@@ -194,7 +248,7 @@ fn human(report: &Report) -> String {
                 }
             }
         } else {
-            lines.push("  Plan usage: unknown (no cached observation)".into());
+            lines.push("  Usage: unknown (no cached reading)".into());
         }
         if let Some(detail) = &account.detail {
             lines.push(format!("  {detail}"));
@@ -207,6 +261,29 @@ fn human(report: &Report) -> String {
             .map(|note| super::format::plain(note)),
     );
     lines.join("\n")
+}
+
+/// How an account stands, as `account info` says it.
+fn status_words(status: cagents::account::UsageStatus) -> &'static str {
+    use cagents::account::UsageStatus;
+    match status {
+        UsageStatus::Ok => "ok",
+        UsageStatus::Warning => "near a limit",
+        UsageStatus::Limited => "limited",
+        UsageStatus::NeedsLogin => "needs sign-in",
+        UsageStatus::Unavailable => "unavailable",
+    }
+}
+
+/// Where a reading came from.
+fn source_words(source: cagents::account::UsageSource) -> &'static str {
+    use cagents::account::UsageSource;
+    match source {
+        UsageSource::Live => "from a running conversation",
+        UsageSource::Probe => "from a usage probe",
+        UsageSource::Cache => "from the shared cache",
+        UsageSource::Recorded => "from the provider's own record",
+    }
 }
 
 /// What the CLI calls an account beside its ID: its label, or else the

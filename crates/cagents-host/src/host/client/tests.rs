@@ -920,12 +920,17 @@ fn a_dropped_exclusive_client_releases_the_queue_even_with_buffered_input() {
     let server_host = Arc::clone(&host);
     let (dispatched, requests) = std::sync::mpsc::channel();
     let server = thread::spawn(move || {
-        serve_connection(server, 1, server_host, |host, client, request, stream| {
-            if matches!(&request, ClientRequest::Shutdown) {
-                dispatched.send(()).unwrap();
-            }
-            process_wire_request(host, client, request, Some(stream))
-        });
+        serve_connection(
+            server,
+            1,
+            server_host,
+            |host, client, request, stream, transcript| {
+                if matches!(&request, ClientRequest::Shutdown) {
+                    dispatched.send(()).unwrap();
+                }
+                process_wire_request(host, client, request, Some(stream), transcript)
+            },
+        );
     });
     let (mut stream, _) = crate::control::ControlClient::from_stream(client)
         .unwrap()
@@ -4350,12 +4355,17 @@ fn a_waiting_attach_leaves_live_events_deliverable() {
     let (waiting, entered) = mpsc::channel();
     let server_host = Arc::clone(&host);
     let server = thread::spawn(move || {
-        serve_connection(peer, 1, server_host, |host, client, request, stream| {
-            if matches!(request, ClientRequest::Attach { .. }) {
-                waiting.send(()).unwrap();
-            }
-            process_wire_request(host, client, request, Some(stream))
-        });
+        serve_connection(
+            peer,
+            1,
+            server_host,
+            |host, client, request, stream, transcript| {
+                if matches!(request, ClientRequest::Attach { .. }) {
+                    waiting.send(()).unwrap();
+                }
+                process_wire_request(host, client, request, Some(stream), transcript)
+            },
+        );
     });
     let mut reader = FrameCodec::new(MAX_FRAME_BYTES);
     wire_control_request(

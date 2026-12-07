@@ -173,9 +173,14 @@ impl WireFailure {
 }
 
 pub(crate) fn serve(stream: UnixStream, client_id: ClientId, host: SharedHost) {
-    serve_connection(stream, client_id, host, |host, client, request, stream| {
-        process_wire_request(host, client, request, Some(stream))
-    });
+    serve_connection(
+        stream,
+        client_id,
+        host,
+        |host, client, request, stream, transcript| {
+            process_wire_request(host, client, request, Some(stream), transcript)
+        },
+    );
 }
 
 /// Lifecycle parks without a timer, so a request that removes a retention
@@ -248,7 +253,7 @@ fn serve_with<R: Into<crate::terminal_ipc::PreparedResponse>>(
     host: SharedHost,
     handle: fn(&SharedHost, ClientId, ClientRequest) -> Result<RequestOutcome<R>, ProtocolError>,
 ) {
-    serve_connection(stream, client_id, host, |host, client, request, _| {
+    serve_connection(stream, client_id, host, |host, client, request, _, _| {
         handle(host, client, request).map_err(WireFailure::from)
     });
 }
@@ -262,6 +267,7 @@ fn serve_connection<R: Into<crate::terminal_ipc::PreparedResponse>>(
         ClientId,
         ClientRequest,
         &UnixStream,
+        Option<&std::path::Path>,
     ) -> Result<RequestOutcome<R>, WireFailure>,
 ) {
     serve_connection_inner(
@@ -294,7 +300,9 @@ pub(super) fn serve_with_fixture_user(
         stream,
         client_id,
         host,
-        |host, client, request, reader| process_wire_request(host, client, request, Some(reader)),
+        |host, client, request, reader, transcript| {
+            process_wire_request(host, client, request, Some(reader), transcript)
+        },
         fixture_user,
     );
 }
@@ -308,6 +316,7 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
         ClientId,
         ClientRequest,
         &UnixStream,
+        Option<&std::path::Path>,
     ) -> Result<RequestOutcome<R>, WireFailure>,
     #[cfg(test)] fixture_user: impl Fn(crate::daemon::PeerCredentials) -> bool,
 ) {
@@ -344,6 +353,7 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
     let mut protocol = None;
     let mut older = None;
     let mut negotiated = Capabilities::default();
+    let mut pending_transcript = None;
     #[cfg(feature = "development")]
     let mut fixture_peer = None;
     loop {
@@ -357,7 +367,15 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
             match frame {
                 Ok(Some(RequestFrame::Baseline(envelope))) => (envelope, Ok(None)),
                 Ok(Some(RequestFrame::Named(frame))) => {
-                    if !named::serve(&host, client_id, &reader, &delivery, frame, negotiated) {
+                    if !named::serve(
+                        &host,
+                        client_id,
+                        &reader,
+                        &delivery,
+                        frame,
+                        negotiated,
+                        &mut pending_transcript,
+                    ) {
                         break;
                     }
                     continue;
@@ -597,8 +615,11 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
         } else {
             None
         };
+        let transcript = pending_transcript
+            .as_ref()
+            .and_then(|recording| recording.for_request(&request));
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            handle(&host, client_id, request, &reader)
+            handle(&host, client_id, request, &reader, transcript)
         }))
         .unwrap_or_else(|_| {
             Err(ProtocolError::new(
@@ -1362,7 +1383,7 @@ pub(super) fn process_request(
     request: ClientRequest,
 ) -> Result<RequestOutcome, ProtocolError> {
     let (response, extras, shutdown) =
-        process_wire_request(host, client_id, request, None).map_err(WireFailure::reply)?;
+        process_wire_request(host, client_id, request, None, None).map_err(WireFailure::reply)?;
     Ok((
         response
             .decode()
@@ -1581,6 +1602,7 @@ fn process_wire_request(
     client_id: ClientId,
     request: ClientRequest,
     stream: Option<&UnixStream>,
+    transcript: Option<&std::path::Path>,
 ) -> Result<RequestOutcome<crate::terminal_ipc::PreparedResponse>, WireFailure> {
     admission(&request, || {
         ensure_request_open(host, &request)?;
@@ -1912,7 +1934,7 @@ fn process_wire_request(
             .map_err(WireFailure::from);
     }
     let (response, extras, shutdown) =
-        process_admitted_request(host, client_id, request, shared, false, stream)?;
+        process_admitted_request(host, client_id, request, shared, false, stream, transcript)?;
     Ok((response.into(), extras, shutdown))
 }
 
@@ -1989,6 +2011,7 @@ fn process_admitted_request(
     mut _shared: Option<Shared<'_>>,
     inventory_close: bool,
     stream: Option<&UnixStream>,
+    transcript: Option<&std::path::Path>,
 ) -> Result<RequestOutcome, ProtocolError> {
     // Adapt the additive request to the established close paths. Its original
     // source is checked under the same lock that selects the resident handle;
@@ -3131,8 +3154,14 @@ fn process_admitted_request(
             options,
         } => {
             tracing::debug!(target: "cagents::pane_open", stage = "spawn_received", terminal = %terminal_id);
-            let terminal =
-                super::state::spawn_pending_terminal(host, client_id, pane, terminal_id, options)?;
+            let terminal = super::state::spawn_pending_terminal(
+                host,
+                client_id,
+                pane,
+                terminal_id,
+                options,
+                transcript,
+            )?;
             HostState::announce_created(host, client_id, terminal.session.id);
             let snapshot = super::state::client_snapshot(host, client_id, terminal.session.id, 0)?;
             let mut extras = snapshot

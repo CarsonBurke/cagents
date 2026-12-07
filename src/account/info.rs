@@ -205,6 +205,16 @@ impl RemainingWindow {
             .collect()
     }
 
+    /// The window that limits an account most: the one the provider named
+    /// binding, or else the one with the least left. A window whose reset
+    /// has passed is no longer read as limiting.
+    pub fn tightest(remaining: &[Self]) -> Option<&Self> {
+        let current = || remaining.iter().filter(|window| !window.reset_elapsed);
+        current().find(|window| window.window.binding).or_else(|| {
+            current().min_by(|a, b| a.remaining_fraction.total_cmp(&b.remaining_fraction))
+        })
+    }
+
     /// Whether a reading this old, with these windows, is too stale to plan on.
     pub fn stale(age_ms: Option<u64>, remaining: &[Self]) -> bool {
         age_ms.is_none_or(|age| age >= super::schedule::DISPLAY_STALE_AFTER)
@@ -213,6 +223,26 @@ impl RemainingWindow {
 }
 
 impl AccountInfo {
+    /// The plan this account is on, named as the app's badge names it, from
+    /// the daemon's last reading of it and otherwise the login it last
+    /// observed. None when neither names one.
+    pub fn plan(&self) -> Option<String> {
+        let usage = self.usage.as_ref();
+        super::plan_display(
+            self.provider,
+            usage
+                .and_then(|usage| usage.plan.as_deref())
+                .or_else(|| self.observed_identity.as_ref()?.plan.as_deref()),
+            usage.and_then(|usage| usage.plan_display_name.as_deref()),
+            usage.and_then(|usage| usage.rate_limit_tier.as_deref()),
+        )
+    }
+
+    /// See [`RemainingWindow::tightest`].
+    pub fn tightest(&self) -> Option<&RemainingWindow> {
+        RemainingWindow::tightest(&self.remaining)
+    }
+
     pub fn set_usage(&mut self, mut usage: UsageSnapshot, now: u64) {
         // Both window lists in account info report the effective binding
         // window, even if the provider did not mark one.

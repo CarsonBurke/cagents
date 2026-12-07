@@ -3,7 +3,7 @@
 
 use std::io::Read;
 
-use crate::model::{HostSessionProof, TerminalId, TerminalSession};
+use crate::model::{CardId, HostSessionProof, TerminalId, TerminalSession};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::{
@@ -94,6 +94,19 @@ pub struct AttachCheckedTerminalReply {
 impl Operation for AttachCheckedTerminal {
     const CAPABILITY: Capability = Capability::AttachCheckedTerminal;
     type Reply = AttachCheckedTerminalReply;
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct PrepareTerminalTranscript {
+    pub terminal: TerminalId,
+    /// Applies the path during completion of this reservation on the same
+    /// connection. An ordinary spawn puts the returned path in its session.
+    pub pending_pane: Option<CardId>,
+}
+
+impl Operation for PrepareTerminalTranscript {
+    const CAPABILITY: Capability = Capability::PrepareTerminalTranscript;
+    type Reply = Option<std::path::PathBuf>;
 }
 
 /// A valid legacy envelope starts with a positive postcard protocol number.
@@ -431,5 +444,49 @@ mod tests {
         )
         .decode_payload::<R::Reply>()
         .unwrap()
+    }
+
+    #[test]
+    fn terminal_prepare_transcript_frames_match_the_recording() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/wire-formats/capabilities/terminal.prepare_transcript.v1.json"
+        ))
+        .unwrap();
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = PrepareTerminalTranscript::CAPABILITY;
+        assert_eq!(fixture["feature"], feature.name());
+        let terminal = TerminalId::from_uuid(uuid::Uuid::from_u128(1));
+        let pane = CardId::from_uuid(uuid::Uuid::from_u128(2));
+        let path = Some(std::path::PathBuf::from(format!(
+            "/device/data/transcripts/{terminal}.log"
+        )));
+        let request = NamedEnvelope::new(
+            283,
+            41,
+            proof.clone(),
+            feature,
+            PrepareTerminalTranscript {
+                terminal,
+                pending_pane: Some(pane),
+            },
+        )
+        .unwrap();
+        let response = NamedEnvelope::new(283, 41, proof, feature, path.clone()).unwrap();
+        for (key, envelope) in [("request", &request), ("response", &response)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            let mut hex = String::new();
+            for byte in bytes {
+                write!(hex, "{byte:02x}").unwrap();
+            }
+            assert_eq!(hex, fixture[key].as_str().unwrap());
+        }
+        let decoded: <PrepareTerminalTranscript as Operation>::Reply =
+            response.decode_payload().unwrap();
+        assert_eq!(decoded, path);
     }
 }

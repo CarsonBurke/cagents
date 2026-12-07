@@ -502,7 +502,10 @@ pub(super) fn account_phrase(account: &SessionAccount, now: u64) -> String {
 
 /// What is left of an account: "17% of Weekly left, resets in 3 days".
 fn allowance_phrase(account: &SessionAccount, now: u64) -> String {
-    match (account.tightest(), allowance(account, now)) {
+    match (
+        account.tightest(),
+        allowance(&account.remaining, account.status, now),
+    ) {
         (None, (unknown, _)) => unknown,
         (Some(_), (left, resets)) => {
             let mut phrase = format!("{left} left");
@@ -517,15 +520,25 @@ fn allowance_phrase(account: &SessionAccount, now: u64) -> String {
     }
 }
 
-/// What is left of an account's tightest window, as a whole percentage
-/// rounded down, such as "17% of Weekly", or why that is not known; and
-/// when the window resets, such as "in 3 days". A listing marks a stale
-/// reading after the percentage.
-fn allowance(account: &SessionAccount, now: u64) -> (String, Option<String>) {
-    let Some(window) = account.tightest() else {
+/// What is left of the tightest of an account's `remaining` windows, as a
+/// whole percentage rounded down, such as "17% of Weekly", or why that is
+/// not known; and when the window resets, such as "in 3 days". A listing
+/// marks a stale reading after the percentage. `status` is how the account
+/// stands, where known.
+pub(super) fn allowance(
+    remaining: &[cagents::account::info::RemainingWindow],
+    status: Option<cagents::account::UsageStatus>,
+    now: u64,
+) -> (String, Option<String>) {
+    use cagents::account::UsageStatus;
+    let Some(window) = cagents::account::info::RemainingWindow::tightest(remaining) else {
         return (
-            match account.status {
-                Some(cagents::account::UsageStatus::NeedsLogin) => "needs sign-in",
+            match status {
+                Some(UsageStatus::NeedsLogin) => "needs sign-in",
+                // Every window it read has reset since, so what is left now
+                // is not known until it is read again.
+                _ if !remaining.is_empty() => "reset since last read",
+                Some(UsageStatus::Limited) => "limited",
                 _ => "allowance unknown",
             }
             .into(),
@@ -731,7 +744,7 @@ pub(super) fn list_human<'a>(
             accounts
                 .iter()
                 .map(|account| {
-                    let (mut left, resets) = allowance(account, now);
+                    let (mut left, resets) = allowance(&account.remaining, account.status, now);
                     if account.stale {
                         left.push_str(" (stale)");
                     }
