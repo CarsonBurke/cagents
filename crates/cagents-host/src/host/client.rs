@@ -3459,15 +3459,7 @@ fn process_admitted_request(
             terminal_id,
             generation,
         } => {
-            let handle = host
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .redraw_ack_handle(client_id, terminal_id, generation)?;
-            let source = host
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .redraw_source(client_id, terminal_id, generation);
-            handle.acknowledge_redraw(source);
+            super::state::acknowledge_redraw(host, client_id, terminal_id, generation)?;
             Ok((ServerResponse::Accepted, Vec::new(), false))
         }
         ClientRequest::ShutdownTerminal { terminal_id } => {
