@@ -11,16 +11,23 @@ pub enum Revalidation {
     NotModified,
     /// Changed, or there was nothing to compare with: the validator to send
     /// next time, when GitHub returned one, what the resource now holds, and
-    /// GitHub's time when it answered, to compare its dates with.
+    /// GitHub's time when it answered, to compare its dates with, and
+    /// whether it answered within a signed-in account's rate limit rather
+    /// than the anonymous one, which gh falls back to for a public
+    /// repository on a host it holds no token for.
     Modified {
         etag: Option<String>,
         body: Vec<u8>,
         date: Option<jiff::Timestamp>,
+        signed_in: bool,
     },
     /// GitHub refuses the resource itself, such as the issues of a repository
     /// that disabled them, so asking again soon would be refused again.
     Refused,
 }
+
+/// The hourly core limit GitHub grants a request that carries no token.
+const ANONYMOUS_RATE_LIMIT: &str = "60";
 
 /// How long after a push a pull request with no checks may still get some.
 const CHECKS_START_WITHIN: Duration = Duration::from_secs(10 * 60);
@@ -96,6 +103,8 @@ impl<E: ProcessExecutor> GitHubService<E> {
                                 .parse_timestamp(date)
                                 .ok()
                         }),
+                        signed_in: response_header(head, "x-ratelimit-limit")
+                            .is_some_and(|limit| limit != ANONYMOUS_RATE_LIMIT),
                     })
                 }
                 Err(error) if error.rate_limit().is_some() => {
@@ -299,6 +308,7 @@ mod tests {
                 etag: Some("W/\"next\"".into()),
                 body: b"[{\"number\":1}]".to_vec(),
                 date: Some("2026-11-12T23:59:35Z".parse().unwrap()),
+                signed_in: false,
             }
         );
     }
