@@ -5766,7 +5766,7 @@ fn named_device_terminal_recovery_replays_once_and_binds_both_reads_to_its_worke
         open: Some(Box::new(TerminalRecoveryOpen {
             explicit_retry: true,
             options: Default::default(),
-            capture: Some(capture.clone()),
+            capture: Some(Box::new(capture.clone())),
         })),
     };
     assert!(
