@@ -7604,15 +7604,15 @@ impl TerminalRedraw {
         if generation != 0
             && let Some(worker) = self.worker.get().and_then(|worker| worker.upgrade())
         {
-            self.broadcast(generation, &worker);
+            self.broadcast(generation, &worker, Recipients::Acknowledged);
         }
     }
 
-    fn broadcast(&self, generation: u64, worker: &TerminalHandle) {
+    fn broadcast(&self, generation: u64, worker: &TerminalHandle, recipients: Recipients) {
         // A visual callback can fail without taking down the dispatcher or
         // dropping a terminal event that still needs to be recorded.
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            broadcast_redraw(&self.host, self.terminal_id, generation, worker);
+            broadcast_redraw_to(&self.host, self.terminal_id, generation, worker, recipients);
         }));
     }
 
@@ -7630,8 +7630,10 @@ impl TerminalRedraw {
         if retires_surface {
             // The published grid may still have a queued visual wake. Give
             // visible readers its frame before the event can hibernate their
-            // surface. A clean root exit leaves presentation active.
-            self.broadcast(worker.generation(), worker);
+            // surface. A clean root exit leaves presentation active. A
+            // subscriber still drawing its last frame gets this one too: it
+            // stops acknowledging once its surface retires.
+            self.broadcast(worker.generation(), worker, Recipients::Final);
         }
         record_event_from(&self.host, self.terminal_id, event, Some(worker));
         if completed {
@@ -7692,9 +7694,14 @@ impl HostHold {
 /// `Redraw` remains the message for a subscriber with no recorded base — attach,
 /// resume and reveal still fetch a full grid through the request path.
 ///
-/// The acknowledge/credit protocol is untouched: the worker still withholds the
-/// next capture until the client acknowledges this generation, so the daemon
-/// cannot run ahead of the UI.
+/// The worker's capture credit is shared: it captures again once any visible
+/// subscriber acknowledges, so the fastest one sets the pace. Each subscriber
+/// still holds at most one unacknowledged frame. A redraw skips a subscriber
+/// that has not acknowledged the last frame it was sent, and its
+/// acknowledgement brings it the current screen ([`acknowledge_redraw`]). A
+/// slow subscriber beside a fast one, such as a device window over ssh beside
+/// the phone, so skips frames instead of filling its delivery queue with
+/// frames that cannot be coalesced until the daemon disconnects it.
 ///
 /// Building wire rows copies every changed cell, and every cell of a full
 /// repaint, once per subscriber. That work happens outside the host lock,
@@ -7705,11 +7712,40 @@ impl HostHold {
 /// and queuing it happen under one hold, so the queue holds frames in the
 /// order they were recorded and every delta is relative to the frame queued
 /// before it.
+#[cfg(test)]
 fn broadcast_redraw(
     host: &Weak<HostLock>,
     terminal_id: TerminalId,
     generation: u64,
     worker: &TerminalHandle,
+) {
+    broadcast_redraw_to(
+        host,
+        terminal_id,
+        generation,
+        worker,
+        Recipients::Acknowledged,
+    );
+}
+
+/// Which visible subscribers a redraw broadcast may send a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Recipients {
+    /// Each subscriber that acknowledged the last frame it was sent.
+    Acknowledged,
+    /// Every subscriber: the last screen before an exit retires surfaces.
+    Final,
+    /// Only this subscriber, which just acknowledged the frame it held while
+    /// a redraw skipped it.
+    Owed(ClientId),
+}
+
+fn broadcast_redraw_to(
+    host: &Weak<HostLock>,
+    terminal_id: TerminalId,
+    generation: u64,
+    worker: &TerminalHandle,
+    recipients: Recipients,
 ) {
     let Some(host) = host.upgrade() else {
         return;
@@ -7718,7 +7754,7 @@ fn broadcast_redraw(
     let planned = {
         let mut state = host.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         hold.acquired();
-        let planned = plan_redraw(&mut state, terminal_id, generation, worker);
+        let planned = plan_redraw(&mut state, terminal_id, generation, worker, recipients);
         hold.released();
         planned
     };
@@ -7740,6 +7776,43 @@ fn broadcast_redraw(
     // Dropped here, outside the lock: the replaced bases free the rows only
     // they still referenced, and refused frames free their wire rows.
     drop(committed);
+}
+
+/// Settles a subscriber's `AcknowledgeRedraw`. One host hold records it; the
+/// worker's capture credit is returned after releasing the lock, since that
+/// may wake the host synchronously. A subscriber a redraw skipped while this
+/// frame was in flight is then sent the current screen, as a delta against
+/// the frame it just acknowledged.
+pub(in crate::host) fn acknowledge_redraw(
+    host: &SharedHost,
+    client_id: ClientId,
+    terminal_id: TerminalId,
+    generation: u64,
+) -> Result<(), ProtocolError> {
+    let acknowledgement = host
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .acknowledge_redraw(client_id, terminal_id, generation)?;
+    let presentation::RedrawAcknowledgement {
+        handle,
+        source,
+        owed,
+    } = acknowledgement;
+    handle.acknowledge_redraw(source);
+    if owed {
+        // As on the redraw dispatcher, a failed visual callback must not take
+        // down the connection that acknowledged.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            broadcast_redraw_to(
+                &Arc::downgrade(host),
+                terminal_id,
+                handle.generation(),
+                &handle,
+                Recipients::Owed(client_id),
+            );
+        }));
+    }
+    Ok(())
 }
 
 /// A repaint whose subscriber state was read under the host lock, to be
@@ -7789,6 +7862,7 @@ fn plan_redraw(
     terminal_id: TerminalId,
     generation: u64,
     worker: &TerminalHandle,
+    recipients: Recipients,
 ) -> Vec<PlannedFrame> {
     // Retirement does not drain queued callbacks. Validate the original
     // worker under the same lock as visibility and viewport work; an earlier
@@ -7822,6 +7896,11 @@ fn plan_redraw(
     let capture = worker.snapshot();
     let mut planned = Vec::new();
     for client_id in visible {
+        if let Recipients::Owed(owed) = recipients
+            && owed != client_id
+        {
+            continue;
+        }
         // A closed connection refuses every frame. Building one for it would
         // only free it under the commit's hold.
         let Some(delivery) = state
@@ -7865,6 +7944,15 @@ fn plan_redraw(
             }
             view.advance(capture.generation);
             revision = view.revision;
+        }
+        // One frame in flight per subscriber. Snapshots cannot be coalesced
+        // in its delivery queue, so pushing every capture the fastest
+        // subscriber paces would overflow a slower one.
+        if recipients != Recipients::Final
+            && recorded.is_some_and(|sent| sent.snapshot.generation > view.acknowledged)
+        {
+            view.owed = true;
+            continue;
         }
         let mut projected = (*capture).clone();
         projected.generation = revision;

@@ -295,6 +295,8 @@ fn held_old_completion_and_wake_cannot_advance_or_hide_a_same_id_successor() {
             assert_eq!(view.source_generation, 3);
             view.revision
         };
+        // The subscriber draws it, which releases its next frame.
+        acknowledge_redraw(&shared, 1, id, first_revision).unwrap();
         successor.publish(4);
         deliver(&successor_pending);
         {
@@ -407,6 +409,8 @@ fn an_unavailable_redraw_slot_still_delivers_the_frame() {
     assert_eq!(stream.acknowledged_generation(), 0);
     assert!(pending.try_recv().unwrap().upgrade().is_none());
 
+    // The subscriber draws it, which releases its next frame.
+    acknowledge_redraw(&shared, 1, id, 1).unwrap();
     stream.publish(2);
     deliver(&pending);
     assert_eq!(shared.lock().unwrap().redraw_source(1, id, 2), 2);

@@ -9,7 +9,14 @@ pub(super) struct Viewport {
     pub focused: bool,
     pub source_generation: u64,
     pub revision: u64,
+    /// The worker generation of the capture this viewport was last sent.
     pub acknowledged_source: u64,
+    /// The newest presentation revision the subscriber acknowledged drawing.
+    pub acknowledged: u64,
+    /// Whether a redraw skipped this subscriber because it had not yet
+    /// acknowledged the frame it was last sent. Its acknowledgement brings it
+    /// the current screen.
+    pub owed: bool,
 }
 impl Viewport {
     /// Numbers a new presentation of `source`, always above the last one.
@@ -79,10 +86,14 @@ impl HostState {
         id: TerminalId,
         after: u64,
     ) {
-        // Replay suppression carries no finite client cursor. Rebase above
-        // both departed views and still-connected views: the replacement
-        // connection can attach before the old socket unregisters.
-        let after = if after == crate::terminal_ipc::SUPPRESS_GRID_REPLAY {
+        // Replay suppression carries no finite client cursor, and a client
+        // with no grid (cursor 0) may still carry the acknowledgement
+        // watermark of an earlier attachment. Rebase above both departed
+        // views and still-connected views: the replacement connection can
+        // attach before the old socket unregisters. Numbered below that
+        // watermark, the client would acknowledge none of its frames, and a
+        // redraw sends nothing more to a subscriber that has not.
+        let after = if after == 0 || after == crate::terminal_ipc::SUPPRESS_GRID_REPLAY {
             let retained = self
                 .terminals
                 .get(&id)
@@ -250,6 +261,45 @@ impl HostState {
             0
         }
     }
+    /// Records that `client` drew `generation`, in one hold: the worker
+    /// generation whose capture credit it returns, and whether the subscriber
+    /// is owed the screen a redraw withheld from it meanwhile.
+    pub(in crate::host) fn acknowledge_redraw(
+        &mut self,
+        client: ClientId,
+        id: TerminalId,
+        generation: u64,
+    ) -> Result<RedrawAcknowledgement, ProtocolError> {
+        let handle = self.redraw_ack_handle(client, id, generation)?;
+        let source = self.redraw_source(client, id, generation);
+        let sent = self.subscriptions.sent.get_mut(&(client, id)).map(|sent| {
+            // The subscriber drew this frame, so it holds it: a delta
+            // against it is safe even if it was a snapshot reply its
+            // connection queued after the lock. Only an acknowledgement
+            // that follows the recording says so; one of an equal number
+            // from before, such as of the screen a hibernated view gave
+            // up, does not.
+            if generation >= sent.snapshot.generation {
+                sent.queued = true;
+            }
+            sent.snapshot.generation
+        });
+        let owed = self
+            .subscriptions
+            .viewports
+            .get_mut(&(client, id))
+            .is_some_and(|view| {
+                view.acknowledged = view.acknowledged.max(generation);
+                // An acknowledgement of an older frame still leaves the last
+                // one in flight; the subscriber stays owed until it draws it.
+                sent.is_none_or(|sent| sent <= view.acknowledged) && std::mem::take(&mut view.owed)
+            });
+        Ok(RedrawAcknowledgement {
+            handle,
+            source,
+            owed,
+        })
+    }
     fn notify_viewport(&mut self, client: ClientId, id: TerminalId) {
         let generation = self.presentation_revision(client, id);
         if let Some(delivery) = self.clients.get(&client) {
@@ -262,6 +312,16 @@ impl HostState {
             ));
         }
     }
+}
+
+/// What one `AcknowledgeRedraw` settled under the host lock, to act on after
+/// releasing it.
+pub(in crate::host) struct RedrawAcknowledgement {
+    pub handle: TerminalHandle,
+    /// The worker generation whose capture credit this returns, or 0.
+    pub source: u64,
+    /// Whether to send the subscriber the screen it was skipped for.
+    pub owed: bool,
 }
 
 /// Validates a capture taken outside the lock, once the lock is held again.

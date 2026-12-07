@@ -56,8 +56,8 @@ fn text(snapshot: &RenderSnapshot) -> Vec<String> {
         .collect()
 }
 
-/// A terminal with one visible subscriber, which already holds the frame of
-/// generation 1, delivered by a committed broadcast.
+/// A terminal with one visible subscriber, which already drew and
+/// acknowledged the frame of generation 1, delivered by a committed broadcast.
 struct Fixture {
     shared: SharedHost,
     id: TerminalId,
@@ -102,7 +102,29 @@ impl Fixture {
             1,
             &fixture.stream.handle,
         );
+        fixture.acknowledge(1, 1);
         fixture
+    }
+
+    /// Acknowledges `generation` for `client` as its connection does.
+    fn acknowledge(&self, client: ClientId, generation: u64) {
+        acknowledge_redraw(&self.shared, client, self.id, generation).unwrap();
+    }
+
+    /// The generation of the frame last recorded as sent to `client`.
+    fn last_sent(&self, client: ClientId) -> u64 {
+        self.shared
+            .lock()
+            .unwrap()
+            .subscriptions
+            .last_sent(client, self.id)
+            .unwrap()
+            .generation
+    }
+
+    /// The subscriber draws and acknowledges every frame it was sent.
+    fn acknowledge_sent(&self, client: ClientId) {
+        self.acknowledge(client, self.last_sent(client));
     }
 
     /// Publishes the next grid, replacing one row so the delta is not empty.
@@ -120,6 +142,7 @@ impl Fixture {
             self.id,
             generation,
             &self.stream.handle,
+            Recipients::Acknowledged,
         )
     }
 
@@ -175,6 +198,8 @@ impl Fixture {
 struct Replay {
     screen: Option<RenderSnapshot>,
     frames: Vec<u64>,
+    /// How many pushed frames were row deltas.
+    deltas: usize,
     /// A `Redraw` newer than the screen, which makes the client fetch.
     pending_redraw: Option<u64>,
     /// The client re-requested a full grid after a reply it could not apply.
@@ -188,6 +213,7 @@ fn replay(delivery: &DeliveryQueue, id: TerminalId, mut snapshot_pending: bool) 
     let mut replay = Replay {
         screen: None,
         frames: Vec::new(),
+        deltas: 0,
         pending_redraw: None,
         refetching: false,
     };
@@ -227,6 +253,7 @@ fn replay(delivery: &DeliveryQueue, id: TerminalId, mut snapshot_pending: bool) 
         } = &snapshot.content
             && !reply
         {
+            replay.deltas += 1;
             assert_eq!(
                 Some(*base_generation),
                 current.map(|screen| screen.generation),
@@ -309,6 +336,9 @@ fn concurrent_broadcasts_never_queue_a_delta_against_a_frame_the_client_lacks() 
                 planned[broadcast] = Some(fixture.plan(generation));
             }
         }
+        // A broadcast that found the first frame unacknowledged skipped the
+        // subscriber; drawing that frame brings the newest.
+        fixture.acknowledge_sent(1);
         let replay = replay(&fixture.delivery, fixture.id, false);
         replay.converges_to(&fixture.lines);
         let last = *replay.frames.last().unwrap();
@@ -342,6 +372,7 @@ fn a_stale_wake_with_a_newer_capture_numbers_it_afresh() {
         current,
         &fixture.stream.handle,
     );
+    fixture.acknowledge_sent(1);
     let newest = fixture.change(1, "tres");
     broadcast_redraw(
         &Arc::downgrade(&fixture.shared),
@@ -349,6 +380,7 @@ fn a_stale_wake_with_a_newer_capture_numbers_it_afresh() {
         current,
         &fixture.stream.handle,
     );
+    fixture.acknowledge_sent(1);
     // Its own wake then finds nothing it has not already sent.
     broadcast_redraw(
         &Arc::downgrade(&fixture.shared),
@@ -489,47 +521,118 @@ fn a_frame_planned_for_a_recreated_viewport_is_replaced_by_a_redraw() {
 }
 
 /// A `ClientRequest::Snapshot` reply is recorded under the lock but queued by
-/// its connection after the lock is released, so a broadcast can be queued
-/// first. The client still holds its old screen then. A delta against the
-/// reply would fail; with the reply pending the client would not re-request,
-/// would settle on the reply while the daemon recorded the broadcast's frame,
-/// and its acknowledgement would release no capture credit.
+/// its connection after the lock is released. A redraw in between must not
+/// queue ahead of it a frame based on the reply, which the client lacks. The
+/// reply is the subscriber's unacknowledged frame, so the redraw skips it;
+/// drawing the reply brings the current screen as a delta against it.
 #[test]
-fn a_broadcast_racing_a_snapshot_reply_still_applies_and_releases_credit() {
-    for reply_queued_first in [false, true] {
-        let mut fixture = Fixture::new();
-        fixture.change(0, "reply");
-        let mut reply = Some(fixture.reply(1));
-        if reply_queued_first {
-            fixture.delivery.push(reply.take().unwrap()).unwrap();
-        }
-        let generation = fixture.change(1, "push");
-        broadcast_redraw(
-            &Arc::downgrade(&fixture.shared),
-            fixture.id,
-            generation,
-            &fixture.stream.handle,
-        );
-        if let Some(reply) = reply {
-            fixture.delivery.push(reply).unwrap();
-        }
-        let replay = replay(&fixture.delivery, fixture.id, true);
-        // Queued after the broadcast, the reply's delta no longer applies and
-        // the client asks once for a full grid; it already shows the newest.
-        assert_eq!(replay.refetching, !reply_queued_first);
-        assert_eq!(
-            text(replay.screen.as_ref().unwrap()),
-            text(&grid(0, &fixture.lines))
-        );
-        fixture.acknowledgement_releases_credit(&replay);
-        // The broadcast's frame is a base the client now holds in order, so
-        // the next frame is planned as a delta against it. (The replay closed
-        // the connection, so read the recorded base rather than plan.)
-        assert!(
-            fixture.shared.lock().unwrap().subscriptions.sent[&(1, fixture.id)].queued,
-            "the next frame would not be a delta"
-        );
+fn a_redraw_racing_a_snapshot_reply_waits_for_the_reply_to_be_drawn() {
+    let mut fixture = Fixture::new();
+    fixture.change(0, "reply");
+    let reply = fixture.reply(1);
+    let generation = fixture.change(1, "push");
+    let queued = fixture.delivery.queued();
+    broadcast_redraw(
+        &Arc::downgrade(&fixture.shared),
+        fixture.id,
+        generation,
+        &fixture.stream.handle,
+    );
+    assert_eq!(
+        fixture.delivery.queued(),
+        queued,
+        "a frame overtook the reply"
+    );
+    fixture.delivery.push(reply).unwrap();
+    fixture.acknowledge_sent(1);
+    let replay = replay(&fixture.delivery, fixture.id, true);
+    assert!(!replay.refetching);
+    assert_eq!(replay.deltas, 1, "the owed frame was not a delta");
+    assert_eq!(
+        text(replay.screen.as_ref().unwrap()),
+        text(&grid(0, &fixture.lines))
+    );
+    fixture.acknowledgement_releases_credit(&replay);
+}
+
+/// A hibernated view gives its grid up, and on reveal fetches a full one,
+/// which the daemon numbers as the screen the subscriber already acknowledged
+/// when nothing changed meanwhile. That earlier acknowledgement does not mean
+/// it holds the reply: a redraw queued ahead of the reply must be a full
+/// frame, or the client could apply neither and, its acknowledgement
+/// watermark unchanged, never acknowledge again.
+#[test]
+fn a_redraw_ahead_of_a_reveal_reply_numbered_as_acknowledged_is_full() {
+    let mut fixture = Fixture::new();
+    for visibility in [TerminalVisibility::Hibernated, TerminalVisibility::Visible] {
+        fixture
+            .shared
+            .lock()
+            .unwrap()
+            .set_visibility(1, fixture.id, visibility)
+            .unwrap();
     }
+    // What the hibernated view received before; it holds no grid now.
+    while fixture.delivery.queued() > 0 {
+        drop(fixture.delivery.pop());
+    }
+    let reply = fixture.reply(0);
+    assert_eq!(fixture.last_sent(1), 1, "the reply was numbered afresh");
+    let generation = fixture.change(0, "late");
+    broadcast_redraw(
+        &Arc::downgrade(&fixture.shared),
+        fixture.id,
+        generation,
+        &fixture.stream.handle,
+    );
+    fixture.delivery.push(reply).unwrap();
+    let replay = replay(&fixture.delivery, fixture.id, true);
+    assert_eq!(replay.deltas, 0);
+    assert_eq!(
+        text(replay.screen.as_ref().unwrap()),
+        text(&grid(0, &fixture.lines))
+    );
+    fixture.acknowledgement_releases_credit(&replay);
+}
+
+/// A terminal's last screen before an exit retires surfaces reaches even a
+/// subscriber still drawing its previous frame: once its surface retires it
+/// acknowledges nothing more, so it would never be sent.
+#[test]
+fn the_final_redraw_reaches_a_subscriber_with_a_frame_in_flight() {
+    let mut fixture = Fixture::new();
+    let first = fixture.change(0, "busy");
+    broadcast_redraw(
+        &Arc::downgrade(&fixture.shared),
+        fixture.id,
+        first,
+        &fixture.stream.handle,
+    );
+    let last = fixture.change(1, "done");
+    broadcast_redraw(
+        &Arc::downgrade(&fixture.shared),
+        fixture.id,
+        last,
+        &fixture.stream.handle,
+    );
+    assert_eq!(
+        fixture.last_sent(1),
+        first,
+        "an unacknowledged frame was followed"
+    );
+    broadcast_redraw_to(
+        &Arc::downgrade(&fixture.shared),
+        fixture.id,
+        last,
+        &fixture.stream.handle,
+        Recipients::Final,
+    );
+    let replay = replay(&fixture.delivery, fixture.id, false);
+    assert_eq!(replay.frames.len(), 3, "{:?}", replay.frames);
+    assert_eq!(
+        text(replay.screen.as_ref().unwrap()),
+        text(&grid(0, &fixture.lines))
+    );
 }
 
 #[test]
@@ -858,6 +961,73 @@ fn a_redraw_overflowing_a_slow_client_frees_nothing_under_the_host_lock() {
     );
 }
 
+/// Redraw credit is shared: the worker captures again as soon as any
+/// subscriber acknowledges. A subscriber that acknowledges nothing meanwhile,
+/// like a device window behind a slow ssh link beside the phone, must not be
+/// pushed every capture the fast one paces. Snapshots cannot be coalesced, so
+/// its queue would overflow and the daemon would disconnect it (QueueFull),
+/// leaving its pane reconnecting in a loop.
+#[test]
+fn a_slow_subscriber_beside_a_fast_one_holds_one_unacknowledged_frame() {
+    const CAPTURES: usize = 1_000;
+    let mut fixture = Fixture::new();
+    let id = fixture.id;
+    let slow = {
+        let mut state = fixture.shared.lock().unwrap();
+        let slow = state.register_client(2);
+        state.attach(2, id).unwrap();
+        state
+            .set_visibility(2, id, TerminalVisibility::Visible)
+            .unwrap();
+        slow
+    };
+    // What the fast subscriber already drew.
+    while fixture.delivery.queued() > 0 {
+        drop(fixture.delivery.pop());
+    }
+    let mut fast_frames = 0;
+    for capture in 0..CAPTURES {
+        let generation = fixture.change(capture % usize::from(ROWS), &format!("{capture:04}"));
+        broadcast_redraw(
+            &Arc::downgrade(&fixture.shared),
+            id,
+            generation,
+            &fixture.stream.handle,
+        );
+        // The fast subscriber drains its socket and draws every frame.
+        while fixture.delivery.queued() > 0 {
+            let message = fixture.delivery.pop().unwrap();
+            fast_frames += usize::from(matches!(
+                message.into_message(),
+                ServerMessage::Snapshot { .. }
+            ));
+        }
+        fixture.acknowledge_sent(1);
+    }
+    assert_eq!(fast_frames, CAPTURES, "the fast subscriber was held back");
+    assert!(
+        !slow.is_closed(),
+        "the slow subscriber was disconnected with {} messages queued",
+        slow.queued()
+    );
+    assert!(
+        slow.queued() <= 2,
+        "the slow subscriber holds {} undelivered messages",
+        slow.queued()
+    );
+    // Drawing the one frame it holds brings it the current screen, as a delta
+    // against that frame.
+    fixture.acknowledge_sent(2);
+    let replay = replay(&slow, id, false);
+    assert_eq!(replay.frames.len(), 2, "{:?}", replay.frames);
+    assert_eq!(replay.deltas, 1, "the owed frame was not a delta");
+    assert_eq!(
+        text(replay.screen.as_ref().unwrap()),
+        text(&grid(0, &fixture.lines))
+    );
+    assert!(!replay.fetching());
+}
+
 /// A connection that closes between the holds refuses the frame. It is
 /// neither recorded as sent nor freed under the commit's hold.
 #[test]
@@ -923,6 +1093,8 @@ fn racing_broadcast_threads_keep_every_delta_chained() {
         *wakes.lock().unwrap() = [older, newer];
         barrier.wait();
         barrier.wait();
+        // The subscriber draws what it was sent before the next capture.
+        fixture.acknowledge_sent(1);
     }
     for racer in racers {
         racer.join().unwrap();

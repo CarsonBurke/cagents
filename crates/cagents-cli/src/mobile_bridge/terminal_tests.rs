@@ -254,6 +254,38 @@ fn unwatch_cancels_a_stalled_terminal_directory_lookup() {
     assert!(lines.outgoing.try_recv().is_err());
 }
 
+/// The phone's acknowledgement releases the daemon's next capture, so it is
+/// paced to what the phone can show. A frame held back is still acknowledged
+/// when the interval ends, or the daemon would send the phone nothing more.
+#[test]
+fn the_phone_acknowledges_at_most_ten_frames_a_second_and_never_strands_the_last() {
+    let start = Instant::now();
+    let mut acknowledgement = Acknowledgement::default();
+    assert_eq!(acknowledgement.take_due(1, start), Some(1));
+    assert_eq!(
+        acknowledgement.take_due(2, start + Duration::from_millis(10)),
+        None
+    );
+    assert_eq!(
+        acknowledgement.take_due(3, start + Duration::from_millis(60)),
+        None
+    );
+    assert!(
+        acknowledgement.due.recv_timeout(WAIT).is_ok(),
+        "nothing wakes the watch to acknowledge the held-back frame"
+    );
+    assert_eq!(
+        acknowledgement.take_due(3, start + ACKNOWLEDGEMENT_INTERVAL),
+        Some(3)
+    );
+    // Nothing newer: nothing to acknowledge, and no timer left armed.
+    assert_eq!(
+        acknowledgement.take_due(3, start + 3 * ACKNOWLEDGEMENT_INTERVAL),
+        None
+    );
+    assert!(acknowledgement.due.try_recv().is_err());
+}
+
 #[test]
 fn watches_a_terminal_with_daemon_push_until_the_provider_leaves() {
     let dir = tempfile::tempdir().unwrap();
