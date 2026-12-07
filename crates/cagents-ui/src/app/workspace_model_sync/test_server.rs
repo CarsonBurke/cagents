@@ -291,21 +291,38 @@ fn reply_to_view_read(
     );
 }
 
+/// The publisher's receipt for a test that supplies any independent reads itself.
 pub(in crate::app) fn published(
     request: ModelRequest,
     receipt: EditReceipt,
     after_views: Vec<View>,
 ) -> ModelUpdate {
-    let [update] = publish_updates(request, receipt, after_views)
-        .try_into()
-        .unwrap();
-    update
+    let mut events = publish_updates(request, receipt, after_views);
+    let receipt = events.pop().expect("the publisher reports its receipt");
+    assert!(events.is_empty() || matches!(events.as_slice(), [ModelUpdate::Read(_)]));
+    receipt
 }
 
 pub(in crate::app) fn publish_updates(
     request: ModelRequest,
     receipt: EditReceipt,
     after_views: Vec<View>,
+) -> Vec<ModelUpdate> {
+    let model = WorkspaceModel {
+        identity: receipt.identity,
+        sequence: receipt.sequence,
+        views: after_views.clone(),
+        ..WorkspaceModel::default()
+    };
+    published_events(request, receipt, after_views, model)
+}
+
+/// Every message from the publisher, including an ownership read before a receipt.
+pub(in crate::app) fn published_events(
+    request: ModelRequest,
+    receipt: EditReceipt,
+    after_views: Vec<View>,
+    model: WorkspaceModel,
 ) -> Vec<ModelUpdate> {
     let identity = receipt.identity;
     let guarded = match (request.edit.clone(), request.reopen.as_deref()) {
@@ -360,6 +377,17 @@ pub(in crate::app) fn publish_updates(
         }
         for view in after_views {
             reply_to_view_read(peer, proof, view, sequence);
+        }
+        if let Some(read) = read_frame::<ClientEnvelope>(peer).unwrap() {
+            assert_eq!(read.request, ClientRequest::ReadWorkspaceModel);
+            publisher_reply(
+                peer,
+                proof,
+                read.request_id,
+                ServerMessage::Response {
+                    response: ServerResponse::WorkspaceModel { model },
+                },
+            );
         }
     });
     let (updates, received) = async_channel::unbounded();

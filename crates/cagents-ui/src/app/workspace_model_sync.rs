@@ -116,6 +116,8 @@ pub(super) struct ModelRequest {
     saved_checkout_attempt: Option<uuid::Uuid>,
     placement_close: Option<(uuid::Uuid, Box<crate::workspace_model::views::Pane>)>,
     close_committed_at: Option<std::time::SystemTime>,
+    may_have_been_sent: bool,
+    peer_presentation_retry: bool,
     #[cfg(feature = "development")]
     fixture_unchanged_edge: bool,
 }
@@ -131,6 +133,8 @@ impl From<ModelEdit> for ModelRequest {
             saved_checkout_attempt: None,
             placement_close: None,
             close_committed_at: None,
+            may_have_been_sent: false,
+            peer_presentation_retry: false,
             #[cfg(feature = "development")]
             fixture_unchanged_edge: false,
         }
@@ -221,6 +225,12 @@ pub enum ModelUpdate {
     },
     /// One local write, including canonical rows and only its affected scopes.
     Committed {
+        receipt: EditReceipt,
+        edit: ModelEdit,
+        views: ViewChanges,
+    },
+    /// A first write did not apply and a fresh read found its pane has left the source.
+    MovedPresentationNoop {
         receipt: EditReceipt,
         edit: ModelEdit,
         views: ViewChanges,
@@ -1344,13 +1354,19 @@ fn publish_with_mirror(
         }
         // Retained until it is sent, so a daemon replaced mid-publish costs a
         // reconnection rather than the edit.
-        *pending = Some((request.clone(), first));
-        let model_request = request;
-        let seed_attempt = model_request.seed_attempt;
-        let saved_checkout_attempt = model_request.saved_checkout_attempt;
-        let reopen = model_request.reopen.clone();
-        let request = &model_request.edit;
-        match send_with_mirror(client, &model_request, updates, mirror) {
+        *pending = Some((
+            ModelRequest {
+                may_have_been_sent: true,
+                ..request.clone()
+            },
+            first,
+        ));
+        let publication = request;
+        let seed_attempt = publication.seed_attempt;
+        let saved_checkout_attempt = publication.saved_checkout_attempt;
+        let reopen = publication.reopen.clone();
+        let request = &publication.edit;
+        match send_with_mirror(client, &publication, updates, mirror) {
             Ok(()) => {
                 *pending = None;
                 if matches!(&request, ModelEdit::ReorderProjects { .. }) {
@@ -1500,7 +1516,7 @@ fn publish_with_mirror(
                             error: error.to_string(),
                         });
                     }
-                    if let Some(pick) = model_request.device_project_pick
+                    if let Some(pick) = publication.device_project_pick
                         && let Some(registry) = mirror.identity()
                     {
                         let _ = updates.send_blocking(ModelUpdate::DeviceProjectPicked {
@@ -1527,11 +1543,11 @@ fn send(
     seed_attempt: Option<uuid::Uuid>,
     updates: &async_channel::Sender<ModelUpdate>,
 ) -> Result<(), ControlError> {
-    let request = ModelRequest {
+    let publication = ModelRequest {
         seed_attempt,
         ..edit.into()
     };
-    send_with_mirror(client, &request, updates, &mut Mirror::default())
+    send_with_mirror(client, &publication, updates, &mut Mirror::default())
 }
 
 const VIEW_CONFLICT_RETRIES: u64 = 8;
@@ -1673,6 +1689,17 @@ fn send_with_mirror(
                     });
                     return Ok(());
                 }
+                if publication.peer_presentation_retry
+                    && let Change::Update { before, pane } = change
+                    && let Some(current) = view
+                        .as_ref()
+                        .and_then(|view| view.panes.iter().find(|current| current.id == pane.id))
+                {
+                    // Another window may have edited the destination since
+                    // its owner was read. Recheck the editable fields.
+                    *pane = super::shared_views::moved_presentation(before, pane, current);
+                    before.clone_from(current);
+                }
                 mirror.install_at(scope.clone(), view.clone(), read_sequence);
                 *expected_revision = view.as_ref().map_or(0, |view| view.revision);
             }
@@ -1699,8 +1726,31 @@ fn send_with_mirror(
             _ => {}
         }
     }
+    let moved_presentation = match &request {
+        ModelEdit::ChangeView { scope, change, .. }
+            if !publication.may_have_been_sent && receipt.effects.views.is_empty() =>
+        {
+            super::shared_views::peer_transfer_presentation(change).map(|card| (scope, card))
+        }
+        _ => None,
+    };
+    let mut moved_noop = false;
     for scope in scopes {
         let (view, read_sequence) = client.read_workspace_view(scope.clone())?;
+        if moved_presentation.is_some_and(|(source, card)| {
+            source == &scope
+                && read_sequence == receipt.sequence
+                && view
+                    .as_ref()
+                    .is_none_or(|view| !view.panes.iter().any(|pane| pane.id == card))
+        }) {
+            // Prove the old owner lacked the pane when the write ran. A
+            // later read could instead reflect a move after a legitimate
+            // no-op. Once proved, a complete read identifies the new owner.
+            let model = client.read_workspace_model()?;
+            let _ = updates.send_blocking(ModelUpdate::Read(model));
+            moved_noop = true;
+        }
         let installed = mirror.install_at(scope, view, read_sequence);
         views.observed.extend(installed.observed);
         views.views.extend(installed.views);
@@ -1731,6 +1781,12 @@ fn send_with_mirror(
     } else if let Some(reopen) = reopen {
         ModelUpdate::ReopenCommitted {
             reopen: Arc::clone(reopen),
+            receipt,
+            edit: request,
+            views,
+        }
+    } else if moved_noop {
+        ModelUpdate::MovedPresentationNoop {
             receipt,
             edit: request,
             views,
@@ -2370,6 +2426,22 @@ impl Cagents {
         // A registry receipt can arrive after this scope began another seed.
         // Fence it before installing rows or capturing any projection source.
         let update = match update {
+            ModelUpdate::MovedPresentationNoop {
+                receipt,
+                edit,
+                views,
+            } => {
+                if self.workspace_model.observes_registry(receipt.identity)
+                    && let ModelEdit::ChangeView { operation, .. } = &edit
+                {
+                    self.allow_peer_presentation_retry(*operation);
+                }
+                ModelUpdate::Committed {
+                    receipt,
+                    edit,
+                    views,
+                }
+            }
             ModelUpdate::ReopenCommitted {
                 reopen,
                 receipt,
@@ -2786,7 +2858,9 @@ impl Cagents {
                 };
                 Task::batch([reconcile, activation, self.sync_chrome()])
             }
-            ModelUpdate::SeedCommitted { .. } | ModelUpdate::ReopenCommitted { .. } => {
+            ModelUpdate::SeedCommitted { .. }
+            | ModelUpdate::ReopenCommitted { .. }
+            | ModelUpdate::MovedPresentationNoop { .. } => {
                 unreachable!("scoped receipts are fenced before projection")
             }
             ModelUpdate::ConnectedClosed {
@@ -5520,6 +5594,17 @@ impl Cagents {
         edit: ModelEdit,
     ) -> bool {
         self.publish_model_request(admission, edit.into())
+    }
+
+    pub(super) fn publish_peer_presentation_retry(&mut self, edit: ModelEdit) -> bool {
+        let Some(admission) = self.workspace_write_admission() else {
+            return false;
+        };
+        let request = ModelRequest {
+            peer_presentation_retry: true,
+            ..edit.into()
+        };
+        self.publish_model_request(&admission, request)
     }
 
     pub(super) fn publish_pending_pane_close(
