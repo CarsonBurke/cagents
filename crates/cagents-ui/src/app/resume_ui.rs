@@ -2161,11 +2161,19 @@ impl Cagents {
         session: &chat::Session,
         except: Option<CardId>,
     ) -> Option<CardId> {
+        self.existing_conversation_card_where(session, |card| Some(card.id) != except)
+    }
+
+    pub(super) fn existing_conversation_card_where(
+        &self,
+        session: &chat::Session,
+        accepts: impl Fn(&CardState) -> bool,
+    ) -> Option<CardId> {
         self.durable
             .cards
             .iter()
             .find(|card| {
-                Some(card.id) != except
+                accepts(card)
                     && card.existence.is_open()
                     && !self.chat_awaiting_admission(card.id)
                     // A closed pane a shared view put back, kept out of sight
@@ -4757,6 +4765,18 @@ mod tests {
         assert_eq!(other_reader.launch, other.session.launch);
         assert!(app.durable.local_only_cards.contains(&other_card));
         assert_eq!(app.refused_close_of(&source), Some(source.id));
+
+        drop(
+            app.update(Message::ChatUi(chat_ui::Action::ReopenRefusedClose(
+                source.id,
+            ))),
+        );
+        let reopened = app.workspace.focused().unwrap();
+        assert_ne!(reopened, card);
+        assert_ne!(reopened, other_card);
+        assert_eq!(app.chat_return_session(reopened), Some(source.clone()));
+        assert!(app.chat_start_began(reopened));
+        assert!(app.refused_close_of(&source).is_none());
     }
 
     #[test]

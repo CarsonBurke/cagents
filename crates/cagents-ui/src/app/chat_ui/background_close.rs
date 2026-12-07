@@ -1635,9 +1635,18 @@ impl Cagents {
             .map(|state| state.id)
     }
 
+    fn existing_refused_actor_pane(&self, session: &chat::Session) -> Option<CardId> {
+        self.existing_conversation_card_where(session, |pane| {
+            !self.shared_views.quarantined.contains(&pane.id)
+                // A transcript reader can show this thread under a different
+                // native ID, without owning the still-running conversation.
+                && !matches!(&pane.kind, CardKind::Chat(current) if current.id != session.id)
+        })
+    }
+
     fn refused_close_focus_while_held(&self, failure: &StoppingChat) -> Option<CardId> {
         self.waiting_refused_close_pane(failure)
-            .or_else(|| self.resume_existing_while_held(&failure.session))
+            .or_else(|| self.existing_refused_actor_pane(&failure.session))
     }
 
     /// Reopens a conversation whose stop was refused, attached to the provider
@@ -1655,13 +1664,7 @@ impl Cagents {
         let held = self.workspace_write_held();
         let session = failure.session.clone();
         let waiting = self.waiting_refused_close_pane(failure);
-        let existing = waiting.or_else(|| {
-            if held {
-                self.resume_existing_while_held(&session)
-            } else {
-                self.existing_conversation_card(&session, None)
-            }
-        });
+        let existing = waiting.or_else(|| self.existing_refused_actor_pane(&session));
         if let Some(card) = existing {
             let (revealed, task) = self.reveal_conversation_card(card, &session);
             if revealed {
