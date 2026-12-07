@@ -131,6 +131,8 @@ mod tests {
 
     #[test]
     fn roster_matches_a_case_folded_allocation_before_exact_lookup() {
+        use std::os::unix::fs::PermissionsExt;
+
         let directory = crate::fixture_tempdir().unwrap();
         let directory = directory.path();
         crate::secure_file::prepare_private_directory(directory).unwrap();
@@ -148,6 +150,7 @@ mod tests {
         );
         assert_ne!(uppercase, canonical);
         fs::write(&uppercase, b"{").unwrap();
+        fs::set_permissions(&uppercase, fs::Permissions::from_mode(0o600)).unwrap();
 
         assert_eq!(matching_records(directory, &allocations), Some(vec![old]));
         let retained = any_retained(directory, Kind::Native, &allocations);
