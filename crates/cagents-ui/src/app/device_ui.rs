@@ -3338,7 +3338,9 @@ impl Cagents {
                 modes,
                 design::heading(state.panel.label()).into(),
                 design::caption(device).width(Length::Fill).into(),
-                icon(Icon::Close, "Close device tools", Action::Close, true),
+                crate::ui_controls::icon_button(Icon::Close, "Close device tools")
+                    .on_press_maybe(state.can_close().then_some(action(Action::Close)))
+                    .into(),
             ])
             .align_y(Alignment::Center)
             .spacing(space::M)
@@ -5679,6 +5681,45 @@ mod tests {
         assert!(app.device_ui.file.is_none());
         drop(app.update_device(Action::Close));
         drop(task);
+    }
+
+    #[test]
+    fn closing_device_tools_discards_late_file_and_project_reads() {
+        for action in [
+            Action::Read("/remote/old-project/notes.md".into()),
+            Action::OpenProject,
+        ] {
+            let mut app = super::super::tests::context_inspector_test_app(false);
+            app.device_ui.open = true;
+            app.device_ui.directory = "/remote/old-project".into();
+            app.device_ui.path = "/remote/old-project".into();
+            drop(app.update_device(action));
+            assert!(matches!(
+                &app.device_ui.pending,
+                Some(Operation::Read { path, .. } | Operation::Discover { path })
+                    if path.starts_with("/remote/old-project")
+            ));
+            assert!(app.device_ui.busy && app.device_ui.can_close());
+            let abandoned = app.device_ui.generation;
+            drop(app.update_device(Action::Close));
+            assert!(!app.device_ui.open && !app.device_ui.busy);
+            assert!(app.device_ui.pending.is_none());
+
+            drop(app.update_device(Action::OpenAt("/remote/new-project".into())));
+            let current = app.device_ui.generation;
+            assert_ne!(current, abandoned);
+            assert!(matches!(
+                &app.device_ui.pending,
+                Some(Operation::List { path }) if path == Path::new("/remote/new-project")
+            ));
+            drop(app.update_device(Action::Loaded {
+                generation: abandoned,
+                result: Err("abandoned read failed".into()),
+            }));
+            assert!(app.device_ui.open && app.device_ui.busy);
+            assert_eq!(app.device_ui.generation, current);
+            assert!(app.device_ui.notice.is_none());
+        }
     }
 
     #[test]
