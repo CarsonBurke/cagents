@@ -12587,9 +12587,15 @@ impl Cagents {
         let Some(working_directory) = directory.or_else(|| self.terminal_directory()) else {
             return cosmic::task::message(Message::OpenRepository);
         };
+        // The conversation joins the view the window shows, if any, rather
+        // than its directory's (see `new_pane_view`), so that view's writes
+        // are what admit it.
+        let view = self
+            .active_workspace
+            .as_deref()
+            .unwrap_or(&working_directory);
         if !ephemeral
-            && (self.durable.active_channel.is_some()
-                || self.worktree_view_scope(&working_directory).is_some())
+            && (self.durable.active_channel.is_some() || self.worktree_view_scope(view).is_some())
             && self.refuse_workspace_write()
         {
             return Task::none();
@@ -12604,13 +12610,7 @@ impl Cagents {
                 return Task::none();
             }
         };
-        let scope = if self.durable.active_channel.is_none()
-            && self.active_workspace.as_deref() != Some(working_directory.as_path())
-        {
-            self.select_worktree(working_directory, false)
-        } else {
-            Task::none()
-        };
+        let scope = self.new_pane_view(&working_directory);
         Task::batch([
             scope,
             self.insert_chat_card_with_lifetime(session, None, ephemeral, None, None),

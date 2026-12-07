@@ -6724,13 +6724,7 @@ impl Cagents {
         {
             return Task::none();
         }
-        let scope = if self.durable.active_channel.is_none()
-            && self.active_workspace.as_deref() != Some(launch.working_directory.as_path())
-        {
-            self.select_worktree(launch.working_directory.clone(), false)
-        } else {
-            Task::none()
-        };
+        let scope = self.new_pane_view(&launch.working_directory);
         let id = self.reserved_terminal_ids.pop_front().unwrap_or_default();
         Task::batch([
             scope,
