@@ -5677,6 +5677,9 @@ fn named_device_terminal_recovery_replays_once_and_binds_both_reads_to_its_worke
     let _lease = HostLease::acquire(&paths, &proof).unwrap();
     let _listener = std::os::unix::net::UnixListener::bind(&paths.socket).unwrap();
     let mut state = HostState::new(proof.clone());
+    let proc_root = root.join("proc");
+    std::fs::create_dir(&proc_root).unwrap();
+    state.terminal_recovery_proc_root = Some(proc_root.clone());
     state.install_model(super::super::model::Registry::at(&root.join("registry.sqlite3")).unwrap());
     let host = Arc::new(super::super::state::HostLock::new(state));
     let (stream, peer) = UnixStream::pair().unwrap();
@@ -5722,6 +5725,27 @@ fn named_device_terminal_recovery_replays_once_and_binds_both_reads_to_its_worke
             .is_none()
     );
     assert!(client.list().unwrap().is_empty());
+    let pid = i32::MAX - 1;
+    let possible_survivor = proc_root.join(pid.to_string());
+    std::fs::create_dir(&possible_survivor).unwrap();
+    std::fs::write(
+        possible_survivor.join("stat"),
+        format!("{pid} (sh) S 1 {pid} {pid} 0"),
+    )
+    .unwrap();
+    std::fs::write(possible_survivor.join("cmdline"), b"sh\0").unwrap();
+    std::fs::write(
+        possible_survivor.join("environ"),
+        format!("CAGENTS_TERMINAL_ID={}\0", source.id),
+    )
+    .unwrap();
+    let error = client.recover_terminal_on_device(replay()).unwrap_err();
+    assert!(
+        matches!(error, crate::control::ControlError::Remote { code: ProtocolErrorCode::TerminalUnavailable, message, .. }
+        if message.contains(&pid.to_string()))
+    );
+    assert!(client.list().unwrap().is_empty());
+    std::fs::remove_dir_all(possible_survivor).unwrap();
     let worker = client
         .recover_terminal_on_device(replay())
         .unwrap()

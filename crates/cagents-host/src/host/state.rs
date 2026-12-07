@@ -260,6 +260,8 @@ impl WorkspaceConnections {
 pub(crate) struct HostState {
     recover_holders: bool,
     pub(super) recovery_socket: Option<PathBuf>,
+    #[cfg(test)]
+    pub(super) terminal_recovery_proc_root: Option<PathBuf>,
     /// Shared, never mutated: a redraw broadcast hands the same proof to every
     /// subscriber's queue, and cloning three `String`s per subscriber per frame
     /// made per-frame allocation scale with the number of attached views.
@@ -583,6 +585,8 @@ impl HostState {
         Self {
             recover_holders: false,
             recovery_socket: None,
+            #[cfg(test)]
+            terminal_recovery_proc_root: None,
             account_lifecycle: Default::default(),
             worktree_removals: Default::default(),
             proof: Arc::new(proof),

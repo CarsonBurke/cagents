@@ -102,12 +102,21 @@ pub(super) fn answer(
     // Inspection still needs a ready inventory before it can report absence.
     // It can evaluate what an explicit replay would do without starting one.
     let explicit_retry = request.open.as_ref().is_none_or(|open| open.explicit_retry);
+    let proc_root = Path::new("/proc");
+    #[cfg(test)]
+    let test_proc_root = host
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .terminal_recovery_proc_root
+        .clone();
+    #[cfg(test)]
+    let proc_root = test_proc_root.as_deref().unwrap_or(proc_root);
     let plan = recovery::inspect(
         source,
         explicit_retry,
         &paths.socket,
         &mut inventory,
-        Path::new("/proc"),
+        proc_root,
         crate::close_proof::holder_of_kind,
     )
     .map_err(unavailable)?;
