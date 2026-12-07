@@ -5295,12 +5295,16 @@ impl Runtime {
         self.resend = Some(queued);
     }
 
-    fn restore_refused_omp_prompt(&mut self, prompt: prompt::LocalPrompt, thread: Option<String>) {
+    fn restore_refused_omp_prompt(
+        &mut self,
+        prompt: prompt::LocalPrompt,
+        source: Option<cagents_ui_composer::history::RecoverySource>,
+    ) {
         let text = prompt.text().to_owned();
         let attachments = prompt.attachments;
-        if self.omp_prompt_changed_thread(thread.as_deref()) {
+        if let Some(source) = source.filter(|source| source != self.history.recovery_source()) {
             self.history
-                .remember_recoverable_for(thread, text, attachments);
+                .remember_recoverable_for(source, text, attachments);
             return;
         }
         if self.has_unsent_words_or_attachments() || self.history.is_browsing() {
@@ -5312,10 +5316,6 @@ impl Runtime {
             self.show_refused_prompt(text, attachments);
         }
         self.prepare_local_prompt();
-    }
-
-    fn omp_prompt_changed_thread(&self, thread: Option<&str>) -> bool {
-        thread.is_some_and(|thread| self.session.launch.session_id.as_deref() != Some(thread))
     }
 
     /// Puts `text` in the composer ahead of whatever is typed there, with the
@@ -8892,16 +8892,13 @@ impl Runtime {
     fn refresh_session(&mut self) {
         let Some(handle) = self.handle() else { return };
         let observed = handle.session();
+        if self.session.launch.provider == Provider::Omp {
+            self.select_recovery_source(Self::recovery_source(
+                &observed,
+                observed.launch.session_id.as_deref(),
+            ));
+        }
         if let Some(id) = &observed.launch.session_id {
-            if self.session.launch.provider == Provider::Omp
-                && self.history.recovery_thread() != Some(id.as_str())
-            {
-                if self.history.recovery_thread().is_some() && self.history.recalling_recoverable()
-                {
-                    self.restore_unsent_after_recall();
-                }
-                self.history.set_recovery_thread(id);
-            }
             self.session.launch.session_id = Some(id.clone());
         }
         self.session.learn_native_continuity_from(&observed);
@@ -12287,6 +12284,7 @@ impl Cagents {
     /// Placeholders never reach storage. Once a pane contains work, promote
     /// it before saving so later snapshots cannot silently drop a saved card.
     pub(super) fn persistent_workspace(&mut self) -> Arc<WorkspaceState> {
+        self.checkpoint_recovered_prompts();
         self.capture_workspace_history();
         self.settle_focus();
         let used = self
@@ -13310,6 +13308,7 @@ impl Cagents {
     /// carried from a draft another window started is checked against that
     /// conversation's first message, once.
     pub(super) fn restore_saved_draft(&mut self, card: CardId, runtime: &mut Runtime) {
+        runtime.load_recovered_prompts(&self.durable.recovered_chat_prompts);
         let sending_on_close = self.chat_ui.sending_on_close.remove(&card);
         let delivery = self
             .chat_ui
@@ -13589,6 +13588,7 @@ impl Cagents {
     /// about to be dropped while the card lives on, so whatever runtime the
     /// card builds next opens with them rather than losing them.
     pub(super) fn stash_unsent_chat(&mut self, card: CardId) {
+        self.checkpoint_card_recovered_prompts(card);
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
             self.chat_ui.recovered_draft_selections.remove(&card);
             runtime.restore_exited_queue();
@@ -16616,7 +16616,7 @@ impl Cagents {
                     && error.starts_with(chat::failure::OMP_PROMPT_REFUSED) =>
             {
                 let queued = runtime.queued.take().expect("first prompt still pending");
-                runtime.restore_refused_omp_prompt(queued.prompt, pending.prompt_thread.take());
+                runtime.restore_refused_omp_prompt(queued.prompt, pending.prompt_source.take());
                 let _ = runtime.present();
                 self.persist();
                 return Task::none();
@@ -17320,7 +17320,11 @@ impl Cagents {
         if runtime.session.launch.provider == Provider::Omp
             && matches!(command, Command::Prompt { .. })
         {
-            pending.prompt_thread = handle.session().launch.session_id;
+            let source = handle.session();
+            pending.prompt_source = Some(Runtime::recovery_source(
+                &source,
+                source.launch.session_id.as_deref(),
+            ));
             if step == Some(QueuedStep::Prompt) && command.awaits_prompt_receipt(Provider::Omp) {
                 pending.keep_first_receipted_prompt(&command);
             }
@@ -17715,7 +17719,7 @@ impl Cagents {
             }
             _ => None,
         };
-        let insertion_before = match &action {
+        let mutation = match &action {
             Action::PastedImage(job, ..) => Some(job.target()),
             Action::PastedText(job, ..)
             | Action::CarriedPastePrepared(job, ..)
@@ -17727,8 +17731,12 @@ impl Cagents {
             }
             Action::HistoryOlder(target) | Action::HistoryNewer(target) => Some(*target),
             _ => action.mutation_target(),
-        }
-        .filter(|target| {
+        };
+        let recovery_target = match &action {
+            Action::CommandFinished(target, ..) => Some(*target),
+            _ => mutation,
+        };
+        let insertion_before = mutation.filter(|target| {
             self.chat_runtime_mut(*target)
                 .is_some_and(|runtime| runtime.attachment_inserts.count() != 0)
         });
@@ -17787,6 +17795,14 @@ impl Cagents {
             _ => None,
         };
         let task = Task::batch([failed_start_cleanup, self.handle_chat_ui_inner(action)]);
+        let task = if let Some(target) = recovery_target
+            && self.chat_runtime_mut(target).is_some()
+            && self.checkpoint_card_recovered_prompts(target.card)
+        {
+            Task::batch([task, self.save_snapshot_soon()])
+        } else {
+            task
+        };
         let task = match reattach_answer {
             Some((target, refused, current)) => Task::batch([
                 task,
@@ -18977,6 +18993,7 @@ impl Cagents {
                             runtime.start_blocked = None;
                             runtime.logical_prose.release();
                             runtime.resume_source_pinned = false;
+                            runtime.load_recovered_prompts(&self.durable.recovered_chat_prompts);
                             runtime.show(visible);
                             // Show the new connection's state at once, as a
                             // new runtime does, rather than the ended one's
@@ -21443,7 +21460,7 @@ impl Cagents {
                     return Task::none();
                 };
                 let provider = runtime.session.launch.provider;
-                if pending.prompt_thread.is_some() {
+                if pending.prompt_source.is_some() {
                     runtime.refresh_session();
                 }
                 let mode = match &pending.choice {
@@ -21508,7 +21525,12 @@ impl Cagents {
                             followups_sent = runtime.followups.len() != before;
                             let _ = runtime.present();
                         }
-                        if let Some(sent) = pending.sent.take() {
+                        if let Some(sent) = pending.sent.take()
+                            && pending
+                                .prompt_source
+                                .as_ref()
+                                .is_none_or(|source| source == runtime.history.recovery_source())
+                        {
                             runtime.remember_with_attachments(
                                 sent,
                                 std::mem::take(&mut pending.sent_attachments),
@@ -21629,12 +21651,12 @@ impl Cagents {
                         if provider == Provider::Omp
                             && error.starts_with(chat::failure::OMP_PROMPT_REFUSED) =>
                     {
-                        if let Some(thread) = pending.prompt_thread.as_deref()
-                            && runtime.omp_prompt_changed_thread(Some(thread))
+                        if let Some(source) = pending.prompt_source.as_ref()
+                            && source != runtime.history.recovery_source()
                         {
-                            for outgoing in runtime.commands.withdraw_messages_for_thread(thread) {
+                            for outgoing in runtime.commands.withdraw_messages_for_source(source) {
                                 runtime.history.remember_recoverable_for(
-                                    Some(thread.to_owned()),
+                                    source.clone(),
                                     outgoing.prompt.text().to_owned(),
                                     outgoing.prompt.attachments,
                                 );
@@ -21646,7 +21668,7 @@ impl Cagents {
                         if let Some(outgoing) = pending.outgoing.take() {
                             runtime.restore_refused_omp_prompt(
                                 outgoing.prompt,
-                                pending.prompt_thread.take(),
+                                pending.prompt_source.take(),
                             );
                         } else {
                             runtime.note(error);

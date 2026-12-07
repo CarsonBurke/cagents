@@ -5295,6 +5295,7 @@ impl Cagents {
                 self.sidebar_state.transfer_card_update(alias, shared.id);
             }
             if matches!(shared.kind, CardKind::Chat(_)) {
+                self.refresh_adopted_chat_prompts(alias, shared.id);
                 self.carry_draft_model(alias, shared.id);
                 self.forget_adopted_chat_alias(alias);
             }
@@ -6018,6 +6019,7 @@ impl Cagents {
                         let inserting = matches!(&pane.kind, CardKind::Chat(canonical) if !canonical.is_unstarted())
                             && self.chat_draft_inserting(pane.id);
                         if !same_session && !inserting {
+                            self.checkpoint_card_recovered_prompts(pane.id);
                             // A held title belongs to the replaced session.
                             self.reported_title_save.cards.remove(&pane.id);
                             self.forget_peer_started(pane.id);

@@ -53,8 +53,8 @@ pub(super) struct PendingCommand {
     pub(super) request: Option<String>,
     /// The first user prompt, used to name a new channel once locally queued.
     pub(super) first_prompt: Option<String>,
-    /// The provider conversation shown when a receipt-bearing prompt went.
-    pub(super) prompt_thread: Option<String>,
+    /// The provider conversation and storage selected for the prompt.
+    pub(super) prompt_source: Option<cagents_ui_composer::history::RecoverySource>,
     /// The model or permission mode this command chooses.
     pub(super) choice: Option<Choice>,
     /// The message this command sends, kept for the composer's history once
@@ -107,7 +107,7 @@ impl PendingCommand {
                 _ => None,
             },
             first_prompt: text.clone(),
-            prompt_thread: None,
+            prompt_source: None,
             choice: Choice::of(command),
             sent: match command {
                 Command::Slash { command } => Some(command.clone()),
@@ -763,8 +763,11 @@ impl Commands {
         self.withdraw_messages_matching(|_| true)
     }
 
-    pub(super) fn withdraw_messages_for_thread(&mut self, thread: &str) -> Vec<Outgoing> {
-        self.withdraw_messages_matching(|pending| pending.prompt_thread.as_deref() == Some(thread))
+    pub(super) fn withdraw_messages_for_source(
+        &mut self,
+        source: &cagents_ui_composer::history::RecoverySource,
+    ) -> Vec<Outgoing> {
+        self.withdraw_messages_matching(|pending| pending.prompt_source.as_ref() == Some(source))
     }
 
     fn withdraw_messages_matching(

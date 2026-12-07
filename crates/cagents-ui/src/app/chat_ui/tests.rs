@@ -17073,6 +17073,140 @@ fn view_publishes(app: &mut Cagents, panes: Vec<crate::workspace_model::views::P
 }
 
 #[test]
+fn an_omp_refusal_survives_pane_adoption_and_workspace_restart_in_its_profile() {
+    use crate::model::BootId;
+    use crate::persistence::{SnapshotBase, StateStore};
+    use crate::workspace_model::views::{ChatPaneSuccession, Scope};
+
+    chat::attachment_assets::with_test_image(|image| {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat_in(
+            &mut app,
+            Provider::Omp,
+            directory.path(),
+            Some(KNOWN_THREAD),
+        );
+        let channel = active_shared_channel(&mut app, card);
+        let mut pane = show_in_channel_view(&mut app, channel, card);
+        let refused = "Put this refusal back beside the newer draft";
+        let newer = "Continue editing the newer composer draft";
+        let target = chat_runtime(&app, card).target;
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .replace_attachments(vec![image.clone()]);
+        write(&mut app, card, refused);
+        submit(&mut app, card);
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        assert!(runtime.commands.in_flight().is_some());
+        runtime.replace_draft(text_editor::Content::with_text(newer));
+        settle(
+            &mut app,
+            card,
+            Err(format!(
+                "{} Another turn is running.",
+                chat::failure::OMP_PROMPT_REFUSED,
+            )),
+        );
+        assert_eq!(app.chat_composer_text(card).as_deref(), Some(newer));
+        assert_eq!(app.durable.recovered_chat_prompts.len(), 1);
+
+        let CardKind::Chat(successor) = &mut pane.kind else {
+            unreachable!()
+        };
+        let previous = successor.id;
+        successor.id = TerminalId::new();
+        app.workspace_model.views[0]
+            .chat_pane_successions
+            .push(ChatPaneSuccession {
+                pane: card,
+                previous,
+                current: successor.id,
+            });
+        view_publishes(&mut app, vec![pane.clone()]);
+        attach_start(&mut app, card, Some(KNOWN_THREAD));
+        let target = chat_runtime(&app, card).target;
+        drop(app.handle_chat_ui(Action::HistoryOlder(target)));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.composer.text(), refused);
+        assert_eq!(runtime.attachments, [image.clone()]);
+        assert_eq!(runtime.unsent_text(), newer);
+
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.composer_action(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+        runtime.composer_action(text_editor::Action::Edit(text_editor::Edit::Insert('!')));
+        // Save while the edited refusal is still the draft in view.
+        let saved = app.persistent_workspace();
+        assert_eq!(saved.chat_drafts[&card], newer);
+        assert!(!saved.chat_draft_attachments.contains_key(&card));
+        let recovery = &saved.recovered_chat_prompts[0].prompts[0];
+        assert_eq!(recovery.text, format!("{refused}!"));
+        assert_eq!(recovery.attachments, [image.clone()]);
+        let database = directory.path().join("window.sqlite");
+        let store = StateStore::open(&database, BootId::new("before-restart")).unwrap();
+        store
+            .save_workspace(
+                &saved,
+                SnapshotBase {
+                    workspace: 0,
+                    cards: &Default::default(),
+                },
+            )
+            .unwrap();
+        drop(store);
+        let store = StateStore::open(&database, BootId::new("after-restart")).unwrap();
+        let loaded = store.load_workspace(saved.id, None).unwrap().unwrap();
+        assert_eq!(loaded.recovered_chat_prompts, saved.recovered_chat_prompts);
+        let mut restored = crate::app::tests::context_inspector_test_app(false);
+        restored.chat_ui = State::for_workspace(&loaded);
+        restored.workspace = Cagents::rebuild_workspace(&loaded);
+        restored.durable = Arc::new(loaded);
+        restored.workspace_model = (*app.workspace_model).clone().into();
+        restored
+            .shared_views
+            .initialize(Scope::Channel(channel), vec![pane.clone()]);
+        drop(restored.initialize_runtimes());
+        drop(restored.reconcile_shared_views());
+        assert_eq!(
+            restored.persistent_workspace().recovered_chat_prompts,
+            saved.recovered_chat_prompts
+        );
+        attach_start(&mut restored, card, Some(KNOWN_THREAD));
+        let target = chat_runtime(&restored, card).target;
+        assert_eq!(restored.chat_composer_text(card).as_deref(), Some(newer));
+        drop(restored.handle_chat_ui(Action::HistoryOlder(target)));
+        let runtime = chat_runtime(&restored, card);
+        assert_eq!(runtime.composer.text(), format!("{refused}!"));
+        assert_eq!(runtime.attachments, [image]);
+        drop(restored.handle_chat_ui(Action::HistoryNewer(target)));
+
+        for arguments in [
+            vec!["--profile=other-profile".to_owned()],
+            vec![
+                "--session-dir".to_owned(),
+                "/another-session-store".to_owned(),
+            ],
+        ] {
+            let mut other_pane = pane.clone();
+            let CardKind::Chat(other) = &mut other_pane.kind else {
+                unreachable!()
+            };
+            other.id = TerminalId::new();
+            other.launch.recipe.arguments.extend(arguments);
+            view_publishes(&mut restored, vec![other_pane]);
+            attach_start(&mut restored, card, Some(KNOWN_THREAD));
+            let runtime = chat_runtime(&restored, card);
+            assert!(!runtime.history.recalling_recoverable());
+            assert!(!runtime.history.navigation(true).0);
+            assert_eq!(
+                restored.persistent_workspace().recovered_chat_prompts,
+                saved.recovered_chat_prompts
+            );
+        }
+    });
+}
+
+#[test]
 fn a_chat_close_removes_the_pane_its_view_holds_and_keeps_its_confirmed_identity() {
     use crate::workspace_model::{ModelEdit, views::Change};
     for held in [false, true] {

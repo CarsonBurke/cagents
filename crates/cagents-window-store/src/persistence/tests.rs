@@ -159,6 +159,7 @@ fn workspace_with_terminal(boot_id: &BootId) -> WorkspaceState {
         chat_draft_models: HashMap::new(),
         chat_waiting_messages: HashMap::new(),
         chat_update_held: HashMap::new(),
+        recovered_chat_prompts: Vec::new(),
         kept_chat_drafts: HashMap::new(),
         returned_chat_queues: Default::default(),
         stopping_chats: Vec::new(),
