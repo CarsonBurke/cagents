@@ -7037,6 +7037,10 @@ impl Cagents {
             worktree: view.repository.clone(),
         });
         runtime.set_standalone(true);
+        // A device window reviews with the device's gh and Git, in the
+        // device's checkout; this computer's would see neither.
+        let (api, git) = cagents_source_control::window_review(&view.repository);
+        runtime.set_git(git.clone());
         runtime.set_editor_font(
             cagents_ui_terminal::monospace_font(self.settings.editor_font_family()),
             self.settings.editor_font_size(),
@@ -7049,14 +7053,12 @@ impl Cagents {
         runtime.set_syntax_theme(self.settings.editor_syntax_theme);
         drop(runtime.set_diff_hide_unchanged(self.settings.diff_hide_unchanged));
         let mut review =
-            pull_request_review::State::new(
-                Arc::new(GitHubService::system("gh")),
-                RepositoryService::system("git"),
-            )
-            .with_cache(self.session.as_ref().map(|session| {
-                session.operation_store() as Arc<dyn pull_request_review::cache::Store>
-            }));
+            pull_request_review::State::with_git(api, git).with_cache(self.session.as_ref().map(
+                |session| session.operation_store() as Arc<dyn pull_request_review::cache::Store>,
+            ));
         review.set_syntax_theme(self.settings.editor_syntax_theme);
+        review.set_review_requests_tracked(self.tracks_review_requests(&view.repository));
+        review.set_checkout_device(crate::device::selected().map(|device| device.name.clone()));
         PullRequestPane {
             repository: view.repository.clone(),
             review,
@@ -7340,7 +7342,7 @@ impl Cagents {
             }
         }));
         pull_request_review::prune_fetched_refs(
-            RepositoryService::system("git"),
+            cagents_source_control::window_review(&project.repository).1,
             project.repository.clone(),
             retain,
             CancellationToken::new(),
@@ -7826,15 +7828,6 @@ impl Cagents {
         card: CardId,
         view: crate::model::PullRequestView,
     ) -> Task<Message> {
-        if crate::device::is_remote() {
-            self.cards.insert(
-                card,
-                CardRuntime::Failed(
-                    "Pull request viewing is unavailable on remote devices.".into(),
-                ),
-            );
-            return Task::none();
-        }
         let pane = self.pull_request_pane(&view);
         self.cards
             .insert(card, CardRuntime::PullRequests(Box::new(pane)));
@@ -13634,9 +13627,19 @@ impl Cagents {
                 working_directory: session.launch.recipe.working_directory.clone(),
             },
             // The repository whose pull requests it lists, so its inspector
-            // shows that repository's work rather than another's.
+            // shows that repository's work rather than another's. A project
+            // is keyed by its Git directory, which on a device is no
+            // checkout, so the pane shows the project's main checkout.
             CardKind::PullRequests(view) => SidebarFocus::Repository {
-                worktree: view.repository.clone(),
+                worktree: self
+                    .sidebar_model
+                    .projects
+                    .iter()
+                    .find(|project| project.repository == view.repository)
+                    .map_or_else(
+                        || view.repository.clone(),
+                        |project| project.primary_worktree().to_path_buf(),
+                    ),
             },
             CardKind::Browser(_)
             | CardKind::Settings

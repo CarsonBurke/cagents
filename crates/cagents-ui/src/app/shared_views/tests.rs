@@ -6456,6 +6456,8 @@ fn shared_pull_request_adoption_initializes_native_viewer() {
     assert_eq!(*app.residency(pane.id), Residency::Hot);
 }
 
+/// A device window's repository pane reads and saves its files on the
+/// device, and its pull request pane reviews through the device's gh and Git.
 #[test]
 fn remote_shared_native_panes_open_device_files_and_no_local_viewers() {
     // Device selection is process-wide and cannot be reset. Test the real
@@ -6522,10 +6524,11 @@ fn remote_shared_native_panes_open_device_files_and_no_local_viewers() {
                 matches!(app.cards.get(&pane.id), Some(CardRuntime::Repository(runtime))
                 if runtime.files_on_device() && !runtime.can_open_external())
             ),
-            _ => assert!(
-                matches!(app.cards.get(&pane.id), Some(CardRuntime::Failed(reason))
-                if reason.contains("unavailable on remote devices"))
-            ),
+            CardKind::PullRequests(_) => assert!(matches!(
+                app.cards.get(&pane.id),
+                Some(CardRuntime::PullRequests(_))
+            )),
+            _ => unreachable!(),
         }
         assert_eq!(app.card_state(pane.id).unwrap().kind, kind);
     }
