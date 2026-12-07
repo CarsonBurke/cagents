@@ -296,6 +296,17 @@ pub(in crate::app) fn published(
     receipt: EditReceipt,
     after_views: Vec<View>,
 ) -> ModelUpdate {
+    let [update] = publish_updates(request, receipt, after_views)
+        .try_into()
+        .unwrap();
+    update
+}
+
+pub(in crate::app) fn publish_updates(
+    request: ModelRequest,
+    receipt: EditReceipt,
+    after_views: Vec<View>,
+) -> Vec<ModelUpdate> {
     let identity = receipt.identity;
     let guarded = match (request.edit.clone(), request.reopen.as_deref()) {
         (
@@ -356,21 +367,10 @@ pub(in crate::app) fn published(
         identity,
         ..Default::default()
     });
-    send_with_mirror(
-        &mut client,
-        request.edit,
-        request.seed_attempt,
-        request.reopen,
-        &updates,
-        &mut mirror,
-        None,
-    )
-    .unwrap();
+    send_with_mirror(&mut client, &request, &updates, &mut mirror).unwrap();
     drop(client);
     server.join().unwrap();
-    let update = received.try_recv().unwrap();
-    assert!(received.try_recv().is_err());
-    update
+    std::iter::from_fn(|| received.try_recv().ok()).collect()
 }
 
 /// Sends a stale revision to the publisher. A moved source refuses the edit,
@@ -498,7 +498,7 @@ pub(in crate::app) fn publish_view_conflict(
         identity,
         ..Default::default()
     });
-    send_with_mirror(&mut client, edit, None, None, &updates, &mut mirror, None).unwrap();
+    send_with_mirror(&mut client, &edit.into(), &updates, &mut mirror).unwrap();
     drop(client);
     server.join().unwrap();
     let update = received.try_recv().unwrap();

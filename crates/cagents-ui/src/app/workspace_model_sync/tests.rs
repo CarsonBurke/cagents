@@ -1554,7 +1554,7 @@ fn a_source_conflict_drains_the_stale_request_without_an_applied_receipt() {
     let mut client = ControlClient::from_stream(client_stream).unwrap();
     let (tx, rx) = async_channel::unbounded();
     let mut mirror = Mirror::default();
-    send_with_mirror(&mut client, first_edit, None, None, &tx, &mut mirror, None).unwrap();
+    send_with_mirror(&mut client, &first_edit.into(), &tx, &mut mirror).unwrap();
     assert!(
         matches!(rx.try_recv().unwrap(), ModelUpdate::ScopeConflicted {
         operation, change: actual, views, ..
@@ -1564,7 +1564,7 @@ fn a_source_conflict_drains_the_stale_request_without_an_applied_receipt() {
         rx.try_recv().is_err(),
         "a refused source edit has no commit receipt"
     );
-    send_with_mirror(&mut client, next_edit, None, None, &tx, &mut mirror, None).unwrap();
+    send_with_mirror(&mut client, &next_edit.into(), &tx, &mut mirror).unwrap();
     assert!(matches!(rx.try_recv().unwrap(), ModelUpdate::Committed {
         edit: ModelEdit::ChangeView { operation, .. }, ..
     } if operation == next));
@@ -5871,7 +5871,8 @@ fn an_observed_reopen_cancels_an_outstanding_publication_for_the_previous_close(
                 repository.clone(),
                 remote.name,
                 remote.kind,
-                Some(observed)
+                Some(observed),
+                None,
             ));
         }
         let pending = requests.try_recv_request().expect("queued explicit reopen");
@@ -8868,6 +8869,7 @@ fn an_update_of_another_kind_meets_the_window_reconciled_after_the_edges_before_
         "repo".into(),
         ProjectKind::Git,
         Some(project_close_at(baseline.identity, baseline.sequence)),
+        None,
     ));
     let reopen = requests.try_recv_request().unwrap().reopen.unwrap();
     // A failed reopen reconciles nothing itself; one at a time, it would
@@ -10421,16 +10423,9 @@ fn source_bound_closes_settle_on_replacement_or_retry_exhaustion() {
         let mut mirror = Mirror::default();
         mirror.install_at(scope, Some(current.clone()), 2);
         let (updates, received) = async_channel::unbounded();
-        send_with_mirror(
-            &mut client,
-            edit,
-            None,
-            None,
-            &updates,
-            &mut mirror,
-            placement.as_ref(),
-        )
-        .unwrap();
+        let mut request = ModelRequest::from(edit);
+        request.placement_close = placement.map(|pane| (uuid::Uuid::nil(), Box::new(pane)));
+        send_with_mirror(&mut client, &request, &updates, &mut mirror).unwrap();
         drop(client);
         server.join().unwrap();
         if !placement_only {
