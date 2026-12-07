@@ -5739,7 +5739,9 @@ fn named_device_terminal_recovery_replays_once_and_binds_both_reads_to_its_worke
         format!("CAGENTS_TERMINAL_ID={}\0", source.id),
     )
     .unwrap();
-    let error = client.recover_terminal_on_device(replay()).unwrap_err();
+    let Err(error) = client.recover_terminal_on_device(replay()) else {
+        panic!("a live process still marked for this terminal must refuse replay");
+    };
     assert!(
         matches!(error, crate::control::ControlError::Remote { code: ProtocolErrorCode::TerminalUnavailable, message, .. }
         if message.contains(&pid.to_string()))
