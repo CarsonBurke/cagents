@@ -9,7 +9,9 @@ use super::{
 };
 use cagents::device_service::{MAX_DEVICE_IMAGE_BYTES, Reply, mutation_lock};
 use cagents::fs_safety;
-use cagents::repository::{MentionFilesRead, MentionFilesUnavailable};
+use cagents::repository::{
+    MentionFilesRead, MentionFilesUnavailable, editor_file::SaveExpectation,
+};
 use std::path::PathBuf;
 
 pub fn execute(request: String) -> Result<Reply, String> {
@@ -45,6 +47,11 @@ fn select_repository_worktree(request: &mut RepositoryRequest) -> Result<PathBuf
 
 /// Answers a device window's source-control request, as JSON text.
 fn repository(mut request: RepositoryRequest, reply_limit: usize) -> Result<String, String> {
+    if matches!(&request, RepositoryRequest::WriteFile(write)
+        if !matches!(write.expected, SaveExpectation::Observed { .. }))
+    {
+        return Err("Update the window before saving a file in the Device repository pane.".into());
+    }
     // A mention's listing names why it can't be had as a value, so the
     // window can tell a missing folder or an outsized listing from a failure.
     let mention = matches!(request, RepositoryRequest::MentionFiles { .. });

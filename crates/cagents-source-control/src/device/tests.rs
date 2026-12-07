@@ -817,6 +817,19 @@ fn a_delayed_repository_save_cannot_replace_the_bytes_acknowledged_by_either_edi
         })
         .unwrap_err();
         assert!(older_viewer.contains("file changed on the device"));
+        for expected in [
+            SaveExpectation::Any,
+            SaveExpectation::OneOf(vec![*blake3::hash(&bytes).as_bytes()]),
+        ] {
+            let legacy = RepositoryRequest::WriteFile(FileWriteRequest {
+                worktree: root.clone(),
+                path: path.clone(),
+                expected,
+                content: "a save from before revision checks".into(),
+            });
+            let error = execute(serde_json::to_string(&legacy).unwrap()).unwrap_err();
+            assert!(error.contains("Update the window"));
+        }
         assert_eq!(
             std::fs::read_to_string(root.join(path)).unwrap(),
             "original"
