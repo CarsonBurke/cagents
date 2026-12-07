@@ -93,19 +93,7 @@ pub(super) fn execute(command: AccountCommand) -> Result<CommandOutput, AppError
             ids,
         } => {
             let account = account
-                .map(|account| {
-                    // The reference to repeat in a hint: as typed, unless it
-                    // would not read as it was typed.
-                    let typed = account.to_string();
-                    reference::resolve(account, provider).map(|resolved| {
-                        let typed = if super::format::visible(&typed) == typed {
-                            typed
-                        } else {
-                            resolved.id.to_string()
-                        };
-                        (resolved.id, typed)
-                    })
-                })
+                .map(|account| reference::resolve_for_hint(account, provider))
                 .transpose()?;
             let (account, typed) = account.unzip();
             (
@@ -122,9 +110,16 @@ pub(super) fn execute(command: AccountCommand) -> Result<CommandOutput, AppError
     let limited = query.provider;
     let mut client = control_daemon_client()?;
     let report = read_report(&mut client, Authority::from_environment(), query)?;
+    // A filter can leave out the caller's own account; ask what it is called.
+    let caller = report
+        .caller
+        .as_ref()
+        .and_then(|caller| caller.account.as_ref())
+        .filter(|id| !report.accounts.iter().any(|account| account.id == **id))
+        .and_then(reference::name_of);
     Ok(CommandOutput {
         command: "account.info",
-        human: human(&report, ids, typed.as_deref(), limited),
+        human: human(&report, ids, typed.as_deref(), limited, caller.as_deref()),
         data: info_json(&report)?,
     })
 }
@@ -181,12 +176,14 @@ fn read_report(
 /// `account info` as text. A hint names an account as `typed` where the
 /// command named it, and otherwise by a reference checked against the
 /// accounts in `report`, which the daemon `limited` to one provider's where
-/// the command did.
+/// the command did. The caller's account is named as `caller` where the
+/// report leaves it out.
 fn human(
     report: &Report,
     ids: bool,
     typed: Option<&str>,
     limited: Option<cagents::agent::Provider>,
+    caller_named: Option<&str>,
 ) -> String {
     let mut lines = Vec::new();
     if let Some(caller) = &report.caller {
@@ -208,6 +205,7 @@ fn human(
                                 reference::called(account, &report.accounts)
                             )
                         })
+                        .or_else(|| caller_named.map(str::to_owned))
                         .unwrap_or_else(|| id.to_string())
                 })
                 .unwrap_or_else(|| "unknown".into())
@@ -469,7 +467,7 @@ mod tests {
             accounts: vec![],
             diagnostics: vec!["OMP has no recorded account usage".into()],
         };
-        let output = human(&report, false, None, None);
+        let output = human(&report, false, None, None, None);
         assert!(output.contains("account unknown"));
         assert!(output.contains("Context: unavailable"));
         assert!(!output.contains("0%"));
@@ -509,7 +507,7 @@ mod tests {
             ],
             diagnostics: vec![],
         };
-        let info = human(&report, false, None, None);
+        let info = human(&report, false, None, None, None);
         assert!(
             info.contains("\nclaude  team plan (system login)\n"),
             "{info}"
@@ -526,7 +524,9 @@ mod tests {
 
         let list = list::output(&report, None, false);
         let rows: Vec<&str> = list.human.lines().collect();
-        assert_eq!(rows.len(), 4, "{}", list.human);
+        // Three rows, then a hint that names one by a reference.
+        assert_eq!(rows.len(), 6, "{}", list.human);
+        assert!(rows[5].ends_with("such as --account me"), "{}", list.human);
         assert!(
             rows[1].contains("  team plan (system login)  "),
             "{}",

@@ -54,6 +54,11 @@ pub(super) fn execute(
         prepare_selection(resets, scope.as_deref(), reset_id.as_deref(), recovery, now)?;
     require_verified_hosted_scope(&selection, authority.token().is_some())?;
     let name = super::display_name(info);
+    let shown = format!(
+        "{} {}",
+        info.provider.executable(),
+        super::reference::called(info, &report.accounts)
+    );
     let prompt = confirmation(&account, name.as_deref(), &selection, recovery);
     if !yes {
         let mut stderr = std::io::stderr().lock();
@@ -92,7 +97,7 @@ pub(super) fn execute(
             error.message,
         ))
     })?;
-    let output = output(&request, &outcome);
+    let output = output(&request, &shown, &outcome);
     if matches!(
         outcome.status,
         cagents::account::resets::ConsumeStatus::Reset
@@ -454,8 +459,9 @@ fn submit(client: &mut ControlClient, request: ConsumeRequest) -> Result<Consume
         .map_err(|_| AppError::new("account_reset", "The reset response could not be read"))
 }
 
-fn output(request: &ConsumeRequest, outcome: &ConsumeOutcome) -> CommandOutput {
-    let mut lines = vec![format!("{}: {:?}", request.account, outcome.status)];
+/// The reset's result, naming its account as `shown`.
+fn output(request: &ConsumeRequest, shown: &str, outcome: &ConsumeOutcome) -> CommandOutput {
+    let mut lines = vec![format!("{shown}: {:?}", outcome.status)];
     if let Some(message) = &outcome.message {
         lines.push(message.clone());
     }
@@ -869,7 +875,7 @@ mod tests {
                 Some(status) => {
                     let outcome = result.unwrap();
                     assert_eq!(outcome.status, status);
-                    let output = output(&request, &outcome);
+                    let output = output(&request, request.account.as_str(), &outcome);
                     assert_eq!(output.data["request"]["idempotency_key"], "original-key");
                     assert_eq!(output.data["result"]["snapshot"]["observed_at"], 123);
                 }
@@ -1136,13 +1142,18 @@ mod tests {
             accounts: vec![account],
             diagnostics: vec![],
         };
-        let info = super::super::human(&report, false, None, None);
+        let info = super::super::human(&report, false, None, None, None);
         let outcome = ConsumeOutcome {
             status: ConsumeStatus::Reset,
             message: None,
             snapshot: Some(snapshot.clone()),
         };
-        let result = output(&request, &outcome);
+        let result = output(&request, "claude me@example.invalid", &outcome);
+        assert!(
+            result.human.starts_with("claude me@example.invalid: Reset"),
+            "{}",
+            result.human
+        );
         let inventory = cagents::account::resets::cli_inventory_lines(&snapshot.resets, 100);
         assert_eq!(
             inventory.len(),

@@ -579,7 +579,7 @@ mod tests {
         assert_eq!(accounts[5]["left"], Value::Null);
 
         // `account info` names the same plans, in its text and its JSON.
-        let info = super::super::human(&report, false, None, None);
+        let info = super::super::human(&report, false, None, None, None);
         assert!(
             info.contains("\nclaude  system login\n  Plan: Max 20x (reported tier default_claude_max_20x)\n  Usage: ok, as of 1 min ago (from a usage probe)\n  Session: 75% left; resets in 3 hr ("),
             "{info}"

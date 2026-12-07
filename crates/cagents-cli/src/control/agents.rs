@@ -3840,7 +3840,7 @@ mod tests {
         assert_eq!(repository.unwrap(), Path::new("/repo"));
         assert_eq!(directory.unwrap(), Path::new("/repo/worktree"));
         assert_eq!(retry_key(retry), "task-42");
-        assert_eq!(account.unwrap().as_str(), "codex/system");
+        assert_eq!(account.unwrap().to_string(), "codex/system");
         assert_eq!(surface, "terminal");
         assert!(wait.wait);
     }

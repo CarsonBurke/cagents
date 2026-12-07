@@ -1007,7 +1007,7 @@ fn standalone_lists_show_headers_or_explicit_empty_states_without_debug_values()
     for (listing, header, empty, content) in [
         (
             Listing::Accounts,
-            "ACCOUNT",
+            "PROVIDER  ACCOUNT",
             "No accounts",
             "Fixture account",
         ),

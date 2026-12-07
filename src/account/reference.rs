@@ -36,28 +36,30 @@ impl std::str::FromStr for AccountRef {
         if value.starts_with('/') || value.starts_with("~/") {
             return Err(format!("That is a path. Name an account instead: {FORMS}"));
         }
+        let known = value.split_once('/').and_then(|(provider, name)| {
+            Provider::ALL
+                .into_iter()
+                .find(|known| known.executable().eq_ignore_ascii_case(provider))
+                .map(|provider| (provider, name.trim()))
+        });
+        // An ID as the daemon stores it, however it was typed: Claude/System
+        // or an uppercase UUID name the same account as claude/system.
+        if let Some((provider, name)) = known {
+            let key = match uuid::Uuid::parse_str(name) {
+                Ok(uuid) => Some(uuid.hyphenated().to_string()),
+                Err(_) if name.eq_ignore_ascii_case("system") => Some("system".into()),
+                Err(_) => None,
+            };
+            if let Some(Ok(id)) = key.map(|key| format!("{}/{key}", provider.executable()).parse())
+            {
+                return Ok(Self::Id(id));
+            }
+        }
         if let Ok(id) = value.parse() {
             return Ok(Self::Id(id));
         }
-        let (provider, name) = match value.split_once('/') {
-            Some((provider, name)) => match Provider::ALL
-                .into_iter()
-                .find(|known| known.executable().eq_ignore_ascii_case(provider))
-            {
-                Some(provider) => {
-                    // An ID typed in another case, such as Claude/System.
-                    let key = match uuid::Uuid::parse_str(name.trim()) {
-                        Ok(uuid) => uuid.hyphenated().to_string(),
-                        Err(_) if name.trim().eq_ignore_ascii_case("system") => "system".into(),
-                        Err(_) => String::new(),
-                    };
-                    if let Ok(id) = format!("{}/{key}", provider.executable()).parse() {
-                        return Ok(Self::Id(id));
-                    }
-                    (Some(provider), name.trim())
-                }
-                None => (None, value),
-            },
+        let (provider, name) = match known {
+            Some((provider, name)) => (Some(provider), name),
             None => (None, value),
         };
         if name.is_empty() {
@@ -299,6 +301,15 @@ mod tests {
         assert_eq!(resolve("Claude/System", None).unwrap(), "claude/system");
         assert_eq!(
             resolve(&PLAN1.to_uppercase(), Some(Provider::Claude)).unwrap(),
+            PLAN1
+        );
+        let uuid = PLAN1.strip_prefix("claude/").unwrap();
+        assert_eq!(
+            resolve(&format!("claude/{}", uuid.to_uppercase()), None).unwrap(),
+            PLAN1
+        );
+        assert_eq!(
+            resolve(&format!("claude/{}", uuid.replace('-', "")), None).unwrap(),
             PLAN1
         );
     }

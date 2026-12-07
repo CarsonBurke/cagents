@@ -1625,16 +1625,16 @@ pub(super) mod tests {
         let with = |id: &str| {
             let mut account = account(0.5, false);
             account.id = id.parse().unwrap();
-            account.label = Some("me@example.invalid".into());
+            account.label = Some("me@example.org".into());
             account
         };
         let codex = with("codex/system");
         let claude = with("claude/d67d88ca-dded-45f9-882c-fd5d96064159");
         let names = AccountNames::of(&[&codex, &claude]);
-        assert_eq!(names.name(&codex.id), "me@example.invalid (codex)");
-        assert_eq!(names.name(&claude.id), "me@example.invalid (claude)");
+        assert_eq!(names.name(&codex.id), "me@example.org (codex)");
+        assert_eq!(names.name(&claude.id), "me@example.org (claude)");
         let names = AccountNames::of(&[&claude]);
-        assert_eq!(names.name(&claude.id), "me@example.invalid");
+        assert_eq!(names.name(&claude.id), "me@example.org");
     }
 
     /// Characters that show nothing are left out, so two labels that look

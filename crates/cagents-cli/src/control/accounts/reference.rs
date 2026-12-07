@@ -13,8 +13,8 @@ use cagents::{
 #[derive(Debug, Clone, PartialEq)]
 pub(in crate::control) struct Resolved {
     pub id: AccountId,
-    /// Its provider and name where it was named by name, or the ID it was
-    /// given as.
+    /// Its provider and name, or its ID where the daemon could not say what
+    /// it is called.
     pub shown: String,
     /// Its name alone, where its provider goes without saying.
     pub called: String,
@@ -31,21 +31,25 @@ impl From<AccountId> for Resolved {
 }
 
 /// The account `reference` names, within `provider` where the command
-/// implies one. An ID is used as it is, without asking the daemon; a name is
-/// looked up among the accounts the selected daemon reports.
+/// implies one, with what the selected daemon calls it. A name is looked up
+/// among the accounts the daemon reports; an ID is used as it is, and only
+/// named back where the daemon knows it.
 pub(in crate::control) fn resolve(
     reference: AccountRef,
     provider: Option<Provider>,
 ) -> Result<Resolved, AppError> {
-    let named = match &reference {
-        AccountRef::Id(id) => return Ok(id.clone().into()),
-        AccountRef::Name { provider, .. } => *provider,
-    };
-    if let (Some(named), Some(implied)) = (named, provider)
-        && named != implied
-    {
-        return Err(mismatch(&reference, named, implied));
+    if let AccountRef::Id(id) = &reference {
+        check_provider(&reference, provider)?;
+        return Ok(match lookup(id) {
+            Some((account, called)) => Resolved {
+                shown: format!("{} {called}", account.executable()),
+                called,
+                id: id.clone(),
+            },
+            None => id.clone().into(),
+        });
     }
+    let named = check_provider(&reference, provider)?;
     let limited = named.or(provider);
     let mut client = control_daemon_client()?;
     let report = read_report(
@@ -63,6 +67,12 @@ pub(in crate::control) fn resolve(
 /// The provider and name of the account `id` on the selected daemon, for a
 /// message that would otherwise give only its ID.
 pub(in crate::control) fn name_of(id: &AccountId) -> Option<String> {
+    lookup(id).map(|(provider, called)| format!("{} {called}", provider.executable()))
+}
+
+/// The provider of the account `id` and what the selected daemon calls it,
+/// where it can say.
+fn lookup(id: &AccountId) -> Option<(Provider, String)> {
     let mut client = control_daemon_client().ok()?;
     let report = read_report(
         &mut client,
@@ -75,21 +85,75 @@ pub(in crate::control) fn name_of(id: &AccountId) -> Option<String> {
     )
     .ok()?;
     let account = report.accounts.iter().find(|account| account.id == *id)?;
-    Some(format!(
-        "{} {}",
-        account.provider.executable(),
-        called(account, &report.accounts)
-    ))
+    Some((account.provider, called(account, &report.accounts)))
 }
 
-/// [`resolve`] for an optional `--account`, to its ID.
+/// [`resolve`] for an optional `--account`, to its ID; an ID needs no
+/// daemon read.
 pub(in crate::control) fn resolve_optional(
     reference: Option<AccountRef>,
     provider: Option<Provider>,
 ) -> Result<Option<AccountId>, AppError> {
     reference
-        .map(|reference| resolve(reference, provider).map(|resolved| resolved.id))
+        .map(|reference| resolve_id(reference, provider))
         .transpose()
+}
+
+/// [`resolve`] to the ID alone, which for an ID needs no daemon read.
+fn resolve_id(reference: AccountRef, provider: Option<Provider>) -> Result<AccountId, AppError> {
+    check_provider(&reference, provider)?;
+    match reference {
+        AccountRef::Id(id) => Ok(id),
+        reference => resolve(reference, provider).map(|resolved| resolved.id),
+    }
+}
+
+/// The account `reference` names for `account info`, with the reference a
+/// hint repeats to name it again: as typed, within the command's provider,
+/// unless it would not read as it was typed.
+pub(super) fn resolve_for_hint(
+    reference: AccountRef,
+    provider: Option<Provider>,
+) -> Result<(AccountId, String), AppError> {
+    let typed = match (&reference, provider) {
+        (
+            AccountRef::Name {
+                provider: None,
+                name,
+            },
+            Some(provider),
+        ) => format!("{}/{name}", provider.executable()),
+        (reference, _) => reference.to_string(),
+    };
+    let id = resolve_id(reference, provider)?;
+    let typed = if super::super::format::visible(&typed) == typed {
+        typed
+    } else {
+        id.to_string()
+    };
+    Ok((id, typed))
+}
+
+/// The provider `reference` names, refused where it is not the one the
+/// command implies.
+fn check_provider(
+    reference: &AccountRef,
+    implied: Option<Provider>,
+) -> Result<Option<Provider>, AppError> {
+    let named = match reference {
+        AccountRef::Id(id) => Provider::ALL.into_iter().find(|provider| {
+            id.as_str()
+                .strip_prefix(provider.executable())
+                .is_some_and(|key| key.starts_with('/'))
+        }),
+        AccountRef::Name { provider, .. } => *provider,
+    };
+    match (named, implied) {
+        (Some(named), Some(implied)) if named != implied => {
+            Err(mismatch(reference, named, implied))
+        }
+        _ => Ok(named),
+    }
 }
 
 fn mismatch(reference: &AccountRef, named: Provider, implied: Provider) -> AppError {
@@ -141,7 +205,9 @@ pub(super) fn resolve_in(
         }
         Err(Unresolved::Unknown(candidates)) => (
             "unknown_account",
-            format!("No account is called \"{shown}\"{within}. Name one of these:"),
+            format!(
+                "No account is called \"{shown}\"{within} (an archived account goes by its ID). Name one of these:"
+            ),
             candidates,
         ),
         Err(Unresolved::Ambiguous(found)) => (
@@ -179,14 +245,15 @@ pub(super) fn resolve_in(
 /// `accounts` the daemon reported. A report limited to one provider is
 /// only that provider's accounts, so a name it gives is qualified by that
 /// provider, which keeps it from naming another's account of that name.
-/// Only a name that reads as it is typed is offered; otherwise the ID is.
+/// Only a name that reads as it is typed is offered, and not one that
+/// `account default` reads as its keyword; otherwise the ID is.
 pub(in crate::control) fn typeable(
     account: &AccountInfo,
     accounts: &[AccountInfo],
     limited: Option<Provider>,
 ) -> String {
     let shortest = AccountRef::shortest(account, accounts, |form| {
-        super::super::format::visible(form) == form
+        super::super::format::visible(form) == form && !form.eq_ignore_ascii_case("automatic")
     });
     match (limited, shortest.parse::<AccountRef>()) {
         (
@@ -203,7 +270,8 @@ pub(in crate::control) fn typeable(
 /// What a listing calls `account`: its label or email as it reads, marked
 /// as the provider's system login where it is one, or else its ID, which is
 /// then all that names it. Two of one provider's accounts called alike
-/// among `accounts` keep their IDs beside the name, so each row names one.
+/// among `accounts` keep the start of their keys beside the name, as a
+/// session listing does; `--ids` gives the whole ID.
 pub(in crate::control) fn called(account: &AccountInfo, accounts: &[AccountInfo]) -> String {
     let base = |account: &AccountInfo| {
         let system = account.id.as_str().ends_with("/system");
@@ -219,7 +287,12 @@ pub(in crate::control) fn called(account: &AccountInfo, accounts: &[AccountInfo]
         other.id != account.id && other.provider == account.provider && base(other) == name
     });
     if alike && name != account.id.as_str() {
-        format!("{name} ({})", account.id)
+        let key = account
+            .id
+            .as_str()
+            .split_once('/')
+            .map_or(account.id.as_str(), |(_, key)| key);
+        format!("{name} ({})", key.get(..8).unwrap_or(key))
     } else {
         name
     }
@@ -294,7 +367,7 @@ mod tests {
         assert!(
             unknown
                 .message
-                .starts_with("No account is called \"plan9\" among claude accounts. Name one of these:\n  claude  me@example.invalid (system login)  as me\n"),
+                .starts_with("No account is called \"plan9\" among claude accounts (an archived account goes by its ID). Name one of these:\n  claude  me@example.invalid (system login)  as me\n"),
             "{}",
             unknown.message
         );
@@ -358,6 +431,16 @@ mod tests {
             Provider::Claude,
             Provider::Codex,
         );
+        let id_mismatch =
+            check_provider(&"claude/system".parse().unwrap(), Some(Provider::Codex)).unwrap_err();
+        assert_eq!(
+            id_mismatch.message,
+            "\"claude/system\" names a claude account, but this command uses codex accounts"
+        );
+        assert_eq!(
+            check_provider(&"plan1".parse().unwrap(), Some(Provider::Codex)).unwrap(),
+            None
+        );
         assert_eq!(
             mismatched.message,
             "\"claude/plan1\" names a claude account, but this command uses codex accounts"
@@ -382,7 +465,7 @@ mod tests {
         ));
         assert_eq!(
             called(&accounts[2], &accounts),
-            "shared@example.invalid (claude/d67d88ca-dded-45f9-882c-fd5d96064159)"
+            "shared@example.invalid (d67d88ca)"
         );
         let unnamed = named(
             "claude/c1d2e3f4-0d3c-4b5e-9d6f-2f0c3f0e9a11",
