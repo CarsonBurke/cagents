@@ -187,6 +187,7 @@ mod tests {
     use super::*;
     use crate::app::{NoticeKey, TransientNotice, tests::context_inspector_test_app};
     use crate::model::WorktreeId;
+    use cosmic::Application;
     use cosmic::iced::advanced::widget::operation::{Scrollable, scrollable::AbsoluteOffset};
     use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
 
