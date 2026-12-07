@@ -149,7 +149,7 @@ async fn window_close_flushes_a_draft_edited_after_the_first_offer() {
 
 #[tokio::test]
 async fn final_save_replaces_an_intervening_offer_even_when_the_draft_matches_close() {
-    let (mut app, window, card, _directory) = chat_window();
+    let (mut app, window, card, directory) = chat_window();
     let original = "Save this final draft";
     set_composer(&mut app, card, original);
     let close = close_save_reply(app.update(Message::WindowCloseRequested(window))).await;
@@ -170,6 +170,11 @@ async fn final_save_replaces_an_intervening_offer_even_when_the_draft_matches_cl
     set_composer(&mut app, card, original);
     drop(app);
 
+    let store = crate::persistence::StateStore::open(
+        directory.path().join("window.sqlite3"),
+        crate::model::BootId::new("window-close-save"),
+    )
+    .unwrap();
     let stored = store.load_workspace(workspace, None).unwrap().unwrap();
     assert_eq!(stored.chat_drafts[&card], original);
 }
