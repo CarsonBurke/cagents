@@ -33170,7 +33170,6 @@ fn held_prompts_a_closed_window_sent_are_not_sent_again() {
 
 #[test]
 fn held_prompts_use_saved_history_while_reading_an_earlier_page() {
-    use iced::futures::StreamExt;
     use std::io::Write as _;
 
     const THREAD: &str = "a8ef1f75-77de-4ac2-bc8f-55ba7845b028";
@@ -33227,20 +33226,7 @@ fn held_prompts_use_saved_history_while_reading_an_earlier_page() {
     app.chat_ui.held_for_update.insert(card, held);
     let dispatch = app.dispatch_queued(target);
     assert!(chat_runtime(&app, card).commands.in_flight().is_none());
-    let answer = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()
-        .unwrap()
-        .block_on(async {
-            let mut stream = iced::runtime::task::into_stream(dispatch).expect("history check");
-            match tokio::time::timeout(Duration::from_secs(2), stream.next()).await {
-                Ok(Some(iced::runtime::Action::Output(cosmic::Action::App(
-                    message @ Message::ChatUi(Action::RestoredPromptHistory(_, _, Some(true))),
-                )))) => message,
-                _ => panic!("expected matching saved history before any viewport timeout"),
-            }
-        });
-    drop(app.update(answer));
+    drop(app.update(held_history_answer(dispatch, true)));
     let runtime = chat_runtime(&app, card);
     assert!(runtime.followups.is_empty());
     assert!(runtime.commands.in_flight().is_none());
@@ -33249,6 +33235,87 @@ fn held_prompts_use_saved_history_while_reading_an_earlier_page() {
             .chat_update_held
             .contains_key(&card)
     );
+}
+
+fn held_history_answer(dispatch: Task<Message>, expected: bool) -> Message {
+    use iced::futures::StreamExt;
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut stream = iced::runtime::task::into_stream(dispatch).expect("history check");
+            match tokio::time::timeout(Duration::from_secs(2), stream.next()).await {
+                Ok(Some(iced::runtime::Action::Output(cosmic::Action::App(
+                    message @ Message::ChatUi(Action::RestoredPromptHistory(_, _, delivered)),
+                )))) if delivered == expected => message,
+                _ => panic!("expected saved history answer {expected}"),
+            }
+        })
+}
+
+#[test]
+fn held_prompts_with_inconclusive_saved_history_wait_for_provider_publication() {
+    const THREAD: &str = "a8ef1f75-77de-4ac2-bc8f-55ba7845b028";
+    const ANCHOR: &str = "a8ef1f75-77de-4ac2-bc8f-55ba7845b029/first/input/0";
+    const FOLLOWUP: &str = "Publish the retained result";
+
+    for history_loads in [true, false] {
+        let home = tempfile::tempdir().unwrap();
+        let (mut app, card, _) = live_app_for(Provider::Codex, Some(THREAD));
+        let target = chat_runtime(&app, card).target;
+        let environment = &mut app
+            .chat_runtime_mut(target)
+            .unwrap()
+            .session
+            .launch
+            .recipe
+            .environment;
+        let home_path = home.path().to_str().unwrap();
+        environment.insert("HOME".into(), home_path.into());
+        environment.insert("CODEX_HOME".into(), home_path.into());
+
+        let held = held_after(&app, card, ANCHOR, &[FOLLOWUP]);
+        show_said(&mut app, card, &[(ANCHOR, "Start")], |snapshot| {
+            snapshot.history_loading = true;
+        });
+        app.chat_ui.held_for_update.insert(card, held.clone());
+        let dispatch = app.dispatch_queued(target);
+        drop(app.update(held_history_answer(dispatch, false)));
+
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.in_flight().is_none());
+        assert_eq!(runtime.followups.len(), 1);
+        assert_eq!(app.persistent_workspace().chat_update_held[&card], held);
+        let Some(update_held::RestoredWait::Publication { since, .. }) =
+            app.chat_runtime_mut(target).unwrap().restored_wait.as_mut()
+        else {
+            panic!("the provider can still settle an inconclusive history read");
+        };
+        if history_loads {
+            show_said(
+                &mut app,
+                card,
+                &[(ANCHOR, "Start"), ("published-input", FOLLOWUP)],
+                |_| {},
+            );
+            drop(app.dispatch_queued(target));
+            let runtime = chat_runtime(&app, card);
+            assert!(runtime.commands.in_flight().is_none());
+            assert!(runtime.followups.is_empty());
+            assert!(
+                !app.persistent_workspace()
+                    .chat_update_held
+                    .contains_key(&card)
+            );
+        } else {
+            *since -= update_held::RESTORED_PATIENCE;
+            drop(app.handle_chat_ui(Action::DispatchQueued(target)));
+            let pending = chat_runtime(&app, card).commands.in_flight().unwrap();
+            assert_eq!(pending.sent.as_deref(), Some(FOLLOWUP));
+        }
+    }
 }
 
 /// Held prompts the conversation shows only before the message they were
