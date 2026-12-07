@@ -292,6 +292,7 @@ fn a_delayed_receipt_cannot_mark_attention_read_in_a_replacement_pane() {
 
     drop(app.open_utility_card(CardKind::Work));
     drop(app.update(Message::CloseCard(original)));
+    drop(app.update(Message::CommitClose(original)));
     assert!(app.utility_card(&CardKind::Automations).is_none());
     drop(app.open_utility_card(CardKind::Automations));
     assert_ne!(app.workspace.focused(), Some(original));
