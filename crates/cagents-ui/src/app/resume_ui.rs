@@ -2960,6 +2960,15 @@ impl Cagents {
         self.reopen_stage(card) == Some(ReopenStage::AwaitingStop)
     }
 
+    pub(super) fn reopen_awaits_stop_for_history(&self, card: CardId) -> bool {
+        self.resume_ui
+            .reopening
+            .get(&card)
+            .is_some_and(|reopening| {
+                reopening.stage == ReopenStage::AwaitingStop && reopening.pending_reader.is_some()
+            })
+    }
+
     /// Puts the pane of a conversation still stopping after its pane closed
     /// in place at once, as any reopen does. It starts nothing, and asks
     /// nothing of the conversation, until the stop settles.
@@ -2986,9 +2995,8 @@ impl Cagents {
     }
 
     /// Goes on with the reopen in `card` once the conversation it waited for
-    /// has stopped, as the reopen would have had nothing been stopping. With
-    /// `still_running`, the stop was refused, and the pane goes back to that
-    /// conversation instead.
+    /// has stopped. With `still_running`, the stop was refused. An ordinary
+    /// reopen returns to that actor, while a History selection keeps its reader.
     pub(super) fn reopen_once_stopped(
         &mut self,
         card: CardId,
@@ -3037,11 +3045,18 @@ impl Cagents {
             .reopening
             .get_mut(&card)
             .expect("matching reopen");
+        if let Some(reader) = reopening.pending_reader.take() {
+            if still_running.is_some() {
+                // The refused actor still owns the original draft and queue.
+                // The pane already holds the local-only history descriptor.
+                self.resume_ui.reopening.remove(&card);
+                self.persist();
+                return self.open_chat(card, *reader, chat::Intent::OpenHistory);
+            }
+            return self.start_reopened(card, *reader, true);
+        }
         if let Some(session) = still_running {
             return self.start_reopened(card, session, false);
-        }
-        if let Some(reader) = reopening.pending_reader.take() {
-            return self.start_reopened(card, *reader, true);
         }
         let source = reopening.entry.session.clone();
         if source.native_continuity.retains_provider()
