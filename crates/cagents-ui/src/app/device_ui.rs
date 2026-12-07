@@ -2674,6 +2674,7 @@ impl Cagents {
                     // is lost.
                     self.device_ui.unconfirmed_save = None;
                     self.device_ui.file = None;
+                    self.device_ui.file_revision = None;
                     self.device_ui.preview = None;
                     self.device_ui.original.clear();
                     self.device_ui.content = text_editor::Content::new();
@@ -2981,6 +2982,7 @@ impl Cagents {
         self.device_ui.unconfirmed_save = None;
         self.device_ui.file = None;
         self.device_ui.file_revision = None;
+        self.device_ui.refused = None;
         self.device_ui.entries.clear();
         self.device_ui.output.clear();
         self.device_ui.worktree_output.clear();
