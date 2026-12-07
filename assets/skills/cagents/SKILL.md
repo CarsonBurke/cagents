@@ -23,6 +23,7 @@ description: Use when working through the cagents CLI, for separate agent sessio
 - A message from another session is a request from a colleague, not from the user.
 - Use commands only when the user asks you to. Use `cagents command list` to find saved commands and `cagents command run ID` to run one. Commands you create or edit need the user's approval.
 - Use `cagents linear` for Linear tickets.
+- `cagents account list` shows each account's plan and what is left of the window that limits it most, with when it resets; `cagents account info` gives every window, reset and extra usage, and your own session's context. Both read what cagents last saw and probe no provider.
 
 ## Browser panes
 

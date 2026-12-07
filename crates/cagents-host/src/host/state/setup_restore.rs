@@ -449,7 +449,8 @@ mod tests {
         let _cleanup = CloseFixtureTerminals(host.clone());
         for error in [
             spawn_terminal(&host, 1, source.clone(), Default::default()).unwrap_err(),
-            spawn_pending_terminal(&host, 1, pane.id, source.id, Default::default()).unwrap_err(),
+            spawn_pending_terminal(&host, 1, pane.id, source.id, Default::default(), None)
+                .unwrap_err(),
         ] {
             assert_eq!(error.code, ProtocolErrorCode::InvalidRequest);
             assert!(error.message.contains("review and explicitly resume"));

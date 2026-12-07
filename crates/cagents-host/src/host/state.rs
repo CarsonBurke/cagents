@@ -6113,7 +6113,7 @@ fn close_failed_restore(
 
 enum TerminalPaneStart<'a> {
     Unbound,
-    Pending(CardId),
+    Pending(CardId, Option<&'a std::path::Path>),
     Retry(&'a CapturedTerminalSource),
 }
 
@@ -6247,6 +6247,7 @@ pub(super) fn spawn_pending_terminal(
     pane: crate::model::CardId,
     terminal_id: TerminalId,
     options: TerminalSpawnOptions,
+    transcript: Option<&std::path::Path>,
 ) -> Result<TerminalDescriptor, ProtocolError> {
     let session = {
         let writer = super::workspace::writer(shared)?;
@@ -6264,7 +6265,7 @@ pub(super) fn spawn_pending_terminal(
         false,
         None,
         None,
-        Some(pane),
+        Some((pane, transcript)),
         None,
     )
     .map(|(descriptor, _)| descriptor)
@@ -6368,7 +6369,7 @@ fn start_terminal_view_owned(
     paired: bool,
     adoption: Option<std::path::PathBuf>,
     previous: Option<crate::terminal::holder::Recovery>,
-    pending_pane: Option<crate::model::CardId>,
+    pending_pane: Option<(crate::model::CardId, Option<&std::path::Path>)>,
     execution_recipe: Option<crate::model::LaunchRecipe>,
 ) -> Result<(TerminalDescriptor, TerminalHandle), ProtocolError> {
     start_terminal_view_owned_reserved(
@@ -6380,7 +6381,9 @@ fn start_terminal_view_owned(
         paired,
         adoption,
         previous,
-        pending_pane.map_or(TerminalPaneStart::Unbound, TerminalPaneStart::Pending),
+        pending_pane.map_or(TerminalPaneStart::Unbound, |(pane, transcript)| {
+            TerminalPaneStart::Pending(pane, transcript)
+        }),
         execution_recipe,
         None,
         None,
@@ -6472,7 +6475,7 @@ pub(super) fn spawn_console_replacement(
 fn start_terminal_view_owned_reserved(
     shared: &SharedHost,
     client_id: ClientId,
-    session: TerminalSession,
+    mut session: TerminalSession,
     options: TerminalSpawnOptions,
     mut execution_environment: Option<crate::terminal_ipc::ChatExecutionEnvironment>,
     paired: bool,
@@ -6484,9 +6487,9 @@ fn start_terminal_view_owned_reserved(
     mut directory: Option<ManagedTerminalDirectory>,
     owner: Option<crate::agent_execution::Lineage>,
 ) -> Result<(TerminalDescriptor, TerminalHandle), ProtocolError> {
-    let (pending_pane, retry) = match pane {
-        TerminalPaneStart::Unbound => (None, None),
-        TerminalPaneStart::Pending(pane) => (Some(pane), None),
+    let (pending_pane, transcript, retry) = match pane {
+        TerminalPaneStart::Unbound => (None, None, None),
+        TerminalPaneStart::Pending(pane, transcript) => (Some(pane), transcript, None),
         TerminalPaneStart::Retry(capture) => {
             let crate::model::CardKind::Terminal(source) = &capture.before.kind else {
                 return Err(pending_save_conflict());
@@ -6497,7 +6500,7 @@ fn start_terminal_view_owned_reserved(
             {
                 return Err(pending_save_conflict());
             }
-            (None, Some((capture, source)))
+            (None, None, Some((capture, source)))
         }
     };
     if shared
@@ -6682,6 +6685,7 @@ fn start_terminal_view_owned_reserved(
     } else {
         None
     };
+    let mut original_reservation = None;
     let (holder_recovery, publication_source, pending_reservation) = {
         let mut registry = pending_writer
             .as_ref()
@@ -6778,6 +6782,14 @@ fn start_terminal_view_owned_reserved(
                 || state.removal_has_terminal_successor(predecessor))
         {
             return Err(pending_save_conflict());
+        }
+        if let Some(transcript) = transcript
+            && session.transcript_path.is_none()
+            && !crate::account::login::is_sign_in(&session.launch)
+        {
+            // Publication and repair still compare the original reservation.
+            original_reservation = Some(session.clone());
+            session.transcript_path = Some(transcript.to_path_buf());
         }
         let executed = execution_recipe.as_ref().map_or_else(
             || session.clone(),
@@ -7163,7 +7175,7 @@ fn start_terminal_view_owned_reserved(
             terminal_id,
             PendingPublication {
                 handle: handle.clone(),
-                source: session.clone(),
+                source: original_reservation.unwrap_or_else(|| session.clone()),
                 pane: pending_pane,
                 original: if parked {
                     PublicationSource::AfterSelection
