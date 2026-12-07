@@ -1086,19 +1086,15 @@ impl Cagents {
                 .filter(|card| card.existence.is_open() && channel.cards.contains(&card.id))
                 .map(|card| card.id))
         {
-            // Choosing the channel already open still means going to it: back
-            // to the pane last chosen there, rather than one the pointer
-            // crossed on its way to the sidebar, and the keyboard returns to
-            // that pane unless something inside it already holds it.
-            let Some(card) = self.remembered_focus() else {
-                return Task::none();
+            // Choosing the channel already open still means going to it: the
+            // keyboard returns to its focused pane unless something inside
+            // that pane already holds it.
+            return match self.workspace.focused() {
+                Some(card) if self.card_holds_keyboard(card) => {
+                    self.focus_pane_keyboard_after_press(card)
+                }
+                _ => Task::none(),
             };
-            let focus = if self.workspace.focused() == Some(card) {
-                Task::none()
-            } else {
-                self.focus_workspace_card(card)
-            };
-            return Task::batch([focus, self.focus_pane_keyboard_after_press(card)]);
         }
         self.materialize_replica_snapshot();
         self.snapshot_workspace_scope();
@@ -2540,6 +2536,8 @@ mod tests {
             ],
             ..WorkspaceState::default()
         });
+        // The first two panes show, the second only in part.
+        app.workspace.resize_viewport(1_000.0);
         let _ = app.restore_worktree_scope();
         assert_eq!(app.workspace.focused(), Some(left.id));
         let viewport = |app: &mut Cagents, event| {
@@ -2585,7 +2583,8 @@ mod tests {
         assert_eq!(restarted.durable.active_channel, Some(a));
         assert_eq!(restarted.workspace.focused(), Some(chosen.id));
 
-        // A chosen pane that has closed leaves the focus where it is.
+        // A chosen pane scrolled out of sight gives way to the focused one,
+        // which the strip's restored scroll position shows.
         viewport(
             &mut app,
             WorkspaceViewportEvent::PointerFocused {
@@ -2594,7 +2593,15 @@ mod tests {
             },
         );
         viewport(&mut app, WorkspaceViewportEvent::PointerEntered(chosen.id));
-        let _ = app.workspace.remove_cards(&HashSet::from([left.id]));
+        assert_eq!(app.remembered_focus(), Some(left.id));
+        let _ = app.workspace.native_scroll(800.0, 1_000.0);
+        assert_eq!(app.remembered_focus(), Some(chosen.id));
+        // So does one that is closing.
+        let _ = app.workspace.native_scroll(0.0, 1_000.0);
+        assert_eq!(app.remembered_focus(), Some(left.id));
+        Arc::make_mut(&mut app.durable).cards[0].existence = Existence::Closing {
+            operation_id: crate::model::OperationId::new(),
+        };
         assert_eq!(app.remembered_focus(), Some(chosen.id));
     }
 
