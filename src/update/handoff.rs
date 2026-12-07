@@ -167,9 +167,13 @@ fn stop_empty_contender(
     paths: &crate::daemon::RuntimePaths,
     holder: i32,
 ) -> Result<(), UpdateError> {
-    stop_contender_with(paths, holder, Path::new("/proc"), || {
-        crate::daemon::running_executable_at(paths)
-    })
+    stop_contender_with(
+        paths,
+        holder,
+        Path::new("/proc"),
+        || crate::daemon::running_executable_at(paths),
+        empty_inventory,
+    )
 }
 
 fn stop_contender_with(
@@ -177,6 +181,7 @@ fn stop_contender_with(
     holder: i32,
     proc_root: &Path,
     mut executable: impl FnMut() -> Result<Option<PathBuf>, crate::daemon::PlatformError>,
+    mut inventory: impl FnMut(&Path, Duration) -> Result<bool, UpdateError>,
 ) -> Result<(), UpdateError> {
     // Discovery is advisory. Once the contender is known, check its own
     // descriptor so a missed /proc/locks row cannot report a departure.
@@ -190,7 +195,7 @@ fn stop_contender_with(
         // socket is ready. Allow that startup to settle before inspecting it.
         if let Ok(Some(binary)) = executable() {
             let cli = binary.with_file_name(crate::companion::Product::Cli.file_name());
-            match empty_inventory(&cli, deadline.saturating_duration_since(Instant::now())) {
+            match inventory(&cli, deadline.saturating_duration_since(Instant::now())) {
                 Ok(false) => return Err(invalid(SERVICE_BUSY)),
                 Ok(true) => {
                     if !still_owns()? {
@@ -497,10 +502,7 @@ while Path(sys.argv[3] + '.linger').exists(): time.sleep(.005)
             fs::write(&cli, format!(r#"#!/usr/bin/python3
 import json, pathlib, sys
 if sys.argv[1:] == ['--json','daemon','preflight']:
-    counter=pathlib.Path({release}+'.attempts')
-    attempt=int(counter.read_text())+1 if counter.exists() else 1
-    counter.write_text(str(attempt))
-    if attempt < 3: sys.exit(7)  # Metadata exists; listener not ready yet.
+    pathlib.Path({release}+'.preflight').touch()
     print(json.dumps({{'ok':True,'command':'daemon.preflight','data':{{'capability':{{'live_terminals':int({busy})}}}}}}))
     sys.exit(0)
 assert sys.argv[1:] == ['--json','daemon','stop','--require-empty']
@@ -509,6 +511,8 @@ pathlib.Path({release}).write_text('empty checked; stop')
 print(json.dumps({{'ok':True,'command':'daemon.stop','data':{{'outcome':'accepted','live_terminals_before':0,'termination_requested':True}}}}))
 "#, busy = if busy { "True" } else { "False" }, release = serde_json::to_string(&root.path().join("release")).unwrap())).unwrap();
             fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+            let mut resolve_attempts = 0;
+            let mut inventory_attempts = 0;
             let result = wait_with_observers(
                 paths.clone(),
                 source,
@@ -517,14 +521,27 @@ print(json.dumps({{'ok':True,'command':'daemon.stop','data':{{'outcome':'accepte
                 |_| false,
                 |_, holder| {
                     assert_eq!(holder, rival.0.id() as i32);
-                    let mut resolve_attempts = 0;
-                    stop_contender_with(&paths, holder, &proc_root, || {
-                        resolve_attempts += 1;
-                        if resolve_attempts < 3 {
-                            return Ok(None); // Lock acquired; metadata not published yet.
-                        }
-                        Ok(Some(cli.with_file_name("cagentsd")))
-                    })
+                    stop_contender_with(
+                        &paths,
+                        holder,
+                        &proc_root,
+                        || {
+                            resolve_attempts += 1;
+                            if resolve_attempts < 3 {
+                                return Ok(None); // Lock acquired; metadata not published yet.
+                            }
+                            Ok(Some(cli.with_file_name("cagentsd")))
+                        },
+                        |cli, timeout| {
+                            inventory_attempts += 1;
+                            // Model two failed replies without scheduling two
+                            // extra processes inside the production deadline.
+                            if inventory_attempts < 3 {
+                                return Err(invalid("the fixture listener is still starting"));
+                            }
+                            empty_inventory(cli, timeout)
+                        },
+                    )
                 },
                 Duration::from_secs(5),
             );
@@ -550,10 +567,9 @@ print(json.dumps({{'ok':True,'command':'daemon.stop','data':{{'outcome':'accepte
                 );
                 drop(lease);
             }
-            assert_eq!(
-                fs::read_to_string(root.path().join("release.attempts")).unwrap(),
-                "3"
-            );
+            assert_eq!(resolve_attempts, 5);
+            assert_eq!(inventory_attempts, 3);
+            assert!(root.path().join("release.preflight").is_file());
         }
     }
 
