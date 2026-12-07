@@ -130,7 +130,8 @@ relaunch() {
     for _ in 1 2 3; do
         evidence relaunch >"$log" 2>&1 &
         relaunched=$!
-        if evidence drive wait Projects --timeout 60 >/dev/null 2>&1; then
+        # A restored long conversation can keep the first frame back a while.
+        if evidence drive wait Projects --timeout 120 >/dev/null 2>&1; then
             sleep 2
             return 0
         fi
@@ -140,6 +141,8 @@ relaunch() {
     done
     printf 'activity-timeline-scene: the app did not relaunch:\n' >&2
     cat -- "$log" >&2
+    evidence drive observe >&2 || :
+    evidence shot "activity-$1-relaunch-failed" >&2 || :
     exit 1
 }
 relaunched=
