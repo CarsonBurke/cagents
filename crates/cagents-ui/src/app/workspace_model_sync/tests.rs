@@ -5952,7 +5952,10 @@ fn an_outstanding_project_reopen_cannot_lift_a_replacement_registrys_tombstone()
             EditReceipt {
                 identity: old.identity,
                 sequence: old.sequence,
-                effects: EditEffects::default(),
+                effects: EditEffects {
+                    projects: vec![held_project(&repository)],
+                    ..Default::default()
+                },
             },
             vec![],
         )));
@@ -6020,7 +6023,10 @@ fn a_delayed_reopen_reply_cannot_settle_a_new_picker_load_before_it_publishes() 
         EditReceipt {
             identity: model.identity,
             sequence: model.sequence,
-            effects: EditEffects::default(),
+            effects: EditEffects {
+                projects: model.projects.clone(),
+                ..Default::default()
+            },
         },
         vec![],
     )));
