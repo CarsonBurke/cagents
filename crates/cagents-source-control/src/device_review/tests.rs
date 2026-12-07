@@ -57,6 +57,81 @@ fn an_older_device_says_to_update_it_to_review() {
     );
 }
 
+/// A change whose answer was lost may have reached GitHub, so it is
+/// reported as unknown, which the pane reconciles before anything is sent
+/// again; one an older device refused never ran.
+#[test]
+fn a_lost_answer_to_a_change_is_not_reported_as_unmade() {
+    let lost = device(Arc::new(|_| Err("The device stopped answering".into())));
+    let older = device(Arc::new(|_| {
+        Err(format!(
+            "{}: unknown variant `Review`",
+            super::super::UNREADABLE_REQUEST
+        ))
+    }));
+    let cancellation = CancellationToken::new();
+    let repository = key().repository;
+    let submit = SubmitReviewRequest {
+        pull_request_id: "PR_1".into(),
+        commit_oid: "a".repeat(40),
+        review_id: None,
+        event: cagents::github::ReviewEvent::Comment,
+        body: "Looks good".into(),
+    };
+    let reply = ReplyToThreadRequest {
+        thread_id: "PRRT_1".into(),
+        review_id: None,
+        body: "Done".into(),
+    };
+    let thread = AddReviewThreadRequest {
+        review_id: "PRR_1".into(),
+        path: "src/lib.rs".into(),
+        subject: cagents::github::ReviewThreadSubject::Lines {
+            line: 3,
+            side: cagents::github::ReviewDiffSide::Right,
+            start_line: None,
+            start_side: None,
+        },
+        body: "Why?".into(),
+    };
+    let changes = |review: &DeviceReview| -> Vec<Result<ReviewMutationOutcome<()>, GitHubError>> {
+        vec![
+            review
+                .add_review_thread(&repository, &thread, &cancellation)
+                .map(|outcome| outcome.map(drop)),
+            review.add_single_review_thread(&key(), &"a".repeat(40), &thread, &cancellation),
+            review
+                .start_review(&repository, "PR_1", &"a".repeat(40), &cancellation)
+                .map(|outcome| outcome.map(drop)),
+            review
+                .submit_review(&repository, &submit, &cancellation)
+                .map(|outcome| outcome.map(drop)),
+            review
+                .reply_to_thread(&repository, &reply, &cancellation)
+                .map(|outcome| outcome.map(drop)),
+            review
+                .update_comment(&repository, "PRRC_1", "Edited", &cancellation)
+                .map(|outcome| outcome.map(drop)),
+            review.delete_comment(&repository, "PRRC_1", &cancellation),
+            review.discard_review(&repository, "PRR_1", &cancellation),
+            review.set_thread_resolved(&repository, "PRRT_1", true, &cancellation),
+        ]
+    };
+    for outcome in changes(&lost) {
+        let Ok(ReviewMutationOutcome::OutcomeUnknown { failure }) = outcome else {
+            panic!("a lost change may have been made: {outcome:?}");
+        };
+        assert!(failure.started);
+        assert!(failure.message.contains("stopped answering"), "{failure}");
+    }
+    for outcome in changes(&older) {
+        let Err(GitHubError::Process(failure)) = outcome else {
+            panic!("an older device never ran the change: {outcome:?}");
+        };
+        assert_eq!(failure.kind, ProcessFailureKind::Refused);
+    }
+}
+
 /// The window's review reaches the daemon's answer as text both ways, and
 /// gets back what the service there returned, or why it refused.
 #[test]

@@ -120,6 +120,31 @@ impl DeviceReview {
         pick(answer).ok_or_else(|| GitHubError::Inspection(UNEXPECTED.into()))
     }
 
+    /// A change to GitHub. One whose answer was lost may have been made, so
+    /// it is reported as unknown rather than as not made, which the pane
+    /// would offer to send again. A refusal, from an older device or of a
+    /// value, never ran.
+    fn change<T>(
+        &self,
+        operation: ReviewOperation,
+        cancellation: &CancellationToken,
+        pick: impl FnOnce(ReviewAnswer) -> Option<ReviewMutationOutcome<T>>,
+    ) -> Result<ReviewMutationOutcome<T>, GitHubError> {
+        let unknown = |message: &str| ReviewMutationOutcome::OutcomeUnknown {
+            failure: cagents::process::process_failure(
+                &cagents::process::CommandSpec::new("gh"),
+                cagents::process::ProcessFailureKind::Io,
+                message,
+                true,
+            ),
+        };
+        match self.ask(&self.worktree, operation, cancellation) {
+            Ok(answer) => Ok(pick(answer).unwrap_or_else(|| unknown(UNEXPECTED))),
+            Err(ReviewFailure::Failed(message)) => Ok(unknown(&message)),
+            Err(failure) => Err(failure.into_github()),
+        }
+    }
+
     /// Git's part of the review, in `worktree`.
     fn git<T>(
         &self,
@@ -237,7 +262,7 @@ impl GitHubReviewApi for DeviceReview {
         commit_oid: &str,
         cancellation: &CancellationToken,
     ) -> Result<ReviewMutationOutcome<PendingReview>, GitHubError> {
-        self.forge(
+        self.change(
             ReviewOperation::StartReview {
                 repository: repository.clone(),
                 pull_request_id: pull_request_id.into(),
@@ -254,7 +279,7 @@ impl GitHubReviewApi for DeviceReview {
         request: &AddReviewThreadRequest,
         cancellation: &CancellationToken,
     ) -> Result<ReviewMutationOutcome<PullRequestReviewThread>, GitHubError> {
-        self.forge(
+        self.change(
             ReviewOperation::AddThread {
                 repository: repository.clone(),
                 request: request.clone(),
@@ -271,7 +296,7 @@ impl GitHubReviewApi for DeviceReview {
         request: &AddReviewThreadRequest,
         cancellation: &CancellationToken,
     ) -> Result<ReviewMutationOutcome<()>, GitHubError> {
-        self.forge(
+        self.change(
             ReviewOperation::AddSingleThread {
                 key: key.clone(),
                 commit: commit.into(),
@@ -288,7 +313,7 @@ impl GitHubReviewApi for DeviceReview {
         request: &ReplyToThreadRequest,
         cancellation: &CancellationToken,
     ) -> Result<ReviewMutationOutcome<PullRequestComment>, GitHubError> {
-        self.forge(
+        self.change(
             ReviewOperation::Reply {
                 repository: repository.clone(),
                 request: request.clone(),
@@ -305,7 +330,7 @@ impl GitHubReviewApi for DeviceReview {
         body: &str,
         cancellation: &CancellationToken,
     ) -> Result<ReviewMutationOutcome<PullRequestComment>, GitHubError> {
-        self.forge(
+        self.change(
             ReviewOperation::UpdateComment {
                 repository: repository.clone(),
                 comment_id: comment_id.into(),
@@ -322,7 +347,7 @@ impl GitHubReviewApi for DeviceReview {
         comment_id: &str,
         cancellation: &CancellationToken,
     ) -> Result<ReviewMutationOutcome<()>, GitHubError> {
-        self.forge(
+        self.change(
             ReviewOperation::DeleteComment {
                 repository: repository.clone(),
                 comment_id: comment_id.into(),
@@ -338,7 +363,7 @@ impl GitHubReviewApi for DeviceReview {
         request: &SubmitReviewRequest,
         cancellation: &CancellationToken,
     ) -> Result<ReviewMutationOutcome<SubmittedReview>, GitHubError> {
-        self.forge(
+        self.change(
             ReviewOperation::Submit {
                 repository: repository.clone(),
                 request: request.clone(),
@@ -354,7 +379,7 @@ impl GitHubReviewApi for DeviceReview {
         review_id: &str,
         cancellation: &CancellationToken,
     ) -> Result<ReviewMutationOutcome<()>, GitHubError> {
-        self.forge(
+        self.change(
             ReviewOperation::Discard {
                 repository: repository.clone(),
                 review_id: review_id.into(),
@@ -371,7 +396,7 @@ impl GitHubReviewApi for DeviceReview {
         resolved: bool,
         cancellation: &CancellationToken,
     ) -> Result<ReviewMutationOutcome<()>, GitHubError> {
-        self.forge(
+        self.change(
             ReviewOperation::ResolveThread {
                 repository: repository.clone(),
                 thread_id: thread_id.into(),
