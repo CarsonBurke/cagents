@@ -51,7 +51,11 @@ crossbeam-channel = "0.5"
 directories = "6.0"
 diesel = { version = "2.3.13", default-features = false, features = ["sqlite", "returning_clauses_for_sqlite_3_35"] }
 futures-util = "0.3"
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
+base64 = "0.22"
 getrandom = "0.4"
+hkdf = "0.12"
+p256 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdh", "ecdsa"] }
 jiff = "0.2.35"
 libc = "0.2.189"
 notify.workspace = true
