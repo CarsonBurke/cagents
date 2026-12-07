@@ -110,8 +110,11 @@ impl Cagents {
             return Task::none();
         }
         self.preparing_pr_checkouts.remove(&card);
-        // A preparation can outlive the selected pull request or its pane.
         self.resolve_notice(NoticeKey::PrCheckout(card));
+        // A close owns the pane before the focus handoff retires its runtime.
+        if self.pane_close_owned(card) {
+            return Task::none();
+        }
         if !matches!(self.cards.get(&card), Some(CardRuntime::PullRequests(pane))
             if pane.project(&self.sidebar_model) == Some(project)
                 && pane.review.selection_generation() == generation
