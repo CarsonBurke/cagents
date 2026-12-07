@@ -3409,7 +3409,7 @@ mod terminal_upgrade_environment_tests {
 }
 
 #[cfg(test)]
-fn prepare_upgrade_with(
+pub(super) fn prepare_upgrade_with(
     host: &SharedHost,
     capability: ShutdownCapability,
     discover: impl FnOnce() -> Result<crate::upgrade::handoff::Store, String>,
@@ -3743,6 +3743,20 @@ fn prepare_upgrade_with_carry_policy(
     for handle in &native_releases {
         handle.verify_update_release().map_err(upgrade_error)?;
     }
+    // Previously exited chats are absent from the checkpoint. Make their
+    // already-returnable receipts durable while a refusal can still keep
+    // this daemon and its open archive files in control.
+    let archive = Arc::clone(
+        &host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .exited_queue_archive,
+    );
+    archive.preserve_on_exit().map_err(|error| {
+        upgrade_error(format!(
+            "Could not preserve queued chat input: {error}; update was not committed"
+        ))
+    })?;
     let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
     state
         .validate_upgrade_capability(&capability, Instant::now())

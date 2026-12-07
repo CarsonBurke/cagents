@@ -333,12 +333,14 @@ fn device_access(operation: &DeviceOperation) -> Access<'static> {
         | O::AccountProbeAfterLogin { .. }
         | O::Discover { .. }
         | O::List { .. }
+        | O::ListPage { .. }
         | O::Read { .. }
         | O::Write { .. }
         | O::AccountDefault { .. }
         | O::ReadImage { .. }
         | O::ReadImageAsset { .. }
         | O::ImageAssetSizes(_)
+        | O::ImageStamps { .. }
         | O::StageImagePart(_)
         | O::StageFilePart(_)
         | O::ReadFilePart(_)

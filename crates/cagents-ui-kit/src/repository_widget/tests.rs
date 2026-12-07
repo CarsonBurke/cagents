@@ -8880,7 +8880,7 @@ fn a_symlink_comparison_reads_the_target_text() {
     run_git(root.path(), ["commit", "-qm", "add both"]);
     std::fs::write(root.path().join("CLAUDE.md"), "new\n").unwrap();
     let token = CancellationToken::new();
-    let link = load_repository_diff(
+    let link = crate::diff_view::load_repository_diff(
         root.path(),
         Path::new("AGENTS.md"),
         &DiffBasis::IndexToWorktree,
@@ -8893,7 +8893,7 @@ fn a_symlink_comparison_reads_the_target_text() {
         matches!(link, RenderedDiff::NoText(_)),
         "the link row is not a text diff: {link:?}"
     );
-    let target = load_repository_diff(
+    let target = crate::diff_view::load_repository_diff(
         root.path(),
         Path::new("CLAUDE.md"),
         &DiffBasis::IndexToWorktree,
@@ -9818,6 +9818,43 @@ fn directory_search_is_on_demand_and_capped_to_visible_rows() {
     let (none, _) =
         search_directory_files(root.path(), "missing", &CancellationToken::new()).unwrap();
     assert!(none.is_empty());
+}
+
+#[test]
+fn a_listed_search_skips_an_unreadable_folder_but_fails_when_the_listing_does() {
+    let entry = |path: &str, directory: bool| RepositoryFile {
+        path: PathBuf::from(path),
+        directory,
+        ..RepositoryFile::default()
+    };
+    let tree = |fail: Option<&'static str>| {
+        move |folder: &Path| -> Result<Option<Vec<RepositoryFile>>, String> {
+            match folder.to_str().unwrap() {
+                "" => Ok(Some(vec![
+                    entry("locked", true),
+                    entry("notes", true),
+                    entry("top-note.md", false),
+                ])),
+                "locked" => Ok(None),
+                name if Some(name) == fail => Err("Lost the connection.".into()),
+                "notes" => Ok(Some(vec![entry("notes/deep-note.md", false)])),
+                other => panic!("listed {other}"),
+            }
+        }
+    };
+    let token = CancellationToken::new();
+    let (matches, hidden) = search_listed_files("note", &token, 10, tree(None)).unwrap();
+    let names: Vec<_> = matches
+        .iter()
+        .map(|file| file.path.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, vec!["notes/deep-note.md", "top-note.md"]);
+    assert_eq!(hidden, 0);
+    assert_eq!(
+        search_listed_files("note", &token, 10, tree(Some("notes"))),
+        Err("Lost the connection.".to_owned()),
+        "a search that lost its listing midway must not present the matches found so far as all of them"
+    );
 }
 
 #[test]

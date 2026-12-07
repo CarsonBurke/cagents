@@ -2480,7 +2480,7 @@ fn tail_only_history_cannot_replace_a_channels_first_task() {
     assert_eq!(app.durable.channels[0].title, "My manual channel");
 }
 
-fn text(body: &str) -> ItemContent {
+pub(super) fn text(body: &str) -> ItemContent {
     ItemContent::Text {
         text: body.to_owned(),
         thinking: false,
@@ -5385,6 +5385,9 @@ fn automatic_draft_routing_keeps_launch_choices_or_leaves_the_draft_unsent() {
     for (provider, mode, bindable) in [
         (Provider::Antigravity, "plan", true),
         (Provider::Claude, "plan", true),
+        (Provider::Claude, "bypassPermissions", true),
+        (Provider::Claude, "acceptEdits", true),
+        (Provider::Claude, "manual", true),
         (Provider::Codex, "readOnly", true),
         (Provider::Antigravity, ANTIGRAVITY_ASK, true),
         (Provider::Antigravity, "plan", false),
@@ -5392,39 +5395,10 @@ fn automatic_draft_routing_keeps_launch_choices_or_leaves_the_draft_unsent() {
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let directory = tempfile::tempdir().unwrap();
         open_session(&mut app, directory.path());
-        let inherited_antigravity = provider == Provider::Antigravity && mode == ANTIGRAVITY_ASK;
-        if inherited_antigravity {
-            app.account_ui
-                .use_homes(account::home::Homes::at(directory.path().join("accounts")));
-        } else if !bindable {
-            // Account settings can have been saved by another client. AGY
-            // cannot use a relative home in a launch, even if usage is cached.
-            app.account_ui
-                .use_homes(account::home::Homes::at("relative-accounts"));
-        }
-        let alternate = app.account_ui.add_managed_fixture(provider, 105);
-        if inherited_antigravity {
-            let home = app
-                .known_account(&alternate)
-                .unwrap()
-                .launch_home()
-                .unwrap();
-            let settings = crate::agent::antigravity::settings_path(Some(&home), directory.path());
-            std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
-            std::fs::write(settings, r#"{"toolPermission":"always-proceed"}"#).unwrap();
-        }
-        let card = draft_chat_for_provider(&mut app, provider);
-        let target = chat_runtime(&app, card).target;
         let now = crate::chat::now_ms().unwrap();
-        for (id, status) in [
-            (
-                Account::system(provider).id(),
-                account::UsageStatus::NeedsLogin,
-            ),
-            (alternate.clone(), account::UsageStatus::Ok),
-        ] {
+        let observe_usage = |app: &mut Cagents, id: &AccountId, status| {
             let ticket = app.account_ui.begin_probe_for_test(
-                &id,
+                id,
                 crate::account::schedule::Trigger::Focus,
                 now,
             );
@@ -5442,6 +5416,103 @@ fn automatic_draft_routing_keeps_launch_choices_or_leaves_the_draft_unsent() {
                     ),
                 ))),
             );
+        };
+        let inherited_antigravity = provider == Provider::Antigravity && mode == ANTIGRAVITY_ASK;
+        let inherited_claude = provider == Provider::Claude && mode != "plan";
+        if inherited_antigravity {
+            app.account_ui
+                .use_homes(account::home::Homes::at(directory.path().join("accounts")));
+        } else if !bindable {
+            // Account settings can have been saved by another client. AGY
+            // cannot use a relative home in a launch, even if usage is cached.
+            app.account_ui
+                .use_homes(account::home::Homes::at("relative-accounts"));
+        }
+        let (initial, alternate) = if inherited_claude {
+            let root = directory.path().canonicalize().unwrap();
+            let mut registry = account::registry::Registry::default();
+            let mut linked = |name, settings| {
+                let path = root.join(name);
+                std::fs::create_dir(&path).unwrap();
+                std::fs::write(path.join("settings.json"), settings).unwrap();
+                let key = registry
+                    .link(provider, uuid::Uuid::new_v4(), path.clone(), None, None, 1)
+                    .unwrap();
+                Account {
+                    provider,
+                    home: account::AccountHome::Linked { key, path },
+                }
+            };
+            let allowed = linked("allowed", "{}");
+            let restricted = linked(
+                "restricted",
+                r#"{"permissions":{"defaultMode":"acceptEdits","disableBypassPermissionsMode":"disable"}}"#,
+            );
+            let (initial, alternate) = match mode {
+                "acceptEdits" => (restricted, allowed),
+                "manual" => (
+                    linked(
+                        "manual",
+                        r#"{"permissions":{"defaultMode":"default","disableBypassPermissionsMode":"disable"}}"#,
+                    ),
+                    restricted,
+                ),
+                _ => (allowed, restricted),
+            };
+            app.account_ui.set_registry(registry);
+            // The first draft is already on an available linked account
+            // because the system account needs to sign in.
+            observe_usage(
+                &mut app,
+                &Account::system(provider).id(),
+                account::UsageStatus::NeedsLogin,
+            );
+            observe_usage(&mut app, &initial.id(), account::UsageStatus::Ok);
+            app.settings
+                .set_chat_permission_mode(provider, "bypassPermissions");
+            (initial.id(), alternate.id())
+        } else {
+            (
+                Account::system(provider).id(),
+                app.account_ui.add_managed_fixture(provider, 105),
+            )
+        };
+        if inherited_antigravity {
+            let home = app
+                .known_account(&alternate)
+                .unwrap()
+                .launch_home()
+                .unwrap();
+            let settings = crate::agent::antigravity::settings_path(Some(&home), directory.path());
+            std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+            std::fs::write(settings, r#"{"toolPermission":"always-proceed"}"#).unwrap();
+        }
+        let card = draft_chat_for_provider(&mut app, provider);
+        let target = chat_runtime(&app, card).target;
+        if inherited_claude {
+            let runtime = chat_runtime(&app, card);
+            // Claude can leave Manual to its own configuration, which the
+            // window reads asynchronously before displaying its effective mode.
+            if let Some(read) = runtime.draft_permission.pending {
+                let mode = draft_permission_mode(&runtime.session.launch.recipe, provider);
+                drop(app.handle_chat_ui(Action::DraftPermissionResolved(target, read, mode)));
+            }
+            let runtime = chat_runtime(&app, card);
+            assert_eq!(runtime.chosen_permission_mode(), Some(mode));
+            assert_eq!(
+                draft_permission_mode(&runtime.session.launch.recipe, provider).as_deref(),
+                Some(mode)
+            );
+            assert_eq!(
+                app.chat_account(provider, &runtime.session.launch.recipe),
+                Some(initial.clone())
+            );
+        }
+        for (id, status) in [
+            (initial, account::UsageStatus::NeedsLogin),
+            (alternate.clone(), account::UsageStatus::Ok),
+        ] {
+            observe_usage(&mut app, &id, status);
         }
         let draft = "Keep the message and its launch settings";
         let attachment = Attachment::file("retained.png");
@@ -5455,7 +5526,7 @@ fn automatic_draft_routing_keeps_launch_choices_or_leaves_the_draft_unsent() {
         snapshot.reasoning.clone_from(&model.1);
         snapshot.permission_mode = Some(mode.to_owned());
         let recipe = &mut runtime.session.launch.recipe;
-        if !inherited_antigravity {
+        if !inherited_antigravity && !inherited_claude {
             set_draft_permission_mode(recipe, provider, mode);
         }
         let setting = format!("{} fixture", provider.label());
@@ -5485,7 +5556,19 @@ fn automatic_draft_routing_keeps_launch_choices_or_leaves_the_draft_unsent() {
             );
             assert_eq!(
                 draft_permission_mode(&checkpoint.candidate.launch.recipe, provider).as_deref(),
-                Some(mode),
+                Some(if inherited_claude && mode == "bypassPermissions" {
+                    "acceptEdits"
+                } else {
+                    mode
+                }),
+            );
+            assert!(
+                !checkpoint
+                    .candidate
+                    .launch
+                    .recipe
+                    .environment
+                    .contains_key(REMEMBERED_DRAFT_PERMISSION)
             );
             if inherited_antigravity {
                 assert!(chat::antigravity_names_permissions(
@@ -7039,7 +7122,11 @@ fn presentation_child(id: &str, item: Arc<chat::Item>) -> chat::Subagent {
     }
 }
 /// An untimed transcript item.
-fn item(id: impl Into<String>, role: chat::Role, content: ItemContent) -> Arc<chat::Item> {
+pub(super) fn item(
+    id: impl Into<String>,
+    role: chat::Role,
+    content: ItemContent,
+) -> Arc<chat::Item> {
     Arc::new(chat::Item {
         id: id.into(),
         role,
@@ -15531,6 +15618,195 @@ fn a_resumed_successor_replaces_its_card_only_after_the_store_commits_it() {
 }
 
 #[test]
+fn resume_waits_for_the_exact_stopped_conversations_identity_to_publish() {
+    use crate::app::workspace_model_sync::{EdgeChanges, ModelUpdate, test_model_channel};
+    use crate::workspace_model::{
+        ModelEdit,
+        delta::{EditReceipt, ViewChanges},
+        views::Change,
+    };
+
+    for outcome in [
+        "confirmed",
+        "replaced and returned",
+        "refused",
+        "closed",
+        "attachment chooser",
+        "attachment load",
+        "fresh refusal",
+    ] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat_for_provider(&mut app, Provider::Claude, None);
+        let channel = active_shared_channel(&mut app, card);
+        let previous = show_in_channel_view(&mut app, channel, card);
+        let original = app.workspace_model.views[0].clone();
+        let (publisher, requests) = test_model_channel();
+        app.workspace_model_tx = publisher;
+        let runtime = chat_runtime(&app, card);
+        let target = runtime.target;
+        let handle = runtime.handle().unwrap();
+        let mut stopped = (*handle.snapshot()).clone();
+        stopped.generation += 1;
+        stopped.exited = true;
+        stopped.session_id = Some(KNOWN_THREAD.into());
+        stopped.native_continuity = chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+        handle.publish_snapshot_for_test(stopped);
+        drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+        let session = chat_runtime(&app, card).session.clone();
+        assert!(chat_runtime(&app, card).resumes_in_place());
+        assert_eq!(session.launch.session_id.as_deref(), Some(KNOWN_THREAD));
+        assert_eq!(app.workspace_model.views[0].panes[0], previous);
+        let edit = std::iter::from_fn(|| requests.try_recv().ok())
+            .find(|edit| {
+                matches!(edit, ModelEdit::ChangeView { change: Change::Update { before, pane }, .. }
+                    if before.kind == previous.kind && pane.kind == CardKind::Chat(session.clone()))
+            })
+            .expect("the wake queued publication of the newly confirmed source");
+        let ModelEdit::ChangeView {
+            operation,
+            scope,
+            change: Change::Update { pane, .. },
+            ..
+        } = &edit
+        else {
+            unreachable!()
+        };
+        let operation = *operation;
+        let scope = scope.clone();
+        let confirmed = pane.clone();
+        for _ in 0..2 {
+            drop(app.handle_chat_ui(Action::Reconnect(target)));
+            assert!(app.chat_ui.attempt(card).is_none());
+        }
+        assert_eq!(app.chat_ui.deferred_pane_resumes.len(), 1);
+
+        let identity = app.workspace_model.identity;
+        let mut published = original.clone();
+        published.revision += 2;
+        published.panes[0] = confirmed;
+        let acknowledge = ModelUpdate::Committed {
+            receipt: EditReceipt {
+                identity,
+                sequence: 3,
+                effects: Default::default(),
+            },
+            edit,
+            views: ViewChanges {
+                sequence: 3,
+                views: vec![published],
+                ..Default::default()
+            },
+        };
+        match outcome {
+            "confirmed" => drop(app.apply_workspace_model_update(acknowledge)),
+            "attachment chooser" => {
+                let work = chat_runtime_mut(&mut app, card)
+                    .begin_attachment_choice()
+                    .unwrap();
+                drop(app.apply_workspace_model_update(acknowledge));
+                let runtime = chat_runtime(&app, card);
+                assert_eq!(runtime.target, target);
+                assert!(runtime.choosing_attachments());
+                assert!(runtime.composer_note().unwrap().contains("file chooser"));
+                drop(work);
+            }
+            "attachment load" => {
+                let work = chat_runtime_mut(&mut app, card).begin_attachment_insert();
+                drop(app.apply_workspace_model_update(acknowledge));
+                let runtime = chat_runtime(&app, card);
+                assert_eq!(runtime.target, target);
+                assert_eq!(runtime.attachment_inserts.count(), 1);
+                assert!(
+                    runtime
+                        .composer_note()
+                        .unwrap()
+                        .contains("attachments to finish")
+                );
+                drop(work);
+            }
+            "fresh refusal" => {
+                // The final provider state can offer Fresh while the retained
+                // actor and published update still name the same saved thread.
+                Arc::make_mut(&mut chat_runtime_mut(&mut app, card).snapshot).session_id = None;
+                assert!(app.chat_offers_fresh_conversation(card));
+                drop(app.handle_chat_ui(Action::StartFresh(card)));
+                assert!(app.chat_ui.deferred_pane_resumes.is_empty());
+                let closing = fresh_close_request(&app, card);
+                drop(app.handle_chat_ui(fresh_close_answer(
+                    closing,
+                    Err("The previous conversation could not be closed.".into()),
+                )));
+                assert!(!app.chat_ui.phases.contains_key(&card));
+                drop(app.apply_workspace_model_update(acknowledge));
+            }
+            "replaced and returned" => {
+                let mut replacement = previous.clone();
+                let CardKind::Chat(peer) = &mut replacement.kind else {
+                    unreachable!()
+                };
+                peer.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+                let mut replaced = original;
+                replaced.revision += 1;
+                replaced.panes[0] = replacement.clone();
+                drop(app.apply_workspace_model_updates(vec![
+                    ModelUpdate::Changed {
+                        sequence: 2,
+                        edit: ModelEdit::ChangeView {
+                            scope,
+                            expected_revision: 1,
+                            operation: uuid::Uuid::new_v4(),
+                            change: Change::Update {
+                                before: previous,
+                                pane: replacement,
+                            },
+                        },
+                        changes: EdgeChanges {
+                            identity: Some(identity),
+                            views: ViewChanges {
+                                sequence: 2,
+                                views: vec![replaced],
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                    },
+                    acknowledge,
+                ]));
+            }
+            "refused" => drop(app.apply_workspace_model_update(ModelUpdate::ViewRefused {
+                scope,
+                operation,
+                error: "The pane source changed.".into(),
+            })),
+            "closed" => {
+                drop(app.begin_chat_close(card));
+                drop(app.apply_workspace_model_update(acknowledge));
+            }
+            _ => unreachable!(),
+        }
+        assert!(app.chat_ui.deferred_pane_resumes.is_empty(), "{outcome}");
+        if outcome == "confirmed" {
+            let attempt = app
+                .chat_ui
+                .attempt(card)
+                .expect("confirmation releases Resume");
+            assert_eq!(attempt.intent, chat::Intent::Resume);
+            assert_eq!(attempt.session, session);
+            let dispatched = attempt.target;
+            drop(app.settle_pane_resumes());
+            assert_eq!(chat_runtime_attempt(&app, card), dispatched);
+        } else {
+            assert!(
+                app.chat_ui
+                    .attempt(card)
+                    .is_none_or(|attempt| attempt.intent != chat::Intent::Resume),
+                "{outcome}"
+            );
+        }
+    }
+}
+
+#[test]
 fn late_muse_handoff_refusal_keeps_the_draft_until_explicit_resume() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let mut source = chat::fresh_session(
@@ -16773,12 +17049,15 @@ fn published_removal(app: &mut Cagents, card: CardId) -> uuid::Uuid {
 /// `pane` holding another conversation, as another window may put in it.
 fn with_another_conversation(
     pane: &crate::workspace_model::views::Pane,
+    same_allocation: bool,
 ) -> (crate::workspace_model::views::Pane, chat::Session) {
     let mut pane = pane.clone();
     let CardKind::Chat(other) = &mut pane.kind else {
         unreachable!()
     };
-    other.id = TerminalId::new();
+    if !same_allocation {
+        other.id = TerminalId::new();
+    }
     other.launch.session_id = Some("019e0000-0000-7000-8000-0000000000bb".into());
     let other = other.clone();
     (pane, other)
@@ -16791,6 +17070,140 @@ fn view_publishes(app: &mut Cagents, panes: Vec<crate::workspace_model::views::P
     view.panes = panes;
     view.revision += 1;
     drop(app.reconcile_shared_views());
+}
+
+#[test]
+fn an_omp_refusal_survives_pane_adoption_and_workspace_restart_in_its_profile() {
+    use crate::model::BootId;
+    use crate::persistence::{SnapshotBase, StateStore};
+    use crate::workspace_model::views::{ChatPaneSuccession, Scope};
+
+    chat::attachment_assets::with_test_image(|image| {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat_in(
+            &mut app,
+            Provider::Omp,
+            directory.path(),
+            Some(KNOWN_THREAD),
+        );
+        let channel = active_shared_channel(&mut app, card);
+        let mut pane = show_in_channel_view(&mut app, channel, card);
+        let refused = "Put this refusal back beside the newer draft";
+        let newer = "Continue editing the newer composer draft";
+        let target = chat_runtime(&app, card).target;
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .replace_attachments(vec![image.clone()]);
+        write(&mut app, card, refused);
+        submit(&mut app, card);
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        assert!(runtime.commands.in_flight().is_some());
+        runtime.replace_draft(text_editor::Content::with_text(newer));
+        settle(
+            &mut app,
+            card,
+            Err(format!(
+                "{} Another turn is running.",
+                chat::failure::OMP_PROMPT_REFUSED,
+            )),
+        );
+        assert_eq!(app.chat_composer_text(card).as_deref(), Some(newer));
+        assert_eq!(app.durable.recovered_chat_prompts.len(), 1);
+
+        let CardKind::Chat(successor) = &mut pane.kind else {
+            unreachable!()
+        };
+        let previous = successor.id;
+        successor.id = TerminalId::new();
+        app.workspace_model.views[0]
+            .chat_pane_successions
+            .push(ChatPaneSuccession {
+                pane: card,
+                previous,
+                current: successor.id,
+            });
+        view_publishes(&mut app, vec![pane.clone()]);
+        attach_start(&mut app, card, Some(KNOWN_THREAD));
+        let target = chat_runtime(&app, card).target;
+        drop(app.handle_chat_ui(Action::HistoryOlder(target)));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.composer.text(), refused);
+        assert_eq!(runtime.attachments, [image.clone()]);
+        assert_eq!(runtime.unsent_text(), newer);
+
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.composer_action(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+        runtime.composer_action(text_editor::Action::Edit(text_editor::Edit::Insert('!')));
+        // Save while the edited refusal is still the draft in view.
+        let saved = app.persistent_workspace();
+        assert_eq!(saved.chat_drafts[&card], newer);
+        assert!(!saved.chat_draft_attachments.contains_key(&card));
+        let recovery = &saved.recovered_chat_prompts[0].prompts[0];
+        assert_eq!(recovery.text, format!("{refused}!"));
+        assert_eq!(recovery.attachments, [image.clone()]);
+        let database = directory.path().join("window.sqlite");
+        let store = StateStore::open(&database, BootId::new("before-restart")).unwrap();
+        store
+            .save_workspace(
+                &saved,
+                SnapshotBase {
+                    workspace: 0,
+                    cards: &Default::default(),
+                },
+            )
+            .unwrap();
+        drop(store);
+        let store = StateStore::open(&database, BootId::new("after-restart")).unwrap();
+        let loaded = store.load_workspace(saved.id, None).unwrap().unwrap();
+        assert_eq!(loaded.recovered_chat_prompts, saved.recovered_chat_prompts);
+        let mut restored = crate::app::tests::context_inspector_test_app(false);
+        restored.chat_ui = State::for_workspace(&loaded);
+        restored.workspace = Cagents::rebuild_workspace(&loaded);
+        restored.durable = Arc::new(loaded);
+        restored.workspace_model = (*app.workspace_model).clone().into();
+        restored
+            .shared_views
+            .initialize(Scope::Channel(channel), vec![pane.clone()]);
+        drop(restored.initialize_runtimes());
+        drop(restored.reconcile_shared_views());
+        assert_eq!(
+            restored.persistent_workspace().recovered_chat_prompts,
+            saved.recovered_chat_prompts
+        );
+        attach_start(&mut restored, card, Some(KNOWN_THREAD));
+        let target = chat_runtime(&restored, card).target;
+        assert_eq!(restored.chat_composer_text(card).as_deref(), Some(newer));
+        drop(restored.handle_chat_ui(Action::HistoryOlder(target)));
+        let runtime = chat_runtime(&restored, card);
+        assert_eq!(runtime.composer.text(), format!("{refused}!"));
+        assert_eq!(runtime.attachments, [image]);
+        drop(restored.handle_chat_ui(Action::HistoryNewer(target)));
+
+        for arguments in [
+            vec!["--profile=other-profile".to_owned()],
+            vec![
+                "--session-dir".to_owned(),
+                "/another-session-store".to_owned(),
+            ],
+        ] {
+            let mut other_pane = pane.clone();
+            let CardKind::Chat(other) = &mut other_pane.kind else {
+                unreachable!()
+            };
+            other.id = TerminalId::new();
+            other.launch.recipe.arguments.extend(arguments);
+            view_publishes(&mut restored, vec![other_pane]);
+            attach_start(&mut restored, card, Some(KNOWN_THREAD));
+            let runtime = chat_runtime(&restored, card);
+            assert!(!runtime.history.recalling_recoverable());
+            assert!(!runtime.history.navigation(true).0);
+            assert_eq!(
+                restored.persistent_workspace().recovered_chat_prompts,
+                saved.recovered_chat_prompts
+            );
+        }
+    });
 }
 
 #[test]
@@ -16866,51 +17279,86 @@ fn a_chat_close_removes_the_pane_its_view_holds_and_keeps_its_confirmed_identity
 /// whether the stop succeeded or was refused.
 #[test]
 fn a_stop_leaves_a_returned_pane_another_window_gave_a_new_conversation() {
+    let prompt = "Keep the prompt from the closed conversation.";
     for refused in [false, true] {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = live_chat(&mut app, Some(KNOWN_THREAD));
-        let channel = active_shared_channel(&mut app, card);
-        let original = show_in_channel_view(&mut app, channel, card);
-        drop(app.update(Message::CloseCard(card)));
-        let target = app
-            .background_close_for_test(card)
-            .expect("it stops in the background");
-        // The view refuses the removal, and still shows the pane.
-        view_refuses_removal(&mut app, channel, card);
-        assert!(app.card_state(card).unwrap().existence.is_open());
-        assert!(app.holds_reopen(card), "refused={refused}");
-        assert!(
-            app.workspace.is_hidden(card),
-            "refused={refused}: out of sight"
-        );
-        // Another window puts a new conversation in that pane.
-        let (replacement, other) = with_another_conversation(&original);
-        view_publishes(&mut app, vec![replacement]);
-        assert!(app.chat_ui.attempt(card).is_none(), "refused={refused}");
+        for (same_allocation, named_thread) in [(false, true), (true, true), (true, false)] {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let card = live_chat(&mut app, Some(KNOWN_THREAD));
+            let channel = active_shared_channel(&mut app, card);
+            let original = show_in_channel_view(&mut app, channel, card);
+            drop(app.update(Message::CloseCard(card)));
+            let target = app
+                .background_close_for_test(card)
+                .expect("it stops in the background");
+            Arc::make_mut(&mut app.durable).kept_chat_drafts.insert(
+                card,
+                crate::model::KeptChatDraft {
+                    text: prompt.into(),
+                    sending: true,
+                    sent_after: SentAfter::Different,
+                    closed_at_unix_ms: unix_millis(),
+                    ..Default::default()
+                },
+            );
+            // The view refuses the removal, and still shows the pane.
+            view_refuses_removal(&mut app, channel, card);
+            assert!(app.card_state(card).unwrap().existence.is_open());
+            assert!(app.holds_reopen(card), "refused={refused}");
+            assert!(
+                app.workspace.is_hidden(card),
+                "refused={refused}: out of sight"
+            );
+            // Another window puts a new conversation in that pane.
+            assert_eq!(app.chat_ui.sending_on_close[&card], SentAfter::Different);
+            let (mut replacement, mut other) =
+                with_another_conversation(&original, same_allocation);
+            if !named_thread {
+                other.launch.session_id = None;
+                assert!(!other.is_unstarted(), "the peer already started the thread");
+                replacement.kind = CardKind::Chat(other.clone());
+            }
+            view_publishes(&mut app, vec![replacement]);
+            assert!(app.chat_ui.attempt(card).is_none(), "refused={refused}");
 
-        let result = if refused {
-            Err("the daemon kept it".to_owned())
-        } else {
-            Ok(())
-        };
-        drop(app.update(Message::ChatUi(Action::Retired(target, result))));
-        assert!(
-            app.card_state(card).unwrap().existence.is_open(),
-            "refused={refused}: the pane stays"
-        );
-        assert_eq!(
-            app.chat_return_session(card).map(|session| session.id),
-            Some(other.id),
-            "refused={refused}: it keeps the new conversation"
-        );
-        assert!(
-            app.chat_ui.attempt(card).is_some(),
-            "refused={refused}: and attaches to it"
-        );
-        assert!(
-            !app.workspace.is_hidden(card),
-            "refused={refused}: in sight"
-        );
+            let result = if refused {
+                Err("the daemon kept it".to_owned())
+            } else {
+                Ok(())
+            };
+            drop(app.update(Message::ChatUi(Action::Retired(target, result))));
+            assert!(
+                app.card_state(card).unwrap().existence.is_open(),
+                "refused={refused}: the pane stays"
+            );
+            assert_eq!(
+                app.chat_return_session(card)
+                    .map(|session| (session.id, session.launch.session_id)),
+                Some((other.id, other.launch.session_id.clone())),
+                "refused={refused}: it keeps the new conversation"
+            );
+            assert!(
+                app.chat_ui.attempt(card).is_some(),
+                "refused={refused}: and attaches to it"
+            );
+            assert!(
+                !app.workspace.is_hidden(card),
+                "refused={refused}: in sight"
+            );
+
+            let target = chat_runtime_attempt(&app, card);
+            let handle = fixture_handle(&app, card, other.launch.session_id.as_deref());
+            let mut snapshot = (*handle.snapshot()).clone();
+            snapshot.generation = 1;
+            snapshot.items = vec![item("identical-prompt", chat::Role::User, text(prompt))];
+            handle.publish_snapshot_for_test(snapshot);
+            answer_start(&mut app, target, Ok(handle));
+            assert_eq!(
+                app.chat_composer_text(card).as_deref(),
+                Some(prompt),
+                "refused={refused}, same allocation={same_allocation}"
+            );
+            assert!(!app.chat_ui.sending_on_close.contains_key(&card));
+        }
     }
 }
 
@@ -16957,41 +17405,79 @@ fn a_pane_a_view_brings_back_after_its_stop_goes_once_it_is_placed() {
     assert!(app.chat_ui.attempt(card).is_none());
 }
 
-/// A closed pane's conversation stopped, and another window then put a
-/// different conversation in the pane before the view refused the removal.
-/// The pane comes back with that conversation, which the stop was nothing
-/// to: it stays and attaches.
+/// Another window replaces the conversation in a closed pane before the
+/// view refuses its removal. The new conversation opens with the local
+/// draft while the original conversation keeps its queue and any refusal.
 #[test]
 fn a_pane_given_a_new_conversation_after_its_stop_stays_when_it_comes_back() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some(KNOWN_THREAD));
-    let channel = active_shared_channel(&mut app, card);
-    let original = show_in_channel_view(&mut app, channel, card);
-    drop(app.update(Message::CloseCard(card)));
-    let target = app.background_close_for_test(card).unwrap();
-    drop(app.update(Message::ChatUi(Action::Retired(target, Ok(())))));
+    let prompt = "Keep this local draft after the pane comes back.";
+    let attachment = chat::Attachment::file("/fixture/handoff-note.txt");
+    for (same_allocation, refused) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat(&mut app, Some(KNOWN_THREAD));
+        let channel = active_shared_channel(&mut app, card);
+        let original = show_in_channel_view(&mut app, channel, card);
+        let CardKind::Chat(source) = original.kind.clone() else {
+            unreachable!();
+        };
+        drop(app.update(Message::CloseCard(card)));
+        let target = app.background_close_for_test(card).unwrap();
+        let outcome = if refused {
+            Err("the daemon kept the old conversation".into())
+        } else {
+            Ok(())
+        };
+        drop(app.update(Message::ChatUi(Action::Retired(target, outcome))));
+        assert_eq!(app.has_close_failure_notices(), refused);
+        let queued =
+            chat::QueuedMessage::new("old-waiting".into(), "Waiting on the old thread".into());
+        Arc::make_mut(&mut app.durable).kept_chat_drafts.insert(
+            card,
+            crate::model::KeptChatDraft {
+                text: prompt.into(),
+                attachments: vec![attachment.clone()],
+                waiting: vec![queued.clone()],
+                sending: true,
+                sent_after: SentAfter::Different,
+                closed_at_unix_ms: unix_millis(),
+                ..Default::default()
+            },
+        );
 
-    let (replacement, other) = with_another_conversation(&original);
-    view_refuses_removal_showing(&mut app, channel, card, Some(replacement));
-    assert!(
-        app.card_state(card)
-            .is_some_and(|state| state.existence.is_open()),
-        "the pane stays"
-    );
-    assert_eq!(
-        app.chat_return_session(card).map(|session| session.id),
-        Some(other.id)
-    );
-    assert!(app.chat_ui.attempt(card).is_some(), "and attaches");
-    app.publish_view_changes();
-    assert!(
-        !app.shared_views.pending.iter().any(|(_, _, change)| {
-            use crate::workspace_model::views::Change;
-            matches!(change, Change::Remove { id, .. } if *id == card)
-                || matches!(change, Change::RemoveSource { before, .. } if before.id == card)
-        }),
-        "nothing removes it"
-    );
+        let (replacement, other) = with_another_conversation(&original, same_allocation);
+        view_refuses_removal_showing(&mut app, channel, card, Some(replacement));
+        assert!(
+            app.card_state(card)
+                .is_some_and(|state| state.existence.is_open()),
+            "the pane stays"
+        );
+        assert_eq!(app.chat_return_session(card), Some(other.clone()));
+        assert!(app.chat_ui.attempt(card).is_some(), "and attaches");
+        let attempt = chat_runtime_attempt(&app, card);
+        let handle = fixture_handle(&app, card, other.launch.session_id.as_deref());
+        let mut snapshot = (*handle.snapshot()).clone();
+        snapshot.generation = 1;
+        snapshot.items = vec![item("same-text", chat::Role::User, text(prompt))];
+        handle.publish_snapshot_for_test(snapshot);
+        answer_start(&mut app, attempt, Ok(handle));
+        assert_eq!(app.chat_composer_text(card).as_deref(), Some(prompt));
+        assert_eq!(chat_runtime(&app, card).attachments, [attachment.clone()]);
+        assert!(!app.chat_ui.waiting.contains_key(&card));
+        assert!(!app.durable.kept_chat_drafts.contains_key(&card));
+        let (archive, draft) = app.durable.kept_chat_drafts.iter().next().unwrap();
+        assert_eq!(app.kept_chat_entry(*archive).unwrap().session, source);
+        assert_eq!(draft.waiting, vec![queued]);
+        assert_eq!(app.has_close_failure_notices(), refused);
+        app.publish_view_changes();
+        assert!(
+            !app.shared_views.pending.iter().any(|(_, _, change)| {
+                use crate::workspace_model::views::Change;
+                matches!(change, Change::Remove { id, .. } if *id == card)
+                    || matches!(change, Change::RemoveSource { before, .. } if before.id == card)
+            }),
+            "nothing removes it"
+        );
+    }
 }
 
 /// A refused close's pane a view brings back under a successor's identity,
@@ -33090,7 +33576,6 @@ fn held_prompts_a_closed_window_sent_are_not_sent_again() {
 
 #[test]
 fn held_prompts_use_saved_history_while_reading_an_earlier_page() {
-    use iced::futures::StreamExt;
     use std::io::Write as _;
 
     const THREAD: &str = "a8ef1f75-77de-4ac2-bc8f-55ba7845b028";
@@ -33147,20 +33632,7 @@ fn held_prompts_use_saved_history_while_reading_an_earlier_page() {
     app.chat_ui.held_for_update.insert(card, held);
     let dispatch = app.dispatch_queued(target);
     assert!(chat_runtime(&app, card).commands.in_flight().is_none());
-    let answer = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()
-        .unwrap()
-        .block_on(async {
-            let mut stream = iced::runtime::task::into_stream(dispatch).expect("history check");
-            match tokio::time::timeout(Duration::from_secs(2), stream.next()).await {
-                Ok(Some(iced::runtime::Action::Output(cosmic::Action::App(
-                    message @ Message::ChatUi(Action::RestoredPromptHistory(_, _, Some(true))),
-                )))) => message,
-                _ => panic!("expected matching saved history before any viewport timeout"),
-            }
-        });
-    drop(app.update(answer));
+    drop(app.update(held_history_answer(dispatch, true)));
     let runtime = chat_runtime(&app, card);
     assert!(runtime.followups.is_empty());
     assert!(runtime.commands.in_flight().is_none());
@@ -33169,6 +33641,87 @@ fn held_prompts_use_saved_history_while_reading_an_earlier_page() {
             .chat_update_held
             .contains_key(&card)
     );
+}
+
+fn held_history_answer(dispatch: Task<Message>, expected: bool) -> Message {
+    use iced::futures::StreamExt;
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut stream = iced::runtime::task::into_stream(dispatch).expect("history check");
+            match tokio::time::timeout(Duration::from_secs(2), stream.next()).await {
+                Ok(Some(iced::runtime::Action::Output(cosmic::Action::App(
+                    message @ Message::ChatUi(Action::RestoredPromptHistory(_, _, delivered)),
+                )))) if delivered == expected => message,
+                _ => panic!("expected saved history answer {expected}"),
+            }
+        })
+}
+
+#[test]
+fn held_prompts_with_inconclusive_saved_history_wait_for_provider_publication() {
+    const THREAD: &str = "a8ef1f75-77de-4ac2-bc8f-55ba7845b028";
+    const ANCHOR: &str = "a8ef1f75-77de-4ac2-bc8f-55ba7845b029/first/input/0";
+    const FOLLOWUP: &str = "Publish the retained result";
+
+    for history_loads in [true, false] {
+        let home = tempfile::tempdir().unwrap();
+        let (mut app, card, _) = live_app_for(Provider::Codex, Some(THREAD));
+        let target = chat_runtime(&app, card).target;
+        let environment = &mut app
+            .chat_runtime_mut(target)
+            .unwrap()
+            .session
+            .launch
+            .recipe
+            .environment;
+        let home_path = home.path().to_str().unwrap();
+        environment.insert("HOME".into(), home_path.into());
+        environment.insert("CODEX_HOME".into(), home_path.into());
+
+        let held = held_after(&app, card, ANCHOR, &[FOLLOWUP]);
+        show_said(&mut app, card, &[(ANCHOR, "Start")], |snapshot| {
+            snapshot.history_loading = true;
+        });
+        app.chat_ui.held_for_update.insert(card, held.clone());
+        let dispatch = app.dispatch_queued(target);
+        drop(app.update(held_history_answer(dispatch, false)));
+
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.in_flight().is_none());
+        assert_eq!(runtime.followups.len(), 1);
+        assert_eq!(app.persistent_workspace().chat_update_held[&card], held);
+        let Some(update_held::RestoredWait::Publication { since, .. }) =
+            app.chat_runtime_mut(target).unwrap().restored_wait.as_mut()
+        else {
+            panic!("the provider can still settle an inconclusive history read");
+        };
+        if history_loads {
+            show_said(
+                &mut app,
+                card,
+                &[(ANCHOR, "Start"), ("published-input", FOLLOWUP)],
+                |_| {},
+            );
+            drop(app.dispatch_queued(target));
+            let runtime = chat_runtime(&app, card);
+            assert!(runtime.commands.in_flight().is_none());
+            assert!(runtime.followups.is_empty());
+            assert!(
+                !app.persistent_workspace()
+                    .chat_update_held
+                    .contains_key(&card)
+            );
+        } else {
+            *since -= update_held::RESTORED_PATIENCE;
+            drop(app.handle_chat_ui(Action::DispatchQueued(target)));
+            let pending = chat_runtime(&app, card).commands.in_flight().unwrap();
+            assert_eq!(pending.sent.as_deref(), Some(FOLLOWUP));
+        }
+    }
 }
 
 /// Held prompts the conversation shows only before the message they were

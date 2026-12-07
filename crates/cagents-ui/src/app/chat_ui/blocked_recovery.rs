@@ -706,6 +706,7 @@ impl Cagents {
         let Some(replacement) = source.fresh_start() else {
             return Task::none();
         };
+        self.chat_ui.deferred_pane_resumes.remove(&card);
         self.clear_close_refusal(card);
         let target = self.chat_ui.next_target(card);
         self.chat_ui.phases.insert(
@@ -821,6 +822,7 @@ impl Cagents {
                 .any(|view| view.panes.iter().any(|pane| pane.id == target.card));
         if !shared {
             self.chat_forget(target.card);
+            self.forget_saved_draft_echo(target.card);
             self.cards.insert(target.card, CardRuntime::Loading);
             self.replace_chat_conversation(target.card, replacement.clone());
             return self.start_chat(target.card, replacement, chat::Intent::Start, None, false);
@@ -899,7 +901,6 @@ impl Cagents {
         // The text was written to a different conversation, so it is never
         // mistaken for a repeat of the new conversation's first message.
         self.carry_unsent_chat(card, false);
-        self.chat_ui.draft_deliveries.remove(&card);
         self.chat_ui.resuming_on_attach.remove(&card);
         // Update-held prompts belong to the replaced conversation. The new
         // runtime must receive them as draft text, never as a send queue.
@@ -991,6 +992,7 @@ impl Cagents {
                 });
             if let Some(saved) = published {
                 self.chat_forget(card);
+                self.forget_saved_draft_echo(card);
                 self.cards.insert(card, CardRuntime::Loading);
                 self.replace_chat_conversation(card, saved.clone());
                 tasks.push(self.start_chat(card, saved, chat::Intent::Start, None, false));

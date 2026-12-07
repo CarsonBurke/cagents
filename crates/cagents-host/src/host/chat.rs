@@ -9,6 +9,7 @@ mod account_isolation_tests;
 mod account_recovery_target_tests;
 pub(super) mod background_close;
 pub(super) mod capacity;
+pub(super) use capacity::open_saved_history;
 mod codex_owners;
 pub(super) mod codex_reconnect;
 mod console_relaunch;

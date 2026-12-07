@@ -182,6 +182,8 @@ pub(super) struct Reopening {
     /// The conversation as saved, which the pane holds meanwhile.
     entry: SavedConversation,
     stage: ReopenStage,
+    /// A picker that promised a reader keeps that intent if the wait fails.
+    read_history: bool,
     /// A direct History reopen keeps its existing unprepared successor
     /// policy and reads the old owner's archived input first.
     direct_history: bool,
@@ -507,7 +509,7 @@ pub enum Action {
         Result<Option<Box<chat::Session>>, String>,
         Option<ReopeningQueue>,
     ),
-    QueuedDraftChecked(u64, Box<SavedConversation>, Option<ExitedQueueKey>),
+    QueuedDraftChecked(u64, Box<SavedConversation>, Option<ExitedQueueKey>, bool),
     KeptDraftDirectory(u64, Result<PathBuf, String>),
     QueueRecipientScope(
         CardId,
@@ -527,7 +529,7 @@ enum ResumeCompletion {
         Result<Option<Box<chat::Session>>, String>,
         Option<ReopeningQueue>,
     ),
-    QueuedDraft(u64, Box<SavedConversation>, Option<ExitedQueueKey>),
+    QueuedDraft(u64, Box<SavedConversation>, Option<ExitedQueueKey>, bool),
     OnceStopped(CardId, u64, Option<Box<chat::Session>>),
     QueueRecipient(
         CardId,
@@ -536,7 +538,7 @@ enum ResumeCompletion {
         Option<[u8; 32]>,
         Vec<(CardId, ExitedQueueKey)>,
     ),
-    Channel(Box<SavedConversation>, u64, Option<CardId>),
+    Channel(Box<SavedConversation>, u64, Option<CardId>, bool),
 }
 
 #[derive(PartialEq, Eq)]
@@ -557,7 +559,7 @@ impl ResumeCompletion {
             Self::QueueRecipient(card, attempt, ..) => {
                 ResumeOperation::QueueRecipient(*card, *attempt)
             }
-            Self::Channel(_, generation, _) => ResumeOperation::Channel(*generation),
+            Self::Channel(_, generation, ..) => ResumeOperation::Channel(*generation),
         }
     }
 }
@@ -976,6 +978,13 @@ fn unprepared_resume(mut source: chat::Session) -> chat::Session {
     source.proof = None;
     source.terminal = None;
     source
+}
+
+fn history_reader(source: chat::Session) -> chat::Session {
+    chat::Session {
+        native_continuity: chat::NativeContinuity::ReconnectOnly,
+        ..unprepared_resume(source)
+    }
 }
 
 /// How long ago `at` was, as a reader scanning a list wants it: minutes and
@@ -1532,15 +1541,21 @@ impl Cagents {
                     self.resume_error("This conversation can no longer be resumed.");
                     return Task::none();
                 };
-                self.resume_saved_conversation(entry)
+                let read_history = entry.session.launch.reads_history_once_gone()
+                    && self.resume_ui.missing.contains(&row.directory);
+                self.resume_saved_conversation_with_intent(entry, read_history)
             }
             Action::Submit => {
                 let card = self.resume_ui.selected_row().map(|row| row.card);
                 card.map_or_else(Task::none, |card| self.update_resume(Action::Resume(card)))
             }
-            Action::QueuedDraftChecked(attempt, entry, returned) => {
-                self.complete_resume(ResumeCompletion::QueuedDraft(attempt, entry, returned))
-            }
+            Action::QueuedDraftChecked(attempt, entry, returned, read_history) => self
+                .complete_resume(ResumeCompletion::QueuedDraft(
+                    attempt,
+                    entry,
+                    returned,
+                    read_history,
+                )),
             Action::KeptDraftDirectory(attempt, result) => {
                 self.finish_kept_draft_recovery(attempt, result)
             }
@@ -1626,13 +1641,13 @@ impl Cagents {
             return Task::none();
         }
         match completion {
-            ResumeCompletion::QueuedDraft(_, entry, returned) => {
+            ResumeCompletion::QueuedDraft(_, entry, returned, read_history) => {
                 self.resume_ui.queued_draft_check = None;
                 self.resume_ui.loading = false;
                 if let Some(key) = returned {
                     self.acknowledge_returned_chat_queue(entry.card, key);
                 }
-                self.resume_saved_conversation_checked(*entry)
+                self.resume_saved_conversation_checked(*entry, read_history)
             }
             ResumeCompletion::Prepared(card, attempt, result, queue) => {
                 self.reopening_prepared(card, attempt, result, queue.as_ref())
@@ -1643,10 +1658,10 @@ impl Cagents {
             ResumeCompletion::QueueRecipient(card, attempt, recipient, account, returned) => {
                 self.apply_queue_recipient_scope(card, attempt, &recipient, account, returned)
             }
-            ResumeCompletion::Channel(entry, _, replace) => {
+            ResumeCompletion::Channel(entry, _, replace, read_history) => {
                 self.resume_ui.loading = false;
                 self.resume_ui.replace = replace;
-                self.resume_saved_conversation(*entry)
+                self.resume_saved_conversation_with_intent(*entry, read_history)
             }
         }
     }
@@ -2395,7 +2410,7 @@ impl Cagents {
             .retain(|(card, _)| card.id != entry.card);
         self.restore_reopened_queue_to_unstarted_draft(entry.card, entry.session.id);
         let (card, insert) =
-            self.insert_resumed_chat_card(session, None, None, Some(entry.card), None);
+            self.insert_resumed_chat_card(session, None, None, Some(entry.card), None, false);
         Task::batch([insert, self.release_saved_direct_queue(card, release)])
     }
 
@@ -2424,6 +2439,15 @@ impl Cagents {
     }
 
     pub(super) fn resume_saved_conversation(&mut self, entry: SavedConversation) -> Task<Message> {
+        self.resume_saved_conversation_with_intent(entry, false)
+    }
+
+    fn resume_saved_conversation_with_intent(
+        &mut self,
+        entry: SavedConversation,
+        read_history: bool,
+    ) -> Task<Message> {
+        let read_history = read_history || self.reads_history_only(&entry.session.launch);
         if self.refuse_busy_resume() {
             return Task::none();
         }
@@ -2457,13 +2481,19 @@ impl Cagents {
                     attempt,
                     Box::new(entry),
                     returned.then_some(key),
+                    read_history,
                 ))
             });
         }
-        self.resume_saved_conversation_checked(entry)
+        self.resume_saved_conversation_checked(entry, read_history)
     }
 
-    fn resume_saved_conversation_checked(&mut self, entry: SavedConversation) -> Task<Message> {
+    fn resume_saved_conversation_checked(
+        &mut self,
+        entry: SavedConversation,
+        read_history: bool,
+    ) -> Task<Message> {
+        let read_history = read_history || self.reads_history_only(&entry.session.launch);
         if let Some(task) = self.resume_while_workspace_held(&entry) {
             return task;
         }
@@ -2512,19 +2542,27 @@ impl Cagents {
             self.resume_error("This conversation is open outside this window. Return to its original window before resuming.");
             return Task::none();
         }
-        if let Some(task) = self.defer_retiring_conversation(&entry) {
+        if let Some(task) = self.defer_retiring_conversation(&entry, read_history) {
             return task;
         }
         // A conversation still stopping after its pane closed reopens on a
         // pane put in place now, which attaches once it has stopped rather
         // than beside the provider being ended.
-        if let Some(task) = self.reopen_while_closing(&entry) {
+        if let Some(task) = self.reopen_while_closing(&entry, read_history) {
             return task;
         }
         let session = &entry.session;
-        if self.directory_gone(&session.launch.recipe.working_directory)
-            && !self.reads_history_only(&session.launch)
-        {
+        if read_history {
+            let reader = history_reader(entry.session.clone());
+            let (selected, scope) = self.enter_resumed_conversation_home(entry.card, &reader);
+            if !selected {
+                self.report_conversation_scope_refusal();
+                return scope;
+            }
+            let (_, placed) = self.place_resumed_conversation_in_scope(entry, reader, None, true);
+            return Task::batch([scope, placed]);
+        }
+        if self.directory_gone(&session.launch.recipe.working_directory) {
             if self.kept_chat_entry(entry.card).is_some() {
                 return self.recover_kept_chat_in_active_workspace(entry);
             }
@@ -2536,8 +2574,7 @@ impl Cagents {
         let direct_history = !prepare
             && self.session.is_some()
             && session.proof.is_some()
-            && session.terminal.is_none()
-            && !self.reads_history_only(&session.launch);
+            && session.terminal.is_none();
         if prepare || direct_history {
             return self.reopen_before_preparation(entry, direct_history);
         }
@@ -2929,6 +2966,7 @@ impl Cagents {
     pub(super) fn reopen_after_stop(
         &mut self,
         entry: SavedConversation,
+        read_history: bool,
     ) -> (Option<CardId>, Task<Message>) {
         self.resume_ui.attempts = self.resume_ui.attempts.wrapping_add(1);
         let attempt = self.resume_ui.attempts;
@@ -2938,6 +2976,7 @@ impl Cagents {
             && let Some(reopening) = self.resume_ui.reopening.get_mut(&card)
         {
             reopening.stage = ReopenStage::AwaitingStop;
+            reopening.read_history = read_history;
         }
         (card, placed)
     }
@@ -2988,16 +3027,19 @@ impl Cagents {
             .get_mut(&card)
             .expect("matching reopen");
         if let Some(session) = still_running {
-            return self.start_reopened(card, session);
+            return self.start_reopened(card, session, false);
         }
         let source = reopening.entry.session.clone();
+        if reopening.read_history {
+            return self.start_reopened(card, history_reader(source), true);
+        }
         if source.native_continuity.retains_provider()
             || chat::is_unstarted_resume_successor(&source)
         {
             reopening.stage = ReopenStage::Preparing;
             return self.prepare_reopening(card);
         }
-        self.start_reopened(card, unprepared_resume(source))
+        self.start_reopened(card, unprepared_resume(source), false)
     }
 
     fn reopen_stage(&self, card: CardId) -> Option<ReopenStage> {
@@ -3111,7 +3153,7 @@ impl Cagents {
             let error = missing_directory(&session);
             return self.fail_reopening(card, &error);
         }
-        self.start_reopened(card, session)
+        self.start_reopened(card, session, false)
     }
 
     /// Gives up the pane `card` put in place to reopen a conversation that
@@ -3138,7 +3180,12 @@ impl Cagents {
 
     /// Starts the prepared `session` in the pane put in place for it, which
     /// from now on is saved and shared like any other.
-    fn start_reopened(&mut self, card: CardId, session: chat::Session) -> Task<Message> {
+    fn start_reopened(
+        &mut self,
+        card: CardId,
+        session: chat::Session,
+        read_history: bool,
+    ) -> Task<Message> {
         let Some(reopening) = self.resume_ui.reopening.remove(&card) else {
             return Task::none();
         };
@@ -3158,11 +3205,16 @@ impl Cagents {
         if session.is_unstarted() {
             self.restore_reopened_queue_to_unstarted_draft(card, reopening.entry.session.id);
         }
+        if read_history {
+            self.retain_local_pane(card);
+        }
         self.persist();
-        Task::batch([
-            self.open_placed_chat(card, session),
-            self.release_saved_direct_queue(card, release),
-        ])
+        let open = if read_history {
+            self.open_chat(card, session, chat::Intent::OpenHistory)
+        } else {
+            self.open_placed_chat(card, session)
+        };
+        Task::batch([open, self.release_saved_direct_queue(card, release)])
     }
 
     /// Shows in the pane why its conversation could not be prepared. It
@@ -3178,14 +3230,12 @@ impl Cagents {
         Task::none()
     }
 
-    /// Prepares the conversation of a pane whose preparation failed again.
+    /// Retries the failed pane with the same intent as its original reopen.
     pub(super) fn retry_reopening(&mut self, card: CardId) -> Task<Message> {
         if self.workspace_write_held() {
             self.resume_error(chat_ui::WAITING_FOR_WORKSPACE);
             return Task::none();
         }
-        self.resume_ui.attempts = self.resume_ui.attempts.wrapping_add(1);
-        let attempt = self.resume_ui.attempts;
         let Some(reopening) = self
             .resume_ui
             .reopening
@@ -3194,7 +3244,11 @@ impl Cagents {
         else {
             return Task::none();
         };
-        reopening.attempt = attempt;
+        if reopening.read_history {
+            return self.continue_reopen_after_stop(card, None);
+        }
+        self.resume_ui.attempts = self.resume_ui.attempts.wrapping_add(1);
+        reopening.attempt = self.resume_ui.attempts;
         reopening.stage = ReopenStage::Preparing;
         self.cards.remove(&card);
         self.prepare_reopening(card)
@@ -3271,9 +3325,10 @@ impl Cagents {
                 updated_at_unix_ms: 0,
             },
             stage: ReopenStage::Preparing,
+            read_history: false,
             direct_history: false,
         };
-        self.insert_resumed_chat_card(session, Some(beside), None, None, Some(reopening))
+        self.insert_resumed_chat_card(session, Some(beside), None, None, Some(reopening), false)
             .0
     }
 
@@ -3291,7 +3346,8 @@ impl Cagents {
             self.report_conversation_scope_refusal();
             return (None, scope);
         }
-        let (card, placed) = self.place_resumed_conversation_in_scope(entry, session, attempt);
+        let (card, placed) =
+            self.place_resumed_conversation_in_scope(entry, session, attempt, false);
         (Some(card), Task::batch([scope, placed]))
     }
 
@@ -3300,6 +3356,7 @@ impl Cagents {
         entry: SavedConversation,
         session: chat::Session,
         attempt: Option<u64>,
+        read_history: bool,
     ) -> (CardId, Task<Message>) {
         let user_title = self.chrome_ui.user_titles.get(&entry.card).cloned();
         let replace = self.resume_ui.replace;
@@ -3327,10 +3384,17 @@ impl Cagents {
             attempt,
             entry,
             stage: ReopenStage::Preparing,
+            read_history,
             direct_history: false,
         });
-        let (card, insert) =
-            self.insert_resumed_chat_card(session, replace, user_title, draft_from, reopening);
+        let (card, insert) = self.insert_resumed_chat_card(
+            session,
+            replace,
+            user_title,
+            draft_from,
+            reopening,
+            read_history,
+        );
         if attempt.is_none() && unstarted {
             self.restore_reopened_queue_to_unstarted_draft(card, source);
             self.persist();
@@ -3351,7 +3415,11 @@ impl Cagents {
         )
     }
 
-    fn defer_retiring_conversation(&mut self, entry: &SavedConversation) -> Option<Task<Message>> {
+    fn defer_retiring_conversation(
+        &mut self,
+        entry: &SavedConversation,
+        read_history: bool,
+    ) -> Option<Task<Message>> {
         let home @ channel_ui::ClosedCardHome::Pending(_) = self.closed_card_home(entry.card)?
         else {
             return None;
@@ -3362,6 +3430,7 @@ impl Cagents {
                 entry: Box::new(entry.clone()),
                 generation: self.resume_ui.generation,
                 replace: self.resume_ui.replace,
+                read_history,
             },
         )?;
         self.resume_ui.loading = true;
@@ -3374,6 +3443,7 @@ impl Cagents {
         generation: u64,
         replace: Option<CardId>,
         same_home: bool,
+        read_history: bool,
     ) -> Task<Message> {
         if generation != self.resume_ui.generation {
             return Task::none();
@@ -3389,6 +3459,7 @@ impl Cagents {
             Box::new(entry),
             generation,
             replace,
+            read_history,
         ))
     }
 
@@ -3960,7 +4031,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let entry = retained(directory.path());
-        let (card, placed) = app.reopen_after_stop(entry.clone());
+        let (card, placed) = app.reopen_after_stop(entry.clone(), false);
         let card = card.unwrap();
         drop(placed);
         hold_workspace(&mut app);
@@ -3989,7 +4060,7 @@ mod tests {
         app.resume_ui.loading = true;
         app.resume_ui.queued_draft_check = Some(1);
         hold_workspace(&mut app);
-        let reply = Action::QueuedDraftChecked(1, Box::new(entry.clone()), None);
+        let reply = Action::QueuedDraftChecked(1, Box::new(entry.clone()), None, false);
         assert_eq!(app.update_resume(reply.clone()).units(), 0);
         assert!(app.resume_ui.open && app.resume_ui.loading);
         assert!(app.resume_ui.reopening.is_empty());
@@ -4041,7 +4112,7 @@ mod tests {
         app.resume_ui.loading = true;
         hold_workspace(&mut app);
         assert_eq!(
-            app.finish_deferred_conversation(entry.clone(), generation, None, true)
+            app.finish_deferred_conversation(entry.clone(), generation, None, true, false)
                 .units(),
             0
         );
@@ -4085,6 +4156,7 @@ mod tests {
                 1,
                 Box::new(first.clone()),
                 None,
+                false,
             ))),
         );
         let (card, _) = reopening(&app);
@@ -4483,6 +4555,113 @@ mod tests {
     }
 
     #[test]
+    fn a_read_only_reopen_stays_read_only_until_the_conversation_stops() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let checkout = root.join("returned");
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.worktree_protections
+            .use_fixture_runtime(root.join("runtime"));
+        std::fs::create_dir(root.join("runtime")).unwrap();
+        let entry = retained(&checkout);
+        app.resume_ui.missing.insert(checkout.clone());
+
+        // The picker still offers History while the directory comes back
+        // and the provider's Stop receipt is pending.
+        std::fs::create_dir(&checkout).unwrap();
+        let (card, placed) = app.reopen_after_stop(entry.clone(), true);
+        let card = card.unwrap();
+        drop(placed);
+        assert!(app.reopen_awaits_stop(card));
+        assert!(!app.chat_start_began(card));
+
+        drop(app.reopen_once_stopped(card, None));
+        let CardKind::Chat(reader) = &app.card_state(card).unwrap().kind else {
+            panic!("expected a detached transcript reader");
+        };
+        let reader = reader.clone();
+        assert_ne!(reader.id, entry.session.id);
+        assert_eq!(reader.launch, entry.session.launch);
+        assert_eq!(
+            reader.native_continuity,
+            chat::NativeContinuity::ReconnectOnly
+        );
+        assert!(app.chat_start_began(card));
+        app.cards
+            .insert(card, CardRuntime::Failed("missing reply".into()));
+        assert_eq!(
+            app.chat_retry_intent(card, &reader),
+            chat::Intent::OpenHistory
+        );
+    }
+
+    #[test]
+    fn a_failed_read_only_stop_waiter_retries_as_a_transcript_reader() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let entry = retained(directory.path());
+        let (card, placed) = app.reopen_after_stop(entry.clone(), true);
+        let card = card.unwrap();
+        drop(placed);
+        hold_workspace(&mut app);
+        assert_eq!(app.reopen_once_stopped(card, None).units(), 0);
+
+        app.workspace_model.identity = uuid::Uuid::new_v4();
+        app.set_workspace_reopening(None);
+        drop(app.resume_workspace_resume_actions());
+        assert!(app.reopen_failed(card));
+        assert!(!app.chat_start_began(card));
+
+        drop(app.retry_reopening(card));
+        assert!(!app.reopen_pending(card));
+        let CardKind::Chat(reader) = &app.card_state(card).unwrap().kind else {
+            panic!("expected the saved transcript reader");
+        };
+        let reader = reader.clone();
+        assert_ne!(reader.id, entry.session.id);
+        assert_eq!(reader.launch, entry.session.launch);
+        assert!(app.chat_start_began(card));
+        app.cards
+            .insert(card, CardRuntime::Failed("missing reply".into()));
+        assert_eq!(
+            app.chat_retry_intent(card, &reader),
+            chat::Intent::OpenHistory
+        );
+    }
+
+    #[test]
+    fn a_picker_row_keeps_its_read_only_promise_when_the_checkout_returns() {
+        let temp = tempfile::tempdir().unwrap();
+        let checkout = temp.path().canonicalize().unwrap().join("returned");
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.worktree_protections
+            .use_fixture_runtime(temp.path().join("runtime"));
+        std::fs::create_dir(temp.path().join("runtime")).unwrap();
+        app.resume_ui.open = true;
+        let entry = saved(&checkout);
+        let generation = app.resume_ui.generation;
+        list(&mut app, generation, vec![entry.clone()]);
+        app.resume_ui.missing.insert(checkout.clone());
+
+        std::fs::create_dir(&checkout).unwrap();
+        drop(app.update_resume(Action::Resume(entry.card)));
+        let card = app.workspace.focused().unwrap();
+        let CardKind::Chat(reader) = &app.card_state(card).unwrap().kind else {
+            panic!("expected the saved reader");
+        };
+        let reader = reader.clone();
+        assert_eq!(reader.launch, entry.session.launch);
+        assert_ne!(reader.id, entry.session.id);
+        assert!(app.chat_start_began(card));
+        app.cards
+            .insert(card, CardRuntime::Failed("missing reply".into()));
+        assert_eq!(
+            app.chat_retry_intent(card, &reader),
+            chat::Intent::OpenHistory
+        );
+    }
+
+    #[test]
     fn missing_history_restores_its_indexed_worktree_without_its_terminal() {
         let instance = tempfile::tempdir().unwrap();
         let root = instance.path().canonicalize().unwrap();
@@ -4790,10 +4969,10 @@ mod tests {
 
     #[test]
     fn resume_selection_uses_the_actual_viewport_and_preserves_visible_rows() {
-        // Rows are 52 px with 2 px between, inside 4 px: the fourth ends at
-        // 4 + 3 * 54 + 52 = 218, and is revealed with the 24 px fade beneath.
+        // Rows are 52 px with 2 px between, inside 8 px: the fourth ends at
+        // 8 + 3 * 54 + 52 = 222, and is revealed with the 24 px fade beneath.
         let reveal = |selected, view, current| view::ROWS.reveal(selected, view, 20, current);
-        assert_eq!(reveal(3, 160.0, 0.0), 218.0 + 24.0 - 160.0);
+        assert_eq!(reveal(3, 160.0, 0.0), 222.0 + 24.0 - 160.0);
         assert_eq!(reveal(3, 420.0, 0.0), 0.0);
         assert_eq!(reveal(0, 160.0, 248.0), 0.0);
         // The last row sits flush with the end: nothing fades past it.
@@ -5034,7 +5213,8 @@ mod tests {
         let prepared = successor(&entry.session);
         drop(app.resume_saved_conversation(entry.clone()));
         let (card, attempt) = reopening(&app);
-        let (existing, _) = app.insert_resumed_chat_card(prepared.clone(), None, None, None, None);
+        let (existing, _) =
+            app.insert_resumed_chat_card(prepared.clone(), None, None, None, None, false);
         assert_ne!(card, existing);
         let target = chat_runtime_attempt(&app, existing);
         let handle = fixture_handle(&app, existing, prepared.launch.session_id.as_deref());
@@ -5223,7 +5403,8 @@ mod tests {
         assert!(!app.has_attested_queue_candidate(&source.session));
         let mut current = successor(&source.session);
         current.launch.session_id = final_thread;
-        let (winner, _) = app.insert_resumed_chat_card(current.clone(), None, None, None, None);
+        let (winner, _) =
+            app.insert_resumed_chat_card(current.clone(), None, None, None, None, false);
         let target = chat_runtime_attempt(&app, winner);
         let handle = fixture_handle(&app, winner, current.launch.session_id.as_deref());
         answer_start(&mut app, target, Ok(handle));
@@ -5327,7 +5508,8 @@ mod tests {
             },
         ));
         let current = successor(&entry.session);
-        let (winner, _) = app.insert_resumed_chat_card(current.clone(), None, None, None, None);
+        let (winner, _) =
+            app.insert_resumed_chat_card(current.clone(), None, None, None, None, false);
         let mut visible_history = None;
         let mut winner_row = entry.clone();
         winner_row.card = winner;
@@ -5781,7 +5963,7 @@ mod tests {
 
         // The background lookup found no returned checkpoint. Select the
         // escrow as the pager would after that lookup.
-        let task = app.resume_saved_conversation_checked(entry.clone());
+        let task = app.resume_saved_conversation_checked(entry.clone(), false);
         let recipient = app.workspace.focused().unwrap();
         assert_ne!(recipient, entry.card);
         assert!(task.units() > 0);
@@ -5839,6 +6021,7 @@ mod tests {
             attempt,
             Box::new(entry.clone()),
             Some((entry.session.id, fingerprint)),
+            false,
         )));
         let (card, attempt) = reopening(&app);
         drop(app.update_resume(Action::Prepared(

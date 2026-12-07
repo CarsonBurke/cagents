@@ -20,6 +20,7 @@
 mod conversation;
 mod details;
 mod overview;
+mod push;
 mod terminal;
 mod translate;
 
@@ -107,8 +108,12 @@ fn serve(socket: &Path, input: &mut impl BufRead, outbox: &Outbox) -> Result<(),
             .register_mobile_bridge(endpoints)
             .map_err(|error| format!("Could not register the phone connection: {error}"))?;
     }
-    outbox.send(api::ServerLine::Welcome(welcome(api_version)));
-    let mut bridge = Bridge::new(socket.to_owned(), control, outbox.clone());
+    let offer = push::Offer::new();
+    outbox.send(api::ServerLine::Welcome(welcome(
+        api_version,
+        offer.as_ref().map(push::Offer::welcome),
+    )));
+    let mut bridge = Bridge::new(socket.to_owned(), control, outbox.clone(), offer);
     loop {
         let line = match read_line(input) {
             Ok(Some(line)) => line,
@@ -220,13 +225,20 @@ fn prompt_mode(mode: api::SendMode) -> Result<chat::PromptMode, Failure> {
     }
 }
 
-fn welcome(api_version: u32) -> api::Welcome {
+/// The welcome, offering [`api::Feature::PushWake`] only with this
+/// computer's VAPID key to name, without which a phone couldn't subscribe.
+fn welcome(api_version: u32, push: Option<api::PushKey>) -> api::Welcome {
+    let mut features = FEATURES.to_vec();
+    if push.is_some() {
+        features.push(api::Feature::PushWake);
+    }
     api::Welcome {
         api: api_version,
         server_version: cagents::version().into(),
         host: cagents::mobile::host_name(),
-        conversation_details: FEATURES.contains(&api::Feature::ConversationDetails),
-        features: FEATURES.to_vec(),
+        conversation_details: features.contains(&api::Feature::ConversationDetails),
+        features,
+        push,
     }
 }
 
@@ -500,10 +512,17 @@ struct Bridge {
     detail: Arc<details::Shared>,
     terminal: Option<terminal::Watch>,
     outbox: Outbox,
+    /// What the welcome offered for push wake, if anything.
+    push: Option<push::Offer>,
 }
 
 impl Bridge {
-    fn new(socket: PathBuf, control: ControlClient, outbox: Outbox) -> Self {
+    fn new(
+        socket: PathBuf,
+        control: ControlClient,
+        outbox: Outbox,
+        push: Option<push::Offer>,
+    ) -> Self {
         Self {
             socket,
             control,
@@ -515,6 +534,7 @@ impl Bridge {
             detail: Arc::default(),
             terminal: None,
             outbox,
+            push,
         }
     }
 
@@ -540,6 +560,27 @@ impl Bridge {
     fn call(&mut self, id: u64, call: api::Call) -> Result<Answered, Failure> {
         match call {
             api::Call::Ping {} => Ok(Answered::Now),
+            api::Call::RegisterPush {
+                phone,
+                endpoint,
+                p256dh,
+                auth,
+                signature,
+            } => push::register(
+                self.push.as_ref(),
+                &phone,
+                &endpoint,
+                &p256dh,
+                &auth,
+                &signature,
+            )
+            .map(|()| Answered::Now)
+            .map_err(Failure::Refused),
+            api::Call::UnregisterPush { phone, signature } => {
+                push::unregister(self.push.as_ref(), &phone, &signature)
+                    .map(|()| Answered::Now)
+                    .map_err(Failure::Refused)
+            }
             api::Call::WatchSessions {} => {
                 drop(self.sessions.take());
                 self.sessions = Some(overview::Watch::start(

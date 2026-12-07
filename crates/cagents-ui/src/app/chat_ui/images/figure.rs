@@ -4,9 +4,13 @@
 //! It is read and decoded on an image worker, within the same admission and
 //! size limits, only once its place in the transcript comes near the
 //! viewport. A decoded preview is kept per conversation and checked against
-//! the file's modification time and length when it is seen again, so a
-//! refresh or a streaming answer draws the pixels it already has, and a file
-//! rewritten under the same name is decoded afresh.
+//! the file's modification time and length when it is seen again, and when a
+//! turn finishes, so a refresh or a streaming answer draws the pixels it
+//! already has, and a file rewritten under the same name is decoded afresh.
+//!
+//! A device window's images are files on the device. Its daemon reports their
+//! stamps for all the images that come into view together, in one request,
+//! and only the files whose stamp changed are read again.
 //!
 //! Web images are never fetched: that would reveal the conversation to
 //! whichever host an answer names and spend the network on it. They, and
@@ -15,13 +19,18 @@
 use super::preview::Kind;
 use super::*;
 use iced::advanced::image::Id;
-use std::time::{Instant, SystemTime};
+use std::time::Instant;
 
 /// Decoded previews a conversation keeps. The least recently seen beyond
 /// these give their pixels back and are decoded again if they are reached.
 const READY: usize = 24;
 /// How long a preview is trusted before seeing it again checks its file.
 const REVALIDATE: Duration = Duration::from_secs(2);
+/// The same for a file on a device, which its daemon is asked about.
+const REVALIDATE_DEVICE: Duration = Duration::from_secs(10);
+/// How long the images coming into view are gathered into one request to a
+/// device's daemon: a frame's sightings arrive together.
+const GATHER: Duration = Duration::from_millis(16);
 /// How long an image that could not be shown waits before another look, for
 /// a file an agent links before writing it.
 const RETRY: Duration = Duration::from_secs(5);
@@ -37,11 +46,7 @@ struct Key {
 }
 
 /// What identifies the contents of the file a preview was decoded from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Stamp {
-    modified: Option<SystemTime>,
-    len: u64,
-}
+pub type Stamp = crate::device_service::FileStamp;
 
 /// Why a local image shows as a link rather than a preview.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,6 +137,12 @@ struct Entry {
     /// Changes when the image must be asked for again wherever it is drawn,
     /// so a mark already near the viewport asks once more.
     sight: u64,
+    /// A turn finished since the preview was last checked, so the next sight
+    /// checks it however recently it was.
+    stale: bool,
+    /// Read from a device that keeps stamps, when it couldn't give this
+    /// file's: it is asked about again, as a stamped preview would be.
+    unstamped: bool,
 }
 
 #[derive(Default)]
@@ -146,6 +157,8 @@ struct Store {
     tick: u64,
     /// The conversation was hidden when last synced.
     hidden: bool,
+    /// Device images waiting to be asked about together.
+    probes: Vec<Probe>,
 }
 
 impl Store {
@@ -166,6 +179,8 @@ impl Store {
                 checking: false,
                 used: 0,
                 sight: 0,
+                stale: false,
+                unstamped: false,
             },
         );
         id
@@ -231,10 +246,39 @@ enum Next {
 pub(in crate::app) struct Figures(Arc<std::sync::Mutex<Store>>);
 
 /// What one request asks a worker to do.
+#[derive(Clone)]
 struct Request {
     url: markdown::Uri,
     attempt: u64,
     known: Option<Stamp>,
+}
+
+/// A device image whose stamp its daemon is asked for before it is read.
+#[derive(Clone)]
+struct Probe {
+    id: u64,
+    request: Request,
+}
+
+/// What a device's daemon said of one [`Probe`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum Found {
+    /// The file still has the stamp of what is shown.
+    Unchanged,
+    /// The file is to be read, and recorded under this stamp, taken before
+    /// it is read so that a write in between is found the next time.
+    Read(Option<Stamp>),
+    /// The device couldn't say: the file is read with no stamp, and asked
+    /// about again later.
+    Unanswered,
+}
+
+/// A device image's [`Found`], for the request it answers.
+#[derive(Clone)]
+pub struct Probed {
+    id: u64,
+    request: Request,
+    found: Found,
 }
 
 impl Figures {
@@ -264,6 +308,7 @@ impl Figures {
             let forget = store.origin.is_some();
             store.origin = Some(origin);
             if forget {
+                store.probes.clear();
                 for entry in store.entries.values_mut() {
                     entry.state = State::Unseen { size: None };
                     unanswered(entry);
@@ -273,6 +318,7 @@ impl Figures {
         }
         let hidden = std::mem::replace(&mut store.hidden, !visible);
         if !visible {
+            store.probes.clear();
             // Pixels are given back, and a load in flight or waiting for
             // memory is dropped: each is asked for again once it is seen,
             // as is an image that could not be shown, whose look again
@@ -283,6 +329,12 @@ impl Figures {
                     State::Ready { .. } => release(entry),
                     State::Loading { size } | State::Waiting { size } => {
                         entry.state = State::Unseen { size };
+                        entry.checking = false;
+                        entry.attempt = entry.attempt.wrapping_add(1);
+                    }
+                    // A look again in flight may be dropped unanswered while
+                    // hidden; it is taken again once shown.
+                    State::Failed { .. } if entry.checking => {
                         entry.checking = false;
                         entry.attempt = entry.attempt.wrapping_add(1);
                     }
@@ -311,6 +363,72 @@ impl Figures {
         }
     }
 
+    /// Has every preview checked against its file the next time it is seen,
+    /// and asks again for those drawn near the viewport now: the turn that
+    /// just finished may have rewritten them.
+    fn turn_finished(&self) {
+        let mut store = self.store();
+        let mut changed = false;
+        for entry in store.entries.values_mut() {
+            if let State::Ready { stamp, .. } = &entry.state
+                && (stamp.is_some() || entry.unstamped)
+            {
+                entry.stale = true;
+                if entry.checking {
+                    // A check under way may have looked before the turn's
+                    // last write: its answer is dropped and it asks again.
+                    unanswered(entry);
+                } else {
+                    entry.sight = entry.sight.wrapping_add(1);
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            store.changed();
+        }
+    }
+
+    /// Holds a device image's request until those seen with it are asked
+    /// about together. True for the first, which schedules the request.
+    fn gather(&self, probe: Probe) -> bool {
+        let mut store = self.store();
+        store.probes.push(probe);
+        store.probes.len() == 1
+    }
+
+    /// The device images gathered, without those whose request has been
+    /// overtaken since, as by a change of device.
+    fn gathered(&self) -> Vec<Probe> {
+        let mut store = self.store();
+        let mut probes = std::mem::take(&mut store.probes);
+        probes.retain(|probe| {
+            store
+                .entries
+                .get(&probe.id)
+                .is_some_and(|entry| entry.attempt == probe.request.attempt)
+        });
+        probes
+    }
+
+    /// Whether image `id` shows a preview while `attempt` checks it.
+    fn shown(&self, id: u64, attempt: u64) -> bool {
+        self.store().entries.get(&id).is_some_and(|entry| {
+            entry.attempt == attempt && matches!(entry.state, State::Ready { .. })
+        })
+    }
+
+    /// Records whether image `id`'s read for `attempt` goes without the stamp
+    /// its device keeps, so that it is asked about again.
+    fn unstamped(&self, id: u64, attempt: u64, unstamped: bool) {
+        let mut store = self.store();
+        if let Some(entry) = store.entries.get_mut(&id)
+            && entry.attempt == attempt
+        {
+            entry.unstamped = unstamped;
+        }
+    }
+
     /// What loading image `id` needs now, if anything, for a transcript
     /// showing a child conversation or not.
     fn begin(&self, id: u64, child: bool, remote: bool) -> Option<Request> {
@@ -333,9 +451,17 @@ impl Figures {
             State::Loading { .. } => return None,
             _ if entry.checking => return None,
             State::Ready { checked, stamp, .. }
-                if !remote && stamp.is_some() && checked.elapsed() >= REVALIDATE =>
+                if (stamp.is_some() || entry.unstamped)
+                    && (entry.stale
+                        || checked.elapsed()
+                            >= if remote {
+                                REVALIDATE_DEVICE
+                            } else {
+                                REVALIDATE
+                            }) =>
             {
                 entry.checking = true;
+                entry.stale = false;
                 *stamp
             }
             State::Failed { at, stamp, .. } if at.elapsed() >= RETRY => {
@@ -382,6 +508,7 @@ impl Figures {
                     stamp,
                     checked: Instant::now(),
                 };
+                entry.stale = false;
                 true
             }
             Outcome::Failed {
@@ -492,8 +619,15 @@ fn located(url: &str, root: &Path, child: bool) -> Option<PathBuf> {
     }
 }
 
-/// Reads and decodes one image on an image worker.
-fn read(url: &str, origin: Origin, known: Option<Stamp>, budget: &Budget) -> Outcome {
+/// Reads and decodes one image on an image worker. A device's file is
+/// recorded under the stamp its daemon reported before it was read, if any.
+fn read(
+    url: &str,
+    origin: Origin,
+    known: Option<Stamp>,
+    device_stamp: Option<Stamp>,
+    budget: &Budget,
+) -> Outcome {
     let Some(shown) = located(url, &origin.root, origin.child) else {
         return Outcome::Failed {
             reason: Reason::Unavailable,
@@ -504,8 +638,8 @@ fn read(url: &str, origin: Origin, known: Option<Stamp>, budget: &Budget) -> Out
             stamp: None,
         };
     };
-    // Another device's files are read by its daemon, which reports no
-    // modification time; a local file is identified before it is read.
+    // Another device's files were identified by its daemon; a local file is
+    // identified before it is read.
     let stamp = if origin.device.is_none() {
         let failed = |reason, detail| Outcome::Failed {
             reason,
@@ -513,10 +647,7 @@ fn read(url: &str, origin: Origin, known: Option<Stamp>, budget: &Budget) -> Out
             stamp: None,
         };
         match std::fs::metadata(&shown) {
-            Ok(metadata) if metadata.is_file() => Some(Stamp {
-                modified: metadata.modified().ok(),
-                len: metadata.len(),
-            }),
+            Ok(metadata) if metadata.is_file() => Some(Stamp::of(&metadata)),
             Ok(_) => {
                 return failed(
                     Reason::NotImage,
@@ -536,7 +667,7 @@ fn read(url: &str, origin: Origin, known: Option<Stamp>, budget: &Budget) -> Out
             }
         }
     } else {
-        None
+        device_stamp
     };
     // A file already shown, or already found not to be an image, is read
     // again only once it changes.
@@ -592,13 +723,35 @@ pub(in crate::app::chat_ui) fn load(runtime: &mut Runtime, id: u64) -> Task<Mess
         return Task::none();
     };
     let target = runtime.target;
+    if origin.device.is_some() {
+        // The images seen in this frame are asked about together.
+        return if runtime.figures.gather(Probe { id, request }) {
+            cosmic::task::future(async move {
+                tokio::time::sleep(GATHER).await;
+                action(Action::ProbeFigures(target))
+            })
+        } else {
+            Task::none()
+        };
+    }
+    reading(target, id, request, origin, None)
+}
+
+/// Reads image `id` on an image worker, and records what was found.
+fn reading(
+    target: Target,
+    id: u64,
+    request: Request,
+    origin: Origin,
+    device_stamp: Option<Stamp>,
+) -> Task<Message> {
     let Request {
         url,
         attempt,
         known,
     } = request;
     cosmic::task::future(async move {
-        let outcome = run_worker(move || read(&url, origin, known, budget()))
+        let outcome = run_worker(move || read(&url, origin, known, device_stamp, budget()))
             .await
             .unwrap_or_else(|detail| Outcome::Failed {
                 reason: Reason::Unavailable,
@@ -607,6 +760,134 @@ pub(in crate::app::chat_ui) fn load(runtime: &mut Runtime, id: u64) -> Task<Mess
             });
         action(Action::FigureLoaded(target, id, attempt, outcome))
     })
+}
+
+/// Asks the device's daemon, in one request, about the images gathered since
+/// the first was seen.
+pub(in crate::app::chat_ui) fn probe(runtime: &mut Runtime) -> Task<Message> {
+    let probes = runtime.figures.gathered();
+    if probes.is_empty() || !runtime.visible.load(Ordering::Relaxed) {
+        return Task::none();
+    }
+    let origin = Origin::of(runtime);
+    let target = runtime.target;
+    cosmic::task::future(async move {
+        let unanswered = probes.clone();
+        let probed = run_worker(move || {
+            found(probes, &origin, |operation| {
+                crate::device_service::request_since(
+                    operation,
+                    crate::terminal_ipc::IMAGE_STAMPS_PROTOCOL,
+                    |_| String::new(),
+                )
+            })
+        })
+        .await
+        .unwrap_or_else(|_| unanswered_probes(unanswered));
+        action(Action::FiguresProbed(target, probed))
+    })
+}
+
+/// What a device's daemon says of each of `probes`: unchanged, or to be read
+/// under the stamp it has now. A daemon that predates the question has each
+/// read, as it did before; one that can't be reached keeps what is shown, and
+/// has what is not yet shown read, which says why it can't be.
+fn found(
+    probes: Vec<Probe>,
+    origin: &Origin,
+    mut request: impl FnMut(
+        crate::device_service::Operation,
+    )
+        -> Result<crate::device_service::Reply, crate::device_service::Unanswered>,
+) -> Vec<Probed> {
+    use crate::device_service::{MAX_IMAGE_STAMPS, Operation, Reply};
+    let paths: Vec<Option<PathBuf>> = probes
+        .iter()
+        .map(|probe| located(&probe.request.url, &origin.root, origin.child))
+        .collect();
+    let asked: Vec<PathBuf> = paths.iter().flatten().cloned().collect();
+    let mut stamps = Vec::with_capacity(asked.len());
+    let mut answered = true;
+    for chunk in asked.chunks(MAX_IMAGE_STAMPS) {
+        match request(Operation::ImageStamps {
+            root: origin.root.clone(),
+            paths: chunk.to_vec(),
+        }) {
+            Ok(Reply::ImageStamps(found)) if found.len() == chunk.len() => stamps.extend(found),
+            Err(crate::device_service::Unanswered::Outdated(_)) => {
+                answered = false;
+                break;
+            }
+            // Nothing is known of any file.
+            Ok(_) | Err(_) => return unanswered_probes(probes),
+        }
+    }
+    let mut stamps = stamps.into_iter();
+    probes
+        .into_iter()
+        .zip(paths)
+        .map(|(Probe { id, request }, path)| {
+            let stamp = path.and_then(|_| stamps.next()).flatten();
+            let found = if !answered {
+                Found::Read(None)
+            } else if stamp.is_some() && stamp == request.known {
+                Found::Unchanged
+            } else {
+                Found::Read(stamp)
+            };
+            Probed { id, request, found }
+        })
+        .collect()
+}
+
+/// `probes` when the device couldn't say anything of them: what is shown
+/// stays, and what isn't is read and asked about again later.
+fn unanswered_probes(probes: Vec<Probe>) -> Vec<Probed> {
+    probes
+        .into_iter()
+        .map(|Probe { id, request }| Probed {
+            found: if request.known.is_some() {
+                Found::Unchanged
+            } else {
+                Found::Unanswered
+            },
+            id,
+            request,
+        })
+        .collect()
+}
+
+/// Records what a device's daemon said of each image, and reads those that
+/// changed, each on an image worker as a local image is.
+pub(in crate::app::chat_ui) fn probed(runtime: &mut Runtime, probed: Vec<Probed>) -> Task<Message> {
+    let origin = Origin::of(runtime);
+    let target = runtime.target;
+    Task::batch(probed.into_iter().map(|Probed { id, request, found }| {
+        let stamp = match found {
+            Found::Unchanged => {
+                return complete(runtime, id, request.attempt, Outcome::Unchanged);
+            }
+            Found::Read(stamp) => stamp,
+            // A preview shown without a stamp stays as one shown with one
+            // does, and is asked about again later.
+            Found::Unanswered if runtime.figures.shown(id, request.attempt) => {
+                return complete(runtime, id, request.attempt, Outcome::Unchanged);
+            }
+            Found::Unanswered => None,
+        };
+        if !runtime.visible.load(Ordering::Relaxed) {
+            return Task::none();
+        }
+        runtime
+            .figures
+            .unstamped(id, request.attempt, found == Found::Unanswered);
+        // The daemon has already compared the file with what is shown.
+        let request = Request {
+            known: None,
+            ..request
+        };
+        reading(target, id, request, origin.clone(), stamp)
+    }))
 }
 
 /// Records a worker's answer, and schedules what the image needs next.
@@ -642,6 +923,12 @@ pub(in crate::app::chat_ui) fn recheck(runtime: &mut Runtime, id: u64) {
     if runtime.visible.load(Ordering::Relaxed) {
         runtime.figures.recheck(id);
     }
+}
+
+/// Has a conversation's previews checked against their files: its turn
+/// finished, and may have rewritten them.
+pub(in crate::app::chat_ui) fn turn_finished(runtime: &Runtime) {
+    runtime.figures.turn_finished();
 }
 
 /// Keeps a conversation's images to its current working directory and

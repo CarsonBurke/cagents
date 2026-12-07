@@ -2,12 +2,14 @@
 """Summarize an offload host's build traffic over a fixed time window."""
 
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime
 import json
 import math
 from pathlib import Path
 from statistics import median
+
+from cargo_lease_timing import CONDITIONAL_BLOCKERS
 
 
 def records(path):
@@ -39,10 +41,20 @@ def durations(rows, value, scale=1):
 
 def completed_cohort(rows):
     phases = [row["phases"] for row in rows if isinstance(row.get("phases"), dict)]
+    conditional = [row for row in phases if number(row.get("conditional_shares"))]
+    blockers = Counter(
+        blocker for row in conditional if isinstance(row.get("conditional_blockers"), list)
+        for blocker in {value for value in row["conditional_blockers"] if isinstance(value, str)} & CONDITIONAL_BLOCKERS
+    )
     return {
         "completed": len(rows),
         "held": durations(rows, lambda row: row.get("held")),
         "share_wait": durations(phases, lambda row: row.get("share_wait_ms"), 1000),
+        "conditional_admission": {
+            "observed_leases": len(conditional),
+            "extra_share_leases": sum(row["conditional_shares"] > 0 for row in conditional),
+            "blockers": dict(sorted(blockers.items())),
+        },
         "build": durations(phases, lambda row: row.get("build_ms"), 1000),
         "preferred_routes": sum(row.get("preferred_route") is True for row in rows),
         "exact_foreign_routes": sum(row.get("warm_route") is True for row in rows),

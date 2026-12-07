@@ -1090,7 +1090,7 @@ impl Cagents {
         Some(operation)
     }
 
-    pub(super) fn capture_view_update_source(&mut self, edit: &ModelEdit) {
+    pub(super) fn capture_view_update_source(&mut self, edit: &ModelEdit) -> Option<uuid::Uuid> {
         let ModelEdit::ChangeView {
             scope,
             operation,
@@ -1098,7 +1098,7 @@ impl Cagents {
             ..
         } = edit
         else {
-            return;
+            return None;
         };
         let repository = match scope {
             Scope::Channel(channel) => self
@@ -1107,12 +1107,25 @@ impl Cagents {
                 .map(|channel| channel.repository.clone()),
             Scope::Worktree { repository, .. } => Some(repository.clone()),
         };
-        if let Some(repository) = repository {
-            self.shared_views
-                .source_bases
-                .entry(*operation)
-                .or_insert((self.workspace_model.identity, repository));
-        }
+        let repository = repository?;
+        let std::collections::hash_map::Entry::Vacant(entry) =
+            self.shared_views.source_bases.entry(*operation)
+        else {
+            return None;
+        };
+        entry.insert((self.workspace_model.identity, repository));
+        Some(*operation)
+    }
+
+    pub(super) fn forget_unqueued_view_update(&mut self, operation: uuid::Uuid) {
+        self.shared_views.source_bases.remove(&operation);
+    }
+
+    pub(super) fn queued_view_update(&self, operation: uuid::Uuid) -> bool {
+        self.shared_views
+            .source_bases
+            .get(&operation)
+            .is_some_and(|(registry, _)| *registry == self.workspace_model.identity)
     }
 
     pub(super) fn refuse_conflicting_view_change(
@@ -5094,6 +5107,7 @@ impl Cagents {
         if !presentation {
             phase.mark("shared_deferred");
             self.reproject_notification_unread();
+            self.reproject_automation_requests();
             phase.mark("shared_unread");
         }
         tasks.push(self.release_held_terminals_with_topology(topology));
@@ -5281,6 +5295,7 @@ impl Cagents {
                 self.sidebar_state.transfer_card_update(alias, shared.id);
             }
             if matches!(shared.kind, CardKind::Chat(_)) {
+                self.refresh_adopted_chat_prompts(alias, shared.id);
                 self.carry_draft_model(alias, shared.id);
                 self.forget_adopted_chat_alias(alias);
             }
@@ -6004,6 +6019,7 @@ impl Cagents {
                         let inserting = matches!(&pane.kind, CardKind::Chat(canonical) if !canonical.is_unstarted())
                             && self.chat_draft_inserting(pane.id);
                         if !same_session && !inserting {
+                            self.checkpoint_card_recovered_prompts(pane.id);
                             // A held title belongs to the replaced session.
                             self.reported_title_save.cards.remove(&pane.id);
                             self.forget_peer_started(pane.id);
@@ -6087,14 +6103,14 @@ impl Cagents {
                         }
                     }
                 }
-                _ => {
+                closed => {
                     // A closed card the view reopens may hold another
                     // conversation than the one it last saved.
-                    if let (Some(CardKind::Chat(saved)), CardKind::Chat(canonical)) = (
-                        self.card_state(pane.id).map(|card| card.kind.clone()),
-                        &pane.kind,
-                    ) {
-                        self.adopt_shared_chat_identity(pane.id, &saved, canonical);
+                    if let (Some((false, saved)), CardKind::Chat(canonical)) = (closed, &pane.kind)
+                        && let CardKind::Chat(source) = saved.as_ref()
+                    {
+                        self.reclaim_replaced_closed_chat_draft(pane.id, source, canonical);
+                        self.adopt_shared_chat_identity(pane.id, source, canonical);
                     }
                     let card = CardState {
                         id: pane.id,

@@ -287,6 +287,7 @@ pub struct WorkspaceManifest {
     pub chat_draft_models: HashMap<CardId, crate::model::ChatDraftModel>,
     pub chat_waiting_messages: HashMap<CardId, crate::model::SavedQueue>,
     pub chat_update_held: HashMap<CardId, Vec<crate::model::UpdateHeldPrompt>>,
+    pub recovered_chat_prompts: Vec<crate::model::RecoveredChatPrompts>,
     pub kept_chat_drafts: HashMap<CardId, crate::model::KeptChatDraft>,
     pub stopping_chats: Vec<crate::model::StoppingChat>,
     pub pending_chat_close_acknowledgements: BTreeSet<uuid::Uuid>,
@@ -2534,6 +2535,7 @@ impl StateStore {
             chat_draft_models: manifest.chat_draft_models,
             chat_waiting_messages: manifest.chat_waiting_messages,
             chat_update_held: manifest.chat_update_held,
+            recovered_chat_prompts: manifest.recovered_chat_prompts,
             kept_chat_drafts: manifest.kept_chat_drafts,
             returned_chat_queues,
             stopping_chats: manifest.stopping_chats,
@@ -4761,6 +4763,11 @@ fn save_workspace_transaction(
         transaction,
         &format!("workspace:{workspace_id}:navigation:chat_update_held"),
         &ordered_map_json(&update_held)?,
+    )?;
+    set_metadata(
+        transaction,
+        &format!("workspace:{workspace_id}:navigation:recovered_chat_prompts"),
+        &to_json(&state.recovered_chat_prompts)?,
     )?;
     let mut kept_drafts = state
         .kept_chat_drafts
@@ -7106,6 +7113,13 @@ fn load_workspace_manifest_connection(
             &format!("workspace:{id}:navigation:chat_update_held"),
         )?
         .map(|value| from_json("workspace prompts held for an update", &value))
+        .transpose()?
+        .unwrap_or_default(),
+        recovered_chat_prompts: metadata(
+            connection,
+            &format!("workspace:{id}:navigation:recovered_chat_prompts"),
+        )?
+        .map(|value| from_json("workspace recovered chat prompts", &value))
         .transpose()?
         .unwrap_or_default(),
         kept_chat_drafts: metadata(
