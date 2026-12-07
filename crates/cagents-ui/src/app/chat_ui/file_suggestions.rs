@@ -43,8 +43,8 @@ const DEVICE_MAX_AGE: Duration = Duration::from_secs(10);
 const INITIAL_RETRY_DELAY: Duration = Duration::from_millis(250);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
-/// The allocation identifies one read, even across leaving and returning to
-/// the same checkout while its old read is still running. A device window's
+/// The allocation distinguishes one read from a later retry of the same
+/// checkout. A device window's
 /// read carries the digest of the listing it holds.
 #[derive(Debug, Clone)]
 pub struct Request(Arc<PathBuf>, Option<MentionFilesDigest>);
@@ -60,6 +60,7 @@ pub enum ReadResult {
 enum Failure {
     NotRepository,
     TimedOut,
+    DeviceTimedOut,
     GitUnavailable,
     CheckoutUnavailable,
     ListingFailed,
@@ -80,6 +81,7 @@ impl Failure {
         match self {
             Self::NotRepository => "File suggestions need a Git repository",
             Self::TimedOut => "Git took too long to list files",
+            Self::DeviceTimedOut => "The device took too long to return the file list",
             Self::GitUnavailable => "Could not start Git to list files",
             Self::CheckoutUnavailable => "Git could not open the working folder",
             Self::ListingFailed => "Git could not list files in the working folder",
@@ -130,11 +132,11 @@ impl Request {
         .await
         {
             Err(error) => Err(ReadError {
-                reason: Failure::ListingFailed,
+                reason: Failure::DeviceUnavailable,
                 detail: error.to_string(),
             }),
             Ok(Err(DeviceMentionFailure::TimedOut)) => Err(ReadError {
-                reason: Failure::TimedOut,
+                reason: Failure::DeviceTimedOut,
                 detail: "the device's file listing timed out".into(),
             }),
             Ok(Err(DeviceMentionFailure::Failed(error))) => Err(ReadError {
@@ -212,21 +214,44 @@ struct Finished {
     failure: Option<Failure>,
 }
 
+struct Pending {
+    request: Request,
+    // The device can answer Unchanged after switching panes discarded
+    // the displayed listing. Keep the base that this read compared against.
+    previous: Option<Arc<[String]>>,
+}
+
 #[derive(Default)]
 pub(super) struct State {
     finished: Option<Finished>,
-    pending: Option<Request>,
+    pending: Vec<Pending>,
 }
 
 impl State {
     pub(super) fn clear(&mut self) {
         self.finished = None;
-        self.pending = None;
+        self.pending.clear();
+    }
+
+    pub(super) fn hide(&mut self) {
+        self.finished = None;
+    }
+
+    fn take_pending(&mut self, request: &Request) -> Option<Pending> {
+        let index = self
+            .pending
+            .iter()
+            .position(|pending| Arc::ptr_eq(&pending.request.0, &request.0))?;
+        Some(self.pending.swap_remove(index))
+    }
+
+    pub(super) fn discard_answer(&mut self, request: &Request) {
+        self.take_pending(request);
     }
 
     #[cfg(test)]
     pub(super) fn is_reading(&self) -> bool {
-        self.pending.is_some()
+        !self.pending.is_empty()
     }
 
     pub(super) fn begin(&mut self, checkout: &Path, now: Instant, opened: bool) -> Option<Request> {
@@ -239,8 +264,8 @@ impl State {
         }
         if self
             .pending
-            .as_ref()
-            .is_some_and(|read| *read.0 == checkout)
+            .iter()
+            .any(|pending| *pending.request.0 == checkout)
         {
             return None;
         }
@@ -252,7 +277,10 @@ impl State {
             // Nor does it rescan a listing too large to send.
             if opened
                 && finished.failure.is_some_and(|failure| {
-                    !matches!(failure, Failure::TimedOut | Failure::TooLarge)
+                    !matches!(
+                        failure,
+                        Failure::TimedOut | Failure::DeviceTimedOut | Failure::TooLarge
+                    )
                 })
             {
                 finished.next_retry_delay = INITIAL_RETRY_DELAY;
@@ -261,13 +289,15 @@ impl State {
                 return None;
             }
         }
-        let digest = self
-            .finished
+        let previous = self.paths(checkout);
+        let digest = previous
             .as_ref()
-            .filter(|finished| finished.listing.is_some())
-            .and_then(|finished| finished.digest);
+            .and_then(|_| self.finished(checkout)?.digest);
         let request = Request(Arc::new(checkout.to_owned()), digest);
-        self.pending = Some(request.clone());
+        self.pending.push(Pending {
+            request: request.clone(),
+            previous,
+        });
         Some(request)
     }
 
@@ -278,16 +308,18 @@ impl State {
         result: Result<ReadResult, ReadError>,
         now: Instant,
     ) -> bool {
-        if !self
-            .pending
-            .as_ref()
-            .is_some_and(|pending| Arc::ptr_eq(&pending.0, &request.0))
-        {
+        let Some(pending) = self.take_pending(&request) else {
             return false;
-        }
-        self.pending = None;
+        };
         if *request.0 != checkout {
             return false;
+        }
+        if self
+            .finished
+            .as_ref()
+            .is_some_and(|finished| *finished.checkout != checkout)
+        {
+            self.finished = None;
         }
         let finished = self.finished.get_or_insert(Finished {
             checkout: request.0,
@@ -314,24 +346,33 @@ impl State {
             delay
         };
         finished.refresh_at = now + delay;
-        match result {
-            Ok(ReadResult::Listed(paths, digest)) => {
-                finished.digest = digest;
-                finished.listing = Some(Listing {
-                    paths,
-                    matches: RefCell::default(),
-                });
-                true
-            }
-            Ok(ReadResult::Unchanged) => false,
+        let previous = pending
+            .previous
+            .filter(|_| finished.listing.is_none())
+            .map(|paths| (paths, request.1));
+        let listing = match result {
+            Ok(ReadResult::Listed(paths, digest)) => Some((paths, digest)),
+            Ok(ReadResult::Unchanged) => previous,
             Err(error) => {
+                tracing::debug!(?checkout, error = %error.detail, "Could not list files for composer suggestions");
                 if error.reason == Failure::NotRepository {
                     finished.listing = None;
+                    finished.digest = None;
+                    None
+                } else {
+                    previous
                 }
-                tracing::debug!(?checkout, error = %error.detail, "Could not list files for composer suggestions");
-                false
             }
-        }
+        };
+        let Some((paths, digest)) = listing else {
+            return false;
+        };
+        finished.digest = digest;
+        finished.listing = Some(Listing {
+            paths,
+            matches: RefCell::default(),
+        });
+        true
     }
 
     fn finished(&self, checkout: &Path) -> Option<&Finished> {
@@ -582,20 +623,29 @@ mod tests {
     #[test]
     fn a_new_mention_does_not_restart_a_timed_out_listing() {
         let checkout = Path::new("/checkout");
-        let mut state = State::default();
-        let now = Instant::now();
-        let request = state.begin(checkout, now, true).unwrap();
-        let timed_out = Err(ReadError {
-            reason: Failure::TimedOut,
-            detail: "timed out".into(),
-        });
-        state.finish(checkout, request, timed_out, now);
-        assert!(state.begin(checkout, now, true).is_none());
-        assert!(
-            state
-                .begin(checkout, now + INITIAL_RETRY_DELAY, true)
-                .is_some()
-        );
+        for (reason, message) in [
+            (Failure::TimedOut, "Git took too long to list files"),
+            (
+                Failure::DeviceTimedOut,
+                "The device took too long to return the file list",
+            ),
+        ] {
+            let mut state = State::default();
+            let now = Instant::now();
+            let request = state.begin(checkout, now, true).unwrap();
+            let timed_out = Err(ReadError {
+                reason,
+                detail: "timed out".into(),
+            });
+            state.finish(checkout, request, timed_out, now);
+            assert_eq!(state.failure_message(checkout), Some(message));
+            assert!(state.begin(checkout, now, true).is_none());
+            assert!(
+                state
+                    .begin(checkout, now + INITIAL_RETRY_DELAY, true)
+                    .is_some()
+            );
+        }
     }
 
     #[test]
@@ -621,11 +671,13 @@ mod tests {
         assert!(state.begin(checkout, completed, true).is_none());
         assert_eq!(rows(&state, checkout, "a"), ["src/a.rs"]);
 
+        state.hide();
+        assert!(state.begin(checkout, completed, true).is_none());
         state.finish(
             checkout,
             request,
             Err(ReadError {
-                reason: Failure::TimedOut,
+                reason: Failure::DeviceTimedOut,
                 detail: "the device's file listing timed out".into(),
             }),
             completed,
@@ -712,6 +764,77 @@ mod tests {
         assert!(state.begin(first, now, false).is_none());
         state.finish(first, reopened, Ok(listed(["new.txt"])), now);
         assert_eq!(rows(&state, first, ""), ["new.txt"]);
+    }
+
+    #[test]
+    fn returning_to_a_checkout_reuses_the_in_flight_read_and_its_digest_base() {
+        let first = Path::new("/device/first");
+        let second = Path::new("/device/second");
+        let mut state = State::default();
+        let now = Instant::now();
+        let digest = MentionFilesDigest::of(b"first.rs\0");
+        let request = state.begin(first, now, true).unwrap();
+        state.finish(
+            first,
+            request,
+            device_result(MentionFilesRead::Listed {
+                paths: vec!["first.rs".into()],
+                digest,
+            }),
+            now,
+        );
+
+        let now = now + DEVICE_MAX_AGE;
+        let first_read = state.begin(first, now, false).unwrap();
+        assert_eq!(first_read.1, Some(digest));
+        state.hide();
+        assert!(state.paths(first).is_none());
+        let second_read = state.begin(second, now, true).unwrap();
+        assert!(state.begin(first, now, true).is_none());
+        assert!(!state.finish(first, second_read, Ok(listed(["second.rs"])), now));
+        assert!(state.finish(first, first_read, Ok(ReadResult::Unchanged), now));
+        assert_eq!(rows(&state, first, ""), ["first.rs"]);
+        assert!(state.paths(second).is_none());
+        assert!(!state.is_reading());
+    }
+
+    #[test]
+    fn a_hidden_chat_reuses_the_pending_file_read_on_return() {
+        use chat_ui::tests::{chat_runtime_mut, draft_chat_in};
+
+        let directory = tempfile::tempdir().unwrap();
+        let checkout = directory.path();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = draft_chat_in(&mut app, Provider::Claude, checkout);
+        let runtime = chat_runtime_mut(&mut app, card);
+        runtime.set_visible(true).unwrap();
+        let target = runtime.target;
+        let now = Instant::now();
+        let in_flight = runtime.file_suggestions.begin(checkout, now, true).unwrap();
+        runtime.set_visible(false).unwrap();
+        runtime.set_visible(true).unwrap();
+        assert!(
+            runtime
+                .file_suggestions
+                .begin(checkout, now, true)
+                .is_none()
+        );
+        drop(app.handle_chat_ui(Action::Files(target, in_flight, Ok(listed(["visible.rs"])))));
+        let runtime = chat_runtime_mut(&mut app, card);
+        assert_eq!(
+            rows(&runtime.file_suggestions, checkout, ""),
+            ["visible.rs"]
+        );
+
+        let pending = runtime
+            .file_suggestions
+            .begin(checkout, Instant::now() + MAX_AGE, false)
+            .unwrap();
+        runtime.set_visible(false).unwrap();
+        drop(app.handle_chat_ui(Action::Files(target, pending, Ok(listed(["hidden.rs"])))));
+        let runtime = chat_runtime_mut(&mut app, card);
+        assert!(!runtime.file_suggestions.is_reading());
+        assert!(runtime.file_suggestions.paths(checkout).is_none());
     }
 
     #[test]
@@ -839,6 +962,7 @@ mod tests {
             let mut app = crate::app::tests::context_inspector_test_app(false);
             let card = draft_chat_in(&mut app, Provider::Claude, checkout);
             let runtime = chat_runtime_mut(&mut app, card);
+            runtime.set_visible(true).unwrap();
             let target = runtime.target;
             runtime.composer_action(text_editor::Action::Edit(text_editor::Edit::Insert('@')));
             let initial = runtime
@@ -924,7 +1048,7 @@ mod tests {
             chat_runtime_mut(&mut app, card)
                 .file_suggestions
                 .pending
-                .is_none()
+                .is_empty()
         );
         let messages = composer_key_messages(
             &app,
