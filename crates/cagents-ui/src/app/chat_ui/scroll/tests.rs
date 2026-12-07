@@ -840,7 +840,12 @@ fn cold_reader_wheel_reports_saved_geometry_and_dispatches_real_history_edges() 
     let limits = layout::Limits::new(Size::ZERO, viewport.size());
     // The third case's conflicting axes require the modifier cached while
     // source-pending; using the old unshifted y would miss Earlier.
-    for (bottom, shifted) in [(false, false), (true, false), (false, true)] {
+    for (bottom, shifted, replaced) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
         if shifted && cfg!(target_os = "macos") {
             continue;
         }
@@ -855,16 +860,22 @@ fn cold_reader_wheel_reports_saved_geometry_and_dispatches_real_history_edges() 
         snapshot.has_later = true;
         handle.replace_snapshot_for_test(snapshot);
         live.refresh();
+        let original_layout = live.history_layout();
         let memory = live.scroll_memory.clone();
         let observations = live.observed_scroll.clone();
         app.cards
             .insert(target.card, CardRuntime::Chat(Box::new(live)));
-        let make = |pending, height| {
+        let make = |pending, height, window_layout| {
             Observed {
                 items: vec![(item_id("body"), "body")],
                 observations: observations.clone(),
                 memory: memory.clone(),
                 pending,
+                history: History {
+                    pages: BOTH,
+                    window_layout: Some(window_layout),
+                    ..History::default()
+                },
                 ..Observed::new(target)
             }
             .view(item(
@@ -873,7 +884,7 @@ fn cold_reader_wheel_reports_saved_geometry_and_dispatches_real_history_edges() 
             ))
         };
         {
-            let mut ready = make(false, 2_000.0);
+            let mut ready = make(false, 2_000.0, original_layout);
             let mut tree = Tree::new(&ready);
             let node = ready.as_widget_mut().layout(&mut tree, &renderer, &limits);
             operated(
@@ -886,7 +897,7 @@ fn cold_reader_wheel_reports_saved_geometry_and_dispatches_real_history_edges() 
         }
         // A fitting cold placeholder cannot be mistaken for authoritative
         // fitting history: outward paging uses retained 2000/400 geometry.
-        let mut pending = make(true, 20.0);
+        let mut pending = make(true, 20.0, original_layout);
         let mut tree = Tree::new(&pending);
         let node = pending
             .as_widget_mut()
@@ -944,13 +955,53 @@ fn cold_reader_wheel_reports_saved_geometry_and_dispatches_real_history_edges() 
         assert_eq!(observations.borrow()[&None], *scroll);
         drop(pending);
         drop(app.update(reports.into_iter().next().unwrap()));
+        assert!(app.chat_runtime_mut(target).unwrap().commands.is_idle());
+
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.release_transcript_caches();
+        if replaced {
+            let mut snapshot = (*handle.snapshot()).clone();
+            snapshot.generation += 1;
+            snapshot.items = vec![super::super::tests::presentation_text(
+                "replacement-part",
+                "The next page at the same ordinal",
+            )];
+            handle.replace_snapshot_for_test(snapshot);
+            runtime.refresh();
+        }
+        let current_layout = runtime.history_layout();
+        assert_ne!(original_layout, current_layout);
+        assert_eq!(original_layout.extent, current_layout.extent);
+        assert_eq!(original_layout.same_window(current_layout), !replaced);
+
+        let mut settled = make(false, 2_000.0, current_layout);
+        tree.diff(settled.as_widget_mut());
+        let node = settled
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        let mut messages = Vec::new();
+        settled.as_widget_mut().update(
+            &mut tree,
+            &Event::Window(iced::window::Event::RedrawRequested(
+                iced::time::Instant::now(),
+            )),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut Shell::new(&mut messages),
+            &viewport,
+        );
+        for message in messages {
+            drop(app.update(message));
+        }
         let runtime = app.chat_runtime_mut(target).unwrap();
         assert_eq!(
             runtime
                 .commands
                 .in_flight()
                 .and_then(|pending| pending.page),
-            Some(if bottom {
+            (!replaced).then_some(if bottom {
                 view::Page::Newer
             } else {
                 view::Page::Earlier
@@ -966,6 +1017,7 @@ fn history_reader(
     memory: Memory,
     entries: Vec<(u64, &'static str, f32)>,
     follow_end: bool,
+    window_layout: Option<view::HistoryLayout>,
 ) -> Element<'static, Message> {
     let ids = entries
         .iter()
@@ -990,6 +1042,11 @@ fn history_reader(
         items: ids,
         observations,
         memory,
+        history: History {
+            pages: BOTH,
+            window_layout,
+            ..History::default()
+        },
         ..Observed::new(target)
     }
     .view(virtualized::column(rows, Default::default()))
@@ -1014,6 +1071,7 @@ fn native_paging_shrinks_to_loaded_content_and_wheels_choose_each_edge() {
         handle.publish_snapshot_for_test(snapshot);
         let runtime = app.chat_runtime_mut(target).unwrap();
         runtime.refresh();
+        let window_layout = runtime.history_layout();
         let observations = runtime.observed_scroll.clone();
         let memory = runtime.scroll_memory.clone();
         let make = |height| {
@@ -1023,6 +1081,7 @@ fn native_paging_shrinks_to_loaded_content_and_wheels_choose_each_edge() {
                 memory.clone(),
                 vec![(1, "loaded", height)],
                 false,
+                Some(window_layout),
             )
         };
         let mut element = make(2000.0);
@@ -1142,6 +1201,7 @@ fn native_newer_page_keeps_the_surviving_exchange_at_its_screen_position() {
                 memory.clone(),
                 entries,
                 follow_end,
+                None,
             )
         };
         let mut element = make(entries, false);
@@ -1214,6 +1274,7 @@ fn fitting_native_wheel_defers_its_direction_and_can_reverse_before_command_ack(
                 runtime.scroll_memory.clone(),
                 vec![(1, "collapsed", 200.0)],
                 false,
+                Some(runtime.history_layout()),
             );
             let mut tree = Tree::new(&element);
             let node = element
@@ -3211,6 +3272,7 @@ fn a_replaced_history_window_wakes_deferred_navigation_once_without_a_scroll() {
                 ..Default::default()
             },
             pages: Pages::default(),
+            boundaries: 0,
         };
         let view = Observed {
             observations: observations.clone(),

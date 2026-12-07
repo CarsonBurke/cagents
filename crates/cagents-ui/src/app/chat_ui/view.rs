@@ -1599,6 +1599,16 @@ pub(super) struct HistoryLayout {
     pub(super) presentation: u64,
     pub(super) extent: chat::HistoryExtent,
     pub(super) pages: scroll::Pages,
+    pub(super) boundaries: u64,
+}
+
+impl HistoryLayout {
+    /// A remount can change the presentation without changing the loaded page.
+    pub(super) fn same_window(self, other: Self) -> bool {
+        self.extent == other.extent
+            && self.pages == other.pages
+            && self.boundaries == other.boundaries
+    }
 }
 
 /// Where the transcript's viewport sits in the conversation it is scrolling.
@@ -2776,6 +2786,15 @@ impl Runtime {
     }
 
     pub(super) fn history_layout(&self) -> HistoryLayout {
+        use std::hash::{Hash, Hasher};
+        let items = &self.snapshot.items;
+        let mut boundary = crate::fingerprint::hasher();
+        (
+            items.first().map(|item| item.id.as_str()),
+            items.last().map(|item| item.id.as_str()),
+            items.len(),
+        )
+            .hash(&mut boundary);
         HistoryLayout {
             presentation: self.presentation_revision,
             extent: self.snapshot.history,
@@ -2783,6 +2802,7 @@ impl Runtime {
                 earlier: self.snapshot.has_earlier,
                 later: self.snapshot.has_later,
             },
+            boundaries: boundary.finish(),
         }
     }
 

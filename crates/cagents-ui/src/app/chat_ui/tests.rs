@@ -3436,6 +3436,9 @@ fn history_cached_response_before_ack_does_not_latch_loading_forever() {
 fn history_edge_and_short_page_click_wait_for_unrelated_command() {
     for explicit in [false, true] {
         let (mut app, card, target, handle) = history_app();
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.has_later = true;
+        });
         let scroll = view::Scroll::new(0.0, if explicit { 200.0 } else { 1000.0 }, 400.0);
         app.chat_runtime_mut(target).unwrap().scroll = scroll;
         drop(app.chat_send(
@@ -3920,6 +3923,14 @@ fn a_deferred_hold_waits_for_the_pane_to_show_its_window_again() {
     publish_live_history(&mut app, target, &handle);
     drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
 
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.is_idle());
+    assert!(runtime.deferred_hold);
+    runtime.observed_scroll.borrow_mut().insert(
+        None,
+        live_history_scroll(22_500.0).with_history_layout(Some(runtime.history_layout())),
+    );
+    drop(app.handle_chat_ui(Action::HistoryViewportChanged(target)));
     let runtime = chat_runtime(&app, card);
     assert!(runtime.commands.repeats(&Command::Seek { index: 327 }));
     assert!(!runtime.deferred_hold);
@@ -7351,7 +7362,7 @@ pub(super) fn item(
     })
 }
 /// An untimed final assistant answer.
-fn presentation_text(id: &str, body: &str) -> Arc<chat::Item> {
+pub(super) fn presentation_text(id: &str, body: &str) -> Arc<chat::Item> {
     item(id, chat::Role::Assistant, text(body))
 }
 

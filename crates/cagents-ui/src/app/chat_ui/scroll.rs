@@ -90,6 +90,7 @@ impl Memory {
         anchor.clock += 1;
         anchor.contexts[index].used = anchor.clock;
         anchor.contexts[index].edge = Some(edge);
+        anchor.contexts[index].pending_wheel = None;
     }
     /// Have the conversation's item at `index` start `at` below the
     /// viewport's top once a window holding it is laid out. Moving to history
@@ -1201,6 +1202,8 @@ enum Placement {
 struct Context {
     subagent: Option<String>,
     geometry: Option<Geometry>,
+    history_layout: Option<view::HistoryLayout>,
+    pending_wheel: Option<(view::HistoryLayout, view::Page)>,
     rows: Vec<Row>,
     top: Option<f32>,
     used: u64,
@@ -1623,6 +1626,9 @@ impl Anchor {
         }
         let previous_active = self.active;
         let index = self.context_index(subagent);
+        if let Some(previous) = previous_active.filter(|previous| *previous != index) {
+            self.contexts[previous].pending_wheel = None;
+        }
         self.clock += 1;
         let seed = self.seed.take();
         let landing = self.landing;
@@ -1684,6 +1690,7 @@ impl Anchor {
         context.follow_end = follow_end && (rows.is_empty() || edge != Some(Edge::Start));
         let bottom = next.travel() - top;
         context.used = self.clock;
+        context.history_layout = None;
         context.remember(next, rows, placeholders, top);
         if let Some(preserve) = &mut context.preserve
             && preserve.arrived
@@ -2282,6 +2289,11 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                 }
                 state.revealing &= self.restoration_pending;
                 state.needs_layout = false;
+                if !self.restoration_pending
+                    && let Some(index) = anchor.active
+                {
+                    anchor.contexts[index].history_layout = self.history.window_layout;
+                }
                 break;
             }
             // A cold reader is not presentable while its native virtual
@@ -2346,7 +2358,9 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                         let context = &mut anchor.contexts[index];
                         context.edge = None;
                         context.top = Some(top);
+                        context.pending_wheel = None;
                         if self.restoration_pending {
+                            context.history_layout = None;
                             context.geometry = Some(Geometry {
                                 viewport: layout.bounds().size(),
                                 content: layout
@@ -2545,11 +2559,12 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                     .captured
                     .as_ref()
                     .is_some_and(|captured| captured.get())
-                    && let Some(context) = anchor
+                    && let Some(index) = anchor
                         .contexts
-                        .iter_mut()
-                        .find(|context| context.subagent.as_deref() == self.subagent)
+                        .iter()
+                        .position(|context| context.subagent.as_deref() == self.subagent)
                 {
+                    let context = &mut anchor.contexts[index];
                     context.edge = None;
                     let movement = top - before.0.unwrap_or(top);
                     let top = (saved_top + movement).clamp(0.0, saved_geometry.travel());
@@ -2583,9 +2598,12 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                         false,
                         self.history.pages,
                     );
-                    let direction = anchor
-                        .ahead_once(direction, wheel.is_some(), scroll, self.pivot_id())
-                        .or(anchor.pending_input);
+                    // Keep the direction for the same window's measured
+                    // viewport. The saved pixels can place the reader but
+                    // cannot decide which page to request.
+                    let context = &mut anchor.contexts[index];
+                    context.pending_wheel = context.history_layout.zip(direction);
+                    let direction = direction.or(anchor.pending_input);
                     anchor.pending_input = None;
                     anchor.reported = Some(Report {
                         subagent: self.subagent.map(str::to_owned),
@@ -2636,6 +2654,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                     let context = &mut anchor.contexts[index];
                     context.top = Some(top);
                     if self.restoration_pending {
+                        context.history_layout = None;
                         context.geometry = Some(geometry);
                         context.rows.clear();
                     }
@@ -2677,9 +2696,23 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                 .captured
                 .as_ref()
                 .is_some_and(|captured| captured.get());
+            let deferred_wheel = window_layout.and_then(|current| {
+                let active = anchor.active?;
+                let context = anchor.contexts.get_mut(active)?;
+                context
+                    .pending_wheel
+                    .take()
+                    .filter(|(source, _)| source.same_window(current) && !moved && wheel.is_none())
+                    .map(|(_, direction)| direction)
+            });
             // Hover and other input without scroll intent or a geometry
             // change neither request a page nor report a new observation.
-            if !changed && !moved && wheel.is_none() && anchor.pending_input.is_none() {
+            if !changed
+                && !moved
+                && wheel.is_none()
+                && anchor.pending_input.is_none()
+                && deferred_wheel.is_none()
+            {
                 return;
             }
             let scroll = self.with_page_geometry(
@@ -2697,7 +2730,8 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
             );
             let direction = anchor
                 .ahead_once(direction, wheel.is_some(), scroll, self.pivot_id())
-                .or(anchor.pending_input);
+                .or(anchor.pending_input)
+                .or(deferred_wheel);
             if changed || direction.is_some() {
                 anchor.pending_input = None;
                 anchor.reported = Some(Report {
