@@ -57,6 +57,7 @@ mod file_ui;
 mod fixture_seed;
 mod git_ui;
 mod history_ui;
+mod key_filter;
 #[cfg(feature = "latency-harness")]
 mod latency_ui;
 #[cfg(target_os = "macos")]
@@ -18238,10 +18239,13 @@ impl Application for Cagents {
             }),
             event::listen_with(|event, status, event_window| match event {
                 iced::Event::ClipboardReadFailed => Some(Message::ClipboardReadFailed),
-                iced::Event::Keyboard(event) => Some(Message::KeyEvent {
-                    event,
-                    captured: matches!(status, event::Status::Captured),
-                }),
+                // Only the keys `key_event` may act on: each one that
+                // arrives rebuilds every window (`key_filter`).
+                iced::Event::Keyboard(event) => {
+                    let captured = matches!(status, event::Status::Captured);
+                    key_filter::admit(&event, captured)
+                        .then_some(Message::KeyEvent { event, captured })
+                }
                 iced::Event::Window(window::Event::KeyboardLayoutChanged(layout)) => {
                     Some(Message::KeyboardLayoutChanged(event_window, layout))
                 }
@@ -18692,6 +18696,13 @@ impl Application for Cagents {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         let _trace = crate::performance::ui_trace::update(&message);
+        let key_arrived = matches!(message, Message::KeyEvent { .. });
+        // Against the interest the filter read: what the last update
+        // published.
+        #[cfg(any(test, feature = "development"))]
+        if key_arrived {
+            key_filter::hold(self.key_filtered(&message));
+        }
         // Include dispatch and the shared projection tail. The trace is opt-in;
         // an ordinary update does not read the clock or allocate.
         let _capture_parent = SnapshotCaptureParent::enter(&message);
@@ -18768,6 +18779,11 @@ impl Application for Cagents {
         };
         self.sync_refresh_reconciliation_deadline();
         self.attention_scope_changed = enclosing_scope_changed;
+        key_filter::publish(self.key_interest());
+        if key_arrived {
+            // After the publish, so the filter reads this key's effect.
+            key_filter::received();
+        }
         task
     }
 }
@@ -21111,7 +21127,13 @@ impl Cagents {
             }
             Message::CancelDialog => self.cancel_form_dialog(),
             Message::KeyEvent { event, captured } => {
+                #[cfg(any(test, feature = "development"))]
+                let check = key_filter::take().map(|label| self.key_filter_check(label));
                 let (task, key_projection) = self.key_event(event, captured);
+                #[cfg(any(test, feature = "development"))]
+                if let Some(check) = check {
+                    self.verify_key_filtered(check, &task, &key_projection);
+                }
                 projection = key_projection;
                 task
             }
