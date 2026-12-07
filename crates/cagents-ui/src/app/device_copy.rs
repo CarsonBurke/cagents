@@ -201,7 +201,10 @@ fn read_settled(copy: &Path) -> Option<Change> {
         let mut hasher = blake3::Hasher::new();
         hasher.update_reader(std::fs::File::open(copy).ok()?).ok()?;
         Change::NotText {
-            reason: "it's larger than 512 KiB".into(),
+            reason: format!(
+                "it's larger than {} KiB",
+                crate::device_service::MAX_TEXT_BYTES / 1024
+            ),
             digest: hasher.finalize(),
         }
     } else {
@@ -507,8 +510,9 @@ impl Cagents {
             ))
             .with_details(location),
             (State::Failed(reason), Change::NotText { .. }) => TransientNotice::error(format!(
-                "Couldn't save {name} to {device}: only UTF-8 text up to 512 KiB saves back to \
-                 {device}. Your edits are kept in this computer's copy."
+                "Couldn't save {name} to {device}: only UTF-8 text up to {} KiB saves back to \
+                 {device}. Your edits are kept in this computer's copy.",
+                crate::device_service::MAX_TEXT_BYTES / 1024
             ))
             .with_details(format!("{reason}\n{location}")),
             (State::Failed(reason), _) => TransientNotice::error(format!(

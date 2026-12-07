@@ -72,7 +72,10 @@ pub(crate) use crate::device_service::copy_edits::ReadOnly;
 /// Why the copy is read-only, for the person who opened it.
 fn read_only_reason(reason: &ReadOnly, device: &str) -> String {
     match reason {
-        ReadOnly::NotText => format!("only text files up to 512 KiB save back to {device}"),
+        ReadOnly::NotText => format!(
+            "only text files up to {} KiB save back to {device}",
+            crate::device_service::MAX_TEXT_BYTES / 1024
+        ),
         ReadOnly::Outdated => format!(
             "{device} runs an older cagents that can't take edits back; update it from the device banner"
         ),
