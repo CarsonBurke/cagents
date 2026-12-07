@@ -196,7 +196,11 @@ impl Cagents {
     }
 
     pub(in crate::app) fn checkpoint_card_recovered_prompts(&mut self, card: CardId) -> bool {
-        let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) else {
+        let runtime = match self.cards.get_mut(&card) {
+            Some(CardRuntime::Chat(runtime)) => Some(runtime.as_mut()),
+            _ => self.chat_ui.parked.get_mut(&card).map(Box::as_mut),
+        };
+        let Some(runtime) = runtime else {
             return false;
         };
         let changes = runtime.recovery_changes();
@@ -208,14 +212,13 @@ impl Cagents {
     pub(in crate::app) fn refresh_adopted_chat_prompts(&mut self, alias: CardId, card: CardId) {
         self.checkpoint_card_recovered_prompts(alias);
         self.checkpoint_card_recovered_prompts(card);
-        let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) else {
+        let runtime = match self.cards.get_mut(&card) {
+            Some(CardRuntime::Chat(runtime)) => Some(runtime.as_mut()),
+            _ => self.chat_ui.parked.get_mut(&card).map(Box::as_mut),
+        };
+        let Some(runtime) = runtime else {
             return;
         };
-        // A recalled editor holds a position in this list. The adoption path
-        // that takes an unsent draft has already restored that editor.
-        if runtime.history.recalling_recoverable() {
-            return;
-        }
         let RecoverySource::Named(scope) = runtime.history.recovery_source() else {
             return;
         };
@@ -225,7 +228,9 @@ impl Cagents {
             .iter()
             .find(|saved| &saved.owner == scope)
             .map_or(&[][..], |saved| saved.prompts.as_slice());
-        runtime.history.refresh_recoverable(scope.clone(), saved);
+        if let Some(draft) = runtime.history.refresh_recoverable(scope.clone(), saved) {
+            runtime.restore_history_draft(draft);
+        }
     }
 
     fn apply_recovered_prompt_changes(&mut self, changes: Vec<RecoveryChange>) {
@@ -282,17 +287,19 @@ mod alias_tests {
     };
 
     #[test]
-    fn an_adopted_draft_replaces_the_recalled_prompt_and_survives_down() {
+    fn adoption_preserves_unsent_drafts_and_recoverable_prompts_during_recall() {
         let recalled_attachment = Attachment::file("/fixture/recalled.png");
         let attachment = Attachment::file("/fixture/adopted.png");
-        for (provider, text, attachments) in [
-            (Provider::Codex, "Adopted draft", vec![]),
-            (Provider::Codex, "", vec![attachment.clone()]),
+        for (provider, text, attachments, recalling_refusal) in [
+            (Provider::Codex, "Adopted draft", vec![], false),
+            (Provider::Codex, "", vec![attachment.clone()], false),
             (
                 Provider::Omp,
                 "Adopted draft with attachment",
-                vec![attachment],
+                vec![attachment.clone()],
+                false,
             ),
+            (Provider::Omp, "", Vec::new(), true),
         ] {
             let mut app = context_inspector_test_app(false);
             let thread = if provider == Provider::Omp {
@@ -371,11 +378,43 @@ mod alias_tests {
             app.retain_local_pane(alias);
             app.await_shared_chat_admission(alias, alias_source);
             assert!(app.is_retained_chat_copy(alias));
-            assert!(app.shared_chat_has_local_work(alias));
+            assert_eq!(app.shared_chat_has_local_work(alias), !recalling_refusal);
             assert!(!app.chat_alias_busy(alias));
 
             let runtime = chat_tests::chat_runtime_mut(&mut app, card);
             let target = runtime.target;
+            if recalling_refusal {
+                runtime.replace_edited_draft(text_editor::Content::with_text(
+                    "Canonical parked draft",
+                ));
+                runtime.replace_attachments(vec![attachment.clone()]);
+                runtime.show_refused_prompt("The canonical pane's refusal".into(), Vec::new());
+                runtime.replace_edited_draft(text_editor::Content::with_text(
+                    "Edited canonical refusal",
+                ));
+                drop(app.reconcile_shared_views());
+                assert!(
+                    !app.card_state(alias)
+                        .is_some_and(|state| state.existence.is_open())
+                );
+                let runtime = chat_tests::chat_runtime(&app, card);
+                assert_eq!(runtime.composer.text(), "Edited canonical refusal");
+                assert_eq!(runtime.unsent_text(), "Canonical parked draft");
+                drop(app.handle_chat_ui(Action::HistoryOlder(target)));
+                let runtime = chat_tests::chat_runtime(&app, card);
+                assert_eq!(runtime.composer.text(), "The alias's refused submission");
+                assert_eq!(runtime.attachments, [recalled_attachment.clone()]);
+                drop(app.handle_chat_ui(Action::HistoryNewer(target)));
+                assert_eq!(
+                    chat_tests::chat_runtime(&app, card).composer.text(),
+                    "Edited canonical refusal"
+                );
+                drop(app.handle_chat_ui(Action::HistoryNewer(target)));
+                let runtime = chat_tests::chat_runtime(&app, card);
+                assert_eq!(runtime.composer.text(), "Canonical parked draft");
+                assert_eq!(runtime.attachments, [attachment.clone()]);
+                continue;
+            }
             runtime.remember_with_attachments(
                 "Previous sent prompt".into(),
                 vec![recalled_attachment.clone()],

@@ -183,10 +183,31 @@ impl<Editor> History<Editor> {
     }
 
     /// The caller has checkpointed edits from both panes before adoption.
-    pub fn refresh_recoverable(&mut self, scope: RecoveredChatPromptScope, prompts: &[Prompt]) {
-        self.recoverable
-            .insert(RecoverySource::Named(scope.clone()), prompts.to_vec());
+    /// A prompt still present keeps its editor. A consumed prompt returns
+    /// the parked draft so it cannot be offered again after adoption.
+    pub fn refresh_recoverable(
+        &mut self,
+        scope: RecoveredChatPromptScope,
+        prompts: &[Prompt],
+    ) -> Option<Draft<Editor>> {
+        let source = RecoverySource::Named(scope.clone());
+        let mut restore = None;
+        if self.recovery_source == source
+            && let Some(browse) = &mut self.browse
+            && let Some(index) = browse.index.checked_sub(self.entries.len())
+        {
+            let current = self.recoverable.get(&source).and_then(|old| old.get(index));
+            if let Some(index) =
+                current.and_then(|current| prompts.iter().position(|prompt| prompt == current))
+            {
+                browse.index = self.entries.len() + index;
+            } else {
+                restore = self.take_draft();
+            }
+        }
+        self.recoverable.insert(source, prompts.to_vec());
         self.checkpointed.insert(scope, prompts.to_vec());
+        restore
     }
 
     /// Report only work this history edited. Another runtime that loaded the
