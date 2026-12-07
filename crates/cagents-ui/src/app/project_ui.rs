@@ -1376,6 +1376,7 @@ impl Cagents {
         self.device_github.forget(id);
         self.review_repositories.remove(&id);
         self.review_watches.remove(&id);
+        self.sync_review_request_tracking();
         self.project_ui.release_project_avatar(id);
         self.repository_generations.remove(&id);
         if let Some(cancellation) = self.repository_pr_cancellations.remove(&id) {

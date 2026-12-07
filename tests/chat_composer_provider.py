@@ -610,6 +610,58 @@ esac
         self.assertEqual([record.get("uuid") for record in records[-2:]], ["steer-a", "fixture-stop-1"])
         self.assertNotIn("later-a", [record.get("uuid") for record in records])
 
+    def test_a_stop_withdraws_the_requests_the_frames_left_waiting_first(self):
+        # As Claude Code 2.1.296 does: withdraw the requests still waiting
+        # before answering the interrupt.
+        def asks(request_id):
+            return {"type": "control_request", "request_id": request_id,
+                    "request": {"subtype": "can_use_tool", "tool_name": "Bash",
+                                "tool_use_id": f"tool-{request_id}", "input": {"command": "true"}}}
+
+        answered_id = "ask one\n"
+        waiting_id = "ask two * [with punctuation]\n"
+        self.frames(asks(answered_id), asks(waiting_id), asks(waiting_id),
+                    asks(None), asks(34), asks(""), asks("withdrawn"),
+                    {"type": "control_cancel_request", "request_id": "withdrawn"},
+                    {"_sleep": 30})
+        answered = {"type": "control_response",
+                    "response": {"subtype": "success", "request_id": answered_id,
+                                 "response": {"behavior": "allow", "updatedInput": {}}}}
+        interrupt = {"type": "control_request", "request_id": "stop",
+                     "request": {"subtype": "interrupt"}}
+        result, output, elapsed = self.run_provider(frames=(prompt(1), answered, interrupt))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertLess(elapsed, 30)
+        cancels = [index for index, frame in enumerate(output)
+                   if frame.get("type") == "control_cancel_request"
+                   and frame["request_id"] != "withdrawn"]
+        # Only the one still waiting, and before the stop's answer and result.
+        self.assertEqual([output[index]["request_id"] for index in cancels], [waiting_id])
+        self.assertEqual(sum(frame.get("type") == "control_cancel_request"
+                             and frame.get("request_id") == "withdrawn" for frame in output), 1)
+        answer = next(index for index, frame in enumerate(output)
+                      if frame.get("type") == "control_response")
+        settled = next(index for index, frame in enumerate(output) if frame.get("type") == "result")
+        self.assertLess(cancels[0], min(answer, settled))
+
+    def test_a_stop_after_a_replay_settles_does_not_withdraw_its_requests(self):
+        ask = {"type": "control_request", "request_id": "same-id-on-every-turn",
+               "request": {"subtype": "can_use_tool", "tool_name": "Bash",
+                           "tool_use_id": "tool-@TURN@", "input": {"command": "true"}}}
+        interrupt = {"type": "control_request", "request_id": "stop",
+                     "request": {"subtype": "interrupt"}}
+        (self.config / "fixture-frames-before-start").touch()
+        for final_frames in ([{"_end": True}],
+                             [{"type": "result", "subtype": "success"}, {"_sleep": 30}]):
+            with self.subTest(final_frames=final_frames):
+                self.frames(ask, *final_frames)
+                result, output, _ = self.run_provider(frames=(prompt(1), interrupt))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                requests = [(frame["type"], frame["request_id"]) for frame in output
+                            if frame.get("type") in ("control_request", "control_cancel_request")]
+                self.assertEqual(requests, [("control_request", ask["request_id"])])
+                self.assertTrue(any(frame.get("type") == "control_response" for frame in output))
+
     def test_a_stop_answer_delay_that_is_not_seconds_is_refused(self):
         (self.config / "fixture-stop-answer-seconds").write_text("soon\n")
         interrupt = {"type": "control_request", "request_id": "stop",

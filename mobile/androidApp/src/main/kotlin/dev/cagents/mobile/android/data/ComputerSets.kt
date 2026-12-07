@@ -4,7 +4,6 @@ import android.content.SharedPreferences
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import java.security.MessageDigest
 
 /** Where a [ComputerSet] keeps its sets, by key. */
 interface SetStore {
@@ -38,10 +37,7 @@ open class ComputerSet(private val store: SetStore, private val prefix: String, 
 
     // The computer's identity joins its parts with NULs, which the
     // preferences' XML can't hold.
-    private fun keyOf(computer: String) = prefix + MessageDigest.getInstance("SHA-256")
-        .digest(computer.toByteArray())
-        .joinToString("") { "%02x".format(it) }
-        .take(32)
+    private fun keyOf(computer: String) = prefix + ConnectionSettings.idOf(computer)
 
     /** Holds [computer]'s set, as what the app shows turns to it after [changes] changes of computer. */
     @Synchronized

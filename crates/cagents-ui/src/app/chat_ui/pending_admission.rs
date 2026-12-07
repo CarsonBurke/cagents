@@ -1042,7 +1042,7 @@ impl Cagents {
                 .insert(card, successor);
             checkpoint.write = ReopeningWrite::Saved;
             self.chat_ui.reopening_checkpoints.insert(card, checkpoint);
-            self.save_workspace_with_view_publication(|_| {});
+            let _ = self.save_workspace_with_view_publication(|_| {});
             return if self.workspace_write_held() || self.shared_views.registry_unavailable {
                 Task::none()
             } else {

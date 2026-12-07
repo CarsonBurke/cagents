@@ -484,9 +484,13 @@ fn relinking_a_merged_skip_finds_its_successor_through_an_index() {
 #[test]
 fn a_run_that_left_history_explains_itself_instead_of_a_query_error() {
     let (registry, _directory, _definition) = fixture();
-    let expected = "This run's details are no longer available. Older run history is removed over time.";
+    let expected =
+        "This run's details are no longer available. Older run history is removed over time.";
     assert_eq!(
-        registry.automation_run_detail(Uuid::new_v4()).err().unwrap(),
+        registry
+            .automation_run_detail(Uuid::new_v4())
+            .err()
+            .unwrap(),
         expected
     );
     assert_eq!(
@@ -507,7 +511,12 @@ fn a_precheck_launch_that_left_nothing_needs_no_retirement() {
         .unwrap();
     let (_, claim) = history_claim_manual(&mut registry, automation.id, 1, 2);
     registry
-        .fail_automation_start(claim.firing.id, "Cannot start the precheck".into(), 3, false)
+        .fail_automation_start(
+            claim.firing.id,
+            "Cannot start the precheck".into(),
+            3,
+            false,
+        )
         .unwrap();
     assert_eq!(
         registry

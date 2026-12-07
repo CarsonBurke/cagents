@@ -3217,6 +3217,54 @@ mod tests {
         assert_eq!(active_worktree(&app).as_deref(), Some(Path::new(FIX)));
     }
 
+    /// A device project is keyed by its Git directory, which names no row,
+    /// so a pull request pane listing it binds the project's main checkout
+    /// on the device rather than no worktree, whose placeholder would offer
+    /// to open a folder on this computer.
+    #[test]
+    fn a_device_pull_request_panes_inspector_shows_the_main_checkout() {
+        let (mut app, card) = worktree_app();
+        let key = PathBuf::from("/srv/git/demo.git");
+        let checkout = PathBuf::from("/srv/checkouts/demo");
+        let project_id = crate::model::ProjectId::new();
+        let mut project = crate::sidebar::SidebarProject::new(
+            project_id,
+            crate::repository::RepositoryId(project_id.as_uuid()),
+            "demo".into(),
+            key.clone(),
+            vec![crate::sidebar::SidebarWorktree::from_repository(
+                &crate::repository::WorktreeRecord {
+                    id: crate::repository::stable_worktree_id(&checkout),
+                    path: checkout.clone(),
+                    branch: Some("refs/heads/main".into()),
+                    head_oid: None,
+                    detached: false,
+                    bare: false,
+                    lock: crate::repository::WorktreeLock {
+                        locked: false,
+                        reason: None,
+                    },
+                    prunable_reason: None,
+                    created_at_unix_ms: None,
+                },
+                None,
+            )],
+            Vec::new(),
+        );
+        project.device_primary = Some(checkout.clone());
+        app.sidebar_model.projects.push(project);
+        app.card_state_mut(card).unwrap().kind =
+            CardKind::PullRequests(crate::model::PullRequestView {
+                repository: key,
+                selected_number: None,
+                file_panel_width: None,
+                file_panel_collapsed: None,
+            });
+        app.sync_pane_inspectors();
+        app.open_pane_inspector_now(card);
+        assert_eq!(active_worktree(&app), Some(checkout));
+    }
+
     #[test]
     fn closing_a_pane_forgets_its_inspector() {
         let panes = cards(2);

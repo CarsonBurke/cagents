@@ -98,7 +98,10 @@ mod tests {
                 }),
                 r#"{"type":"paired","host":"workstation"}"#,
             ),
-            (PairServerLine::PairDeclined {}, r#"{"type":"pair_declined"}"#),
+            (
+                PairServerLine::PairDeclined {},
+                r#"{"type":"pair_declined"}"#,
+            ),
             (
                 PairServerLine::PairError(PairError {
                     message: "expired".into(),

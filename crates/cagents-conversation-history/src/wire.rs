@@ -69,7 +69,19 @@ pub enum Request {
     /// The permission mode a draft of `launch` starts in, as the device's
     /// provider configuration chooses it
     /// ([`crate::chat::draft_permission::draft`]).
-    DraftPermission { launch: chat::Launch },
+    DraftPermission {
+        launch: chat::Launch,
+        /// Older daemons report the mode of `launch` without this preference.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remembered: Option<String>,
+    },
+}
+
+/// A remembered mode can enter the launch only if the device checked it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraftPermissionResolution {
+    pub mode: Option<String>,
+    pub apply_remembered: bool,
 }
 
 /// Conversations one [`Request::Advanced`] asks about at most.
@@ -97,6 +109,7 @@ pub enum Reply {
     /// One answer per check, in request order.
     Advanced(Vec<bool>),
     DraftPermission(Option<String>),
+    DraftPermissionResolved(DraftPermissionResolution),
 }
 
 fn yes() -> bool {
@@ -106,3 +119,51 @@ fn yes() -> bool {
 /// What the daemon says of a listing it no longer has: one it dropped as
 /// idle, or one a daemon before a restart opened.
 pub const EXPIRED: &str = "The list of conversations went out of date before it was read. Open Resume again to list them.";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draft_permission_requests_keep_the_legacy_preview_wire_shape() {
+        #[derive(Debug, Serialize, Deserialize)]
+        enum LegacyRequest {
+            DraftPermission { launch: chat::Launch },
+        }
+
+        let launch = chat::Launch {
+            provider: crate::agent::Provider::Claude,
+            recipe: crate::model::LaunchRecipe {
+                program: "claude".into(),
+                arguments: Vec::new(),
+                working_directory: "/fixture".into(),
+                environment: Default::default(),
+                unset_environment: Default::default(),
+            },
+            session_id: None,
+            draft_model: None,
+        };
+        let legacy = LegacyRequest::DraftPermission {
+            launch: launch.clone(),
+        };
+        let old_json = serde_json::to_string(&legacy).unwrap();
+        let current = Request::DraftPermission {
+            launch: launch.clone(),
+            remembered: None,
+        };
+        assert_eq!(serde_json::to_string(&current).unwrap(), old_json);
+        assert!(matches!(
+            serde_json::from_str::<Request>(&old_json).unwrap(),
+            Request::DraftPermission { launch: received, remembered: None } if received == launch
+        ));
+        let current = Request::DraftPermission {
+            launch: launch.clone(),
+            remembered: Some("acceptEdits".into()),
+        };
+        let current_json = serde_json::to_string(&current).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<LegacyRequest>(&current_json).unwrap(),
+            LegacyRequest::DraftPermission { launch: received } if received == launch
+        ));
+    }
+}

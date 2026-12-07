@@ -407,6 +407,7 @@ impl Cagents {
                     self.github_availability.remove(&project_id);
                     self.review_repositories.remove(&project_id);
                     self.review_watches.remove(&project_id);
+                    self.sync_review_request_tracking();
                     self.sync_worktree_operation_rows();
                     self.sidebar_model.data_state = SidebarDataState::Ready;
                     if open_cards && !self.refuse_in_deleting_worktree(&worktree) {

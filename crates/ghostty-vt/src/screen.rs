@@ -159,7 +159,11 @@ impl Cell {
         let mut value = false;
         // SAFETY: as in `wide`; HAS_HYPERLINK writes a bool.
         from_result(unsafe {
-            ffi::ghostty_cell_get(self.0, ffi::CellData::HAS_HYPERLINK, (&raw mut value).cast())
+            ffi::ghostty_cell_get(
+                self.0,
+                ffi::CellData::HAS_HYPERLINK,
+                (&raw mut value).cast(),
+            )
         })?;
         Ok(value)
     }
