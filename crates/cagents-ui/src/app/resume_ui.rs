@@ -4692,15 +4692,15 @@ mod tests {
         );
     }
 
+    fn saved_chat(app: &Cagents, card: CardId) -> Option<chat::Session> {
+        match &app.card_state(card)?.kind {
+            CardKind::Chat(session) => Some(session.clone()),
+            _ => None,
+        }
+    }
+
     #[test]
     fn reselecting_history_after_stop_refusal_preserves_the_actor_and_exact_account() {
-        fn saved_chat(app: &Cagents, card: CardId) -> Option<chat::Session> {
-            match &app.card_state(card)?.kind {
-                CardKind::Chat(session) => Some(session.clone()),
-                _ => None,
-            }
-        }
-
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap();
         let checkout = root.join("returned-checkout");
