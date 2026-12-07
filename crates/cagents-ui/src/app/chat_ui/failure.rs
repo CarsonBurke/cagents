@@ -245,7 +245,7 @@ pub(super) struct Incident {
     /// `None` draws it after the whole exchange.
     pub at: Option<usize>,
     pub child_scope: Option<String>,
-    live_child_limit: bool,
+    live_limit_children: std::collections::BTreeSet<String>,
     pub active_recovery: bool,
 }
 
@@ -632,7 +632,7 @@ impl State {
                 anchor: None,
                 at: None,
                 child_scope: None,
-                live_child_limit: false,
+                live_limit_children: Default::default(),
                 active_recovery: false,
             });
         }
@@ -812,7 +812,7 @@ impl State {
                 &causes,
             );
         }
-        let mut live_child_limits = HashSet::new();
+        let mut live_child_limits = HashMap::<_, std::collections::BTreeSet<_>>::new();
         for child in &runtime.snapshot.subagents {
             let child_context = contexts
                 .get(child.id.as_str())
@@ -912,7 +912,10 @@ impl State {
                 ) && child.is_live()
                     && reports_limit
                 {
-                    live_child_limits.insert(detail.key);
+                    live_child_limits
+                        .entry(detail.key)
+                        .or_default()
+                        .insert(child.id.clone());
                 }
             }
         }
@@ -1037,7 +1040,8 @@ impl State {
         }
         let recovering = runtime.auth_error().is_some();
         for incident in &mut state.incidents {
-            incident.live_child_limit = live_child_limits.contains(&incident.key);
+            incident.live_limit_children =
+                live_child_limits.remove(&incident.key).unwrap_or_default();
             incident.active_recovery = recovering
                 && incident.kind == Some(FailureKind::Authentication)
                 && incident.sources.iter().any(|source| match source {
@@ -1226,7 +1230,7 @@ impl State {
                 &incident.at,
                 &incident.active_recovery,
                 &incident.child_scope,
-                &incident.live_child_limit,
+                &incident.live_limit_children,
             )
                 .hash(&mut hash);
             for source in &incident.sources {
@@ -1818,16 +1822,13 @@ impl Runtime {
     }
 
     fn timeline_notice_mark(&self, incident: &Incident, cleared: bool) -> HeadingMark {
-        let reported_by_child = incident.live_child_limit
-            && self
-                .selected_subagent
-                .as_deref()
-                .is_some_and(|child| self.incident_has_child_detail(incident, child));
-        heading_mark(
-            incident.kind,
-            !cleared && (incident.current() || reported_by_child),
-            false,
-        )
+        let current = match (incident.kind, self.selected_subagent.as_deref()) {
+            (Some(FailureKind::AccountLimit), Some(child)) => {
+                incident.live_limit_children.contains(child)
+            }
+            _ => incident.current(),
+        };
+        heading_mark(incident.kind, !cleared && current, false)
     }
 
     /// A notice as a line of the timeline, read in order with the work
@@ -2246,6 +2247,62 @@ mod tests {
         );
     }
 
+    #[test]
+    fn siblings_with_the_same_limit_keep_independent_activity_marks() {
+        use crate::sidebar::AttentionState;
+        let provider = Provider::Claude;
+        let limit = "You've hit your weekly limit · resets Nov 8, 8am (America/Vancouver)";
+        let (mut runtime, handle) = live_runtime(
+            provider,
+            vec![text("prompt:0", chat::Role::User, "Review the checkout")],
+        );
+        publish_runtime(&mut runtime, &handle, |snapshot| {
+            for (id, status) in [
+                ("waiting-child", chat::ToolStatus::Running),
+                ("ended-child", chat::ToolStatus::Failed),
+            ] {
+                let mut call = text(id, chat::Role::Assistant, "");
+                call.content = ItemContent::Tool {
+                    name: "Agent".into(),
+                    input: "Review the checkout".into(),
+                    output: String::new(),
+                    status,
+                };
+                snapshot.items.push(Arc::new(call));
+                snapshot.subagents.push(chat::Subagent {
+                    id: id.into(),
+                    kind: "Review".into(),
+                    description: "Review the checkout".into(),
+                    model: None,
+                    status,
+                    waiting: status == chat::ToolStatus::Running,
+                    detail: limit.into(),
+                    background: true,
+                    items: Vec::new(),
+                });
+            }
+        });
+        let incident = &runtime.failure_ui.incidents[0];
+        assert_eq!(runtime.failure_ui.incidents.len(), 1);
+        assert!(runtime.incident_has_child_detail(incident, "waiting-child"));
+        assert!(runtime.incident_has_child_detail(incident, "ended-child"));
+        assert_eq!(
+            runtime.timeline_notice_mark(incident, false),
+            HeadingMark::Muted(Icon::UsageLimit)
+        );
+
+        runtime.selected_subagent = Some("waiting-child".into());
+        assert_eq!(
+            runtime.timeline_notice_mark(incident, false),
+            HeadingMark::State(AttentionState::Limited)
+        );
+        runtime.selected_subagent = Some("ended-child".into());
+        assert_eq!(
+            runtime.timeline_notice_mark(incident, false),
+            HeadingMark::Muted(Icon::UsageLimit)
+        );
+    }
+
     /// A provider's reason stays one readable line beside the summary.
     #[test]
     fn a_provider_s_reason_is_one_bounded_line() {
@@ -2534,7 +2591,7 @@ mod tests {
             anchor: None,
             at: None,
             child_scope: None,
-            live_child_limit: false,
+            live_limit_children: Default::default(),
             active_recovery: false,
         };
         let renderer = crate::app::tests::headless_renderer();
