@@ -33,6 +33,9 @@ pub(super) struct Pages {
     /// of the page that last delivered each. They stay visible until demanded,
     /// then only their own page is reread.
     pub(super) revalidate: BTreeMap<RepoPath, String>,
+    /// An explicit refresh with Hide viewed enabled also demands the marks
+    /// that cannot revalidate through the viewport because they hide their rows.
+    pub(super) revalidate_hidden: bool,
     /// The request cursor of the page that last delivered each later mark.
     /// Cursors stay valid while the head, base and viewer do.
     pub(super) origin: HashMap<RepoPath, String>,
@@ -54,6 +57,7 @@ impl Default for Pages {
             hydrate_all: false,
             seen: BTreeSet::new(),
             revalidate: BTreeMap::new(),
+            revalidate_hidden: false,
             origin: HashMap::new(),
             revalidating: None,
         }
@@ -212,6 +216,17 @@ impl State {
         if let Some(origin) = demanded
             .iter()
             .find_map(|&index| self.pages.revalidate.get(&self.files[index].entry.path))
+        {
+            return Some((origin.clone(), true));
+        }
+        if self.hide_viewed
+            && self.pages.revalidate_hidden
+            && !self.pages.revalidate.is_empty()
+            && let Some(origin) = self
+                .files
+                .iter()
+                .filter(|file| file.viewed)
+                .find_map(|file| self.pages.revalidate.get(&file.entry.path))
         {
             return Some((origin.clone(), true));
         }
@@ -641,6 +656,83 @@ mod tests {
         snapshot.next_file_cursor = Some("page-2".into());
         drop(state.update(Action::Refresh));
         finish_load(state, snapshot);
+    }
+
+    #[test]
+    fn manual_refresh_revalidates_the_later_marks_that_hide_their_own_rows() {
+        let mut state = thousand_files();
+        let marks = |start: usize, unviewed: Option<usize>| {
+            (start..start + 100)
+                .map(|index| remote_file(&format!("file-{index:04}.rs"), Some(index) != unviewed))
+                .collect()
+        };
+        drop(state.update(Action::FilePage(PageAction::More)));
+        answer_at(
+            &mut state,
+            "page-2",
+            marks(100, None),
+            "me",
+            Some("page-3".into()),
+        );
+        drop(state.update(Action::FilePage(PageAction::More)));
+        answer_at(&mut state, "page-3", marks(200, None), "me", None);
+        drop(state.update(Action::ToggleHideViewed));
+        state.pages.offset = 0.0;
+        state.pages.height = 2.0 * design::DENSE_ROW_HEIGHT;
+        let visible = |state: &State, index| {
+            state
+                .displayed_file_rows(&directory_tallies(&state.rows, &state.files))
+                .iter()
+                .any(|&row| state.rows[row].file == Some(index))
+        };
+        assert!(!visible(&state, 105));
+        assert!(!visible(&state, 205));
+
+        let snapshot = loaded(
+            state.files.iter().map(|file| file.entry.clone()).collect(),
+            (0..100)
+                .map(|i| remote_file(&format!("file-{i:04}.rs"), true))
+                .collect(),
+        );
+        let snapshot = Loaded {
+            next_file_cursor: Some("page-2".into()),
+            ..snapshot
+        };
+        let next_poll = state.last_refresh.unwrap() + Duration::from_secs(30);
+        drop(state.update(Action::RefreshIfDue(next_poll)));
+        finish_load(&mut state, snapshot.clone());
+        assert!(!state.pages.loading);
+        assert!(!visible(&state, 105));
+        assert!(!visible(&state, 205));
+
+        drop(state.update(Action::Refresh));
+        finish_load(&mut state, snapshot);
+        assert_eq!(state.pages.revalidating.as_deref(), Some("page-2"));
+        assert!(
+            !visible(&state, 105),
+            "the row waits for the confirmed mark"
+        );
+        assert!(state.pages.cursor.is_none());
+        answer_at(
+            &mut state,
+            "page-2",
+            marks(100, Some(105)),
+            "me",
+            Some("page-3".into()),
+        );
+        assert!(visible(&state, 105));
+        assert!(!visible(&state, 106));
+        assert_eq!(state.pages.revalidating.as_deref(), Some("page-3"));
+        answer_at(&mut state, "page-3", marks(200, Some(205)), "me", None);
+        assert!(visible(&state, 205));
+        assert!(!state.pages.loading);
+        assert!(state.pages.cursor.is_none());
+        state.selected = None;
+        drop(state.update(Action::NextUnviewed));
+        assert_eq!(
+            state.selected,
+            Some(RepoPath::parse("file-0105.rs").unwrap())
+        );
     }
 
     #[test]
