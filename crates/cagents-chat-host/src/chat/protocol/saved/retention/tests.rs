@@ -788,6 +788,80 @@ fn eviction_keeps_registration_excluded_until_the_facts_are_gone() {
     assert!(!blocked.exists());
 }
 
+fn claude_facts(path: &Path, kind: &str, count: usize, now: SystemTime) -> Vec<PathBuf> {
+    let facts: Vec<_> = (0..count)
+        .map(|index| legacy(path, kind, CLAUDE, &index.to_string(), now))
+        .collect();
+    let scope = facts[0].parent().unwrap();
+    let source = Source::claude(path.join("provider-home"), path.to_owned());
+    private(
+        &scope.join(SOURCE),
+        &serde_json::to_vec(&source).unwrap(),
+        now,
+    );
+    stamp_access(&facts[0], now);
+    facts
+}
+
+#[test]
+fn reopening_between_batches_protects_remaining_facts_in_both_scopes() {
+    let data = tempfile::tempdir().unwrap();
+    let now = SystemTime::now();
+    let blocked = claude_facts(data.path(), BLOCKED_CALLS, EVICTION_BATCH * 3 / 2, now);
+    let stopped = claude_facts(data.path(), STOP_MARKERS, EVICTION_BATCH / 2, now);
+    let calls = Cell::new(0);
+    super::prune(data.path(), wall(now), Usage::default(), None, || {
+        let call = calls.get();
+        calls.set(call + 1);
+        let mut roster = HostedTranscriptSessions::default();
+        if call >= 2 {
+            roster.include(crate::agent::Provider::Claude, Some(CLAUDE));
+        }
+        Some((roster, ()))
+    })
+    .unwrap();
+
+    assert_eq!(calls.get(), 3);
+    for facts in [&blocked, &stopped] {
+        assert_eq!(
+            facts.iter().filter(|fact| fact.exists()).count(),
+            EVICTION_BATCH / 2
+        );
+        let scope = facts[0].parent().unwrap();
+        assert!(scope.join(SOURCE).is_file());
+        assert!(scope.join(ACCESSED).is_file());
+    }
+}
+
+#[test]
+fn a_failed_second_scope_keeps_source_and_access_markers_for_both() {
+    let data = tempfile::tempdir().unwrap();
+    let now = SystemTime::now();
+    let blocked = claude_facts(data.path(), BLOCKED_CALLS, 1, now);
+    let stopped = claude_facts(data.path(), STOP_MARKERS, 1, now);
+    let moved = data.path().join("pending-stop-fact");
+    let inventoried = Cell::new(false);
+    super::prune(data.path(), wall(now), Usage::default(), None, || {
+        if inventoried.replace(true) {
+            fs::rename(&stopped[0], &moved).unwrap();
+            fs::create_dir(&stopped[0]).unwrap();
+        }
+        Some((HostedTranscriptSessions::default(), ()))
+    })
+    .unwrap();
+
+    assert!(!blocked[0].exists());
+    fs::remove_dir(&stopped[0]).unwrap();
+    fs::rename(moved, &stopped[0]).unwrap();
+    for facts in [&blocked, &stopped] {
+        let scope = facts[0].parent().unwrap();
+        assert!(scope.join(SOURCE).is_file());
+        assert!(scope.join(ACCESSED).is_file());
+    }
+    prune(data.path(), now, Usage::default()).unwrap();
+    assert!(!stopped[0].exists());
+}
+
 #[test]
 fn a_busy_roster_defers_collection_at_either_check() {
     let data = tempfile::tempdir().unwrap();
@@ -837,6 +911,32 @@ fn quota_retries_a_deferred_candidate_before_deleting_newer_facts() {
     assert!(old.exists() && new.exists());
     prune(data.path(), now, budget).unwrap();
     assert!(!old.exists() && new.exists());
+}
+
+#[test]
+fn quota_retries_a_busy_session_lock_before_deleting_newer_facts() {
+    let data = tempfile::tempdir().unwrap();
+    let now = SystemTime::now();
+    let earlier = now - ORPHAN_GRACE / 2;
+    let old = legacy(data.path(), QUESTIONS, QUESTION, "old", earlier);
+    stamp_access(&old, earlier);
+    let fresh = legacy(data.path(), QUESTIONS, SECOND_QUESTION, "new", now);
+    stamp_access(&fresh, now);
+    let root = data_root(data.path(), false).unwrap();
+    let locks = locks(&root).unwrap();
+    let busy = try_lock(&locks, &lock_name(QUESTION)).unwrap().unwrap();
+    let budget = Usage {
+        bytes: u64::MAX,
+        entries: 3,
+    };
+    assert_eq!(
+        prune_at(data.path(), wall(now), budget).unwrap(),
+        TranscriptPrune::Deferred
+    );
+    assert!(old.exists() && fresh.exists());
+    drop(busy);
+    prune(data.path(), now, budget).unwrap();
+    assert!(!old.exists() && fresh.exists());
 }
 
 #[test]
@@ -896,22 +996,20 @@ fn collection_skips_locked_conversations_and_revalidates_its_snapshot() {
     )
     .unwrap();
     let stop = legacy(data.path(), STOP_MARKERS, CLAUDE, "stop", now);
-    assert!(matches!(
-        candidate
-            .evict(&root, &locks, now, || Some((false, ())))
-            .unwrap(),
-        Eviction::Skipped
-    ));
+    let after_other_kind = candidate
+        .evict(&root, &locks, now, || Some((false, ())))
+        .unwrap();
+    assert!(!after_other_kind.deferred);
+    assert_eq!(after_other_kind.removed.entries, 0);
     assert!(blocked.exists() && stop.exists());
 
     fs::remove_dir_all(stop.parent().unwrap()).unwrap();
     let new = legacy(data.path(), BLOCKED_CALLS, CLAUDE, "new block", now);
-    assert!(matches!(
-        candidate
-            .evict(&root, &locks, now, || Some((false, ())))
-            .unwrap(),
-        Eviction::Skipped
-    ));
+    let after_new_fact = candidate
+        .evict(&root, &locks, now, || Some((false, ())))
+        .unwrap();
+    assert!(!after_new_fact.deferred);
+    assert_eq!(after_new_fact.removed.entries, 0);
     assert!(blocked.exists() && new.exists());
 }
 
@@ -1142,14 +1240,15 @@ fn a_concurrent_save_defers_eviction_and_invalidates_the_old_inventory() {
         let during_write = candidate.evict(&root, &locks, now, || Some((false, ())));
         proceed.send(()).unwrap();
         writer.join().unwrap().unwrap();
-        assert!(matches!(during_write.unwrap(), Eviction::Skipped));
+        let during_write = during_write.unwrap();
+        assert!(during_write.deferred);
+        assert_eq!(during_write.removed.entries, 0);
     });
-    assert!(matches!(
-        candidate
-            .evict(&root, &locks, now, || Some((false, ())))
-            .unwrap(),
-        Eviction::Skipped
-    ));
+    let stale = candidate
+        .evict(&root, &locks, now, || Some((false, ())))
+        .unwrap();
+    assert!(!stale.deferred);
+    assert_eq!(stale.removed.entries, 0);
     assert!(old.exists());
     assert_eq!(
         saved::find::<Question>(data.path(), QUESTION, "new").unwrap(),

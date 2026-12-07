@@ -26,6 +26,7 @@ const MAX_AGE: Duration = Duration::from_secs(90 * 24 * 60 * 60);
 const ORPHAN_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
 const CLOCK_JUMP: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const LAST_PASS: &str = "last-transcript-pass";
+const EVICTION_BATCH: usize = 32;
 const BUDGET: Usage = Usage {
     bytes: 128 * 1024 * 1024,
     entries: 16_384,
@@ -314,10 +315,18 @@ struct Conversation {
     has_facts: bool,
 }
 
-enum Eviction {
-    Skipped,
-    Deferred,
-    Removed(Usage),
+#[derive(Default)]
+struct Eviction {
+    removed: Usage,
+    deferred: bool,
+}
+
+struct EvictionScope<'a> {
+    kind: Root,
+    scope: Root,
+    inventory: &'a Metadata,
+    facts: Vec<(OsString, Usage)>,
+    markers: Vec<(OsString, Usage)>,
 }
 
 #[derive(Default)]
@@ -427,11 +436,14 @@ impl Conversation {
         root: &Root,
         locks: &Root,
         now: SystemTime,
-        hosted: impl FnOnce() -> Option<(bool, G)>,
+        hosted: impl Fn() -> Option<(bool, G)>,
     ) -> io::Result<Eviction> {
         let name = lock_name(&self.name);
         let Some(_guard) = try_lock(locks, &name)? else {
-            return Ok(Eviction::Skipped);
+            return Ok(Eviction {
+                deferred: true,
+                ..Eviction::default()
+            });
         };
         // A writer can publish the other Claude kind after inventory. The
         // session lock covers even a kind whose directory did not exist yet.
@@ -441,26 +453,26 @@ impl Conversation {
                     && open_scope(root, kind, &self.name).is_ok()
             })
         {
-            return Ok(Eviction::Skipped);
+            return Ok(Eviction::default());
         }
         let mut scopes = Vec::new();
         for candidate in &self.scopes {
             let (kind, scope) = match open_scope(root, candidate.kind, &self.name) {
                 Ok(opened) => opened,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    return Ok(Eviction::Skipped);
+                    return Ok(Eviction::default());
                 }
                 Err(error) => return Err(error),
             };
             if !unchanged(&candidate.metadata, &scope.metadata()?) {
-                return Ok(Eviction::Skipped);
+                return Ok(Eviction::default());
             }
             scopes.push((kind, scope, &candidate.metadata));
         }
         let mut ready = Vec::new();
-        for (kind, scope, metadata) in scopes {
-            let mut names = Vec::new();
-            let mut source = None;
+        for (kind, scope, inventory) in scopes {
+            let mut facts = Vec::new();
+            let mut markers = Vec::new();
             let legacy_writer = fs_safety::any_entry_within(&scope, |name| {
                 if managed_file(name)
                     && let Some(file) = private_metadata(&scope, name)
@@ -470,50 +482,74 @@ impl Conversation {
                     if legacy_temp_name(name) && !old_temp(&file, now) {
                         return true;
                     }
-                    if name == SOURCE {
-                        source = Some((name.to_owned(), Usage::entry(&file)));
+                    if name == SOURCE || name == ACCESSED {
+                        markers.push((name.to_owned(), Usage::entry(&file)));
                     } else {
-                        names.push((name.to_owned(), Usage::entry(&file)));
+                        facts.push((name.to_owned(), Usage::entry(&file)));
                     }
                 }
                 false
             })
             .map_err(io_error)?;
             if legacy_writer {
-                return Ok(Eviction::Skipped);
+                return Ok(Eviction::default());
             }
-            // Keep the orphan evidence if removing a fact fails partway.
-            names.extend(source);
-            ready.push((kind, scope, metadata, names));
+            ready.push(EvictionScope {
+                kind,
+                scope,
+                inventory,
+                facts,
+                markers,
+            });
         }
-        let Some((is_hosted, roster_guard)) = hosted() else {
-            return Ok(Eviction::Deferred);
-        };
-        if is_hosted {
-            return Ok(Eviction::Skipped);
-        }
-        let mut removed = Usage::default();
-        let result = (|| {
-            // Keep registration excluded until its first load cannot race a
-            // deletion. Inventory, provider probes and directory cleanup all
-            // run outside the host lock.
-            for (_, scope, _, names) in &ready {
-                for (name, usage) in names {
-                    fs_safety::unlink_within(scope, name).map_err(io_error)?;
-                    removed.add(*usage);
+
+        // Keep source and access markers in every scope until all facts in
+        // the conversation have gone. A failed batch can then leave facts in
+        // either Claude scope without losing their age or source evidence.
+        let facts = ready
+            .iter()
+            .flat_map(|scope| scope.facts.iter().map(|entry| (&scope.scope, entry)));
+        let markers = ready
+            .iter()
+            .flat_map(|scope| scope.markers.iter().map(|entry| (&scope.scope, entry)));
+        let mut files = facts.chain(markers).peekable();
+        let mut eviction = Eviction::default();
+        while files.peek().is_some() {
+            // The session lock spans the whole eviction. The host lock only
+            // fences registration during one batch, so a reopen that registers
+            // between batches keeps every remaining fact.
+            let Some((is_hosted, roster_guard)) = hosted() else {
+                eviction.deferred = true;
+                return Ok(eviction);
+            };
+            if is_hosted {
+                return Ok(eviction);
+            }
+            let result =
+                files
+                    .by_ref()
+                    .take(EVICTION_BATCH)
+                    .try_for_each(|(scope, (name, usage))| {
+                        fs_safety::unlink_within(scope, name).map_err(io_error)?;
+                        eviction.removed.add(*usage);
+                        Ok::<_, io::Error>(())
+                    });
+            drop(roster_guard);
+            if let Err(error) = result {
+                if eviction.removed.entries == 0 {
+                    return Err(error);
                 }
+                tracing::warn!(entries = eviction.removed.entries, bytes = eviction.removed.bytes, %error, "Saved transcript eviction was partial");
+                return Ok(eviction);
             }
-            Ok::<_, io::Error>(())
-        })();
-        drop(roster_guard);
-        if let Err(error) = result {
-            if removed.entries == 0 {
-                return Err(error);
-            }
-            tracing::warn!(entries = removed.entries, bytes = removed.bytes, %error, "Saved transcript eviction was partial");
-            return Ok(Eviction::Removed(removed));
         }
-        for (kind, scope, inventory, _) in ready {
+        for EvictionScope {
+            kind,
+            scope,
+            inventory,
+            ..
+        } in ready
+        {
             let cleanup = (|| {
                 // Remove the empty directory only if it is still the one
                 // named by its parent. Unknown children remain in place.
@@ -525,7 +561,7 @@ impl Conversation {
                 {
                     fs_safety::remove_directory_within(&kind, name.as_os_str())
                         .map_err(io_error)?;
-                    removed.add_entry(inventory);
+                    eviction.removed.add_entry(inventory);
                 }
                 Ok::<_, io::Error>(())
             })();
@@ -533,11 +569,7 @@ impl Conversation {
                 tracing::debug!(%error, "Could not remove an empty saved transcript scope");
             }
         }
-        Ok(if removed.entries == 0 {
-            Eviction::Skipped
-        } else {
-            Eviction::Removed(removed)
-        })
+        Ok(eviction)
     }
 }
 
@@ -848,7 +880,7 @@ fn prune<G>(
         Ok(result) => result,
         Err(error) => {
             tracing::debug!(%error, "Could not evict a saved transcript scope");
-            Eviction::Skipped
+            Eviction::default()
         }
     };
     let mut age = Evictions::default();
@@ -858,14 +890,14 @@ fn prune<G>(
     for conversation in conversations.into_values().filter(eligible) {
         let evidence = conversation.evidence(&system, default_present.contains(&conversation.name));
         if allow_age && conversation.expired(evidence, now, age_floor) {
-            match evict(&conversation) {
-                Eviction::Skipped => {}
-                Eviction::Deferred => status = TranscriptPrune::Deferred,
-                Eviction::Removed(removed) => {
-                    age.add(removed);
-                    usage.subtract(removed);
-                    continue;
-                }
+            let eviction = evict(&conversation);
+            if eviction.deferred {
+                status = TranscriptPrune::Deferred;
+            }
+            if eviction.removed.entries > 0 {
+                age.add(eviction.removed);
+                usage.subtract(eviction.removed);
+                continue;
             }
         }
         retained.push((evidence, conversation));
@@ -885,16 +917,14 @@ fn prune<G>(
             if !usage.exceeds(budget) {
                 break;
             }
-            match evict(&conversation) {
-                Eviction::Skipped => {}
-                Eviction::Deferred => {
-                    status = TranscriptPrune::Deferred;
-                    break;
-                }
-                Eviction::Removed(removed) => {
-                    quota.add(removed);
-                    usage.subtract(removed);
-                }
+            let eviction = evict(&conversation);
+            if eviction.removed.entries > 0 {
+                quota.add(eviction.removed);
+                usage.subtract(eviction.removed);
+            }
+            if eviction.deferred {
+                status = TranscriptPrune::Deferred;
+                break;
             }
         }
     }

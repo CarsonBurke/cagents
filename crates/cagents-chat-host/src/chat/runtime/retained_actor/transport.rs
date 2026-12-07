@@ -1163,6 +1163,10 @@ impl RemoteActor {
             .clone()
     }
 
+    pub(in crate::chat::runtime) fn try_session_id(&self) -> Option<Option<String>> {
+        super::super::session_id_if_available(&self.0.state, |state| &state.session_id)
+    }
+
     pub fn attention_turn(&self, sequence: Option<u64>) -> Result<Option<(u64, u64)>, String> {
         let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
         if sequence.is_some_and(|sequence| sequence > state.outbox_latest) {
