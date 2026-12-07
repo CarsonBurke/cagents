@@ -574,11 +574,10 @@ fn a_device_folder_tab_lists_the_devices_folder() {
     assert_eq!(device.state().asked, ["List"]);
 }
 
-/// In a pane, a save the device may still make keeps the buffer unsaved,
-/// is remembered once however often it is retried, and is taken as what
-/// the file holds when it lands after all.
+/// A retried save with no receipt keeps the draft. If a held request
+/// later writes, the next save presents that exact version for review.
 #[tokio::test]
-async fn a_pane_accepts_its_own_save_that_lands_late() {
+async fn a_pane_preserves_edits_after_an_unconfirmed_save_lands() {
     let device = FixtureDevice::with(&[("notes.md", "first\n")]);
     let (mut runtime, card) = device_pane(&device);
     open(&mut runtime, card, "notes.md").await;
@@ -601,11 +600,37 @@ async fn a_pane_accepts_its_own_save_that_lands_late() {
         "{:?}",
         runtime.save_error()
     );
-    assert_eq!(runtime.device_unconfirmed, [blake3::hash(b"!first\n")]);
+    {
+        let mut state = device.state();
+        let delayed = state.delayed_save.take().expect("a held save");
+        assert!(matches!(
+            FixtureDevice::write(&mut state, &delayed),
+            FileWriteOutcome::SavedObserved { .. }
+        ));
+    }
+    drop(runtime.update(RepositoryAction::EditorAction {
+        card,
+        action: text_editor::Action::Edit(text_editor::Edit::Insert('!')),
+    }));
+    let task = runtime.request_save(card, false);
+    settle(&mut runtime, task).await;
+    assert_eq!(device.file("notes.md"), "!first\n");
+    assert_eq!(text(&runtime), "!!first\n");
+    assert!(runtime.is_dirty());
+    assert_eq!(runtime.save_error(), Some(DEVICE_SAVE_CONFLICT));
+    let DocumentState::Editable(document) = &runtime.document else {
+        panic!("the buffer stays open");
+    };
+    assert_eq!(
+        document
+            .disk_version
+            .as_ref()
+            .map(|version| version.text.as_str()),
+        Some("!first\n")
+    );
 
-    // The queued save lands; the next one is no conflict with it.
-    device.put("notes.md", "!first\n");
-    type_and_save(&mut runtime, card, false).await;
+    let task = runtime.request_save(card, true);
+    settle(&mut runtime, task).await;
     assert_eq!(device.file("notes.md"), "!!first\n");
     assert!(!runtime.is_dirty());
     assert_eq!(runtime.save_error(), None);
