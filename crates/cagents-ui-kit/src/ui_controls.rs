@@ -37,6 +37,8 @@ mod shrinkable;
 mod tabs;
 mod trailing;
 pub use trailing::trailing;
+mod usage_chart;
+pub use usage_chart::{UsageChartData, usage_chart};
 mod yielding;
 pub use yielding::yielding;
 mod moment;
