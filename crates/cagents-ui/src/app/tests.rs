@@ -31,6 +31,7 @@ fn workspace_failure_notices_explain_when_to_retry_transport_errors() {
                 registry: app.workspace_model.identity,
                 through: 0,
             }),
+            None,
         ));
         let reopen = requests.try_recv_request().unwrap().reopen.unwrap();
         for (update, heading) in [
