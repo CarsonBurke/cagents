@@ -409,6 +409,7 @@ impl Cagents {
 fn health_detail(health: &daemon_health::State) -> Option<String> {
     health_detail_in(
         health,
+        crate::device::selected().map(|device| device.name.as_str()),
         std::time::SystemTime::now(),
         &jiff::tz::TimeZone::system(),
     )
@@ -417,22 +418,34 @@ fn health_detail(health: &daemon_health::State) -> Option<String> {
 /// [`health_detail`] as read at `now` in `zone`.
 fn health_detail_in(
     health: &daemon_health::State,
+    device: Option<&str>,
     now: std::time::SystemTime,
     zone: &jiff::tz::TimeZone,
 ) -> Option<String> {
     let moment = |since| local_moment(since, now, zone);
-    Some(match health {
-        daemon_health::State::Responsive => return None,
-        daemon_health::State::Unresponsive { since, timeout } => format!(
+    Some(match (health, device) {
+        (daemon_health::State::Responsive, _) => return None,
+        // A device window is about the device: whether its daemon or the
+        // link to it went, the reader waits for the device, and every pane
+        // rejoins by itself once it answers.
+        (daemon_health::State::Unresponsive { since, .. }, Some(device)) => format!(
+            "{device} hasn't answered since {}. Reconnecting once it does.",
+            moment(*since),
+        ),
+        (daemon_health::State::Unreachable { since }, Some(device)) => format!(
+            "{device} has been unreachable since {}. Reconnecting…",
+            moment(*since),
+        ),
+        (daemon_health::State::Unresponsive { since, timeout }, None) => format!(
             "The cagents daemon has not answered since {}. A reply timed out after {}.",
             moment(*since),
             reply_wait(*timeout),
         ),
-        daemon_health::State::Incompatible { actual, .. } => format!(
+        (daemon_health::State::Incompatible { actual, .. }, _) => format!(
             "This window requires protocol {} of the cagents daemon, but its last reply used protocol {actual}, so the two cannot communicate.",
             crate::terminal_ipc::PROTOCOL_VERSION,
         ),
-        daemon_health::State::Unreachable { since } => format!(
+        (daemon_health::State::Unreachable { since }, None) => format!(
             "The cagents daemon has been unreachable since {}. Reconnecting…",
             moment(*since),
         ),
@@ -601,6 +614,7 @@ mod tests {
                 since,
                 timeout: std::time::Duration::from_secs(30),
             },
+            None,
             at("2026-11-17T18:20:00Z"),
             &zone,
         )
@@ -611,6 +625,7 @@ mod tests {
         );
         let detail = health_detail_in(
             &daemon_health::State::Unreachable { since },
+            None,
             at("2026-11-18T09:00:00Z"),
             &zone,
         )
@@ -618,6 +633,39 @@ mod tests {
         assert_eq!(
             detail,
             "The cagents daemon has been unreachable since Tue Nov 17, 13:15. Reconnecting…"
+        );
+    }
+
+    /// A device window names the device it waits for, once, for all its
+    /// panes, rather than a daemon the reader never started there.
+    #[test]
+    fn a_device_window_names_the_device_it_cannot_reach() {
+        let zone = jiff::tz::TimeZone::fixed(jiff::tz::offset(-5));
+        let at = |text: &str| std::time::SystemTime::from(text.parse::<jiff::Timestamp>().unwrap());
+        let since = at("2026-11-17T18:15:32Z");
+        let now = at("2026-11-17T18:20:00Z");
+        assert_eq!(
+            health_detail_in(
+                &daemon_health::State::Unreachable { since },
+                Some("nvidia-desktop"),
+                now,
+                &zone,
+            )
+            .unwrap(),
+            "nvidia-desktop has been unreachable since 13:15. Reconnecting…"
+        );
+        assert_eq!(
+            health_detail_in(
+                &daemon_health::State::Unresponsive {
+                    since,
+                    timeout: std::time::Duration::from_secs(30),
+                },
+                Some("nvidia-desktop"),
+                now,
+                &zone,
+            )
+            .unwrap(),
+            "nvidia-desktop hasn't answered since 13:15. Reconnecting once it does."
         );
     }
 

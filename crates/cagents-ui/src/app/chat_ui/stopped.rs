@@ -233,6 +233,26 @@ impl Runtime {
             // The window is trying the connection again by itself (see
             // `reattach`); the button only saves the wait.
             let reattaching = self.disconnected && self.reattaching;
+            if reattaching && self.out_of_reach {
+                // The window's banner says once what cannot be reached, and
+                // pressing anything here could only fail the same way. The
+                // pane rejoins by itself once it is back.
+                return Stopped {
+                    guidance: match crate::device::selected() {
+                        Some(device) => format!(
+                            "This chat reconnects once {} is back. {provider} may still be working there, and your draft is kept.",
+                            device.name
+                        ),
+                        None => {
+                            "This chat reconnects once the cagents daemon answers again. Your draft is kept."
+                                .to_owned()
+                        }
+                    },
+                    primary: None,
+                    secondary: None,
+                    primary_labels: &[],
+                };
+            }
             return Stopped {
                 guidance: if reattaching {
                     format!(

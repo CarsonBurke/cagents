@@ -4509,6 +4509,10 @@ pub(super) struct Runtime {
     /// The window is putting this disconnected conversation back by itself
     /// (see `reattach`), so its pane says so rather than asking for a click.
     reattaching: bool,
+    /// While it is on its way back, the window cannot reach the daemon or
+    /// the device that hosts it, and says so once for every pane; the pane
+    /// only says it waits.
+    out_of_reach: bool,
     /// A fingerprint of the models this conversation last listed to the
     /// catalog, which takes each list once rather than on every change.
     listed_models: u64,
@@ -6168,6 +6172,7 @@ impl Runtime {
             next_command: 0,
             disconnected: false,
             reattaching: false,
+            out_of_reach: false,
             listed_models: 0,
             visible: AtomicBool::new(visible),
             warm: None,

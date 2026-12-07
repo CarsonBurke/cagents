@@ -23,7 +23,19 @@
 //! for a draft, or answers a refusal that needs a decision; those stay with
 //! the pane's own controls. Like the window's own readers, it starts the
 //! daemon where none runs, except in a window that may only attach to what
-//! exists.
+//! exists. A window on another device only rejoins what that device's daemon
+//! still hosts ([`chat::Intent::RestoreExisting`]): its attempts go over the
+//! bridge that never starts the device's daemon, and never start a provider.
+//!
+//! An outage is not the conversation's failure. An attempt that can start
+//! nothing and found no daemon to ask, as across a night the window's
+//! computer slept or its device was gone, gives nothing up: once its delays
+//! are spent it keeps asking once a minute, and its pane waits under the
+//! window's banner rather than offering a button. One that may start the
+//! daemon stops after its delays, since a daemon that cannot start would be
+//! started again and again. Either is asked again at once when the daemon
+//! answers again or the computer wakes. A conversation the daemon answers
+//! for, even to say it no longer hosts it, ends its attempts as before.
 use super::*;
 
 /// How long an attempt waits: the first after the connection is lost, each
@@ -37,6 +49,10 @@ const DELAYS: [Duration; 5] = [
     Duration::from_secs(15),
     Duration::from_secs(30),
 ];
+/// How long an attempt waits while the window cannot reach the daemon, once
+/// the delays are spent. Asking costs a connection, and the daemon answering
+/// again or the computer waking asks at once.
+const WHILE_AWAY: Duration = Duration::from_secs(60);
 /// How many conversations attach at once. A restarted daemon may start a
 /// provider for each, and a window can hold many more than it shows.
 const CONCURRENT: usize = 4;
@@ -76,6 +92,12 @@ struct Lost {
     /// A due reconnect may use only the same registry and pane generation
     /// that waited for the shared writer.
     waiting_for_workspace: Option<(uuid::Uuid, Target)>,
+    /// Its attempts only attach to what the daemon still hosts, so asking
+    /// again costs a connection and can start nothing.
+    attach_only: bool,
+    /// Its last attempt could not reach the daemon at all: what it waits on
+    /// is the outage, not anything of its own.
+    away: bool,
 }
 
 #[derive(Debug, Default)]
@@ -86,6 +108,8 @@ pub(super) struct Reattach {
     wake: Option<Instant>,
     /// Whether the daemon could not be reached since it last answered.
     away: bool,
+    /// Whether the daemon was slow to answer since it last answered in time.
+    slow: bool,
     /// Conversations that came back since the window last said how it went.
     reconnected: HashSet<CardId>,
     /// The conversations the window last said could not come back.
@@ -93,6 +117,17 @@ pub(super) struct Reattach {
 }
 
 impl Reattach {
+    /// Whether any conversation is on its way back, or was given up on in a
+    /// way another attempt could answer.
+    pub(in crate::app) fn follows_any(&self) -> bool {
+        self.chats.values().any(|lost| {
+            matches!(
+                lost.step,
+                Step::Waiting(_) | Step::Attaching(_) | Step::GaveUp { again: true }
+            )
+        })
+    }
+
     /// Whether `card`'s conversation lost a connection this still follows.
     pub(super) fn tracks(&self, card: CardId) -> bool {
         self.chats.contains_key(&card)
@@ -164,6 +199,8 @@ impl Cagents {
             attempts: 0,
             step: Step::Held(now),
             waiting_for_workspace: None,
+            attach_only: false,
+            away: false,
         });
         match lost.step {
             // The attempt that is out, or the one to come, answers this loss.
@@ -186,19 +223,65 @@ impl Cagents {
 
     /// The daemon's health changed. One that answers after it could not be
     /// reached is asked for the conversations that lost it. One that only
-    /// answered late kept its connections, and changes nothing here.
+    /// answered late kept its connections, and gives up on nothing: only the
+    /// conversations that were waiting for it to answer are asked now.
     pub(in crate::app) fn chat_daemon_health_changed(&mut self, now: Instant) -> Task<Message> {
         use crate::daemon_health::State;
-        match self.daemon_health_ui.health {
+        let reattach = &mut self.chat_ui.reattach;
+        let task = match self.daemon_health_ui.health {
             State::Unreachable { .. } | State::Incompatible { .. } => {
-                self.chat_ui.reattach.away = true;
+                reattach.away = true;
                 Task::none()
             }
-            State::Responsive if std::mem::take(&mut self.chat_ui.reattach.away) => {
+            State::Unresponsive { .. } => {
+                reattach.slow = true;
+                Task::none()
+            }
+            State::Responsive if std::mem::take(&mut reattach.away) => {
+                reattach.slow = false;
                 self.daemon_reachable_again(now)
             }
-            State::Responsive | State::Unresponsive { .. } => Task::none(),
-        }
+            State::Responsive if std::mem::take(&mut reattach.slow) => {
+                let soon = now + DELAYS[0];
+                for lost in reattach.chats.values_mut() {
+                    if lost.away
+                        && let Step::Waiting(due) = lost.step
+                    {
+                        lost.step = Step::Waiting(due.min(soon));
+                        lost.away = false;
+                    }
+                }
+                self.pump_reattach(now)
+            }
+            State::Responsive => Task::none(),
+        };
+        // Each pane waiting on the outage says so, or stops saying so.
+        self.show_reattaching();
+        task
+    }
+
+    /// This computer woke from sleep. Whatever lost its connection while it
+    /// slept, or gave up because the network had not come back yet, is asked
+    /// again now, with its attempts restored.
+    pub(in crate::app) fn chat_computer_woke(&mut self, now: Instant) -> Task<Message> {
+        self.daemon_reachable_again(now)
+    }
+
+    /// Whether a conversation is on its way back, or was given up on in a
+    /// way that another attempt could answer.
+    pub(in crate::app) fn chat_reattach_follows_any(&self) -> bool {
+        self.chat_ui.reattach.follows_any()
+    }
+
+    /// Whether the window cannot reach its daemon, or the device that hosts
+    /// it, for now. What fails meanwhile is the outage's, not a
+    /// conversation's.
+    pub(in crate::app) fn daemon_out_of_reach(&self) -> bool {
+        use crate::daemon_health::State;
+        matches!(
+            self.daemon_health_ui.health,
+            State::Unreachable { .. } | State::Unresponsive { .. }
+        )
     }
 
     /// The daemon answers again after it could not be reached. Whatever a
@@ -220,7 +303,12 @@ impl Cagents {
                 attempts: 0,
                 step: Step::GaveUp { again: true },
                 waiting_for_workspace: None,
+                attach_only: false,
+                away: false,
             });
+            // Whatever it waited on answers again; its next attempt says
+            // whether it still does.
+            lost.away = false;
             match lost.step {
                 Step::Waiting(due) => {
                     lost.attempts = 0;
@@ -301,6 +389,13 @@ impl Cagents {
         }
         let connected = matches!(self.cards.get(&card),
             Some(CardRuntime::Chat(runtime)) if runtime.connected());
+        // The attempt reached no daemon to ask: its connection or handshake
+        // failed, or closed as it was installed while the daemon is away.
+        let unreached = match refused {
+            Some(chat::Recovery::Unreached | chat::Recovery::Unresponsive) => true,
+            None => self.daemon_out_of_reach(),
+            Some(_) => false,
+        };
         let reattach = &mut self.chat_ui.reattach;
         let Some(lost) = reattach.chats.get_mut(&card) else {
             return Task::none();
@@ -313,6 +408,7 @@ impl Cagents {
                 // conversation's new host, or the reader not waiting.
                 Step::Waiting(_) | Step::Attaching(_) => {
                     lost.step = Step::Held(now);
+                    lost.away = false;
                     reattach.reconnected.insert(card);
                     tracing::debug!(%card, automatic, "a conversation reconnected");
                 }
@@ -334,13 +430,24 @@ impl Cagents {
                         | chat::Recovery::Unreached
                 )
             });
-            tracing::debug!(%card, ?refused, attempts = lost.attempts, "an automatic reconnect failed");
+            // Only an attempt that can start nothing keeps asking through an
+            // outage: one that may start the daemon stops after its delays,
+            // as a daemon that cannot start would otherwise be started again
+            // and again. The daemon answering again, or the computer waking,
+            // asks again for both.
+            lost.away = again && unreached && lost.attach_only;
+            let away = lost.away;
+            tracing::debug!(%card, ?refused, attempts = lost.attempts, away, "an automatic reconnect failed");
             if refused == Some(chat::Recovery::UpdateRecovery) {
                 // The window asks the daemon when its update restore ends,
                 // and reopens this pane then (see `update_recovery`).
                 reattach.chats.remove(&card);
             } else if let Some(delay) = DELAYS.get(lost.attempts).filter(|_| again) {
                 lost.step = Step::Waiting(now + *delay);
+            } else if again && away {
+                // Nothing of the conversation's failed: the window could not
+                // reach where it is hosted. It waits for that instead.
+                lost.step = Step::Waiting(now + WHILE_AWAY);
             } else {
                 lost.step = Step::GaveUp { again };
             }
@@ -441,19 +548,11 @@ impl Cagents {
             if attaching >= CONCURRENT {
                 continue;
             }
-            let intent = if self.chat_runs_as_open_agent(card, &session) {
-                // An agent the daemon manages runs where its registry says.
-                // A provider the window started beside that would not be the
-                // agent's, and its pane would stop following the agent. So
-                // this pane only rejoins what the daemon still hosts.
-                chat::Intent::RestoreExisting
-            } else {
-                // A window that may only attach to what exists keeps to that.
-                chat::client::restore_intent(
-                    chat::Intent::Restore,
-                    crate::instance::window_restore_policy(),
-                )
-            };
+            let intent = automatic_intent(
+                crate::device::is_remote(),
+                self.chat_runs_as_open_agent(card, &session),
+                crate::instance::window_restore_policy(),
+            );
             let task = self.start_chat(card, *session, intent, None, false);
             let started = self.chat_ui.attempt(card).map(|attempt| attempt.target);
             let Some(lost) = self.chat_ui.reattach.chats.get_mut(&card) else {
@@ -461,6 +560,7 @@ impl Cagents {
             };
             match started {
                 Some(target) => {
+                    lost.attach_only = intent == chat::Intent::RestoreExisting;
                     lost.attempts += 1;
                     lost.step = Step::Attaching(target);
                     attaching += 1;
@@ -500,9 +600,6 @@ impl Cagents {
             .card_state(card)
             .is_some_and(|state| state.existence.is_open());
         let never = [
-            // A remote device's bridge may start its daemon on connection,
-            // which nothing may do unasked.
-            (crate::device::is_remote(), "another device hosts it"),
             (!runtime.disconnected, "it is connected"),
             (runtime.is_draft(), "it has not started"),
             (
@@ -572,10 +669,13 @@ impl Cagents {
 
     /// Tells each pane whether its conversation is on its way back.
     fn show_reattaching(&mut self) {
+        let away = self.daemon_out_of_reach();
         let reattach = &self.chat_ui.reattach;
         for (card, runtime) in &mut self.cards {
             if let CardRuntime::Chat(runtime) = runtime {
                 runtime.reattaching = reattach.pending(*card);
+                runtime.out_of_reach = runtime.reattaching
+                    && (away || reattach.chats.get(card).is_some_and(|lost| lost.away));
             }
         }
     }
@@ -666,6 +766,27 @@ impl Cagents {
             )),
         };
         self.report_notice(notice.with_key(NoticeKey::ChatReattach));
+    }
+}
+
+/// What an automatic attempt asks of the daemon. It only ever puts the pane
+/// back on its conversation, and rejoins only what the daemon still hosts
+/// where anything more would start what nobody asked for.
+fn automatic_intent(
+    remote: bool,
+    open_agent: bool,
+    policy: crate::instance::WindowRestorePolicy,
+) -> chat::Intent {
+    if remote || open_agent {
+        // A device's ordinary bridge starts its daemon on connection, and
+        // nothing may start one there unasked; an attach-only attempt goes
+        // over the bridge that never does. An agent the daemon manages runs
+        // where its registry says: a provider the window started beside it
+        // would not be the agent's, and its pane would stop following it.
+        chat::Intent::RestoreExisting
+    } else {
+        // A window that may only attach to what exists keeps to that.
+        chat::client::restore_intent(chat::Intent::Restore, policy)
     }
 }
 
@@ -890,6 +1011,237 @@ mod tests {
         assert!(notices(&app).is_empty());
     }
 
+    /// A window on another device rejoins only what that device's daemon
+    /// still hosts: it never starts the daemon there, nor a provider. A
+    /// window on this computer puts the pane back as its Reconnect would.
+    #[test]
+    fn a_device_window_only_rejoins_what_its_daemon_still_hosts() {
+        use crate::instance::WindowRestorePolicy::{ExistingOnly, Ordinary};
+        assert_eq!(
+            automatic_intent(true, false, Ordinary),
+            chat::Intent::RestoreExisting
+        );
+        assert_eq!(
+            automatic_intent(true, true, Ordinary),
+            chat::Intent::RestoreExisting
+        );
+        assert_eq!(
+            automatic_intent(false, true, Ordinary),
+            chat::Intent::RestoreExisting
+        );
+        assert_eq!(
+            automatic_intent(false, false, ExistingOnly),
+            chat::Intent::RestoreExisting
+        );
+        assert_eq!(
+            automatic_intent(false, false, Ordinary),
+            chat::Intent::Restore
+        );
+    }
+
+    /// Makes `card`'s attempts attach only to what the daemon still hosts,
+    /// as a device window's do: its agent is one the daemon manages.
+    fn attach_only(app: &mut Cagents, card: CardId) {
+        let source = chat_runtime(app, card).session.clone();
+        app.workspace_model
+            .agents
+            .push(crate::app::channel_ui::close_tests::agent(&source));
+    }
+
+    /// The user's night: the computer the window reaches its chats through
+    /// is gone for far longer than the attempts last. Failing to reach it
+    /// gives nothing up, the panes wait quietly under the window's one
+    /// banner, and they rejoin by themselves once it answers.
+    #[test]
+    fn an_outage_gives_nothing_up_and_ends_with_every_chat_back() {
+        let mut app = test_app();
+        let first = live_chat(&mut app, Some("thread"));
+        let second = live_chat(&mut app, Some("thread"));
+        for card in [first, second] {
+            attach_only(&mut app, card);
+        }
+        drop(app.update(Message::DaemonHealth(away())));
+        for card in [first, second] {
+            lose(&mut app, card, Instant::now());
+        }
+        for round in 0..DELAYS.len() * 3 {
+            for card in [first, second] {
+                make_attempt(&mut app, card);
+                assert!(
+                    app.chat_ui.reattach.chats[&card].attach_only,
+                    "it can start nothing"
+                );
+                let failed = Instant::now();
+                refuse(&mut app, card, chat::Recovery::Unreached);
+                if round >= DELAYS.len() {
+                    let due = app.chat_ui.reattach.due(card).expect("it keeps waiting");
+                    assert!(
+                        failed + WHILE_AWAY <= due && due <= Instant::now() + WHILE_AWAY,
+                        "once its delays are spent, it asks once a minute"
+                    );
+                }
+            }
+        }
+        for card in [first, second] {
+            assert!(
+                !app.chat_ui.reattach.gave_up(card),
+                "an outage is not a failure"
+            );
+            let runtime = chat_runtime(&app, card);
+            assert!(runtime.reattaching && runtime.out_of_reach);
+            let stopped = runtime.stopped(false, false);
+            assert_eq!(stopped.primary, None, "no pane asks for a click");
+            assert!(
+                stopped.guidance.starts_with("This chat reconnects once"),
+                "{}",
+                stopped.guidance
+            );
+        }
+        assert!(notices(&app).is_empty(), "nothing is reported as failed");
+
+        // It answers again: every pane is asked for at once.
+        drop(app.update(Message::DaemonHealth(Health::Responsive)));
+        for card in [first, second] {
+            assert!(!chat_runtime(&app, card).out_of_reach);
+            let due = app.chat_ui.reattach.due(card).expect("asked again");
+            assert!(due <= Instant::now() + DELAYS[0]);
+        }
+        drop(app.pump_reattach(Instant::now() + DELAYS[0]));
+        for card in [first, second] {
+            reconnect(&mut app, card);
+            assert!(!chat_runtime(&app, card).disconnected);
+        }
+        assert_eq!(
+            notices(&app),
+            [(NoticeSeverity::Success, "Reconnected 2 chats.".to_owned())]
+        );
+    }
+
+    /// A window that may start the daemon to reconnect does not keep doing
+    /// so through an outage: a daemon that cannot start would be started
+    /// again every minute. Its attempts end as before, and the daemon
+    /// answering again asks for them anew.
+    #[test]
+    fn attempts_that_may_start_the_daemon_end_during_an_outage() {
+        let mut app = test_app();
+        let card = live_chat(&mut app, Some("thread"));
+        drop(app.update(Message::DaemonHealth(away())));
+        lose(&mut app, card, Instant::now());
+        for _ in DELAYS {
+            make_attempt(&mut app, card);
+            assert!(!app.chat_ui.reattach.chats[&card].attach_only);
+            refuse(&mut app, card, chat::Recovery::Unreached);
+        }
+        assert!(app.chat_ui.reattach.gave_up(card));
+        drop(app.update(Message::DaemonHealth(Health::Responsive)));
+        assert!(app.chat_ui.reattach.due(card).is_some(), "asked anew");
+    }
+
+    /// The device answers, but no longer hosts the conversation: that is
+    /// the conversation's own answer, not the outage's, even while the
+    /// window's health still says the device is away. Its attempts end,
+    /// and its pane says why and offers its button.
+    #[test]
+    fn a_conversation_the_device_no_longer_hosts_gets_its_button_back() {
+        let mut app = test_app();
+        let card = live_chat(&mut app, Some("thread"));
+        attach_only(&mut app, card);
+        drop(app.update(Message::DaemonHealth(away())));
+        lose(&mut app, card, Instant::now());
+        for _ in DELAYS {
+            make_attempt(&mut app, card);
+            refuse(&mut app, card, chat::Recovery::Retry);
+            assert!(!app.chat_ui.reattach.chats[&card].away);
+        }
+        assert!(app.chat_ui.reattach.gave_up(card));
+        let runtime = chat_runtime(&app, card);
+        assert!(!runtime.reattaching && !runtime.out_of_reach);
+        assert!(runtime.stopped(false, false).primary.is_some());
+    }
+
+    /// A daemon that only answered late is asked at once for what waited
+    /// on it once it answers in time, rather than a minute later; nothing
+    /// that gave up is asked again, since it never went away.
+    #[test]
+    fn a_slow_daemon_answering_in_time_asks_at_once_for_what_waited_on_it() {
+        let mut app = test_app();
+        let card = live_chat(&mut app, Some("thread"));
+        attach_only(&mut app, card);
+        drop(app.update(Message::DaemonHealth(Health::Unresponsive {
+            since: std::time::SystemTime::now(),
+            timeout: Duration::from_secs(5),
+        })));
+        lose(&mut app, card, Instant::now());
+        for _ in 0..=DELAYS.len() {
+            make_attempt(&mut app, card);
+            refuse(&mut app, card, chat::Recovery::Unresponsive);
+        }
+        let later = app
+            .chat_ui
+            .reattach
+            .due(card)
+            .expect("it waits on the daemon");
+        assert!(later > Instant::now() + WHILE_AWAY / 2);
+        assert!(chat_runtime(&app, card).out_of_reach);
+        drop(app.update(Message::DaemonHealth(Health::Responsive)));
+        let due = app.chat_ui.reattach.due(card).expect("asked again");
+        assert!(due <= Instant::now() + DELAYS[0]);
+    }
+
+    /// The window never saw the daemon go: its attempts failed on a link
+    /// the computer's sleep had cut, and ran out before the network came
+    /// back. Waking asks again at once, with the attempts restored.
+    #[test]
+    fn waking_asks_again_for_what_gave_up_while_the_computer_slept() {
+        let mut app = test_app();
+        let card = live_chat(&mut app, Some("thread"));
+        lose(&mut app, card, Instant::now());
+        for _ in DELAYS {
+            make_attempt(&mut app, card);
+            refuse(&mut app, card, chat::Recovery::Retry);
+        }
+        assert!(app.chat_ui.reattach.gave_up(card));
+        assert!(
+            app.chat_ui.reattach.follows_any(),
+            "the wake is watched for"
+        );
+        assert_eq!(
+            chat_runtime(&app, card).stopped(false, false).primary,
+            Some(("Reconnect", stopped::Press::Reconnect, true))
+        );
+
+        let woke = Instant::now();
+        drop(app.update(Message::ComputerWoke(Duration::from_secs(8 * 3600))));
+        let due = app.chat_ui.reattach.due(card).expect("asked again");
+        assert!(woke + DELAYS[0] <= due && due <= Instant::now() + DELAYS[0]);
+        assert_eq!(app.chat_ui.reattach.attempts(card), Some(0));
+        assert!(chat_runtime(&app, card).reattaching);
+        make_attempt(&mut app, card);
+        reconnect(&mut app, card);
+        assert!(!chat_runtime(&app, card).disconnected);
+    }
+
+    /// A conversation that refused for its own reason keeps its button and
+    /// reason through an outage: only the outage's failures are waited out.
+    #[test]
+    fn a_refusal_of_its_own_still_ends_the_attempts_during_an_outage() {
+        let mut app = test_app();
+        let card = live_chat(&mut app, Some("thread"));
+        drop(app.update(Message::DaemonHealth(away())));
+        lose(&mut app, card, Instant::now());
+        make_attempt(&mut app, card);
+        refuse(&mut app, card, chat::Recovery::Blocked);
+        assert!(
+            !app.chat_ui
+                .reattach
+                .chats
+                .get(&card)
+                .is_some_and(|lost| lost.away)
+        );
+        assert!(!chat_runtime(&app, card).reattaching);
+        assert!(!chat_runtime(&app, card).out_of_reach);
+    }
+
     /// A refusal that trying again cannot answer ends the attempts at once,
     /// also for the daemon that comes back: it already said no.
     #[test]
@@ -917,7 +1269,7 @@ mod tests {
         lose(&mut app, exhausted, Instant::now());
         for _ in DELAYS {
             make_attempt(&mut app, exhausted);
-            refuse(&mut app, exhausted, chat::Recovery::Unreached);
+            refuse(&mut app, exhausted, chat::Recovery::Retry);
         }
         assert!(app.chat_ui.reattach.gave_up(exhausted));
         lose(&mut app, waiting, Instant::now());
@@ -1504,7 +1856,7 @@ mod tests {
         fn give_up(app: &mut Cagents, card: CardId) {
             for _ in DELAYS {
                 make_attempt(app, card);
-                refuse(app, card, chat::Recovery::Unreached);
+                refuse(app, card, chat::Recovery::Retry);
             }
             assert!(app.chat_ui.reattach.gave_up(card));
         }

@@ -1397,6 +1397,8 @@ pub enum Recovery {
     /// socket could not be found or connected, the connection closed before
     /// its handshake, or the daemon speaks another protocol. Nothing was
     /// requested, so the conversation it would have moved is untouched.
+    /// An attach-only restore that reached no daemon says so too: what it
+    /// waits on is the daemon, or the device that hosts it.
     Unreached,
     /// The daemon refused an account switch, or the client gave it up before
     /// asking, for the reason the message gives, before anything changed

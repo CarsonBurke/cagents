@@ -3359,7 +3359,7 @@ fn recovery_restore_missing_claude_and_codex_never_prepare_or_start_a_provider()
                     }
                 );
                 assert!(failure.message.contains(if proofless {
-                    "Start or Resume"
+                    "nothing was started"
                 } else {
                     "The exact retained holder is unavailable"
                 }));
