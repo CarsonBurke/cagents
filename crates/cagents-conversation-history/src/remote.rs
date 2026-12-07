@@ -47,8 +47,8 @@ fn connect() -> Result<ReadConnection, String> {
     ))
 }
 
-/// These reads inform a restore, a channel name or a draft. Each caller can
-/// proceed or retry when the device cannot answer promptly.
+/// A restore can proceed through its existing fallback if the saved history
+/// cannot confirm a held message or resume point promptly.
 fn connect_for_history_check() -> Result<ReadConnection, String> {
     const HISTORY_CHECK_BUDGET: Duration = Duration::from_secs(5);
     describe_connection(ReadConnection::open_until(
