@@ -1,9 +1,16 @@
 use super::*;
-use cagents::account::info::{Query, Report};
+use cagents::{
+    account::{
+        info::{Query, Report},
+        preferences::DefaultSelection,
+    },
+    control::grammar::DefaultChoice,
+};
 
 mod link;
 mod list;
 mod preferences;
+pub(super) mod reference;
 mod removal;
 mod reset;
 
@@ -26,7 +33,7 @@ pub(super) fn hosted_refusal(command: &AccountCommand) -> Option<AppError> {
 }
 
 pub(super) fn execute(command: AccountCommand) -> Result<CommandOutput, AppError> {
-    let (query, listing) = match command {
+    let (query, ids) = match command {
         AccountCommand::Reset {
             account,
             scope,
@@ -34,46 +41,77 @@ pub(super) fn execute(command: AccountCommand) -> Result<CommandOutput, AppError
             yes,
             idempotency_key,
         } => {
+            let account = reference::resolve(account, None)?;
             return reset::execute(account, scope, reset_id, yes, idempotency_key);
         }
         AccountCommand::Link { provider, home } => return link::execute(provider, home),
         AccountCommand::Default {
             provider,
             selection,
-        } => return preferences::execute(provider, selection),
-        AccountCommand::Remove { account, yes } => return removal::execute(account, yes),
-        AccountCommand::RemovalPlan { account } => return removal::plan(account),
+        } => {
+            let selection = match selection {
+                DefaultChoice::Automatic => DefaultSelection::Automatic,
+                DefaultChoice::Account(account) => {
+                    DefaultSelection::Account(reference::resolve(account, Some(provider))?)
+                }
+            };
+            return preferences::execute(provider, selection);
+        }
+        AccountCommand::Remove { account, yes } => {
+            return removal::execute(reference::resolve(account, None)?, yes);
+        }
+        AccountCommand::RemovalPlan { account } => {
+            return removal::plan(reference::resolve(account, None)?);
+        }
         AccountCommand::Archive {
             account,
             move_to,
             yes,
         } => {
+            let account = reference::resolve(account, None)?;
+            // Conversations move only to another account of the same provider.
+            let move_to = reference::resolve_optional(move_to, provider_of(&account))?;
             return removal::archive(account, move_to, yes);
         }
-        AccountCommand::List { provider } => (list::query(provider), true),
+        AccountCommand::List { provider, ids } => {
+            let mut client = control_daemon_client()?;
+            let report = read_report(
+                &mut client,
+                Authority::from_environment(),
+                list::query(provider),
+            )?;
+            return Ok(list::output(&report, provider, ids));
+        }
         AccountCommand::Info {
             provider,
             account,
             refresh,
+            ids,
         } => (
             Query {
+                account: reference::resolve_optional(account, provider)?,
                 provider,
-                account,
                 refresh,
             },
-            false,
+            ids,
         ),
     };
+    let query_complete = query.provider.is_none() && query.account.is_none();
     let mut client = control_daemon_client()?;
     let report = read_report(&mut client, Authority::from_environment(), query)?;
-    if listing {
-        return Ok(list::output(&report));
-    }
     Ok(CommandOutput {
         command: "account.info",
-        human: human(&report),
+        human: human(&report, ids, query_complete),
         data: info_json(&report)?,
     })
+}
+
+/// The provider an account ID belongs to.
+fn provider_of(account: &cagents::account::AccountId) -> Option<cagents::agent::Provider> {
+    let (provider, _) = account.as_str().split_once('/')?;
+    cagents::agent::Provider::ALL
+        .into_iter()
+        .find(|known| known.executable() == provider)
 }
 
 /// The report as it is, with each account's `plan` named as `account list`
@@ -117,7 +155,9 @@ fn read_report(
     Ok(report)
 }
 
-fn human(report: &Report) -> String {
+/// `account info` as text. `complete` says whether `report` holds every
+/// account, so that a shorter reference can be checked to name one alone.
+fn human(report: &Report, ids: bool, complete: bool) -> String {
     let mut lines = Vec::new();
     if let Some(caller) = &report.caller {
         lines.push(format!(
@@ -147,11 +187,10 @@ fn human(report: &Report) -> String {
         lines.push("Caller context: not running inside a live cagents session".into());
     }
     for account in &report.accounts {
-        let name = display_name(account);
         lines.push(format!(
             "\n{}  {}{}{}{}",
-            account.id,
-            name.as_deref().unwrap_or("identity unknown"),
+            account.provider.executable(),
+            reference::called(account, &report.accounts),
             if account.selected_by_caller {
                 " (current)"
             } else {
@@ -164,6 +203,9 @@ fn human(report: &Report) -> String {
                 ""
             }
         ));
+        if ids {
+            lines.push(format!("  ID: {}", account.id));
+        }
         let tier = account
             .usage
             .as_ref()
@@ -192,7 +234,11 @@ fn human(report: &Report) -> String {
                 if account.stale {
                     format!(
                         "; stale, read it again with `cagents account info --account {} --refresh`",
-                        account.id
+                        super::format::shell_word(&if complete {
+                            reference::typeable(account, &report.accounts, None)
+                        } else {
+                            reference::qualified(account)
+                        })
                     )
                 } else {
                     String::new()
@@ -346,7 +392,8 @@ mod tests {
                 command: AccountCommand::Info {
                     refresh: false,
                     account: None,
-                    provider: None
+                    provider: None,
+                    ids: false,
                 }
             }
         ));
@@ -380,7 +427,7 @@ mod tests {
             accounts: vec![],
             diagnostics: vec!["OMP has no recorded account usage".into()],
         };
-        let output = human(&report);
+        let output = human(&report, false, true);
         assert!(output.contains("account unknown"));
         assert!(output.contains("Context: unavailable"));
         assert!(!output.contains("0%"));
@@ -420,14 +467,14 @@ mod tests {
             ],
             diagnostics: vec![],
         };
-        let info = human(&report);
-        assert!(info.contains("\nclaude/system  team plan"), "{info}");
+        let info = human(&report, false, true);
         assert!(
-            info.contains("\nclaude/a84362d7-c93d-4130-af49-34e6fd23b531  me@example.invalid"),
+            info.contains("\nclaude  team plan (system login)\n"),
             "{info}"
         );
+        assert!(info.contains("\nclaude  me@example.invalid\n"), "{info}");
         assert!(
-            info.contains("\nclaude/b31315e3-0d3c-4b5e-9d6f-2f0c3f0e9a11  identity unknown"),
+            info.contains("\nclaude  claude/b31315e3-0d3c-4b5e-9d6f-2f0c3f0e9a11\n"),
             "{info}"
         );
         assert!(
@@ -435,12 +482,20 @@ mod tests {
             "{info}"
         );
 
-        let list = list::output(&report);
+        let list = list::output(&report, None, false);
         let rows: Vec<&str> = list.human.lines().collect();
         assert_eq!(rows.len(), 4, "{}", list.human);
-        assert!(rows[1].contains("  team plan  "), "{}", list.human);
+        assert!(
+            rows[1].contains("  team plan (system login)  "),
+            "{}",
+            list.human
+        );
         assert!(rows[2].contains("  me@example.invalid  "), "{}", list.human);
-        assert!(rows[3].contains("  identity unknown  "), "{}", list.human);
+        assert!(
+            rows[3].contains("  claude/b31315e3-0d3c-4b5e-9d6f-2f0c3f0e9a11  "),
+            "{}",
+            list.human
+        );
         assert_eq!(list.data["accounts"][0]["name"], "team\nplan\u{202E}");
         // A label that shows nothing gives way to the email there too.
         assert_eq!(

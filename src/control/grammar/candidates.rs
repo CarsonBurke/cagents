@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use uuid::Uuid;
 
 use crate::{
-    account::AccountId,
+    account::reference::AccountRef,
     agent::Provider,
     candidates::{DEFAULT_LIMIT, MAX_LIMIT},
 };
@@ -117,9 +117,9 @@ pub struct FeedbackArgs {
     /// Provider for a new session. Omit for Auto.
     #[arg(long, value_parser = parse_provider, conflicts_with = "author")]
     pub provider: Option<Provider>,
-    /// Account ID (provider/system or provider/UUID). Omit for Auto.
+    /// Account, by email, label, the part of its email before @ (such as plan1), or ID. Omit for Auto.
     #[arg(long, conflicts_with = "author")]
-    pub account: Option<AccountId>,
+    pub account: Option<AccountRef>,
     /// Feedback UUID to use, including when retrying the same feedback.
     #[arg(long, value_name = "UUID")]
     pub feedback_id: Option<Uuid>,

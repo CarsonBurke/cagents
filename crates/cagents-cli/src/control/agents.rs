@@ -1160,6 +1160,7 @@ pub(super) fn execute_with_context(
                     return Err(AppError::new("agent_request", CHOOSE_PROVIDER));
                 }
             };
+            let account = super::accounts::reference::resolve_optional(account, Some(provider))?;
             let request = Submit {
                 name,
                 destination: Destination::New(Spec {
@@ -2708,7 +2709,7 @@ mod tests {
             let parsed =
                 Cli::try_parse_from(["cagents", "account", "list", "--provider", name]).unwrap();
             assert!(matches!(parsed.command, TopCommand::Account {
-                command: cagents::control::grammar::AccountCommand::List { provider: Some(provider) }
+                command: cagents::control::grammar::AccountCommand::List { provider: Some(provider), .. }
             } if provider == expected));
         }
         assert!(parse_provider("unknown").is_err());

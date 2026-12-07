@@ -215,7 +215,9 @@ fn execute_with(
                 project,
                 agent,
                 idempotency_key: idempotency_key.unwrap_or_else(Uuid::new_v4),
-                account,
+                // The command's provider is chosen when it runs, so a name is
+                // looked up among every provider's accounts.
+                account: super::accounts::reference::resolve_optional(account, None)?,
             };
             return run(request, wait, transport);
         }

@@ -98,12 +98,16 @@ mod tests {
     use clap::Parser;
 
     #[test]
-    fn account_default_grammar_accepts_dynamic_ids_and_automatic() {
+    fn account_default_grammar_accepts_ids_names_and_automatic() {
         for choice in [
             "automatic",
             "AUTOMATIC",
             "claude/system",
             "claude/00000000-0000-4000-8000-000000000001",
+            // Names, resolved on the selected daemon before the request.
+            "plan1",
+            "plan1@example.invalid",
+            "claude/plan1",
         ] {
             assert!(
                 Cli::try_parse_from(["cagents", "account", "default", "Claude", choice]).is_ok()

@@ -2,7 +2,7 @@
 use super::standard_input;
 use super::{PathBuf, Subcommand, agents::WaitArgs};
 use crate::{
-    account::AccountId,
+    account::reference::AccountRef,
     model::{AgentId, RunId},
 };
 use uuid::Uuid;
@@ -83,9 +83,9 @@ pub enum CommandCommand {
         /// Send to this existing agent ID.
         #[arg(long)]
         agent: Option<AgentId>,
-        /// Use this account for this run, as provider/system or provider/UUID.
+        /// Use this account for this run, by email, label, the part of its email before @ (such as plan1), or ID.
         #[arg(long)]
-        account: Option<AccountId>,
+        account: Option<AccountRef>,
         /// Reuse this request ID if you retry the same run.
         #[arg(long, value_name = "UUID")]
         idempotency_key: Option<Uuid>,
