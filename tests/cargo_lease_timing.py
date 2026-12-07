@@ -35,7 +35,10 @@ class BuildThroughput(unittest.TestCase):
                 {"time": 102, "kind": "check:1", "own": False, "held": 8,
                  "warm_route": True, "phases": {"probe_fresh": True, "share_wait_ms": 0}},
                 {"time": 103, "kind": "check:1", "own": False, "held": 32,
-                 "phases": {"build_ms": 18000, "share_wait_ms": 12000}},
+                 "phases": {"build_ms": 18000, "share_wait_ms": 12000, "conditional_shares": 1,
+                            "conditional_blockers": ["slice_memory", "pressure", "slice_memory"]}},
+                {"time": 104, "kind": "check:1", "own": False, "held": 10,
+                 "phases": {"conditional_shares": 0, "conditional_blockers": ["slice_memory"]}},
             ])
 
             def observation(started, artifact):
@@ -53,6 +56,10 @@ class BuildThroughput(unittest.TestCase):
             self.assertEqual(report["slot_wait"]["moved"], {"count": 1, "median_s": 12, "p90_s": 12})
             moved = report["completed_by_kind"]["check:1"]["moved"]
             self.assertEqual(moved["build"], {"count": 1, "median_s": 18, "p90_s": 18})
+            self.assertEqual(moved["conditional_admission"], {
+                "observed_leases": 2, "extra_share_leases": 1,
+                "blockers": {"slice_memory": 2, "pressure": 1},
+            })
             self.assertEqual(moved["exact_foreign_routes_confirmed_fresh_by_probe"], 1)
             self.assertEqual(report["metadata_shadow"], {"eligible": 3, "cross_slot_candidates": 2,
                                                         "matching_outputs": 1, "divergent_outputs": 1})
@@ -76,6 +83,21 @@ class LeaseTiming(unittest.TestCase):
         self.assertEqual(current, timing.path_for(self.slot, "2" * 32))
         self.assertFalse(self.journal.exists())
         self.assertTrue(unrelated.is_file())
+
+    def test_conditional_admissions_accumulate_and_only_report_known_blockers(self):
+        timing.record(self.journal, "conditional_shares", 0)
+        timing.record(self.journal, "conditional_blocker", "slice_memory")
+        timing.record(self.journal, "conditional_blocker", "slice_memory")
+        timing.record(self.journal, "conditional_blocker", "pressure")
+        timing.record(self.journal, "conditional_blocker", ["reservation"])
+        timing.record(self.journal, "conditional_blocker", "/private/location")
+        timing.record(self.journal, "conditional_shares", 1)
+        timing.record(self.journal, "conditional_shares", 2)
+        timing.record(self.journal, "conditional_shares", 2048)
+        timing.record(self.journal, "conditional_shares", True)
+        self.assertEqual(timing.summarize(self.journal), {
+            "version": 1, "conditional_shares": 3, "conditional_blockers": ["pressure", "slice_memory"],
+        })
 
     def test_completed_and_partial_phases_keep_exact_and_sampled_times_separate(self):
         timing.record(None, "status", 0)
