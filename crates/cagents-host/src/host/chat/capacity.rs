@@ -362,8 +362,8 @@ impl Reservation {
     }
 
     /// Admits a read-only history reader, which holds no slot once
-    /// installed, so a full daemon can still show saved conversations. It
-    /// keeps every other fence of an ordinary admission.
+    /// installed. A distinct reader can show saved history while that
+    /// conversation's writer still owns its work.
     pub(super) fn for_history(
         host: &SharedHost,
         source: &Session,
@@ -474,13 +474,17 @@ impl Reservation {
                 "This chat already returned to terminal; complete its handoff",
             ));
         }
-        if state.chats.values().any(|record| {
-            let mut launch = record.session.launch.clone();
-            launch.session_id = record.handle.session_id();
-            record.handle.owns_work()
-                && same_conversation(&launch, &source.launch)
-                && !replacing.is_some_and(|owner| owner.replaces_completed(record))
-        }) {
+        // A saved History reader never writes to the conversation. Its
+        // allocation still has to be distinct from any active writer.
+        if needs_slot
+            && state.chats.values().any(|record| {
+                let mut launch = record.session.launch.clone();
+                launch.session_id = record.handle.session_id();
+                record.handle.owns_work()
+                    && same_conversation(&launch, &source.launch)
+                    && !replacing.is_some_and(|owner| owner.replaces_completed(record))
+            })
+        {
             return Err(retryable_unavailable(
                 "This exact conversation already owns work; attach to its existing chat",
             ));
@@ -2093,8 +2097,7 @@ mod tests {
         assert!(!adapter.initialize().unwrap().events.is_empty());
     }
 
-    #[test]
-    fn live_writers_are_protected_and_completed_writers_require_full_coverage() {
+    fn live_history_writer(host: &SharedHost) -> (tempfile::TempDir, Session, Handle) {
         struct Idle;
         impl chat::protocol::Adapter for Idle {
             fn initialize(&mut self) -> Result<chat::protocol::Step, String> {
@@ -2107,8 +2110,7 @@ mod tests {
                 Ok(Default::default())
             }
         }
-        let host = host();
-        let (_directory, source, _) = closed_history(&host);
+        let (directory, source, _) = closed_history(host);
         let mut recipe = source.launch.recipe.clone();
         recipe.program = "/bin/cat".into();
         recipe.working_directory = std::env::current_dir().unwrap();
@@ -2149,6 +2151,13 @@ mod tests {
             .get_mut(&source.id)
             .unwrap()
             .handle = handle.clone();
+        (directory, source, handle)
+    }
+
+    #[test]
+    fn live_writers_are_protected_and_completed_writers_require_full_coverage() {
+        let host = host();
+        let (_directory, source, handle) = live_history_writer(&host);
         assert!(Reservation::new(&host, &source).is_err());
         assert!(
             inspect(&host, source.id)
@@ -2950,6 +2959,47 @@ printf '{"type":"control_response","response":{"subtype":"success","request_id":
         drop(first);
         retry_server.join().unwrap();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn explicit_history_with_a_distinct_id_reads_while_the_writer_stays_live() {
+        use std::os::unix::net::UnixStream;
+
+        let host = host();
+        let (_directory, source, writer) = live_history_writer(&host);
+        assert!(writer.owns_work());
+        assert!(!source.launch.recipe.working_directory.exists());
+
+        let mut reader = source.clone();
+        reader.id = TerminalId::new();
+        reader.proof = None;
+        assert!(
+            Reservation::new(&host, &reader).is_err(),
+            "a second writer is still refused"
+        );
+        let (client, server) = UnixStream::pair().unwrap();
+        let server_host = host.clone();
+        let server = thread::spawn(move || {
+            super::super::super::client::serve_fixture_user(server, 74, server_host);
+        });
+        let id = reader.id;
+        let reader = chat::client::ClientHandle::fixture_connect(
+            client,
+            reader,
+            chat::Intent::OpenHistory,
+            None,
+        )
+        .unwrap();
+        wait_for_client_history(&reader, true);
+        {
+            let state = host.lock().unwrap();
+            assert!(state.chats[&source.id].handle.owns_work());
+            assert!(!state.chats[&id].handle.owns_work());
+            assert_eq!(usage(&state), 1);
+        }
+        drop(reader);
+        server.join().unwrap();
+        writer.close().unwrap();
     }
 
     #[test]
