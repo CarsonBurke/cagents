@@ -14,15 +14,24 @@ const MAX_NAMES_BYTES: usize = 1024;
 pub enum Capability {
     WorkspaceSequence,
     WorkspaceSequenceNamed,
+    ChatOpenHistory,
+    PrepareTerminalTranscript,
 }
 
 impl Capability {
-    const ALL: &[Self] = &[Self::WorkspaceSequence, Self::WorkspaceSequenceNamed];
+    const ALL: &[Self] = &[
+        Self::WorkspaceSequence,
+        Self::WorkspaceSequenceNamed,
+        Self::ChatOpenHistory,
+        Self::PrepareTerminalTranscript,
+    ];
 
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::WorkspaceSequence => "workspace.sequence.v1",
             Self::WorkspaceSequenceNamed => "workspace.sequence.named.v1",
+            Self::ChatOpenHistory => "chat.open_history.v1",
+            Self::PrepareTerminalTranscript => "terminal.prepare_transcript.v1",
         }
     }
 
@@ -150,7 +159,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(hello.envelope, 283);
-        assert_eq!(hello.capabilities.unwrap(), Some(Capabilities::supported()));
+        let names = hello.capabilities.unwrap().unwrap();
+        assert!(names.contains(Capability::WorkspaceSequence));
+        assert!(names.contains(Capability::WorkspaceSequenceNamed));
+        assert!(!names.contains(Capability::PrepareTerminalTranscript));
     }
 
     #[test]

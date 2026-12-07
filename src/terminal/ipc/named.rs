@@ -3,12 +3,12 @@
 
 use std::io::Read;
 
+use crate::model::{CardId, HostSessionProof, TerminalId};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::{
     FrameError, MAX_FRAME_BYTES, ServerEnvelope, capabilities::Capability, read_frame_decoding,
 };
-use crate::model::HostSessionProof;
 
 /// Connects a capability's stable name to both ends of its wire contract.
 pub trait Operation: Serialize + DeserializeOwned {
@@ -28,6 +28,36 @@ pub struct WorkspaceSequenceReply {
 impl Operation for WorkspaceSequence {
     const CAPABILITY: Capability = Capability::WorkspaceSequenceNamed;
     type Reply = WorkspaceSequenceReply;
+}
+
+/// Mounts an exact saved Claude transcript without starting its provider.
+#[derive(Serialize, Deserialize)]
+pub struct ChatOpenHistory {
+    pub session: crate::chat::Session,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ChatOpenHistoryReply {
+    pub session: crate::chat::Session,
+    pub snapshot: crate::chat::Snapshot,
+}
+
+impl Operation for ChatOpenHistory {
+    const CAPABILITY: Capability = Capability::ChatOpenHistory;
+    type Reply = ChatOpenHistoryReply;
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct PrepareTerminalTranscript {
+    pub terminal: TerminalId,
+    /// Applies the path during completion of this reservation on the same
+    /// connection. An ordinary spawn puts the returned path in its session.
+    pub pending_pane: Option<CardId>,
+}
+
+impl Operation for PrepareTerminalTranscript {
+    const CAPABILITY: Capability = Capability::PrepareTerminalTranscript;
+    type Reply = Option<std::path::PathBuf>;
 }
 
 /// A valid legacy envelope starts with a positive postcard protocol number.
@@ -120,6 +150,94 @@ mod tests {
     use std::fmt::Write as _;
 
     #[test]
+    fn saved_history_named_frames_match_the_recording() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/wire-formats/capabilities/chat.open_history.v1.json"
+        ))
+        .unwrap();
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let session = crate::chat::Session {
+            id: "00010203-0405-0607-0809-0a0b0c0d0e0f".parse().unwrap(),
+            launch: crate::chat::Launch {
+                provider: crate::agent::Provider::Claude,
+                recipe: crate::model::LaunchRecipe {
+                    program: "claude".into(),
+                    arguments: Vec::new(),
+                    working_directory: "/saved".into(),
+                    environment: Default::default(),
+                    unset_environment: Default::default(),
+                },
+                session_id: Some("abcdabcd-abcd-4abc-8abc-abcdabcdabcd".into()),
+                draft_model: None,
+            },
+            proof: None,
+            terminal: None,
+            owned_codex_listener: None,
+            native_continuity: Default::default(),
+        };
+        let mut attached = session.clone();
+        attached.proof = Some(proof.clone());
+        let snapshot = crate::chat::Snapshot {
+            generation: 5,
+            ready: true,
+            exited: true,
+            session_id: attached.launch.session_id.clone(),
+            read_only_reason: Some("saved history".into()),
+            ..Default::default()
+        };
+        let feature = ChatOpenHistory::CAPABILITY;
+        assert_eq!(fixture["feature"], feature.name());
+        let request = NamedEnvelope::new(
+            284,
+            41,
+            proof.clone(),
+            feature,
+            ChatOpenHistory {
+                session: session.clone(),
+            },
+        )
+        .unwrap();
+        let response = NamedEnvelope::new(
+            284,
+            41,
+            proof,
+            feature,
+            ChatOpenHistoryReply {
+                session: attached.clone(),
+                snapshot: snapshot.clone(),
+            },
+        )
+        .unwrap();
+        for (name, envelope) in [("request", request), ("response", response)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            let mut hex = String::new();
+            for byte in &bytes {
+                write!(hex, "{byte:02x}").unwrap();
+            }
+            assert_eq!(hex, fixture[name].as_str().unwrap());
+            let Frame::<ClientEnvelope>::Named(decoded) = Frame::decode(&bytes[4..]).unwrap()
+            else {
+                panic!("expected a named frame");
+            };
+            assert_eq!(decoded.capability(), Some(feature));
+            assert_eq!(decoded.request_id, 41);
+            if name == "request" {
+                let decoded: ChatOpenHistory = decoded.decode_payload().unwrap();
+                assert_eq!(decoded.session, session);
+            } else {
+                let decoded: ChatOpenHistoryReply = decoded.decode_payload().unwrap();
+                assert_eq!(decoded.session, attached);
+                assert_eq!(decoded.snapshot, snapshot);
+            }
+        }
+    }
+
+    #[test]
     fn workspace_sequence_named_frames_match_the_recording() {
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
             "../../../tests/fixtures/wire-formats/capabilities/workspace.sequence.named.v1.json"
@@ -173,5 +291,49 @@ mod tests {
         };
         let reply: <WorkspaceSequence as Operation>::Reply = decoded.decode_payload().unwrap();
         assert_eq!((reply.identity, reply.sequence), (identity, 12));
+    }
+
+    #[test]
+    fn terminal_prepare_transcript_frames_match_the_recording() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/wire-formats/capabilities/terminal.prepare_transcript.v1.json"
+        ))
+        .unwrap();
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = PrepareTerminalTranscript::CAPABILITY;
+        assert_eq!(fixture["feature"], feature.name());
+        let terminal = TerminalId::from_uuid(uuid::Uuid::from_u128(1));
+        let pane = CardId::from_uuid(uuid::Uuid::from_u128(2));
+        let path = Some(std::path::PathBuf::from(format!(
+            "/device/data/transcripts/{terminal}.log"
+        )));
+        let request = NamedEnvelope::new(
+            283,
+            41,
+            proof.clone(),
+            feature,
+            PrepareTerminalTranscript {
+                terminal,
+                pending_pane: Some(pane),
+            },
+        )
+        .unwrap();
+        let response = NamedEnvelope::new(283, 41, proof, feature, path.clone()).unwrap();
+        for (key, envelope) in [("request", &request), ("response", &response)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            let mut hex = String::new();
+            for byte in bytes {
+                write!(hex, "{byte:02x}").unwrap();
+            }
+            assert_eq!(hex, fixture[key].as_str().unwrap());
+        }
+        let decoded: <PrepareTerminalTranscript as Operation>::Reply =
+            response.decode_payload().unwrap();
+        assert_eq!(decoded, path);
     }
 }

@@ -16,7 +16,7 @@
 //! one. The item itself is untouched, so the raw command and its output stay
 //! one click away.
 
-mod shell;
+pub(crate) mod shell;
 
 use super::{Item, ItemContent, ToolStatus};
 use crate::agent::Provider;

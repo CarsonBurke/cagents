@@ -346,32 +346,46 @@ def lacks_change(root, base, head, path, history):
             parent = f"{commit}^"
             patch = file_patch(root, path, parent, commit, 3)
             header, *hunks = HUNK_START.split(patch)
+            whole_applies = None
             if any(re.search(rb"(?m)^-", hunk) for hunk in hunks):
                 # Preserve whole-patch detection when old text moves within
                 # the file, where the edits no longer have a shared location.
-                if applies("head", patch) and not applies("base", patch):
+                whole_applies = applies("head", patch)
+                if whole_applies and not applies("base", patch):
                     return commit, subject
-                if len(hunks) == 1:
-                    continue
             parent_to_base = None
             for hunk in hunks:
                 single = header + hunk
-                if not applies("head", single):
+                head_applies = (whole_applies if len(hunks) == 1 and whole_applies is not None
+                                else applies("head", single))
+                old, new = hunk_ranges(hunk)
+                removed, added = touched_lines(hunk, old.start, new.start)
+                if not head_applies and not (removed and added):
                     continue
                 if pr_patch is None:
                     pr_patch = file_patch(root, path, base, head, 0)
-                old, new = hunk_ranges(hunk)
-                removed, added = touched_lines(hunk, old.start, new.start)
                 if removed:
-                    # Locate the old text's site on main before comparing
-                    # the PR. A new copy elsewhere can fool Git's apply check.
-                    if parent_to_base is None:
-                        parent_to_base = list(diff_edits(file_patch(root, path, parent, base, 0)))
                     if pr_edits is None:
                         pr_edits = {(old.start, old.stop): [line[1:] for line in body if line.startswith(b"+")]
                                     for old, _, body in diff_edits(pr_patch)}
-                    if not restores_lines(removed, parent_to_base, pr_edits):
+                    if head_applies and len(hunks) > 1:
+                        # A copy elsewhere can fool Git apply. Check where
+                        # main removed the old lines before comparing the PR.
+                        if parent_to_base is None:
+                            parent_to_base = list(diff_edits(file_patch(root, path, parent, base, 0)))
+                        if restores_lines(removed, parent_to_base, pr_edits):
+                            return commit, subject
+                    if not added:
                         continue
+                    before = [line[1:] for line in hunk.split(b"\n")[1:] if line.startswith(b"-")]
+                    length = len(before)
+                    if not any(lines[:length] == before or lines[-length:] == before
+                               for lines in pr_edits.values()):
+                        continue
+                    if deleted is None:
+                        deleted = deleted_by(root, base, path, pr_patch)
+                    if restores_replacement(added, before, pr_edits, deleted.get(commit, {})):
+                        return commit, subject
                 else:
                     # Repeated context can make a retained addition apply
                     # again. Require a deletion blamed on this hunk's lines.
@@ -379,9 +393,8 @@ def lacks_change(root, base, head, path, history):
                         continue
                     if deleted is None:
                         deleted = deleted_by(root, base, path, pr_patch)
-                    if added.isdisjoint(deleted.get(commit, ())):
-                        continue
-                return commit, subject
+                    if not added.isdisjoint(deleted.get(commit, {})):
+                        return commit, subject
     return None
 
 
@@ -428,6 +441,39 @@ def restores_lines(removed, main_changes, pr_edits):
     return restored == len(removed)
 
 
+def restores_replacement(added, before, pr_edits, deleted):
+    """Match old text at the surviving replacement's position in the base.
+
+    Blame supplies original and current positions even when later commits
+    changed the surrounding context, so a second copy cannot supply the site.
+    """
+    first, last = min(added), max(added)
+    if last - first + 1 != len(added):
+        return False
+    sites = [deleted.get(line, ()) for line in range(first, last + 1)]
+    if any(len(site) != 1 for site in sites):
+        return False
+    positions = [next(iter(site)) for site in sites]
+    start = positions[0]
+    stop = start + len(positions)
+    if positions != list(range(start, stop)):
+        return False
+    if (start, stop) in pr_edits:
+        return pr_edits[start, stop] == before
+    if len(before) != stop - start:
+        return False
+    # An adjacent feature edit can merge into the same diff hunk. Only
+    # compare its edge when lines still align one-for-one at that boundary.
+    for (left, right), replacement in pr_edits.items():
+        if len(replacement) != right - left:
+            continue
+        if left == start and right > stop and replacement[:len(before)] == before:
+            return True
+        if right == stop and left < start and replacement[-len(before):] == before:
+            return True
+    return False
+
+
 def touched_lines(hunk, old, new):
     removed, added = set(), set()
     for line in hunk.split(b"\n")[1:]:
@@ -443,7 +489,7 @@ def touched_lines(hunk, old, new):
 
 
 def deleted_by(root, base, path, patch):
-    """Map commits to the original positions of lines PATCH deletes from BASE.
+    """Map each deleted line's originating commit and position to its base positions.
 
     A line HEAD writes again elsewhere in the file is moved, not deleted, each
     written line accounting for one deleted line of the same text.
@@ -465,12 +511,12 @@ def deleted_by(root, base, path, patch):
             added[text] -= 1
         else:
             ranges += ["-L", f"{number},{number}"]
-    commits = collections.defaultdict(set)
+    commits = collections.defaultdict(lambda: collections.defaultdict(set))
     if ranges:
         blame = git(root, "--literal-pathspecs", "blame", "--porcelain", *ranges, base, "--", path,
                     text=False).stdout
-        for match in re.finditer(rb"(?m)^([0-9a-f]{40,64}) (\d+) \d+(?: \d+)?$", blame):
-            commits[match[1].decode("ascii")].add(int(match[2]) - 1)
+        for match in re.finditer(rb"(?m)^([0-9a-f]{40,64}) (\d+) (\d+)(?: \d+)?$", blame):
+            commits[match[1].decode("ascii")][int(match[2]) - 1].add(int(match[3]) - 1)
     return commits
 
 

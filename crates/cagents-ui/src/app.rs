@@ -430,6 +430,8 @@ enum NoticeKey {
     ChatReattach,
     /// A window whose first startup could not verify its recovered workspace.
     StartupRecovery,
+    /// Saved panes that still need attention after the window opens.
+    StartupPaneRecovery,
     ClipboardRead,
     /// A job whose update could not be verified.
     UpdateVerification(String),
@@ -2339,11 +2341,10 @@ fn terminal_session_with_id(launch: LaunchRecipe, id: TerminalId) -> TerminalSes
 }
 
 fn terminal_transcript_path(id: TerminalId) -> Option<PathBuf> {
-    instance::project_dirs().map(|dirs| {
-        dirs.data_dir()
-            .join("transcripts")
-            .join(format!("{id}.log"))
-    })
+    if crate::device::is_remote() {
+        return None;
+    }
+    crate::terminal::transcript_path(id)
 }
 
 fn terminal_exit(exit_code: u32, signal: Option<&str>) -> TerminalExit {
@@ -2467,7 +2468,7 @@ fn fresh_terminal_relaunch(session: &TerminalSession) -> Result<TerminalSession,
 /// for a provider sign-in, whose screen can carry a pasted authorization
 /// code.
 fn transcript_path_for(recipe: &LaunchRecipe, id: TerminalId) -> Option<PathBuf> {
-    if account_ui::is_sign_in(recipe) {
+    if crate::account::login::is_sign_in(recipe) {
         return None;
     }
     terminal_transcript_path(id)
@@ -3440,6 +3441,7 @@ fn repository_action_allowed_while_modal(action: &RepositoryAction) -> bool {
             | RepositoryAction::DiffBasisResolved { .. }
             | RepositoryAction::DiffBasisRefreshed { .. }
             | RepositoryAction::SaveFinished { .. }
+            | RepositoryAction::DeviceSaveFinished { .. }
             | RepositoryAction::RetainedSaveFinished { .. }
             // A dropped page render leaves the viewer reading "Rendering
             // page" for a page it will never draw, because the fence that
@@ -18954,6 +18956,9 @@ impl Cagents {
                     tracing::enabled!(target: "cagents::terminal_pipeline", tracing::Level::DEBUG)
                         .then(Instant::now);
                 let (task, wake_projection) = self.drain_terminal_update(card, generation);
+                if wake_projection != Projection::Full {
+                    self.reconcile_startup_card_notice(card);
+                }
                 projection = wake_projection;
                 if let Some(started) = started {
                     let activity_sequence = match self.cards.get(&card) {
@@ -21136,9 +21141,20 @@ impl Cagents {
             }
             Message::NativeWindowAction(action) => Task::done(cosmic::Action::Cosmic(action)),
             Message::ChatUi(action) => {
+                let history_wake = match &action {
+                    chat_ui::Action::Wake(target, crate::chat::client::Wake::Changed) => {
+                        Some(target.card)
+                    }
+                    _ => None,
+                };
                 let (task, chat_projection) = self.update_chat_ui(action);
                 if let Some(chat_projection) = chat_projection {
                     projection = chat_projection;
+                }
+                if let Some(card) = history_wake
+                    && projection != Projection::Full
+                {
+                    self.reconcile_startup_card_notice(card);
                 }
                 task
             }
@@ -21475,6 +21491,9 @@ impl Cagents {
         self.sync_popup_keyboard_nav();
         self.report_status_notice();
         self.resolve_card_notices();
+        if projection == Projection::Full && !camera_only {
+            self.reconcile_startup_pane_notice();
+        }
         self.retire_pane_follow_notice();
         // A canonical save can arrive before the retry reply. Restore input
         // after either path retires the focused Retry save control.
@@ -22063,7 +22082,8 @@ fn open_terminal(
     retry_source: Option<crate::workspace_model::views::CapturedTerminalSource>,
 ) -> Result<StartedTerminal, String> {
     let recovery_lease = recovered.recovery_lease;
-    let session = recovered.session;
+    let mut session = recovered.session;
+    let mut expected_host = recovered.expected_host;
     // A daemon the recovery already proved ready isn't proven again; the
     // worker's own connection is the attachment's. One that died since is
     // therefore not started again here: its attach fails, and only a
@@ -22094,23 +22114,42 @@ fn open_terminal(
             HostedTerminalHandle::connect_at(socket, session.id, Some(proof), wake)
         }
         TerminalStartMode::Spawn(recipe) => {
-            let mut session = session.clone();
-            session.launch = recipe;
+            if crate::device::is_remote()
+                && session.transcript_path.is_none()
+                && !crate::account::login::is_sign_in(&recipe)
+            {
+                let mut client = crate::control::ControlClient::connect(&socket)
+                    .map_err(|error| error.reason())?;
+                if expected_host
+                    .as_ref()
+                    .is_some_and(|proof| proof != client.proof())
+                {
+                    return Err(
+                        "The terminal service changed. Try starting the terminal again.".into(),
+                    );
+                }
+                session.transcript_path = client
+                    .prepare_terminal_transcript(session.id, None)
+                    .map_err(|error| error.reason())?;
+                expected_host = Some(client.proof().clone());
+            }
+            let mut launch = session.clone();
+            launch.launch = recipe;
             if let Some(capture) = retry_source {
                 HostedTerminalHandle::retry_shared_at(
                     socket,
-                    session,
+                    launch,
                     config,
-                    recovered.expected_host,
+                    expected_host,
                     capture,
                     wake,
                 )
             } else {
                 HostedTerminalHandle::attach_or_spawn_at(
                     socket,
-                    session,
+                    launch,
                     config,
-                    recovered.expected_host,
+                    expected_host,
                     wake,
                 )
             }

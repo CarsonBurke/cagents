@@ -64,11 +64,7 @@ pub struct Resume {
 /// so its resume is still offered and sent.
 fn advanced(checks: Vec<(crate::chat::Launch, ResumePoint)>) -> Vec<bool> {
     if crate::device::is_remote() {
-        let count = checks.len();
-        return cagents_conversation_history::remote::advanced(checks).unwrap_or_else(|error| {
-            tracing::warn!(%error, "the device couldn't say whether interrupted conversations moved on");
-            vec![false; count]
-        });
+        return cagents_conversation_history::remote::advanced(checks);
     }
     checks
         .iter()

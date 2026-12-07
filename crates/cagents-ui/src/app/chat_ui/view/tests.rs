@@ -2356,14 +2356,21 @@ fn a_working_turn_shows_one_activity_indicator_on_its_newest_live_row() {
     let blank = (None, " ".to_owned());
     let turn = runtime.turns.last().unwrap();
     // A command still running while the agent thinks: the thought is the
-    // newest work, so the strip keeps its glyph and the closing line
-    // keeps its place empty.
+    // newest work, listed in the closed strip, so the strip carries the
+    // indicator and the closing line keeps its place empty.
     assert_eq!(turn.glyph(), Some(chat::ToolStatus::Running.into()));
     assert!(!turn.summary.contains(" · working"));
     assert_eq!(
         runtime.strip_status(turn),
+        Some(chat::ToolStatus::Running.into())
+    );
+    // Open, the thought's own row spins, and the strip leaves it to it.
+    runtime.tool_groups_expanded = true;
+    assert_eq!(
+        runtime.strip_status(runtime.turns.last().unwrap()),
         Some(disclosure::Status::Working)
     );
+    runtime.tool_groups_expanded = false;
     assert!(runtime.work_shown(None));
     assert_eq!(closing(&runtime), blank);
     assert_eq!(
@@ -2393,12 +2400,22 @@ fn a_working_turn_shows_one_activity_indicator_on_its_newest_live_row() {
     Arc::make_mut(&mut runtime.snapshot).subagents.clear();
 
     // The command left running in the background while the agent goes
-    // on to newer steps: one group per stretch of tools, and only the
-    // newest work carries the indicator, whichever group holds it.
+    // on, after saying so, to newer steps: one group per stretch of tools,
+    // and only the newest work carries the indicator, whichever group
+    // holds it.
+    let said = item(
+        "said",
+        chat::Role::Assistant,
+        ItemContent::Text {
+            text: "The tests run in the background.".into(),
+            thinking: false,
+            phase: chat::Phase::Commentary,
+        },
+    );
     let next = command("c2", chat::ToolStatus::Running);
     Arc::make_mut(&mut runtime.snapshot)
         .items
-        .push(Arc::new(next.clone()));
+        .extend([Arc::new(said), Arc::new(next.clone())]);
     regroup(&mut runtime);
     assert_eq!(runtime.turns.len(), 2);
     let (older, newer) = (&runtime.turns[0], &runtime.turns[1]);
@@ -2415,7 +2432,7 @@ fn a_working_turn_shows_one_activity_indicator_on_its_newest_live_row() {
 
     // Between steps nothing in the transcript is live, so the closing
     // line says what the agent is doing, and no strip spins beside it.
-    Arc::make_mut(&mut runtime.snapshot).items[3] =
+    Arc::make_mut(&mut runtime.snapshot).items[4] =
         Arc::new(command("c2", chat::ToolStatus::Succeeded));
     regroup(&mut runtime);
     assert!(!runtime.work_shown(None));
@@ -5519,7 +5536,12 @@ fn a_one_command_strip_stays_on_one_line_with_its_duration_in_view() {
     };
     let (runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
     let turn = &runtime.turns[0];
-    assert!(turn.summary.starts_with("Ran cd ~/.local/share/cagents"));
+    // The leading `cd` is taken off: the row names what ran there.
+    assert!(
+        turn.summary.starts_with("Ran f=transcript.jsonl;"),
+        "{}",
+        turn.summary
+    );
     let renderer = crate::app::tests::headless_renderer();
     let one_line = {
         let mut short = turn.clone();
@@ -13062,8 +13084,8 @@ fn a_timeline_keeps_one_pitch_and_one_size_down_to_the_reply() {
         "command",
         chat::Role::Assistant,
         ItemContent::Command {
-            label: "Read the fixture".into(),
-            command: "cat fixture".into(),
+            label: "Build the fixture".into(),
+            command: "make fixture".into(),
             working_directory: "/project".into(),
             action: chat::CommandAction::Run,
             status: chat::ToolStatus::Succeeded,
@@ -13078,8 +13100,8 @@ fn a_timeline_keeps_one_pitch_and_one_size_down_to_the_reply() {
         "notes",
         chat::Role::Assistant,
         ItemContent::Command {
-            label: "Read the notes".into(),
-            command: "cat notes".into(),
+            label: "Build the notes".into(),
+            command: "make notes".into(),
             working_directory: "/project".into(),
             action: chat::CommandAction::Run,
             status: chat::ToolStatus::Succeeded,
@@ -13211,7 +13233,7 @@ fn a_timeline_keeps_one_pitch_and_one_size_down_to_the_reply() {
                     || text.starts_with("Sidebar direction ")
                     || text.starts_with("Thought")
                     || text.starts_with("Thinking")
-                    || text.starts_with("Ran cat ")
+                    || text.starts_with("Ran make ")
                     || text.starts_with("Weighing the drafts")
                     || summary.as_deref() == Some(text.as_str())
             })
@@ -14115,6 +14137,8 @@ fn a_new_accent_builds_the_transcript_rows_again() {
         );
         rows.children
             .iter()
+            // The gaps between rows draw nothing to tint.
+            .filter(|row| row.revision != u64::from(row.estimate.to_bits()))
             .map(|row| row.revision)
             .collect::<Vec<_>>()
     };
@@ -15057,4 +15081,80 @@ fn a_stop_on_its_way_says_so_and_is_not_offered_again() {
         None,
         "a later stop has not been repeated"
     );
+}
+
+/// An agent's words start where the glyphs of the timeline's rows sit, so
+/// its narration and lists and the work between them share one left edge
+/// rather than two a few pixels apart.
+#[test]
+fn narration_starts_where_the_timeline_glyphs_do() {
+    let ran = chat::Item {
+        id: "ran".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Command {
+            label: String::new(),
+            command: "cargo check".into(),
+            working_directory: String::new(),
+            action: chat::CommandAction::Run,
+            status: chat::ToolStatus::Succeeded,
+            exit_code: Some(0),
+            duration_ms: None,
+            output: String::new(),
+        },
+        at: None,
+        started_at: None,
+    };
+    let items = [
+        said("ask", chat::Role::User, "Make the charts available."),
+        ran,
+        said("note", chat::Role::Assistant, "The build passes."),
+        said(
+            "list",
+            chat::Role::Assistant,
+            "- Charts render\n- Reports post",
+        ),
+    ];
+    let (runtime, _handle) = frame_cost::live_runtime(&items);
+    let mut element = runtime.find_turn_view_for_test();
+    let renderer = crate::app::tests::headless_renderer();
+    let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(720.0, 2000.0));
+    let texts = operated(
+        &mut element,
+        &mut tree,
+        &node,
+        &renderer,
+        PlacedTexts::default(),
+    );
+    let (_, row) = texts
+        .0
+        .iter()
+        .find(|(text, _)| text == "Ran cargo check")
+        .expect("the command's row");
+    // The row's glyph leads its words by its own width and the row's gap.
+    let glyph = row.x - f32::from(design::LEADING_ICON_SIZE) - step::GAP_S;
+    let prose = operated(
+        &mut element,
+        &mut tree,
+        &node,
+        &renderer,
+        PlacedProse::default(),
+    );
+    let at = |words: &str| {
+        prose
+            .0
+            .iter()
+            .find(|(text, _)| text == words)
+            .unwrap_or_else(|| panic!("{words:?} in {:?}", prose.0))
+            .1
+    };
+    let note = at("The build passes.");
+    assert!(
+        (note.x - glyph).abs() < 0.5,
+        "narration starts at {}, the row's glyph at {glyph}",
+        note.x
+    );
+    // A list's items hang from their bullets, which stand inside that edge.
+    let item = at("Charts render");
+    assert!(item.x > glyph + 4.0, "{} against {glyph}", item.x);
+    assert_eq!(item.x, at("Reports post").x);
 }

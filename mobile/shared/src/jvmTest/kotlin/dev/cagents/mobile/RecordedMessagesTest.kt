@@ -231,6 +231,10 @@ class RecordedMessagesTest {
         assertEquals("opus", state.model)
         assertEquals(PlanStatus.Active, state.plan.single().status)
         assertEquals("Also run clippy", state.queued.single().text)
+        assertFalse(state.queued.single().withAgent)
+        val withAgent = event<Event.Conversation>("event conversation with agent").update.state.queued.single()
+        assertEquals("Only the unit tests", withAgent.text)
+        assertTrue(withAgent.withAgent)
         assertEquals(ToolStatus.Running, state.subagents.single().status)
 
         val request = state.requests.single()

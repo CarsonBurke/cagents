@@ -6,20 +6,25 @@ Existing system and linked homes are left unchanged.
 ## Reading usage from the CLI
 
 ```sh
+cagents account list
 cagents account info --json
 cagents account info --provider codex --json
 cagents account info --account codex/system --refresh --json
 ```
 
-`account info` reads account registry metadata and the usage observations the
-selected daemon already has. It does not sign in, inspect credential files,
-start a provider conversation, or probe providers by default. OMP allowances
-come from its bounded, read-only `usage_history` query. The human output is
-concise; `--json` uses the normal stable CLI envelope and includes each account's
-ID, provider, registered and observed identities, plan, allowance windows,
-credits, source, observation time, age, and stale/reset indicators.
-Reset inventory includes each grant's scope, count, expiry where reported,
-and whether it can be used now.
+`account list` gives one row per account with its plan, what is left of the
+window that limits it most, and when that window resets. `account info` gives
+every window, reset inventory and extra usage. Both read account registry
+metadata and the usage observations the selected daemon already has. Neither
+signs in, inspects credential files, starts a provider conversation, or probes
+providers by default. OMP allowances come from its bounded, read-only
+`usage_history` query. The human output gives times relative to now, with the
+local time of each reset; `--json` uses the normal stable CLI envelope and
+includes each account's ID, provider, registered and observed identities, the
+plan as the app names it (`plan`) beside the reported fields it comes from,
+allowance windows, credits, source, observation time, age, and stale/reset
+indicators. Reset inventory includes each grant's scope, count, expiry where
+reported, and whether it can be used now.
 
 Claude plan badges prefer the profile's reported display name. A matching-family
 reported tier adds its multiplier, such as Max 5x or Max 20x. A legacy Max tier

@@ -27,6 +27,9 @@ pub mod muse;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub use muse::offers_model as muse_offers_model;
 mod omp;
+#[cfg(all(feature = "host", any(target_os = "linux", test)))]
+pub(crate) use omp::explicit_session_directory as omp_explicit_session_directory;
+pub(crate) use omp::prompt_namespace as omp_prompt_namespace;
 
 #[cfg(feature = "host")]
 pub mod observe;
