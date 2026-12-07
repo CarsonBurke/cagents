@@ -11,7 +11,7 @@ use sctk::reexports::client::protocol::wl_keyboard::{
 use sctk::reexports::client::protocol::wl_seat::WlSeat;
 use sctk::reexports::client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
 use tracing::warn;
-use winit_common::xkb::{Context, XkbState, raw_keycode_to_physicalkey};
+use winit_common::xkb::{Context, XkbState, scancode_to_physicalkey};
 use winit_core::event::{ElementState, WindowEvent};
 use winit_core::keyboard::{ModifiersState, PhysicalKey};
 
@@ -321,7 +321,8 @@ fn keyboard_layout(context: &mut Context, group: u32) -> Option<KeyboardLayout> 
     Some(
         (first..=last)
             .filter_map(|code| {
-                let physical = raw_keycode_to_physicalkey(code);
+                // XKB keycodes start eight higher than evdev scancodes.
+                let physical = scancode_to_physicalkey(code.saturating_sub(8));
                 let base = character(&mut base, code);
                 let shifted = character(&mut shifted, code);
                 (base.is_some() || shifted.is_some()).then_some((physical, base, shifted))
