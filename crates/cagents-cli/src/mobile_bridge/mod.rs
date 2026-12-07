@@ -108,8 +108,12 @@ fn serve(socket: &Path, input: &mut impl BufRead, outbox: &Outbox) -> Result<(),
             .register_mobile_bridge(endpoints)
             .map_err(|error| format!("Could not register the phone connection: {error}"))?;
     }
-    outbox.send(api::ServerLine::Welcome(welcome(api_version, push::key())));
-    let mut bridge = Bridge::new(socket.to_owned(), control, outbox.clone());
+    let offer = push::Offer::new();
+    outbox.send(api::ServerLine::Welcome(welcome(
+        api_version,
+        offer.as_ref().map(push::Offer::welcome),
+    )));
+    let mut bridge = Bridge::new(socket.to_owned(), control, outbox.clone(), offer);
     loop {
         let line = match read_line(input) {
             Ok(Some(line)) => line,
@@ -508,10 +512,17 @@ struct Bridge {
     detail: Arc<details::Shared>,
     terminal: Option<terminal::Watch>,
     outbox: Outbox,
+    /// What the welcome offered for push wake, if anything.
+    push: Option<push::Offer>,
 }
 
 impl Bridge {
-    fn new(socket: PathBuf, control: ControlClient, outbox: Outbox) -> Self {
+    fn new(
+        socket: PathBuf,
+        control: ControlClient,
+        outbox: Outbox,
+        push: Option<push::Offer>,
+    ) -> Self {
         Self {
             socket,
             control,
@@ -523,6 +534,7 @@ impl Bridge {
             detail: Arc::default(),
             terminal: None,
             outbox,
+            push,
         }
     }
 
@@ -553,12 +565,22 @@ impl Bridge {
                 endpoint,
                 p256dh,
                 auth,
-            } => push::register(&phone, &endpoint, &p256dh, &auth)
-                .map(|()| Answered::Now)
-                .map_err(Failure::Refused),
-            api::Call::UnregisterPush { phone } => push::unregister(&phone)
-                .map(|()| Answered::Now)
-                .map_err(Failure::Refused),
+                signature,
+            } => push::register(
+                self.push.as_ref(),
+                &phone,
+                &endpoint,
+                &p256dh,
+                &auth,
+                &signature,
+            )
+            .map(|()| Answered::Now)
+            .map_err(Failure::Refused),
+            api::Call::UnregisterPush { phone, signature } => {
+                push::unregister(self.push.as_ref(), &phone, &signature)
+                    .map(|()| Answered::Now)
+                    .map_err(Failure::Refused)
+            }
             api::Call::WatchSessions {} => {
                 drop(self.sessions.take());
                 self.sessions = Some(overview::Watch::start(

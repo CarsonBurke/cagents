@@ -1378,6 +1378,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "crossbeam-channel",
+ "ed25519-dalek",
  "imara-diff",
  "libc",
  "png 0.18.1",

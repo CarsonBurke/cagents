@@ -60,6 +60,7 @@ fn a_phone_from_before_features_still_connects_and_keeps_its_details() {
 fn every_advertised_feature_is_named_and_the_legacy_flag_agrees() {
     let push = api::PushKey {
         vapid: "BKey".into(),
+        challenge: "Challenge".into(),
     };
     let welcome = welcome(api::API_VERSION, Some(push.clone()));
     assert!(welcome.features.contains(&api::Feature::PushWake));
