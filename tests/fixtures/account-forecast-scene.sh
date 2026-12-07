@@ -10,7 +10,10 @@
 # For each theme in THEMES (default "light dark") it relaunches the app on
 # fresh figures and fresh history, and takes its shots: the popover, the
 # pane, and the pane with the pointer over its chart where the side draws
-# one. Shots are named after the theme, such as dark-pane.
+# one; where the side has them, the pane at a week either side of now and
+# filtered to Codex by its provider chip. Shots are named after the theme,
+# such as dark-pane. CODEX_FIGURES sets the accounts' figures, as for
+# account-usage-scene.sh.
 set -euo pipefail
 . "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh"
 require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixture/home}"
@@ -40,6 +43,15 @@ await() {
     "$ne" drive wait "$@" >/dev/null && return
     step "unread-${theme:-start}-${1//[^A-Za-z]/}"
     "$ne" shot "${theme:-start}-unread-${1//[^A-Za-z]/}" >/dev/null || :
+}
+locate() { # condition point: the point, from the first run read on screen
+    # meeting the condition, both Python expressions over text, x, y, w, h
+    "$ne" drive --json observe 2>/dev/null | python3 -I -c 'import json, sys
+for run in json.load(sys.stdin)["runs"]:
+    text, x, y, w, h = run["text"].strip(), run["x"], run["y"], run["width"], run["height"]
+    if eval(sys.argv[1]):
+        print("%d,%d" % eval(sys.argv[2]))
+        break' "$1" "$2" || :
 }
 relaunch() { # theme
     if "$ne" drive observe 2>/dev/null | rg -F Projects >/dev/null; then
@@ -75,27 +87,37 @@ for theme in ${THEMES:-light dark}; do
     shot popover keep-pointer
     # Its pop-out button, the icon at the right end of its "Codex" title row,
     # opens the pane. The popover's height depends on what the account
-    # reports, so it is found from the title rather than a fixed point.
-    popout=$("$ne" drive --json observe 2>/dev/null |
-        python3 -I -c 'import json, sys
-for run in json.load(sys.stdin)["runs"]:
-    if run["text"].strip() == "Codex" and run["x"] < 400 and run["y"] > 300:
-        print("%d,%d" % (run["x"] + 254, run["y"] + run["height"] / 2 + 8))
-        break' || :)
-    "$ne" drive click "${popout:-309,561}" >/dev/null
+    # reports, so the row is found from the title. The popover's left edge is
+    # fixed, and the text reader sometimes joins the provider icon to the
+    # title, so only the title's height is read from it.
+    popout=$(locate 'text.endswith("Codex") and x < 400 and y > 300' '312, y + h / 2 + 8')
+    "$ne" drive click "${popout:-312,561}" >/dev/null
     await 'Add account' --timeout 15
     sleep 2
     shot pane
     # Over the chart, where this side draws one: left of its Now rule.
-    now=$("$ne" drive --json observe 2>/dev/null |
-        python3 -I -c 'import json, sys
-for run in json.load(sys.stdin)["runs"]:
-    if run["text"].strip() == "Now":
-        print("%d,%d" % (run["x"] - 140, run["y"] + 60))
-        break' || :)
+    now=$(locate 'text == "Now"' 'x - 140, y + 60')
     if [ -n "$now" ]; then
         "$ne" drive hover "$now" >/dev/null
         shot pane-hover keep-pointer
+    fi
+    # Where this side has them: a week either side of now, from the toggle
+    # under the chart, whose unselected half the text reader may not read.
+    week=$(locate '"days" in text and x > 1200' 'x + 66, y + h / 2')
+    if [ -n "$week" ]; then
+        "$ne" drive click "$week" >/dev/null
+        sleep 1
+        shot pane-week
+        "$ne" drive click "$(( ${week%%,*} - 50 )),${week##*,}" >/dev/null
+    fi
+    # Then only the Codex card, by its provider chip.
+    chip=$(locate 'text.startswith("Codex") and y < 140' 'x + w / 2, y + h / 2')
+    if [ -n "$chip" ]; then
+        "$ne" drive click "$chip" >/dev/null
+        sleep 1
+        shot pane-codex
+        all=$(locate 'text.startswith("All") and y < 140' 'x + w / 2, y + h / 2')
+        "$ne" drive click "${all:-295,112}" >/dev/null
     fi
 done
 
@@ -103,12 +125,8 @@ done
 # times, so a --ui-trace session logs the frames hovering it costs. The sweep
 # covers the same points on a side without a chart.
 if [ -n "${MEASURE:-}" ]; then
-    y=$("$ne" drive --json observe 2>/dev/null |
-        python3 -I -c 'import json, sys
-for run in json.load(sys.stdin)["runs"]:
-    if run["text"].strip() == "Now":
-        print(run["y"] + 60)
-        break' || :)
+    y=$(locate 'text == "Now"' '0, y + 60')
+    y=${y#*,}
     y=${y:-470}
     echo "measure start $(date +%s) y=$y"
     for pass in 1 2 3; do

@@ -18,14 +18,75 @@ use crate::account::{
     self, Account, AccountId, UsageSnapshot, UsageStatus, WindowKind,
     cache::Cache,
     history::{UsageHistory, WindowHistory},
+    routing::{self, CommandAccount, CommandVariant, RoutingBasis, ScoredWindow},
 };
 use crate::agent::Provider;
 
 /// How far ahead a pool running dry is looked for: one weekly period.
 const HORIZON: u64 = 7 * 86_400;
 
-/// How far back and ahead a chart reaches.
-const CHART_SPAN: u64 = 3 * 86_400;
+/// How far back and ahead an account's own chart, in the popover,
+/// reaches.
+const ACCOUNT_CHART_SPAN: u64 = 3 * 86_400;
+
+/// How far back and ahead a provider's pooled chart reaches, as the reader
+/// picks it beneath the chart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChartRange {
+    #[default]
+    ThreeDays,
+    SevenDays,
+}
+
+impl ChartRange {
+    pub const ALL: [Self; 2] = [Self::ThreeDays, Self::SevenDays];
+
+    /// The span either side of now, in seconds.
+    pub const fn seconds(self) -> u64 {
+        match self {
+            Self::ThreeDays => 3 * 86_400,
+            Self::SevenDays => 7 * 86_400,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ThreeDays => "3 days",
+            Self::SevenDays => "7 days",
+        }
+    }
+}
+
+/// The account with the most to spare: the most of its allowance left
+/// beyond the share of its window's time still to run, as automation
+/// routing scores accounts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NextUp {
+    pub account: AccountId,
+    /// The allowance it has left, in basis points.
+    pub remaining_basis_points: u16,
+    /// How much of the window's time is still to run, in basis points.
+    pub window_remaining_basis_points: u16,
+    /// The window it was judged by.
+    pub window: ScoredWindow,
+}
+
+impl NextUp {
+    /// Why it is next, in a few words: `64% left with 30% of its week to
+    /// go`.
+    pub(super) fn caption(&self) -> String {
+        let percent = |basis_points: u16| format!("{:.0}%", f64::from(basis_points) / 100.0);
+        let period = match self.window {
+            ScoredWindow::Session => "session",
+            ScoredWindow::Weekly | ScoredWindow::Other => "week",
+        };
+        format!(
+            "{} left with {} of its {period} to go",
+            percent(self.remaining_basis_points),
+            percent(self.window_remaining_basis_points)
+        )
+    }
+}
 
 /// One account's forecasts.
 #[derive(Debug, Clone, PartialEq)]
@@ -61,6 +122,10 @@ pub struct ProviderForecast {
 pub struct Forecasts {
     pub accounts: BTreeMap<AccountId, AccountForecast>,
     pub providers: BTreeMap<Provider, ProviderForecast>,
+    /// Each provider's account with the most to spare, where there is a
+    /// choice. Kept apart from the pools, since a provider whose accounts
+    /// report only a session window has no weekly pool but still a choice.
+    pub next_up: BTreeMap<Provider, NextUp>,
     /// The history file's modification time when it was read, so an
     /// unchanged file is not read again.
     stamp: Option<SystemTime>,
@@ -76,6 +141,12 @@ pub(super) struct Input {
     pub snapshot: Option<UsageSnapshot>,
     /// Whether the pane lists the account, so it counts toward its pool.
     pub listed: bool,
+    /// Whether new work may start on it: it is not archived, its home is
+    /// there, and its login is not in dispute.
+    pub enabled: bool,
+    /// Whether there is positive evidence it is signed in: a reading that
+    /// does not ask for a login, from a home that is set up.
+    pub signed_in: bool,
 }
 
 /// The tightest window of `kind`, apart from model pools, as the table
@@ -89,13 +160,73 @@ fn window_of(snapshot: &UsageSnapshot, kind: WindowKind) -> Option<&account::Usa
     )
 }
 
+/// The account with the most to spare among the listed accounts of
+/// `provider` in `inputs`, as of `now`, Unix milliseconds: the one
+/// [`routing::route_command`] picks by pace surplus, where it has at least
+/// two to choose between, chose by pace rather than for want of a figure,
+/// and the winner is ahead of its window's pace.
+///
+/// This is advice. New conversations do not launch through
+/// `route_command` (automatic accounts switch only once one runs out; see
+/// issue #7137), so the pane must not claim routing starts the next one
+/// here.
+fn next_up(inputs: &[Input], provider: Provider, now: u64) -> Option<NextUp> {
+    let accounts: Vec<CommandAccount> = inputs
+        .iter()
+        .filter(|input| {
+            input.listed && input.account.provider == provider && !input.account.is_brokered()
+        })
+        .map(|input| CommandAccount {
+            id: &input.id,
+            provider,
+            label: None,
+            enabled: input.enabled,
+            signed_in: input.signed_in,
+            usage: input.snapshot.as_ref(),
+            antigravity_models: None,
+            // The pane knows of no launch since the reading beyond what the
+            // live reports already moved; routing's in-flight estimate is
+            // for a batch of launches it is about to make.
+            runs_since_reading: 0,
+        })
+        .collect();
+    if accounts.len() < 2 {
+        return None;
+    }
+    let variant = CommandVariant {
+        provider,
+        model: None,
+        effort: None,
+    };
+    let evaluation = routing::route_command(&[variant], &accounts, None, now);
+    let chosen = evaluation.chosen()?;
+    let Ok(RoutingBasis::Pace(score)) = &chosen.outcome else {
+        return None;
+    };
+    // Behind its window's pace, the best is still not worth recommending.
+    if score.surplus_basis_points() <= 0 {
+        return None;
+    }
+    evaluation
+        .alternatives()
+        .any(|(candidate, _)| candidate.outcome.is_ok())
+        .then(|| NextUp {
+            account: chosen.account.clone(),
+            remaining_basis_points: score.effective_remaining_basis_points(),
+            window_remaining_basis_points: score.window_remaining_basis_points,
+            window: score.window,
+        })
+}
+
 /// Reads the history again if its file changed since `previous` read it,
-/// and forecasts `inputs` as of `now`, Unix milliseconds. Blocking.
+/// and forecasts `inputs` as of `now`, Unix milliseconds, with pooled
+/// charts reaching `range` either side of now. Blocking.
 pub(super) fn compute(
     inputs: Vec<Input>,
     cache: &Cache,
     previous: &Forecasts,
     now: u64,
+    range: ChartRange,
 ) -> Forecasts {
     let stamp = std::fs::symlink_metadata(cache.history_path())
         .and_then(|metadata| metadata.modified())
@@ -105,6 +236,26 @@ pub(super) fn compute(
     } else {
         Arc::new(cache.history(now))
     };
+    forecast(inputs, history, stamp, previous, now, range)
+}
+
+/// [`compute`] from `history`, read when its file had the modification
+/// time `stamp`.
+fn forecast(
+    inputs: Vec<Input>,
+    history: Arc<UsageHistory>,
+    stamp: Option<SystemTime>,
+    previous: &Forecasts,
+    now: u64,
+    range: ChartRange,
+) -> Forecasts {
+    let next_ups: BTreeMap<Provider, NextUp> = inputs
+        .iter()
+        .map(|input| input.account.provider)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .filter_map(|provider| Some((provider, next_up(&inputs, provider, now)?)))
+        .collect();
     let now_secs = now / 1_000;
     let stale_after = account::schedule::DISPLAY_STALE_AFTER / 1_000;
     let mut accounts = BTreeMap::new();
@@ -142,7 +293,7 @@ pub(super) fn compute(
                 history: weekly_series,
                 forecast: weekly,
             };
-            let plot = chart::plot(&[member], now_secs, CHART_SPAN, CHART_SPAN);
+            let plot = chart::plot(&[member], now_secs, ACCOUNT_CHART_SPAN, ACCOUNT_CHART_SPAN);
             let run_out = match weekly.verdict {
                 Verdict::RunsOut { at, .. } => Some(at),
                 _ => None,
@@ -213,7 +364,7 @@ pub(super) fn compute(
                 .iter()
                 .filter_map(|member| Some(member.history?.points.last()?.until))
                 .max();
-            let plot = chart::plot(&chart_members, now_secs, CHART_SPAN, CHART_SPAN);
+            let plot = chart::plot(&chart_members, now_secs, range.seconds(), range.seconds());
             let run_out = match pool.verdict {
                 PoolVerdict::RunsOut { at } => Some(at),
                 _ => None,
@@ -236,6 +387,7 @@ pub(super) fn compute(
     let mut forecasts = Forecasts {
         accounts,
         providers,
+        next_up: next_ups,
         stamp,
         history: history.clone(),
     };
@@ -761,6 +913,169 @@ mod tests {
         )
         .unwrap();
         assert_eq!(unread.detail, "Not enough readings yet for a forecast.");
+    }
+
+    const NOW_MS: u64 = NOW * 1_000;
+    const DAY: u64 = 86_400;
+
+    /// A listed Claude account `key` that has used `used` of a weekly
+    /// window resetting `resets_in` seconds from now.
+    fn input(key: u128, used: f32, resets_in: u64) -> Input {
+        let account = Account::managed(
+            Provider::Claude,
+            uuid::Uuid::from_u128(key),
+            std::path::PathBuf::from(format!("/cagents-forecast-test/{key}")),
+        );
+        let mut snapshot = UsageSnapshot::state(UsageStatus::Ok, "", NOW_MS);
+        snapshot.windows = vec![account::UsageWindow {
+            key: "weekly".into(),
+            kind: WindowKind::Weekly,
+            label: "Weekly".into(),
+            used,
+            resets_at: Some((NOW + resets_in) as i64),
+            span_secs: Some(7 * DAY),
+            binding: false,
+        }];
+        Input {
+            id: account.id(),
+            name: format!("account {key}"),
+            account,
+            snapshot: Some(snapshot),
+            listed: true,
+            enabled: true,
+            signed_in: true,
+        }
+    }
+
+    #[test]
+    fn next_up_is_the_account_with_the_most_to_spare_before_its_reset() {
+        // More left, but most of its week still to go: 80% against 86%.
+        let fuller = input(1, 0.2, 6 * DAY);
+        // Less left, with less than half its week to go: 60% against 43%.
+        let sparer = input(2, 0.4, 3 * DAY);
+        let expected = sparer.id.clone();
+        let next = next_up(&[fuller, sparer], Provider::Claude, NOW_MS).unwrap();
+        assert_eq!(next.account, expected);
+        assert_eq!(next.remaining_basis_points, 6_000);
+        assert_eq!(next.window, ScoredWindow::Weekly);
+        assert_eq!(next.caption(), "60% left with 43% of its week to go");
+        let session = NextUp {
+            window: ScoredWindow::Session,
+            ..next
+        };
+        assert_eq!(session.caption(), "60% left with 43% of its session to go");
+    }
+
+    #[test]
+    fn next_up_needs_two_routable_accounts_and_a_measured_choice() {
+        // Alone, there is nothing to choose.
+        assert_eq!(
+            next_up(&[input(1, 0.4, DAY)], Provider::Claude, NOW_MS),
+            None
+        );
+        // A second account routing refuses leaves one routable.
+        let mut signed_out = input(2, 0.1, DAY);
+        signed_out.signed_in = false;
+        let mut archived = input(3, 0.1, DAY);
+        archived.enabled = false;
+        assert_eq!(
+            next_up(
+                &[input(1, 0.4, DAY), signed_out, archived],
+                Provider::Claude,
+                NOW_MS
+            ),
+            None
+        );
+        // An account the pane does not list is no candidate.
+        let mut unlisted = input(2, 0.1, DAY);
+        unlisted.listed = false;
+        assert_eq!(
+            next_up(&[input(1, 0.4, DAY), unlisted], Provider::Claude, NOW_MS),
+            None
+        );
+        // With no figures, routing still picks one, but not by pace: no
+        // recommendation claims it has more to spare.
+        let unmeasured = |key| Input {
+            snapshot: None,
+            ..input(key, 0.0, DAY)
+        };
+        assert_eq!(
+            next_up(&[unmeasured(1), unmeasured(2)], Provider::Claude, NOW_MS),
+            None
+        );
+        // Routing's pick, when even it is behind its window's pace: 50% left
+        // with 71% of its week to go, against 30% with 86%.
+        assert_eq!(
+            next_up(
+                &[input(1, 0.5, 5 * DAY), input(2, 0.7, 6 * DAY)],
+                Provider::Claude,
+                NOW_MS
+            ),
+            None
+        );
+        // Another provider's accounts are not this one's.
+        assert_eq!(
+            next_up(
+                &[input(1, 0.4, DAY), input(2, 0.2, DAY)],
+                Provider::Codex,
+                NOW_MS
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn the_chart_range_recomputes_the_pool_chart_and_an_unchanged_one_is_kept() {
+        use crate::account::history::{AccountHistory, Point, UsageHistory, WindowHistory};
+        let inputs = || vec![input(1, 0.4, 3 * DAY), input(2, 0.2, 5 * DAY)];
+        let mut history = UsageHistory::default();
+        for input in inputs() {
+            let series = WindowHistory {
+                kind: WindowKind::Weekly,
+                label: "Weekly".into(),
+                span_secs: Some(7 * DAY),
+                points: vec![Point {
+                    from: NOW - 10 * DAY,
+                    until: NOW,
+                    used: 2_000,
+                    resets_at: Some((NOW + 3 * DAY) as i64),
+                }],
+            };
+            let mut account = AccountHistory::default();
+            account.windows.insert("weekly".into(), series);
+            history
+                .accounts
+                .insert(input.account.cache_key().unwrap(), account);
+        }
+        let history = Arc::new(history);
+        let chart = |forecasts: &Forecasts| {
+            forecasts.providers[&Provider::Claude]
+                .chart
+                .clone()
+                .expect("the pool has history to chart")
+        };
+        let run = |previous: &Forecasts, range| {
+            forecast(inputs(), history.clone(), None, previous, NOW_MS, range)
+        };
+        // Now is taken at the last whole step of the chart's grid.
+        let spans = |chart: &UsageChartData, days: u64| {
+            chart.end - chart.start == 2 * days * DAY
+                && chart.now <= NOW
+                && NOW - chart.now < 2 * days * DAY / chart::SAMPLES
+        };
+        let three = run(&Forecasts::default(), ChartRange::ThreeDays);
+        assert!(spans(&chart(&three), 3));
+        let again = run(&three, ChartRange::ThreeDays);
+        assert!(
+            Arc::ptr_eq(&chart(&three), &chart(&again)),
+            "an unchanged chart keeps its geometry"
+        );
+        let seven = run(&again, ChartRange::SevenDays);
+        assert!(spans(&chart(&seven), 7));
+        assert!(!Arc::ptr_eq(&chart(&again), &chart(&seven)));
+        // An account's own chart, in the popover, keeps its three days.
+        let own = seven.accounts[&inputs()[0].id].chart.clone().unwrap();
+        assert!(spans(&own, 3));
     }
 
     #[test]

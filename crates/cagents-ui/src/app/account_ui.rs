@@ -467,6 +467,7 @@ impl State {
         }
         self.table
             .forget_missing(|id| self.accounts.iter().any(|state| &state.id == id));
+        table::forget_unshown_filter(self);
         self.discovery_manual.retain(|id, owner| {
             self.accounts
                 .iter()
@@ -846,6 +847,7 @@ impl State {
         {
             self.table.link = None;
         }
+        table::forget_unshown_filter(self);
         true
     }
 
@@ -1621,6 +1623,11 @@ pub enum Action {
     AddMenu(bool),
     OwnCodexConfig(bool),
     Sort(Sort),
+    /// Shows one provider's accounts alone, or every provider's with
+    /// `None`.
+    Filter(Option<Provider>),
+    /// How far back and ahead the pooled charts reach.
+    ChartRange(forecast::ChartRange),
 }
 
 impl Action {
@@ -1683,6 +1690,8 @@ impl Action {
                 | Self::AddMenu(true)
                 | Self::OwnCodexConfig(_)
                 | Self::Sort(_)
+                | Self::Filter(_)
+                | Self::ChartRange(_)
         )
     }
 }
@@ -3557,18 +3566,30 @@ impl Cagents {
             .accounts
             .iter()
             .filter(|account| !account.account.is_brokered())
-            .map(|account| forecast::Input {
-                id: account.id.clone(),
-                name: state.display_name(account),
-                account: account.account.clone(),
-                snapshot: account.usage().snapshot.clone(),
-                listed: table::listed(state, account),
+            .map(|account| {
+                let usage = account.usage();
+                forecast::Input {
+                    id: account.id.clone(),
+                    name: state.display_name(account),
+                    account: account.account.clone(),
+                    snapshot: usage.snapshot.clone(),
+                    listed: table::listed(state, account),
+                    enabled: usage.present
+                        && state.listed(account)
+                        && state.login_conflict(account).is_none(),
+                    signed_in: usage.present
+                        && usage
+                            .snapshot
+                            .as_ref()
+                            .is_some_and(|snapshot| snapshot.status != UsageStatus::NeedsLogin),
+                }
             })
             .collect();
         let previous = state.forecasts.clone();
+        let range = state.table.range;
         cosmic::task::future(async move {
             let forecasts = tokio::task::spawn_blocking(move || {
-                forecast::compute(inputs, &cache, &previous, now_ms())
+                forecast::compute(inputs, &cache, &previous, now_ms(), range)
             })
             .await
             .unwrap_or_default();
@@ -5317,6 +5338,17 @@ impl Cagents {
                 self.account_ui.table.sort = sort;
                 Task::none()
             }
+            Action::Filter(provider) => {
+                self.account_ui.table.filter = provider;
+                Task::none()
+            }
+            Action::ChartRange(range) => {
+                if self.account_ui.table.range == range {
+                    return Task::none();
+                }
+                self.account_ui.table.range = range;
+                self.refresh_forecasts()
+            }
         }
     }
 
@@ -6810,6 +6842,21 @@ impl Cagents {
         })
     }
 
+    /// The account of `provider` with the most to spare, where the reader
+    /// leaves the choice to cagents: the provider has no default account and
+    /// the pane's project chose none.
+    pub(super) fn most_to_spare(&self, provider: Provider) -> Option<&forecast::NextUp> {
+        let registry = &self.account_ui.registry;
+        if !registry.automatic(provider)
+            || self.accounts_project().is_some_and(|(_, _, repository)| {
+                registry.project_choice(repository, provider).is_some()
+            })
+        {
+            return None;
+        }
+        self.account_ui.forecasts.next_up.get(&provider)
+    }
+
     /// The account `provider` starts new work on outside a project.
     pub(super) fn default_account(&self, provider: Provider) -> Account {
         let preferred = self
@@ -7395,6 +7442,9 @@ impl Cagents {
     ) -> Element<'a, Message> {
         let mode = self.settings.account_usage_display;
         let state = &self.account_ui;
+        // The account the pane names as having the most to spare, so the
+        // two agree.
+        let next_up = self.most_to_spare(provider).map(|next| &next.account);
         let rows: Vec<Element<'a, Message>> = state
             .of(provider)
             .filter(|account| state.shown_in_switcher(account))
@@ -7432,12 +7482,27 @@ impl Cagents {
                     None if !account.usage().present => ("Unavailable".to_owned(), ChipTone::Stale),
                     None => (summary.text, summary.tone),
                 };
+                let name: Element<'a, Message> =
+                    crate::ui_controls::fade_text(state.display_name(account).to_owned())
+                        .edge(crate::ui_controls::FadeEdge::Middle)
+                        .width(Length::Fill)
+                        .into();
+                let name = if next_up == Some(&account.id) {
+                    widget::row::with_children(vec![
+                        name,
+                        design::caption("Most to spare")
+                            .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                            .into(),
+                    ])
+                    .spacing(space::S)
+                    .align_y(Alignment::Center)
+                    .into()
+                } else {
+                    name
+                };
                 items.push(
                     widget::column::with_children(vec![
-                        crate::ui_controls::fade_text(state.display_name(account).to_owned())
-                            .edge(crate::ui_controls::FadeEdge::Middle)
-                            .width(Length::Fill)
-                            .into(),
+                        name,
                         widget::row::with_children(vec![
                             crate::ui_controls::FadeText::caption(
                                 state.account_origin(account).to_owned(),
