@@ -2035,29 +2035,27 @@ fn login_row<'a>(login: &'a Login) -> Element<'a, Message> {
     .into();
     let cancel = || Message::AccountUi(Action::CancelLogin(login.key));
     let action: Element<'a, Message> = if login.phase.can_dismiss_blocked() {
-        let mut actions = Vec::new();
-        if login.phase == LoginPhase::CallbackBlocked {
-            let use_code = if crate::device::is_remote() {
+        let use_code = (login.phase == LoginPhase::CallbackBlocked).then(|| {
+            Message::AccountUi(if crate::device::is_remote() {
                 Action::Add {
                     provider: Provider::Codex,
                     device: true,
                 }
             } else {
                 Action::UseCodeForBlockedLogin(login.key)
-            };
-            actions.push(
-                crate::ui_controls::button::quiet("Use code")
-                    .on_press(Message::AccountUi(use_code))
-                    .into(),
-            );
-        }
-        actions.push(
+            })
+        });
+        // Keep Dismiss in place when Use code is disabled under the pointer.
+        widget::row::with_children(vec![
+            crate::ui_controls::button::quiet("Use code")
+                .on_press_maybe(use_code)
+                .into(),
             crate::ui_controls::icon_button(Icon::Close, "Dismiss failed sign-in")
                 .compact()
                 .on_press(cancel())
                 .into(),
-        );
-        widget::row::with_children(actions).into()
+        ])
+        .into()
     } else if login.phase == LoginPhase::DiscardFailed {
         crate::ui_controls::icon_button(Icon::Refresh, "Retry discard")
             .compact()
