@@ -5586,7 +5586,7 @@ fn a_newer_device_save_of_the_original_bytes_fences_an_unadmitted_write() {
         panic!("an explicit same-text Save must publish a new revision");
     };
     assert_ne!(saved.revision, Some(revision));
-    let error = first.device_editor_operation(delayed).err().unwrap();
+    let error = first.device_editor_operation(delayed).unwrap_err();
     assert!(matches!(
         error,
         crate::control::ControlError::Remote {

@@ -79,7 +79,7 @@ mod tests {
 
     #[test]
     fn an_external_replacement_with_identical_bytes_invalidates_the_editor_revision() {
-        let directory = crate::fixture_tempdir().unwrap();
+        let directory = tempfile::tempdir_in("/var/tmp").unwrap();
         let root = directory.path().to_owned();
         let path = PathBuf::from("draft.txt");
         std::fs::write(root.join(&path), "original").unwrap();
@@ -99,8 +99,7 @@ mod tests {
             revision: before.revision.unwrap(),
             content: "late edit".into(),
         })
-        .err()
-        .unwrap();
+        .unwrap_err();
         assert!(refusal.contains("file changed on the device"));
         assert_eq!(
             std::fs::read_to_string(root.join(path)).unwrap(),
