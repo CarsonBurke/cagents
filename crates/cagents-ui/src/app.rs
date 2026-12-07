@@ -8240,7 +8240,7 @@ impl Cagents {
 
     fn persist_workspace(&mut self) -> Option<Arc<WorkspaceState>> {
         self.reported_title_save.cards.clear();
-        self.save_workspace_with_view_publication(Self::publish_view_changes)
+        self.save_workspace()
     }
 
     /// Hands the writer this window's snapshot without projecting shared
@@ -8256,6 +8256,11 @@ impl Cagents {
         } else {
             let _ = self.save_workspace_with_view_publication(|_| {});
         }
+    }
+
+    /// Saves the workspace, leaving reported titles waiting for their deferred save.
+    fn save_workspace(&mut self) -> Option<Arc<WorkspaceState>> {
+        self.save_workspace_with_view_publication(Self::publish_view_changes)
     }
 
     /// Snapshot the active strip before publishing its exact pane projection.
