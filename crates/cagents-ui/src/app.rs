@@ -176,7 +176,7 @@ use crate::{
     account::{self, Account},
     design::{self, InspectorLayout, space},
     github::{
-        CreatePullRequestRequest, GitHubAvailability, GitHubError, GitHubRepoKey, GitHubService,
+        CreatePullRequestRequest, GitHubAvailability, GitHubRepoKey, GitHubService,
         PullRequestCreationOutcome,
     },
     inspector::{self, InspectorAction},
@@ -2689,11 +2689,34 @@ pub struct LoadedRepository {
 /// A branch's pull request, and when and as whom it was read.
 type BranchPullRequest = (crate::github::PullRequest, Option<crate::work::Read>);
 type WorktreePrCacheKey = (GitHubRepoKey, GitHubRepoKey, String, String);
-static WORKTREE_PR_CACHE: LazyLock<
-    Mutex<HashMap<WorktreePrCacheKey, (Instant, Option<BranchPullRequest>)>>,
-> = LazyLock::new(|| Mutex::new(HashMap::new()));
+/// When each lookup was answered, when a refresh last needed it, and what
+/// it found.
+type WorktreePrLookup = (Instant, Instant, Option<BranchPullRequest>);
+static WORKTREE_PR_CACHE: LazyLock<Mutex<HashMap<WorktreePrCacheKey, WorktreePrLookup>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 static WORKTREE_PR_LOOKUP_LOCK: Mutex<()> = Mutex::new(());
+/// How long an open pull request, whose state can still change, or a
+/// branch's lack of one stands. A new pull request is the newest, so the
+/// listing shows it before a lookup would.
 const WORKTREE_PR_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+
+/// How long a closed pull request stands: someone may reopen it without a
+/// push, and the listing need not show it.
+const WORKTREE_PR_CLOSED_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+/// How long a lookup no refresh needs is kept, such as one for a checkout
+/// that has gone or whose pull request the listing now shows.
+const WORKTREE_PR_UNUSED_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Whether a branch lookup still stands. A merged pull request found at a
+/// commit stays that commit's: a later change moves the commit.
+fn worktree_pr_current(at: Instant, found: Option<&BranchPullRequest>) -> bool {
+    use crate::work::PullRequestState;
+    match found.map(|(pr, _)| pr.work_state()) {
+        Some(PullRequestState::Merged) => true,
+        Some(PullRequestState::Closed) => at.elapsed() < WORKTREE_PR_CLOSED_TTL,
+        Some(PullRequestState::Open) | None => at.elapsed() < WORKTREE_PR_CACHE_TTL,
+    }
+}
 
 /// A historical association is authoritative only for the worktree and local
 /// commit whose ancestry was checked. A reused branch name does not preserve
@@ -2768,7 +2791,7 @@ fn attached_worktree_pull_requests(
     cancellation: &CancellationToken,
 ) -> ArchivedPrRefresh {
     // One repository lookup wave at a time keeps a global refresh from
-    // multiplying the eight gh subprocesses by the number of projects.
+    // asking about a branch again while another project's wave still is.
     let _lookup_guard = WORKTREE_PR_LOOKUP_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
@@ -2819,114 +2842,110 @@ fn attached_worktree_pull_requests(
             });
         missing[index].4.push(record.id);
     }
-    if missing.is_empty() {
-        return ArchivedPrRefresh::default();
-    }
-    WORKTREE_PR_CACHE
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .retain(|_, (at, pr)| {
-            at.elapsed()
-                < if pr.is_some() {
-                    WORKTREE_PR_CACHE_TTL
-                } else {
-                    Duration::from_secs(5 * 60)
-                }
-        });
-    let refresh = Mutex::new(ArchivedPrRefresh::default());
-    std::thread::scope(|scope| {
-        for shard in 0..8 {
-            let missing = &missing;
-            let refresh = &refresh;
-            scope.spawn(move || {
-                for (branch, oid, path, head_repository, ids) in
-                    missing.iter().skip(shard).step_by(8)
-                {
-                    if cancellation.is_cancelled() {
-                        break;
-                    }
-                    let cache_key = (
-                        key.clone(),
-                        head_repository.clone(),
-                        branch.clone(),
-                        oid.clone(),
-                    );
-                    let cached = WORKTREE_PR_CACHE
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .get(&cache_key)
-                        .filter(|(at, pr)| {
-                            at.elapsed()
-                                < if pr.is_some() {
-                                    WORKTREE_PR_CACHE_TTL
-                                } else {
-                                    Duration::from_secs(5 * 60)
-                                }
-                        })
-                        .map(|(_, pr)| pr.clone());
-                    let reading = crate::github::Reading::start();
-                    let resolved = match cached {
-                        Some(result) => result,
-                        None => match github.resolve_branch_head(
-                            key,
-                            head_repository,
-                            branch,
-                            oid,
-                            cancellation,
-                        ) {
-                            Ok(result) => {
-                                let result = result.filter(|pr| {
-                                    pr.head_ref_oid == *oid
-                                        || pr_head_is_ancestor(path, &pr.head_ref_oid, oid)
-                                });
-                                let result = result.map(|pr| (pr, reading.finish()));
-                                WORKTREE_PR_CACHE
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner())
-                                    .insert(cache_key, (Instant::now(), result.clone()));
-                                result
-                            }
-                            Err(GitHubError::AmbiguousBranchHead) => None,
-                            Err(_) => {
-                                refresh
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner())
-                                    .unanswered
-                                    .extend(ids.iter().map(|&id| {
-                                        (
-                                            id,
-                                            ArchivedPrLookup {
-                                                source: head_repository.clone(),
-                                                branch: branch.clone(),
-                                                head: oid.clone(),
-                                            },
-                                        )
-                                    }));
-                                continue;
-                            }
-                        },
-                    };
-                    if let Some((pr, read)) = resolved {
-                        refresh
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .associations
-                            .extend(ids.iter().map(|&worktree| ArchivedWorktreePr {
-                                pull_request: pr.clone(),
-                                worktree,
-                                validated_head: oid.clone(),
-                                read,
-                            }));
-                    }
-                }
-            });
-        }
+    let mut cache = WORKTREE_PR_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    // Merged ones never expire, so a lookup goes once no project's refresh
+    // has needed it for a while.
+    cache.retain(|_, (at, used, found)| {
+        worktree_pr_current(*at, found.as_ref()) && used.elapsed() < WORKTREE_PR_UNUSED_TTL
     });
-    let mut result = refresh.into_inner().unwrap_or_else(|p| p.into_inner());
-    result
-        .associations
-        .sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
-    result
+    let mut refresh = ArchivedPrRefresh::default();
+    let mut ask = Vec::new();
+    for (index, (branch, oid, _, head_repository, ids)) in missing.iter().enumerate() {
+        match cache.get_mut(&(
+            key.clone(),
+            head_repository.clone(),
+            branch.clone(),
+            oid.clone(),
+        )) {
+            Some((_, used, found)) => {
+                *used = Instant::now();
+                refresh.associate(found.as_ref(), oid, ids);
+            }
+            None => ask.push(index),
+        }
+    }
+    drop(cache);
+    if ask.is_empty() {
+        return refresh.sorted();
+    }
+    let heads = ask
+        .iter()
+        .map(|&index| {
+            let (branch, oid, _, head_repository, _) = &missing[index];
+            crate::github::BranchHead {
+                head_repository: head_repository.clone(),
+                branch: branch.clone(),
+                head_oid: oid.clone(),
+            }
+        })
+        .collect::<Vec<_>>();
+    let reading = crate::github::Reading::start();
+    let answers = github.resolve_branch_heads(key, &heads, cancellation);
+    let read = reading.finish();
+    for (index, answer) in ask.into_iter().zip(answers) {
+        let (branch, oid, path, head_repository, ids) = &missing[index];
+        let found = match answer {
+            crate::github::BranchPullRequest::Found(pr) => (pr.head_ref_oid == *oid
+                || pr_head_is_ancestor(path, &pr.head_ref_oid, oid))
+            .then_some((*pr, read)),
+            crate::github::BranchPullRequest::Missing => None,
+            crate::github::BranchPullRequest::Unanswered => {
+                refresh.unanswered.extend(ids.iter().map(|&id| {
+                    (
+                        id,
+                        ArchivedPrLookup {
+                            source: head_repository.clone(),
+                            branch: branch.clone(),
+                            head: oid.clone(),
+                        },
+                    )
+                }));
+                continue;
+            }
+        };
+        refresh.associate(found.as_ref(), oid, ids);
+        WORKTREE_PR_CACHE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(
+                (
+                    key.clone(),
+                    head_repository.clone(),
+                    branch.clone(),
+                    oid.clone(),
+                ),
+                (Instant::now(), Instant::now(), found),
+            );
+    }
+    refresh.sorted()
+}
+
+impl ArchivedPrRefresh {
+    /// Proves a found pull request for each checkout at this branch and head.
+    fn associate(
+        &mut self,
+        found: Option<&BranchPullRequest>,
+        head: &str,
+        worktrees: &[crate::model::WorktreeId],
+    ) {
+        let Some((pr, read)) = found else {
+            return;
+        };
+        self.associations
+            .extend(worktrees.iter().map(|&worktree| ArchivedWorktreePr {
+                pull_request: pr.clone(),
+                worktree,
+                validated_head: head.to_owned(),
+                read: *read,
+            }));
+    }
+
+    /// Keeps association selection deterministic.
+    fn sorted(mut self) -> Self {
+        self.associations
+            .sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+        self
+    }
 }
 
 fn matching_attached_pr<'a>(

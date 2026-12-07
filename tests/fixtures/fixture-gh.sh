@@ -566,7 +566,7 @@ review_not_found() {
 
 api() {
     include=false method= endpoint= query= number= cursor= fields=false owner= name= limit=50
-    node= review_path=
+    node= review_path= branches=
     search_open= search_all= open_cursor= open_limit=50 all_limit=100 if_none_match=
     while [ "$#" -gt 0 ]; do
         case $1 in
@@ -598,6 +598,10 @@ api() {
                     pullRequest=*) node=${1#pullRequest=} ;;
                     pr=*) node=${1#pr=} ;;
                     path=*) review_path=${1#path=} ;;
+                    # A branch lookup's names, one per line: git allows no
+                    # control character in one.
+                    b[0-9]*=*) branches="$branches${1%%=*}	${1#*=}
+" ;;
                 esac
                 fields=true
                 ;;
@@ -669,6 +673,25 @@ api() {
                                  else {state: (.statusCheckRollup | aggregate)} end)}}]}))},
                         history: {nodes: ($seeds | .[:$limit]
                             | map(del(.statusCheckRollup, .commits)))}}}}'
+                ;;
+            'query CagentsBranchPullRequests('*)
+                # Attached checkouts' pull requests, each branch's seeds under
+                # its variable's name, most recently updated first, with the
+                # check state of a head branch that still points at them.
+                check_seed
+                ! "$include" || headers '200 OK' graphql
+                seeded "$owner/$name" | jq -c --arg branches "$branches" "$checks_jq"'
+                    . as $seeds
+                    | ($branches | split("\n") | map(select(length > 0) | split("\t"))) as $asked
+                    | {data: {rateLimit: {cost: 1}, repository: ($asked | map({key: .[0], value: {nodes:
+                        (.[1] as $branch | $seeds | map(select(.headRefName == $branch))
+                        | sort_by(.updatedAt) | reverse
+                        | map(del(.fixtureReviewRequests, .fixtureReviewFiles, .fixtureReviewThreads)
+                            | .headRepository.owner = .headRepositoryOwner
+                            | .headRef = {target: {oid: .headRefOid, statusCheckRollup:
+                                (if (.statusCheckRollup // [] | length) == 0 then null
+                                 else {state: (.statusCheckRollup | aggregate)} end)}}
+                            | del(.statusCheckRollup)))}}) | from_entries)}}'
                 ;;
             *'pullRequests(first:'*)
                 # The pull request browser, and the review-request poll, which

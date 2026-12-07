@@ -27,9 +27,15 @@ const AUTHORED: u16 = 100;
 /// Their open pull requests, read again with review and check state, which
 /// GitHub computes per pull request and so is asked for only where it shows.
 const OPEN: u16 = 50;
-/// Lookups of someone else's pull request per poll; the rest wait their turn.
-const OTHERS_PER_POLL: usize = 4;
+/// Someone else's open pull requests read again per poll with every check,
+/// which the batched branch lookup doesn't list; the rest wait their turn.
+const OTHERS_DETAILED_PER_POLL: usize = 4;
+/// How long someone else's open pull request stands. A merged one stands
+/// while its branch stays at the commit it was found for.
 const OTHERS_FOUND_FOR: Duration = Duration::from_secs(15 * 60);
+/// How long someone else's closed pull request stands, since it can be
+/// reopened without a push.
+const OTHERS_CLOSED_FOR: Duration = Duration::from_secs(6 * 60 * 60);
 const OTHERS_MISSING_FOR: Duration = Duration::from_secs(30 * 60);
 const REPOSITORY_FOR: Duration = Duration::from_secs(60 * 60);
 /// Checks GitHub doesn't date are read again at least this often while
@@ -120,6 +126,14 @@ impl Snapshot {
             .find(|pull_request| local_oid.is_some_and(|oid| pull_request.head_ref_oid == oid))
             .or_else(|| candidates().find(|pull_request| pull_request.state.0 == "OPEN"))
             .or_else(|| candidates().next())
+    }
+
+    /// Someone else's pull request for a checked-out branch, as read.
+    fn insert_other(&mut self, branch: &str, pull_request: PullRequest, read: Option<Read>) {
+        self.others.insert(branch.to_owned(), pull_request);
+        if let Some(read) = read {
+            self.others_read.insert(branch.to_owned(), read);
+        }
     }
 
     pub fn hints(&self) -> ForgeHints {
@@ -557,59 +571,115 @@ fn read(
         read,
         others_read: BTreeMap::new(),
     };
-    let mut looked_up = 0;
+    look_up_others(
+        &gh,
+        &target.checked_out,
+        memory,
+        &mut snapshot,
+        |worktree, branch| crate::github::worktree_head_repository(worktree, branch, cancellation),
+        cancellation,
+    );
+    Ok(Some(snapshot))
+}
+
+/// Looks up the pull request of each checked-out branch the listing doesn't
+/// cover, which someone else opened, a batch of branches per poll. A merged
+/// or closed one stands while its branch stays at the commit it was found
+/// for, so a project's finished branches cost one lookup each, ever.
+fn look_up_others<E: crate::repository::ProcessExecutor>(
+    gh: &GitHubService<E>,
+    checked_out: &[(PathBuf, String, String)],
+    memory: &mut Memory,
+    snapshot: &mut Snapshot,
+    head_repository: impl Fn(&std::path::Path, &str) -> Option<GitHubRepoKey>,
+    cancellation: &CancellationToken,
+) {
     memory
         .others
-        .retain(|branch, _| target.checked_out.iter().any(|(_, name, _)| name == branch));
-    for (worktree, branch, oid) in &target.checked_out {
+        .retain(|branch, _| checked_out.iter().any(|(_, name, _)| name == branch));
+    // Branches the listing doesn't cover and no standing lookup answers, a
+    // batch of them per poll; the rest wait their turn.
+    let mut ask = Vec::new();
+    for (worktree, branch, oid) in checked_out {
         if snapshot.for_branch(branch, Some(oid)).is_some() {
             memory.others.remove(branch);
             continue;
         }
         let fresh = memory.others.get(branch).filter(|(at, head, found)| {
             head == oid
-                && at.elapsed()
-                    < if found.is_some() {
-                        OTHERS_FOUND_FOR
-                    } else {
-                        OTHERS_MISSING_FOR
-                    }
+                && match found.as_ref().map(|(found, _)| found.state.0.as_str()) {
+                    Some("MERGED") => true,
+                    Some("CLOSED") => at.elapsed() < OTHERS_CLOSED_FOR,
+                    Some(_) => at.elapsed() < OTHERS_FOUND_FOR,
+                    None => at.elapsed() < OTHERS_MISSING_FOR,
+                }
         });
-        let found = match fresh {
-            Some((_, _, found)) => found.clone(),
-            None if looked_up < OTHERS_PER_POLL => {
-                looked_up += 1;
-                let Some(head) =
-                    crate::github::worktree_head_repository(worktree, branch, cancellation)
-                else {
+        match fresh {
+            Some((_, _, found)) => {
+                if let Some((found, read)) = found.clone() {
+                    snapshot.insert_other(branch, found, read);
+                }
+            }
+            None if ask.len() < crate::github::BRANCH_HEAD_BATCH => {
+                let Some(head_repository) = head_repository(worktree, branch) else {
                     memory
                         .others
                         .insert(branch.clone(), (Instant::now(), oid.clone(), None));
                     continue;
                 };
-                let reading = crate::github::Reading::start();
-                // A lookup that fails is retried next poll; the cards stand.
-                let Ok(found) =
-                    gh.resolve_branch_head(&repository, &head, branch, oid, cancellation)
-                else {
-                    continue;
-                };
-                let found = found.map(|found| (found, reading.finish()));
-                memory
-                    .others
-                    .insert(branch.clone(), (Instant::now(), oid.clone(), found.clone()));
-                found
+                ask.push(crate::github::BranchHead {
+                    head_repository,
+                    branch: branch.clone(),
+                    head_oid: oid.clone(),
+                });
             }
-            None => continue,
-        };
-        if let Some((found, read)) = found {
-            snapshot.others.insert(branch.clone(), found);
-            if let Some(read) = read {
-                snapshot.others_read.insert(branch.clone(), read);
-            }
+            None => {}
         }
     }
-    Ok(Some(snapshot))
+    if ask.is_empty() {
+        return;
+    }
+    let reading = crate::github::Reading::start();
+    let answers = gh.resolve_branch_heads(&snapshot.repository, &ask, cancellation);
+    let read = reading.finish();
+    let mut detailed = 0;
+    for (head, answer) in ask.into_iter().zip(answers) {
+        let found = match answer {
+            // The board counts an open pull request's checks, so it is read
+            // again with them, as the listing reads the user's own.
+            crate::github::BranchPullRequest::Found(found) if found.state.0 == "OPEN" => {
+                if detailed == OTHERS_DETAILED_PER_POLL {
+                    // Shown as the batch read it until its turn comes.
+                    snapshot.insert_other(&head.branch, *found, read);
+                    continue;
+                }
+                detailed += 1;
+                let reading = crate::github::Reading::start();
+                // A read that fails is retried next poll, showing what the
+                // batch read meanwhile.
+                let Ok(full) =
+                    crate::github::PullRequestKey::new(snapshot.repository.clone(), found.number)
+                        .map_err(crate::github::GitHubError::from)
+                        .and_then(|key| gh.view(&key, cancellation))
+                else {
+                    snapshot.insert_other(&head.branch, *found, read);
+                    continue;
+                };
+                Some((full, reading.finish()))
+            }
+            crate::github::BranchPullRequest::Found(found) => Some((*found, read)),
+            crate::github::BranchPullRequest::Missing => None,
+            // Asked again next poll; the cards stand.
+            crate::github::BranchPullRequest::Unanswered => continue,
+        };
+        memory.others.insert(
+            head.branch.clone(),
+            (Instant::now(), head.head_oid, found.clone()),
+        );
+        if let Some((found, read)) = found {
+            snapshot.insert_other(&head.branch, found, read);
+        }
+    }
 }
 
 /// The user's pull requests, read again only when GitHub says they may have
@@ -912,6 +982,127 @@ mod tests {
 
     fn key(owner: &str) -> GitHubRepoKey {
         GitHubRepoKey::new("github.com", None, owner, "repo").unwrap()
+    }
+
+    /// Answers branch lookups from merged pull request 1 on `merged-*`
+    /// branches and open pull request 2 on `open`, and a `gh pr view` of
+    /// the open one with its checks, naming each request.
+    #[derive(Default)]
+    struct Others(Mutex<Vec<String>>);
+
+    impl ProcessExecutor for Others {
+        fn execute(
+            &self,
+            command: &CommandSpec,
+            _: &CancellationToken,
+        ) -> Result<ProcessOutput, ProcessFailure> {
+            let arguments = command
+                .arguments
+                .iter()
+                .map(|argument| argument.to_string_lossy().into_owned())
+                .collect::<Vec<_>>();
+            let node = |number: u64, branch: &str, state: &str| {
+                serde_json::json!({
+                    "number": number, "title": "t", "state": state, "isDraft": false,
+                    "headRefName": branch, "headRefOid": "a", "baseRefName": "main",
+                    "updatedAt": "2026-10-01T00:00:00Z",
+                    "url": format!("https://github.com/me/repo/pull/{number}"),
+                    "headRepository": {"name": "repo", "owner": {"login": "me"}},
+                })
+            };
+            let stdout = if arguments.iter().any(|argument| argument == "view") {
+                self.0.lock().unwrap().push("view".into());
+                let mut open = node(2, "open", "OPEN");
+                open["headRepositoryOwner"] = serde_json::json!({"login": "me"});
+                open["statusCheckRollup"] = serde_json::json!([
+                    {"__typename": "StatusContext", "context": "a", "state": "SUCCESS"},
+                    {"__typename": "StatusContext", "context": "b", "state": "FAILURE"},
+                ]);
+                open
+            } else {
+                let mut repository = serde_json::Map::new();
+                for (name, branch) in arguments.iter().filter_map(|argument| {
+                    let (name, branch) = argument.split_once('=')?;
+                    name[1..].parse::<usize>().is_ok().then_some((name, branch))
+                }) {
+                    let nodes = match branch {
+                        "open" => vec![node(2, branch, "OPEN")],
+                        _ if branch.starts_with("merged-") => vec![node(1, branch, "MERGED")],
+                        _ => vec![],
+                    };
+                    repository.insert(name.into(), serde_json::json!({ "nodes": nodes }));
+                }
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(format!("lookup {}", repository.len()));
+                serde_json::json!({"data": {"repository": repository}})
+            };
+            Ok(ProcessOutput {
+                success: true,
+                exit_code: Some(0),
+                signal: None,
+                stdout: stdout.to_string().into_bytes(),
+                stderr: vec![],
+            })
+        }
+    }
+
+    #[test]
+    fn checked_out_branches_are_looked_up_in_batches_and_finished_ones_once() {
+        let executor = Arc::new(Others::default());
+        let gh = GitHubService::new("gh", executor.clone());
+        let cancellation = CancellationToken::new();
+        let mut checked_out = (0..60)
+            .map(|index| {
+                (
+                    PathBuf::from(format!("/w/{index}")),
+                    format!("merged-{index}"),
+                    "a".to_owned(),
+                )
+            })
+            .collect::<Vec<_>>();
+        checked_out.push(("/w/open".into(), "open".into(), "a".into()));
+        checked_out.push(("/w/none".into(), "none".into(), "a".into()));
+        let mut memory = Memory::default();
+        let poll = |memory: &mut Memory| {
+            let mut snapshot = Snapshot {
+                repository: key("me"),
+                remotes: vec![key("me")],
+                pull_requests: vec![],
+                others: BTreeMap::new(),
+                read: None,
+                others_read: BTreeMap::new(),
+            };
+            look_up_others(
+                &gh,
+                &checked_out,
+                memory,
+                &mut snapshot,
+                |_, _| Some(key("me")),
+                &cancellation,
+            );
+            (std::mem::take(&mut *executor.0.lock().unwrap()), snapshot)
+        };
+        // A batch per poll, where each branch was a lookup of its own and
+        // four were asked a poll.
+        let (requests, snapshot) = poll(&mut memory);
+        assert_eq!(requests, ["lookup 50"]);
+        assert_eq!(snapshot.others.len(), 50);
+        let (requests, snapshot) = poll(&mut memory);
+        assert_eq!(requests, ["lookup 12", "view"]);
+        assert_eq!(snapshot.others.len(), 61);
+        // The open one is read with each of its checks.
+        assert_eq!(snapshot.others["open"].check_summaries().len(), 2);
+        // Finished ones stand however long; the open one and the branch
+        // without one are asked again once theirs expire.
+        for (at, ..) in memory.others.values_mut() {
+            *at = at.checked_sub(OTHERS_MISSING_FOR).unwrap_or(*at);
+        }
+        let (requests, snapshot) = poll(&mut memory);
+        assert_eq!(requests, ["lookup 2", "view"]);
+        assert_eq!(snapshot.others.len(), 61);
+        assert!(poll(&mut memory).0.is_empty());
     }
 
     #[test]

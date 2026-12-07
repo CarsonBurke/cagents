@@ -107,11 +107,14 @@ fn the_fixture_forge_reaches_ready_and_lists_nothing() {
     assert_eq!(authored.viewer, "fixture");
     assert!(authored.open.is_empty() && authored.all.is_empty());
     let head = "a".repeat(40);
-    assert!(
-        service
-            .resolve_branch_head(&key, &key, "main", &head, &cancellation)
-            .unwrap()
-            .is_none()
+    let branch = |head_repository: &GitHubRepoKey, branch: &str| BranchHead {
+        head_repository: head_repository.clone(),
+        branch: branch.into(),
+        head_oid: head.clone(),
+    };
+    assert_eq!(
+        service.resolve_branch_heads(&key, &[branch(&key, "main")], &cancellation),
+        [BranchPullRequest::Missing]
     );
 
     let requests = service
@@ -265,23 +268,31 @@ fn the_fixture_forge_answers_with_a_seeded_pull_request() {
         (viewed.number, viewed.head_ref_oid.as_str()),
         (7, head.as_str())
     );
-    let attached = service
-        .resolve_branch_head(&key, &key, "feature", &head, &cancellation)
-        .unwrap()
-        .expect("the seeded pull request of the checkout's branch");
-    assert_eq!(attached.number, 7);
-    assert!(
-        service
-            .resolve_branch_head(&key, &key, "other", &head, &cancellation)
-            .unwrap()
-            .is_none()
-    );
-    // A checkout attaches it only when its remote is the seed's head repository.
+    // Every attached checkout's lookup in one request: the seeded pull
+    // request of the checkout's branch, none for another, and none for a
+    // checkout whose remote is not the seed's head repository.
     let fork = GitHubRepoKey::new("github.com", None, "Someone", "fixture-app").unwrap();
-    assert!(
-        service
-            .resolve_branch_head(&key, &fork, "feature", &head, &cancellation)
-            .unwrap()
-            .is_none()
+    let branch = |head_repository: &GitHubRepoKey, branch: &str| BranchHead {
+        head_repository: head_repository.clone(),
+        branch: branch.into(),
+        head_oid: head.clone(),
+    };
+    let answers = service.resolve_branch_heads(
+        &key,
+        &[
+            branch(&key, "feature"),
+            branch(&key, "other"),
+            branch(&fork, "feature"),
+        ],
+        &cancellation,
     );
+    let [
+        BranchPullRequest::Found(attached),
+        BranchPullRequest::Missing,
+        BranchPullRequest::Missing,
+    ] = &answers[..]
+    else {
+        panic!("{answers:?}");
+    };
+    assert_eq!(attached.number, 7);
 }
