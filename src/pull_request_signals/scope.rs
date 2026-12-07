@@ -2,7 +2,8 @@
 //! the same way wherever a message is read: by the chat, to label a
 //! reference, and by the daemon, to list the pull request it names.
 
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+pub use crate::markdown_syntax::TRANSCRIPT_OPTIONS as MARKDOWN_OPTIONS;
+use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 use std::ops::Range;
 
 /// A pull request named by number, as `#20` or `acme/tools#20`: the
@@ -49,14 +50,6 @@ pub struct Scope {
     pub counted: u64,
     explicit: u64,
 }
-
-/// The transcript's Markdown extensions, shared with the ordinal scan.
-pub const MARKDOWN_OPTIONS: Options = Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
-    .union(Options::ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS)
-    .union(Options::ENABLE_TABLES)
-    .union(Options::ENABLE_STRIKETHROUGH)
-    .union(Options::ENABLE_TASKLISTS)
-    .union(Options::ENABLE_MATH);
 
 const MARKDOWN_DELIMITERS: &[char] = &['*', '_', '~', '\\'];
 

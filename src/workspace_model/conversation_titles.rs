@@ -426,7 +426,7 @@ struct ParsedPrompt {
 /// Use the same reference grammar as the transcript, including definitions
 /// after the request. Only this path needs a document-wide parse.
 fn parse_link_markup(prompt: &str) -> Option<ParsedPrompt> {
-    let parser = Parser::new_ext(prompt, crate::pull_request_signals::scope::MARKDOWN_OPTIONS);
+    let parser = Parser::new_ext(prompt, crate::markdown_syntax::TRANSCRIPT_OPTIONS);
     let has_definitions = parser.reference_definitions().iter().next().is_some();
     let mut parsed = ParsedPrompt::default();
     let mut link: Option<LinkMarkup> = None;
