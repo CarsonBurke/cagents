@@ -39,14 +39,14 @@ pub struct Entry {
     pub viewer_latest_review_request: Option<Current>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Page {
     pub viewer: Viewer,
     pub entries: Vec<Entry>,
     pub next_cursor: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestedEvent {
     pub id: String,
@@ -54,7 +54,7 @@ pub struct RequestedEvent {
     pub requested_reviewer: Option<Reviewer>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryPage {
     pub viewer: Viewer,
     pub current: Option<Current>,
