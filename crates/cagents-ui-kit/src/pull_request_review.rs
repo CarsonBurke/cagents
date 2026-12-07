@@ -5255,6 +5255,59 @@ pub(crate) mod tests {
         );
     }
 
+    /// Pull requests in project, on a device too old to list them, says to
+    /// update the device rather than that gh failed.
+    #[test]
+    fn an_older_device_tells_the_list_to_update_it() {
+        use cosmic::iced::futures::StreamExt;
+
+        let device = Arc::new(cagents_source_control::DeviceReview::with_transport(
+            "/srv/demo".into(),
+            Some("studio".into()),
+            Arc::new(|_| {
+                Err(format!(
+                    "{}: unknown variant `Review`",
+                    cagents_source_control::UNREADABLE_REQUEST
+                ))
+            }),
+        ));
+        let mut state = State::with_git(device.clone(), device);
+        let task = state.set_source(Some(ReviewSource {
+            repository: GitHubRepoKey::new("review-older-list-test.invalid", None, "o", "r")
+                .unwrap(),
+            worktree: "/srv/demo".into(),
+        }));
+        let mut stream = iced::runtime::task::into_stream(task).unwrap();
+        let actions = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut actions = Vec::new();
+                while let Some(action) = stream.next().await {
+                    if let iced::runtime::Action::Output(action) = action {
+                        actions.push(action);
+                    }
+                }
+                actions
+            });
+        for action in actions {
+            drop(state.update_inner(action));
+        }
+        let update = "studio has an older cagents. Update studio to review pull requests here.";
+        let texts = browser_texts(&state);
+        assert!(
+            texts.contains(&format!("Couldn’t list pull requests. {update}")),
+            "{texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .all(|text| !text.contains("GitHub CLI") && !text.contains("gh:")),
+            "{texts:?}"
+        );
+    }
+
     /// A pane whose repository nothing watches for review requests, as in a
     /// device window, doesn't say it is checking for them.
     #[test]
