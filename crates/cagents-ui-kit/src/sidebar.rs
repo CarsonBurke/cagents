@@ -3326,16 +3326,19 @@ impl SourceControlModel {
     /// neither; an upstream `git status` reported but this could not name
     /// cannot be pushed to without re-pointing the branch.
     pub fn unpushable_reason(&self) -> Option<&'static str> {
-        if self.folder || self.detached || self.unborn {
+        // With no remote and no upstream there is nowhere a push could go,
+        // so there is nothing to explain either.
+        let nowhere = self.remotes.is_empty() && !self.upstream_reported();
+        if self.folder || self.detached || self.unborn || nowhere {
             None
         } else if self.branch.is_none() {
             Some(if self.head_oid.is_some() {
-                "This branch's name has characters that can't be passed back to Git."
+                "This branch’s name has characters that can’t be passed back to Git."
             } else {
-                "Git didn't say which branch is checked out."
+                "Couldn’t tell which branch is checked out."
             })
         } else if self.upstream.is_none() && self.upstream_reported() {
-            Some("This branch's upstream couldn't be read.")
+            Some("This branch’s upstream couldn’t be read.")
         } else {
             None
         }
@@ -11524,7 +11527,7 @@ fn worktree_panel<'a>(
             navigation,
             width,
         ),
-        None => unbound_placeholder(state, modal_open),
+        None => unbound_placeholder(model, state, modal_open),
     };
     let pane = if settings_footer {
         widget::column::with_children(vec![
@@ -11547,22 +11550,42 @@ fn worktree_panel<'a>(
         .into()
 }
 
+/// Whether the worktree the pane is bound to is a folder project's, which
+/// has no Git checkout, before or after its panel has been read.
+fn active_folder(model: &SidebarModel, state: &SidebarState) -> bool {
+    state.active_worktree().is_some_and(|key| {
+        model
+            .project(key.project_id)
+            .is_some_and(|project| project.folder_key().as_ref() == Some(key))
+    })
+}
+
 /// What a worktree panel shows with no worktree read: that one is loading,
 /// or that none is chosen, with a way to open one.
-fn unbound_placeholder<'a>(state: &SidebarState, modal_open: bool) -> Element<'a, SidebarAction> {
+fn unbound_placeholder<'a>(
+    model: &SidebarModel,
+    state: &SidebarState,
+    modal_open: bool,
+) -> Element<'a, SidebarAction> {
+    let loading = state.active_worktree().is_some();
+    let folder = active_folder(model, state);
     widget::container(
         widget::column::with_children(vec![
-            worktree_icon().icon().size(28).into(),
-            design::heading(if state.active_worktree().is_some() {
-                "Loading worktree"
+            if folder {
+                crate::file_icon::folder(false).size(28).into()
             } else {
-                "No worktree selected"
+                worktree_icon().icon().size(28).into()
+            },
+            design::heading(match (loading, folder) {
+                (true, true) => "Loading folder",
+                (true, false) => "Loading worktree",
+                (false, _) => "No worktree selected",
             })
             .into(),
-            design::caption(if state.active_worktree().is_some() {
-                "Reading files, working-tree changes, and branch history."
-            } else {
-                "Choose a worktree in Projects, or open a repository."
+            design::caption(match (loading, folder) {
+                (true, true) => "Reading its files.",
+                (true, false) => "Reading files, working-tree changes, and branch history.",
+                (false, _) => "Choose a worktree in Projects, or open a repository.",
             })
             .wrapping(cosmic::iced::widget::text::Wrapping::Word)
             .width(Length::Fill)
@@ -12014,13 +12037,17 @@ fn inspector_panel<'a>(
         let loading = state.active_worktree().is_some();
         return InspectorPanel {
             title: None,
-            busy: loading.then_some("Loading worktree…"),
+            busy: loading.then_some(if active_folder(model, state) {
+                "Loading folder…"
+            } else {
+                "Loading worktree…"
+            }),
             controls: Vec::new(),
             // The spinner says a read is running; a caption would flash.
             body: if loading {
                 widget::Space::new().into()
             } else {
-                unbound_placeholder(state, modal_open)
+                unbound_placeholder(model, state, modal_open)
             },
             footer: None,
         };
@@ -13777,7 +13804,7 @@ fn upload_control<'a>(
         return Some(
             scale(crate::ui_controls::icon_button(
                 Icon::Push,
-                crate::interaction::RichTip::new("Can't push").note(reason),
+                crate::interaction::RichTip::new("Can’t push").note(reason),
             ))
             .focus_stop()
             .id(chrome.push_id.clone())

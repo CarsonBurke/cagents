@@ -14332,7 +14332,7 @@ fn an_unpushable_branch_says_why_on_its_push_control() {
     source.head_oid = None;
     assert_eq!(
         source.unpushable_reason(),
-        Some("Git didn't say which branch is checked out.")
+        Some("Couldn’t tell which branch is checked out.")
     );
     assert!(upload_control(&source, false, false).is_some());
     source.detached = true;
@@ -14358,7 +14358,7 @@ fn an_unpushable_branch_says_why_on_its_push_control() {
     assert!(
         described
             .iter()
-            .any(|(name, description)| name == "Can't push" && description.contains(reason)),
+            .any(|(name, description)| name == "Can’t push" && description.contains(reason)),
         "{described:?}"
     );
     assert!(
@@ -14377,15 +14377,21 @@ fn an_unpushable_branch_says_why_on_its_push_control() {
         &renderer,
         worktree_sidebar(&model, &state, 380.0, false, WorktreePanel::Files, true),
     );
-    assert!(!files.iter().any(|name| name == "Can't push"), "{files:?}");
+    assert!(!files.iter().any(|name| name == "Can’t push"), "{files:?}");
 
-    // With no remote there is nowhere to publish, and nothing to explain.
+    // With no remote there is nowhere to publish, and nothing to explain,
+    // whether or not Git could name the branch.
     let mut local = source_control();
     local.upstream = None;
     local.tracking = TrackingState::NoUpstream;
     local.remotes.clear();
     assert!(upload_control(&local, false, false).is_none());
     assert_eq!(local.unpushable_reason(), None);
+    local.branch = None;
+    assert_eq!(local.unpushable_reason(), None);
+    local.head_oid = None;
+    assert_eq!(local.unpushable_reason(), None);
+    assert!(upload_control(&local, false, false).is_none());
 }
 
 /// A new repository with no commits yet is a legitimate state, not a
@@ -14393,18 +14399,32 @@ fn an_unpushable_branch_says_why_on_its_push_control() {
 /// panel says nothing about `HEAD`.
 #[test]
 fn an_unborn_branch_reads_as_a_new_repository() {
-    for branch in [Some("main".to_owned()), None] {
+    // `git init`, then optionally `git remote add`: no ref exists yet, so
+    // there is no branch ref, remote ref or remote head to read.
+    for (branch, remote) in [
+        (Some("main".to_owned()), false),
+        (Some("main".to_owned()), true),
+        (None, false),
+        (None, true),
+    ] {
         let mut fresh = snapshot();
         fresh.status.head = HeadState::Unborn {
             branch: branch.clone(),
         };
         fresh.status.tracking = TrackingState::NoUpstream;
+        fresh.local_refs.clear();
+        fresh.remote_refs.clear();
+        fresh.remote_heads.clear();
+        if !remote {
+            fresh.remotes.clear();
+        }
         let source = SourceControlModel::ready(main_key(), &fresh);
         assert!(source.unborn && !source.is_folder());
         assert_eq!(source.unpushable_reason(), None);
         assert!(upload_control(&source, false, false).is_none());
+        let unbound = SidebarState::default();
         let title = source_control_header_parts(
-            &SidebarState::default(),
+            &unbound,
             &source,
             None,
             false,
@@ -14424,9 +14444,9 @@ fn an_unborn_branch_reads_as_a_new_repository() {
                 worktree_sidebar(&model, &state, 380.0, false, panel, true),
             );
             assert!(
-                !names
-                    .iter()
-                    .any(|name| name.contains("HEAD") || name == "Can't push"),
+                !names.iter().any(|name| name.contains("HEAD")
+                    || name.contains("branch is checked out")
+                    || name == "Can’t push"),
                 "{names:?}"
             );
         }
@@ -14457,10 +14477,9 @@ fn a_folder_has_no_git_chrome() {
     assert_eq!(folder.unpushable_reason(), None);
     assert!(upload_control(&folder, false, false).is_none());
 
-    // The application's worktree row knows no branch and calls one
-    // detached; the folder's header takes its own name and path instead.
-    let row =
-        SidebarWorktree::from_durable(main_key().worktree_id, main_key().canonical_path, None);
+    // A worktree row an application keeps for the folder says nothing
+    // true of it; the folder's header takes its own name and path instead.
+    let row = panel_worktree(&main_key(), "feature");
     let state = SidebarState::default();
     let header = |source: &SourceControlModel| {
         let parts =
@@ -14475,7 +14494,9 @@ fn a_folder_has_no_git_chrome() {
     let (title, tooltip, _) = header(&folder);
     assert_eq!(title, "main");
     assert_eq!(tooltip, path);
-    assert!(!tooltip.contains("Detached"));
+    assert!(!tooltip.contains("Branch"));
+    // The same row heads a Git worktree's panel.
+    assert_eq!(header(&source_control()).0, "feature");
 
     let titled = folder.clone().with_folder_title("Untitled notes");
     assert_eq!(header(&titled).0, "Untitled notes");

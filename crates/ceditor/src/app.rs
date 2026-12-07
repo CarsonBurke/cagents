@@ -1034,6 +1034,30 @@ fn untitled_directory(settings_path: &Path) -> Option<PathBuf> {
     Some(parent.join("untitled"))
 }
 
+/// The sidebar's row for the tab's checkout: the branch its snapshot read,
+/// so the header names it and offers to copy it. Only a detached `HEAD` is
+/// called detached; a folder without a snapshot has no branch, and its
+/// header names the folder instead of this row.
+fn checkout_row(
+    id: WorktreeId,
+    root: PathBuf,
+    snapshot: Option<&RepositorySnapshot>,
+) -> SidebarWorktree {
+    let Some(status) = snapshot.map(|snapshot| &snapshot.status) else {
+        return SidebarWorktree::from_durable(id, root, None);
+    };
+    SidebarWorktree::new(
+        id,
+        root,
+        status.branch().map(str::to_owned),
+        matches!(status.head, cagents::repository::HeadState::Detached { .. }),
+        false,
+        None,
+        None,
+        None,
+    )
+}
+
 /// What the folder that keeps untitled notes is called in the sidebar; its
 /// directory name is where ceditor stores them, not a name anyone gave it.
 const UNTITLED_FOLDER_TITLE: &str = "Untitled notes";
@@ -1677,10 +1701,10 @@ impl Editor {
                 RepositoryId::new(),
                 title.clone(),
                 opened.root.clone(),
-                vec![SidebarWorktree::from_durable(
+                vec![checkout_row(
                     worktree,
                     opened.root.clone(),
-                    None,
+                    opened.snapshot.as_deref(),
                 )],
                 Vec::new(),
             )],
@@ -4543,6 +4567,37 @@ impl Application for Editor {
                         match result {
                             Ok(snapshot) => {
                                 if let Some(key) = tab.navigation.active_worktree().cloned() {
+                                    // The header names the branch from this
+                                    // row, which a checkout or commit moves.
+                                    let row = checkout_row(
+                                        key.worktree_id,
+                                        key.canonical_path.clone(),
+                                        Some(&snapshot),
+                                    );
+                                    // Writing the projects marks them changed,
+                                    // so only a moved branch does.
+                                    let moved = |worktree: &SidebarWorktree| {
+                                        worktree.id == row.id
+                                            && (worktree.branch != row.branch
+                                                || worktree.detached != row.detached)
+                                    };
+                                    if tab
+                                        .sidebar
+                                        .projects
+                                        .iter()
+                                        .any(|project| project.worktrees.iter().any(moved))
+                                    {
+                                        for worktree in tab
+                                            .sidebar
+                                            .projects
+                                            .iter_mut()
+                                            .flat_map(|project| project.worktrees.iter_mut())
+                                        {
+                                            if moved(worktree) {
+                                                *worktree = row.clone();
+                                            }
+                                        }
+                                    }
                                     let mut source = SourceControlModel::ready(key, &snapshot);
                                     source.set_mutation(tab.mutation);
                                     tab.navigation.adopt_operation_message(&source);
@@ -9371,6 +9426,47 @@ mod tests {
         assert!(failure.contains("toolchain unavailable\ninfinite recursion detected"));
     }
 
+    /// A Git tab's header names its branch from the sidebar's row, which
+    /// follows each snapshot; only a detached `HEAD` is called detached.
+    #[test]
+    fn a_git_tab_names_the_branch_each_snapshot_reads() {
+        use cagents::repository::HeadState;
+        let branch = |name: &str| {
+            let mut snapshot = changes_snapshot(Vec::new());
+            snapshot.status.head = HeadState::Branch {
+                name: name.into(),
+                oid: "11".repeat(20),
+            };
+            snapshot
+        };
+        let row = |app: &Editor, id: CardId| {
+            let tab = app.tab(id).unwrap();
+            let worktree = &tab.sidebar.projects[0].worktrees[0];
+            (worktree.branch.clone(), worktree.detached)
+        };
+        let mut app = editor();
+        let id = add(&mut app, "/workspace", None);
+        app.tab_mut(id).unwrap().git = true;
+        drop(app.refresh_snapshot(id, false));
+        drop(app.update(Message::Snapshot(id, Ok(branch("main")))));
+        assert_eq!(row(&app, id), (Some("main".into()), false));
+        drop(app.refresh_snapshot(id, false));
+        drop(app.update(Message::Snapshot(id, Ok(branch("feature")))));
+        assert_eq!(row(&app, id), (Some("feature".into()), false));
+
+        let mut unborn = changes_snapshot(Vec::new());
+        unborn.status.head = HeadState::Unborn {
+            branch: Some("main".into()),
+        };
+        let fresh = checkout_row(WorktreeId::new(), "/fresh".into(), Some(&unborn));
+        assert_eq!((fresh.branch.as_deref(), fresh.detached), (Some("main"), false));
+        let mut detached = changes_snapshot(Vec::new());
+        detached.status.head = HeadState::Detached {
+            oid: "22".repeat(20),
+        };
+        assert!(checkout_row(WorktreeId::new(), "/d".into(), Some(&detached)).detached);
+    }
+
     #[test]
     fn mutation_refresh_discards_superseded_snapshot_results() {
         let mut app = editor();
@@ -10287,6 +10383,10 @@ mod tests {
             "Untitled",
             "opening the scratch file must not rename the tab to the on-disk name"
         );
+        // The listing that replaces the loading panel keeps the name.
+        let source = app.tab(first).unwrap().sidebar.source_control.as_ref().unwrap();
+        assert!(source.folder_listing().is_some(), "the listing was applied");
+        assert_eq!(source.heading(), UNTITLED_FOLDER_TITLE);
         drop(app.update(Message::NewTab));
         assert_eq!(app.tabs.len(), 2);
         assert_eq!(app.tabs[1].title, "Untitled 2");
