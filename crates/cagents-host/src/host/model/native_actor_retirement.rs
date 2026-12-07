@@ -335,6 +335,56 @@ pub(super) fn migrate(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+/// Schema 50 names each ownership's allocation and kernel boot in indexed
+/// columns, so a pane's owners and this boot's census are found without
+/// decoding every historical row. Both read the ownership JSON in either
+/// phase's wire shape. A row that is not JSON has neither, and every filtered
+/// census read still returns it, so a damaged row stays an error rather than
+/// a hidden owner.
+pub(super) fn migrate_census_columns(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
+    tx.execute_batch(&format!(
+        "ALTER TABLE native_actor_ownerships ADD COLUMN {CENSUS_ALLOCATION};
+         ALTER TABLE native_actor_ownerships ADD COLUMN {CENSUS_BOOT};
+         CREATE INDEX native_actor_ownerships_by_allocation
+             ON native_actor_ownerships(allocation);
+         CREATE INDEX native_actor_ownerships_by_boot ON native_actor_ownerships(boot);"
+    ))
+    .map_err(|error| error.to_string())
+}
+
+pub(super) const CENSUS_ALLOCATION: &str = "allocation TEXT GENERATED ALWAYS AS (
+    CASE WHEN json_valid(ownership) THEN ifnull(
+        json_extract(ownership, '$.pending.source.id'),
+        json_extract(ownership, '$.source.id')) END) VIRTUAL";
+pub(super) const CENSUS_BOOT: &str = "boot TEXT GENERATED ALWAYS AS (
+    CASE WHEN json_valid(ownership) THEN ifnull(
+        json_extract(ownership, '$.pending.owner.boot'),
+        json_extract(ownership, '$.owner.boot')) END) VIRTUAL";
+
+pub(super) const DOWNGRADE_CENSUS_COLUMNS: &str = "DROP INDEX native_actor_ownerships_by_boot;
+     DROP INDEX native_actor_ownerships_by_allocation;
+     ALTER TABLE native_actor_ownerships DROP COLUMN boot;
+     ALTER TABLE native_actor_ownerships DROP COLUMN allocation;";
+
+pub(super) const CENSUS_PAGE_BY_ALLOCATION: &str =
+    "SELECT actor,ownership FROM native_actor_ownerships
+     WHERE actor>?1 AND (allocation=?3 OR allocation IS NULL)
+     ORDER BY actor LIMIT ?2";
+pub(super) const CENSUS_PAGE_BY_BOOT: &str = "SELECT actor,ownership FROM native_actor_ownerships
+     WHERE actor>?1 AND (boot=?3 OR boot IS NULL)
+     ORDER BY actor LIMIT ?2";
+
+/// Which ownership rows a census page reads. Every filter also returns rows
+/// whose ownership is not JSON, which decoding then refuses.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::host) enum ActorCensus<'a> {
+    Every,
+    /// Rows recording this allocation as their source.
+    Allocation(crate::model::TerminalId),
+    /// Rows whose owner ran in this kernel boot.
+    Boot(&'a crate::model::BootId),
+}
+
 // Shared shape checks for registration and authenticated metadata refresh.
 // Refreshing an existing row does not revalidate or reselect its account path.
 fn validate_actor_source(
@@ -649,32 +699,47 @@ impl Registry {
         after: Option<Uuid>,
         limit: usize,
     ) -> Result<Vec<NativeActorOwnership>, SetupError> {
-        self.native_actor_ownership_page(after, limit, None)
+        self.native_actor_ownership_page(after, limit, ActorCensus::Every)
     }
 
-    /// A text prefilter spares decoding other allocations' ownership rows.
-    /// The caller still checks the decoded allocation and exact receipt.
+    /// [`Self::native_actor_ownership_page`] for callers that report text.
+    pub(in crate::host) fn native_actor_ownerships_in(
+        &self,
+        after: Option<Uuid>,
+        limit: usize,
+        census: ActorCensus<'_>,
+    ) -> Result<Vec<NativeActorOwnership>, String> {
+        self.native_actor_ownership_page(after, limit, census)
+            .map_err(|error| error.to_string())
+    }
+
+    /// One keyset page of the census, narrowed by its indexed allocation or
+    /// boot column so other panes' and boots' rows are not decoded. The
+    /// caller still checks the decoded allocation, boot and exact receipt.
     pub(in crate::host) fn native_actor_ownership_page(
         &self,
         after: Option<Uuid>,
         limit: usize,
-        pane: Option<crate::model::TerminalId>,
+        census: ActorCensus<'_>,
     ) -> Result<Vec<NativeActorOwnership>, SetupError> {
         if !(1..=128).contains(&limit) {
             return Err("Retained actor census page must contain between one and 128 rows".into());
         }
         let after = after.map(|id| id.to_string()).unwrap_or_default();
-        let pane = pane.map(|id| id.to_string());
-        let mut statement = self
-            .db
-            .prepare(
+        let (sql, key) = match census {
+            ActorCensus::Every => (
                 "SELECT actor,ownership FROM native_actor_ownerships
-             WHERE actor>?1 AND (?3 IS NULL OR instr(ownership, ?3) > 0)
-             ORDER BY actor LIMIT ?2",
-            )
-            .map_err(read_error)?;
+                 WHERE actor>?1 AND ?3 IS NULL ORDER BY actor LIMIT ?2",
+                None,
+            ),
+            ActorCensus::Allocation(allocation) => {
+                (CENSUS_PAGE_BY_ALLOCATION, Some(allocation.to_string()))
+            }
+            ActorCensus::Boot(boot) => (CENSUS_PAGE_BY_BOOT, Some(boot.to_string())),
+        };
+        let mut statement = self.db.prepare_cached(sql).map_err(read_error)?;
         let rows = statement
-            .query_map(params![after, limit as i64, pane], |row| {
+            .query_map(params![after, limit as i64, key], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })
             .map_err(read_error)?;
@@ -701,13 +766,13 @@ impl Registry {
         terminal: crate::model::TerminalId,
         boot: &crate::model::BootId,
     ) -> Result<Option<NativeActorOwnership>, SetupError> {
-        // Every ownership records its allocation's id as text; the prefilter
-        // only spares decoding other allocations' rows, and is rechecked below.
+        // The indexed allocation only spares decoding other allocations'
+        // rows, and is rechecked below.
         let mut statement = self
             .db
-            .prepare(
+            .prepare_cached(
                 "SELECT actor,ownership FROM native_actor_ownerships
-                 WHERE instr(ownership, ?1) > 0 ORDER BY rowid DESC",
+                 WHERE allocation=?1 OR allocation IS NULL ORDER BY rowid DESC",
             )
             .map_err(read_error)?;
         let mut rows = statement
@@ -739,13 +804,13 @@ impl Registry {
         &self,
         terminal: crate::model::TerminalId,
     ) -> Result<Vec<(Record, bool)>, String> {
-        // As above, the prefilter only spares decoding other allocations' rows.
+        // As above, the index only spares decoding other allocations' rows.
         let mut statement = self
             .db
-            .prepare(
+            .prepare_cached(
                 "SELECT o.actor,o.ownership,r.actor IS NOT NULL FROM native_actor_ownerships o
                  LEFT JOIN native_actor_retirements r ON r.actor=o.actor
-                 WHERE instr(o.ownership, ?1) > 0 ORDER BY o.rowid",
+                 WHERE o.allocation=?1 OR o.allocation IS NULL ORDER BY o.rowid",
             )
             .map_err(|e| e.to_string())?;
         let mut rows = statement
@@ -892,7 +957,7 @@ impl Registry {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
 
@@ -914,7 +979,9 @@ mod tests {
         confirmed_session: Option<String>,
     }
 
-    fn fixture(root: &std::path::Path) -> (Uuid, Record, chat::Session, LaunchAccountScope) {
+    pub(in crate::host::model) fn fixture(
+        root: &std::path::Path,
+    ) -> (Uuid, Record, chat::Session, LaunchAccountScope) {
         let actor = Uuid::new_v4();
         let proof = crate::model::HostSessionProof {
             host_session_id: "retirement".into(),

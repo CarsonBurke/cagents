@@ -1012,6 +1012,15 @@ impl RemoteActor {
         validate_evidence_record(record, proof)?;
         final_snapshot::compact_retired(record, proof)
     }
+    /// Delete a retired actor's receipts once its census row is collected.
+    pub fn remove_retired_receipts(
+        record: &Record,
+        proof: &HostSessionProof,
+    ) -> Result<u64, String> {
+        authorize_reader(proof)?;
+        validate_evidence_record(record, proof)?;
+        final_snapshot::remove_retired(record, proof)
+    }
     #[cfg(any(test, feature = "test-support"))]
     pub fn retired_actor_receipt(
         record: &Record,

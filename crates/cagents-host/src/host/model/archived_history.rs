@@ -104,11 +104,16 @@ impl Registry {
         {
             return Ok(None);
         }
+        // Only this boot's owners count, so earlier boots' rows are not read
+        // and cannot exhaust the bound.
         {
             let mut statement = tx
-                .prepare("SELECT actor,ownership FROM native_actor_ownerships LIMIT 4097")
+                .prepare(
+                    "SELECT actor,ownership FROM native_actor_ownerships
+                     WHERE boot=?1 OR boot IS NULL LIMIT 4097",
+                )
                 .map_err(read_error)?;
-            let mut rows = statement.query([]).map_err(read_error)?;
+            let mut rows = statement.query([boot.as_str()]).map_err(read_error)?;
             let (mut count, mut bytes, mut owners) = (0, 0usize, 0);
             while let Some(row) = rows.next().map_err(read_error)? {
                 let key: String = row.get(0).map_err(read_error)?;

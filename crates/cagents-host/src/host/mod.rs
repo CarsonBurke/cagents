@@ -693,6 +693,7 @@ fn start_runtime_collection(
 ) -> io::Result<()> {
     let mut next_daily_collection = std::time::Instant::now();
     let mut closed_session_attention = notifications::orphaned::Scan::default();
+    let mut ended_actors = chat::retained_actor::EndedActorCollection::default();
     let mut model = None;
     runtime_collector(host, RUNTIME_COLLECT_INTERVAL, move |host, first| {
         let now = std::time::Instant::now();
@@ -745,7 +746,14 @@ fn start_runtime_collection(
                     .ok();
             }
         }
-        collect_runtime_directory(host, &root, model.as_ref(), &mut closed_session_attention, first)
+        collect_runtime_directory(
+            host,
+            &root,
+            model.as_ref(),
+            &mut closed_session_attention,
+            &mut ended_actors,
+            first,
+        )
     })
     .map(drop)
 }
@@ -774,6 +782,7 @@ fn collect_runtime_directory(
     root: &std::path::Path,
     model: Option<&model::Registry>,
     closed_session_attention: &mut notifications::orphaned::Scan,
+    ended_actors: &mut chat::retained_actor::EndedActorCollection,
     first: bool,
 ) {
     if !first {
@@ -809,6 +818,13 @@ fn collect_runtime_directory(
             Err(error) => {
                 tracing::debug!(%error, "closed-session attention inventory is incomplete")
             }
+        }
+        match service::attempt("ended actor collection", || {
+            chat::retained_actor::collect_ended_actors(&host, model, ended_actors)
+        }) {
+            Ok(0) => {}
+            Ok(rows) => tracing::info!(rows, "forgot ended actors no saved pane names"),
+            Err(error) => tracing::warn!(%error, "ended actors were not collected"),
         }
         match service::attempt("pane change collection", || model.collect_view_operations()) {
             Ok(0) => {}

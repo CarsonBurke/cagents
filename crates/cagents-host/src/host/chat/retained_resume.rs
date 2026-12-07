@@ -6,8 +6,8 @@ use crate::chat::protocol::SetupError;
 use crate::{
     account::scope::LaunchAccountScope,
     daemon::holder_registry::{OriginalRole, Record},
-    host::model::{ArchivedHistory, NativeActorOwnership, NativeActorRetirement},
-    model::{HostSessionProof, TerminalId},
+    host::model::{ActorCensus, ArchivedHistory, NativeActorOwnership, NativeActorRetirement},
+    model::HostSessionProof,
     terminal_ipc::{ProtocolError, ProtocolErrorCode},
 };
 
@@ -227,9 +227,9 @@ pub(super) fn ensure_prior_boot_account(host: &SharedHost, source: &Session) -> 
 /// A kernel boot change proves an earlier owner of this pane is gone, but not
 /// that the recorded launch still selects the account home it ran under. The
 /// newest earlier-boot ownership row of the pane names that home; refuse if
-/// the launch would now select another one. Rows are never deleted, and an
-/// older boot's home may have been changed deliberately since, so only the
-/// newest counts. A pane with no such row, or whose newest row captured no
+/// the launch would now select another one. Collection keeps the rows of any
+/// pane something still saves, and an older boot's home may have been changed
+/// deliberately since, so only the newest counts. A pane with no such row, or whose newest row captured no
 /// home, has nothing to compare; the launch's own account checks still apply.
 pub(super) fn ensure_prior_boot_account_for_start(
     host: &SharedHost,
@@ -356,7 +356,7 @@ pub(super) fn inspect_resume_retirement_for_start(
     host: &SharedHost,
     source: &Session,
 ) -> Result<ResumeRetirement, SetupError> {
-    inspect_retirement(host, source, None)
+    inspect_retirement(host, source)
 }
 
 /// Read only an attested final queue for this allocation. Keep the same
@@ -365,16 +365,12 @@ pub(super) fn confirmed_retired_queue(
     host: &SharedHost,
     source: &Session,
 ) -> Result<Option<crate::chat::ExitedQueue>, SetupError> {
-    Ok(inspect_retirement(host, source, Some(source.id))?
+    Ok(inspect_retirement(host, source)?
         .verified()
         .and_then(|retirement| retirement.confirmed_queue_for(source)))
 }
 
-fn inspect_retirement(
-    host: &SharedHost,
-    source: &Session,
-    pane: Option<TerminalId>,
-) -> Result<ResumeRetirement, SetupError> {
+fn inspect_retirement(host: &SharedHost, source: &Session) -> Result<ResumeRetirement, SetupError> {
     if !matches!(
         source.native_continuity,
         crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 }
@@ -405,7 +401,7 @@ fn inspect_retirement(
         let page = registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .native_actor_ownership_page(after, 128, pane)?;
+            .native_actor_ownership_page(after, 128, ActorCensus::Allocation(source.id))?;
         if page.is_empty() {
             // The census is keyed by actor, not pane. A historical retired
             // actor cannot hide a current owner of the same pane allocation.
@@ -535,7 +531,7 @@ pub(super) fn unstarted_for_start(
         let page = registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .native_actor_ownerships_for_start(after, 128)?;
+            .native_actor_ownership_page(after, 128, ActorCensus::Boot(&proof.boot_id))?;
         if page.is_empty() {
             break;
         }
@@ -598,7 +594,9 @@ const UNRECORDED: &str = "The saved Claude actor ended without a retirement that
 /// proves that none confirmed one, so the pane starts a conversation in
 /// place: Claude names a conversation it was given before it answers
 /// anything, so an actor that never confirmed one never had a prompt
-/// accepted.
+/// accepted. The census rows this reads are collected only once no saved
+/// pane or window card names the allocation, closed ones included, so a
+/// pane that can still ask has kept them.
 pub(super) fn unnamed_conversation_for_start(
     host: &SharedHost,
     source: &Session,
@@ -624,7 +622,7 @@ pub(super) fn unnamed_conversation_for_start(
         let page = registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .native_actor_ownerships_for_start(after, 128)?;
+            .native_actor_ownership_page(after, 128, ActorCensus::Allocation(source.id))?;
         if page.is_empty() {
             break;
         }

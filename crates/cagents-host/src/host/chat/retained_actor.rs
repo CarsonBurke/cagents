@@ -6,7 +6,7 @@ use crate::chat::runtime::{
     OutboxEntry, RetainedWaiting, RetirementInspection, VerifiedRetirement,
 };
 use crate::daemon::owned_children::DetachedWork;
-use crate::host::model::NativeActorEvent;
+use crate::host::model::{ActorCensus, NativeActorEvent};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Condvar, Mutex},
@@ -3892,7 +3892,7 @@ fn cleanup_retirement(
         let page = registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .native_actor_ownerships(after, 128)?;
+            .native_actor_ownerships_in(after, 128, ActorCensus::Allocation(requested.id))?;
         if page.is_empty() {
             return Ok(matched.map_or(CleanupRetirement::None, CleanupRetirement::Verified));
         }
@@ -4273,7 +4273,7 @@ pub(in crate::host) fn reconcile_previous_boot_history(host: &SharedHost) -> Res
         let page = registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .native_actor_ownerships(after, 128)?;
+            .native_actor_ownerships_in(after, 128, ActorCensus::Boot(&proof.boot_id))?;
         if page.is_empty() {
             return Ok(());
         }
@@ -4377,6 +4377,96 @@ pub(in crate::host) fn reconcile_previous_boot_history(host: &SharedHost) -> Res
     }
 }
 
+/// What one collection pass of ended actors carries to the next.
+#[derive(Default)]
+pub(in crate::host) struct EndedActorCollection {
+    /// Actors the last inventory found unreferenced; a later pass collects them.
+    unreferenced: std::collections::BTreeSet<uuid::Uuid>,
+    /// Actors the last inventory found named by something saved.
+    referenced: std::collections::BTreeSet<uuid::Uuid>,
+    /// When that inventory was read.
+    read_at: Option<Instant>,
+}
+
+/// A saved pane or agent stops naming an allocation rarely, so an inventory
+/// that cleared nothing is read again only after this long.
+const REFERENCED_RECHECK: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Collect the census rows of ended actors that no saved pane, agent or
+/// update record names, removing this boot's runtime receipts first, and
+/// return how many rows it removed. Window stores keep closed conversations,
+/// which can be reopened under their original allocation, so those count as
+/// saved. An actor must be found unreferenced by two passes in a row.
+pub(in crate::host) fn collect_ended_actors(
+    host: &SharedHost,
+    model: &crate::host::model::Registry,
+    pass: &mut EndedActorCollection,
+) -> Result<usize, String> {
+    let (proof, evidence) = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if state.shutting_down || state.startup_state() != crate::terminal_ipc::StartupState::Ready
+        {
+            return Ok(0);
+        }
+        let Some(evidence) = state.upgrade_evidence.clone() else {
+            return Ok(0);
+        };
+        (state.proof().clone(), evidence)
+    };
+    let ended = model.ended_native_actors(&proof.boot_id)?;
+    let fresh = pass
+        .read_at
+        .is_some_and(|read| read.elapsed() < REFERENCED_RECHECK);
+    if pass.unreferenced.is_empty()
+        && fresh
+        && ended
+            .iter()
+            .all(|actor| pass.referenced.contains(&actor.actor))
+    {
+        return Ok(0);
+    }
+    // An update in progress can still bring back sessions it carries.
+    if evidence.load()?.is_some() {
+        return Ok(0);
+    }
+    let sequence = model.saved_session_inventory_sequence()?;
+    let mut saved = model.retained_session_inventory()?;
+    super::super::notifications::orphaned::include_update_records(&evidence, &mut saved)?;
+    pass.referenced = ended
+        .iter()
+        .filter(|actor| saved.contains(&actor.allocation))
+        .map(|actor| actor.actor)
+        .collect();
+    pass.read_at = Some(Instant::now());
+    let collectable =
+        crate::host::model::collectable_native_actors(ended, &saved, &mut pass.unreferenced);
+    // Receipts go before their rows, so a model that changed meanwhile must
+    // not lose a receipt whose row it then keeps.
+    if collectable.is_empty() || model.saved_session_inventory_sequence()? != sequence {
+        return Ok(0);
+    }
+    let mut actors = Vec::new();
+    for actor in collectable {
+        if let Some(ownership) = &actor.owner {
+            // A receipt that cannot be removed keeps its row. It is tried
+            // again only with the next full inventory, so one such actor does
+            // not make every pass read every window store.
+            if let Err(error) = Handle::remove_retired_receipts(ownership.owner(), &proof) {
+                tracing::debug!(actor = %actor.actor, %error, "retired actor receipts kept");
+                pass.unreferenced.remove(&actor.actor);
+                pass.referenced.insert(actor.actor);
+                continue;
+            }
+        }
+        actors.push(actor.actor);
+    }
+    let removed = model.collect_native_actors(&proof.boot_id, sequence, &actors)?;
+    for actor in &removed {
+        pass.unreferenced.remove(actor);
+    }
+    Ok(removed.len())
+}
+
 /// Release the transcripts that this boot's retired actors keep in their final
 /// receipts, and return the bytes released.
 ///
@@ -4398,7 +4488,11 @@ pub(in crate::host) fn compact_retired_receipts(host: &SharedHost) -> Result<u64
     loop {
         let retired = {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            let page = registry.native_actor_ownerships(after, 128)?;
+            let page = registry.native_actor_ownerships_in(
+                after,
+                128,
+                ActorCensus::Boot(&proof.boot_id),
+            )?;
             let Some(last) = page.last() else {
                 return Ok(released);
             };
@@ -4450,7 +4544,7 @@ pub(in crate::host) fn reconcile_retired_actors(host: &SharedHost) -> Result<(),
         let page = registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .native_actor_ownerships(after, 128)?;
+            .native_actor_ownerships_in(after, 128, ActorCensus::Boot(&proof.boot_id))?;
         if page.is_empty() {
             return Ok(());
         }

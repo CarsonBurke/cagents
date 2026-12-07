@@ -292,6 +292,12 @@ impl Handle {
     ) -> Result<u64, String> {
         RemoteActor::compact_retired_receipt(record, proof)
     }
+    pub fn remove_retired_receipts(
+        record: &crate::daemon::holder_registry::Record,
+        proof: &crate::model::HostSessionProof,
+    ) -> Result<u64, String> {
+        RemoteActor::remove_retired_receipts(record, proof)
+    }
     pub fn is_remote_record(record: &crate::daemon::holder_registry::Record) -> bool {
         RemoteActor::is_record(record)
     }

@@ -72,56 +72,66 @@ fn reaped_process() -> crate::daemon::holder_registry::Process {
     identity
 }
 
+const ROOT: &str = "CAGENTS_RECEIPT_COLLECTION_FIXTURE";
+
+/// The fixture root inside the isolated process that runs the calling test's
+/// body, or `None` in the parent after that process passed. The receipts live
+/// in the runtime directory and the reader must hold the daemon lease, so the
+/// body runs in a process of its own.
+fn isolated_root() -> Option<PathBuf> {
+    if let Some(root) = std::env::var_os(ROOT) {
+        return Some(PathBuf::from(root));
+    }
+    let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    for child in ["home", "run", "data", "config", "cache"] {
+        fs::create_dir_all(root.join(child)).unwrap();
+    }
+    let exact = thread::current().name().unwrap().to_owned();
+    let mut command = CommandSpec::new(std::env::current_exe().unwrap());
+    for (key, _) in std::env::vars_os() {
+        if key != std::ffi::OsStr::new(crate::retained_fixture::OWNER_ENV)
+            && key != std::ffi::OsStr::new(crate::agent_execution::AUTHORITY_ENV)
+        {
+            command = command.env_remove(key);
+        }
+    }
+    // The body only spawns and waits for a direct child. A bounded private
+    // subprocess is sufficient even on systems without a subreaper.
+    let command = command
+        .args(["--exact", &exact, "--nocapture"])
+        .env(ROOT, &root)
+        .env("HOME", root.join("home"))
+        .env("XDG_RUNTIME_DIR", root.join("run"))
+        .env("XDG_DATA_HOME", root.join("data"))
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("XDG_CACHE_HOME", root.join("cache"))
+        .env("PATH", "/usr/bin:/bin")
+        .timeout(Duration::from_secs(90));
+    let output = SystemProcessExecutor
+        .execute(&command, &CancellationToken::new())
+        .unwrap();
+    assert!(
+        output.success,
+        "isolated receipt collection failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("test result: ok. 1 passed"),
+        "the isolated body ran: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    None
+}
+
 #[test]
 fn collection_compacts_every_committed_verified_retirement_and_nothing_else() {
     #[cfg(target_os = "linux")]
     if crate::retained_fixture::run_isolated() {
         return;
     }
-    const ROOT: &str = "CAGENTS_RECEIPT_COLLECTION_FIXTURE";
-    let Some(root) = std::env::var_os(ROOT).map(PathBuf::from) else {
-        // The receipts live in the runtime directory and the reader must hold
-        // the daemon lease, so the body runs in a process of its own.
-        let directory = tempfile::tempdir_in("/var/tmp").unwrap();
-        let root = directory.path().canonicalize().unwrap();
-        for child in ["home", "run", "data", "config", "cache"] {
-            fs::create_dir_all(root.join(child)).unwrap();
-        }
-        let exact = thread::current().name().unwrap().to_owned();
-        let mut command = CommandSpec::new(std::env::current_exe().unwrap());
-        for (key, _) in std::env::vars_os() {
-            if key != std::ffi::OsStr::new(crate::retained_fixture::OWNER_ENV)
-                && key != std::ffi::OsStr::new(crate::agent_execution::AUTHORITY_ENV)
-            {
-                command = command.env_remove(key);
-            }
-        }
-        // The body only spawns and waits for a direct child. A bounded private
-        // subprocess is sufficient even on systems without a subreaper.
-        let command = command
-            .args(["--exact", &exact, "--nocapture"])
-            .env(ROOT, &root)
-            .env("HOME", root.join("home"))
-            .env("XDG_RUNTIME_DIR", root.join("run"))
-            .env("XDG_DATA_HOME", root.join("data"))
-            .env("XDG_CONFIG_HOME", root.join("config"))
-            .env("XDG_CACHE_HOME", root.join("cache"))
-            .env("PATH", "/usr/bin:/bin")
-            .timeout(Duration::from_secs(90));
-        let output = SystemProcessExecutor
-            .execute(&command, &CancellationToken::new())
-            .unwrap();
-        assert!(
-            output.success,
-            "isolated receipt collection failed:\nstdout={}\nstderr={}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(
-            String::from_utf8_lossy(&output.stdout).contains("test result: ok. 1 passed"),
-            "the isolated body ran: {}",
-            String::from_utf8_lossy(&output.stdout)
-        );
+    let Some(root) = isolated_root() else {
         return;
     };
     let proof = HostSessionProof {
@@ -270,4 +280,155 @@ fn census_layout_straddles_every_page_boundary() {
             "{case:?} appears on every page before the last"
         );
     }
+}
+
+/// Where an ended actor stands for the collector of census rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ending {
+    /// Committed and verified, and nothing saved names its allocation.
+    Forgotten,
+    /// As `Forgotten`, but an open agent still holds its allocation.
+    Named,
+    /// Committed, while the helper is still running.
+    Running,
+    /// Verified receipts whose retirement the daemon has not committed.
+    Uncommitted,
+    /// `Forgotten`, after an earlier removal deleted only its retirement.
+    Interrupted,
+}
+
+#[test]
+fn ended_actor_collection_removes_only_unnamed_verified_retirements() {
+    #[cfg(target_os = "linux")]
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
+    let Some(root) = isolated_root() else {
+        return;
+    };
+    let proof = HostSessionProof {
+        host_session_id: crate::model::HostSessionId::new("ended-actor-collection"),
+        boot_id: crate::daemon::read_boot_id().unwrap(),
+        host_incarnation: crate::model::HostIncarnation::new("collector"),
+    };
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let mut state = HostState::new(proof.clone());
+    let store = root.join("registry.sqlite3");
+    state.install_model(super::super::model::Registry::at(&store).unwrap());
+    let evidence = root.join("evidence");
+    fs::create_dir_all(&evidence).unwrap();
+    state.upgrade_evidence = Some(Arc::new(
+        crate::upgrade::handoff::Store::open(&evidence).unwrap(),
+    ));
+    let host: SharedHost = Arc::new(HostLock::new(state));
+    let registry = super::super::agent_execution::registry(&host).unwrap();
+    let model = registry.lock().unwrap().execution_connection().unwrap();
+    let ended = reaped_process();
+    let scope = "fixture has no account scope";
+    let raw = rusqlite::Connection::open(&store).unwrap();
+    let mut actors = Vec::new();
+    for (row, ending) in [
+        Ending::Forgotten,
+        Ending::Named,
+        Ending::Running,
+        Ending::Uncommitted,
+        Ending::Forgotten,
+        Ending::Interrupted,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let instance = uuid::Uuid::from_u128(row as u128 + 1);
+        let stage = match ending {
+            Ending::Running => Stage::Running,
+            _ => Stage::Verified,
+        };
+        let actor = fixture::publish(instance, &proof, &ended, stage);
+        let mut registry = registry.lock().unwrap();
+        registry
+            .register_native_actor_ownership(instance, &actor.record, &actor.source, Err(scope))
+            .unwrap();
+        if ending != Ending::Uncommitted {
+            registry
+                .commit_native_actor_retirement(
+                    instance,
+                    &actor.record,
+                    &actor.source,
+                    Err(scope),
+                    actor.source.launch.session_id.as_deref(),
+                )
+                .unwrap();
+        }
+        if ending == Ending::Named {
+            raw.execute(
+                "INSERT INTO agents(id,origin,record,session_id,closed)
+                 VALUES(?1,'user','{}',?2,0)",
+                rusqlite::params![
+                    uuid::Uuid::new_v4().to_string(),
+                    actor.source.id.to_string()
+                ],
+            )
+            .unwrap();
+        }
+        if ending == Ending::Interrupted {
+            fs::remove_file(&actor.retirement_receipt).unwrap();
+        }
+        actors.push((instance, ending, actor));
+    }
+    let receipts = |actor: &fixture::Actor| {
+        [&actor.final_receipt, &actor.retirement_receipt].map(|path| fs::read(path).ok())
+    };
+    let before = actors
+        .iter()
+        .map(|(_, _, actor)| receipts(actor))
+        .collect::<Vec<_>>();
+
+    let mut pass = retained_actor::EndedActorCollection::default();
+    assert_eq!(
+        retained_actor::collect_ended_actors(&host, &model, &mut pass).unwrap(),
+        0,
+        "the first pass that finds an actor unnamed only remembers it"
+    );
+    assert_eq!(
+        retained_actor::collect_ended_actors(&host, &model, &mut pass).unwrap(),
+        3
+    );
+    for ((instance, ending, actor), before) in actors.iter().zip(&before) {
+        let row = registry
+            .lock()
+            .unwrap()
+            .native_actor_ownerships_in(None, 16, crate::host::model::ActorCensus::Every)
+            .unwrap()
+            .iter()
+            .any(|ownership| ownership.actor() == *instance);
+        if matches!(ending, Ending::Forgotten | Ending::Interrupted) {
+            assert!(!row, "actor {instance}: its census row is collected");
+            assert!(
+                registry
+                    .lock()
+                    .unwrap()
+                    .native_actor_retirement(*instance)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                receipts(actor),
+                [None, None],
+                "actor {instance}: receipts removed"
+            );
+        } else {
+            assert!(row, "{ending:?} actor {instance}: its census row stays");
+            assert_eq!(
+                &receipts(actor),
+                before,
+                "{ending:?} actor {instance}: receipts stay"
+            );
+        }
+    }
+    // Nothing is left to collect, and the remaining actors stay.
+    assert_eq!(
+        retained_actor::collect_ended_actors(&host, &model, &mut pass).unwrap(),
+        0
+    );
 }
