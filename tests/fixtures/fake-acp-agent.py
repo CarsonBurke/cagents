@@ -426,6 +426,8 @@ class Session:
             self.mode = (Path(MARKS) / "initial-mode").read_text().strip()
         self.title = None
         self.lock = None
+        # A model response is streaming: written of since its last usage.
+        self.streaming = False
 
     def hold_presence(self):
         """Locks the conversation as the agent does while it has it open."""
@@ -459,6 +461,10 @@ class Session:
         if live:
             send({"jsonrpc": "2.0", "method": "session/update",
                   "params": {"sessionId": self.id, "update": update}})
+            if update["sessionUpdate"] in ("agent_message_chunk", "agent_thought_chunk"):
+                self.streaming = True
+            elif update["sessionUpdate"] == "usage_update":
+                self.streaming = False
         if path is not None:
             with open_fixture_write("FAKE_ACP_STATE", path, "a") as saved:
                 saved.write(json.dumps(update) + "\n")
@@ -656,24 +662,25 @@ class Agent:
         if SHAPE != "agy" or session is None or session.id not in self.owed:
             return fail(id, -32600, "A prompt is already running")
         blocks = params.get("prompt") or []
-        # Kept for a later load to replay, but not echoed.
-        for block in blocks:
-            session.update({"sessionUpdate": "user_message_chunk", "content": block}, live=False)
         text = " ".join(b.get("text", "") for b in blocks if b.get("type") == "text")
         if text.strip() == "Continue after the first prompt fails":
             fail(self.owed[session.id], -32603, "The first prompt failed its offline check.")
         else:
             reply(self.owed[session.id], {"stopReason": "end_turn", "usage": USAGE})
         self.owed[session.id] = id
-        self.steered.setdefault(session.id, []).append(text)
+        self.steered.setdefault(session.id, []).append((text, blocks))
 
     def answer_steered(self, session):
         """Answers each message sent into the turn with a response of its
-        own. The response that was streaming ends first, reporting its usage:
-        the model reads a message only as its next response begins."""
-        if self.steered.get(session.id):
+        own. A response still streaming ends first, reporting its usage: the
+        model reads a message only as its next response begins, and only then
+        records it, unechoed, for a later load to replay. A stop forgets it."""
+        if self.steered.get(session.id) and session.streaming:
             self.usage(session)
-        for text in self.steered.pop(session.id, []):
+        for text, blocks in self.steered.pop(session.id, []):
+            for block in blocks:
+                session.update({"sessionUpdate": "user_message_chunk", "content": block},
+                               live=False)
             self.say(session, "Fake answer to: " + (text.strip().splitlines() or [""])[0][:200])
             self.usage(session)
 

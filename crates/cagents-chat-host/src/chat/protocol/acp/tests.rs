@@ -2553,6 +2553,284 @@ fn a_steer_waiting_to_be_read_cannot_be_removed_or_moved() {
     assert!(acp.command(Command::StartQueued { id }).is_err());
 }
 
+/// A response that began before a steer, but has yet to show, does not read
+/// it: Antigravity had sent the model its request without the message.
+#[test]
+fn a_steer_sent_before_the_response_shows_is_read_by_the_next_one() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    prompt(&mut acp, "Fix the build.");
+    acp.command(send("Use the release profile.", PromptMode::Steer))
+        .unwrap();
+    let frames = [
+        json!({"sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "Looking at the error."}}),
+        json!({"sessionUpdate": "usage_update", "used": 12000, "size": 1048576}),
+        json!({"sessionUpdate": "tool_call", "toolCallId": "build", "kind": "execute",
+            "title": "cargo build", "status": "in_progress"}),
+        json!({"sessionUpdate": "tool_call_update", "toolCallId": "build",
+            "status": "completed", "rawOutput": {"output": "ok", "exit_code": 0}}),
+    ];
+    for frame in frames {
+        let step = acp.receive(update(&session, frame)).unwrap();
+        assert!(user_texts(&step).is_empty(), "{:?}", step.events);
+    }
+    let step = acp
+        .receive(update(
+            &session,
+            json!({"sessionUpdate": "usage_update", "used": 13000, "size": 1048576}),
+        ))
+        .unwrap();
+    assert_eq!(user_texts(&step), ["Use the release profile."]);
+}
+
+/// Usage reported while the agent waits on a foreground call, as a
+/// subagent's may be, is no model response of the turn's, and reads nothing.
+#[test]
+fn usage_while_the_agent_waits_on_its_tools_reads_no_steer() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    prompt(&mut acp, "Run the tests.");
+    let usage = || {
+        update(
+            &session,
+            json!({"sessionUpdate": "usage_update", "used": 12000, "size": 1048576}),
+        )
+    };
+    acp.receive(usage()).unwrap();
+    acp.receive(update(
+        &session,
+        json!({"sessionUpdate": "tool_call", "toolCallId": "tests", "kind": "execute",
+            "title": "cargo test", "status": "in_progress"}),
+    ))
+    .unwrap();
+    acp.command(send("Only the unit tests.", PromptMode::Steer))
+        .unwrap();
+    let step = acp.receive(usage()).unwrap();
+    assert!(user_texts(&step).is_empty());
+    assert_eq!(listed(&acp).len(), 1);
+}
+
+/// Only a turn the agent finished took what it had yet to read. One that
+/// failed, or that answered a stop as finished, returns it held.
+#[test]
+fn a_turn_that_does_not_finish_returns_an_unread_steer_held() {
+    for (stop, result) in [
+        (false, json!({"stopReason": "max_tokens"})),
+        (false, json!({"stopReason": "refusal"})),
+        (true, json!({"stopReason": "end_turn"})),
+    ] {
+        let mut acp = adapter(&[], None);
+        let session = ready(&mut acp);
+        let first = prompt(&mut acp, "Run the tests.");
+        acp.receive(update(
+            &session,
+            json!({"sessionUpdate": "tool_call", "toolCallId": "tests", "kind": "execute",
+                "title": "cargo test", "status": "in_progress"}),
+        ))
+        .unwrap();
+        acp.command(send("queued", PromptMode::Queue)).unwrap();
+        let steered = acp
+            .command(send("Only the unit tests.", PromptMode::Steer))
+            .unwrap();
+        let steered = only_write(&steered).clone();
+        acp.receive(reply(&first, json!({"stopReason": "end_turn"})))
+            .unwrap();
+        if stop {
+            acp.command(Command::Interrupt).unwrap();
+        }
+        let ended = acp.receive(reply(&steered, result.clone())).unwrap();
+        assert!(finished(&ended).is_some(), "{result}");
+        assert!(user_texts(&ended).is_empty(), "{result}");
+        assert_eq!(
+            queue_timing(&ended),
+            Some(vec![
+                ("Only the unit tests.", chat::QueueDelivery::NextTurn),
+                ("queued", chat::QueueDelivery::NextTurn),
+            ]),
+            "{result}"
+        );
+        assert!(
+            !ended
+                .writes
+                .iter()
+                .any(|frame| frame["method"] == "session/prompt"),
+            "{result}: the queue waits for the reader"
+        );
+        assert!(!acp.queued_turn_pending(), "{result}");
+    }
+}
+
+/// An agent that exits mid-turn forgets what it had yet to read: the
+/// recovered queue holds it, ahead of what was queued for the next turn.
+#[test]
+fn an_unread_steer_is_recovered_held_when_the_agent_exits() {
+    let mut acp = adapter(&[], None);
+    ready(&mut acp);
+    prompt(&mut acp, "hold");
+    acp.command(send("queued", PromptMode::Queue)).unwrap();
+    acp.command(send("steered", PromptMode::Steer)).unwrap();
+    let recovered = acp.recovery_queue().unwrap();
+    assert_eq!(
+        recovered
+            .iter()
+            .map(|message| (message.text.as_str(), message.delivery))
+            .collect::<Vec<_>>(),
+        [
+            ("steered", chat::QueueDelivery::NextTurn),
+            ("queued", chat::QueueDelivery::NextTurn),
+        ]
+    );
+}
+
+/// The text of each message the queue lists now.
+fn listed(acp: &Acp) -> Vec<String> {
+    match acp.queue_listing() {
+        Event::QueueChanged(messages) => messages.into_iter().map(|message| message.text).collect(),
+        _ => unreachable!(),
+    }
+}
+
+fn courier(text: &str) -> Command {
+    send(text, PromptMode::Steer)
+}
+
+/// The courier's message steered into a turn is not the reader's: it stays
+/// out of their queue, and the courier hears it was delivered only once the
+/// agent reads it.
+#[test]
+fn a_courier_steer_is_delivered_when_the_agent_reads_it() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    prompt(&mut acp, "Run the tests.");
+    acp.receive(update(
+        &session,
+        json!({"sessionUpdate": "usage_update", "used": 12000, "size": 1048576}),
+    ))
+    .unwrap();
+    acp.receive(update(
+        &session,
+        json!({"sessionUpdate": "tool_call", "toolCallId": "tests", "kind": "execute",
+            "title": "cargo test", "status": "in_progress"}),
+    ))
+    .unwrap();
+    assert!(acp.courier_steers());
+    let step = acp
+        .courier_steer(courier("From the lead: stop early."))
+        .unwrap();
+    assert_eq!(
+        prompt_texts(only_write(&step)),
+        ["From the lead: stop early."]
+    );
+    assert!(queue_listing(&step).is_none());
+    assert!(listed(&acp).is_empty());
+    assert!(acp.courier_steer_pending());
+    assert!(!acp.courier_steers(), "one at a time");
+    assert!(acp.take_courier_steer().is_none());
+    // Steered by the reader too, theirs alone is listed.
+    let step = acp.command(send("mine", PromptMode::Steer)).unwrap();
+    assert_eq!(queue_listing(&step).unwrap().len(), 1);
+    assert_eq!(acp.recovery_queue().unwrap().len(), 1);
+    acp.receive(update(
+        &session,
+        json!({"sessionUpdate": "tool_call_update", "toolCallId": "tests",
+            "status": "completed"}),
+    ))
+    .unwrap();
+    let step = acp
+        .receive(update(
+            &session,
+            json!({"sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "Stopping early."}}),
+        ))
+        .unwrap();
+    assert_eq!(user_texts(&step), ["From the lead: stop early.", "mine"]);
+    assert!(!acp.courier_steer_pending());
+    assert_eq!(acp.take_courier_steer(), Some(Ok(())));
+    assert!(acp.courier_steers());
+}
+
+/// A courier message the agent let go of unread goes back to the courier,
+/// never to the reader's queue: refused if the agent forgot it, unknown if
+/// the turn failed under it.
+#[test]
+fn a_courier_steer_the_agent_never_read_goes_back_to_the_courier() {
+    use crate::chat::runtime::Rejection;
+    for (stop, result) in [
+        (true, json!({"stopReason": "cancelled"})),
+        (false, json!({"stopReason": "max_tokens"})),
+    ] {
+        let mut acp = adapter(&[], None);
+        let session = ready(&mut acp);
+        let first = prompt(&mut acp, "Run the tests.");
+        acp.receive(update(
+            &session,
+            json!({"sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "Running them."}}),
+        ))
+        .unwrap();
+        let steered = acp.courier_steer(courier("From the lead.")).unwrap();
+        let steered = only_write(&steered).clone();
+        acp.receive(reply(&first, json!({"stopReason": "end_turn"})))
+            .unwrap();
+        if stop {
+            acp.command(Command::Interrupt).unwrap();
+        }
+        let ended = acp.receive(reply(&steered, result.clone())).unwrap();
+        assert!(finished(&ended).is_some(), "{result}");
+        assert!(user_texts(&ended).is_empty(), "{result}");
+        assert!(listed(&acp).is_empty(), "{result}");
+        assert!(!acp.courier_steer_pending(), "{result}");
+        let answer = acp.take_courier_steer();
+        if stop {
+            assert!(
+                matches!(answer, Some(Err(Rejection::Refused(_)))),
+                "{answer:?}"
+            );
+        } else {
+            assert!(
+                matches!(answer, Some(Err(Rejection::Unacknowledged(_)))),
+                "{answer:?}"
+            );
+        }
+    }
+}
+
+/// An agent that refuses the courier's steer never ran it.
+#[test]
+fn a_refused_courier_steer_is_refused_and_leaves_the_queue_alone() {
+    use crate::chat::runtime::Rejection;
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    prompt(&mut acp, "Run the tests.");
+    acp.receive(update(
+        &session,
+        json!({"sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "Running them."}}),
+    ))
+    .unwrap();
+    acp.command(send("queued", PromptMode::Queue)).unwrap();
+    let steered = acp.courier_steer(courier("From the lead.")).unwrap();
+    let steered = only_write(&steered).clone();
+    let step = acp
+        .receive(json!({"jsonrpc": "2.0", "id": steered["id"],
+            "error": {"code": -32603, "message": "busy"}}))
+        .unwrap();
+    assert!(user_texts(&step).is_empty());
+    assert!(
+        !step
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Error { .. }))
+    );
+    assert!(matches!(
+        acp.take_courier_steer(),
+        Some(Err(Rejection::Refused(_)))
+    ));
+    assert_eq!(listed(&acp), ["queued"]);
+    assert!(acp.turn.as_ref().unwrap().queue_blocked_at.is_none());
+}
+
 /// An agent stopped with two prompts open may answer only one of them.
 #[test]
 fn a_stopped_steered_turn_ends_with_its_first_cancelled_reply() {

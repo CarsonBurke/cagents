@@ -1865,8 +1865,9 @@ one. The running prompt ends at once with `end_turn`. The turn then goes
 on under the new prompt, answers it with `Fake answer to: ...`, and ends
 with that prompt's reply. As Antigravity 1.5.25 does, the agent echoes
 nothing of the new prompt and reads it only at its next model response, after
-the running step's commands return and the response it was writing reports
-its usage; a stop before then forgets it. In Muse's shape, a prompt sent
+the running step's commands return and any response it was writing reports
+its usage. It saves the prompt for a later load only once it reads it; a stop
+before then forgets it. In Muse's shape, a prompt sent
 during a turn is refused because a prompt is already running.
 
 These variables add failures:
