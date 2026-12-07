@@ -91,6 +91,10 @@ fn remote_lifecycle<T: serde::de::DeserializeOwned>(
 
 pub(super) use table::Sort;
 
+/// How tall the popover's weekly chart is, axis labels included: compact,
+/// beside the window rows it sits under.
+const POPOVER_CHART_HEIGHT: f32 = 84.0;
+
 /// How often a visible, focused window re-reads the clock and asks the
 /// schedule whether an account is due.
 const TICK: Duration = Duration::from_secs(30);
@@ -3555,6 +3559,7 @@ impl Cagents {
             .filter(|account| !account.account.is_brokered())
             .map(|account| forecast::Input {
                 id: account.id.clone(),
+                name: state.display_name(account),
                 account: account.account.clone(),
                 snapshot: account.usage().snapshot.clone(),
                 listed: table::listed(state, account),
@@ -7611,6 +7616,15 @@ impl Cagents {
                             self.settings.account_usage_display,
                         )
                     }));
+                    if let Some(chart) = self
+                        .account_ui
+                        .forecasts
+                        .accounts
+                        .get(&account.id)
+                        .and_then(|forecast| forecast.chart.clone())
+                    {
+                        rows.push(crate::ui_controls::usage_chart(chart, POPOVER_CHART_HEIGHT));
+                    }
                     if let Some(words) = self
                         .account_ui
                         .forecasts

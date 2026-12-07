@@ -1675,6 +1675,9 @@ fn usage_cell<'a>(
     .into()
 }
 
+/// How tall a provider's pooled chart is, axis labels included.
+const POOL_CHART_HEIGHT: f32 = 168.0;
+
 /// What a provider's accounts have left this week together, how fast it
 /// drains, and what runs out first: the card's lead, above its accounts.
 fn pool_summary<'a>(app: &'a Cagents, provider: Provider) -> Option<Element<'a, Message>> {
@@ -1720,6 +1723,33 @@ fn pool_summary<'a>(app: &'a Cagents, provider: Provider) -> Option<Element<'a, 
             text = text.class(cosmic::theme::Text::Custom(design::warning_text));
         }
         parts.push(text.into());
+    }
+    match &forecast.chart {
+        Some(chart) => parts.push(
+            widget::container(crate::ui_controls::usage_chart(
+                chart.clone(),
+                POOL_CHART_HEIGHT,
+            ))
+            .padding([space::S, 0.0, 0.0, 0.0])
+            .into(),
+        ),
+        None => {
+            // An old history is not a new one: say when these accounts
+            // were last read, rather than that their history starts now.
+            let caption = match forecast.latest_reading {
+                Some(at) => format!(
+                    "No readings in the last 3 days; last checked {}. The chart fills in as cagents checks these accounts.",
+                    account::format_local_moment(at as i64, now as i64)
+                ),
+                None => "History starts now. The chart fills in as cagents checks these accounts."
+                    .to_owned(),
+            };
+            parts.push(
+                design::caption(caption)
+                    .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+                    .into(),
+            );
+        }
     }
     Some(
         widget::container(widget::column::with_children(parts).spacing(space::S))
@@ -3711,6 +3741,7 @@ pub(in crate::app) mod tests {
                         verdict,
                     }),
                     session: None,
+                    chart: None,
                 },
             );
             Arc::new(forecasts)

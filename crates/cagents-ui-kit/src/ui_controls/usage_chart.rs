@@ -1,0 +1,575 @@
+//! A chart of how much of an allowance was left over time, and how much is
+//! projected to be left: the observed part as a filled area under a line,
+//! the projection as a dashed line inside a lighter band of its plausible
+//! range, a hairline at now, and a marker where the projection runs out.
+//!
+//! One series, one hue: everything is drawn in the theme's accent, with the
+//! projection told apart by its dashes alone, and only the run-out marker in
+//! the warning tone, beside words in the text tone. Gridlines are solid
+//! hairlines.
+//!
+//! The chart redraws with the window many times a second while its data
+//! changes every half minute at most, so its geometry is tessellated once
+//! per data, size and palette, in a [`canvas::Cache`]; the pointer's
+//! crosshair and readout are a second, small frame drawn each time.
+
+use std::{cell::RefCell, sync::Arc};
+
+use cosmic::iced::advanced::{
+    Clipboard, Layout, Shell, Widget, layout, renderer,
+    widget::{Tree, tree},
+};
+use cosmic::iced::{Color, Event, Length, Point, Rectangle, Size, mouse};
+use cosmic::widget::canvas;
+use cosmic::{Element, Renderer, Theme};
+
+/// What a [`usage_chart`] draws. Times are Unix seconds and fractions are
+/// of the allowance left, from 0 to 1. Build it off the interface thread,
+/// and hand the chart the same `Arc` while it is unchanged: the chart
+/// tessellates again only for a new one.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct UsageChartData {
+    /// The span the horizontal axis covers.
+    pub start: u64,
+    pub end: u64,
+    /// Where the now hairline stands.
+    pub now: u64,
+    /// Observed stretches, each a run of readings with no gap inside; a gap
+    /// between two is a time nothing observed.
+    pub observed: Vec<Vec<(u64, f32)>>,
+    /// The central projection, from the latest reading on.
+    pub projected: Vec<(u64, f32)>,
+    /// The projection's plausible range: at each time, the least and most
+    /// left.
+    pub band: Vec<(u64, f32, f32)>,
+    /// Where the central projection first reaches nothing, and how to say
+    /// so.
+    pub run_out: Option<(u64, String)>,
+    /// Labelled times along the horizontal axis, such as each day.
+    pub ticks: Vec<(u64, String)>,
+    /// How a moment under the pointer is named, and its figure, for each
+    /// observed reading and projected point: `Tue 14:00 · 52% left`.
+    pub readouts: Vec<(u64, String)>,
+}
+
+/// A [`UsageChartData`] chart `height` tall, filling its width.
+pub fn usage_chart<'a, Message: 'a>(
+    data: Arc<UsageChartData>,
+    height: f32,
+) -> Element<'a, Message> {
+    Element::new(UsageChart { data, height })
+}
+
+struct UsageChart {
+    data: Arc<UsageChartData>,
+    height: f32,
+}
+
+/// Room for the percentage labels to the left and the tick labels below.
+const AXIS_LEFT: f32 = 36.0;
+const AXIS_BOTTOM: f32 = 18.0;
+const TOP: f32 = 16.0;
+const LABEL_SIZE: f32 = crate::design::TEXT_CAPTION;
+const LINE_WIDTH: f32 = 2.0;
+const DASH: [f32; 2] = [5.0, 4.0];
+
+#[derive(Default)]
+struct State {
+    geometry: canvas::Cache,
+    drawn: RefCell<Option<Key>>,
+    hovered: Option<f32>,
+}
+
+#[derive(Clone, PartialEq)]
+struct Key {
+    data: Arc<UsageChartData>,
+    size: Size,
+    palette: Palette,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Palette {
+    accent: Color,
+    area: Color,
+    band: Color,
+    grid: Color,
+    label: Color,
+    warning: Color,
+    surface: Color,
+    text: Color,
+}
+
+impl Palette {
+    fn of(theme: &Theme) -> Self {
+        let accent = crate::design::accent_color(theme);
+        // A light surface shows a wash more strongly than a dark one.
+        let dark = theme.cosmic().is_dark;
+        let alpha = |color: Color, a: f32| Color { a, ..color };
+        Self {
+            accent,
+            area: alpha(accent, if dark { 0.14 } else { 0.10 }),
+            band: alpha(accent, if dark { 0.08 } else { 0.06 }),
+            grid: crate::design::track(theme),
+            label: crate::design::muted_color(theme),
+            warning: crate::design::warning_color(theme),
+            surface: theme.current_container().base.into(),
+            text: theme.current_container().on.into(),
+        }
+    }
+}
+
+/// Where data lands inside the plot.
+#[derive(Clone, Copy)]
+struct Plot {
+    area: Rectangle,
+    /// Unix seconds, kept whole: an `f32` of today's time is only exact to
+    /// two minutes, so times become offsets from it before they are scaled.
+    start: u64,
+    span: f32,
+}
+
+impl Plot {
+    fn new(size: Size, data: &UsageChartData) -> Self {
+        Self {
+            area: Rectangle {
+                x: AXIS_LEFT,
+                y: TOP,
+                width: (size.width - AXIS_LEFT - 4.0).max(1.0),
+                height: (size.height - TOP - AXIS_BOTTOM).max(1.0),
+            },
+            start: data.start,
+            span: (data.end.saturating_sub(data.start)).max(1) as f32,
+        }
+    }
+
+    fn x(&self, at: u64) -> f32 {
+        let offset = at as i64 - self.start as i64;
+        self.area.x + offset as f32 / self.span * self.area.width
+    }
+
+    fn y(&self, left: f32) -> f32 {
+        self.area.y + (1.0 - left.clamp(0.0, 1.0)) * self.area.height
+    }
+
+    fn point(&self, (at, left): (u64, f32)) -> Point {
+        Point::new(self.x(at), self.y(left))
+    }
+
+    fn time(&self, x: f32) -> u64 {
+        let offset = ((x - self.area.x) / self.area.width * self.span).max(0.0);
+        self.start.saturating_add(offset as u64)
+    }
+}
+
+fn label(content: impl Into<String>, position: Point, color: Color) -> canvas::Text {
+    canvas::Text {
+        content: content.into(),
+        position,
+        color,
+        size: LABEL_SIZE.into(),
+        ..canvas::Text::default()
+    }
+}
+
+fn draw_chart(frame: &mut canvas::Frame, data: &UsageChartData, palette: Palette) {
+    use cosmic::iced::advanced::text::Alignment;
+    use cosmic::iced::alignment::Vertical;
+    let plot = Plot::new(frame.size(), data);
+    let hairline = canvas::Stroke::default().with_width(1.0);
+
+    for (fraction, text) in [(0.0, "0%"), (0.5, "50%"), (1.0, "100%")] {
+        let y = plot.y(fraction).round() + 0.5;
+        frame.stroke(
+            &canvas::Path::line(
+                Point::new(plot.area.x, y),
+                Point::new(plot.area.x + plot.area.width, y),
+            ),
+            hairline.with_color(palette.grid),
+        );
+        frame.fill_text(canvas::Text {
+            align_x: Alignment::Right,
+            align_y: Vertical::Center,
+            ..label(text, Point::new(plot.area.x - 6.0, y), palette.label)
+        });
+    }
+    let baseline = plot.y(0.0);
+    // A day's name is left out where it would be cut off at the chart's
+    // edge or touch the name before it, as on a narrow card, so the rest
+    // stay whole and legible. Names are short, so their width is estimated
+    // from their length rather than measured.
+    let mut drawn_to = f32::NEG_INFINITY;
+    for (at, text) in &data.ticks {
+        let x = plot.x(*at);
+        if x < plot.area.x || x > plot.area.x + plot.area.width {
+            continue;
+        }
+        let half = text.chars().count() as f32 * LABEL_SIZE * 0.3;
+        if x + half > frame.size().width || x - half < drawn_to + LABEL_SIZE * 0.5 {
+            continue;
+        }
+        drawn_to = x + half;
+        frame.fill_text(canvas::Text {
+            align_x: Alignment::Center,
+            align_y: Vertical::Top,
+            ..label(text.clone(), Point::new(x, baseline + 4.0), palette.label)
+        });
+    }
+
+    // The band beneath the projection, then the observed area, so the
+    // observed line sits on top where they meet at now.
+    if data.band.len() >= 2 {
+        let band = canvas::Path::new(|path| {
+            let mut points = data.band.iter();
+            if let Some(&(at, _, high)) = points.next() {
+                path.move_to(plot.point((at, high)));
+            }
+            for &(at, _, high) in points {
+                path.line_to(plot.point((at, high)));
+            }
+            for &(at, low, _) in data.band.iter().rev() {
+                path.line_to(plot.point((at, low)));
+            }
+            path.close();
+        });
+        frame.fill(&band, palette.band);
+    }
+    for stretch in &data.observed {
+        let (Some(&first), Some(&last)) = (stretch.first(), stretch.last()) else {
+            continue;
+        };
+        if stretch.len() == 1 {
+            // A lone reading is a point, not a line.
+            frame.fill(
+                &canvas::Path::circle(plot.point(first), 2.0),
+                palette.accent,
+            );
+            continue;
+        }
+        let area = canvas::Path::new(|path| {
+            path.move_to(Point::new(plot.x(first.0), baseline));
+            for &point in stretch {
+                path.line_to(plot.point(point));
+            }
+            path.line_to(Point::new(plot.x(last.0), baseline));
+            path.close();
+        });
+        frame.fill(&area, palette.area);
+        let line = canvas::Path::new(|path| {
+            path.move_to(plot.point(first));
+            for &point in &stretch[1..] {
+                path.line_to(plot.point(point));
+            }
+        });
+        frame.stroke(
+            &line,
+            canvas::Stroke {
+                line_join: canvas::LineJoin::Round,
+                ..canvas::Stroke::default()
+                    .with_width(LINE_WIDTH)
+                    .with_color(palette.accent)
+            },
+        );
+    }
+    if data.projected.len() >= 2 {
+        let projection = canvas::Path::new(|path| {
+            path.move_to(plot.point(data.projected[0]));
+            for &point in &data.projected[1..] {
+                path.line_to(plot.point(point));
+            }
+        });
+        frame.stroke(
+            &projection,
+            canvas::Stroke {
+                line_dash: canvas::LineDash {
+                    segments: &DASH,
+                    offset: 0,
+                },
+                ..canvas::Stroke::default()
+                    .with_width(LINE_WIDTH - 0.5)
+                    .with_color(palette.accent)
+            },
+        );
+    }
+
+    let now = plot.x(data.now).round() + 0.5;
+    if now >= plot.area.x && now <= plot.area.x + plot.area.width {
+        frame.stroke(
+            &canvas::Path::line(
+                Point::new(now, plot.area.y - 2.0),
+                Point::new(now, baseline),
+            ),
+            hairline.with_color(palette.label),
+        );
+        frame.fill_text(canvas::Text {
+            align_x: Alignment::Center,
+            align_y: Vertical::Bottom,
+            ..label("Now", Point::new(now, plot.area.y - 3.0), palette.label)
+        });
+    }
+    if let Some((at, text)) = &data.run_out {
+        let point = Point::new(plot.x(*at), baseline);
+        frame.fill(&canvas::Path::circle(point, 4.0), palette.surface);
+        frame.stroke(
+            &canvas::Path::circle(point, 4.0),
+            hairline.with_width(2.0).with_color(palette.warning),
+        );
+        // The words go on whichever side of the marker has room for them,
+        // and stay inside the chart where neither has, as in a popover.
+        let width = text.chars().count() as f32 * LABEL_SIZE * 0.56;
+        let size = frame.size();
+        let x = if point.x + 6.0 + width <= size.width {
+            point.x + 6.0
+        } else {
+            (point.x - 6.0 - width).clamp(0.0, (size.width - width).max(0.0))
+        };
+        frame.fill_text(canvas::Text {
+            align_x: Alignment::Left,
+            align_y: Vertical::Bottom,
+            ..label(text.clone(), Point::new(x, point.y - 6.0), palette.label)
+        });
+    }
+}
+
+/// The line box of a readout's lines.
+const READOUT_LINE: f32 = LABEL_SIZE + 4.0;
+
+/// `text`'s lines in a chip beside the crosshair at `x`: the first, the
+/// moment and figure, in the text tone, the rest muted, and as many as
+/// the chart's height holds.
+fn draw_readout(
+    frame: &mut canvas::Frame,
+    plot: Plot,
+    size: Size,
+    x: f32,
+    text: &str,
+    palette: Palette,
+) {
+    use cosmic::iced::advanced::text::Alignment;
+    use cosmic::iced::alignment::Vertical;
+    let room = (((size.height - 8.0) / READOUT_LINE).floor() as usize).max(1);
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    if lines.len() > room {
+        let hidden = lines.len() - room + 1;
+        lines.truncate(room - 1);
+        lines.push(format!("{hidden} more accounts"));
+    }
+    // Text is not measured on this path; an average advance of a caption's
+    // glyphs sizes the chip closely enough for its padding to absorb.
+    let longest = lines
+        .iter()
+        .map(|line| line.chars().count())
+        .max()
+        .unwrap_or(0);
+    let width = longest as f32 * LABEL_SIZE * 0.56 + 14.0;
+    let height = lines.len() as f32 * READOUT_LINE + 8.0;
+    let right = x > plot.area.x + plot.area.width * 0.6;
+    let left = if right { x - 8.0 - width } else { x + 8.0 };
+    let chip = Rectangle {
+        x: left.clamp(0.0, (size.width - width).max(0.0)),
+        y: plot.area.y,
+        width,
+        height,
+    };
+    let outline = canvas::Path::rounded_rectangle(
+        chip.position(),
+        chip.size(),
+        crate::design::RADIUS_S.into(),
+    );
+    frame.fill(&outline, palette.surface);
+    frame.stroke(
+        &outline,
+        canvas::Stroke::default()
+            .with_width(1.0)
+            .with_color(palette.grid),
+    );
+    for (index, line) in lines.into_iter().enumerate() {
+        let color = if index == 0 {
+            palette.text
+        } else {
+            palette.label
+        };
+        frame.fill_text(canvas::Text {
+            align_x: Alignment::Left,
+            align_y: Vertical::Center,
+            ..label(
+                line,
+                Point::new(
+                    chip.x + 7.0,
+                    chip.y + 4.0 + READOUT_LINE * (index as f32 + 0.5),
+                ),
+                color,
+            )
+        });
+    }
+}
+
+/// The readout nearest `at`, if any is near enough to name, and its time,
+/// where the crosshair snaps.
+fn readout(data: &UsageChartData, at: u64) -> Option<(u64, &str)> {
+    let index = data.readouts.partition_point(|(time, _)| *time < at);
+    let candidates = [index.checked_sub(1), Some(index)];
+    candidates
+        .into_iter()
+        .flatten()
+        .filter_map(|index| data.readouts.get(index))
+        .min_by_key(|(time, _)| time.abs_diff(at))
+        .filter(|(time, _)| time.abs_diff(at) <= data.end.saturating_sub(data.start) / 40)
+        .map(|(time, text)| (*time, text.as_str()))
+}
+
+impl<Message> Widget<Message, Theme, Renderer> for UsageChart {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<State>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(State::default())
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Fixed(self.height))
+    }
+
+    fn layout(
+        &mut self,
+        _tree: &mut Tree,
+        _renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        layout::atomic(limits, Length::Fill, self.height)
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _renderer: &Renderer,
+        _clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        _viewport: &Rectangle,
+    ) {
+        if !matches!(
+            event,
+            Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::CursorLeft)
+        ) {
+            return;
+        }
+        let bounds = layout.bounds();
+        let plot = Plot::new(bounds.size(), &self.data);
+        let hovered = cursor
+            .position_in(bounds)
+            .filter(|position| {
+                position.x >= plot.area.x && position.x <= plot.area.x + plot.area.width
+            })
+            .map(|position| position.x);
+        let state = tree.state.downcast_mut::<State>();
+        if state.hovered != hovered {
+            state.hovered = hovered;
+            shell.request_redraw();
+        }
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        _style: &renderer::Style,
+        layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        use cosmic::iced::advanced::Renderer as _;
+        use cosmic::iced::advanced::graphics::geometry::Renderer as _;
+
+        let bounds = layout.bounds();
+        if bounds.width <= AXIS_LEFT || !bounds.intersects(viewport) {
+            return;
+        }
+        let state = tree.state.downcast_ref::<State>();
+        let key = Key {
+            data: self.data.clone(),
+            size: bounds.size(),
+            palette: Palette::of(theme),
+        };
+        {
+            let mut drawn = state.drawn.borrow_mut();
+            let same = drawn.as_ref().is_some_and(|drawn| {
+                Arc::ptr_eq(&drawn.data, &key.data)
+                    && drawn.size == key.size
+                    && drawn.palette == key.palette
+            });
+            if !same {
+                state.geometry.clear();
+                *drawn = Some(key.clone());
+            }
+        }
+        let palette = key.palette;
+        let geometry = state.geometry.draw(renderer, key.size, |frame| {
+            draw_chart(frame, &self.data, palette);
+        });
+        let hover = state.hovered.map(|x| {
+            let plot = Plot::new(key.size, &self.data);
+            let mut frame = canvas::Frame::new(renderer, key.size);
+            let readout = readout(&self.data, plot.time(x));
+            // The crosshair snaps to the reading it names.
+            let x = readout.map_or(x, |(at, _)| plot.x(at));
+            let line_x = x.round() + 0.5;
+            frame.stroke(
+                &canvas::Path::line(
+                    Point::new(line_x, plot.area.y),
+                    Point::new(line_x, plot.area.y + plot.area.height),
+                ),
+                canvas::Stroke::default()
+                    .with_width(1.0)
+                    .with_color(palette.label),
+            );
+            if let Some((_, text)) = readout {
+                draw_readout(&mut frame, plot, key.size, x, text, palette);
+            }
+            frame.into_geometry()
+        });
+        renderer.with_translation(cosmic::iced::Vector::new(bounds.x, bounds.y), |renderer| {
+            renderer.draw_geometry(geometry);
+            if let Some(hover) = hover {
+                renderer.draw_geometry(hover);
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn data() -> UsageChartData {
+        UsageChartData {
+            start: 0,
+            end: 4_000,
+            now: 2_000,
+            readouts: vec![(0, "a".into()), (1_000, "b".into()), (3_000, "c".into())],
+            ..UsageChartData::default()
+        }
+    }
+
+    #[test]
+    fn the_pointer_reads_the_nearest_readout_only_when_near() {
+        let data = data();
+        assert_eq!(readout(&data, 1_050), Some((1_000, "b")));
+        assert_eq!(readout(&data, 2_950), Some((3_000, "c")));
+        assert_eq!(readout(&data, 2_000), None);
+    }
+
+    #[test]
+    fn data_lands_inside_the_plot() {
+        let data = data();
+        let plot = Plot::new(Size::new(400.0, 160.0), &data);
+        assert_eq!(plot.x(0), plot.area.x);
+        assert_eq!(plot.x(4_000), plot.area.x + plot.area.width);
+        assert_eq!(plot.y(1.0), plot.area.y);
+        assert_eq!(plot.y(-1.0), plot.area.y + plot.area.height);
+        assert_eq!(plot.time(plot.x(2_000)), 2_000);
+    }
+}

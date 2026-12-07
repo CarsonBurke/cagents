@@ -498,5 +498,7 @@ pub fn approximate_moment(at: u64, now: u64) -> String {
     format!("{} {part}", WEEKDAYS[weekday])
 }
 
+pub mod chart;
+
 #[cfg(test)]
 mod tests;

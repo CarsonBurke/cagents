@@ -8,22 +8,32 @@
 
 use std::{collections::BTreeMap, sync::Arc, time::SystemTime};
 
-use cagents_ui_accounts::forecast::{Pace, PoolForecast, WindowForecast};
+use cagents_ui_accounts::forecast::{
+    Pace, PoolForecast, PoolVerdict, Verdict, WindowForecast,
+    chart::{self, Member, Plot, Sample},
+};
+use cagents_ui_kit::ui_controls::UsageChartData;
 
 use crate::account::{
-    self, Account, AccountId, UsageSnapshot, UsageStatus, WindowKind, cache::Cache,
-    history::UsageHistory,
+    self, Account, AccountId, UsageSnapshot, UsageStatus, WindowKind,
+    cache::Cache,
+    history::{UsageHistory, WindowHistory},
 };
 use crate::agent::Provider;
 
 /// How far ahead a pool running dry is looked for: one weekly period.
 const HORIZON: u64 = 7 * 86_400;
 
+/// How far back and ahead a chart reaches.
+const CHART_SPAN: u64 = 3 * 86_400;
+
 /// One account's forecasts.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AccountForecast {
     pub weekly: Option<WindowForecast>,
     pub session: Option<WindowForecast>,
+    /// The weekly window's chart, where it has any history.
+    pub chart: Option<Arc<UsageChartData>>,
 }
 
 /// What a provider's listed accounts have left together.
@@ -38,6 +48,12 @@ pub struct ProviderForecast {
     /// How much history the best-covered account has toward a pace, while
     /// none has one: covered and needed seconds.
     pub learning: Option<(u64, u64)>,
+    /// The pooled weekly chart, where any account has history.
+    pub chart: Option<Arc<UsageChartData>>,
+    /// Unix seconds of the latest reading any pooled account's history
+    /// holds, however old, so a card without a chart can tell no history
+    /// from none lately.
+    pub latest_reading: Option<u64>,
 }
 
 /// Every forecast, with the history they came from.
@@ -54,6 +70,8 @@ pub struct Forecasts {
 /// What forecasting one account needs from the window's state.
 pub(super) struct Input {
     pub id: AccountId,
+    /// What the pane calls the account.
+    pub name: String,
     pub account: Account,
     pub snapshot: Option<UsageSnapshot>,
     /// Whether the pane lists the account, so it counts toward its pool.
@@ -91,6 +109,8 @@ pub(super) fn compute(
     let stale_after = account::schedule::DISPLAY_STALE_AFTER / 1_000;
     let mut accounts = BTreeMap::new();
     let mut pooled: BTreeMap<Provider, Vec<(AccountId, bool)>> = BTreeMap::new();
+    // Each account's name and weekly series, for its charts.
+    let mut charted: BTreeMap<AccountId, (String, Option<&WindowHistory>)> = BTreeMap::new();
     for input in inputs {
         let snapshot = input.snapshot.as_ref().filter(|snapshot| {
             matches!(
@@ -113,9 +133,27 @@ pub(super) fn compute(
                 stale_after,
             ))
         };
+        let weekly_series = snapshot
+            .and_then(|snapshot| window_of(snapshot, WindowKind::Weekly))
+            .and_then(|window| series?.windows.get(&window.key));
+        let weekly = forecast(WindowKind::Weekly);
+        let chart = weekly.as_ref().and_then(|weekly| {
+            let member = Member {
+                history: weekly_series,
+                forecast: weekly,
+            };
+            let plot = chart::plot(&[member], now_secs, CHART_SPAN, CHART_SPAN);
+            let run_out = match weekly.verdict {
+                Verdict::RunsOut { at, .. } => Some(at),
+                _ => None,
+            };
+            chart_data(&plot, &[], run_out, now_secs)
+        });
+        charted.insert(input.id.clone(), (input.name.clone(), weekly_series));
         let forecast = AccountForecast {
-            weekly: forecast(WindowKind::Weekly),
+            weekly,
             session: forecast(WindowKind::Session),
+            chart,
         };
         if input.listed && account::reports_usage_limits(input.account.provider) {
             pooled
@@ -158,6 +196,29 @@ pub(super) fn compute(
                         .max()
                 })
                 .flatten();
+            let mut names = Vec::new();
+            let chart_members: Vec<Member> = members
+                .iter()
+                .filter_map(|(id, _)| {
+                    let forecast = accounts.get(id)?.weekly.as_ref()?;
+                    let (name, history) = charted.get(id)?;
+                    names.push(name.as_str());
+                    Some(Member {
+                        history: *history,
+                        forecast,
+                    })
+                })
+                .collect();
+            let latest_reading = chart_members
+                .iter()
+                .filter_map(|member| Some(member.history?.points.last()?.until))
+                .max();
+            let plot = chart::plot(&chart_members, now_secs, CHART_SPAN, CHART_SPAN);
+            let run_out = match pool.verdict {
+                PoolVerdict::RunsOut { at } => Some(at),
+                _ => None,
+            };
+            let chart = chart_data(&plot, &names, run_out, now_secs);
             let accounts = members.into_iter().map(|(id, _)| id).collect();
             (
                 provider,
@@ -166,16 +227,154 @@ pub(super) fn compute(
                     accounts,
                     pace,
                     learning,
+                    chart,
+                    latest_reading,
                 },
             )
         })
         .collect();
-    Forecasts {
+    let mut forecasts = Forecasts {
         accounts,
         providers,
         stamp,
-        history,
+        history: history.clone(),
+    };
+    keep_unchanged_charts(&mut forecasts, previous);
+    forecasts
+}
+
+/// Hands back `previous`'s chart wherever the new one is equal, so the
+/// chart keeps the geometry it tessellated.
+fn keep_unchanged_charts(forecasts: &mut Forecasts, previous: &Forecasts) {
+    let keep = |chart: &mut Option<Arc<UsageChartData>>, old: Option<&Arc<UsageChartData>>| {
+        if let (Some(new), Some(old)) = (chart.as_ref(), old)
+            && new == old
+        {
+            *chart = Some(old.clone());
+        }
+    };
+    for (id, forecast) in &mut forecasts.accounts {
+        let old = previous.accounts.get(id).and_then(|old| old.chart.as_ref());
+        keep(&mut forecast.chart, old);
     }
+    for (provider, forecast) in &mut forecasts.providers {
+        let old = previous
+            .providers
+            .get(provider)
+            .and_then(|old| old.chart.as_ref());
+        keep(&mut forecast.chart, old);
+    }
+}
+
+const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+/// A moment as a chart's pointer names it: `Tue 14:00`.
+fn chart_moment(at: u64) -> String {
+    cagents::chat::local_time(at as i64)
+        .map(|moment| format!("{} {}", WEEKDAYS[moment.weekday], moment.clock()))
+        .unwrap_or_default()
+}
+
+/// A fraction left as a percentage.
+fn percent(left: f32) -> String {
+    format!("{}%", percent_figure(left))
+}
+
+/// A fraction as a whole number of percent, without the sign, for the
+/// lower end of a range: `30` in `30–52%`.
+fn percent_figure(left: f32) -> String {
+    format!("{:.0}", (left * 100.0).clamp(0.0, 100.0))
+}
+
+/// Each local day's name at its noon within `start..end`.
+fn day_ticks(start: u64, end: u64) -> Vec<(u64, String)> {
+    const HOUR: u64 = 3_600;
+    let mut ticks = Vec::new();
+    let mut at = start.div_ceil(HOUR) * HOUR;
+    while at <= end {
+        if let Some(moment) = cagents::chat::local_time(at as i64)
+            && moment.hour == 12
+        {
+            ticks.push((at, WEEKDAYS[moment.weekday].to_owned()));
+            at += 23 * HOUR;
+            continue;
+        }
+        at += HOUR;
+    }
+    ticks
+}
+
+/// `plot` as a chart draws it, with `names` for the members its pointer
+/// lists, a marker where it runs out, and its day ticks; `None` when
+/// nothing was observed, since a chart of only a forecast claims a past it
+/// has not seen.
+fn chart_data(
+    plot: &Plot,
+    names: &[&str],
+    run_out: Option<u64>,
+    now: u64,
+) -> Option<Arc<UsageChartData>> {
+    if !plot.has_history() {
+        return None;
+    }
+    let readouts = plot
+        .samples
+        .iter()
+        .map(|(at, sample)| {
+            let moment = chart_moment(*at);
+            let text = match sample {
+                Sample::Observed { left, members } => {
+                    let mut text = format!("{moment} · {} left", percent(*left));
+                    if names.len() > 1 {
+                        for (name, value) in names.iter().zip(members) {
+                            if let Some(value) = value {
+                                text.push_str(&format!("\n{name}  {}", percent(*value)));
+                            }
+                        }
+                    }
+                    text
+                }
+                Sample::Unobserved => format!("{moment} · Not observed"),
+                // Where the projection starts: the latest reading.
+                Sample::Projected { left, .. } if *at <= plot.now => {
+                    format!("{moment} · {} left", percent(*left))
+                }
+                Sample::Projected { left, range } => {
+                    let range = range
+                        .filter(|(low, high)| percent(*low) != percent(*high))
+                        .map(|(low, high)| format!(" ({}–{})", percent_figure(low), percent(high)))
+                        .unwrap_or_default();
+                    format!(
+                        "{moment} · ≈ {} left{range}\nProjected at the recent pace",
+                        percent(*left)
+                    )
+                }
+            };
+            (*at, text)
+        })
+        .collect();
+    let run_out = run_out
+        .filter(|at| (plot.now..=plot.end).contains(at))
+        .map(|at| {
+            let moment = cagents_ui_accounts::forecast::approximate_moment(at, now);
+            let words = if moment.starts_with("in ") {
+                format!("Runs out {moment}")
+            } else {
+                format!("Runs out ≈ {moment}")
+            };
+            (at, words)
+        });
+    Some(Arc::new(UsageChartData {
+        start: plot.start,
+        end: plot.end,
+        now: plot.now,
+        observed: plot.observed(),
+        projected: plot.projected(),
+        band: plot.band(),
+        run_out,
+        ticks: day_ticks(plot.start, plot.end),
+        readouts,
+    }))
 }
 
 /// A forecast's verdict in words: a few for a table cell, a sentence for
@@ -578,6 +777,8 @@ mod tests {
             accounts: vec![first.clone()],
             pace: Some(0.09 / 86_400.0),
             learning: None,
+            chart: None,
+            latest_reading: None,
         };
         let name = |_: &AccountId| Some("work".to_owned());
         let outlook =

@@ -98,3 +98,26 @@ for run in json.load(sys.stdin)["runs"]:
         shot pane-hover keep-pointer
     fi
 done
+
+# With MEASURE set, the pointer then sweeps the pane where the chart is, three
+# times, so a --ui-trace session logs the frames hovering it costs. The sweep
+# covers the same points on a side without a chart.
+if [ -n "${MEASURE:-}" ]; then
+    y=$("$ne" drive --json observe 2>/dev/null |
+        python3 -I -c 'import json, sys
+for run in json.load(sys.stdin)["runs"]:
+    if run["text"].strip() == "Now":
+        print(run["y"] + 60)
+        break' || :)
+    y=${y:-470}
+    echo "measure start $(date +%s) y=$y"
+    for pass in 1 2 3; do
+        for x in $(seq 300 30 1450); do
+            "$ne" drive hover "$x,$y" >/dev/null
+            sleep 0.2
+        done
+    done
+    "$ne" drive hover 1,1 >/dev/null
+    sleep 6
+    echo "measure end $(date +%s)"
+fi
