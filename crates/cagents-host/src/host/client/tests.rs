@@ -953,6 +953,9 @@ fn a_device_mention_stops_its_blocked_git_read_when_the_peer_disconnects() {
     // open. Closing the client must release its server before that happens.
     drop(stream);
     let cancelled = completed.recv_timeout(Duration::from_secs(5));
+    // If the assertion fails, Git can read the config more than once while
+    // unwinding. Remove the include before releasing the blocked read.
+    fs::remove_file(&fifo).unwrap();
     drop(writer);
     worker.join().unwrap();
     cancelled.expect("disconnect must stop Git while its config remains blocked");
