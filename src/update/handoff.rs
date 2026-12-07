@@ -167,7 +167,7 @@ fn stop_empty_contender(
     paths: &crate::daemon::RuntimePaths,
     holder: i32,
 ) -> Result<(), UpdateError> {
-    stop_contender_with(paths, holder, || {
+    stop_contender_with(paths, holder, Path::new("/proc"), || {
         crate::daemon::running_executable_at(paths)
     })
 }
@@ -175,11 +175,15 @@ fn stop_empty_contender(
 fn stop_contender_with(
     paths: &crate::daemon::RuntimePaths,
     holder: i32,
+    proc_root: &Path,
     mut executable: impl FnMut() -> Result<Option<PathBuf>, crate::daemon::PlatformError>,
 ) -> Result<(), UpdateError> {
+    // Discovery is advisory. Once the contender is known, check its own
+    // descriptor so a missed /proc/locks row cannot report a departure.
+    let still_owns = || crate::daemon::lease_handoff::holder_still_owns(paths, holder, proc_root);
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        if crate::daemon::lease_handoff::holder_pid(paths)? != Some(holder) {
+        if !still_owns()? {
             return Ok(());
         }
         // A just-started daemon owns the lock before either its metadata or
@@ -189,7 +193,7 @@ fn stop_contender_with(
             match empty_inventory(&cli, deadline.saturating_duration_since(Instant::now())) {
                 Ok(false) => return Err(invalid(SERVICE_BUSY)),
                 Ok(true) => {
-                    if crate::daemon::lease_handoff::holder_pid(paths)? != Some(holder) {
+                    if !still_owns()? {
                         return Ok(());
                     }
                     if stop_empty_service(&cli, deadline.saturating_duration_since(Instant::now()))
@@ -473,6 +477,22 @@ while Path(sys.argv[3] + '.linger').exists(): time.sleep(.005)
             // Acquire before starting the waiter, making the older-client win
             // deterministic rather than relying on scheduler wakeup ordering.
             let (mut rival, _) = service(root.path(), &paths);
+            let holder = rival.0.id();
+            // Discovery still uses the real lock index. Once the updater knows
+            // the holder, omit the index row and expose only its real descriptors.
+            let proc_root = root.path().join("proc");
+            fs::create_dir(&proc_root).unwrap();
+            fs::write(proc_root.join("locks"), b"").unwrap();
+            std::os::unix::fs::symlink(
+                Path::new("/proc").join(holder.to_string()),
+                proc_root.join(holder.to_string()),
+            )
+            .unwrap();
+            let metadata = fs::symlink_metadata(&paths.lock).unwrap();
+            assert_eq!(
+                crate::flock::holder_pid(&proc_root, &metadata).unwrap(),
+                None
+            );
             let cli = root.path().join("cagents");
             fs::write(&cli, format!(r#"#!/usr/bin/python3
 import json, pathlib, sys
@@ -498,7 +518,7 @@ print(json.dumps({{'ok':True,'command':'daemon.stop','data':{{'outcome':'accepte
                 |_, holder| {
                     assert_eq!(holder, rival.0.id() as i32);
                     let mut resolve_attempts = 0;
-                    stop_contender_with(&paths, holder, || {
+                    stop_contender_with(&paths, holder, &proc_root, || {
                         resolve_attempts += 1;
                         if resolve_attempts < 3 {
                             return Ok(None); // Lock acquired; metadata not published yet.
@@ -508,20 +528,32 @@ print(json.dumps({{'ok':True,'command':'daemon.stop','data':{{'outcome':'accepte
                 },
                 Duration::from_secs(5),
             );
+            if busy {
+                assert_eq!(
+                    result.err().expect("the live rival was kept").to_string(),
+                    SERVICE_BUSY
+                );
+                assert!(rival.0.try_wait().unwrap().is_none());
+                assert!(!root.path().join("release").exists());
+            } else {
+                let lease = result.expect("the handoff continued after the empty rival stopped");
+                assert!(rival.0.wait().unwrap().success());
+                assert!(crate::daemon::HostLease::is_held(&paths).unwrap());
+                assert!(
+                    !crate::daemon::lease_handoff::holder_still_owns(
+                        &paths,
+                        holder as i32,
+                        &proc_root,
+                    )
+                    .unwrap(),
+                    "the old PID cannot authorize a stop after the lease has moved"
+                );
+                drop(lease);
+            }
             assert_eq!(
                 fs::read_to_string(root.path().join("release.attempts")).unwrap(),
                 "3"
             );
-            if busy {
-                assert_eq!(result.err().unwrap().to_string(), SERVICE_BUSY);
-                assert!(rival.0.try_wait().unwrap().is_none());
-                assert!(!root.path().join("release").exists());
-            } else {
-                let lease = result.unwrap();
-                assert!(rival.0.wait().unwrap().success());
-                assert!(crate::daemon::HostLease::is_held(&paths).unwrap());
-                drop(lease);
-            }
         }
     }
 
