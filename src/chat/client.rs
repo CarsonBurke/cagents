@@ -3240,8 +3240,13 @@ impl ClientHandle {
             expected
         });
         enum AttachRequest {
-            Baseline(ClientRequest),
+            Baseline(Box<ClientRequest>),
             History(ipc::named::NamedEnvelope),
+        }
+        impl AttachRequest {
+            fn baseline(request: ClientRequest) -> Self {
+                Self::Baseline(Box::new(request))
+            }
         }
         let request = if open_history {
             AttachRequest::History(
@@ -3281,10 +3286,10 @@ impl ClientHandle {
                 }
             }
             upgrade_recovery = Some((session, expected.clone()));
-            AttachRequest::Baseline(ClientRequest::ChatAttach { session: expected })
+            AttachRequest::baseline(ClientRequest::ChatAttach { session: expected })
         } else if let Some((source, automatic)) = account_recovery {
             let execution_environment = native_environment(&session, true);
-            AttachRequest::Baseline(ClientRequest::ChatRecoverAccount {
+            AttachRequest::baseline(ClientRequest::ChatRecoverAccount {
                 source,
                 replacement: session,
                 idle_generation: automatic.map(|(generation, _)| generation),
@@ -3294,14 +3299,14 @@ impl ClientHandle {
             if intent != Intent::Start || terminate_source {
                 return Err("Selected conversation activation requires a non-destructive shared-server attachment".into());
             }
-            AttachRequest::Baseline(ClientRequest::ChatStartSelected {
+            AttachRequest::baseline(ClientRequest::ChatStartSelected {
                 session,
                 source: source
                     .ok_or("Selected conversation activation requires a proven source terminal")?,
                 token,
             })
         } else if let Some(source) = &direct_resume {
-            AttachRequest::Baseline(resume_direct(
+            AttachRequest::baseline(resume_direct(
                 &mut stream,
                 &mut codec,
                 &mut attach_request,
@@ -3313,7 +3318,7 @@ impl ClientHandle {
             // Only this daemon's own proof names the ended actor it still
             // holds. A card from an earlier incarnation has no actor here to
             // retire, and its ordinary restore already resumes it from disk.
-            AttachRequest::Baseline(if session.proof.as_ref() != Some(&proof) {
+            AttachRequest::baseline(if session.proof.as_ref() != Some(&proof) {
                 restore(
                     &mut stream,
                     &mut codec,
@@ -3377,7 +3382,7 @@ impl ClientHandle {
             };
             resumed_from = Some(session);
             let execution_environment = native_environment(&prepared, true);
-            AttachRequest::Baseline(ClientRequest::ChatStart {
+            AttachRequest::baseline(ClientRequest::ChatStart {
                 session: prepared,
                 source: None,
                 terminate_source: false,
@@ -3403,7 +3408,7 @@ impl ClientHandle {
                 )?;
             }
             let execution_environment = native_environment(&session, source.is_none());
-            AttachRequest::Baseline(match pane {
+            AttachRequest::baseline(match pane {
                 Some(pane) => ClientRequest::ChatStartInPane {
                     pane,
                     session,
@@ -3417,7 +3422,7 @@ impl ClientHandle {
                 },
             })
         } else {
-            AttachRequest::Baseline(restore(
+            AttachRequest::baseline(restore(
                 &mut stream,
                 &mut codec,
                 &mut attach_request,
@@ -3430,8 +3435,12 @@ impl ClientHandle {
                 wake.as_ref(),
             )?)
         };
+        let baseline = match &request {
+            AttachRequest::Baseline(request) => Some(request.as_ref()),
+            AttachRequest::History(_) => None,
+        };
         if crate::device::is_remote()
-            && let AttachRequest::Baseline(request) = &request
+            && let Some(request) = baseline
         {
             require_antigravity_resume_policy(
                 &mut stream,
@@ -3441,19 +3450,16 @@ impl ClientHandle {
                 request,
             )?;
         }
-        if let AttachRequest::Baseline(ClientRequest::ChatStart { session, .. }) = &request
+        if let Some(ClientRequest::ChatStart { session, .. }) = baseline
             && resumed_from.is_some()
         {
             // A proved successor is attached under the identity the daemon
             // allocated for it, never the stranded allocation's.
             id = session.id;
         }
-        let pane_retry = match &request {
-            AttachRequest::Baseline(request @ ClientRequest::ChatStartInPane { .. }) => {
-                Some(request.clone())
-            }
-            _ => None,
-        };
+        let pane_retry = baseline
+            .filter(|request| matches!(request, ClientRequest::ChatStartInPane { .. }))
+            .cloned();
         let pane_deadline = Instant::now() + Duration::from_secs(15);
         let mut pane_wait = Duration::from_millis(50);
         // A switch cancelled by now is never asked for; one cancelled from
@@ -3470,7 +3476,7 @@ impl ClientHandle {
                     version: PROTOCOL_VERSION,
                     request_id: attach_request,
                     proof: Some(proof.clone()),
-                    request,
+                    request: *request,
                 },
             ),
             AttachRequest::History(history) => codec.write(&mut writer, &history.wire()),
