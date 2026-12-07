@@ -4837,7 +4837,10 @@ mod tests {
             &checkout,
             Some("7c50b3a3-6f7c-4a41-b4f9-cab5307e692a"),
         );
-        let source = app.chat_return_session(original).unwrap();
+        let CardKind::Chat(source) = &app.card_state(original).unwrap().kind else {
+            panic!("expected the live conversation");
+        };
+        let source = source.clone();
         let draft = "Keep this unsent prompt for the running conversation";
         write(&mut app, original, draft);
         drop(app.update(Message::CloseCard(original)));
@@ -4878,7 +4881,11 @@ mod tests {
             ))),
         );
         let resumed = app.workspace.focused().unwrap();
-        assert_eq!(app.chat_return_session(resumed), Some(source));
+        let CardKind::Chat(resumed_session) = &app.card_state(resumed).unwrap().kind else {
+            panic!("expected the actor's conversation");
+        };
+        assert_eq!(resumed_session.id, source.id);
+        assert_eq!(resumed_session.launch, source.launch);
         assert_eq!(app.held_chat_draft(resumed).map(str::trim), Some(draft));
         assert!(app.held_chat_draft(history).is_none());
     }
