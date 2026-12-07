@@ -467,16 +467,19 @@ mod tests {
         assert!(!reads(app.request_opening_name(target)));
         app.chat_ui.opening_names.remove(&key);
         assert!(reads(app.request_opening_name(target)));
-        let refused = app.update(Message::ChatUi(Action::OpeningName(
+        let refused = app.opening_name_read(
             card,
             ID.into(),
             Err(ReadFailure::Failed(
                 "the device does not support this read".into(),
             )),
-        )));
+        );
         assert!(cosmic::iced::runtime::task::into_stream(refused).is_none());
+        assert!(matches!(
+            app.chat_ui.opening_names[&key],
+            ReadState::Settled(None)
+        ));
         assert!(!reads(app.request_opening_name(target)));
-
         // A read for a conversation the pane no longer shows names nothing.
         drop(app.opening_name_read(card, "another".into(), Ok(Some("Stale task".into()))));
         assert_eq!(app.durable.channels[0].title, "");
