@@ -5626,8 +5626,10 @@ impl Runtime {
     }
 
     /// Whether `message`, held by the provider, can return to the composer.
+    /// One already with the agent cannot be withdrawn.
     fn provider_take_back(&self, message: &chat::QueuedMessage) -> bool {
-        !self.provider_stopped()
+        message.delivery != chat::QueueDelivery::WithAgent
+            && !self.provider_stopped()
             && self.snapshot.capabilities.queue_remove
             && message.editable
             && !self.taken_back.contains(&message.id)
@@ -5660,7 +5662,9 @@ impl Runtime {
                 Some(removal) if removal.removed && !recall.returns => {}
                 Some(removal) if removal.removed => {
                     let queued = match recall.message.delivery {
-                        chat::QueueDelivery::NextStep => PromptMode::Steer,
+                        chat::QueueDelivery::NextStep | chat::QueueDelivery::WithAgent => {
+                            PromptMode::Steer
+                        }
                         chat::QueueDelivery::NextTurn => PromptMode::Queue,
                     };
                     self.take_back(&recall.message.text, recall.message.attachments, queued);

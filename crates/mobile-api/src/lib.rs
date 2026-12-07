@@ -1044,6 +1044,10 @@ pub struct Skill {
 pub struct QueuedMessage {
     pub id: String,
     pub text: String,
+    /// Already sent into the running turn, for the agent to read at its next
+    /// step: it can no longer be removed, and Send now does not count it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub with_agent: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

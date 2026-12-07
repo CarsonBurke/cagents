@@ -1035,6 +1035,9 @@ const QUEUE_PREVIEW_BYTES: usize = prompt::QUEUE_PREVIEW_BYTES;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QueueTiming {
     NextStep,
+    /// Sent into the running turn, which the agent reads at its next step;
+    /// it can no longer be taken back.
+    WithAgent,
     NextTurn,
     /// Held by a stop or a refusal until the reader sends it.
     Held,
@@ -1058,6 +1061,8 @@ impl QueueTiming {
         send_now: Option<chat::SendNow>,
     ) -> Self {
         match (delivery, send_now) {
+            // Already sent, it goes nowhere else, whatever else is asked.
+            (chat::QueueDelivery::WithAgent, _) => Self::WithAgent,
             _ if recalling => Self::Leaving,
             (_, Some(chat::SendNow::Delivering)) => Self::NextStep,
             (_, Some(chat::SendNow::Requested | chat::SendNow::Stopped)) => Self::Leaving,
@@ -1073,6 +1078,10 @@ impl QueueTiming {
     fn mark(self) -> Option<(Icon, &'static str)> {
         Some(match self {
             Self::NextStep => (Icon::Send, "Goes in at the agent's next step"),
+            Self::WithAgent => (
+                Icon::Send,
+                "With the agent, which reads it at its next step; it can't be taken back",
+            ),
             Self::NextTurn => (Icon::Last, "Sent when this turn ends"),
             Self::Held => (
                 Icon::AgentWaiting,
@@ -3375,7 +3384,11 @@ impl Runtime {
         self.snapshot
             .queued_messages
             .iter()
-            .filter(|queued| !self.queue_taken_back(&queued.id) && !self.is_recalling(&queued.id))
+            .filter(|queued| {
+                !self.queue_taken_back(&queued.id)
+                    && !self.is_recalling(&queued.id)
+                    && queued.delivery != chat::QueueDelivery::WithAgent
+            })
             .count()
     }
 
@@ -3439,6 +3452,20 @@ impl Runtime {
                 format!("Queued · {count} · held for the update")
             }
             _ if self.queue_held() => format!("Queued · {count} · waiting for you"),
+            // Everything listed has gone to the agent, which has yet to read it.
+            _ if self
+                .snapshot
+                .queued_messages
+                .iter()
+                .filter(|queued| queued.delivery == chat::QueueDelivery::WithAgent)
+                .count()
+                == count =>
+            {
+                format!(
+                    "Sent · {count} · {provider} reads {} at its next step",
+                    if count == 1 { "it" } else { "them" }
+                )
+            }
             _ => format!("Queued · {count}"),
         }
     }
@@ -8413,7 +8440,9 @@ impl Runtime {
                 })
                 .into_iter()
                 .collect();
-            if caps.queue_remove {
+            // Already sent, it can only be copied.
+            let with_agent = queued.delivery == chat::QueueDelivery::WithAgent;
+            if caps.queue_remove && !with_agent {
                 // An entry the composer cannot hold whole keeps the control,
                 // so its absence is not left to be wondered at.
                 controls.push(if queued.editable {
@@ -8432,7 +8461,7 @@ impl Runtime {
                     )
                 });
             }
-            if caps.queue_start {
+            if caps.queue_start && !with_agent {
                 controls.push(control(
                     Icon::ChevronUp,
                     if held {
@@ -8449,7 +8478,7 @@ impl Runtime {
                     ),
                 ));
             }
-            if caps.queue_remove {
+            if caps.queue_remove && !with_agent {
                 controls.push(control(
                     Icon::Close,
                     "Remove from the queue",
