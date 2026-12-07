@@ -44,6 +44,31 @@ use std::{
     ptr,
 };
 
+/// The identity and change stamp of the exact descriptor that held a text
+/// snapshot. A replacement can contain the same bytes under a new identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FileRevision {
+    device: u64,
+    inode: u64,
+    changed_seconds: i64,
+    changed_nanoseconds: i64,
+}
+
+#[cfg(any(feature = "ui", feature = "host"))]
+impl FileRevision {
+    pub(crate) fn of(file: &File) -> io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+
+        let metadata = file.metadata()?;
+        Ok(Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            changed_seconds: metadata.ctime(),
+            changed_nanoseconds: metadata.ctime_nsec(),
+        })
+    }
+}
+
 /// Bytes of randomness in a generated temporary name.
 ///
 /// A temporary file is created `O_EXCL` inside a directory another user may be

@@ -188,9 +188,9 @@ pub(crate) fn write(
     if let Some(disk_hash) = changed {
         return Ok(FileWriteOutcome::Conflict { disk_hash });
     }
-    let sync_error = published
+    let published = published
         .map_err(|error| failure(format!("Couldn't save {}: {error}", name(&request.path))))?;
-    Ok(match sync_error {
+    Ok(match published.durability_error {
         None => FileWriteOutcome::Saved,
         Some(error) => FileWriteOutcome::SavedUnconfirmed { error },
     })

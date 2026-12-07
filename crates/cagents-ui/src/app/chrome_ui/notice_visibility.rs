@@ -3,30 +3,43 @@
 use super::{Action, Message};
 use cosmic::iced::advanced::{
     Clipboard, Layout, Shell, Widget, layout, overlay, renderer,
-    widget::{Operation, Tree, tree},
+    widget::{Id, Operation, Tree, tree},
 };
 use cosmic::iced::{Event, Length, Rectangle, Size, Vector, mouse, window};
 use cosmic::{Element, Renderer, Theme};
 
-pub(super) fn observe(body: Element<'_, Message>, id: u64) -> Element<'_, Message> {
-    Element::new(NoticeVisibility { body, id })
+pub(super) fn observe(
+    body: Element<'_, Message>,
+    notice: u64,
+    enabled: bool,
+) -> Element<'_, Message> {
+    Element::new(NoticeVisibility {
+        body,
+        widget_id: Id::new(format!("application-notice-body-{notice}")),
+        notice,
+        enabled,
+    })
 }
 
 struct NoticeVisibility<'a> {
     body: Element<'a, Message>,
-    id: u64,
+    widget_id: Id,
+    notice: u64,
+    enabled: bool,
 }
-
-#[derive(Default)]
-struct Reported(Option<u64>);
 
 impl Widget<Message, Theme, Renderer> for NoticeVisibility<'_> {
     fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<Reported>()
+        tree::Tag::of::<NoticeVisibility<'static>>()
     }
 
-    fn state(&self) -> tree::State {
-        tree::State::new(Reported::default())
+    // Text selection follows its notice when another notice moves the row.
+    fn id(&self) -> Option<Id> {
+        Some(self.widget_id.clone())
+    }
+
+    fn set_id(&mut self, id: Id) {
+        self.widget_id = id;
     }
 
     fn children(&self) -> Vec<Tree> {
@@ -67,16 +80,16 @@ impl Widget<Message, Theme, Renderer> for NoticeVisibility<'_> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        if matches!(event, Event::Window(window::Event::RedrawRequested(_)))
+        if self.enabled
+            && matches!(event, Event::Window(window::Event::RedrawRequested(_)))
             && layout.bounds().is_within(viewport)
         {
-            let Reported(reported) = tree.state.downcast_mut::<Reported>();
-            if *reported != Some(self.id) {
-                *reported = Some(self.id);
-                shell.publish(Message::ChromeUi(Action::MergedWorktreeNoticeVisible(
-                    self.id,
-                )));
-            }
+            // The application owns acknowledgment. A focus change queued
+            // before this frame can reject the report, so a later redraw
+            // must still report a notice the application considers unread.
+            shell.publish(Message::ChromeUi(Action::MergedWorktreeNoticeVisible(
+                self.notice,
+            )));
         }
         self.body.as_widget_mut().update(
             &mut tree.children[0],
@@ -174,10 +187,8 @@ mod tests {
     use super::*;
     use crate::app::{NoticeKey, TransientNotice, tests::context_inspector_test_app};
     use crate::model::WorktreeId;
-    use cosmic::iced::advanced::widget::{
-        Id,
-        operation::{Scrollable, scrollable::AbsoluteOffset},
-    };
+    use cosmic::Application;
+    use cosmic::iced::advanced::widget::operation::{Scrollable, scrollable::AbsoluteOffset};
     use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
 
     #[derive(Default)]
@@ -214,6 +225,162 @@ mod tests {
                 self.notices.push((text.to_owned(), bounds));
             }
         }
+    }
+
+    #[test]
+    fn acknowledging_a_notice_preserves_the_selected_text() {
+        use cosmic::iced::advanced::clipboard;
+        use cosmic::iced::keyboard;
+
+        #[derive(Default)]
+        struct CopiedText(Vec<String>);
+
+        impl Clipboard for CopiedText {
+            fn read_text(&self, _: clipboard::Kind, reply: Box<dyn FnOnce(Option<String>) + Send>) {
+                reply(None);
+            }
+
+            fn write(&mut self, kind: clipboard::Kind, text: String) {
+                if matches!(kind, clipboard::Kind::Standard) {
+                    self.0.push(text);
+                }
+            }
+        }
+
+        fn command(letter: &str) -> Event {
+            let key = keyboard::Key::Character(letter.into());
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key,
+                physical_key: keyboard::key::Physical::Unidentified(
+                    keyboard::key::NativeCode::Unidentified,
+                ),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::COMMAND,
+                text: None,
+                repeat: false,
+            })
+        }
+
+        const TEXT: &str = "Changes from the merged worktree";
+        let mut app = context_inspector_test_app(false);
+        app.refresh_ui.focused = true;
+        app.chrome_ui.popup = Some(super::super::Popup::Notices);
+        let worktree = WorktreeId::new();
+        app.report_notice(TransientNotice {
+            merged_worktree_fingerprint: Some("merged-changes".into()),
+            ..TransientNotice::warning(TEXT).with_key(NoticeKey::MergedWorktree(worktree))
+        });
+        let notice = app.notices.recent().next().unwrap().id;
+
+        let size = Size::new(550.0, 480.0);
+        let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut ui = UserInterface::build(app.notices_list(), size, Cache::new(), &mut renderer);
+        let mut geometry = Geometry::default();
+        ui.operate(&renderer, &mut geometry);
+        let cursor = mouse::Cursor::Available(geometry.notices[0].1.center());
+        let mut copied = CopiedText::default();
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            &[
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                command("a"),
+                command("c"),
+                Event::Window(window::Event::RedrawRequested(std::time::Instant::now())),
+            ],
+            cursor,
+            &mut renderer,
+            &mut copied,
+            &mut messages,
+        );
+        assert_eq!(copied.0, [TEXT]);
+        let cache = ui.into_cache();
+        let visible = messages
+            .into_iter()
+            .find_map(|message| match message {
+                Message::ChromeUi(action @ Action::MergedWorktreeNoticeVisible(id))
+                    if id == notice =>
+                {
+                    Some(action)
+                }
+                _ => None,
+            })
+            .expect("the visible notice reports its acknowledgment");
+        // Focus can be lost before the application receives a report. A
+        // focus round trip may complete before another widget tree is built.
+        app.refresh_ui.focused = false;
+        let _ = app.update_chrome(visible);
+        assert!(
+            !app.project_ui
+                .acknowledged_merged_worktree_notices
+                .contains_key(&worktree)
+        );
+        app.refresh_ui.focused = true;
+
+        let redraw = Event::Window(window::Event::RedrawRequested(std::time::Instant::now()));
+        let mut ui = UserInterface::build(app.notices_list(), size, cache, &mut renderer);
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            std::slice::from_ref(&redraw),
+            cursor,
+            &mut renderer,
+            &mut copied,
+            &mut messages,
+        );
+        let cache = ui.into_cache();
+        assert!(matches!(
+            messages.as_slice(),
+            [Message::ChromeUi(Action::MergedWorktreeNoticeVisible(id))] if *id == notice
+        ));
+        let _ = app.update_chrome(Action::MergedWorktreeNoticeVisible(notice));
+        assert_eq!(
+            app.project_ui.acknowledged_merged_worktree_notices[&worktree],
+            "merged-changes"
+        );
+
+        let mut ui = UserInterface::build(app.notices_list(), size, cache, &mut renderer);
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            &[command("c"), redraw],
+            cursor,
+            &mut renderer,
+            &mut copied,
+            &mut messages,
+        );
+        assert_eq!(copied.0, [TEXT, TEXT]);
+        assert!(
+            messages.is_empty(),
+            "the acknowledged notice stops reporting"
+        );
+
+        let cache = ui.into_cache();
+        app.report_notice(TransientNotice {
+            merged_worktree_fingerprint: Some("other-changes".into()),
+            ..TransientNotice::warning("Unrelated changes from a merged worktree")
+                .with_key(NoticeKey::MergedWorktree(WorktreeId::new()))
+        });
+        let mut ui = UserInterface::build(app.notices_list(), size, cache, &mut renderer);
+        let _ = ui.update(
+            &[command("c")],
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut copied,
+            &mut messages,
+        );
+        assert_eq!(copied.0, [TEXT, TEXT, TEXT], "selection follows its notice");
+
+        let cache = ui.into_cache();
+        drop(app.update(Message::DismissNotice(notice)));
+        let mut ui = UserInterface::build(app.notices_list(), size, cache, &mut renderer);
+        let _ = ui.update(
+            &[command("c")],
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut copied,
+            &mut messages,
+        );
+        assert_eq!(copied.0, [TEXT, TEXT, TEXT], "dismissal clears selection");
     }
 
     #[test]
@@ -297,9 +464,5 @@ mod tests {
         );
         let fully_visible = offset + clipped_bounds.height / 2.0 + 2.0;
         assert_eq!(redraw(fully_visible), vec![clipped]);
-        assert!(
-            redraw(fully_visible).is_empty(),
-            "an unchanged notice only reports once"
-        );
     }
 }
