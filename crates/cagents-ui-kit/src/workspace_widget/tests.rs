@@ -493,6 +493,16 @@ impl EntryProbe {
     const NEIGHBOUR: Point = Point::new(350.0, 40.0);
 
     fn new() -> Self {
+        Self::build(None)
+    }
+
+    /// A pane that also reports the pointer resting on it, as the focused
+    /// pane does when focus follows the mouse.
+    fn resting() -> Self {
+        Self::build(Some("rest"))
+    }
+
+    fn build(rest: Option<&'static str>) -> Self {
         use cosmic::iced::advanced::renderer::Headless;
         let renderer = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -514,6 +524,7 @@ impl EntryProbe {
             .traced_by(&input)
             .on_pointer_focus("click", "other click")
             .on_pointer_enter(Some("enter"))
+            .on_pointer_rest(rest)
             .on_pointer_scroll(Some("scroll")),
             &input,
         );
@@ -640,6 +651,56 @@ fn a_pane_activates_at_the_next_frame_once_the_pointer_crosses_in() {
     probe.move_to(EntryProbe::INSIDE);
     probe.move_to(EntryProbe::NEIGHBOUR);
     assert!(probe.settle().is_empty());
+}
+
+/// Stopping on a pane to read it is a rest; crossing it on the way to the
+/// sidebar or another pane is not, however long the pointer then stays away.
+#[test]
+fn a_pane_reports_a_rest_only_once_the_pointer_has_stayed_over_it() {
+    let crossed_in = |probe: &mut EntryProbe| {
+        probe.move_to(EntryProbe::OUTSIDE);
+        probe.move_to(EntryProbe::INSIDE);
+        probe.frame(Duration::ZERO);
+        assert_eq!(mem::take(&mut probe.messages), ["enter"]);
+    };
+    let mut probe = EntryProbe::resting();
+    crossed_in(&mut probe);
+    // Moving about inside the pane is still resting there.
+    probe.move_to(Point::new(180.0, 60.0));
+    probe.frame(HOVER_REST - Duration::from_millis(100));
+    assert!(probe.messages.is_empty(), "not yet");
+    probe.frame(HOVER_REST);
+    assert_eq!(mem::take(&mut probe.messages), ["rest"]);
+    probe.frame(HOVER_REST * 2);
+    assert!(probe.messages.is_empty(), "reported once per entry");
+
+    // Passing over the pane.
+    let mut probe = EntryProbe::resting();
+    crossed_in(&mut probe);
+    probe.move_to(EntryProbe::NEIGHBOUR);
+    probe.frame(HOVER_REST * 3);
+    assert!(probe.messages.is_empty());
+
+    // The pane moving away from under a still pointer, even when it comes
+    // back later.
+    let mut probe = EntryProbe::resting();
+    crossed_in(&mut probe);
+    probe.frame_with(
+        HOVER_REST / 2,
+        mouse::Cursor::Available(EntryProbe::NEIGHBOUR),
+    );
+    probe.frame(HOVER_REST * 2);
+    assert!(probe.messages.is_empty());
+
+    // A press chooses the pane outright, and no rest follows it.
+    let mut probe = EntryProbe::resting();
+    crossed_in(&mut probe);
+    probe.send(
+        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+        mouse::Cursor::Available(EntryProbe::INSIDE),
+    );
+    probe.frame(HOVER_REST * 2);
+    assert_eq!(mem::take(&mut probe.messages), ["click"]);
 }
 
 #[test]

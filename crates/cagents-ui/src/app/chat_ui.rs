@@ -12696,10 +12696,23 @@ impl Cagents {
             })
             .map(|(card, pending)| (*card, &pending.candidate))
             .collect::<HashMap<_, _>>();
-        if defaults.is_empty() && draft_starts.is_empty() && admission_sources.is_empty() {
+        // Workspace home keeps no channel or worktree record of its own: the
+        // window's saved focus is what it comes back to after a restart, so
+        // that is the pane the person was in, not one the pointer crossed.
+        let home_focus = (self.durable.active_channel.is_none() && self.active_workspace.is_none())
+            .then(|| self.remembered_focus())
+            .filter(|focus| *focus != self.durable.focused);
+        if defaults.is_empty()
+            && draft_starts.is_empty()
+            && admission_sources.is_empty()
+            && home_focus.is_none()
+        {
             return Arc::clone(&self.durable);
         }
         let mut saved = (*self.durable).clone();
+        if let Some(focus) = home_focus {
+            saved.focused = focus;
+        }
         for card in &mut saved.cards {
             if let Some(pending) = draft_starts.get(&card.id) {
                 // Only the writer sees B before its receipt. Autosaves of A
