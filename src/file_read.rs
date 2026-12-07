@@ -261,7 +261,8 @@ impl Reader {
 
     /// Returns the requested part and the revision of the descriptor that supplied it.
     pub fn read_at_versioned(self, offset: u64, bytes: u64) -> io::Result<(Vec<u8>, FileRevision)> {
-        let (contents, revision) = self.read_bounded((offset != 0).then_some(offset), bytes, true)?;
+        let (contents, revision) =
+            self.read_bounded((offset != 0).then_some(offset), bytes, true)?;
         let revision = revision.ok_or_else(|| io::Error::other("missing file revision"))?;
         Ok((contents, revision))
     }
