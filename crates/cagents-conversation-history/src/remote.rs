@@ -193,10 +193,7 @@ impl Listing {
 /// The channel name the device's conversation `launch` resumes opens with,
 /// read there as [`crate::opening_name`] reads it here.
 pub fn opening_name(launch: crate::chat::Launch) -> Result<Option<String>, String> {
-    match ask(
-        &mut connect_for_history_check()?,
-        &Request::OpeningName { launch },
-    )? {
+    match ask(&mut connect()?, &Request::OpeningName { launch })? {
         Reply::OpeningName(name) => Ok(name),
         _ => Err(unexpected()),
     }
@@ -245,10 +242,7 @@ pub fn advanced(
 /// the device's provider configuration as
 /// [`crate::chat::draft_permission::draft`] reads this computer's.
 pub fn draft_permission(launch: crate::chat::Launch) -> Result<Option<String>, String> {
-    match ask(
-        &mut connect_for_history_check()?,
-        &Request::DraftPermission { launch },
-    )? {
+    match ask(&mut connect()?, &Request::DraftPermission { launch })? {
         Reply::DraftPermission(mode) => Ok(mode),
         _ => Err(unexpected()),
     }
