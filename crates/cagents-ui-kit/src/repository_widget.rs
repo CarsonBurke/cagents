@@ -12402,7 +12402,9 @@ fn editable_document_view<'a>(
                 .hover_diagnostic
                 .as_ref()
                 .map(|diagnostic| {
-                    widget::button::text("Copy full diagnostic")
+                    // Under the message, as in the inspector's diagnostics.
+                    icon_button(Icon::Copy, "Copy full diagnostic")
+                        .compact()
                         .on_press(RepositoryAction::CopyDiagnostic {
                             card,
                             diagnostic: diagnostic.clone(),

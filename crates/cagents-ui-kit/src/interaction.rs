@@ -5744,6 +5744,40 @@ mod tests {
         ));
     }
 
+    /// A disabled icon button hides the tooltip that names it, unless it was
+    /// given a reason, which shows on it while disabled and gives way to the
+    /// name once it can be pressed again.
+    #[test]
+    fn a_disabled_icon_button_shows_its_reason_rather_than_its_name() {
+        use crate::ui_controls::{Icon, icon_button};
+        let control = |enabled: bool, reason: bool| -> Element<'static, u8> {
+            let mut control =
+                icon_button(Icon::Edit, "Edit draft comment").on_press_maybe(enabled.then_some(1));
+            if reason {
+                control = control.disabled_reason("Wait for the GitHub write to finish");
+            }
+            control.into()
+        };
+        assert!(
+            tip_opens(control(true, false), false),
+            "enabled, it is named"
+        );
+        assert!(
+            tip_opens(control(true, true), false),
+            "a reason doesn't hide the name"
+        );
+        assert!(
+            !tip_opens(control(false, false), false),
+            "disabled without a reason"
+        );
+        for press in [false, true] {
+            assert!(
+                tip_opens(control(false, true), press),
+                "disabled with a reason (pressed: {press})"
+            );
+        }
+    }
+
     /// An icon button kept a Tab stop while disabled says why on its tooltip,
     /// so that tooltip opens to the pointer; a plain disabled icon button's
     /// tooltip only names what it can't do now, and stays away.
