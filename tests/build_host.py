@@ -630,7 +630,8 @@ class ExtraShares(BuildHostFixture):
         self.memory(available=16 * self.GiB)
         amount = (4 * self.GiB,) * 2
         readings = iter(({"a": amount, "b": (0, 0)}, {"a": (0, 0), "b": amount}))
-        with unittest.mock.patch.dict(os.environ, {"CAGENTS_BUILD_PROC": str(self.proc)}):
+        with unittest.mock.patch.object(build_host, "budget", return_value=32 * self.GiB), \
+                unittest.mock.patch.dict(os.environ, {"CAGENTS_BUILD_PROC": str(self.proc)}):
             self.assertEqual(build_host.memory_blockers(4 * self.GiB, None), set())
             self.assertEqual(build_host.memory_blockers(4 * self.GiB, None, outstanding=lambda: next(readings)),
                              {"host_memory"})
