@@ -3742,7 +3742,13 @@ impl ReadConnection {
         let stream = connect_until(socket, deadline, || false)
             .map_err(|error| read_failure(ControlError::Connect(error)))?;
         let client =
-            ControlClient::from_stream_with_deadline(stream, deadline).map_err(read_failure)?;
+            ControlClient::from_stream_with_deadline(stream, deadline).map_err(|error| {
+                if crate::control::is_timeout_error(&error) {
+                    read_failure(ControlError::DeviceHistoryTimeout)
+                } else {
+                    read_failure(error)
+                }
+            })?;
         let mut read = Self::after_handshake(client, since, outdated, Some(deadline))?;
         read.client
             .authenticate_for_device_history(authority, deadline)
