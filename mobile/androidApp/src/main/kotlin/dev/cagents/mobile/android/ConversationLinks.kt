@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import dev.cagents.mobile.android.data.ConnectionSettings
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -17,13 +18,18 @@ import kotlinx.coroutines.flow.asStateFlow
  * Only the app itself can ask: [OpenConversationActivity] isn't exported,
  * and it hands the session over here, in process, rather than in the
  * launcher activity's intent, which any app can start with any extras.
+ *
+ * A link names the computer too, by [ConnectionSettings.computerId]: one
+ * from a notification about the computer the phone was paired with before
+ * opens nothing, since a session ID means nothing on another computer.
  */
-class ConversationLinks {
+class ConversationLinks(private val paired: () -> String) {
     private val _requested = MutableStateFlow<String?>(null)
     val requested: StateFlow<String?> = _requested.asStateFlow()
 
-    fun request(session: String) {
-        if (session.isNotBlank()) _requested.value = session
+    /** Asks to show [session] on [computer], a computer ID, if that is the paired computer. */
+    fun request(computer: String, session: String) {
+        if (session.isNotBlank() && computer == paired()) _requested.value = session
     }
 
     /** The requested conversation is showing; a later one may be asked for. */
@@ -33,19 +39,23 @@ class ConversationLinks {
 
     companion object {
         /**
-         * What a notification about [session] opens. Immutable, and aimed at
-         * the app's own unexported activity, so whoever holds it can only
-         * open that one conversation.
+         * What a notification about [session] on [computer], a computer ID,
+         * opens. Immutable, and aimed at the app's own unexported activity,
+         * so whoever holds it can only open that one conversation.
          */
-        fun pendingIntent(context: Context, session: String): PendingIntent = PendingIntent.getActivity(
+        fun pendingIntent(context: Context, computer: String, session: String): PendingIntent = PendingIntent.getActivity(
             context,
-            0,
+            requestCode(computer, session),
             Intent(context, OpenConversationActivity::class.java)
                 // Tells each session's PendingIntent apart, as extras don't.
-                .setData(Uri.fromParts("cagents-session", session, null))
+                .setData(Uri.Builder().scheme("cagents-session").authority(computer).appendPath(session).build())
+                .putExtra(OpenConversationActivity.EXTRA_COMPUTER, computer)
                 .putExtra(OpenConversationActivity.EXTRA_SESSION, session),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
+
+        /** Each session's own, so no two notifications' intents share one. */
+        fun requestCode(computer: String, session: String): Int = "$computer/$session".hashCode()
     }
 }
 
@@ -58,7 +68,9 @@ class OpenConversationActivity : Activity() {
         super.onCreate(savedInstanceState)
         // Reopened from Recents, the intent is the old one; don't act on it again.
         if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0) {
-            intent.getStringExtra(EXTRA_SESSION)?.let(graph.conversationLinks::request)
+            val computer = intent.getStringExtra(EXTRA_COMPUTER)
+            val session = intent.getStringExtra(EXTRA_SESSION)
+            if (computer != null && session != null) graph.conversationLinks.request(computer, session)
         }
         startActivity(
             Intent(this, MainActivity::class.java)
@@ -68,6 +80,9 @@ class OpenConversationActivity : Activity() {
     }
 
     companion object {
+        /** The computer it is on, by [ConnectionSettings.computerId]. */
+        const val EXTRA_COMPUTER = "dev.cagents.mobile.extra.COMPUTER"
+
         /** The session whose conversation to open. */
         const val EXTRA_SESSION = "dev.cagents.mobile.extra.SESSION"
     }
