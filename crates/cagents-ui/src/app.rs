@@ -4306,9 +4306,13 @@ pub enum Message {
     PreviewLocalFile(CardId),
     OpenTerminalOutput(Box<terminal_end_ui::OutputIntent>),
     ExternalLinkOpened(Result<(), String>),
-    /// A file link opened in its system application: the file's name, and
-    /// what the opener reported.
-    SystemFileOpened(String, Result<(), String>),
+    /// A file link opened in its system application: the file's name,
+    /// whether the device dialog asked for it, and what the opener reported.
+    SystemFileOpened {
+        name: String,
+        in_dialog: bool,
+        result: Result<(), String>,
+    },
     /// Bytes of a device file being opened here that have arrived, of how
     /// many.
     DeviceFileProgress(uuid::Uuid, u64, u64),
@@ -20461,11 +20465,18 @@ impl Cagents {
                 }
                 Task::none()
             }
-            Message::SystemFileOpened(name, result) => {
+            Message::SystemFileOpened {
+                name,
+                in_dialog,
+                result,
+            } => {
                 if let Err(error) = result {
-                    self.status = Some(TransientNotice::error(format!(
-                        "Couldn't open {name} in its default app: {error}"
-                    )));
+                    self.report_file_open(
+                        in_dialog,
+                        TransientNotice::error(format!(
+                            "Couldn't open {name} in its default app: {error}"
+                        )),
+                    );
                 }
                 Task::none()
             }

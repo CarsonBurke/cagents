@@ -265,6 +265,8 @@ pub enum Action {
     BackToFile,
     Panel(Panel),
     DiscardChanges,
+    /// Opens the open file's saved copy with this computer's app.
+    OpenInSystemApp,
     Path(String),
     Browse,
     Visit(PathBuf),
@@ -469,7 +471,7 @@ pub(super) struct State {
     diff: Option<diff::Diff>,
     linked_file: Option<PathBuf>,
     linked_fragment: Option<String>,
-    notice: Option<String>,
+    pub(super) notice: Option<String>,
     pub devices: Vec<String>,
     device_hosts: BTreeMap<String, String>,
     /// The dialog is choosing a project folder rather than browsing.
@@ -2216,6 +2218,45 @@ impl Cagents {
                 self.device_ui.notice = Some("Unsaved changes discarded".into());
                 return Task::none();
             }
+            Action::OpenInSystemApp => {
+                // Only the open dialog's own button asks, never through
+                // a dialog above it.
+                if !self.device_ui.open || self.modal_over_form_dialogs() {
+                    return Task::none();
+                }
+                let Some(file) = &self.device_ui.file else {
+                    return Task::none();
+                };
+                // Save writes `file` beneath `directory`, the folder the
+                // device listed it in; the file is one of that listing's
+                // entries and not a link, since a linked file stays unread.
+                // The device's copy joins its root and path as Read and Save
+                // do, so the absolute path names the file Save writes.
+                let path = self.device_ui.directory.join(file);
+                let name = file.file_name().map_or_else(
+                    || file.display().to_string(),
+                    |name| name.to_string_lossy().into_owned(),
+                );
+                let device =
+                    crate::device::selected().map_or("the device", |device| device.name.as_str());
+                let opened = if self.device_ui.dirty() {
+                    format!(
+                        "Opened {name} as saved on {device}, without your unsaved edits here; \
+                         save first to include them. The copy is read-only: edits in this \
+                         computer's app don't go back to {device}."
+                    )
+                } else {
+                    format!(
+                        "Opened a read-only copy of {name}: edits in this computer's app don't \
+                         go back to {device}. To save on {device}, edit here in Files."
+                    )
+                };
+                let dialog = super::file_ui::DialogOpen {
+                    saved: blake3::hash(self.device_ui.original.as_bytes()),
+                    opened,
+                };
+                return self.copy_device_file_to_system(path, Some(dialog));
+            }
             Action::Close => {
                 let was_open = self.device_ui.open;
                 self.device_ui.choosing = false;
@@ -3730,6 +3771,16 @@ impl Cagents {
                 Action::DiscardChanges,
             ),
             file_action(Icon::Save, "Save on device", Action::Save),
+            {
+                let control =
+                    crate::ui_controls::icon_button(Icon::PopOut, "Open in this computer's app")
+                        .on_press_maybe((!state.busy).then(|| action(Action::OpenInSystemApp)));
+                if state.busy {
+                    crate::interaction::disabled_tooltip(control, "Waiting for the device")
+                } else {
+                    control.into()
+                }
+            },
         ]));
         let content: Element<'_, Message> = match &state.preview {
             Some(preview) => {
@@ -7348,6 +7399,137 @@ mod tests {
             assert_eq!(app.device_ui.content.text(), "unsaved draft!");
             assert!(!app.device_ui.dirty());
         }
+    }
+
+    /// Files opens the open file in this computer's app from the device's
+    /// path while its dialog covers the workspace. The copy's progress, its
+    /// failure and the opener's go to the dialog while it is open, since
+    /// the window's notices can't be opened over it; what the copy is, read-only
+    /// and with or without the unsaved edits, is said once it has opened.
+    #[test]
+    fn files_opens_the_saved_file_in_this_computers_app() {
+        let opening = |app: &Cagents| {
+            app.device_file_opens
+                .values()
+                .map(|open| open.path.clone())
+                .collect::<Vec<_>>()
+        };
+        // What the window's notices hold, which `update` reports `status` to.
+        let in_window = |app: &Cagents, message: &str| {
+            app.status
+                .iter()
+                .chain(app.notices.recent().map(|entry| &entry.notice))
+                .any(|notice| notice.message == message)
+        };
+        let only = |app: &Cagents| {
+            let mut ids = app.device_file_opens.keys().copied();
+            let id = ids.next().unwrap();
+            assert!(ids.next().is_none());
+            id
+        };
+        let mut app = loaded_file();
+        app.status = None;
+        drop(app.update_device(Action::OpenInSystemApp));
+        assert_eq!(opening(&app), [PathBuf::from("/remote/project/first")]);
+        assert_eq!(
+            app.device_ui.notice.as_deref(),
+            Some("Opening first from the device…")
+        );
+        assert!(app.status.is_none(), "the dialog says it, not the window");
+        assert!(app.device_ui.open && !app.device_ui.busy);
+        assert_eq!(app.device_ui.content.text(), "unsaved draft");
+        drop(app.update_device(Action::OpenInSystemApp));
+        assert_eq!(
+            opening(&app).len(),
+            1,
+            "a copy under way isn't started twice"
+        );
+
+        let id = only(&app);
+        drop(app.update(Message::DeviceFileFetched(id, Ok("/cache/first".into()))));
+        assert_eq!(
+            app.device_ui.notice.as_deref(),
+            Some(
+                "Opened first as saved on the device, without your unsaved edits here; \
+                 save first to include them. The copy is read-only: edits in this \
+                 computer's app don't go back to the device."
+            )
+        );
+        drop(app.update(Message::SystemFileOpened {
+            name: "first".into(),
+            in_dialog: true,
+            result: Err("no application handles it".into()),
+        }));
+        assert_eq!(
+            app.device_ui.notice.as_deref(),
+            Some("Couldn't open first in its default app: no application handles it")
+        );
+        assert!(!in_window(
+            &app,
+            "Couldn't open first in its default app: no application handles it"
+        ));
+
+        // A press after a save copies the saved file again rather than
+        // joining the copy of what was saved before.
+        let mut app = loaded_file();
+        drop(app.update_device(Action::OpenInSystemApp));
+        drop(app.update_device(Action::Save));
+        drop(app.update_device(Action::Loaded {
+            generation: app.device_ui.generation,
+            result: Ok(Reply::Saved),
+        }));
+        assert!(!app.device_ui.dirty());
+        drop(app.update_device(Action::OpenInSystemApp));
+        assert_eq!(opening(&app).len(), 2);
+        let saved = blake3::hash(b"unsaved draft");
+        let (&id, _) = app
+            .device_file_opens
+            .iter()
+            .find(|(_, open)| open.dialog.as_ref().unwrap().saved == saved)
+            .unwrap();
+        drop(app.update(Message::DeviceFileFetched(id, Ok("/cache/first".into()))));
+        assert_eq!(
+            app.device_ui.notice.as_deref(),
+            Some(
+                "Opened a read-only copy of first: edits in this computer's app don't \
+                 go back to the device. To save on the device, edit here in Files."
+            )
+        );
+
+        // A failed copy says why in the dialog, or in the window's notices
+        // once the dialog has closed.
+        for close in [false, true] {
+            let mut app = loaded_file();
+            app.status = None;
+            drop(app.update_device(Action::DiscardChanges));
+            drop(app.update_device(Action::OpenInSystemApp));
+            let id = only(&app);
+            if close {
+                drop(app.update_device(Action::Close));
+                assert!(!app.device_ui.open);
+            }
+            drop(app.update(Message::DeviceFileFetched(
+                id,
+                Err("first isn't on the device any more.".into()),
+            )));
+            let error = "first isn't on the device any more.";
+            assert_eq!(in_window(&app, error), close);
+            if !close {
+                assert_eq!(app.device_ui.notice.as_deref(), Some(error));
+            }
+        }
+
+        let mut app = loaded_file();
+        app.device_ui.busy = true;
+        drop(app.update_device(Action::OpenInSystemApp));
+        assert!(
+            opening(&app).is_empty(),
+            "nothing opens while the dialog is busy"
+        );
+        let mut app = loaded_file();
+        app.device_ui.open = false;
+        drop(app.update_device(Action::OpenInSystemApp));
+        assert!(opening(&app).is_empty(), "only the open dialog asks");
     }
 
     fn fail_device_save(app: &mut Cagents, message: &str, outcome_unknown: bool) {
