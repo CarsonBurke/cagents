@@ -844,10 +844,9 @@ fn a_worktree_close_waits_for_its_panes_insertion_to_settle() {
         assert!(!app.card_state(pane.id).unwrap().existence.is_open());
         if inserted {
             let removal = requests.try_recv_request().unwrap();
-            let revision = view_in(&registry, &scope).unwrap().revision;
             assert!(matches!(&removal.edit,
                 ModelEdit::ChangeView { scope: source, expected_revision, operation, change }
-                    if source == &scope && *expected_revision == revision
+                    if source == &scope && *expected_revision == saved.revision
                         && *operation == saved.operation.as_uuid() && change == &saved.change
             ));
             let committed = commit_fixture_view_edit(&mut registry, removal);
