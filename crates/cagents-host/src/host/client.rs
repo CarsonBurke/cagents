@@ -768,8 +768,18 @@ fn chat_startup_request(request: &ClientRequest) -> bool {
 }
 
 fn ensure_request_open(host: &SharedHost, request: &ClientRequest) -> Result<(), ProtocolError> {
+    ensure_open(host, Some(request))
+}
+
+/// What shutdown admits: `request` names the baseline request, and `None` a
+/// named operation, which no shutdown exemption names.
+pub(super) fn ensure_open(
+    host: &SharedHost,
+    request: Option<&ClientRequest>,
+) -> Result<(), ProtocolError> {
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
-    if !state.shutting_down || (state.ordinary_exit_admitted() && exit_inspection_request(request))
+    if !state.shutting_down
+        || (state.ordinary_exit_admitted() && request.is_some_and(exit_inspection_request))
     {
         return Ok(());
     }
@@ -777,25 +787,27 @@ fn ensure_request_open(host: &SharedHost, request: &ClientRequest) -> Result<(),
         let mut failure = ProtocolError::daemon_shutdown_committed();
         // This refused startup admitted no provider work. The same card may
         // reconnect after shutdown finishes.
-        failure.retryable = chat_startup_request(request);
+        failure.retryable = request.is_some_and(chat_startup_request);
         return Err(failure);
     }
     if matches!(
         request,
-        ClientRequest::Attach { .. }
-            | ClientRequest::Detach { .. }
-            | ClientRequest::Snapshot { .. }
-            | ClientRequest::TerminalAcknowledge { .. }
-            | ClientRequest::AcknowledgeRedraw { .. }
-            | ClientRequest::WatchTerminals
-            | ClientRequest::ShutdownTerminal { .. }
-            | ClientRequest::CloseTerminalChecked { .. }
-            | ClientRequest::CloseTerminalSource { .. }
-    ) || (state.ordinary_exit_cleanup_failed() && exit_retry_request(request))
+        Some(
+            ClientRequest::Attach { .. }
+                | ClientRequest::Detach { .. }
+                | ClientRequest::Snapshot { .. }
+                | ClientRequest::TerminalAcknowledge { .. }
+                | ClientRequest::AcknowledgeRedraw { .. }
+                | ClientRequest::WatchTerminals
+                | ClientRequest::ShutdownTerminal { .. }
+                | ClientRequest::CloseTerminalChecked { .. }
+                | ClientRequest::CloseTerminalSource { .. }
+        )
+    ) || (state.ordinary_exit_cleanup_failed() && request.is_some_and(exit_retry_request))
     {
         return Ok(());
     }
-    if let ClientRequest::ShutdownV1 { version, .. } = request
+    if let Some(ClientRequest::ShutdownV1 { version, .. }) = request
         && *version != SHUTDOWN_VERSION
     {
         return Err(ProtocolError::new(
@@ -810,7 +822,7 @@ fn ensure_request_open(host: &SharedHost, request: &ClientRequest) -> Result<(),
     // can come from remote native panes that would show a local command.
     let message = if matches!(
         request,
-        ClientRequest::Shutdown | ClientRequest::ShutdownV1 { .. }
+        Some(ClientRequest::Shutdown | ClientRequest::ShutdownV1 { .. })
     ) {
         format!("{DRAINING} Run `cagents daemon status` to check progress.")
     } else {
@@ -819,7 +831,7 @@ fn ensure_request_open(host: &SharedHost, request: &ClientRequest) -> Result<(),
     Err(ProtocolError::new(
         ProtocolErrorCode::TerminalUnavailable,
         message,
-        chat_startup_request(request),
+        request.is_some_and(chat_startup_request),
     ))
 }
 

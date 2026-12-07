@@ -6221,3 +6221,154 @@ fn named_workspace_read_requires_a_negotiated_capability() {
     drop(stream);
     daemon.join().unwrap();
 }
+
+#[test]
+fn a_pending_answer_is_admitted_as_the_persons_request_on_one_conversation() {
+    use crate::{
+        control::{ControlClient, ControlError},
+        terminal_ipc::capabilities::Capability,
+    };
+
+    let (_, host) = panic_test_host("named-pending-answer");
+    let answer = |client: &mut ControlClient| {
+        let error = client
+            .answer_pending(
+                TerminalId::new(),
+                "token".into(),
+                "allow".into(),
+                Vec::new(),
+                u64::MAX,
+            )
+            .unwrap_err();
+        match error {
+            ControlError::Remote { code, .. } => code,
+            error => panic!("expected a refusal, got {error:?}"),
+        }
+    };
+    let connect = |client_id| {
+        let (stream, peer) = UnixStream::pair().unwrap();
+        let daemon_host = Arc::clone(&host);
+        let daemon = thread::spawn(move || serve_fixture_user(peer, client_id, daemon_host));
+        let client = ControlClient::from_stream(stream).unwrap();
+        assert!(client.supports(Capability::ChatAnswerPending));
+        assert!(client.answers_pending());
+        (client, daemon)
+    };
+
+    // The person's answer reaches the conversations, which hold no such
+    // request.
+    let (mut client, daemon) = connect(1);
+    assert_eq!(answer(&mut client), ProtocolErrorCode::TerminalNotFound);
+    drop(client);
+    daemon.join().unwrap();
+
+    // An agent's connection may not answer for the person.
+    host.lock()
+        .unwrap()
+        .agent_clients
+        .insert(2, crate::agent_execution::Lineage(TerminalId::new()));
+    let (mut client, daemon) = connect(2);
+    assert_eq!(answer(&mut client), ProtocolErrorCode::PermissionDenied);
+    drop(client);
+    daemon.join().unwrap();
+
+    // Nor is an answer taken while the daemon shuts down.
+    let (mut client, daemon) = connect(3);
+    host.lock().unwrap().shutting_down = true;
+    let refused = answer(&mut client);
+    assert_ne!(refused, ProtocolErrorCode::TerminalNotFound);
+    assert_eq!(
+        Err(refused),
+        super::ensure_open(&host, None).map_err(|error| error.code)
+    );
+    drop(client);
+    daemon.join().unwrap();
+}
+
+#[test]
+fn a_pending_answer_requires_a_negotiated_capability() {
+    use crate::terminal_ipc::{
+        capabilities::Capability,
+        named::{ChatAnswerPending, NamedEnvelope},
+        read_frame, write_frame,
+    };
+
+    let (proof, host) = panic_test_host("named-pending-answer-offer");
+    let (mut stream, peer) = UnixStream::pair().unwrap();
+    stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).unwrap();
+    let daemon = thread::spawn(move || serve(peer, 1, host));
+    // A Connect without a capability offer, as an older client sends.
+    let connect = ClientEnvelope {
+        version: PROTOCOL_VERSION,
+        request_id: 1,
+        proof: None,
+        request: ClientRequest::Connect {
+            expected_host: Some(proof.clone()),
+            resume: Vec::new(),
+        },
+    };
+    write_frame(&mut stream, &connect).unwrap();
+    let _: ServerEnvelope = read_frame(&mut stream).unwrap().unwrap();
+    let named = NamedEnvelope::new(
+        PROTOCOL_VERSION,
+        2,
+        proof,
+        Capability::ChatAnswerPending,
+        ChatAnswerPending {
+            authority: Default::default(),
+            chat_id: uuid::Uuid::nil(),
+            token: "token".into(),
+            action: "allow".into(),
+            answers: Vec::new(),
+            expires_at_ms: u64::MAX,
+        },
+    )
+    .unwrap();
+    write_frame(&mut stream, &named.wire()).unwrap();
+    let refusal: ServerEnvelope = read_frame(&mut stream).unwrap().unwrap();
+    assert_eq!(refusal.request_id, Some(2));
+    assert!(matches!(
+        refusal.message,
+        ServerMessage::Error(error) if error.code == ProtocolErrorCode::InvalidRequest
+    ));
+    drop(stream);
+    daemon.join().unwrap();
+}
+
+#[test]
+fn pending_requests_are_read_as_the_session_listing_is() {
+    use crate::control::{ControlClient, ControlError};
+
+    let (_, host) = panic_test_host("named-pending-requests");
+    let directory = crate::fixture_tempdir().unwrap();
+    let registry =
+        super::super::model::Registry::at(&directory.path().join("pending-requests.sqlite"))
+            .unwrap();
+    host.lock().unwrap().execution_registry = Some(Arc::new(std::sync::Mutex::new(registry)));
+    let connect = |client_id| {
+        let (stream, peer) = UnixStream::pair().unwrap();
+        let daemon_host = Arc::clone(&host);
+        let daemon = thread::spawn(move || serve_fixture_user(peer, client_id, daemon_host));
+        let client = ControlClient::from_stream(stream).unwrap();
+        assert!(client.answers_pending());
+        (client, daemon)
+    };
+
+    // No session waits on anything.
+    let (mut client, daemon) = connect(1);
+    assert_eq!(client.pending_requests().unwrap(), Some(Vec::new()));
+    drop(client);
+    daemon.join().unwrap();
+
+    // Refused while the daemon shuts down, as the listing is.
+    let (mut client, daemon) = connect(2);
+    host.lock().unwrap().shutting_down = true;
+    let code = |result: Result<_, ControlError>| match result {
+        Err(ControlError::Remote { code, .. }) => code,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+    let refused = code(client.pending_requests().map(|_| ()));
+    assert_eq!(refused, code(client.mobile_sessions().map(|_| ())));
+    drop(client);
+    daemon.join().unwrap();
+}

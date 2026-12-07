@@ -392,14 +392,10 @@ pub(super) fn restoring_terminals() -> ProtocolError {
 /// Called before and after the control gate; admitting a fresh start records
 /// its identity as independent of recovery, which repeating does not change.
 pub(super) fn admit(host: &SharedHost, request: &ClientRequest) -> Result<(), ProtocolError> {
-    let access = access(request);
-    let mut guard = host.lock().unwrap_or_else(|p| p.into_inner());
-    let mut state: &mut HostState = &mut guard;
     #[cfg(target_os = "macos")]
-    if state.has_parked_update()
-        && !matches!(
-            request,
-            ClientRequest::Connect { .. }
+    let parked_exempt = matches!(
+        request,
+        ClientRequest::Connect { .. }
                 | ClientRequest::Authenticate { .. }
                 | ClientRequest::BuildInfo
                 | ClientRequest::StartupState
@@ -415,8 +411,28 @@ pub(super) fn admit(host: &SharedHost, request: &ClientRequest) -> Result<(), Pr
                 }
                 | ClientRequest::RegisterMobileBridge(_)
                 | ClientRequest::ReadMobileBridges { .. }
-        )
-    {
+    );
+    #[cfg(not(target_os = "macos"))]
+    let parked_exempt = false;
+    admit_access(host, access(request), parked_exempt)
+}
+
+/// [`admit`] for a named operation that acts on the conversation or terminal
+/// `id`, as a baseline request classified [`Access::Target`] does.
+pub(super) fn admit_target(host: &SharedHost, id: TerminalId) -> Result<(), ProtocolError> {
+    admit_access(host, Access::Target(id), false)
+}
+
+/// `parked_exempt`: whether the request is one a parked update still admits.
+fn admit_access(
+    host: &SharedHost,
+    access: Access<'_>,
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] parked_exempt: bool,
+) -> Result<(), ProtocolError> {
+    let mut guard = host.lock().unwrap_or_else(|p| p.into_inner());
+    let mut state: &mut HostState = &mut guard;
+    #[cfg(target_os = "macos")]
+    if state.has_parked_update() && !parked_exempt {
         return Err(restoring_terminals());
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -5155,3 +5155,56 @@ fn linux_provider_path_preserves_recorded_and_relative_order() {
     );
     assert!(!recipe.environment.contains_key("PATH"));
 }
+
+#[test]
+fn an_answer_given_outside_a_conversation_reads_as_what_became_of_it() {
+    use chat::runtime::Rejection;
+    let read = |rejection| {
+        let error = pending_refusal(rejection);
+        (error.code, error.retryable)
+    };
+    assert_eq!(
+        read(Rejection::Refused(chat::REVIEW_SUPERSEDED.into())),
+        (ProtocolErrorCode::TerminalNotFound, false)
+    );
+    assert_eq!(
+        read(Rejection::Refused(chat::ANSWER_LASTING.into())),
+        (ProtocolErrorCode::NotAdmitted, false)
+    );
+    // Not given, so it can be given again.
+    assert_eq!(
+        read(Rejection::Refused(chat::ANSWER_LATE.into())),
+        (ProtocolErrorCode::TerminalUnavailable, true)
+    );
+    // Perhaps given: never to be repeated blindly.
+    let unconfirmed = pending_refusal(Rejection::Unacknowledged("timed out".into()));
+    assert_eq!(
+        (unconfirmed.code, unconfirmed.retryable),
+        (ProtocolErrorCode::TerminalUnavailable, false)
+    );
+    assert_eq!(unconfirmed.message, chat::ANSWER_UNCONFIRMED);
+}
+
+#[test]
+fn only_the_person_answers_outside_a_conversation_and_only_a_request_it_has() {
+    let host = completion_wake_host();
+    let answer = |authority: &crate::agent_execution::Authority| {
+        answer_pending(
+            &host,
+            authority,
+            TerminalId::new(),
+            "token",
+            "allow".into(),
+            Vec::new(),
+            u64::MAX,
+        )
+        .unwrap_err()
+        .code
+    };
+    assert_eq!(
+        answer(&crate::agent_execution::Authority::session("agent".into())),
+        ProtocolErrorCode::PermissionDenied
+    );
+    let person: crate::agent_execution::Authority = serde_json::from_value(Value::Null).unwrap();
+    assert_eq!(answer(&person), ProtocolErrorCode::TerminalNotFound);
+}

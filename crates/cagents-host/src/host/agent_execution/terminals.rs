@@ -257,10 +257,7 @@ fn require_external_peer(requires_authority: bool) -> Result<(), ProtocolError> 
     }
 }
 
-fn connection_authority(
-    host: &SharedHost,
-    client_id: ClientId,
-) -> Result<(Option<Lineage>, bool), ProtocolError> {
+fn connection_authority(host: &SharedHost, client_id: ClientId) -> Result<Standing, ProtocolError> {
     // A linked computer's connection whose capability lapsed or was revoked
     // is closing; until it has, it may do nothing, not even prove itself.
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -292,13 +289,38 @@ pub(in crate::host) fn admit(
     client_id: ClientId,
     request: &ClientRequest,
 ) -> Result<(), ProtocolError> {
-    let (lineage, requires_authority) = connection_authority(host, client_id)?;
+    let standing = connection_authority(host, client_id)?;
     if carries_foreign_peer_capability(host, client_id, request) {
         return Err(denied(
             "A device capability acts only on the connection that proved it",
         ));
     }
-    let access = access(request);
+    admit_access(host, client_id, standing, access(request), || {
+        own_peer_request(host, client_id, request)
+    })
+}
+
+/// [`admit`] for a named operation that belongs to the person alone, as a
+/// baseline request classified [`Access::Refused`] does.
+pub(in crate::host) fn admit_person_only(
+    host: &SharedHost,
+    client_id: ClientId,
+) -> Result<(), ProtocolError> {
+    let standing = connection_authority(host, client_id)?;
+    admit_access(host, client_id, standing, Access::Refused, || false)
+}
+
+/// The agent lineage the connection acts for, and whether it must
+/// authenticate as its hosted session.
+type Standing = (Option<Lineage>, bool);
+
+fn admit_access(
+    host: &SharedHost,
+    client_id: ClientId,
+    (lineage, requires_authority): Standing,
+    access: Access<'_>,
+    own_peer_request: impl FnOnce() -> bool,
+) -> Result<(), ProtocolError> {
     let Some(lineage) = lineage else {
         return match access {
             Access::Open => Ok(()),
@@ -308,7 +330,7 @@ pub(in crate::host) fn admit(
     };
     match access {
         Access::Open => Ok(()),
-        Access::Scoped(_) if own_peer_request(host, client_id, request) => Ok(()),
+        Access::Scoped(_) if own_peer_request() => Ok(()),
         Access::Scoped(_) | Access::Refused => Err(denied(
             "An agent session's connection may only read terminals and change its own",
         )),
