@@ -29,7 +29,11 @@ impl Encoder {
     fn set<T>(&mut self, option: ffi::MouseEncoderOption::Type, value: &T) -> &mut Self {
         // SAFETY: each option is passed the type its documentation names.
         infallible(unsafe {
-            ffi::ghostty_mouse_encoder_set(self.0.as_ptr(), option, std::ptr::from_ref(value).cast())
+            ffi::ghostty_mouse_encoder_set(
+                self.0.as_ptr(),
+                option,
+                std::ptr::from_ref(value).cast(),
+            )
         });
         self
     }
@@ -37,7 +41,9 @@ impl Encoder {
     /// Takes the tracking mode and format from the terminal's current modes.
     pub fn set_options_from_terminal(&mut self, terminal: &Terminal<'_>) -> &mut Self {
         // SAFETY: both handles are live.
-        infallible(unsafe { ffi::ghostty_mouse_encoder_set_from_terminal(self.0.as_ptr(), terminal.as_raw()) });
+        infallible(unsafe {
+            ffi::ghostty_mouse_encoder_set_from_terminal(self.0.as_ptr(), terminal.as_raw())
+        });
         self
     }
 
@@ -130,7 +136,10 @@ impl Event {
         // SAFETY: the event is live, and `Button`'s values are the library's.
         infallible(unsafe {
             match button {
-                Some(button) => ffi::ghostty_mouse_event_set_button(self.0.as_ptr(), button as ffi::MouseButton::Type),
+                Some(button) => ffi::ghostty_mouse_event_set_button(
+                    self.0.as_ptr(),
+                    button as ffi::MouseButton::Type,
+                ),
                 None => ffi::ghostty_mouse_event_clear_button(self.0.as_ptr()),
             }
         });

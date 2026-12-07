@@ -272,8 +272,42 @@ fn read_advanced_batches(
 /// the device's provider configuration as
 /// [`crate::chat::draft_permission::draft`] reads this computer's.
 pub fn draft_permission(launch: crate::chat::Launch) -> Result<Option<String>, String> {
-    match ask(&mut connect()?, &Request::DraftPermission { launch })? {
+    match ask(
+        &mut connect()?,
+        &Request::DraftPermission {
+            launch,
+            remembered: None,
+        },
+    )? {
         Reply::DraftPermission(mode) => Ok(mode),
+        _ => Err(unexpected()),
+    }
+}
+
+/// Resolve an inherited permission against policy on the selected device.
+/// A daemon that supplies only the ordinary preview has approved no override.
+pub fn remembered_draft_permission(
+    launch: crate::chat::Launch,
+    remembered: String,
+) -> Result<crate::wire::DraftPermissionResolution, String> {
+    let reply = ask(
+        &mut connect()?,
+        &Request::DraftPermission {
+            launch,
+            remembered: Some(remembered),
+        },
+    )?;
+    checked_draft_permission(reply)
+}
+
+fn checked_draft_permission(
+    reply: Reply,
+) -> Result<crate::wire::DraftPermissionResolution, String> {
+    match reply {
+        Reply::DraftPermissionResolved(resolution) => Ok(resolution),
+        Reply::DraftPermission(_) => {
+            Err("Update the device to verify a remembered permission mode.".into())
+        }
         _ => Err(unexpected()),
     }
 }
@@ -335,6 +369,20 @@ pub fn agent(
 mod tests {
     use super::*;
     use crate::wire::MAX_CHECKS;
+
+    #[test]
+    fn a_legacy_draft_preview_cannot_authorize_a_launch_mode() {
+        let legacy = Reply::DraftPermission(Some("bypassPermissions".into()));
+        assert!(checked_draft_permission(legacy).is_err());
+        let verified = crate::wire::DraftPermissionResolution {
+            mode: Some("acceptEdits".into()),
+            apply_remembered: false,
+        };
+        assert_eq!(
+            checked_draft_permission(Reply::DraftPermissionResolved(verified.clone())),
+            Ok(verified)
+        );
+    }
 
     #[test]
     fn answered_advancement_checks_survive_a_failed_later_batch() {

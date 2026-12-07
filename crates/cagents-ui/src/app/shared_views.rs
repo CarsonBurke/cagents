@@ -471,8 +471,35 @@ pub(super) struct TerminalRetirement {
 
 #[derive(Clone)]
 struct RetainedEditorChange {
-    original: CardKind,
-    incoming: CardKind,
+    source: RetainedEditorChangeSource,
+    blocker: RetainedEditorBlocker,
+}
+
+#[derive(Clone)]
+enum RetainedEditorChangeSource {
+    Replacement(Box<(CardKind, CardKind)>),
+    Removal { retired: bool },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RetainedEditorBlocker {
+    Saving,
+    Recovery,
+    Durability,
+    UnsavedEdits,
+    PendingWork,
+}
+
+impl RetainedEditorBlocker {
+    fn guidance(self) -> &'static str {
+        match self {
+            Self::Saving => "Wait for the editor's save to finish.",
+            Self::Recovery => "Choose Retry file recovery in this window.",
+            Self::Durability => "Resolve the save warning in the editor.",
+            Self::UnsavedEdits => "Save or discard its unsaved edits here first.",
+            Self::PendingWork => "Finish the editor's pending work here first.",
+        }
+    }
 }
 
 #[derive(Default)]
@@ -623,6 +650,8 @@ pub(super) struct State {
     pub quarantined: HashSet<CardId>,
     /// Fenced and unstarted panes whose close has yet to enter the publisher.
     pub(super) detached_closes: HashMap<CardId, PendingPaneClose>,
+    /// Worktree closes that can be published again using their original source.
+    worktree_close_retries: HashMap<CardId, PendingPaneClose>,
     pub adoptions: Vec<crate::persistence::TerminalPaneAdoption>,
     /// Chat cards whose shared view re-pointed them since this window last
     /// saved, which its own store must be told explicitly.
@@ -963,6 +992,7 @@ impl State {
             blocked,
             quarantined,
             detached_closes,
+            worktree_close_retries,
             adoptions,
             chat_adoptions,
             restorations,
@@ -1024,6 +1054,7 @@ impl State {
             blocked: blocked.clone(),
             quarantined: quarantined.clone(),
             detached_closes: detached_closes.clone(),
+            worktree_close_retries: worktree_close_retries.clone(),
             adoptions: adoptions.clone(),
             chat_adoptions: chat_adoptions.clone(),
             restorations: restorations.clone(),
@@ -1158,11 +1189,12 @@ impl Cagents {
             {
                 return self.reconcile_workspace_model();
             }
+            let close_retry = self.capture_worktree_close_retry(&scope, operation, &change);
             self.shared_views.refused(operation);
             self.settle_detached_close(&scope, operation);
             let card = change.pane_id();
             let projected = self.reconcile_workspace_model();
-            self.report_refused_close(&scope, operation, card, &error);
+            self.report_refused_close(&scope, operation, card, close_retry, &error);
             return projected;
         }
         if self.workspace_write_held()
@@ -1376,6 +1408,7 @@ impl Cagents {
         scope: &Scope,
         operation: uuid::Uuid,
         card: CardId,
+        close_retry: Option<PendingPaneClose>,
         error: &str,
     ) {
         let Some(kept) = self
@@ -1411,10 +1444,15 @@ impl Cagents {
             // The pane stays closed here whatever the registry kept: storage
             // holds its tombstone, and the view does not bring it back.
             tracing::warn!(?scope, %operation, %error, %card, "the registry kept a pane closed here");
-            let notice = pane_closed_here_kept_elsewhere(
-                self.closed_pane_notice_title(card, scope).as_deref(),
-            );
-            self.notices.record(TransientNotice::warning(notice));
+            let title = self.closed_pane_notice_title(card, scope);
+            if let Some(close) = close_retry
+                && self.worktree_close_retry_revision(&close).is_some()
+            {
+                self.report_worktree_close_retry(card, close, title.as_deref(), error);
+            } else {
+                let notice = pane_closed_here_kept_elsewhere(title.as_deref());
+                self.notices.record(TransientNotice::warning(notice));
+            }
         } else {
             tracing::warn!(?scope, %operation, %error, %card, "the registry refused a close and kept its pane");
             let shown = self.workspace.order().any(|id| id == card);
@@ -5659,7 +5697,11 @@ impl Cagents {
                         && held.insert(incoming.id)
                     {
                         let original = original.clone();
-                        self.report_retained_editor_change(incoming.id, &original, &incoming.kind);
+                        self.report_retained_editor_replacement(
+                            incoming.id,
+                            &original,
+                            &incoming.kind,
+                        );
                     }
                 }
             }
@@ -5695,33 +5737,80 @@ impl Cagents {
             || self.shared_views.held_editor_placements.contains(&card)
     }
 
-    fn report_retained_editor_change(
+    fn report_retained_editor_replacement(
         &mut self,
         card: CardId,
         original: &CardKind,
         incoming: &CardKind,
     ) {
-        if self
+        let same_replacement = self
             .shared_views
             .retained_editor_changes
             .get(&card)
-            .is_some_and(|known| &known.original == original && &known.incoming == incoming)
-        {
-            return;
+            .is_some_and(|change| {
+                matches!(&change.source, RetainedEditorChangeSource::Replacement(kinds)
+                if &kinds.0 == original && &kinds.1 == incoming)
+            });
+        if same_replacement {
+            self.refresh_retained_editor_change(card);
+        } else {
+            self.report_retained_editor_change(
+                card,
+                RetainedEditorChangeSource::Replacement(Box::new((
+                    original.clone(),
+                    incoming.clone(),
+                ))),
+            );
         }
-        self.clear_retained_editor_change(card);
-        self.shared_views.retained_editor_changes.insert(
-            card,
-            RetainedEditorChange {
-                original: original.clone(),
-                incoming: incoming.clone(),
-            },
-        );
+    }
+
+    fn report_retained_editor_removal(&mut self, card: CardId, retired: bool) {
+        let same_removal = self
+            .shared_views
+            .retained_editor_changes
+            .get(&card)
+            .is_some_and(|change| {
+                matches!(&change.source, RetainedEditorChangeSource::Removal { retired: known }
+                if *known == retired)
+            });
+        if same_removal {
+            self.refresh_retained_editor_change(card);
+        } else {
+            self.report_retained_editor_change(
+                card,
+                RetainedEditorChangeSource::Removal { retired },
+            );
+        }
+    }
+
+    fn report_retained_editor_change(&mut self, card: CardId, source: RetainedEditorChangeSource) {
+        let Some(blocker) = self.retained_editor_blocker(card) else {
+            return;
+        };
+        self.shared_views
+            .retained_editor_changes
+            .insert(card, RetainedEditorChange { source, blocker });
+        self.publish_retained_editor_notice(card);
+    }
+
+    fn publish_retained_editor_notice(&mut self, card: CardId) {
+        let change = &self.shared_views.retained_editor_changes[&card];
+        let guidance = change.blocker.guidance();
+        let message = match change.source {
+            RetainedEditorChangeSource::Replacement(_) => {
+                format!("Another client changed this pane. {guidance}")
+            }
+            RetainedEditorChangeSource::Removal { retired: true } => {
+                format!(
+                    "A pane was closed in another client. The editor stays open here. {guidance}"
+                )
+            }
+            RetainedEditorChangeSource::Removal { retired: false } => {
+                self.kept_here_notice(card, guidance)
+            }
+        };
         self.report_notice(
-            TransientNotice::warning(
-                "Another client changed this pane. Save or discard its unsaved edits before adopting that change.",
-            )
-            .with_key(NoticeKey::SharedEditorChange(card)),
+            TransientNotice::warning(message).with_key(NoticeKey::SharedEditorChange(card)),
         );
     }
 
@@ -5740,6 +5829,59 @@ impl Cagents {
         self.shared_views.held_editor_placements.clear();
         for card in std::mem::take(&mut self.shared_views.retained_editor_changes).into_keys() {
             self.resolve_notice(NoticeKey::SharedEditorChange(card));
+        }
+    }
+
+    pub(super) fn refresh_retained_editor_changes(&mut self) {
+        let cards: Vec<_> = self
+            .shared_views
+            .retained_editor_changes
+            .keys()
+            .copied()
+            .collect();
+        for card in cards {
+            self.refresh_retained_editor_change(card);
+        }
+    }
+
+    pub(super) fn refresh_retained_editor_change(&mut self, card: CardId) {
+        if !self
+            .shared_views
+            .retained_editor_changes
+            .contains_key(&card)
+        {
+            return;
+        }
+        let Some(blocker) = self.retained_editor_blocker(card) else {
+            self.clear_retained_editor_change(card);
+            return;
+        };
+        if let Some(change) = self.shared_views.retained_editor_changes.get_mut(&card)
+            && change.blocker != blocker
+        {
+            change.blocker = blocker;
+            if self.notice_stands(NoticeKey::SharedEditorChange(card)) {
+                self.publish_retained_editor_notice(card);
+            }
+        }
+    }
+
+    fn retained_editor_blocker(&self, card: CardId) -> Option<RetainedEditorBlocker> {
+        let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
+            return None;
+        };
+        if runtime.is_saving() {
+            Some(RetainedEditorBlocker::Saving)
+        } else if runtime.has_editor_recovery() {
+            Some(RetainedEditorBlocker::Recovery)
+        } else if runtime.has_durability_warning() {
+            Some(RetainedEditorBlocker::Durability)
+        } else if runtime.is_dirty() {
+            Some(RetainedEditorBlocker::UnsavedEdits)
+        } else {
+            runtime
+                .blocks_navigation()
+                .then_some(RetainedEditorBlocker::PendingWork)
         }
     }
 
@@ -5827,13 +5969,11 @@ impl Cagents {
             {
                 continue;
             }
-            self.clear_retained_editor_change(id);
             let (pending, saved_copy) = self.preserve_pending_shared_upgrade(id);
             tasks.push(pending);
             retained_upgrades.extend(saved_copy);
-            if matches!(self.cards.get(&id), Some(CardRuntime::Repository(runtime)) if runtime.is_dirty() || runtime.is_saving())
-                || self.shared_chat_has_local_work(id)
-            {
+            let keeps_editor = self.editor_holds_unsaved_work(id);
+            if keeps_editor || self.shared_chat_has_local_work(id) {
                 // Each later read finds the same local pane absent again;
                 // only the read that first kept it here reports a close.
                 let newly_local = !self.shared_views.retained.contains(&id);
@@ -5851,15 +5991,20 @@ impl Cagents {
                 }
                 // Only a canonical removal retires a pane. One merely absent
                 // was never shared, so nothing else closed it.
-                if newly_local {
+                if keeps_editor
+                    && (newly_local || self.shared_views.retained_editor_changes.contains_key(&id))
+                {
+                    self.report_retained_editor_removal(id, view.retired.contains(&id));
+                } else if newly_local {
                     self.status = Some(TransientNotice::warning(if view.retired.contains(&id) {
-                        "A pane was closed in another client. Its unsaved edits are retained here; save or discard them before closing it.".to_string()
+                        "A pane was closed in another client. Its unsaved edits are retained here; save or discard them before closing it.".to_owned()
                     } else {
                         self.kept_here_notice(id, "Its unsaved edits stay here.")
                     }));
                 }
                 continue;
             }
+            self.clear_retained_editor_change(id);
             if self.absence_closes_pane(id, view) {
                 // A new terminal closed this way disappears without a word
                 // (#4380, #4400); leave a trace of which view dropped it.
@@ -6108,9 +6253,9 @@ impl Cagents {
             }
             if let Some((true, saved)) = &existing
                 && **saved != pane.kind
-                && matches!(self.cards.get(&pane.id), Some(CardRuntime::Repository(runtime)) if runtime.is_dirty() || runtime.is_saving())
+                && self.editor_holds_unsaved_work(pane.id)
             {
-                self.report_retained_editor_change(pane.id, saved, &pane.kind);
+                self.report_retained_editor_replacement(pane.id, saved, &pane.kind);
                 continue;
             }
             self.clear_retained_editor_change(pane.id);
@@ -6555,20 +6700,13 @@ impl Cagents {
     /// lists: storage holds its tombstone, and an identity is never reopened.
     /// A fenced pane has a close of its own, and so does a chat whose
     /// started conversation is stopping, or that the daemon refused to stop.
-    ///
-    /// Reads `card_indices`, so a caller first brings them up to date.
     fn closed_here(&self, id: CardId) -> bool {
-        self.card_indices
-            .positions
-            .get(&id)
-            .and_then(|index| self.durable.cards.get(*index))
-            .is_some_and(|card| {
-                card.id == id
-                    && matches!(&card.existence, Existence::Closed { tombstone }
-                        if tombstone.operation_id.is_some()
-                            || (!self.shared_views.quarantined.contains(&id)
-                                && !self.chat_close_returns_through_stop(id)))
-            })
+        self.card_state(id).is_some_and(|card| {
+            matches!(&card.existence, Existence::Closed { tombstone }
+                if tombstone.operation_id.is_some()
+                    || (!self.shared_views.quarantined.contains(&id)
+                        && !self.chat_close_returns_through_stop(id)))
+        })
     }
 
     /// The title a notice names `card` by, open or closed, when it has one.

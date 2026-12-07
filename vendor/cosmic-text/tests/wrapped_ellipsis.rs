@@ -3,9 +3,9 @@
 //! Use bundled fonts and an empty database so host font installation and
 //! fallback order cannot change the word boundaries under test.
 use cosmic_text::{
-    fontdb, Action, Attrs, AttrsList, Buffer, Cursor, Edit, Editor, Ellipsize,
-    EllipsizeHeightLimit, Family, FontSystem, Hinting, LayoutLine, Metrics, Selection, ShapeBuffer,
-    ShapeLine, Shaping, Wrap,
+    Action, Attrs, AttrsList, Buffer, Cursor, Edit, Editor, Ellipsize, EllipsizeHeightLimit,
+    Family, FontSystem, Hinting, LayoutLine, Metrics, Selection, ShapeBuffer, ShapeLine, Shaping,
+    Wrap, fontdb,
 };
 use std::{collections::HashSet, ops::Range};
 
@@ -347,9 +347,11 @@ fn splitting_a_wrapped_word_releases_its_oversized_buffer() {
     let whole_word = prefix.len()..text.len();
     let initial = glyph_buffers(&mut editor, &mut fonts, &whole_word);
     assert_eq!(initial.len(), 1, "the original word must be unbroken");
-    assert!(initial
-        .iter()
-        .all(|&(_, capacity)| capacity >= whole_word.len()));
+    assert!(
+        initial
+            .iter()
+            .all(|&(_, capacity)| capacity >= whole_word.len())
+    );
     let prefix_range = 0..prefix.len();
     let unchanged = glyph_buffers(&mut editor, &mut fonts, &prefix_range);
 
@@ -449,7 +451,8 @@ fn last_ellipsized_line_starts_where_ordinary_wrapping_starts() {
                     };
                     let expected_start = first_source_byte(expected);
                     assert_eq!(
-                        first_source_byte(actual), expected_start,
+                        first_source_byte(actual),
+                        expected_start,
                         "separator from the preceding line leaked into {wrap:?}, width {width}, line {line_count}: {text}",
                     );
                     // Compare the anchor for single-direction text. In mixed
@@ -470,13 +473,17 @@ fn last_ellipsized_line_starts_where_ordinary_wrapping_starts() {
                         .iter()
                         .all(|span| span.level.is_rtl() == shaped.rtl)
                     {
-                        assert!((expected_glyph.x - actual_glyph.x).abs() < 0.01,
-                            "first glyph shifted for {wrap:?}, width {width}, line {line_count}: {text}");
+                        assert!(
+                            (expected_glyph.x - actual_glyph.x).abs() < 0.01,
+                            "first glyph shifted for {wrap:?}, width {width}, line {line_count}: {text}"
+                        );
                     }
-                    assert!(actual
-                        .glyphs
-                        .iter()
-                        .all(|g| g.x.is_finite() && g.w.is_finite()));
+                    assert!(
+                        actual
+                            .glyphs
+                            .iter()
+                            .all(|g| g.x.is_finite() && g.w.is_finite())
+                    );
                     assert!(
                         actual.glyphs.iter().any(|g| g.start == g.end),
                         "fixture must show an ellipsis"
@@ -647,7 +654,12 @@ fn ellipsizing_inside_a_reversed_word_measures_only_its_remaining_glyphs() {
         "א SupercalifragilisticexpialidociousSupercalifragilisticexpialidociousSupercalifragilisticexpialidocious",
     ] {
         let shaped = ShapeLine::new(&mut fonts, text, &attrs, Shaping::Advanced, 8);
-        assert!(shaped.spans.iter().any(|span| span.level.is_rtl() != shaped.rtl));
+        assert!(
+            shaped
+                .spans
+                .iter()
+                .any(|span| span.level.is_rtl() != shaped.rtl)
+        );
         for wrap in [Wrap::Glyph, Wrap::WordOrGlyph] {
             // The smallest width reserves all but a fraction of a pixel for
             // the ellipsis, so no remaining text glyph can fit. This also
@@ -663,20 +675,27 @@ fn ellipsizing_inside_a_reversed_word_measures_only_its_remaining_glyphs() {
                         let limited = layout(&shaped, width, wrap, Ellipsize::End(limit));
                         assert_eq!(limited.len(), count);
                         let last = &limited[count - 1];
-                        assert!(last.glyphs.iter().any(|glyph| glyph.start == glyph.end),
-                            "missing ellipsis inside reversed word: {wrap:?}, {width}, {count}: {text}");
+                        assert!(
+                            last.glyphs.iter().any(|glyph| glyph.start == glyph.end),
+                            "missing ellipsis inside reversed word: {wrap:?}, {width}, {count}: {text}"
+                        );
                         let actual_width = last.glyphs.iter().map(|glyph| glyph.w).sum::<f32>();
-                        assert!(actual_width <= width + 0.01,
-                            "remaining word escaped its measured width: {actual_width} > {width}");
+                        assert!(
+                            actual_width <= width + 0.01,
+                            "remaining word escaped its measured width: {actual_width} > {width}"
+                        );
                         for glyph in &last.glyphs {
                             assert!(glyph.x.is_finite() && glyph.w.is_finite());
                             assert!(glyph.start <= glyph.end && glyph.end <= text.len());
                             assert!(text.is_char_boundary(glyph.start));
                             assert!(text.is_char_boundary(glyph.end));
                             if glyph.start != glyph.end {
-                                assert!(ordinary[count - 1].glyphs.iter().any(|expected| {
-                                    expected.start == glyph.start && expected.end == glyph.end
-                                }), "a glyph from another wrapped row leaked into the ellipsis row");
+                                assert!(
+                                    ordinary[count - 1].glyphs.iter().any(|expected| {
+                                        expected.start == glyph.start && expected.end == glyph.end
+                                    }),
+                                    "a glyph from another wrapped row leaked into the ellipsis row"
+                                );
                             }
                         }
                     }

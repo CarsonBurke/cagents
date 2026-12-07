@@ -448,7 +448,13 @@ impl State {
         ActionTask::perform(
             async move {
                 let outcome = tokio::task::spawn_blocking(move || {
-                    discussion::execute(api.as_ref(), &git, &authority, &mutation, &cancellation)
+                    discussion::execute(
+                        api.as_ref(),
+                        git.as_ref(),
+                        &authority,
+                        &mutation,
+                        &cancellation,
+                    )
                 })
                 .await
                 .unwrap_or_else(|e| Outcome::Unknown(e.to_string()));
@@ -948,7 +954,7 @@ impl State {
                     async move {
                         let result = tokio::task::spawn_blocking(move || {
                             discussion::reanchor(
-                                &git,
+                                git.as_ref(),
                                 &worktree,
                                 &old,
                                 &new,

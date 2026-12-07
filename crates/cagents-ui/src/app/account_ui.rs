@@ -151,6 +151,8 @@ pub(super) struct State {
     pub(super) escape_answered: bool,
     cache: Option<Cache>,
     logins: Vec<Login>,
+    /// A dismissed preparation may still return a newly created pending home.
+    cancelled_code_preparations: BTreeSet<BlockedCodeRecovery>,
     /// Set before asynchronous CLI discovery/home creation, not after it.
     browser_preparing: bool,
     /// Existing-account login preparation, fenced by account-home generation.
@@ -375,6 +377,7 @@ impl State {
             escape_answered: false,
             cache,
             logins: Vec::new(),
+            cancelled_code_preparations: BTreeSet::new(),
             browser_preparing: false,
             preparing_logins: BTreeSet::new(),
             preparing_browser_login: None,
@@ -1322,6 +1325,9 @@ struct Login {
     /// How many times abandoning the pending entry failed for a reason other
     /// than such a refusal; it is sent again until [`LOGIN_ATTEMPTS`].
     discard_failures: u32,
+    /// A cancelled preparation produced this pending entry without opening a
+    /// terminal. Keep its cleanup available if the automatic retries run out.
+    discard_cancelled_code: bool,
 }
 
 /// How many times a sign-in's home is asked who it is signed in as before
@@ -1358,9 +1364,42 @@ enum LoginPhase {
     DiscardWaiting,
     /// The callback could not be acquired; retain the row until dismissed.
     CallbackBlocked,
+    /// The blocked row reserved a local device-code preparation.
+    PreparingCode(uuid::Uuid),
+    /// The blocked row handed off to a code sign-in; it can still be dismissed.
+    CodeStarted,
+    /// A cancelled preparation's pending entry still needs to be abandoned.
+    DiscardFailed,
+}
+
+impl LoginPhase {
+    fn can_dismiss_blocked(self) -> bool {
+        matches!(
+            self,
+            Self::CallbackBlocked | Self::PreparingCode(_) | Self::CodeStarted
+        )
+    }
 }
 
 impl Login {
+    fn new(provider: Provider, key: uuid::Uuid, home: PathBuf) -> Self {
+        Self {
+            provider,
+            key,
+            home,
+            phase: LoginPhase::Waiting,
+            attempts: 0,
+            next_check: 0,
+            started_at: now_ms(),
+            recovered: false,
+            after_busy: false,
+            duplicate_of: None,
+            refusal_noticed: false,
+            discard_failures: 0,
+            discard_cancelled_code: false,
+        }
+    }
+
     fn account(&self) -> Account {
         Account::managed(self.provider, self.key, self.home.clone())
     }
@@ -1393,6 +1432,12 @@ pub struct Restored {
 pub enum RegistrySaveOrigin {
     Requested,
     Background,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct BlockedCodeRecovery {
+    login: uuid::Uuid,
+    request: uuid::Uuid,
 }
 
 #[derive(Debug, Clone)]
@@ -1483,6 +1528,7 @@ pub enum Action {
         provider: Provider,
         device: bool,
     },
+    UseCodeForBlockedLogin(uuid::Uuid),
     LinkStart(Provider),
     /// Opens the Accounts link form with the home of a saved conversation.
     RelinkAntigravityHome(String),
@@ -1497,6 +1543,7 @@ pub enum Action {
     HomeReady {
         provider: Provider,
         device: bool,
+        recovery: Option<BlockedCodeRecovery>,
         result: Result<(uuid::Uuid, PathBuf, PathBuf, Option<std::ffi::OsString>), String>,
     },
     LoginTick,
@@ -1599,6 +1646,7 @@ impl Action {
                 | Self::SignIn(_)
                 | Self::SignInWithCode(_)
                 | Self::Add { .. }
+                | Self::UseCodeForBlockedLogin(_)
                 | Self::LinkStart(_)
                 | Self::RelinkAntigravityHome(_)
                 | Self::LinkCommit
@@ -4237,6 +4285,7 @@ impl Cagents {
                         created.key,
                         created.home,
                         created.recipe,
+                        None,
                     );
                     Task::batch([task, self.reload_registry()])
                 }
@@ -4710,6 +4759,7 @@ impl Cagents {
                 Task::none()
             }
             Action::Add { provider, device } => self.add_account(provider, device),
+            Action::UseCodeForBlockedLogin(key) => self.use_code_for_blocked_login(key),
             Action::LinkStart(provider) => {
                 self.account_ui.table.add_menu = false;
                 self.account_ui.table.link = Some((provider, String::new()));
@@ -4803,8 +4853,9 @@ impl Cagents {
             Action::HomeReady {
                 provider,
                 device,
+                recovery,
                 result,
-            } => self.open_account_login(provider, device, result),
+            } => self.open_account_login(provider, device, recovery, result),
             Action::LoginTick => self.check_logins(),
             Action::LoginRefusedBusy(key) => {
                 if let Some(login) = self
@@ -4908,24 +4959,35 @@ impl Cagents {
             Action::LoginVerified { key, outcome } => self.login_verified(key, outcome),
             Action::LoginSettled { key, result } => self.login_settled(key, result),
             Action::CancelLogin(key) => {
-                let Some(login) = self.account_ui.logins.iter().find(|login| login.key == key)
+                let Some(index) = self
+                    .account_ui
+                    .logins
+                    .iter()
+                    .position(|login| login.key == key)
                 else {
                     return Task::none();
                 };
-                if login.phase == LoginPhase::CallbackBlocked {
-                    // Dismissing is answered once: the row says it is
-                    // discarding and no longer offers Dismiss.
-                    let provider = login.provider;
-                    if let Some(login) = self
-                        .account_ui
-                        .logins
-                        .iter_mut()
-                        .find(|login| login.key == key)
-                    {
-                        login.phase = LoginPhase::Discarding;
+                let phase = self.account_ui.logins[index].phase;
+                if phase.can_dismiss_blocked() || phase == LoginPhase::DiscardFailed {
+                    // Invalidate any preparation before the discard runs.
+                    if let LoginPhase::PreparingCode(request) = phase {
+                        self.account_ui
+                            .cancelled_code_preparations
+                            .insert(BlockedCodeRecovery {
+                                login: key,
+                                request,
+                            });
                     }
+                    let login = &mut self.account_ui.logins[index];
+                    let provider = login.provider;
+                    login.phase = LoginPhase::Discarding;
+                    login.discard_failures = 0;
                     return self.discard_home(key, provider);
                 }
+                if phase != LoginPhase::Waiting {
+                    return Task::none();
+                }
+                let login = &self.account_ui.logins[index];
                 match self.sign_in_card(login.provider, &login.home) {
                     // Closing the terminal ends the login; the next check
                     // settles its pending registration and retains the home.
@@ -5676,6 +5738,7 @@ impl Cagents {
                 duplicate_of: None,
                 refusal_noticed: false,
                 discard_failures: 0,
+                discard_cancelled_code: false,
             });
         }
     }
@@ -5788,11 +5851,6 @@ impl Cagents {
                 Message::AccountUi(Action::RemoteHomeReady(provider, result))
             });
         }
-        let codex_config = if self.account_ui.table.own_codex_config {
-            account::home::CodexConfig::Copy
-        } else {
-            account::home::CodexConfig::Shared
-        };
         self.account_ui.table.close_popups();
         self.close_account_popover();
         if login_arguments(provider, device).is_none() {
@@ -5811,6 +5869,55 @@ impl Cagents {
             }
             self.account_ui.browser_preparing = true;
         }
+        self.prepare_account_home(homes, provider, device, None)
+    }
+
+    fn use_code_for_blocked_login(&mut self, key: uuid::Uuid) -> Task<Message> {
+        if crate::device::is_remote() {
+            return Task::none();
+        }
+        let Some(index) = self.account_ui.logins.iter().position(|login| {
+            login.key == key
+                && login.provider == Provider::Codex
+                && login.phase == LoginPhase::CallbackBlocked
+        }) else {
+            return Task::none();
+        };
+        let Some(homes) = self.account_ui.homes.clone() else {
+            self.status = Some(
+                TransientNotice::error(
+                    "Accounts cannot be added: this system offers no data directory.",
+                )
+                .with_key(NoticeKey::SignIn(key))
+                .answering_request(),
+            );
+            return Task::none();
+        };
+        let request = uuid::Uuid::new_v4();
+        self.account_ui.logins[index].phase = LoginPhase::PreparingCode(request);
+        self.prepare_account_home(
+            homes,
+            Provider::Codex,
+            true,
+            Some(BlockedCodeRecovery {
+                login: key,
+                request,
+            }),
+        )
+    }
+
+    fn prepare_account_home(
+        &self,
+        homes: Homes,
+        provider: Provider,
+        device: bool,
+        recovery: Option<BlockedCodeRecovery>,
+    ) -> Task<Message> {
+        let codex_config = if self.account_ui.table.own_codex_config {
+            account::home::CodexConfig::Copy
+        } else {
+            account::home::CodexConfig::Shared
+        };
         let store = self.account_ui.store.clone();
         cosmic::task::future(async move {
             let search_path = probe::search_path().await;
@@ -5853,6 +5960,7 @@ impl Cagents {
             Message::AccountUi(Action::HomeReady {
                 provider,
                 device,
+                recovery,
                 result,
             })
         })
@@ -5862,22 +5970,41 @@ impl Cagents {
         &mut self,
         provider: Provider,
         device: bool,
+        recovery: Option<BlockedCodeRecovery>,
         result: Result<(uuid::Uuid, PathBuf, PathBuf, Option<std::ffi::OsString>), String>,
     ) -> Task<Message> {
+        let mut source = None;
+        if let Some(recovery) = recovery {
+            source = self.account_ui.logins.iter().position(|login| {
+                login.key == recovery.login
+                    && login.provider == provider
+                    && login.phase == LoginPhase::PreparingCode(recovery.request)
+            });
+            if source.is_none() {
+                if self
+                    .account_ui
+                    .cancelled_code_preparations
+                    .remove(&recovery)
+                    && let Ok((key, home, ..)) = result
+                {
+                    return self.discard_cancelled_code_home(key, home);
+                }
+                return Task::none();
+            }
+        }
         if provider == Provider::Codex && !device {
             self.account_ui.browser_preparing = false;
         }
         let (key, home, program, search_path) = match result {
             Ok(ready) => ready,
             Err(error) => {
-                self.status = Some(
-                    TransientNotice::error(format!(
-                        "{} {} account could not be added: {error}",
-                        article(provider, true),
-                        provider.label()
-                    ))
-                    .answering_request(),
-                );
+                let notice = TransientNotice::error(format!(
+                    "{} {} account could not be added: {error}",
+                    article(provider, true),
+                    provider.label()
+                ))
+                .answering_request();
+                self.account_home_failed(source, notice);
                 return Task::none();
             }
         };
@@ -5892,13 +6019,43 @@ impl Cagents {
             )
         });
         let Some(launch) = launch else {
-            self.status = Some(TransientNotice::error(format!(
-                "{} could not be started to sign in.",
-                probe::cli_name(provider)
-            )));
+            self.account_home_failed(
+                source,
+                TransientNotice::error(format!(
+                    "{} could not be started to sign in.",
+                    probe::cli_name(provider)
+                )),
+            );
+            if source.is_some() {
+                return self.discard_cancelled_code_home(key, home);
+            }
             return self.discard_home(key, provider);
         };
-        self.begin_account_login(provider, key, home, launch)
+        self.begin_account_login(provider, key, home, launch, source)
+    }
+
+    fn account_home_failed(&mut self, source: Option<usize>, mut notice: TransientNotice) {
+        if let Some(index) = source {
+            let login = &mut self.account_ui.logins[index];
+            login.phase = LoginPhase::CallbackBlocked;
+            notice = notice.with_key(NoticeKey::SignIn(login.key));
+        }
+        self.status = Some(notice);
+    }
+
+    fn discard_cancelled_code_home(&mut self, key: uuid::Uuid, home: PathBuf) -> Task<Message> {
+        // A replay cannot abandon a code sign-in its first reply already opened.
+        if self.account_ui.logins.iter().any(|login| login.key == key)
+            || self.account_ui.registry.find(key).is_some()
+        {
+            return Task::none();
+        }
+        self.account_ui.logins.push(Login {
+            phase: LoginPhase::Discarding,
+            discard_cancelled_code: true,
+            ..Login::new(Provider::Codex, key, home)
+        });
+        self.discard_home(key, Provider::Codex)
     }
 
     fn begin_account_login(
@@ -5907,8 +6064,9 @@ impl Cagents {
         key: uuid::Uuid,
         home: PathBuf,
         launch: LaunchRecipe,
+        source: Option<usize>,
     ) -> Task<Message> {
-        let (task, _) = self.open_login_terminal(
+        let (task, terminal) = self.open_login_terminal(
             launch,
             format!(
                 "Add {} {} account",
@@ -5916,21 +6074,21 @@ impl Cagents {
                 provider.label()
             ),
         );
-        let now = now_ms();
-        self.account_ui.logins.push(Login {
-            provider,
-            key,
-            home,
-            phase: LoginPhase::Waiting,
-            attempts: 0,
-            next_check: 0,
-            started_at: now,
-            recovered: false,
-            after_busy: false,
-            duplicate_of: None,
-            refusal_noticed: false,
-            discard_failures: 0,
-        });
+        if let Some(index) = source {
+            let installed = self.durable.cards.iter().any(|card| {
+                card.existence.is_open()
+                    && matches!(&card.kind, CardKind::Terminal(session) if session.id == terminal)
+            });
+            let login = &mut self.account_ui.logins[index];
+            if !installed {
+                login.phase = LoginPhase::CallbackBlocked;
+                return Task::batch([task, self.discard_cancelled_code_home(key, home)]);
+            }
+            login.phase = LoginPhase::CodeStarted;
+            let original = login.key;
+            self.resolve_notice(NoticeKey::SignIn(original));
+        }
+        self.account_ui.logins.push(Login::new(provider, key, home));
         task
     }
 
@@ -6222,7 +6380,7 @@ impl Cagents {
             .account_ui
             .logins
             .iter()
-            .position(|login| login.key == key)
+            .position(|login| login.key == key && login.phase == LoginPhase::Verifying)
         else {
             return Task::none();
         };
@@ -6400,6 +6558,17 @@ impl Cagents {
                     self.status = Some(
                         TransientNotice::warning(format!(
                             "The unfinished {provider} sign-in could not be discarded yet. cagents will try again."
+                        ))
+                        .with_details(error.to_string())
+                        .with_key(NoticeKey::SignIn(key)),
+                    );
+                    return Task::none();
+                }
+                if login.discard_cancelled_code {
+                    login.phase = LoginPhase::DiscardFailed;
+                    self.status = Some(
+                        TransientNotice::error(format!(
+                            "The unfinished {provider} sign-in could not be discarded. Retry from Accounts."
                         ))
                         .with_details(error.to_string())
                         .with_key(NoticeKey::SignIn(key)),
@@ -10429,9 +10598,9 @@ mod app_tests {
                 .is_some_and(|notice| notice.message == account::login::BUSY)
         );
         // A device-code request is independent and cannot clear the browser fence.
-        let _ = app.open_account_login(Provider::Codex, true, Err("fixture".into()));
+        let _ = app.open_account_login(Provider::Codex, true, None, Err("fixture".into()));
         assert!(app.account_ui.browser_preparing);
-        let _ = app.open_account_login(Provider::Codex, false, Err("fixture".into()));
+        let _ = app.open_account_login(Provider::Codex, false, None, Err("fixture".into()));
         assert!(!app.account_ui.browser_preparing);
     }
 
@@ -10443,6 +10612,7 @@ mod app_tests {
         let _ = app.open_account_login(
             Provider::Codex,
             false,
+            None,
             Ok((key, home, "/tools/codex".into(), None)),
         );
         let card = app
@@ -10662,6 +10832,7 @@ mod app_tests {
             duplicate_of: None,
             refusal_noticed: false,
             discard_failures: 0,
+            discard_cancelled_code: false,
         });
         let phase = |app: &Cagents| app.account_ui.logins.first().map(|login| login.phase);
 
@@ -10789,6 +10960,7 @@ mod app_tests {
             duplicate_of: None,
             refusal_noticed: false,
             discard_failures: 0,
+            discard_cancelled_code: false,
         });
         drop(app.select_worktree("/elsewhere".into(), false));
         assert!(!app.workspace.order().any(|id| id == card));
@@ -11046,6 +11218,7 @@ mod app_tests {
             duplicate_of: None,
             refusal_noticed: false,
             discard_failures: 0,
+            discard_cancelled_code: false,
         });
         let _ = app.select_worktree("/elsewhere".into(), false);
         assert!(!app.workspace.order().any(|id| id == card));
@@ -15038,8 +15211,175 @@ mod app_tests {
             duplicate_of: None,
             refusal_noticed: false,
             discard_failures: 0,
+            discard_cancelled_code: false,
         });
         key
+    }
+
+    fn blocked_codex_login(app: &mut Cagents) -> uuid::Uuid {
+        let key = uuid::Uuid::from_u128(618);
+        let homes = Homes::at("/cagents-fixture/accounts");
+        let mut login = Login::new(Provider::Codex, key, homes.path(Provider::Codex, key));
+        login.phase = LoginPhase::CallbackBlocked;
+        app.account_ui.logins.push(login);
+        app.account_ui.homes = Some(homes);
+        key
+    }
+
+    fn prepare_blocked_code(app: &mut Cagents, login: uuid::Uuid) -> BlockedCodeRecovery {
+        // Keep the real asynchronous preparation unpolled.
+        let task = app.update(Message::AccountUi(Action::UseCodeForBlockedLogin(login)));
+        assert!(task.units() > 0);
+        let LoginPhase::PreparingCode(request) = app.account_ui.logins[0].phase else {
+            panic!("the blocked login did not reserve the preparation");
+        };
+        BlockedCodeRecovery { login, request }
+    }
+
+    fn code_home_ready(recovery: BlockedCodeRecovery, key: uuid::Uuid) -> Message {
+        Message::AccountUi(Action::HomeReady {
+            provider: Provider::Codex,
+            device: true,
+            recovery: Some(recovery),
+            result: Ok((
+                key,
+                PathBuf::from("/cagents-fixture/accounts/codex").join(key.to_string()),
+                "/tools/codex".into(),
+                None,
+            )),
+        })
+    }
+
+    #[test]
+    fn blocked_code_preparation_belongs_to_one_click_and_one_completion() {
+        let mut app = context_inspector_test_app(false);
+        let original = blocked_codex_login(&mut app);
+        let failure = |recovery| {
+            Message::AccountUi(Action::HomeReady {
+                provider: Provider::Codex,
+                device: true,
+                recovery: Some(recovery),
+                result: Err("fixture preparation error".into()),
+            })
+        };
+        let first = prepare_blocked_code(&mut app, original);
+        let _ = app.update(Message::AccountUi(Action::AddMenu(true)));
+        assert_eq!(
+            app.update(Message::AccountUi(Action::UseCodeForBlockedLogin(original)))
+                .units(),
+            0
+        );
+        assert!(app.account_ui.table.add_menu);
+        let _ = app.update(failure(first));
+        assert_eq!(app.account_ui.logins[0].phase, LoginPhase::CallbackBlocked);
+        assert!(notice_messages(&app)[0].contains("fixture preparation error"));
+        let second = prepare_blocked_code(&mut app, original);
+        assert_ne!(first.request, second.request);
+
+        let created = uuid::Uuid::from_u128(619);
+        assert_eq!(app.update(failure(first)).units(), 0);
+        assert_eq!(app.update(code_home_ready(first, created)).units(), 0);
+        assert_eq!(
+            app.account_ui.logins[0].phase,
+            LoginPhase::PreparingCode(second.request)
+        );
+        assert!(app.account_ui.table.add_menu);
+        assert!(app.durable.cards.is_empty());
+
+        let _ = app.update(code_home_ready(second, created));
+        assert_eq!(app.account_ui.logins[0].phase, LoginPhase::CodeStarted);
+        let code = app.account_ui.logins.last().unwrap();
+        assert_eq!((code.key, code.phase), (created, LoginPhase::Waiting));
+        let card = app.sign_in_card(code.provider, &code.home).unwrap();
+        assert!(matches!(
+            &app.card_state(card).unwrap().kind,
+            CardKind::Terminal(session) if session.launch.arguments == ["login", "--device-auth"]
+        ));
+        assert_eq!(app.update(code_home_ready(second, created)).units(), 0);
+        let _ = app.update(Message::AccountUi(Action::CancelLogin(original)));
+        assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Discarding);
+        assert_eq!(app.account_ui.logins[1].phase, LoginPhase::Waiting);
+    }
+
+    #[test]
+    fn dismissing_a_blocked_code_preparation_keeps_custody_of_its_late_home() {
+        let mut app = context_inspector_test_app(false);
+        let original = blocked_codex_login(&mut app);
+        let recovery = prepare_blocked_code(&mut app, original);
+        let _ = app.update(Message::AccountUi(Action::CancelLogin(original)));
+        assert_eq!(
+            app.update(Message::AccountUi(Action::CancelLogin(original)))
+                .units(),
+            0
+        );
+        assert_eq!(
+            app.update(Message::AccountUi(Action::UseCodeForBlockedLogin(original)))
+                .units(),
+            0
+        );
+        let _ = app.update(Message::AccountUi(Action::LoginVerified {
+            key: original,
+            outcome: Outcome::Failed("stale verification".into()),
+        }));
+        assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Discarding);
+        let _ = app.update(Message::AccountUi(Action::LoginSettled {
+            key: original,
+            result: Ok(Settled::Abandoned(None)),
+        }));
+        assert!(app.account_ui.logins.is_empty());
+
+        let created = uuid::Uuid::from_u128(620);
+        let receipt = code_home_ready(recovery, created);
+        assert!(app.update(receipt.clone()).units() > 0);
+        assert!(app.durable.cards.is_empty());
+        assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Discarding);
+        assert_eq!(app.account_ui.logins[0].key, created);
+        assert!(app.account_ui.cancelled_code_preparations.is_empty());
+        assert_eq!(app.update(receipt.clone()).units(), 0);
+
+        for expected_phase in [
+            LoginPhase::DiscardWaiting,
+            LoginPhase::DiscardWaiting,
+            LoginPhase::DiscardFailed,
+        ] {
+            let _ = app.update(Message::AccountUi(Action::LoginSettled {
+                key: created,
+                result: Err(RequestError::Failed("fixture discard error".into())),
+            }));
+            assert_eq!(app.account_ui.logins[0].phase, expected_phase);
+            if expected_phase == LoginPhase::DiscardWaiting {
+                app.account_ui.logins[0].next_check = 0;
+                let _ = app.update(Message::AccountUi(Action::LoginTick));
+                assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Discarding);
+            }
+        }
+        assert!(
+            app.update(Message::AccountUi(Action::CancelLogin(created)))
+                .units()
+                > 0
+        );
+        assert_eq!(app.account_ui.logins[0].discard_failures, 0);
+        let _ = app.update(Message::AccountUi(Action::LoginSettled {
+            key: created,
+            result: Ok(Settled::Abandoned(None)),
+        }));
+        assert!(app.account_ui.logins.is_empty());
+        assert_eq!(app.update(receipt).units(), 0);
+        assert!(app.account_ui.logins.is_empty());
+    }
+
+    #[test]
+    fn a_blocked_code_receipt_keeps_its_source_retryable_if_the_card_cannot_open() {
+        let mut app = context_inspector_test_app(false);
+        let original = blocked_codex_login(&mut app);
+        let recovery = prepare_blocked_code(&mut app, original);
+        let created = uuid::Uuid::from_u128(621);
+        app.set_workspace_reopening(Some(shared_views::WorkspaceReopening::Unverified));
+        let _ = app.update(code_home_ready(recovery, created));
+        assert_eq!(app.account_ui.logins[0].phase, LoginPhase::CallbackBlocked);
+        assert_eq!(app.account_ui.logins[1].key, created);
+        assert_eq!(app.account_ui.logins[1].phase, LoginPhase::Discarding);
+        assert!(app.durable.cards.is_empty());
     }
 
     #[test]
@@ -15857,7 +16197,9 @@ mod app_tests {
                 }));
                 assert_eq!(app.notices.len(), 1);
             }
-            app.account_ui.logins[0].attempts = LOGIN_ATTEMPTS;
+            app.account_ui.logins[0].attempts = LOGIN_ATTEMPTS - 1;
+            app.account_ui.logins[0].next_check = 0;
+            let _ = app.update(Message::AccountUi(Action::LoginTick));
             let _ = app.update(Message::AccountUi(Action::LoginVerified {
                 key,
                 outcome: Outcome::Failed("not now".into()),
@@ -17543,6 +17885,7 @@ mod app_tests {
             duplicate_of: None,
             refusal_noticed: false,
             discard_failures: 0,
+            discard_cancelled_code: false,
         });
         let requests = Arc::new(Mutex::new(Vec::new()));
         let seen = requests.clone();

@@ -43,6 +43,10 @@ use crate::{
 
 type ActionTask = iced::Task<Action>;
 
+/// The Git a review reads and fetches with: this computer's, or a device
+/// window's device's, as [`cagents_source_control::window_review`] picks.
+pub type ReviewGit = Arc<dyn crate::repository::PullRequestGit>;
+
 /// The dismissal and the committing action of a question a pane asks. One
 /// pane asks one question at a time in each place, and every pane has its
 /// own, so focusing one never reaches another pane's.
@@ -564,6 +568,10 @@ pub struct State {
     unavailable_reason: Option<String>,
     discussion: discussion_ui::DiscussionState,
     existing_checkout: checkout_ui::Confirmation,
+    /// The device a device window's review runs on. Checking a pull request
+    /// out works this computer's worktrees, so the pane says where to do it
+    /// instead of offering it.
+    checkout_device: Option<String>,
     parked_discussions: Vec<(ReviewTarget, discussion_ui::DiscussionState)>,
     api: Arc<dyn GitHubReviewApi>,
     cache: Option<Arc<dyn cache::Store>>,
@@ -574,7 +582,7 @@ pub struct State {
     cache_loading: bool,
     cached_viewer: Option<String>,
     restore_selection: Option<RepoPath>,
-    git: RepositoryService,
+    git: ReviewGit,
     /// Set by shells that list through this state rather than their own.
     source: Option<ReviewSource>,
     list: ListState,
@@ -797,11 +805,20 @@ impl State {
         )
     }
 
-    pub fn new(api: Arc<dyn GitHubReviewApi>, git: RepositoryService) -> Self {
+    pub fn new(
+        api: Arc<dyn GitHubReviewApi>,
+        git: impl crate::repository::PullRequestGit + 'static,
+    ) -> Self {
+        Self::with_git(api, Arc::new(git))
+    }
+
+    /// [`Self::new`] with Git chosen at run time, such as a device's.
+    pub fn with_git(api: Arc<dyn GitHubReviewApi>, git: ReviewGit) -> Self {
         Self {
             unavailable_reason: None,
             discussion: discussion_ui::DiscussionState::default(),
             existing_checkout: checkout_ui::Confirmation::default(),
+            checkout_device: None,
             parked_discussions: Vec::new(),
             api,
             cache: None,
@@ -904,6 +921,44 @@ impl State {
 
     pub fn report_checkout_error(&mut self, error: String) {
         self.notice = Some(format!("Could not prepare PR checkout. {error}"));
+    }
+
+    /// Reviews on `device`, which can't yet check a pull request out into a
+    /// worktree: Check out pull request is then unavailable, and says how
+    /// to check it out on the device instead.
+    pub fn set_checkout_device(&mut self, device: Option<String>) {
+        self.checkout_device = device;
+    }
+
+    /// How to check out the pull request on the review's device, when the
+    /// pane can't, as Check out pull request's tooltip says it.
+    pub fn checkout_guidance(&self) -> Option<String> {
+        self.guidance_for(self.target.as_ref()?.pull_request.number)
+    }
+
+    fn guidance_for(&self, number: u64) -> Option<String> {
+        let device = self.checkout_device.as_deref()?;
+        Some(format!(
+            "Checking out isn't available in a device window yet. \
+             Run \"gh pr checkout {number}\" in a terminal on {device}."
+        ))
+    }
+
+    /// Shows how to check out pull request `number` on the device as the
+    /// pane's notice, for a checkout asked for other than by its button.
+    /// Whether one was shown.
+    pub fn report_checkout_guidance(&mut self, number: u64) -> bool {
+        let guidance = self.guidance_for(number);
+        let shown = guidance.is_some();
+        if shown {
+            self.notice = guidance;
+        }
+        shown
+    }
+
+    /// The pane's notice, as text.
+    pub fn notice_text(&self) -> Option<&str> {
+        self.notice.as_deref()
     }
 
     pub fn target(&self) -> Option<&ReviewTarget> {
@@ -1198,6 +1253,7 @@ impl State {
                         return self.load_discussion();
                     }
                     Err(message) => {
+                        self.pages.manual_refresh = false;
                         if self.load == LoadState::Loading {
                             self.load = LoadState::Failed(message);
                         } else {
@@ -1228,8 +1284,9 @@ impl State {
                     };
                     return ActionTask::batch([open, search]);
                 }
-                if !self.refreshing
-                    && !self.discussion_is_busy()
+                let finishing_manual_refresh =
+                    self.pages.error.is_none() && self.hidden_revalidation_origin().is_some();
+                if !(self.refreshing || finishing_manual_refresh || self.discussion_is_busy())
                     && self.target.as_ref().is_some_and(|target| {
                         crate::github::polling::ready(&target.repository.authority(), false)
                     })
@@ -1391,6 +1448,11 @@ impl State {
                 ActionTask::none()
             }
             Action::Checkout => {
+                if let Some(number) = self.target.as_ref().map(|t| t.pull_request.number)
+                    && self.report_checkout_guidance(number)
+                {
+                    return ActionTask::none();
+                }
                 if !self.refreshing
                     && !self.existing_checkout.busy()
                     && let (Some(target), Some(context), Some(range)) =
@@ -1775,6 +1837,7 @@ impl State {
             LoadState::Idle => return ActionTask::none(),
         }
         self.notice = None;
+        self.pages.manual_refresh = manual;
         self.start_load()
     }
 
@@ -1797,7 +1860,7 @@ impl State {
                 let result = tokio::task::spawn_blocking(move || {
                     let result = load_review(
                         api.as_ref(),
-                        &git,
+                        git.as_ref(),
                         &target,
                         previous.as_deref(),
                         &cancellation,
@@ -2183,7 +2246,7 @@ impl State {
                         let mut refused = refused;
                         if cancellation.is_cancelled() { refused = Some("The review revision changed before this chunk was sent.".into()); }
                         if refused.is_none()
-                            && let Err(failure) = discussion::verify_authority(api.as_ref(), &git, &authority, &cancellation) {
+                            && let Err(failure) = discussion::verify_authority(api.as_ref(), git.as_ref(), &authority, &cancellation) {
                                 refused = Some(match failure {
                                     discussion::Outcome::Refused(message) | discussion::Outcome::Unknown(message) => message,
                                     discussion::Outcome::Applied => unreachable!(),
@@ -2280,19 +2343,20 @@ impl State {
         })
         .center(Length::Fixed(ROW_ICON_WIDTH))
         .into();
+        let checkout = match self.checkout_guidance() {
+            Some(guidance) => icon_button(Icon::Branch, guidance).focus_stop(),
+            None => icon_button(Icon::Branch, "Check out pull request").on_press_maybe(
+                (!modal_open
+                    && !busy
+                    && !preparing_checkout
+                    && !self.existing_checkout.busy()
+                    && self.context.is_some()
+                    && self.range.is_some())
+                .then(|| self.fenced(Action::Checkout)),
+            ),
+        };
         let mut controls: Vec<Element<'_, Action>> = vec![
-            icon_button(Icon::Branch, "Check out pull request")
-                .id(self.question_ids.checkout.clone())
-                .on_press_maybe(
-                    (!modal_open
-                        && !busy
-                        && !preparing_checkout
-                        && !self.existing_checkout.busy()
-                        && self.context.is_some()
-                        && self.range.is_some())
-                    .then(|| self.fenced(Action::Checkout)),
-                )
-                .into(),
+            checkout.id(self.question_ids.checkout.clone()).into(),
             icon_button(
                 Icon::Refresh,
                 if busy {
@@ -3521,7 +3585,7 @@ fn viewed_outcome(
 /// requests itself calls this when its listing lands; a state with a source
 /// does so on its own.
 pub fn prune_fetched_refs(
-    git: RepositoryService,
+    git: ReviewGit,
     worktree: PathBuf,
     retain: Vec<u64>,
     cancellation: CancellationToken,
@@ -3529,11 +3593,7 @@ pub fn prune_fetched_refs(
     iced::Task::future(async move {
         drop(
             tokio::task::spawn_blocking(move || {
-                git.prune_pull_request_refs(
-                    &worktree,
-                    |number| retain.contains(&number),
-                    &cancellation,
-                )
+                git.prune_pull_request_refs(&worktree, &retain, &cancellation)
             })
             .await,
         );
@@ -3562,9 +3622,9 @@ fn same_diff_authority(a: &ReviewContext, b: &ReviewContext) -> bool {
         && a.viewer == b.viewer
 }
 
-fn load_review<E: crate::repository::ProcessExecutor>(
+fn load_review(
     api: &dyn GitHubReviewApi,
-    git: &RepositoryService<E>,
+    git: &dyn crate::repository::PullRequestGit,
     target: &ReviewTarget,
     previous: Option<&Loaded>,
     cancellation: &CancellationToken,
@@ -5111,6 +5171,10 @@ pub(crate) mod tests {
 
     /// The text the pull request browser shows, as rendered.
     fn browser_texts(state: &State) -> Vec<String> {
+        element_texts(state.browser(false))
+    }
+
+    fn element_texts(mut element: Element<'_, Action>) -> Vec<String> {
         use cosmic::iced::advanced::{
             Layout, layout,
             widget::{Operation, Tree},
@@ -5126,7 +5190,6 @@ pub(crate) mod tests {
             }
         }
         let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-        let mut element = state.browser(false);
         let mut tree = Tree::new(element.as_widget());
         let node = element.as_widget_mut().layout(
             &mut tree,
@@ -5138,6 +5201,134 @@ pub(crate) mod tests {
             .as_widget_mut()
             .operate(&mut tree, Layout::new(&node), &renderer, &mut texts);
         texts.0
+    }
+
+    /// A device too old to answer a review tells the pane so, in those
+    /// words, rather than as a gh that isn't installed.
+    #[test]
+    fn an_older_device_tells_the_pane_to_update_it() {
+        use cosmic::iced::futures::StreamExt;
+
+        // How a daemon from before reviews answers one of its requests.
+        let device = Arc::new(cagents_source_control::DeviceReview::with_transport(
+            "/srv/demo".into(),
+            Some("studio".into()),
+            Arc::new(|_| {
+                Err(format!(
+                    "{}: unknown variant `Review`",
+                    cagents_source_control::UNREADABLE_REQUEST
+                ))
+            }),
+        ));
+        let host = "review-older-device-test.invalid";
+        let mut state = State::with_git(device.clone(), device);
+        let mut target = target(1);
+        target.repository = GitHubRepoKey::new(host, None, "o", "r").unwrap();
+        let mut stream = iced::runtime::task::into_stream(state.open(target)).unwrap();
+        // Read the pane only once the review has failed: its renderer
+        // starts a runtime of its own.
+        let actions = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut actions = Vec::new();
+                while let Some(action) = stream.next().await {
+                    if let iced::runtime::Action::Output(action) = action {
+                        actions.push(action);
+                    }
+                }
+                actions
+            });
+        for action in actions {
+            drop(state.update_inner(action));
+        }
+        let update = "studio has an older cagents. Update studio to review pull requests here.";
+        assert_eq!(state.load, LoadState::Failed(update.to_owned()));
+        let texts = element_texts(state.notice(false));
+        assert!(
+            texts.contains(&format!("Couldn’t load this pull request. {update}")),
+            "{texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .all(|text| !text.contains("GitHub CLI") && !text.contains("gh:")),
+            "{texts:?}"
+        );
+    }
+
+    /// Pull requests in project, on a device too old to list them, says to
+    /// update the device rather than that gh failed.
+    #[test]
+    fn an_older_device_tells_the_list_to_update_it() {
+        use cosmic::iced::futures::StreamExt;
+
+        let device = Arc::new(cagents_source_control::DeviceReview::with_transport(
+            "/srv/demo".into(),
+            Some("studio".into()),
+            Arc::new(|_| {
+                Err(format!(
+                    "{}: unknown variant `Review`",
+                    cagents_source_control::UNREADABLE_REQUEST
+                ))
+            }),
+        ));
+        let mut state = State::with_git(device.clone(), device);
+        let task = state.set_source(Some(ReviewSource {
+            repository: GitHubRepoKey::new("review-older-list-test.invalid", None, "o", "r")
+                .unwrap(),
+            worktree: "/srv/demo".into(),
+        }));
+        let mut stream = iced::runtime::task::into_stream(task).unwrap();
+        let actions = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut actions = Vec::new();
+                while let Some(action) = stream.next().await {
+                    if let iced::runtime::Action::Output(action) = action {
+                        actions.push(action);
+                    }
+                }
+                actions
+            });
+        for action in actions {
+            drop(state.update_inner(action));
+        }
+        let update = "studio has an older cagents. Update studio to review pull requests here.";
+        let texts = browser_texts(&state);
+        assert!(
+            texts.contains(&format!("Couldn’t list pull requests. {update}")),
+            "{texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .all(|text| !text.contains("GitHub CLI") && !text.contains("gh:")),
+            "{texts:?}"
+        );
+    }
+
+    /// A pane whose repository nothing watches for review requests, as in a
+    /// device window, doesn't say it is checking for them.
+    #[test]
+    fn an_untracked_pane_does_not_wait_for_review_requests() {
+        let (mut state, _) = state();
+        state.source = Some(ReviewSource {
+            repository: target(1).repository,
+            worktree: "/repo".into(),
+        });
+        let checking = "Checking review requests…".to_owned();
+        let texts = browser_texts(&state);
+        assert!(texts.contains(&checking), "{texts:?}");
+        state.set_review_requests_tracked(false);
+        let texts = browser_texts(&state);
+        assert!(!texts.contains(&checking), "{texts:?}");
+        state.set_review_requests_tracked(true);
+        let texts = browser_texts(&state);
+        assert!(texts.contains(&checking), "{texts:?}");
     }
 
     #[test]
@@ -5910,6 +6101,31 @@ pub(crate) mod tests {
         state.authority_revision += 1;
         drop(state.update(action));
         assert!(state.take_effects().is_empty());
+    }
+
+    /// A device window's review can't check its pull request out: the
+    /// button says how to on the device, and asking anyway says so too,
+    /// as information rather than a failure, with nothing prepared here.
+    #[test]
+    fn a_device_review_says_where_to_check_out_instead() {
+        let (mut state, _) = state();
+        open_with(
+            &mut state,
+            loaded(vec![entry("a.rs", ChangeKind::Modified)], vec![]),
+        );
+        state.take_effects();
+        assert_eq!(state.checkout_guidance(), None);
+        state.set_checkout_device(Some("studio".into()));
+        let guidance = state.checkout_guidance().unwrap();
+        assert!(
+            guidance.contains("\"gh pr checkout 1\"") && guidance.contains("on studio"),
+            "{guidance}"
+        );
+        let action = state.fenced(Action::Checkout);
+        drop(state.update(action));
+        assert!(state.take_effects().is_empty());
+        assert_eq!(state.notice.as_deref(), Some(guidance.as_str()));
+        assert!(!guidance.contains("Could not"));
     }
 
     /// A refresh after the head moved re-fetches the range; a file still in

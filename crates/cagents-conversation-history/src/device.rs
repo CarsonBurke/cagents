@@ -114,9 +114,26 @@ pub fn execute<Admitted>(
                     .collect(),
             )
         }
-        Request::DraftPermission { launch } => Reply::DraftPermission(
-            crate::chat::draft_permission::draft(&launch.recipe, launch.provider),
-        ),
+        Request::DraftPermission { launch, remembered } => {
+            use crate::chat::draft_permission::{draft, forbids_mode, verified_draft_mode};
+            match remembered {
+                Some(mode) => {
+                    let apply_remembered = !forbids_mode(&launch.recipe, launch.provider, &mode);
+                    let mode = if apply_remembered {
+                        Some(mode)
+                    } else {
+                        verified_draft_mode(&launch.recipe, launch.provider).filter(|fallback| {
+                            !forbids_mode(&launch.recipe, launch.provider, fallback)
+                        })
+                    };
+                    Reply::DraftPermissionResolved(wire::DraftPermissionResolution {
+                        mode,
+                        apply_remembered,
+                    })
+                }
+                None => Reply::DraftPermission(draft(&launch.recipe, launch.provider)),
+            }
+        }
         Request::TranscriptMissing { path } => {
             Reply::TranscriptMissing(crate::transcript_missing(&path))
         }

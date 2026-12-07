@@ -66,5 +66,9 @@ pub(crate) fn from_result_with_len(code: ffi::Result::Type, len: usize) -> Resul
 /// Checks a setter that only fails for arguments this crate's types rule out,
 /// such as a null handle or an enumeration value the library does not know.
 pub(crate) fn infallible(code: ffi::Result::Type) {
-    debug_assert_eq!(code, ffi::Result::SUCCESS, "libghostty-vt rejected a typed argument");
+    debug_assert_eq!(
+        code,
+        ffi::Result::SUCCESS,
+        "libghostty-vt rejected a typed argument"
+    );
 }

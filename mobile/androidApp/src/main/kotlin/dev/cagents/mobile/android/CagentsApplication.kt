@@ -17,6 +17,9 @@ import dev.cagents.mobile.android.data.SettingsStore
 import dev.cagents.mobile.android.lock.AppLock
 import dev.cagents.mobile.android.lock.StoredLockPreferences
 import dev.cagents.mobile.android.lock.hasScreenLock
+import dev.cagents.mobile.android.push.AgentNotifications
+import dev.cagents.mobile.android.push.PushRegistrar
+import dev.cagents.mobile.android.push.PushStore
 import dev.cagents.mobile.android.ssh.HostKeyStore
 import dev.cagents.mobile.android.ssh.Pairing
 import dev.cagents.mobile.android.ssh.PhoneKey
@@ -26,6 +29,8 @@ import dev.cagents.mobile.client.RemoteController
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import org.bouncycastle.jce.provider.BouncyCastleProvider
 import java.io.File
@@ -72,8 +77,17 @@ class AppGraph(private val app: Application) {
         ),
         config = ControllerConfig(clientVersion = BuildConfig.VERSION_NAME),
     )
-    /** Conversations the app's own notifications ask to open. */
-    val conversationLinks = ConversationLinks()
+    /** Conversations the app's own notifications ask to open, on the paired computer. */
+    val conversationLinks = ConversationLinks { settings.settings.value.computerId }
+    val pushStore = PushStore(app)
+    val agentNotifications = AgentNotifications(app, pushStore)
+    /** Notifications' registration with the push distributor and the computer. */
+    val push = PushRegistrar(app, scope, pushStore, agentNotifications, settings.settings, controller)
+
+    /** Whether the person may be looking at the app: then it shows the computer live, and a wake needs no check. */
+    @Volatile
+    var inForeground = false
+        private set
     /** Asks for the person before the app shows anything; see [AppLock]. */
     val lock = AppLock(
         preferences = StoredLockPreferences(app),
@@ -99,11 +113,15 @@ class AppGraph(private val app: Application) {
     init {
         ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onStart(owner: LifecycleOwner) {
+                inForeground = true
+                // Notifications may have been blocked or allowed meanwhile.
+                push.recheck()
                 lock.onForeground()
                 controller.setForeground(true, connect = settings.settings.value.isComplete)
             }
 
             override fun onStop(owner: LifecycleOwner) {
+                inForeground = false
                 lock.onBackground()
                 controller.setForeground(false)
             }
@@ -130,6 +148,24 @@ class AppGraph(private val app: Application) {
                 )
             },
         )
+
+        agentNotifications.createChannels()
+        push.start()
+        // While the app shows the computer live, what no longer needs the person comes down.
+        scope.launch {
+            controller.state
+                .map { state -> state.sessions?.takeIf { state.live }?.let { it to state.notices } }
+                .distinctUntilChanged()
+                .collect { seen ->
+                    val (sessions, notices) = seen ?: return@collect
+                    // A failure here must not end the watch, or crash the app.
+                    try {
+                        agentNotifications.withdraw(settings.settings.value.computerId, sessions, notices)
+                    } catch (e: RuntimeException) {
+                        Log.w("cagents-push", "Couldn't take down notifications", e)
+                    }
+                }
+        }
 
         exportPublicKeyForDevelopment()
     }

@@ -38,11 +38,24 @@ fn file_in_home(relative: &str, home: Option<&Path>, remote: bool) -> Result<Doc
 
 /// A device file being copied here to open in this computer's app.
 pub(super) struct DeviceFileOpen {
-    path: PathBuf,
+    pub(super) path: PathBuf,
     name: String,
     device: String,
     /// How far its notice last said the copy had come, in tenths.
     tenths: u64,
+    /// Set when the device dialog's Files started the copy.
+    pub(super) dialog: Option<DialogOpen>,
+}
+
+/// A copy the device dialog's Files started: its notices go to the dialog
+/// while the dialog is open, since the window's notices can't be opened
+/// over it.
+pub(super) struct DialogOpen {
+    /// The digest of the text the dialog last read or saved, so a press after
+    /// a save copies the saved file again rather than joining an older copy.
+    pub(super) saved: blake3::Hash,
+    /// What the dialog says once the copy has opened.
+    pub(super) opened: String,
 }
 
 impl DeviceFileOpen {
@@ -189,10 +202,10 @@ impl Cagents {
         if self.workspace_inputs_blocked() {
             return Task::none();
         }
-        self.hand_to_system(&path)
+        self.hand_to_system(&path, false)
     }
 
-    fn hand_to_system(&mut self, path: &Path) -> Task<Message> {
+    fn hand_to_system(&mut self, path: &Path, in_dialog: bool) -> Task<Message> {
         let Ok(url) = Url::from_file_path(path) else {
             self.status = Some(TransientNotice::error(
                 "The link does not name a local file",
@@ -201,7 +214,23 @@ impl Cagents {
         };
         let name = file_name(path);
         let opened = self.system_url_opener.open(url);
-        cosmic::task::future(async move { Message::SystemFileOpened(name, opened.await) })
+        cosmic::task::future(async move {
+            Message::SystemFileOpened {
+                name,
+                in_dialog,
+                result: opened.await,
+            }
+        })
+    }
+
+    /// Reports a device file open in the device dialog when the dialog
+    /// started it and is still open, and in the window's notices otherwise.
+    pub(super) fn report_file_open(&mut self, in_dialog: bool, notice: TransientNotice) {
+        if in_dialog && self.device_ui.open {
+            self.device_ui.notice = Some(notice.message);
+        } else {
+            self.status = Some(notice);
+        }
     }
 
     /// Opens a file on the device this window works on with the application
@@ -212,14 +241,25 @@ impl Cagents {
         if self.workspace_inputs_blocked() {
             return Task::none();
         }
-        if let Some((id, open)) = self
-            .device_file_opens
-            .iter()
-            .find(|(_, open)| open.path == path)
-        {
+        self.copy_device_file_to_system(path, None)
+    }
+
+    /// [`Self::open_device_file_in_system`] for a control in the dialog that
+    /// covers the workspace, such as the device dialog's Files, which the
+    /// workspace's input guard would refuse.
+    pub(super) fn copy_device_file_to_system(
+        &mut self,
+        path: PathBuf,
+        dialog: Option<DialogOpen>,
+    ) -> Task<Message> {
+        let saved = dialog.as_ref().map(|dialog| dialog.saved);
+        if let Some((id, open)) = self.device_file_opens.iter().find(|(_, open)| {
+            open.path == path && open.dialog.as_ref().map(|dialog| dialog.saved) == saved
+        }) {
             // Already on its way: say again how far it has come, in case
             // its notice was dismissed.
-            self.status = Some(open.notice(*id, (open.tenths > 0).then_some(open.tenths * 10)));
+            let notice = open.notice(*id, (open.tenths > 0).then_some(open.tenths * 10));
+            self.report_file_open(dialog.is_some(), notice);
             return Task::none();
         }
         let id = uuid::Uuid::new_v4();
@@ -229,8 +269,9 @@ impl Cagents {
                 .map_or_else(|| "the device".to_owned(), |device| device.name.clone()),
             path: path.clone(),
             tenths: 0,
+            dialog,
         };
-        self.status = Some(open.notice(id, None));
+        self.report_file_open(open.dialog.is_some(), open.notice(id, None));
         self.device_file_opens.insert(id, open);
         use cosmic::iced::futures::SinkExt;
         cosmic::task::stream(cosmic::iced::stream::channel(
@@ -278,7 +319,9 @@ impl Cagents {
             && tenths > open.tenths
         {
             open.tenths = tenths;
-            self.status = Some(open.notice(id, Some(tenths * 10)));
+            let notice = open.notice(id, Some(tenths * 10));
+            let in_dialog = open.dialog.is_some();
+            self.report_file_open(in_dialog, notice);
         }
     }
 
@@ -287,18 +330,26 @@ impl Cagents {
         id: uuid::Uuid,
         fetched: Result<PathBuf, String>,
     ) -> Task<Message> {
-        if self.device_file_opens.remove(&id).is_none() {
+        let Some(open) = self.device_file_opens.remove(&id) else {
             return Task::none();
-        }
+        };
+        let in_dialog = open.dialog.is_some();
         match fetched {
             Ok(copy) => {
                 // The app opening is the answer; a failure to open says so.
                 self.resolve_notice(NoticeKey::DeviceFileOpen(id));
-                self.hand_to_system(&copy)
+                if let Some(dialog) = open.dialog
+                    && self.device_ui.open
+                {
+                    self.device_ui.notice = Some(dialog.opened);
+                }
+                self.hand_to_system(&copy, in_dialog)
             }
             Err(error) => {
-                self.status =
-                    Some(TransientNotice::error(error).with_key(NoticeKey::DeviceFileOpen(id)));
+                self.report_file_open(
+                    in_dialog,
+                    TransientNotice::error(error).with_key(NoticeKey::DeviceFileOpen(id)),
+                );
                 Task::none()
             }
         }

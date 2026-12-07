@@ -2000,13 +2000,19 @@ fn login_caption(login: &Login) -> &'static str {
         LoginPhase::Settling | LoginPhase::SaveWaiting => "Saving…",
         LoginPhase::Discarding | LoginPhase::DiscardWaiting => "Discarding…",
         LoginPhase::CallbackBlocked => account::login::PORT_BUSY,
+        LoginPhase::PreparingCode(_) => "Preparing a code sign-in…",
+        LoginPhase::CodeStarted => "Code sign-in started.",
+        LoginPhase::DiscardFailed => "The unfinished sign-in could not be discarded.",
     }
 }
 
 fn login_row<'a>(login: &'a Login) -> Element<'a, Message> {
     let phase = login_caption(login);
     let account = widget::row::with_children(vec![
-        if login.phase == LoginPhase::CallbackBlocked {
+        if matches!(
+            login.phase,
+            LoginPhase::CallbackBlocked | LoginPhase::CodeStarted | LoginPhase::DiscardFailed
+        ) {
             widget::icon(Icon::Warning.handle())
                 .size(design::ROW_ICON_SIZE)
                 .into()
@@ -2027,34 +2033,105 @@ fn login_row<'a>(login: &'a Login) -> Element<'a, Message> {
     .spacing(design::GRID_UNIT * 2.5)
     .align_y(Alignment::Center)
     .into();
-    let cancel: Element<'a, Message> = if login.phase == LoginPhase::CallbackBlocked {
-        widget::row::with_children(vec![
-            crate::ui_controls::button::quiet("Use code")
-                .on_press(Message::AccountUi(Action::Add {
+    let cancel = || Message::AccountUi(Action::CancelLogin(login.key));
+    let action: Element<'a, Message> = if login.phase.can_dismiss_blocked() {
+        let use_code = (login.phase == LoginPhase::CallbackBlocked).then(|| {
+            Message::AccountUi(if crate::device::is_remote() {
+                Action::Add {
                     provider: Provider::Codex,
                     device: true,
-                }))
+                }
+            } else {
+                Action::UseCodeForBlockedLogin(login.key)
+            })
+        });
+        // Keep Dismiss in place when Use code is disabled under the pointer.
+        widget::row::with_children(vec![
+            crate::ui_controls::button::quiet("Use code")
+                .on_press_maybe(use_code)
                 .into(),
             crate::ui_controls::icon_button(Icon::Close, "Dismiss failed sign-in")
                 .compact()
-                .on_press(Message::AccountUi(Action::CancelLogin(login.key)))
+                .on_press(cancel())
                 .into(),
         ])
         .into()
+    } else if login.phase == LoginPhase::DiscardFailed {
+        crate::ui_controls::icon_button(Icon::Refresh, "Retry discard")
+            .compact()
+            .on_press(cancel())
+            .into()
     } else if login.phase == LoginPhase::Waiting {
         crate::ui_controls::icon_button(Icon::Close, "Cancel sign-in")
             .compact()
-            .on_press(Message::AccountUi(Action::CancelLogin(login.key)))
+            .on_press(cancel())
             .into()
     } else {
         iced::widget::Space::new().into()
     };
-    line(account, Vec::new(), cancel, ROW_HEIGHT)
+    line(account, Vec::new(), action, ROW_HEIGHT)
 }
 
 #[cfg(test)]
 pub(in crate::app) mod tests {
     use super::*;
+
+    #[test]
+    fn a_blocked_login_row_sends_use_code_for_its_own_login() {
+        use iced::advanced::{clipboard, mouse};
+        use iced::runtime::{UserInterface, user_interface::Cache};
+
+        let key = uuid::Uuid::from_u128(622);
+        let login = Login {
+            phase: LoginPhase::CallbackBlocked,
+            ..Login::new(
+                Provider::Codex,
+                key,
+                "/cagents-fixture/accounts/codex".into(),
+            )
+        };
+        let mut renderer = crate::app::tests::headless_renderer();
+        let mut ui = UserInterface::build(
+            login_row(&login),
+            iced::Size::new(1_100.0, 100.0),
+            Cache::new(),
+            &mut renderer,
+        );
+        ui.draw(
+            &mut renderer,
+            &cosmic::theme::active(),
+            &iced::advanced::renderer::Style::default(),
+            mouse::Cursor::Unavailable,
+        );
+        let tree = ui.a11y_nodes(mouse::Cursor::Unavailable);
+        let bounds = tree
+            .root()
+            .iter()
+            .chain(tree.children())
+            .find(|node| node.node().label() == Some("Use code"))
+            .and_then(|node| node.node().bounds())
+            .expect("the blocked row offers Use code");
+        let point = iced::Point::new(
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        );
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            &[
+                iced::Event::Mouse(mouse::Event::CursorMoved { position: point }),
+                iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            ],
+            mouse::Cursor::Available(point),
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        assert!(matches!(
+            messages.as_slice(),
+            [Message::AccountUi(Action::UseCodeForBlockedLogin(login))] if *login == key
+        ));
+    }
 
     #[test]
     fn a_sign_in_waiting_to_be_asked_again_no_longer_points_at_its_terminal() {
@@ -2071,6 +2148,7 @@ pub(in crate::app) mod tests {
             duplicate_of: None,
             refusal_noticed: false,
             discard_failures: 0,
+            discard_cancelled_code: false,
         };
         assert!(login_caption(&login).starts_with("Finish signing in in the terminal"));
         // Between asks the phase is `Waiting` again, with the terminal ended.

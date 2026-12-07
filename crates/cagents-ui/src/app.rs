@@ -426,6 +426,8 @@ enum NoticeKey {
     CardRestore(CardId),
     /// An incoming shared change held behind this editor's unsaved work.
     SharedEditorChange(CardId),
+    /// A locally closed worktree pane whose shared close can be retried.
+    SharedWorktreeClose(CardId),
     /// Closing this pane, which waits for another pane's close to finish.
     CloseWaiting(CardId),
     /// Putting the conversations that lost their connection back on it.
@@ -483,6 +485,19 @@ struct LoggedNotice {
     /// When a short-lived notice retires. Other notices stay until they
     /// resolve or the reader dismisses them.
     expires_at: Option<Instant>,
+}
+
+impl LoggedNotice {
+    fn worktree_close_retry(&self) -> Option<CardId> {
+        match self.notice.key {
+            Some(NoticeKey::SharedWorktreeClose(card))
+                if self.notice.severity == NoticeSeverity::Warning =>
+            {
+                Some(card)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// The shell's notice history: a bounded ring plus the identity counter that
@@ -4306,9 +4321,13 @@ pub enum Message {
     PreviewLocalFile(CardId),
     OpenTerminalOutput(Box<terminal_end_ui::OutputIntent>),
     ExternalLinkOpened(Result<(), String>),
-    /// A file link opened in its system application: the file's name, and
-    /// what the opener reported.
-    SystemFileOpened(String, Result<(), String>),
+    /// A file link opened in its system application: the file's name,
+    /// whether the device dialog asked for it, and what the opener reported.
+    SystemFileOpened {
+        name: String,
+        in_dialog: bool,
+        result: Result<(), String>,
+    },
     /// Bytes of a device file being opened here that have arrived, of how
     /// many.
     DeviceFileProgress(uuid::Uuid, u64, u64),
@@ -4553,6 +4572,7 @@ pub enum Message {
     DismissStatus,
     /// Dismisses exactly one logged notice; a stale id is a no-op.
     DismissNotice(u64),
+    RetrySharedWorktreeClose(u64),
     DismissAllNotices,
     /// The earliest confirmation in the notice log is due to retire.
     ExpireNotices,
@@ -7033,6 +7053,10 @@ impl Cagents {
             worktree: view.repository.clone(),
         });
         runtime.set_standalone(true);
+        // A device window reviews with the device's gh and Git, in the
+        // device's checkout; this computer's would see neither.
+        let (api, git) = cagents_source_control::window_review(&view.repository);
+        runtime.set_git(git.clone());
         runtime.set_editor_font(
             cagents_ui_terminal::monospace_font(self.settings.editor_font_family()),
             self.settings.editor_font_size(),
@@ -7045,14 +7069,12 @@ impl Cagents {
         runtime.set_syntax_theme(self.settings.editor_syntax_theme);
         drop(runtime.set_diff_hide_unchanged(self.settings.diff_hide_unchanged));
         let mut review =
-            pull_request_review::State::new(
-                Arc::new(GitHubService::system("gh")),
-                RepositoryService::system("git"),
-            )
-            .with_cache(self.session.as_ref().map(|session| {
-                session.operation_store() as Arc<dyn pull_request_review::cache::Store>
-            }));
+            pull_request_review::State::with_git(api, git).with_cache(self.session.as_ref().map(
+                |session| session.operation_store() as Arc<dyn pull_request_review::cache::Store>,
+            ));
         review.set_syntax_theme(self.settings.editor_syntax_theme);
+        review.set_review_requests_tracked(self.tracks_review_requests(&view.repository));
+        review.set_checkout_device(crate::device::selected().map(|device| device.name.clone()));
         PullRequestPane {
             repository: view.repository.clone(),
             review,
@@ -7336,7 +7358,7 @@ impl Cagents {
             }
         }));
         pull_request_review::prune_fetched_refs(
-            RepositoryService::system("git"),
+            cagents_source_control::window_review(&project.repository).1,
             project.repository.clone(),
             retain,
             CancellationToken::new(),
@@ -7822,15 +7844,6 @@ impl Cagents {
         card: CardId,
         view: crate::model::PullRequestView,
     ) -> Task<Message> {
-        if crate::device::is_remote() {
-            self.cards.insert(
-                card,
-                CardRuntime::Failed(
-                    "Pull request viewing is unavailable on remote devices.".into(),
-                ),
-            );
-            return Task::none();
-        }
         let pane = self.pull_request_pane(&view);
         self.cards
             .insert(card, CardRuntime::PullRequests(Box::new(pane)));
@@ -13631,9 +13644,19 @@ impl Cagents {
                 working_directory: session.launch.recipe.working_directory.clone(),
             },
             // The repository whose pull requests it lists, so its inspector
-            // shows that repository's work rather than another's.
+            // shows that repository's work rather than another's. A project
+            // is keyed by its Git directory, which on a device is no
+            // checkout, so the pane shows the project's main checkout.
             CardKind::PullRequests(view) => SidebarFocus::Repository {
-                worktree: view.repository.clone(),
+                worktree: self
+                    .sidebar_model
+                    .projects
+                    .iter()
+                    .find(|project| project.repository == view.repository)
+                    .map_or_else(
+                        || view.repository.clone(),
+                        |project| project.primary_worktree().to_path_buf(),
+                    ),
             },
             CardKind::Browser(_)
             | CardKind::Settings
@@ -15071,6 +15094,7 @@ impl Cagents {
     /// here, from a shared view that holds it, and its report goes then.
     fn resolve_card_notices(&mut self) {
         self.prune_terminal_save_notices();
+        self.resolve_worktree_close_notices();
         let closed = self
             .notices
             .entries
@@ -16809,6 +16833,7 @@ impl Cagents {
                 tasks.push(repository_task(runtime.refresh_diff_presentation(card)));
             }
             tasks.push(self.chat_ui.set_parked_syntax_theme(syntax_theme));
+            self.device_ui.set_syntax_theme(syntax_theme);
         }
         if previous.diff_hide_unchanged != self.settings.diff_hide_unchanged {
             for runtime in self.cards.values_mut() {
@@ -19396,6 +19421,7 @@ impl Cagents {
                         tasks.push(repository_task(runtime.reconcile_operation_recovery(*card)));
                     }
                 }
+                self.refresh_retained_editor_changes();
                 // Recovery can release a clean editor's last close barrier
                 // without producing another repository event.
                 if !self.project_ui.closing.is_empty() {
@@ -20460,11 +20486,18 @@ impl Cagents {
                 }
                 Task::none()
             }
-            Message::SystemFileOpened(name, result) => {
+            Message::SystemFileOpened {
+                name,
+                in_dialog,
+                result,
+            } => {
                 if let Err(error) = result {
-                    self.status = Some(TransientNotice::error(format!(
-                        "Couldn't open {name} in its default app: {error}"
-                    )));
+                    self.report_file_open(
+                        in_dialog,
+                        TransientNotice::error(format!(
+                            "Couldn't open {name} in its default app: {error}"
+                        )),
+                    );
                 }
                 Task::none()
             }
@@ -21319,6 +21352,7 @@ impl Cagents {
                 let reconciled = self.reconcile_notice_popup();
                 Task::batch([saved, reconciled, self.refocus_notices()])
             }
+            Message::RetrySharedWorktreeClose(id) => self.retry_worktree_close(id),
             Message::DismissNotice(id) => {
                 let saved = self.acknowledge_merged_worktree_notices(Some(id));
                 self.notices.dismiss(id);

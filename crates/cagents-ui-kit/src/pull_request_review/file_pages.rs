@@ -33,6 +33,8 @@ pub(super) struct Pages {
     /// of the page that last delivered each. They stay visible until demanded,
     /// then only their own page is reread.
     pub(super) revalidate: BTreeMap<RepoPath, String>,
+    /// An explicit refresh also checks marks hidden by the current filter.
+    pub(super) manual_refresh: bool,
     /// The request cursor of the page that last delivered each later mark.
     /// Cursors stay valid while the head, base and viewer do.
     pub(super) origin: HashMap<RepoPath, String>,
@@ -54,6 +56,7 @@ impl Default for Pages {
             hydrate_all: false,
             seen: BTreeSet::new(),
             revalidate: BTreeMap::new(),
+            manual_refresh: false,
             origin: HashMap::new(),
             revalidating: None,
         }
@@ -174,11 +177,9 @@ impl State {
                         file.sync = ViewedSync::Settled;
                     }
                 }
-                if revalidation {
-                    // Settle the page's stale marks even if GitHub no longer
-                    // lists them there, so they cannot demand it again.
-                    self.pages.revalidate.retain(|_, origin| *origin != cursor);
-                }
+                // A successful page read settles the stale marks for its
+                // cursor even if GitHub no longer lists some of their paths.
+                self.pages.revalidate.retain(|_, origin| *origin != cursor);
                 self.cache_dirty = true;
                 if self.pages.seek_unviewed {
                     self.next_unviewed();
@@ -209,17 +210,33 @@ impl State {
                     .filter_map(|position| self.rows[displayed[position]].file),
             );
         }
+        let next = self.pages.cursor.as_ref().filter(|_| {
+            next_forced
+                || demanded
+                    .iter()
+                    .any(|&index| self.files[index].sync == ViewedSync::Unknown)
+        });
         if let Some(origin) = demanded
             .iter()
             .find_map(|&index| self.pages.revalidate.get(&self.files[index].entry.path))
         {
-            return Some((origin.clone(), true));
+            return Some((origin.clone(), next != Some(origin)));
         }
-        let next = next_forced
-            || demanded
-                .iter()
-                .any(|&index| self.files[index].sync == ViewedSync::Unknown);
-        Some((self.pages.cursor.clone().filter(|_| next)?, false))
+        if let Some(next) = next {
+            return Some((next.clone(), false));
+        }
+        self.hidden_revalidation_origin()
+            .map(|origin| (origin.clone(), true))
+    }
+
+    pub(super) fn hidden_revalidation_origin(&self) -> Option<&String> {
+        if !self.hide_viewed || !self.pages.manual_refresh || self.pages.revalidate.is_empty() {
+            return None;
+        }
+        self.files
+            .iter()
+            .filter(|file| file.viewed)
+            .find_map(|file| self.pages.revalidate.get(&file.entry.path))
     }
 
     pub(super) fn load_file_page(&mut self, force: bool) -> ActionTask {
@@ -641,6 +658,140 @@ mod tests {
         snapshot.next_file_cursor = Some("page-2".into());
         drop(state.update(Action::Refresh));
         finish_load(state, snapshot);
+    }
+
+    #[test]
+    fn manual_refresh_revalidates_the_later_marks_that_hide_their_own_rows() {
+        let mut state = thousand_files();
+        let marks = |start: usize, unviewed: Option<usize>| {
+            (start..start + 100)
+                .map(|index| remote_file(&format!("file-{index:04}.rs"), Some(index) != unviewed))
+                .collect()
+        };
+        drop(state.update(Action::FilePage(PageAction::More)));
+        answer_at(
+            &mut state,
+            "page-2",
+            marks(100, None),
+            "me",
+            Some("page-3".into()),
+        );
+        drop(state.update(Action::FilePage(PageAction::More)));
+        answer_at(&mut state, "page-3", marks(200, None), "me", None);
+        drop(state.update(Action::ToggleHideViewed));
+        state.pages.offset = 0.0;
+        state.pages.height = 2.0 * design::DENSE_ROW_HEIGHT;
+        let visible = |state: &State, index| {
+            state
+                .displayed_file_rows(&directory_tallies(&state.rows, &state.files))
+                .iter()
+                .any(|&row| state.rows[row].file == Some(index))
+        };
+        assert!(!visible(&state, 105));
+        assert!(!visible(&state, 205));
+
+        let snapshot = loaded(
+            state.files.iter().map(|file| file.entry.clone()).collect(),
+            (0..100)
+                .map(|i| remote_file(&format!("file-{i:04}.rs"), true))
+                .collect(),
+        );
+        let snapshot = Loaded {
+            next_file_cursor: Some("page-2".into()),
+            ..snapshot
+        };
+        let next_poll = state.last_refresh.unwrap() + Duration::from_secs(30);
+        drop(state.update(Action::RefreshIfDue(next_poll)));
+        finish_load(&mut state, snapshot.clone());
+        assert!(!state.pages.loading);
+        assert!(!visible(&state, 105));
+        assert!(!visible(&state, 205));
+
+        drop(state.update(Action::ToggleHideViewed));
+        drop(state.update(Action::Refresh));
+        drop(state.update(Action::ToggleHideViewed));
+        finish_load(&mut state, snapshot);
+        assert_eq!(state.pages.revalidating.as_deref(), Some("page-2"));
+        assert!(
+            !visible(&state, 105),
+            "the row waits for the confirmed mark"
+        );
+        assert!(state.pages.cursor.is_none());
+        let host = state.target.as_ref().unwrap().repository.authority();
+        let load = state.load_generation;
+        crate::github::polling::with_scope("hidden-review-mark-refresh-test", || {
+            crate::github::polling::failed(
+                &host,
+                &crate::github::GitHubError::InvalidJson {
+                    message: "temporary fixture failure".into(),
+                    excerpt: Vec::new(),
+                },
+            );
+            answer_at(
+                &mut state,
+                "page-2",
+                marks(100, Some(105)),
+                "me",
+                Some("page-3".into()),
+            );
+            assert!(
+                !state.pages.loading,
+                "the remaining reread waits for shared admission"
+            );
+            crate::github::polling::succeeded(&host);
+            let next_poll = state.last_refresh.unwrap() + Duration::from_secs(30);
+            drop(state.update(Action::RefreshIfDue(next_poll)));
+            assert_eq!(
+                state.load_generation, load,
+                "polling keeps the current refresh active"
+            );
+            assert_eq!(state.pages.revalidating.as_deref(), Some("page-3"));
+        });
+        assert!(visible(&state, 105));
+        assert!(!visible(&state, 106));
+        answer_at(&mut state, "page-3", marks(200, Some(205)), "me", None);
+        assert!(visible(&state, 205));
+        assert!(!state.pages.loading);
+        assert!(state.pages.cursor.is_none());
+        state.selected = None;
+        drop(state.update(Action::NextUnviewed));
+        assert_eq!(
+            state.selected,
+            Some(RepoPath::parse("file-0105.rs").unwrap())
+        );
+    }
+
+    #[test]
+    fn forward_verification_reuses_the_page_for_other_hidden_marks() {
+        let mut state = thousand_files();
+        drop(state.update(Action::FilePage(PageAction::More)));
+        answer(
+            &mut state,
+            vec![
+                remote_file("file-0105.rs", false),
+                remote_file("file-0106.rs", true),
+            ],
+            "me",
+        );
+        state.files[105].viewed = true;
+        state.files[105].sync = ViewedSync::Unverified;
+        state.pages.height = 0.0;
+        drop(state.update(Action::ToggleHideViewed));
+        refresh_later_pages(&mut state);
+        assert!(state.pages.loading);
+        assert_eq!(state.pages.cursor.as_deref(), Some("page-2"));
+        assert!(
+            state.pages.revalidating.is_none(),
+            "forward demand owns the matching cursor"
+        );
+        answer(&mut state, vec![remote_file("file-0105.rs", false)], "me");
+        assert_eq!(state.files[105].sync, ViewedSync::Settled);
+        assert!(!state.files[105].viewed);
+        assert!(
+            state.pages.revalidate.is_empty(),
+            "an omitted mark cannot demand a second read of the cursor"
+        );
+        assert!(!state.pages.loading);
     }
 
     #[test]
