@@ -2524,10 +2524,9 @@ impl Cagents {
             draft.native_continuity = chat::NativeContinuity::ReconnectOnly;
             return self.place_resumed_conversation(entry, draft, None, false).1;
         }
-        // A conversation whose stop was refused is still running: it comes
-        // back attached to that provider, never as a second one beside it,
-        // and its notice goes, however it was reopened.
-        if let Some(refused) = self.refused_close_of(&entry.session) {
+        // A normal resume returns to the provider that refused to stop.
+        // History reads the selected account independently of that actor.
+        if !read_history && let Some(refused) = self.refused_close_of(&entry.session) {
             return self.reopen_refused_close(refused);
         }
         // Includes a pane still being reopened for this conversation.
@@ -4685,6 +4684,79 @@ mod tests {
             app.chat_retry_intent(card, &reader),
             chat::Intent::OpenHistory
         );
+    }
+
+    #[test]
+    fn reselecting_history_after_stop_refusal_preserves_the_actor_and_exact_account() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let checkout = root.join("returned-checkout");
+        let runtime = root.join("runtime");
+        std::fs::create_dir(&checkout).unwrap();
+        std::fs::create_dir(&runtime).unwrap();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.worktree_protections.use_fixture_runtime(runtime);
+        let original = super::super::chat_ui::tests::live_chat_in(
+            &mut app,
+            Provider::Claude,
+            &checkout,
+            Some("7c50b3a3-6f7c-4a41-b4f9-cab5307e692a"),
+        );
+        let source = app.chat_return_session(original).unwrap();
+        drop(app.update(Message::CloseCard(original)));
+        let stop = app.background_close_for_test(original).unwrap();
+
+        let entry = SavedConversation {
+            card: original,
+            title: "First account's conversation".into(),
+            session: source.clone(),
+            open: false,
+            updated_at_unix_ms: 1,
+        };
+        let mut other = entry.clone();
+        other.card = CardId::new();
+        other.session.id = TerminalId::new();
+        other.session.launch.recipe.environment.insert(
+            "CLAUDE_CONFIG_DIR".into(),
+            root.join("other-account").to_string_lossy().into_owned(),
+        );
+        let select_history = |app: &mut Cagents, card| {
+            app.resume_ui.open = true;
+            let generation = app.resume_ui.generation;
+            list(app, generation, vec![entry.clone(), other.clone()]);
+            app.resume_ui.missing.insert(checkout.clone());
+            drop(app.update_resume(Action::Resume(card)));
+        };
+
+        // The checkout came back before the user activated the indexed History row.
+        select_history(&mut app, entry.card);
+        let card = app.workspace.focused().unwrap();
+        let reader = app.chat_return_session(card).unwrap();
+        assert!(app.reopen_awaits_stop_for_history(card));
+        assert!(app.durable.local_only_cards.contains(&card));
+        assert!(app.history_workspace().is_none());
+
+        drop(app.update(Message::ChatUi(chat_ui::Action::Retired(
+            stop,
+            Err("Stop was refused".into()),
+        ))));
+        assert!(!app.reopen_pending(card));
+        assert_eq!(app.chat_return_session(card), Some(reader.clone()));
+        assert_eq!(app.refused_close_of(&source), Some(source.id));
+
+        select_history(&mut app, entry.card);
+        assert_eq!(app.workspace.focused(), Some(card));
+        assert_eq!(app.chat_return_session(card), Some(reader));
+        assert_eq!(app.refused_close_of(&source), Some(source.id));
+
+        select_history(&mut app, other.card);
+        let other_card = app.workspace.focused().unwrap();
+        assert_ne!(other_card, card);
+        let other_reader = app.chat_return_session(other_card).unwrap();
+        assert_ne!(other_reader.id, other.session.id);
+        assert_eq!(other_reader.launch, other.session.launch);
+        assert!(app.durable.local_only_cards.contains(&other_card));
+        assert_eq!(app.refused_close_of(&source), Some(source.id));
     }
 
     #[test]

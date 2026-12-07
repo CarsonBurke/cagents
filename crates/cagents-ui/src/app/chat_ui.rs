@@ -12853,10 +12853,10 @@ impl Cagents {
         if let Some(title) = user_title {
             self.chrome_ui.user_titles.insert(card_id, title);
         }
-        if self.history_workspace().is_some()
-            && (read_history
-                || (!session.native_continuity.retains_provider()
-                    && session.launch.needs_read_only_history()))
+        if read_history
+            || (self.history_workspace().is_some()
+                && !session.native_continuity.retains_provider()
+                && session.launch.needs_read_only_history())
         {
             self.retain_local_pane(card_id);
         }
