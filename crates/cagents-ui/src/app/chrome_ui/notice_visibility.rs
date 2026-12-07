@@ -1,0 +1,305 @@
+//! Acknowledge a notice once its text fits inside the scroll viewport.
+
+use super::{Action, Message};
+use cosmic::iced::advanced::{
+    Clipboard, Layout, Shell, Widget, layout, overlay, renderer,
+    widget::{Operation, Tree, tree},
+};
+use cosmic::iced::{Event, Length, Rectangle, Size, Vector, mouse, window};
+use cosmic::{Element, Renderer, Theme};
+
+pub(super) fn observe(body: Element<'_, Message>, id: u64) -> Element<'_, Message> {
+    Element::new(NoticeVisibility { body, id })
+}
+
+struct NoticeVisibility<'a> {
+    body: Element<'a, Message>,
+    id: u64,
+}
+
+#[derive(Default)]
+struct Reported(Option<u64>);
+
+impl Widget<Message, Theme, Renderer> for NoticeVisibility<'_> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<Reported>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(Reported::default())
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.body)]
+    }
+
+    fn diff(&mut self, tree: &mut Tree) {
+        tree.diff_children(&mut [&mut self.body]);
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.body.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.body.as_widget().size_hint()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.body
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        if matches!(event, Event::Window(window::Event::RedrawRequested(_)))
+            && layout.bounds().is_within(viewport)
+        {
+            let Reported(reported) = tree.state.downcast_mut::<Reported>();
+            if *reported != Some(self.id) {
+                *reported = Some(self.id);
+                shell.publish(Message::ChromeUi(Action::MergedWorktreeNoticeVisible(
+                    self.id,
+                )));
+            }
+        }
+        self.body.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.body.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        self.body
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        self.body.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn overlay<'a>(
+        &'a mut self,
+        tree: &'a mut Tree,
+        layout: Layout<'a>,
+        renderer: &Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'a, Message, Theme, Renderer>> {
+        self.body.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+
+    fn a11y_nodes(
+        &self,
+        layout: Layout<'_>,
+        tree: &Tree,
+        cursor: mouse::Cursor,
+    ) -> iced_accessibility::A11yTree {
+        self.body
+            .as_widget()
+            .a11y_nodes(layout, &tree.children[0], cursor)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{NoticeKey, TransientNotice, tests::context_inspector_test_app};
+    use crate::model::WorktreeId;
+    use cosmic::iced::advanced::widget::{
+        Id,
+        operation::{Scrollable, scrollable::AbsoluteOffset},
+    };
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+
+    #[derive(Default)]
+    struct Geometry {
+        viewport: Option<Rectangle>,
+        notices: Vec<(String, Rectangle)>,
+        offset: Option<f32>,
+    }
+
+    impl Operation for Geometry {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+
+        fn scrollable(
+            &mut self,
+            _id: Option<&Id>,
+            bounds: Rectangle,
+            _content: Rectangle,
+            _translation: Vector,
+            state: &mut dyn Scrollable,
+        ) {
+            self.viewport = Some(bounds);
+            if let Some(y) = self.offset {
+                state.scroll_to(AbsoluteOffset {
+                    x: None,
+                    y: Some(y),
+                });
+            }
+        }
+
+        fn text(&mut self, _id: Option<&Id>, bounds: Rectangle, text: &str) {
+            if text.ends_with("merged worktree") {
+                self.notices.push((text.to_owned(), bounds));
+            }
+        }
+    }
+
+    #[test]
+    fn the_notices_viewport_reports_only_fully_visible_text() {
+        let mut app = context_inspector_test_app(false);
+        app.refresh_ui.focused = true;
+        let mut record = |text: &'static str| {
+            app.report_notice(TransientNotice {
+                merged_worktree_fingerprint: Some(text.to_owned()),
+                ..TransientNotice::warning(text)
+                    .with_key(NoticeKey::MergedWorktree(WorktreeId::new()))
+            });
+            app.notices.recent().next().unwrap().id
+        };
+        let offscreen = record("Offscreen merged worktree");
+        for _ in 0..5 {
+            record("Lower filler");
+        }
+        let clipped = record("Clipped merged worktree");
+        for _ in 0..12 {
+            record("Upper filler");
+        }
+
+        let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut ui = UserInterface::build(
+            app.notices_list(),
+            Size::new(550.0, 480.0),
+            Cache::new(),
+            &mut renderer,
+        );
+        let mut geometry = Geometry::default();
+        ui.operate(&renderer, &mut geometry);
+        let viewport = geometry.viewport.unwrap();
+        let text = |name| {
+            geometry
+                .notices
+                .iter()
+                .find(|(text, _)| text == name)
+                .unwrap()
+                .1
+        };
+        let clipped_bounds = text("Clipped merged worktree");
+        let offscreen_bounds = text("Offscreen merged worktree");
+        let viewport_bottom = viewport.y + viewport.height;
+        assert!(clipped_bounds.y > viewport_bottom);
+        let offset = clipped_bounds.y + clipped_bounds.height / 2.0 - viewport_bottom;
+        assert!(offscreen_bounds.y > offset + viewport_bottom);
+
+        let mut redraw = |offset| {
+            let mut scroll = Geometry {
+                offset: Some(offset),
+                ..Geometry::default()
+            };
+            ui.operate(&renderer, &mut scroll);
+            let mut messages = Vec::new();
+            let _ = ui.update(
+                &[Event::Window(window::Event::RedrawRequested(
+                    std::time::Instant::now(),
+                ))],
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut cosmic::iced::advanced::clipboard::Null,
+                &mut messages,
+            );
+            messages
+                .into_iter()
+                .filter_map(|message| match message {
+                    Message::ChromeUi(Action::MergedWorktreeNoticeVisible(id))
+                        if id == clipped || id == offscreen =>
+                    {
+                        Some(id)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        assert!(
+            redraw(offset).is_empty(),
+            "the clipped and offscreen notices are unread"
+        );
+        let fully_visible = offset + clipped_bounds.height / 2.0 + 2.0;
+        assert_eq!(redraw(fully_visible), vec![clipped]);
+        assert!(
+            redraw(fully_visible).is_empty(),
+            "an unchanged notice only reports once"
+        );
+    }
+}
