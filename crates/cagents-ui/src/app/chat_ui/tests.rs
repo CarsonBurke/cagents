@@ -3695,6 +3695,41 @@ fn a_deferred_hold_uses_the_current_window_after_queued_commands() {
 }
 
 #[test]
+fn a_deferred_hold_seeks_the_readers_place_if_the_live_window_moved_past_it() {
+    let (mut app, card, target, handle) = history_app();
+    publish_live_history(&mut app, target, &handle);
+    drop(app.chat_send(target, Command::RefreshPermissions, false));
+    scroll_off_live_end(&mut app, target);
+    assert!(chat_runtime(&app, card).deferred_hold);
+
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.history.before += 129;
+        snapshot.items = (129..257)
+            .map(|index| presentation_text(&format!("step-{index}"), "Streaming"))
+            .collect();
+    });
+    // A redraw updates the shared viewport while the command is pending.
+    // There is no new scroll gesture to deliver another navigation action.
+    let runtime = chat_runtime(&app, card);
+    let scroll = view::Scroll::new(22_500.0, 35_000.0, 400.0).with_unloaded(view::Unloaded {
+        before: 31_000.0,
+        after: 0.0,
+    });
+    runtime.observed_scroll.borrow_mut().insert(None, scroll);
+    let Some(view::Sought::Cached { index, .. }) = runtime.history_index(scroll) else {
+        panic!("the reader must now be in the cached history outside the live window");
+    };
+    assert!(index < runtime.snapshot.history.before);
+
+    settle(&mut app, card, Ok(()));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.sought, Some(index));
+    assert!(runtime.commands.repeats(&Command::Seek { index }));
+    assert_eq!(runtime.scroll_memory.landing(), Some(index));
+    assert!(!runtime.deferred_hold);
+}
+
+#[test]
 fn a_deferred_hold_runs_after_the_first_prompt_is_acknowledged() {
     let (mut app, card, _) = draft_app_for(Provider::Claude);
     write(&mut app, card, "hello");
@@ -3864,6 +3899,37 @@ fn a_deferred_hold_runs_before_an_earlier_edge_fetch() {
     assert_eq!(runtime.deferred_page, Some(HistoryNavigation::EarlierEdge));
     settle(&mut app, card, Ok(()));
     let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.repeats(&Command::LoadEarlier));
+    assert_eq!(runtime.deferred_page, None);
+}
+
+#[test]
+fn a_hidden_panes_deferred_hold_does_not_starve_its_requested_page() {
+    let (mut app, card, target, handle) = history_app();
+    publish_live_history(&mut app, target, &handle);
+    drop(app.chat_send(target, Command::RefreshPermissions, false));
+    scrolled(
+        &mut app,
+        target,
+        live_history_scroll(20_100.0).with_kept(Some(view::Kept {
+            older_end: 22_000.0,
+            newer_start: 22_000.0,
+        })),
+        Some(view::Page::Earlier),
+    );
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert!(runtime.deferred_hold);
+    assert_eq!(runtime.deferred_page, Some(HistoryNavigation::EarlierEdge));
+    runtime.show(false);
+    assert!(runtime.followups.is_empty());
+
+    settle(&mut app, card, Ok(()));
+    let runtime = chat_runtime(&app, card);
+    assert!(!runtime.is_visible());
+    assert!(
+        runtime.deferred_hold,
+        "only the hold is waiting for visibility"
+    );
     assert!(runtime.commands.repeats(&Command::LoadEarlier));
     assert_eq!(runtime.deferred_page, None);
 }

@@ -17021,24 +17021,32 @@ impl Cagents {
         {
             return Task::none();
         }
-        if runtime.deferred_hold {
-            // A hidden pane with follow-ups still receives updates. Otherwise
-            // wait for the visibility wake and, if needed, a fresh body.
-            if (!runtime.is_visible() && runtime.followups.is_empty())
-                || runtime.presentation_evicted
-            {
-                return Task::none();
-            }
+        // A hidden pane with follow-ups still receives updates. Otherwise
+        // defer only the hold until it can see a fresh body, so it does not
+        // prevent a page the reader already requested from finishing.
+        if runtime.deferred_hold
+            && (runtime.is_visible() || !runtime.followups.is_empty())
+            && !runtime.presentation_evicted
+        {
             runtime.deferred_hold = false;
+            let scroll = runtime.parent_scroll();
             if matches!(
                 runtime.deferred_page,
                 None | Some(HistoryNavigation::EarlierEdge)
             ) && !runtime.window_held
                 && !runtime.snapshot.has_later
-                && !runtime.parent_scroll().at_bottom()
-                && let Some(index) = runtime.live_window_end()
+                && !scroll.at_bottom()
             {
-                return self.chat_send(target, Command::Seek { index }, false);
+                // Streaming may have replaced the live window while the
+                // command lane was busy. Follow the reader into history if
+                // their viewport is now outside the window we can hold.
+                if let Some(sought) = runtime.history_index(scroll) {
+                    runtime.deferred_page = None;
+                    return self.follow_into_history(target, sought);
+                }
+                if let Some(index) = runtime.live_window_end() {
+                    return self.chat_send(target, Command::Seek { index }, false);
+                }
             }
         }
         let page = match runtime.deferred_page.take() {
