@@ -638,6 +638,101 @@ fn assert_moving_metadata(app: &Cagents, expected: &Pane) {
 }
 
 #[test]
+fn a_pending_title_or_width_follows_two_peer_moves_and_ignores_old_receipts() {
+    use super::super::chrome_ui::Action;
+
+    for rename in [false, true] {
+        let (mut app, source, destination, pane) = channel_move_fixture();
+        let scopes = [Scope::Channel(source), Scope::Channel(destination)];
+        let (tx, rx) = test_model_channel();
+        app.workspace_model_tx = tx;
+        let mut model = app.workspace_model.clone();
+        drop(app.update(Message::FocusCard(pane.id)));
+        if rename {
+            drop(app.update(Message::ChromeUi(Action::Rename(pane.id))));
+            drop(app.update(Message::ChromeUi(Action::RenameChanged(
+                "Title entered before the peer moved the pane".into(),
+            ))));
+            drop(app.update(Message::ChromeUi(Action::RenameSubmit)));
+        } else {
+            app.workspace.resize_viewport(1000.0);
+            drop(app.update(Message::CyclePaneWidth));
+        }
+        let wanted = app.local_view_panes(&scopes[0]).pop().unwrap();
+        let original = rx.try_recv_request().unwrap();
+        assert!(
+            matches!(&original.edit, ModelEdit::ChangeView { scope, change, .. }
+                if scope == &scopes[0] && peer_transfer_presentation(change) == Some(pane.id))
+        );
+        assert!(rx.try_recv_request().is_err());
+
+        let move_pane = |model: &mut WorkspaceModel, from: usize, to: usize| {
+            views::transfer(&mut model.views, &scopes[from], pane.id, &scopes[to], None).unwrap();
+            advance_views(model, &scopes);
+        };
+        move_pane(&mut model, 0, 1);
+        let obsolete = commit_fixture_view_edit(&mut model, original);
+        // The publisher's complete read can be the first news of the move.
+        drop(
+            app.update(Message::WorkspaceModelObserved(ModelUpdate::Read(
+                model.clone(),
+            ))),
+        );
+        drop(app.update(Message::WorkspaceModelObserved(obsolete)));
+        assert_moving_metadata(&app, &wanted);
+        let first_retry = rx.try_recv_request().unwrap();
+        assert!(
+            matches!(&first_retry.edit, ModelEdit::ChangeView { scope, .. }
+            if scope == &scopes[1])
+        );
+        assert!(rx.try_recv_request().is_err());
+
+        let before = model.clone();
+        move_pane(&mut model, 1, 0);
+        let peer_change = observe_views(
+            &before,
+            &model,
+            change_view(
+                scopes[1].clone(),
+                view_in(&before, &scopes[1]).unwrap().revision,
+                uuid::Uuid::new_v4(),
+                Change::Transfer {
+                    id: pane.id,
+                    destination: scopes[0].clone(),
+                    before: None,
+                },
+            ),
+            view_effects(&before, &model, &scopes),
+        );
+        drop(app.update(Message::WorkspaceModelObserved(peer_change)));
+        drop(
+            app.update(Message::WorkspaceModelObserved(commit_fixture_view_edit(
+                &mut model,
+                first_retry,
+            ))),
+        );
+        assert_moving_metadata(&app, &wanted);
+        let final_retry = rx.try_recv_request().unwrap();
+        assert!(
+            matches!(&final_retry.edit, ModelEdit::ChangeView { scope, expected_revision, .. }
+            if scope == &scopes[0] && *expected_revision == view_in(&model, scope).unwrap().revision)
+        );
+        assert_eq!(app.shared_views.pending.len(), 1);
+        drop(
+            app.update(Message::WorkspaceModelObserved(commit_fixture_view_edit(
+                &mut model,
+                final_retry,
+            ))),
+        );
+        assert!(app.shared_views.pending.is_empty());
+        assert!(rx.try_recv_request().is_err());
+        let committed = &view_in(&model, &scopes[0]).unwrap().panes[0];
+        assert_eq!(committed.user_title, wanted.user_title);
+        assert_eq!(committed.width_fraction, wanted.width_fraction);
+    }
+}
+
+#[test]
 fn accepted_channel_move_retargets_user_and_observed_descriptor_edits_before_projection() {
     for watcher_first in [false, true] {
         let kind = moving_terminal_kind();

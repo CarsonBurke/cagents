@@ -1667,8 +1667,26 @@ fn send_with_mirror(
             _ => {}
         }
     }
+    let moved_presentation = match &request {
+        ModelEdit::ChangeView { scope, change, .. } if receipt.effects.views.is_empty() => {
+            super::shared_views::peer_transfer_presentation(change).map(|card| (scope, card))
+        }
+        _ => None,
+    };
     for scope in scopes {
         let (view, read_sequence) = client.read_workspace_view(scope.clone())?;
+        if moved_presentation.is_some_and(|(source, card)| {
+            source == &scope
+                && view
+                    .as_ref()
+                    .is_none_or(|view| !view.panes.iter().any(|pane| pane.id == card))
+        }) {
+            // An empty receipt can acknowledge a presentation edit against
+            // the pane's former owner. Only a complete read can identify its
+            // new owner when the observer has not reported the move yet.
+            let model = client.read_workspace_model()?;
+            let _ = updates.send_blocking(ModelUpdate::Read(model));
+        }
         let installed = mirror.install_at(scope, view, read_sequence);
         views.observed.extend(installed.observed);
         views.views.extend(installed.views);
@@ -2835,9 +2853,11 @@ impl Cagents {
                 };
                 match &edit {
                     ModelEdit::ChangeView { scope, .. } => {
+                        // An old-scope acknowledgment must not consume an
+                        // edit before its new owner can inherit it.
+                        self.retarget_transferred_pane_updates(transferred);
                         self.acknowledge_view_edit(scope.clone(), operation);
                         self.retire_settled_empty_channels();
-                        self.retarget_transferred_pane_updates(transferred);
                     }
                     ModelEdit::SeedView { scope, .. } => {
                         self.acknowledge_view_edit(scope.clone(), None);

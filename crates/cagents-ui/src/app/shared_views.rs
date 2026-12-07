@@ -314,6 +314,17 @@ fn unowned_aliases<'a>(
     aliases
 }
 
+/// A user title or width edit may follow a pane moved by another window.
+pub(super) fn peer_transfer_presentation(change: &Change) -> Option<CardId> {
+    let Change::Update { before, pane } = change else {
+        return None;
+    };
+    (before.kind == pane.kind
+        && !views::updates_source(before, pane)
+        && (before.user_title != pane.user_title || before.width_fraction != pane.width_fraction))
+        .then_some(pane.id)
+}
+
 /// Whole descriptors can contain concurrently changed metadata even for the
 /// same process. Retry only while the complete base is still authoritative;
 /// the daemon must also enforce this fence when it applies the operation.
@@ -3795,9 +3806,14 @@ impl Cagents {
             if self.workspace_write_held()
                 && self.shared_views.pending.iter().any(|(id, _, change)| {
                     *id == operation
-                        && matches!(change, Change::Update { pane, .. } | Change::UpdateTerminalSource { pane, .. }
+                        && (matches!(change, Change::Update { pane, .. } | Change::UpdateTerminalSource { pane, .. }
                             if self.shared_views.deferred_transfer_updates.contains(&pane.id)
                                 || self.shared_views.requested_transfers.values().any(|transfer| transfer.card == pane.id))
+                            || peer_transfer_presentation(change).is_some_and(|card| {
+                                self.workspace_model.views.iter().any(|view| {
+                                    view.scope != scope && view.panes.iter().any(|pane| pane.id == card)
+                                })
+                            }))
                 })
             {
                 self.shared_views.deferred_transfer_receipts.insert(operation);
@@ -4041,11 +4057,34 @@ impl Cagents {
             .values()
             .map(|transfer| transfer.card)
             .chain(acknowledged)
-            .chain(std::mem::take(
-                &mut self.shared_views.deferred_transfer_updates,
-            ))
+            .chain(self.shared_views.deferred_transfer_updates.iter().copied())
             .collect();
-        if moving.is_empty() {
+        let pending: HashSet<_> = self
+            .shared_views
+            .pending
+            .iter()
+            .filter_map(|(_, _, change)| match change {
+                Change::Update { pane, .. } | Change::UpdateTerminalSource { pane, .. }
+                    if moving.contains(&pane.id) =>
+                {
+                    Some(pane.id)
+                }
+                _ => peer_transfer_presentation(change),
+            })
+            .collect();
+        let mut owners = HashMap::new();
+        if !pending.is_empty() {
+            for view in &self.workspace_model.views {
+                for pane in view.panes.iter().filter(|pane| pending.contains(&pane.id)) {
+                    owners
+                        .entry(pane.id)
+                        .and_modify(|owner| *owner = None)
+                        .or_insert(Some((view, pane)));
+                }
+            }
+        }
+        self.shared_views.deferred_transfer_updates.clear();
+        if owners.is_empty() {
             return;
         }
         let mut edits = Vec::new();
@@ -4062,6 +4101,7 @@ impl Cagents {
             })
             .collect();
         for (operation, scope, change) in &mut self.shared_views.pending {
+            let peer_edit = peer_transfer_presentation(change).is_some();
             let (Change::Update { before, pane }
             | Change::UpdateTerminalSource { before, pane, .. }) = change
             else {
@@ -4070,7 +4110,7 @@ impl Cagents {
             let card = pane.id;
             // Fresh is a checked replacement of this exact shared source.
             // Let its original receipt settle if the pane moves meanwhile.
-            if !moving.contains(&card) || fresh_operations.contains(operation) {
+            if (!moving.contains(&card) && !peer_edit) || fresh_operations.contains(operation) {
                 continue;
             }
             if fenced.contains(&card) {
@@ -4078,15 +4118,10 @@ impl Cagents {
                 discarded.insert(*operation);
                 continue;
             }
-            let mut owners = self
-                .workspace_model
-                .views
-                .iter()
-                .filter(|view| view.panes.iter().any(|candidate| candidate.id == card));
-            let Some(owner) = owners.next() else {
+            let Some((owner, current)) = owners.get(&card).copied().flatten() else {
                 continue;
             };
-            if owners.next().is_some() || owner.scope == *scope {
+            if owner.scope == *scope {
                 continue;
             }
             let repository_for = |scope: &Scope| match scope {
@@ -4102,7 +4137,7 @@ impl Cagents {
                         && repository_for(scope).as_deref() == Some(repository.as_path())
                         // A session or page may have moved to another
                         // project's channel (#6630) and is still this pane.
-                        && (pane.kind.moves_across_projects()
+                        && ((moving.contains(&card) && pane.kind.moves_across_projects())
                             || repository_for(&owner.scope).as_deref()
                                 == Some(repository.as_path()))
                 },
@@ -4114,7 +4149,6 @@ impl Cagents {
                 stale_actor = true;
                 continue;
             }
-            let current = owner.panes.iter().find(|pane| pane.id == card).unwrap();
             if crate::workspace_model::views::updates_source(before, pane)
                 && !can_retry_source_fields(before, current)
             {
