@@ -1900,7 +1900,10 @@ mod tests {
         let (exited, shutdown) = std::sync::mpsc::channel();
         let executor = std::thread::spawn(move || {
             let _admission = attachment_draft::test_admission();
-            let (ticket, _lease) = attachment_draft::admit().unwrap();
+            let (mut ticket, _lease) = attachment_draft::admit().unwrap();
+            // Staging owns the worker permit after dropping draft admission,
+            // as a real paste does before its filesystem work starts.
+            ticket.release_admission();
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_time()
                 .build()
