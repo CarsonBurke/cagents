@@ -1090,7 +1090,7 @@ impl Cagents {
         Some(operation)
     }
 
-    pub(super) fn capture_view_update_source(&mut self, edit: &ModelEdit) {
+    pub(super) fn capture_view_update_source(&mut self, edit: &ModelEdit) -> Option<uuid::Uuid> {
         let ModelEdit::ChangeView {
             scope,
             operation,
@@ -1098,7 +1098,7 @@ impl Cagents {
             ..
         } = edit
         else {
-            return;
+            return None;
         };
         let repository = match scope {
             Scope::Channel(channel) => self
@@ -1107,12 +1107,25 @@ impl Cagents {
                 .map(|channel| channel.repository.clone()),
             Scope::Worktree { repository, .. } => Some(repository.clone()),
         };
-        if let Some(repository) = repository {
-            self.shared_views
-                .source_bases
-                .entry(*operation)
-                .or_insert((self.workspace_model.identity, repository));
-        }
+        let repository = repository?;
+        let std::collections::hash_map::Entry::Vacant(entry) =
+            self.shared_views.source_bases.entry(*operation)
+        else {
+            return None;
+        };
+        entry.insert((self.workspace_model.identity, repository));
+        Some(*operation)
+    }
+
+    pub(super) fn forget_unqueued_view_update(&mut self, operation: uuid::Uuid) {
+        self.shared_views.source_bases.remove(&operation);
+    }
+
+    pub(super) fn queued_view_update(&self, operation: uuid::Uuid) -> bool {
+        self.shared_views
+            .source_bases
+            .get(&operation)
+            .is_some_and(|(registry, _)| *registry == self.workspace_model.identity)
     }
 
     pub(super) fn refuse_conflicting_view_change(

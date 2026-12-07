@@ -706,6 +706,7 @@ impl Cagents {
         let Some(replacement) = source.fresh_start() else {
             return Task::none();
         };
+        self.chat_ui.deferred_pane_resumes.remove(&card);
         self.clear_close_refusal(card);
         let target = self.chat_ui.next_target(card);
         self.chat_ui.phases.insert(
