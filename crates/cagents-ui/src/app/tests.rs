@@ -12516,6 +12516,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         browser_parent_lifetime: None,
         system_url_opener: file_manager::SystemUrlOpener::default(),
         device_file_opens: Default::default(),
+        device_copies: Default::default(),
         window_scale_factor: 1.0,
         window_width: 1_600.0,
         window_height: 900.0,

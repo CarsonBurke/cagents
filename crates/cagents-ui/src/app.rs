@@ -29,6 +29,7 @@ mod context_sections;
 mod daemon_health_ui;
 mod daemon_recovery;
 mod daemon_stop;
+mod device_copy;
 mod device_github;
 mod device_load_ui;
 mod device_reconnect;
@@ -449,6 +450,9 @@ enum NoticeKey {
     ChannelDelete(crate::model::ChannelId),
     /// Opening this device file in this computer's app.
     DeviceFileOpen(uuid::Uuid),
+    /// Saving this copy of a device file, open in this computer's app, back
+    /// to the device.
+    DeviceCopy(uuid::Uuid),
     /// Reviewing a merged checkout before removing it.
     MergedWorktree(crate::model::WorktreeId),
     /// Preparing to check out the pull request reviewed in this card.
@@ -1133,8 +1137,8 @@ fn notice_surface_button(severity: NoticeSeverity) -> cosmic::theme::Button {
 
 fn notice_surface_action<'a>(
     severity: NoticeSeverity,
-    label: &'a str,
-    accessible_name: &'a str,
+    label: impl Into<std::borrow::Cow<'a, str>>,
+    accessible_name: impl Into<std::borrow::Cow<'a, str>>,
     id: widget::Id,
     message: Message,
 ) -> Element<'a, Message> {
@@ -4362,7 +4366,10 @@ pub enum Message {
     DeviceFileProgress(uuid::Uuid, u64, u64),
     /// A device file being opened here was copied to this computer, or why
     /// it wasn't.
-    DeviceFileFetched(uuid::Uuid, Result<PathBuf, String>),
+    DeviceFileFetched(uuid::Uuid, Result<file_ui::Fetched, String>),
+    /// A device file's copy, open in this computer's app, changed, or its
+    /// save back to the device came to something.
+    DeviceCopy(device_copy::Event),
     FileRevealed(Result<file_manager::RevealOutcome, String>),
     NewBrowser,
     ExternalUrlOpened(Result<(), String>),
@@ -5341,6 +5348,9 @@ pub struct Cagents {
     system_url_opener: file_manager::SystemUrlOpener,
     /// Device files being copied here to open in this computer's apps.
     device_file_opens: HashMap<uuid::Uuid, file_ui::DeviceFileOpen>,
+    /// Device files open in this computer's app whose saves go back to the
+    /// device.
+    device_copies: HashMap<uuid::Uuid, device_copy::EditedCopy>,
     /// Compositor scale, before the user's interface scale multiplier.
     window_scale_factor: f32,
     /// Starts at an estimate, because the pane density and the strip's viewport
@@ -17911,6 +17921,7 @@ impl Application for Cagents {
             browser_parent_lifetime: None,
             system_url_opener: file_manager::SystemUrlOpener::default(),
             device_file_opens: HashMap::new(),
+            device_copies: HashMap::new(),
             window_scale_factor,
             window_width: 1_600.0,
             window_height: 900.0,
@@ -18180,6 +18191,7 @@ impl Application for Cagents {
             app.update_update_ui(update_ui::Action::InspectInstallation),
             app.load_accounts(),
             app.update_permission_reviewer(crate::permission_review_ui::Action::Refresh),
+            Self::take_over_left_device_copies(),
         ];
         if let Some(cache) = crate::browser_cache::directory() {
             tasks.push(iced::Task::future(crate::browser_cache::maintain(cache)).discard());
@@ -18243,6 +18255,7 @@ impl Application for Cagents {
             part!("work", self.work_subscription()),
             part!("candidates", self.candidates_subscription()),
             part!("device load", self.device_load_subscription()),
+            part!("device copies", self.device_copy_subscription()),
             part!(
                 "conversation pull request",
                 self.conversation_pull_request_subscription()
@@ -20760,6 +20773,7 @@ impl Cagents {
                 Task::none()
             }
             Message::DeviceFileFetched(id, result) => self.device_file_fetched(id, result),
+            Message::DeviceCopy(event) => self.update_device_copy(event),
             Message::NewBrowser => self.add_browser(
                 Url::parse("https://github.com/").expect("default browser URL is valid"),
             ),

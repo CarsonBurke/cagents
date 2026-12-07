@@ -55,8 +55,63 @@ pub(super) struct DialogOpen {
     /// a save copies the saved file again rather than joining an older copy;
     /// none for a file the dialog hasn't loaded, such as one it can't show.
     pub(super) saved: Option<blake3::Hash>,
-    /// What the dialog says once the copy has opened.
-    pub(super) opened: String,
+    /// Whether the dialog held unsaved edits, which the copy leaves out.
+    pub(super) unsaved: bool,
+}
+
+/// A device file copied here: the copy, and whether its saves go back to the
+/// device or why they can't.
+#[derive(Clone, Debug)]
+pub struct Fetched {
+    pub(crate) copy: PathBuf,
+    pub(crate) writable: Result<super::device_copy::Writable, ReadOnly>,
+}
+
+pub(crate) use crate::device_service::copy_edits::ReadOnly;
+
+/// Why the copy is read-only, for the person who opened it.
+fn read_only_reason(reason: &ReadOnly, device: &str) -> String {
+    match reason {
+        ReadOnly::NotText => format!("only text files up to 512 KiB save back to {device}"),
+        ReadOnly::Outdated => format!(
+            "{device} runs an older cagents that can't take edits back; update it from the device banner"
+        ),
+        ReadOnly::Unreadable(error) => format!("{device} can't save it ({error})"),
+        ReadOnly::Local(error) => format!("this computer couldn't make it writable ({error})"),
+    }
+}
+
+/// What the device dialog says once a copy it asked for has opened.
+fn dialog_opened(
+    name: &str,
+    device: &str,
+    dialog: &DialogOpen,
+    writable: Result<(), &ReadOnly>,
+) -> String {
+    match (dialog.unsaved, writable) {
+        (false, Ok(())) => {
+            format!("Opened {name} in this computer's app. Saves there go back to {device}.")
+        }
+        (true, Ok(())) => format!(
+            "Opened {name} as saved on {device}, without your unsaved edits here; save first \
+             to include them. Saves in this computer's app go back to {device}."
+        ),
+        // Files can save a file it shows; one it can't show has no other
+        // way back.
+        (false, Err(reason)) if dialog.saved.is_some() => format!(
+            "Opened a read-only copy of {name}: {}. To save on {device}, edit here in Files.",
+            read_only_reason(reason, device)
+        ),
+        (false, Err(reason)) => format!(
+            "Opened a read-only copy of {name}: {}.",
+            read_only_reason(reason, device)
+        ),
+        (true, Err(reason)) => format!(
+            "Opened {name} as saved on {device}, without your unsaved edits here; save first \
+             to include them. The copy is read-only: {}.",
+            read_only_reason(reason, device)
+        ),
+    }
 }
 
 impl DeviceFileOpen {
@@ -69,7 +124,7 @@ impl DeviceFileOpen {
     }
 }
 
-fn file_name(path: &Path) -> String {
+pub(super) fn file_name(path: &Path) -> String {
     path.file_name().map_or_else(
         || path.display().to_string(),
         |name| name.to_string_lossy().into_owned(),
@@ -235,9 +290,11 @@ impl Cagents {
     }
 
     /// Opens a file on the device this window works on with the application
-    /// this computer opens it with: copies it here, read-only, in parts off
-    /// the UI thread, saying how far it has come, then hands the copy to the
-    /// system's opener as a local file is.
+    /// this computer opens it with: copies it here in parts off the UI
+    /// thread, saying how far it has come, then hands the copy to the
+    /// system's opener as a local file is. A text copy the device's editor
+    /// can save is writable, and its saves go back to the device; any other
+    /// is read-only.
     pub(super) fn open_device_file_in_system(&mut self, path: PathBuf) -> Task<Message> {
         if self.workspace_inputs_blocked() {
             return Task::none();
@@ -272,6 +329,7 @@ impl Cagents {
             tenths: 0,
             dialog,
         };
+        let device = open.device.clone();
         self.report_file_open(open.dialog.is_some(), open.notice(id, None));
         self.device_file_opens.insert(id, open);
         use cosmic::iced::futures::SinkExt;
@@ -281,13 +339,31 @@ impl Cagents {
                 let (sender, receiver) = async_channel::bounded(2);
                 let work = async {
                     let fetched = tokio::task::spawn_blocking(move || {
-                        crate::device_service::file_download::fetch(
+                        let copy = crate::device_service::file_download::fetch(
                             Path::new("/"),
                             &path,
                             |received, total| {
                                 let _ = sender.try_send((received, total));
                             },
+                        )?;
+                        // Saves in the app go back to the device when its
+                        // editor can take them.
+                        let writable = crate::device_service::copy_edits::prepare(
+                            &copy,
+                            &device,
+                            &path,
+                            |root, name| {
+                                crate::device_service::request_editor_read(
+                                    root.to_owned(),
+                                    name.to_owned(),
+                                )
+                            },
                         )
+                        .map(|editable| super::device_copy::Writable {
+                            record: editable.record,
+                            hold: std::sync::Arc::new(editable.hold),
+                        });
+                        Ok(Fetched { copy, writable })
                     })
                     .await
                     .unwrap_or_else(|error| Err(format!("The file copy stopped: {error}")));
@@ -329,20 +405,39 @@ impl Cagents {
     pub(super) fn device_file_fetched(
         &mut self,
         id: uuid::Uuid,
-        fetched: Result<PathBuf, String>,
+        fetched: Result<Fetched, String>,
     ) -> Task<Message> {
         let Some(open) = self.device_file_opens.remove(&id) else {
             return Task::none();
         };
         let in_dialog = open.dialog.is_some();
         match fetched {
-            Ok(copy) => {
+            Ok(Fetched { copy, writable }) => {
                 // The app opening is the answer; a failure to open says so.
                 self.resolve_notice(NoticeKey::DeviceFileOpen(id));
-                if let Some(dialog) = open.dialog
+                if let Some(dialog) = &open.dialog
                     && self.device_ui.open
                 {
-                    self.device_ui.notice = Some(dialog.opened);
+                    self.device_ui.notice = Some(dialog_opened(
+                        &open.name,
+                        &open.device,
+                        dialog,
+                        writable.as_ref().map(|_| ()),
+                    ));
+                } else if let Err(
+                    reason @ (ReadOnly::Outdated | ReadOnly::Unreadable(_) | ReadOnly::Local(_)),
+                ) = &writable
+                {
+                    // A text file someone may expect to edit: say why its
+                    // copy is read-only.
+                    self.status = Some(TransientNotice::warning(format!(
+                        "Opened a read-only copy of {}: {}.",
+                        open.name,
+                        read_only_reason(reason, &open.device)
+                    )));
+                }
+                if let Ok(writable) = writable {
+                    self.watch_device_copy(copy.clone(), writable, in_dialog);
                 }
                 self.hand_to_system(&copy, in_dialog)
             }

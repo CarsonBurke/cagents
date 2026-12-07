@@ -2270,27 +2270,11 @@ impl Cagents {
                 // The device's copy joins its root and path as Read and Save
                 // do, so the absolute path names the file Save writes.
                 let path = self.device_ui.directory.join(file);
-                let name = file.file_name().map_or_else(
-                    || file.display().to_string(),
-                    |name| name.to_string_lossy().into_owned(),
-                );
-                let device =
-                    crate::device::selected().map_or("the device", |device| device.name.as_str());
-                let opened = if self.device_ui.dirty() {
-                    format!(
-                        "Opened {name} as saved on {device}, without your unsaved edits here; \
-                         save first to include them. The copy is read-only: edits in this \
-                         computer's app don't go back to {device}."
-                    )
-                } else {
-                    format!(
-                        "Opened a read-only copy of {name}: edits in this computer's app don't \
-                         go back to {device}. To save on {device}, edit here in Files."
-                    )
-                };
+                // What the dialog says once it has opened depends on
+                // whether its saves can go back to the device.
                 let dialog = super::file_ui::DialogOpen {
                     saved: Some(blake3::hash(self.device_ui.original.as_bytes())),
-                    opened,
+                    unsaved: self.device_ui.dirty(),
                 };
                 return self.copy_device_file_to_system(path, Some(dialog));
             }
@@ -2321,18 +2305,11 @@ impl Cagents {
                 if self.refuse_in_deleting_worktree(&path) {
                     return Task::none();
                 }
-                let name = name.file_name().map_or_else(
-                    || name.display().to_string(),
-                    |name| name.to_string_lossy().into_owned(),
-                );
-                let device =
-                    crate::device::selected().map_or("the device", |device| device.name.as_str());
+                // What the dialog says once it has opened depends on
+                // whether its saves can go back to the device.
                 let dialog = super::file_ui::DialogOpen {
                     saved: None,
-                    opened: format!(
-                        "Opened a read-only copy of {name}: edits in this computer's app don't \
-                         go back to {device}."
-                    ),
+                    unsaved: false,
                 };
                 return self.copy_device_file_to_system(path, Some(dialog));
             }
@@ -3212,6 +3189,26 @@ impl Cagents {
             },
         )
     }
+    /// Shows the device file `path` in `root` again in Files after a copy
+    /// open in this computer's app saved it or found it changed, when Files
+    /// shows it without edits of its own. With them, its next Save finds the file changed.
+    pub(super) fn reload_device_file_saved_elsewhere(
+        &mut self,
+        root: &std::path::Path,
+        path: &std::path::Path,
+    ) -> Task<Message> {
+        let state = &self.device_ui;
+        if !state.open
+            || state.busy
+            || state.dirty()
+            || state.directory != root
+            || state.file.as_deref() != Some(path)
+        {
+            return Task::none();
+        }
+        self.update_device(Action::Read(path.to_owned()))
+    }
+
     fn finish_device_save_verification(
         &mut self,
         generation: u64,
@@ -4166,7 +4163,7 @@ impl Cagents {
                     .into(),
                 design::caption(reason).into(),
                 widget::container(open).padding([space::S, 0.0]).into(),
-                design::caption("It opens as a read-only copy.").into(),
+                design::caption("Edits made there stay on this computer.").into(),
             ])
             .spacing(space::S)
             .align_x(Alignment::Center)
@@ -8031,8 +8028,9 @@ mod tests {
     /// Files opens the open file in this computer's app from the device's
     /// path while its dialog covers the workspace. The copy's progress, its
     /// failure and the opener's go to the dialog while it is open, since
-    /// the window's notices can't be opened over it; what the copy is, read-only
-    /// and with or without the unsaved edits, is said once it has opened.
+    /// the window's notices can't be opened over it; what the copy is, saving
+    /// back to the device or read-only and with or without the unsaved edits,
+    /// is said once it has opened.
     #[test]
     fn files_opens_the_saved_file_in_this_computers_app() {
         let opening = |app: &Cagents| {
@@ -8073,14 +8071,24 @@ mod tests {
         );
 
         let id = only(&app);
-        drop(app.update(Message::DeviceFileFetched(id, Ok("/cache/first".into()))));
+        drop(app.update(Message::DeviceFileFetched(
+            id,
+            Ok(super::file_ui::Fetched {
+                copy: "/cache/first".into(),
+                writable: Err(super::file_ui::ReadOnly::Outdated),
+            }),
+        )));
         assert_eq!(
             app.device_ui.notice.as_deref(),
             Some(
                 "Opened first as saved on the device, without your unsaved edits here; \
-                 save first to include them. The copy is read-only: edits in this \
-                 computer's app don't go back to the device."
+                 save first to include them. The copy is read-only: the device runs an older \
+                 cagents that can't take edits back; update it from the device banner."
             )
+        );
+        assert!(
+            app.device_copies.is_empty(),
+            "a read-only copy isn't watched"
         );
         drop(app.update(Message::SystemFileOpened {
             name: "first".into(),
@@ -8114,13 +8122,24 @@ mod tests {
             .iter()
             .find(|(_, open)| open.dialog.as_ref().unwrap().saved == Some(saved))
             .unwrap();
-        drop(app.update(Message::DeviceFileFetched(id, Ok("/cache/first".into()))));
+        let test = super::device_copy::tests::writable("/remote/project", "first", "unsaved draft");
+        let copy = test.copy.clone();
+        drop(app.update(Message::DeviceFileFetched(
+            id,
+            Ok(super::file_ui::Fetched {
+                copy: copy.clone(),
+                writable: Ok(test.writable.clone()),
+            }),
+        )));
         assert_eq!(
             app.device_ui.notice.as_deref(),
-            Some(
-                "Opened a read-only copy of first: edits in this computer's app don't \
-                 go back to the device. To save on the device, edit here in Files."
-            )
+            Some("Opened first in this computer's app. Saves there go back to the device.")
+        );
+        assert!(
+            app.device_copies
+                .values()
+                .any(|watched| watched.copy == copy),
+            "a writable copy is watched"
         );
 
         // A failed copy says why in the dialog, or in the window's notices
@@ -8241,13 +8260,17 @@ mod tests {
             let id = *app.device_file_opens.keys().next().unwrap();
             drop(app.update(Message::DeviceFileFetched(
                 id,
-                Ok("/cache/report.pdf".into()),
+                Ok(super::file_ui::Fetched {
+                    copy: "/cache/report.pdf".into(),
+                    writable: Err(super::file_ui::ReadOnly::NotText),
+                }),
             )));
+            // Files can't save it either, so the notice offers no way back.
             assert_eq!(
                 app.device_ui.notice.as_deref(),
                 Some(
-                    "Opened a read-only copy of report.pdf: edits in this computer's app \
-                     don't go back to the device."
+                    "Opened a read-only copy of report.pdf: only text files up to 512 KiB \
+                     save back to the device."
                 )
             );
 
@@ -8293,6 +8316,29 @@ mod tests {
             [(PathBuf::from("/remote/project/report.pdf"), None)]
         );
         assert!(app.status.is_none(), "the dialog says it, not the window");
+
+        // A text file opened from its menu saves back as one Files read.
+        let mut app = listed_files();
+        drop(app.update_device(Action::OpenListedInSystemApp("notes.txt".into())));
+        let id = *app.device_file_opens.keys().next().unwrap();
+        let test = super::device_copy::tests::writable("/remote/project", "notes.txt", "notes");
+        drop(app.update(Message::DeviceFileFetched(
+            id,
+            Ok(super::file_ui::Fetched {
+                copy: test.copy.clone(),
+                writable: Ok(test.writable.clone()),
+            }),
+        )));
+        assert_eq!(
+            app.device_ui.notice.as_deref(),
+            Some("Opened notes.txt in this computer's app. Saves there go back to the device.")
+        );
+        assert!(
+            app.device_copies
+                .values()
+                .any(|watched| watched.copy == test.copy),
+            "a writable copy is watched"
+        );
 
         let mut app = loaded_file();
         drop(app.update_device(Action::OpenListedInSystemApp("first".into())));
