@@ -347,6 +347,22 @@ impl KnownWorktreeRoots {
     }
 }
 
+/// The view a pane started in `directory` belongs to: the nearest known
+/// worktree root holding it, else the directory's `resolved` form, else the
+/// directory itself.
+fn directory_owner(
+    known: &KnownWorktreeRoots,
+    index: &WorktreePathIndex,
+    directory: &Path,
+    resolved: Option<PathBuf>,
+) -> PathBuf {
+    known
+        .owner(directory, resolved.as_deref(), |root| index.lists(root))
+        .map(Path::to_path_buf)
+        .or(resolved)
+        .unwrap_or_else(|| directory.into())
+}
+
 fn resolve_local_alias(path: &Path, remote: bool) -> Option<PathBuf> {
     if remote {
         Some(path.to_owned())
@@ -941,12 +957,8 @@ impl Cagents {
         let Some(id) = self.durable.active_channel else {
             if !self.durable.card_scopes.contains_key(&card)
                 && let Some(view) = self.active_workspace.clone()
-                && self.opens_outside_view(card, &view)
             {
-                Arc::make_mut(&mut self.durable)
-                    .card_scopes
-                    .insert(card, view.clone());
-                self.worktree_owners.insert(card, view);
+                self.file_in_view(card, view);
             }
             return;
         };
@@ -963,37 +975,61 @@ impl Cagents {
     /// window showing a channel or a view keeps it, and the pane joins it
     /// beside the one the user opened it from, wherever it works (#6967):
     /// switching to the directory's view would hide the window's other
-    /// panes behind a view the sidebar need not list. A window showing
-    /// neither opens the directory's view.
+    /// panes behind a view the sidebar need not list. Workspace home keeps
+    /// its panes too, and the new one with them, when no worktree claims
+    /// the directory, as home keeps such panes. An empty window, or a pane
+    /// that home cannot hold, opens the directory's view.
     pub(super) fn new_pane_view(&mut self, directory: &Path) -> Task<Message> {
-        if self.durable.active_channel.is_none() && self.active_workspace.is_none() {
-            self.select_worktree(directory.to_owned(), false)
-        } else {
+        if self.durable.active_channel.is_some()
+            || self.active_workspace.is_some()
+            || (self.workspace.order().next().is_some()
+                && self.worktree_scope_for(directory).is_none())
+        {
             Task::none()
+        } else {
+            self.select_worktree(directory.to_owned(), false)
         }
     }
 
-    /// Whether `card`, just opened while the window shows `view`, would
-    /// otherwise belong to another view, and so leave the strip it opened
-    /// in as soon as the strip is rebuilt. A browser has no directory to
-    /// infer a view from. A terminal or conversation started in another
-    /// directory, such as one its shell had moved to, would belong to that
-    /// directory's view (#6967). Utility panes follow the user's
-    /// navigation between views and belong to none.
-    fn opens_outside_view(&mut self, card: CardId, view: &Path) -> bool {
+    /// Files `card`, just opened while the window shows `view`, in that
+    /// view. One its directory would place in another view, such as a
+    /// terminal started where its opener's shell had moved (#6967), is
+    /// filed there explicitly, as is a browser, which has no directory to
+    /// place it by; otherwise it would leave the strip it opened in as soon
+    /// as the strip is rebuilt. Utility panes follow the user's navigation
+    /// between views and belong to none.
+    ///
+    /// Only the new pane's directory is resolved: the other panes' owners
+    /// are unchanged by its arrival.
+    fn file_in_view(&mut self, card: CardId, view: PathBuf) {
         let Some(state) = self.card_state(card) else {
-            return false;
+            return;
         };
-        if matches!(state.kind, CardKind::Browser(_)) {
-            return true;
+        let directory = match &state.kind {
+            CardKind::Browser(_) => None,
+            kind if kind.is_utility() => return,
+            _ => match card_directory(state) {
+                Some(directory) => Some(directory.to_path_buf()),
+                None => return,
+            },
+        };
+        let owner = directory.map(|directory| {
+            self.refresh_known_worktree_roots();
+            self.known_worktree_roots.resolve_new(&self.worktree_paths);
+            let resolved = resolve_local_alias(&directory, crate::device::is_remote());
+            directory_owner(
+                &self.known_worktree_roots,
+                &self.worktree_paths,
+                &directory,
+                resolved,
+            )
+        });
+        if owner.as_ref() != Some(&view) {
+            Arc::make_mut(&mut self.durable)
+                .card_scopes
+                .insert(card, view.clone());
         }
-        if state.kind.is_utility() || card_directory(state).is_none() {
-            return false;
-        }
-        self.refresh_worktree_owners(None);
-        self.worktree_owners
-            .get(&card)
-            .is_some_and(|owner| owner.as_path() != view)
+        self.worktree_owners.insert(card, view);
     }
 
     /// The exact directory a channel enters, where its new panes start, also
@@ -1189,14 +1225,7 @@ impl Cagents {
     ) -> Option<PathBuf> {
         let index = &self.worktree_paths;
         let known = &self.known_worktree_roots;
-        let resolve = |directory: &Path| {
-            let resolved = alias(directory);
-            known
-                .owner(directory, resolved.as_deref(), |root| index.lists(root))
-                .map(Path::to_path_buf)
-                .or(resolved)
-                .unwrap_or_else(|| directory.into())
-        };
+        let resolve = |directory: &Path| directory_owner(known, index, directory, alias(directory));
         let mut directories = HashMap::<&Path, PathBuf>::new();
         let owners = self
             .durable
@@ -4274,6 +4303,58 @@ mod tests {
         assert!(crate::device::is_remote());
         let mut app = super::super::tests::context_inspector_test_app(false);
         open_a_terminal_elsewhere(&mut app, "/device/repo", "/device/elsewhere");
+    }
+
+    /// Workspace home keeps a new terminal no worktree claims beside the
+    /// panes it holds, and opens the view of one a worktree claims, which
+    /// home cannot hold.
+    #[test]
+    fn workspace_home_keeps_new_terminals_no_worktree_claims() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let adopted = terminal("/scratch");
+        app.durable = Arc::new(WorkspaceState {
+            cards: vec![adopted.clone()].into(),
+            focused: Some(adopted.id),
+            ..WorkspaceState::default()
+        });
+        *app.sidebar_model.projects = vec![SidebarProject::new(
+            ProjectId::new(),
+            RepositoryId::new(),
+            "repo".into(),
+            "/repo".into(),
+            vec![SidebarWorktree::new(
+                crate::model::WorktreeId::new(),
+                "/repo".into(),
+                None,
+                false,
+                false,
+                None,
+                None,
+                None,
+            )],
+            Vec::new(),
+        )];
+        app.workspace = Cagents::rebuild_workspace(&app.durable);
+        app.workspace.resize_viewport(1_280.0);
+        assert_eq!(app.active_workspace, None);
+        let open = |app: &mut Cagents, directory: &str| {
+            let CardKind::Terminal(session) = &terminal(directory).kind else {
+                unreachable!()
+            };
+            drop(app.add_terminal_recipe(session.launch.clone()));
+            app.workspace.focused().unwrap()
+        };
+
+        let loose = open(&mut app, "/elsewhere");
+        assert_eq!(app.active_workspace, None);
+        assert_eq!(
+            app.workspace.order().collect::<Vec<_>>(),
+            vec![adopted.id, loose]
+        );
+
+        let claimed = open(&mut app, "/repo/src");
+        assert_eq!(app.active_workspace, Some(PathBuf::from("/repo")));
+        assert_eq!(app.workspace.order().collect::<Vec<_>>(), vec![claimed]);
     }
 
     /// Opens a terminal at `elsewhere` from one at `view`, which the window

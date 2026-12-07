@@ -5647,16 +5647,10 @@ impl Cagents {
         launch: LaunchRecipe,
         title: String,
     ) -> (Task<Message>, TerminalId) {
-        // The login runs from the home directory, which no worktree owns, so
-        // the next scope rebuild would file the card under that directory and
-        // take it out of the strip it was opened in. It is filed with the
-        // workspace the reader is looking at instead, as an adopted terminal
-        // would be.
-        let filing = self
-            .worktree_scope_for(&launch.working_directory)
-            .is_none()
-            .then(|| self.active_workspace.clone())
-            .flatten();
+        // The login runs from the home directory, which no worktree owns.
+        // Opening files the card with the view the reader is looking at, as
+        // every pane opened elsewhere is (see `file_in_view`), so the next
+        // scope rebuild keeps it in the strip it was opened in.
         let session = fresh_terminal_session(launch);
         let terminal = session.id;
         let task = self.insert_terminal_card(session, None);
@@ -5668,15 +5662,10 @@ impl Cagents {
                 |card| matches!(&card.kind, CardKind::Terminal(session) if session.id == terminal),
             )
             .map(|card| card.id);
-        if let Some(card) = card {
-            if let Some(state) = self.card_state_mut(card) {
-                state.title = title;
-            }
-            if let Some(scope) = filing {
-                Arc::make_mut(&mut self.durable)
-                    .card_scopes
-                    .insert(card, scope);
-            }
+        if let Some(card) = card
+            && let Some(state) = self.card_state_mut(card)
+        {
+            state.title = title;
         }
         (task, terminal)
     }
