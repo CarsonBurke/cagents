@@ -22520,6 +22520,7 @@ impl Cagents {
                     runtime.find_navigation.cancel_all();
                     runtime.child_picker = None;
                     if selected != runtime.selected_subagent {
+                        runtime.dismiss_image_viewer();
                         runtime.deferred_hold = false;
                         runtime.restore_find_disclosures();
                         runtime.find_matches.clear();

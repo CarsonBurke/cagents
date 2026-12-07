@@ -882,6 +882,62 @@ fn a_draft_image_still_loading_stays_closed_once_another_image_opens() {
 }
 
 #[test]
+fn closing_a_viewer_cancels_the_next_attachment_preview() {
+    let _admission = attachment_draft::test_admission();
+    chat::attachment_assets::with_test_image(|first| {
+        let second = chat::attachment_assets::test_image("second.png");
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let target = draft_with_images(&mut app, "See ", &[first.clone(), second.clone()]);
+        let pane = images::ViewerHost::Pane(target);
+
+        let request = request_preview(&mut app, target, 0);
+        drop(app.update(Message::ChatUi(Action::AttachmentOpened(
+            target,
+            request,
+            images::attachment_preview(&first),
+        ))));
+        assert!(app.image_viewer(pane).is_some());
+        let request = request_preview(&mut app, target, 1);
+        drop(app.update(Message::ChatUi(Action::CloseImage(pane))));
+        drop(app.update(Message::ChatUi(Action::AttachmentOpened(
+            target,
+            request,
+            images::attachment_preview(&second),
+        ))));
+        assert!(app.image_viewer(pane).is_none());
+    });
+}
+
+#[test]
+fn changing_transcripts_cancels_a_pending_attachment_preview() {
+    let _admission = attachment_draft::test_admission();
+    chat::attachment_assets::with_test_image(|image| {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let target = draft_with_images(&mut app, "See ", std::slice::from_ref(&image));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        Arc::make_mut(&mut runtime.snapshot).subagents = vec![super::tests::subagent(
+            "child",
+            chat::ToolStatus::Running,
+            vec![],
+        )];
+
+        let request = request_preview(&mut app, target, 0);
+        drop(app.update(Message::ChatUi(Action::SelectSubagent(
+            target,
+            Some("child".into()),
+        ))));
+        drop(app.update(Message::ChatUi(Action::AttachmentOpened(
+            target,
+            request,
+            images::attachment_preview(&image),
+        ))));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        assert_eq!(runtime.selected_subagent.as_deref(), Some("child"));
+        assert!(runtime.image_viewer.is_none());
+    });
+}
+
+#[test]
 fn a_tile_opens_in_its_own_pane_beside_another_panes_image() {
     let _admission = attachment_draft::test_admission();
     chat::attachment_assets::with_test_image(|first| {

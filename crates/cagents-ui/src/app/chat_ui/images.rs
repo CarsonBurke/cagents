@@ -1698,7 +1698,7 @@ impl Cagents {
                 match host {
                     ViewerHost::Pane(target) => {
                         let runtime = self.chat_runtime_mut(target)?;
-                        runtime.image_viewer = None;
+                        runtime.dismiss_image_viewer();
                         // Its controls go with it, so the keyboard returns
                         // to the pane's own: the composer, usually.
                         if self.card_holds_keyboard(target.card) {
