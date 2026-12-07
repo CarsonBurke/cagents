@@ -8258,12 +8258,6 @@ impl Cagents {
         }
     }
 
-    /// [`Self::persist`] that leaves reported titles waiting for their
-    /// deferred save held back from shared views.
-    fn save_workspace(&mut self) {
-        let _ = self.save_workspace_with_view_publication(Self::publish_view_changes);
-    }
-
     /// Snapshot the active strip before publishing its exact pane projection.
     /// Shared reconciliation supplies an already projected publication pass.
     fn save_workspace_with_view_publication(
