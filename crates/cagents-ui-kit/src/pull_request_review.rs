@@ -1198,6 +1198,7 @@ impl State {
                         return self.load_discussion();
                     }
                     Err(message) => {
+                        self.pages.manual_refresh = false;
                         if self.load == LoadState::Loading {
                             self.load = LoadState::Failed(message);
                         } else {
@@ -1228,8 +1229,9 @@ impl State {
                     };
                     return ActionTask::batch([open, search]);
                 }
-                if !self.refreshing
-                    && !self.discussion_is_busy()
+                let finishing_manual_refresh =
+                    self.pages.error.is_none() && self.hidden_revalidation_origin().is_some();
+                if !(self.refreshing || finishing_manual_refresh || self.discussion_is_busy())
                     && self.target.as_ref().is_some_and(|target| {
                         crate::github::polling::ready(&target.repository.authority(), false)
                     })
@@ -1775,6 +1777,7 @@ impl State {
             LoadState::Idle => return ActionTask::none(),
         }
         self.notice = None;
+        self.pages.manual_refresh = manual;
         self.start_load()
     }
 
