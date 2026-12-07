@@ -98,8 +98,18 @@ open_channel() {
 # The app reads its theme only at startup: close the window, write the
 # theme, and start the app again.
 relaunch() {
-    evidence drive click "$((width - 33)),21" >/dev/null
-    evidence drive wait Projects --gone --timeout 20 >/dev/null || :
+    # A click can land while the window is settling and do nothing; close
+    # until the window is gone, since relaunch refuses an app still running.
+    local closed=false
+    for _ in 1 2 3; do
+        evidence drive hover 1,1 >/dev/null
+        evidence drive click "$((width - 33)),21" >/dev/null
+        if evidence drive wait Projects --gone --timeout 15 >/dev/null 2>&1; then
+            closed=true
+            break
+        fi
+    done
+    [ "$closed" = true ] || { printf '%s\n' 'activity-timeline-scene: the app window did not close' >&2; exit 1; }
     sleep 1
     evidence env sh -c 'set -e
         settings=$XDG_CONFIG_HOME/cagents-development/settings.toml
@@ -107,7 +117,7 @@ relaunch() {
         touch "$settings"
         sed -i "/^app_theme *=/d" "$settings"
         printf "app_theme = \"%s\"\n%s\n" "$1" "$(cat "$settings")" >"$settings"' sh "$1"
-    evidence relaunch >/dev/null 2>&1 &
+    evidence relaunch >"$CAGENTS_EVIDENCE_TASK/relaunch-$1.log" 2>&1 &
     evidence drive wait Projects --timeout 60 >/dev/null
     sleep 2
 }
