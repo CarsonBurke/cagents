@@ -1054,6 +1054,8 @@ class HeldCommand(unittest.TestCase):
         self.env = os.environ | {
             "CAGENTS_BUILD_LOCK": str(self.lock),
             "CAGENTS_BUILD_SLOTS": "1",
+            "CAGENTS_BUILD_EXTRA_SHARES": "0",
+            "CAGENTS_BUILD_YIELD": "0",
             "CARGO_BUILD_JOBS": "1",
             # This copy of the gate, not a newer installed one, building here.
             "CAGENTS_BUILD_INSTALLED_GATE": "",
@@ -1061,7 +1063,9 @@ class HeldCommand(unittest.TestCase):
             # A gate these tests kill leaves its command directory behind.
             "TMPDIR": str(self.root),
         }
-        self.env.pop("CAGENTS_BUILD_SLOT_HELD", None)
+        for inherited in ("CAGENTS_BUILD_SLOT_HELD", "CAGENTS_BUILD_ADMISSION_TIMEOUT_SECONDS",
+                          "CAGENTS_BUILD_ADMISSION_DEADLINE"):
+            self.env.pop(inherited, None)
         self.children = []
         self.descendants = []
         self.addCleanup(self.cleanup_processes)
@@ -1460,8 +1464,10 @@ exec sleep {10 * HANG_GUARD}
         queue = os.path.realpath(f"{self.lock}.queue")
 
         def requesting():
-            status = gate.poll()
-            self.assertIsNone(status, f"gate exited with status {status} before requesting a slot")
+            exit_info = os.waitid(os.P_PID, gate.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            if exit_info is not None:
+                # Keep the leader unreaped until fixture cleanup stops the group.
+                self.fail(f"gate exited with status {exit_info.si_status} before requesting a slot")
             parents = [gate.pid]
             found = False
             for parent in parents:
