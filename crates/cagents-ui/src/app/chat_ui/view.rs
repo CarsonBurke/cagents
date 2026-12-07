@@ -6411,14 +6411,8 @@ impl Runtime {
                             ),
                         };
                     let highlighted = chosen == Some(index);
-                    let mut button =
-                        menu_row(
-                        MenuLead::Column(Some(icon)),
-                        label.clone(),
-                        description,
-                        None,
-                        highlighted,
-                    )
+                    let lead = MenuLead::Column(Some(icon));
+                    let mut button = menu_row(lead, label.clone(), description, None, highlighted)
                         .id(card_control_id(target.card, row.id()))
                         .on_press_maybe(pressed);
                     button = button.name(name.map_or(label, Cow::Borrowed));

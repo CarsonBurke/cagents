@@ -18,13 +18,15 @@ use cosmic::widget::markdown;
 
 /// One row each: the conversation's title, then where it ran, with when
 /// and its state at the trailing edge. The switcher's rows are as tall.
-/// The rows keep the list grid's gutter, as the search field above them
-/// does, so the field's edge, glyph and placeholder line up with the rows'
-/// highlights, icons and titles; see `design::list`.
+/// The rows keep the list grid's gutter, with the scrollbar's rail inside
+/// it, as the search field above them does, so the field's edges, glyph and
+/// placeholder line up with the rows' highlights, icons and titles; see
+/// `design::list`.
 pub(super) const ROWS: UniformRows = UniformRows {
     height: 52.0,
     gap: space::XXS,
     padding: design::list::GUTTER,
+    rail_in_padding: true,
 };
 /// The list beside a preview: a share of the panel, so titles get the room a
 /// wide panel has, between these widths. Without a preview it takes the
@@ -244,8 +246,14 @@ impl Cagents {
             header = header.push(resume_reaches(scope, &state.counts));
         }
         for unlisted in self.resume_unlisted() {
+            // Text, so on the title's column; the field and the reach
+            // control keep the edge they share with the rows' highlights.
             header = header.push(
-                design::caption(unlisted).class(cosmic::theme::Text::Custom(design::warning_text)),
+                widget::container(
+                    design::caption(unlisted)
+                        .class(cosmic::theme::Text::Custom(design::warning_text)),
+                )
+                .padding([0.0, design::list::INSET]),
             );
         }
         widget::column::with_children(vec![

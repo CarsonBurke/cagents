@@ -930,13 +930,17 @@ impl<'a> View<'a> {
                 .project(project, id)
                 .map_or_else(skipped, |project| self.folder(project)),
             Entry::Empty { project, id } => self.project(project, id).map_or_else(skipped, |p| {
-                design::caption(match &p.unreachable {
-                    Some(reason) => format!("This project could not be read: {reason}"),
-                    None if p.reloading => "Reading checkouts…".to_owned(),
-                    None => "No checkouts listed yet.".to_owned(),
-                })
-                .class(cosmic::theme::Text::Custom(design::muted_text))
-                .width(Length::Fill)
+                // On the name column, under the project's name.
+                widget::container(
+                    design::caption(match &p.unreachable {
+                        Some(reason) => format!("This project could not be read: {reason}"),
+                        None if p.reloading => "Reading checkouts…".to_owned(),
+                        None => "No checkouts listed yet.".to_owned(),
+                    })
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .width(Length::Fill),
+                )
+                .padding(Padding::ZERO.left(ROW_INSET + design::list::TEXT_INDENT))
                 .into()
             }),
         }
@@ -945,15 +949,18 @@ impl<'a> View<'a> {
     /// The project's name and path, how many worktrees it has and how many
     /// agents work in its checkouts, and its own actions.
     fn project_heading(&self, project: &'a SidebarProject, first: bool) -> Element<'a, Action> {
-        let icon: Element<'a, Action> = match &project.avatar {
-            Some(handle) => iced::widget::image(handle.clone())
-                .width(20)
-                .height(20)
-                .into(),
+        // An avatar at the icon column's size, like the folder in its
+        // place, so the name after it starts where the checkouts' names do.
+        let icon = crate::ui_controls::icon_slot::<Action>(match &project.avatar {
+            Some(handle) => Element::from(
+                iced::widget::image(handle.clone())
+                    .width(design::list::ICON)
+                    .height(design::list::ICON),
+            ),
             None => widget::icon(Icon::Folder.handle())
                 .size(design::ROW_ICON_SIZE)
                 .into(),
-        };
+        });
         let worktrees = project
             .worktrees
             .iter()

@@ -1528,7 +1528,7 @@ impl Cagents {
             return Some(
                 widget::container(widget::column::with_children(children).spacing(space::S))
                     .class(overlay_card())
-                    .padding(space::L)
+                    .padding(20)
                     .width(RECORDER_WIDTH)
                     .into(),
             );
