@@ -1081,12 +1081,28 @@ impl Cagents {
             // A channel being deleted is not somewhere to go; its row offers
             // nothing, and this refuses anything that raced it.
             Action::Open(id) if self.channel_ui.is_deleting(id) => Task::none(),
-            Action::Open(id) => self.show_channel_with_default(
-                id,
-                false,
-                TerminalStartIntent::Background,
-                DurableChange::Navigation,
-            ),
+            Action::Open(id) => {
+                // Going to the channel already open goes back to the pane
+                // last chosen there, not one the pointer crossed on its way
+                // to the sidebar. Callers going to a pane of their own focus
+                // it themselves, so only this plain open does this.
+                let back = match self.remembered_focus() {
+                    Some(card)
+                        if self.durable.active_channel == Some(id)
+                            && self.workspace.focused() != Some(card) =>
+                    {
+                        self.focus_workspace_card(card)
+                    }
+                    _ => Task::none(),
+                };
+                let scope = self.show_channel_with_default(
+                    id,
+                    false,
+                    TerminalStartIntent::Background,
+                    DurableChange::Navigation,
+                );
+                Task::batch([back, scope])
+            }
             Action::Delete(id) => self.begin_channel_deletion(id, false),
             Action::RequestDelete(id) => self.begin_channel_deletion(id, true),
             Action::ConfirmDelete => {
