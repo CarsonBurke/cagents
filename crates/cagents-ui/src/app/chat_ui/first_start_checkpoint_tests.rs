@@ -243,6 +243,76 @@ fn a_device_first_send_waits_for_the_current_permission_answer() {
 }
 
 #[test]
+fn a_device_first_send_without_permission_confirmation_returns_to_the_composer() {
+    let (mut app, _directory, card, target) = fixture_for_provider(Provider::Codex);
+    let (target, attempt, result) = checkpoint(app.start_chat_draft(target));
+    drop(app.draft_start_checkpointed(target, attempt, result));
+    let start = app.chat_ui.attempt(card).unwrap().target;
+    let queued = app
+        .chat_card_runtime_mut(target)
+        .unwrap()
+        .queued
+        .as_mut()
+        .unwrap();
+    queued.device_permission = Some("read-only".into());
+
+    let handle = super::tests::fixture_handle(&app, card, None);
+    handle.replace_snapshot_for_test(Snapshot {
+        ready: true,
+        permission_mode: None,
+        ..Default::default()
+    });
+    drop(app.handle_chat_ui(Action::Ready(
+        start,
+        Ready(Arc::new(Mutex::new(Some(Ok(handle))))),
+    )));
+    let current = runtime(&app, card).target;
+    drop(app.dispatch_queued(current));
+
+    let draft = runtime(&app, card);
+    assert!(draft.is_draft());
+    assert_eq!(draft.composer.text(), "First prompt remains local");
+    assert!(draft.queued.is_none());
+    assert!(draft.commands.is_idle());
+    assert!(
+        draft
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("couldn't confirm"))
+    );
+}
+
+#[test]
+fn cancelling_a_local_only_device_first_send_restores_its_inherited_recipe() {
+    let (mut app, _directory, card, target) = fixture_for_provider(Provider::Claude);
+    let (target, attempt, result) = checkpoint(app.start_chat_draft(target));
+    drop(app.draft_start_checkpointed(target, attempt, result));
+    let queued = app
+        .chat_card_runtime_mut(target)
+        .unwrap()
+        .queued
+        .as_mut()
+        .unwrap();
+    assert!(queued.shared_source.is_none());
+    let mut inherited = queued.draft.launch.recipe.clone();
+    inherited.environment.insert(
+        REMEMBERED_DRAFT_PERMISSION.into(),
+        "bypassPermissions".into(),
+    );
+    queued.device_draft_recipe = Some(inherited.clone());
+
+    drop(app.handle_chat_ui(Action::CancelQueued(target)));
+    let draft = runtime(&app, card);
+    assert_eq!(draft.composer.text(), "First prompt remains local");
+    assert_eq!(draft.session.launch.recipe, inherited);
+    assert!(matches!(
+        &app.card_state(card).unwrap().kind,
+        CardKind::Chat(saved) if saved.launch.recipe == inherited
+    ));
+    assert!(draft.queued.is_none());
+}
+
+#[test]
 fn an_unavailable_registry_returns_first_messages_and_keeps_their_saved_drafts() {
     for (waiting_for_channel, reconnects_before_receipt) in
         [(false, false), (false, true), (true, false)]

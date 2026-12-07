@@ -122,7 +122,9 @@ pub fn execute<Admitted>(
                     let mode = if apply_remembered {
                         Some(mode)
                     } else {
-                        draft(&launch.recipe, launch.provider)
+                        draft(&launch.recipe, launch.provider).filter(|fallback| {
+                            !forbids_mode(&launch.recipe, launch.provider, fallback)
+                        })
                     };
                     Reply::DraftPermissionResolved(wire::DraftPermissionResolution {
                         mode,

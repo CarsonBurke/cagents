@@ -246,13 +246,37 @@ pub fn remembered_draft_permission(
             remembered: Some(remembered),
         },
     )?;
+    checked_draft_permission(reply)
+}
+
+fn checked_draft_permission(
+    reply: Reply,
+) -> Result<crate::wire::DraftPermissionResolution, String> {
     match reply {
         Reply::DraftPermissionResolved(resolution) => Ok(resolution),
-        Reply::DraftPermission(mode) => Ok(crate::wire::DraftPermissionResolution {
-            mode,
-            apply_remembered: false,
-        }),
+        Reply::DraftPermission(_) => {
+            Err("Update the device to verify a remembered permission mode.".into())
+        }
         _ => Err(unexpected()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_legacy_draft_preview_cannot_authorize_a_launch_mode() {
+        let legacy = Reply::DraftPermission(Some("bypassPermissions".into()));
+        assert!(checked_draft_permission(legacy).is_err());
+        let verified = crate::wire::DraftPermissionResolution {
+            mode: Some("acceptEdits".into()),
+            apply_remembered: false,
+        };
+        assert_eq!(
+            checked_draft_permission(Reply::DraftPermissionResolved(verified.clone())),
+            Ok(verified)
+        );
     }
 }
 

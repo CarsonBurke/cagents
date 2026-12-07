@@ -15746,13 +15746,21 @@ impl Cagents {
                 let Some(allowed) = preview.device_allows_preference.filter(|_| {
                     preview.matches(provider, &source.launch.recipe) && preview.pending.is_none()
                 }) else {
+                    let reason = if preview.pending.is_some() {
+                        "Checking permission settings on the device. Your message is still in the composer."
+                    } else {
+                        "Choose a permission mode if the device can't verify the remembered one. Your message is still in the composer."
+                    };
                     let check = self.read_draft_permission(target, true);
-                    let kept = self.decline_send(
-                        target,
-                        "Checking permission settings on the device. Your message is still in the composer.",
-                    );
+                    let kept = self.decline_send(target, reason);
                     return Task::batch([check, kept]);
                 };
+                if preview.mode.is_none() {
+                    return self.decline_send(
+                        target,
+                        "Choose a permission mode before sending. The device couldn't confirm a fallback for this draft.",
+                    );
+                }
                 clear_draft_permission_override(recipe, provider);
                 if let Some(account) = account {
                     let Some(shown) = preview.mode.clone() else {
@@ -15979,6 +15987,12 @@ impl Cagents {
         }
         runtime.draft_permission.checking_start = None;
         let same_permission = runtime.chosen_permission_mode() == Some(shown.as_str());
+        if self.refuse_chat_for_deleting_card(target.card) {
+            return Task::none();
+        }
+        if self.pane_transfer_pending(target.card) {
+            return self.decline_send(target, PANE_MOVING);
+        }
         if !same_permission
             || self.chat_start_pending(target.card)
             || !self.draft_start_source_matches(&checkpoint)
@@ -16776,15 +16790,16 @@ impl Cagents {
         if !snapshot.ready {
             return Task::none();
         }
-        if let (Some(shown), Some(effective)) = (
-            queued.device_permission.as_deref(),
-            snapshot.permission_mode.as_deref(),
-        ) && !draft_permission_preserves_authority(provider, Some(shown), Some(effective))
-        {
-            return self.revert_chat_draft(
-                target,
-                Some("The provider started with a different permission mode. Review the mode and send again.".into()),
-            );
+        if let Some(shown) = queued.device_permission.as_deref() {
+            let effective = snapshot.permission_mode.as_deref();
+            if !draft_permission_preserves_authority(provider, Some(shown), effective) {
+                let reason = if effective.is_some() {
+                    "The provider started with a different permission mode. Review the mode and send again."
+                } else {
+                    "The provider couldn't confirm its permission mode. Your message is still in the composer."
+                };
+                return self.revert_chat_draft(target, Some(reason.into()));
+            }
         }
         let waited = queued.since.get_or_insert_with(Instant::now).elapsed();
         if let Some((model, reasoning)) = queued.model.clone() {
@@ -17188,6 +17203,10 @@ impl Cagents {
         }
         if runtime.is_draft() {
             let shared_source = queued.shared_source.clone();
+            let device_candidate = queued
+                .device_draft_recipe
+                .as_ref()
+                .map(|_| queued.draft.clone());
             let draft = runtime.unqueue().expect("cancel has a queued draft");
             self.chat_ui.admission_holds.remove(&target.card);
             if let Some(Phase::Starting(attempt)) = self.chat_ui.phases.remove(&target.card)
@@ -17213,7 +17232,15 @@ impl Cagents {
             }
             return match shared_source {
                 Some(source) => self.restore_unadmitted_first_send(target, source),
-                None => self.adopt_stored_draft_session(target.card),
+                None => {
+                    if device_candidate.is_some_and(|candidate| {
+                        matches!(self.card_state(target.card).map(|state| &state.kind),
+                            Some(CardKind::Chat(saved)) if saved == &candidate)
+                    }) {
+                        self.replace_chat_conversation(target.card, draft);
+                    }
+                    self.adopt_stored_draft_session(target.card)
+                }
             };
         }
         self.revert_chat_draft(target, None)
