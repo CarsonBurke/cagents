@@ -4313,11 +4313,13 @@ fn diagnose_with(
 
 /// Runs this computer's CLI with `--json`: whether it succeeded, and the
 /// JSON result it printed.
-fn cli_json(arguments: &[&str]) -> std::io::Result<(bool, String)> {
+pub(super) fn cli_json(arguments: &[&str]) -> std::io::Result<(bool, String)> {
     let executable = crate::companion::Product::Cli.beside_current()?;
     let output = crate::descriptor_limit::companion(executable)
         .arg("--json")
         .args(arguments)
+        .env_remove(crate::instance::UI_LAUNCH_HANDSHAKE_ENV)
+        .env_remove(crate::instance::UI_LAUNCH_RECOVERY_PROGRESS_ENV)
         .stdin(std::process::Stdio::null())
         .output()?;
     let success = output.status.success();
