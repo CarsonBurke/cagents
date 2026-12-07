@@ -175,13 +175,12 @@ fn pending_proposals(
             Err(error) => return Err(error),
         };
         for visible in proposals {
-            match client.request(Request::Proposal { id: visible.id }) {
-                Ok(Response::Proposal(proposal)) => pending.proposals.push(*proposal),
-                Ok(_) => return Err(unexpected("another automation response")),
-                // Decided or withdrawn since it was listed.
-                Err(ControlError::Remote { .. }) => {}
-                Err(error) => return Err(error),
-            }
+            let Response::Proposal(proposal) =
+                client.request(Request::Proposal { id: visible.id })?
+            else {
+                return Err(unexpected("another automation response"));
+            };
+            pending.proposals.push(*proposal);
         }
     }
     if let Some(error) = refusal
