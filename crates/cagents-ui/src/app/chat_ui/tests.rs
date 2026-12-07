@@ -10340,7 +10340,7 @@ fn enter_while_a_pane_changes_says_what_it_waits_for() {
                 disconnect: None,
                 upgrade_committed: false,
                 resume_committed: false,
-                upgrade_admission: None,
+                shared_attachment: None,
                 reopening_admission: None,
             }))
         }
@@ -24343,7 +24343,7 @@ fn upgraded_identity_is_installed_only_after_its_exact_durable_receipt() {
                 disconnect: None,
                 upgrade_committed: false,
                 resume_committed: false,
-                upgrade_admission: None,
+                shared_attachment: None,
                 reopening_admission: None,
             })),
         );
@@ -24404,7 +24404,7 @@ fn upgraded_identity_is_installed_only_after_its_exact_durable_receipt() {
                     disconnect: None,
                     upgrade_committed: false,
                     resume_committed: false,
-                    upgrade_admission: None,
+                    shared_attachment: None,
                     reopening_admission: None,
                 })),
             );
@@ -29955,8 +29955,9 @@ fn exercise_live_shared_recovery_fixture(mut f: LiveSharedRecovery, reconnect_fi
             .chat_ui
             .attempt(f.card)
             .unwrap()
-            .upgrade_admission
-            .as_ref(),
+            .shared_attachment
+            .as_ref()
+            .map(SharedChatAttachment::session),
         Some(&f.canonical)
     );
     if let Some(old) = old_attempt {
@@ -30120,7 +30121,8 @@ fn project_live_shared_recovery(f: &mut LiveSharedRecovery) -> Target {
         .chat_ui
         .attempt(f.card)
         .expect("strict canonical admission");
-    assert_eq!(attempt.upgrade_admission.as_ref(), Some(&f.canonical));
+    assert!(matches!(&attempt.shared_attachment,
+        Some(SharedChatAttachment::Upgrade(session)) if session == &f.canonical));
     attempt.target
 }
 
@@ -30466,7 +30468,7 @@ fn exercise_retry_selection(f: &mut LiveSharedRecovery, returned: &str) {
     // Failure stashes the draft under the projected canonical pane. Retry
     // now attaches that exact descriptor using the recovered daemon's proof.
     assert_eq!(attempt.session, canonical);
-    assert!(attempt.upgrade_admission.is_none());
+    assert!(attempt.shared_attachment.is_none());
     let retry = attempt.target;
     let message = retry_ready_reply(retry_task);
     let Message::ChatUi(Action::Ready(target, ready)) = &message else {
@@ -30545,12 +30547,95 @@ fn retained_live_model_upgrade_first_identity_and_bound_reset_require_the_same_e
 }
 
 #[test]
+fn a_new_shared_proof_reattaches_without_waiting_for_the_old_recovery_receipt() {
+    if retry_selection_in_isolated_child(
+        "a_new_shared_proof_reattaches_without_waiting_for_the_old_recovery_receipt",
+    ) {
+        return;
+    }
+    for commit_in_flight in [false, true] {
+        let mut f = live_shared_recovery_fixture();
+        let target = project_live_shared_recovery(&mut f);
+        let handle = live_shared_recovery_handle(&f);
+        let old_ready = Message::ChatUi(Action::Ready(
+            target,
+            Ready(Arc::new(Mutex::new(Some(Ok(handle))))),
+        ));
+        let late = if commit_in_flight {
+            let receipt = account_commit_reply(f.app.update(old_ready));
+            assert!(matches!(
+                receipt,
+                Message::ChatUi(Action::UpgradeCommitted(_, _, Ok(())))
+            ));
+            receipt
+        } else {
+            old_ready
+        };
+        let mut model = f.model.clone();
+        model.sequence += 1;
+        model.views[0].revision += 1;
+        let CardKind::Chat(reissued) = &mut model.views[0].panes[0].kind else {
+            unreachable!()
+        };
+        reissued.proof.as_mut().unwrap().host_incarnation = "reissued-daemon".into();
+        let reissued = reissued.clone();
+        let (socket, peer) = exact_retry_peer(
+            reissued.clone(),
+            Snapshot {
+                session_id: reissued.launch.session_id.clone(),
+                ready: true,
+                ..Snapshot::default()
+            },
+        );
+        let attach = f.app.update(Message::WorkspaceModelObserved(
+            super::super::workspace_model_sync::ModelUpdate::Read(model),
+        ));
+        let attempt = f
+            .app
+            .chat_ui
+            .attempt(f.card)
+            .expect("the new proof attaches");
+        assert_eq!(attempt.intent, chat::Intent::RestoreExisting);
+        assert!(matches!(&attempt.shared_attachment,
+            Some(SharedChatAttachment::Reissued(session)) if session == &reissued));
+        let replacement = attempt.target;
+        assert_ne!(replacement, target);
+        drop(f.app.update(late));
+        assert_eq!(f.app.chat_ui.attempt(f.card).unwrap().target, replacement);
+        assert_live_recovery_content(&f);
+
+        let ready = retry_ready_reply(attach);
+        let _peer = peer.join().unwrap();
+        std::fs::remove_file(socket).unwrap();
+        drop(f.app.update(ready));
+        assert_live_recovery_content(&f);
+        assert!(chat_runtime(&f.app, f.card).connected());
+        assert_eq!(chat_runtime(&f.app, f.card).session, reissued);
+        assert!(f.app.durable.local_only_cards.is_empty());
+        assert!(f.app.chat_ui.retiring.is_empty());
+        flush_session(&f.app);
+        assert_eq!(
+            f.app
+                .session
+                .as_ref()
+                .unwrap()
+                .operation_store()
+                .load_card(f.card, None)
+                .unwrap()
+                .unwrap()
+                .kind,
+            CardKind::Chat(reissued)
+        );
+    }
+}
+
+#[test]
 fn retained_live_model_upgrade_cannot_activate_unproved_refused_or_superseded_handles() {
     for case in [
         "unproved",
         "writer refusal",
-        "newer canonical before Ready",
-        "newer canonical before writer ACK",
+        "different launch before Ready",
+        "different launch before writer ACK",
         "pane closed elsewhere before writer ACK",
     ] {
         let mut f = live_shared_recovery_fixture();
@@ -30578,8 +30663,14 @@ fn retained_live_model_upgrade_cannot_activate_unproved_refused_or_superseded_ha
             unreachable!()
         };
         next.proof.as_mut().unwrap().host_incarnation = "still-newer-daemon".into();
+        if case.starts_with("different launch") {
+            next.launch
+                .recipe
+                .arguments
+                .push("--different-launch".into());
+        }
         let next = next.clone();
-        if case == "newer canonical before Ready" {
+        if case == "different launch before Ready" {
             drop(f.app.update(Message::WorkspaceModelObserved(
                 super::super::workspace_model_sync::ModelUpdate::Read(newer.clone()),
             )));
@@ -30594,10 +30685,10 @@ fn retained_live_model_upgrade_cannot_activate_unproved_refused_or_superseded_ha
             assert_live_recovery_content(&f);
             assert_eq!(chat_runtime(&f.app, f.card).session, f.source);
             assert!(!chat_runtime(&f.app, f.card).connected());
-        } else if case == "newer canonical before Ready" {
+        } else if case == "different launch before Ready" {
             assert_no_live_upgrade_checkpoint(checkpoint);
-            // Only the proof changed: the same conversation keeps its pane
-            // and draft, and no copy is left beside it.
+            // The same conversation keeps its draft without automatically
+            // attaching a launch configuration this window has not proved.
             assert_draft_kept_without_copy(&mut f, &next);
         } else {
             let receipt = account_commit_reply(checkpoint);
@@ -30674,7 +30765,7 @@ fn retained_live_model_upgrade_does_not_supersede_account_return_or_close_owners
                 disconnect: None,
                 upgrade_committed: false,
                 resume_committed: false,
-                upgrade_admission: None,
+                shared_attachment: None,
                 reopening_admission: None,
             })),
             "return" => Phase::Returning {
@@ -30694,7 +30785,7 @@ fn retained_live_model_upgrade_does_not_supersede_account_return_or_close_owners
                     disconnect: None,
                     upgrade_committed: false,
                     resume_committed: false,
-                    upgrade_admission: None,
+                    shared_attachment: None,
                     reopening_admission: None,
                 }))
             }
@@ -30714,11 +30805,11 @@ fn retained_live_model_upgrade_does_not_supersede_account_return_or_close_owners
         );
         match (&f.app.chat_ui.phases[&f.card], owner) {
             (Phase::Starting(attempt), "account") => {
-                assert!(attempt.recovery.is_some() && attempt.upgrade_admission.is_none())
+                assert!(attempt.recovery.is_some() && attempt.shared_attachment.is_none())
             }
             (Phase::Starting(attempt), "other source") => {
                 assert_ne!(attempt.session, f.source);
-                assert!(attempt.recovery.is_none() && attempt.upgrade_admission.is_none());
+                assert!(attempt.recovery.is_none() && attempt.shared_attachment.is_none());
             }
             (Phase::Returning { .. }, "return") | (Phase::Closing { .. }, "close") => {}
             _ => panic!("{owner} phase changed"),
@@ -30801,7 +30892,7 @@ fn retained_live_model_upgrade_leaves_an_unstarted_source_to_an_ordinary_attachm
         Some(Phase::Starting(attempt))
             if attempt.session == f.canonical
                 && attempt.intent == chat::Intent::Restore
-                && attempt.upgrade_admission.is_none()
+                && attempt.shared_attachment.is_none()
     ));
     assert_eq!(f.app.chat_ui.drafts.get(&f.card), Some(&f.draft));
     assert!(f.app.chat_ui.retiring.is_empty());
@@ -30983,7 +31074,7 @@ fn retained_claude_identity_is_installed_only_after_its_exact_durable_receipt() 
                 disconnect: None,
                 upgrade_committed: false,
                 resume_committed: false,
-                upgrade_admission: None,
+                shared_attachment: None,
                 reopening_admission: None,
             })),
         );
@@ -31064,7 +31155,7 @@ fn retained_claude_identity_is_installed_only_after_its_exact_durable_receipt() 
                     disconnect: None,
                     upgrade_committed: false,
                     resume_committed: false,
-                    upgrade_admission: None,
+                    shared_attachment: None,
                     reopening_admission: None,
                 })),
             );

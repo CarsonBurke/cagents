@@ -489,7 +489,7 @@ impl Cagents {
                 disconnect: None,
                 upgrade_committed: false,
                 resume_committed: false,
-                upgrade_admission: None,
+                shared_attachment: None,
                 reopening_admission: Some((scope, proof.clone())),
             })),
         );
@@ -1233,20 +1233,22 @@ impl Cagents {
         &mut self,
         card: CardId,
     ) -> (Task<Message>, Option<CardId>) {
-        if self
+        let Some(previous) = self
             .chat_ui
             .attempt(card)
-            .is_none_or(|attempt| attempt.upgrade_admission.is_none())
-        {
+            .and_then(|attempt| attempt.shared_attachment.as_ref())
+            .map(|attachment| attachment.session().clone())
+        else {
             return (Task::none(), None);
-        }
+        };
         self.chat_ui.phases.remove(&card);
-        self.retain_shared_upgrade_source(card)
+        self.retain_shared_upgrade_source(card, &previous)
     }
 
     pub(in crate::app) fn retain_shared_upgrade_source(
         &mut self,
         card: CardId,
+        previous: &chat::Session,
     ) -> (Task<Message>, Option<CardId>) {
         let Some(pane) = self
             .card_state(card)
@@ -1283,6 +1285,32 @@ impl Cagents {
             })
         {
             let listed = listed.clone();
+            if let CardKind::Chat(canonical) = &listed.kind
+                && let Some(proof) = canonical.proof.as_ref().filter(|proof| proof.is_complete())
+                && previous.proof.as_ref().is_some_and(HostSessionProof::is_complete)
+                && source.proof.as_ref().is_some_and(HostSessionProof::is_complete)
+                && exact_reopening_successor(previous, canonical, proof)
+                && exact_reopening_successor(&source, canonical, proof)
+                && self.shared_chat_close(card, canonical).is_none()
+                && self.workspace_write_admission().is_some()
+                && !self.shared_views.quarantined.contains(&card)
+            {
+                // Only the daemon proof changed, including relative to the
+                // draft's source. Follow the exact published descriptor with
+                // an attach-only request and keep the same editor while it runs.
+                if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
+                    runtime.connection = Connection::Connecting;
+                }
+                if let Some(state) = self.card_state_mut(card) {
+                    state.kind = listed.kind.clone();
+                }
+                let task = self.start_shared_chat_attachment(
+                    card,
+                    source,
+                    SharedChatAttachment::Reissued(canonical.clone()),
+                );
+                return (task, None);
+            }
             return self.admit_shared_chat_inner(&listed, false, true);
         }
         // Otherwise the card's own pane may already be retired or replaced,
@@ -1297,9 +1325,9 @@ impl Cagents {
     ) -> bool {
         self.chat_ui
             .attempt(pane.id)
-            .and_then(|attempt| attempt.upgrade_admission.as_ref())
+            .and_then(|attempt| attempt.shared_attachment.as_ref())
             .is_some_and(
-                |canonical| !matches!(&pane.kind, CardKind::Chat(session) if session == canonical),
+                |attachment| !matches!(&pane.kind, CardKind::Chat(session) if session == attachment.session()),
             )
     }
 
@@ -1322,7 +1350,7 @@ impl Cagents {
                 !matches!(phase, Phase::Starting(attempt)
                     if attempt.session == runtime.session
                         && attempt.recovery.is_none()
-                        && attempt.upgrade_admission.is_none())
+                        && attempt.shared_attachment.is_none())
             })
         {
             return;
@@ -1400,7 +1428,11 @@ impl Cagents {
             return (
                 Task::batch([
                     presentation,
-                    self.start_shared_chat_upgrade(pane.id, source, canonical.clone()),
+                    self.start_shared_chat_attachment(
+                        pane.id,
+                        source,
+                        SharedChatAttachment::Upgrade(canonical.clone()),
+                    ),
                 ]),
                 None,
             );
