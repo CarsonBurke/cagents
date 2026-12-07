@@ -491,7 +491,7 @@ pub(super) fn listed(state: &State, account: &AccountState) -> bool {
     let usage = account.usage();
     !account.account.is_system()
         || (usage.absent_since.is_none()
-            && state.installed.get(&account.account.provider) != Some(&false)
+            && !state.cli_missing(account.account.provider)
             && (usage.present || usage.failure.is_some()))
 }
 
