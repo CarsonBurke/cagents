@@ -47,7 +47,9 @@ impl<'cb> Terminal<'cb> {
     pub fn new(options: Options) -> Result<Self> {
         let mut raw = std::ptr::null_mut();
         // SAFETY: a null allocator selects the library's default.
-        from_result(unsafe { ffi::ghostty_terminal_new(std::ptr::null(), &raw mut raw, options.cols, options.rows) })?;
+        from_result(unsafe {
+            ffi::ghostty_terminal_new(std::ptr::null(), &raw mut raw, options.cols, options.rows)
+        })?;
         let inner = NonNull::new(raw).ok_or(Error::OutOfMemory)?;
         let effects = NonNull::from(Box::leak(Box::<Effects<'cb>>::default()));
         let terminal = Self {
@@ -77,7 +79,9 @@ impl<'cb> Terminal<'cb> {
     fn get<T>(&self, data: ffi::TerminalData::Type) -> Result<T> {
         let mut value = MaybeUninit::<T>::zeroed();
         // SAFETY: each caller names the type its query writes.
-        from_result(unsafe { ffi::ghostty_terminal_get(self.as_raw(), data, value.as_mut_ptr().cast()) })?;
+        from_result(unsafe {
+            ffi::ghostty_terminal_get(self.as_raw(), data, value.as_mut_ptr().cast())
+        })?;
         // SAFETY: a successful query initialized the value.
         Ok(unsafe { value.assume_init() })
     }
@@ -85,7 +89,8 @@ impl<'cb> Terminal<'cb> {
     fn get_optional<T>(&self, data: ffi::TerminalData::Type) -> Result<Option<T>> {
         let mut value = MaybeUninit::<T>::zeroed();
         // SAFETY: as in `get`.
-        let result = unsafe { ffi::ghostty_terminal_get(self.as_raw(), data, value.as_mut_ptr().cast()) };
+        let result =
+            unsafe { ffi::ghostty_terminal_get(self.as_raw(), data, value.as_mut_ptr().cast()) };
         // SAFETY: a value is present only when the query initialized it.
         Ok(from_optional_result(result, value)?.map(|value| unsafe { value.assume_init() }))
     }
@@ -100,7 +105,13 @@ impl<'cb> Terminal<'cb> {
 
     /// Resizes the grid, reflowing wrapped lines. The cell size in pixels
     /// answers size reports.
-    pub fn resize(&mut self, cols: u16, rows: u16, cell_width_px: u32, cell_height_px: u32) -> Result<()> {
+    pub fn resize(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        cell_width_px: u32,
+        cell_height_px: u32,
+    ) -> Result<()> {
         // SAFETY: the terminal is live.
         let result = from_result(unsafe {
             ffi::ghostty_terminal_resize(self.as_raw(), cols, rows, cell_width_px, cell_height_px)
@@ -126,16 +137,23 @@ impl<'cb> Terminal<'cb> {
     pub fn grid_ref(&self, point: Point) -> Result<GridRef<'_>> {
         let mut grid_ref = ffi::GridRef::default();
         // SAFETY: the terminal is live.
-        from_result(unsafe { ffi::ghostty_terminal_grid_ref(self.as_raw(), point.into(), &raw mut grid_ref) })?;
+        from_result(unsafe {
+            ffi::ghostty_terminal_grid_ref(self.as_raw(), point.into(), &raw mut grid_ref)
+        })?;
         // SAFETY: the reference came from this terminal, which it borrows.
         Ok(unsafe { GridRef::from_raw(grid_ref) })
     }
 
     /// Whether `mode` is set.
     pub fn mode(&self, mode: Mode) -> Result<bool> {
-        let mut config = ffi::TerminalModeConfig { mode: mode.0, value: false };
+        let mut config = ffi::TerminalModeConfig {
+            mode: mode.0,
+            value: false,
+        };
         // SAFETY: MODE reads and writes a GhosttyTerminalModeConfig.
-        from_result(unsafe { ffi::ghostty_terminal_get(self.as_raw(), Data::MODE, (&raw mut config).cast()) })?;
+        from_result(unsafe {
+            ffi::ghostty_terminal_get(self.as_raw(), Data::MODE, (&raw mut config).cast())
+        })?;
         Ok(config.value)
     }
 
@@ -147,7 +165,9 @@ impl<'cb> Terminal<'cb> {
         };
         let mut result = ffi::TerminalCompressionResult::UNSUPPORTED;
         // SAFETY: the terminal is live.
-        from_result(unsafe { ffi::ghostty_terminal_compress(self.as_raw(), mode, &raw mut result) })?;
+        from_result(unsafe {
+            ffi::ghostty_terminal_compress(self.as_raw(), mode, &raw mut result)
+        })?;
         Ok(match result {
             ffi::TerminalCompressionResult::PENDING => CompressionResult::Pending,
             ffi::TerminalCompressionResult::COMPLETE => CompressionResult::Complete,
@@ -159,7 +179,9 @@ impl<'cb> Terminal<'cb> {
     pub fn compression_activity(&self) -> Result<CompressionActivity> {
         let mut activity = 0;
         // SAFETY: the terminal is live.
-        from_result(unsafe { ffi::ghostty_terminal_compression_activity(self.as_raw(), &raw mut activity) })?;
+        from_result(unsafe {
+            ffi::ghostty_terminal_compression_activity(self.as_raw(), &raw mut activity)
+        })?;
         Ok(CompressionActivity(activity))
     }
 
@@ -256,9 +278,18 @@ impl<'cb> Terminal<'cb> {
         self.color(Data::COLOR_BACKGROUND_DEFAULT)
     }
 
-    fn set_color(&mut self, option: ffi::TerminalOption::Type, color: Option<RgbColor>) -> Result<&mut Self> {
+    fn set_color(
+        &mut self,
+        option: ffi::TerminalOption::Type,
+        color: Option<RgbColor>,
+    ) -> Result<&mut Self> {
         let color = color.map(ffi::ColorRgb::from);
-        self.set_pointer(option, color.as_ref().map_or(std::ptr::null(), |color| std::ptr::from_ref(color).cast()))?;
+        self.set_pointer(
+            option,
+            color
+                .as_ref()
+                .map_or(std::ptr::null(), |color| std::ptr::from_ref(color).cast()),
+        )?;
         Ok(self)
     }
 
@@ -279,12 +310,14 @@ impl<'cb> Terminal<'cb> {
 
     /// The palette, with the program's changes.
     pub fn color_palette(&self) -> Result<Palette> {
-        self.get::<RawPalette>(Data::COLOR_PALETTE).map(Palette::from)
+        self.get::<RawPalette>(Data::COLOR_PALETTE)
+            .map(Palette::from)
     }
 
     /// The palette the program's resets return to.
     pub fn default_color_palette(&self) -> Result<Palette> {
-        self.get::<RawPalette>(Data::COLOR_PALETTE_DEFAULT).map(Palette::from)
+        self.get::<RawPalette>(Data::COLOR_PALETTE_DEFAULT)
+            .map(Palette::from)
     }
 
     /// Sets the palette resets return to, or restores Ghostty's.
@@ -292,7 +325,9 @@ impl<'cb> Terminal<'cb> {
         let palette = palette.map(RawPalette::from);
         self.set_pointer(
             Opt::COLOR_PALETTE,
-            palette.as_ref().map_or(std::ptr::null(), |palette| palette.as_ptr().cast()),
+            palette
+                .as_ref()
+                .map_or(std::ptr::null(), |palette| palette.as_ptr().cast()),
         )?;
         Ok(self)
     }
@@ -485,8 +520,14 @@ impl ColorScheme {
     pub fn encode_report(self, buf: &mut [u8]) -> Result<usize> {
         let mut written = 0;
         // SAFETY: `buf` is writable for its length.
-        let result =
-            unsafe { ffi::ghostty_color_scheme_report_encode(self.into_raw(), buf.as_mut_ptr(), buf.len(), &raw mut written) };
+        let result = unsafe {
+            ffi::ghostty_color_scheme_report_encode(
+                self.into_raw(),
+                buf.as_mut_ptr(),
+                buf.len(),
+                &raw mut written,
+            )
+        };
         from_result_with_len(result, written)
     }
 }
@@ -627,7 +668,11 @@ mod tests {
         let replies = RefCell::new(Vec::new());
         let mut terminal = terminal(0);
         terminal
-            .on_title_changed(|terminal| titles.borrow_mut().push(terminal.title().unwrap().to_owned()))
+            .on_title_changed(|terminal| {
+                titles
+                    .borrow_mut()
+                    .push(terminal.title().unwrap().to_owned())
+            })
             .unwrap()
             .on_pty_write(|_, bytes| replies.borrow_mut().extend_from_slice(bytes))
             .unwrap();
@@ -661,7 +706,10 @@ mod tests {
         terminal.vt_write(b"1\r\n2\r\n3\r\n4\r\n5");
         assert_eq!(terminal.scrollback_rows().unwrap(), 2);
         assert_eq!(terminal.total_rows().unwrap(), 5);
-        assert_eq!((terminal.cursor_x().unwrap(), terminal.cursor_y().unwrap()), (1, 2));
+        assert_eq!(
+            (terminal.cursor_x().unwrap(), terminal.cursor_y().unwrap()),
+            (1, 2)
+        );
         terminal.scroll_viewport(ScrollViewport::Top);
         assert_eq!(terminal.scrollbar().unwrap().offset, 0);
         let red = RgbColor { r: 255, g: 0, b: 0 };

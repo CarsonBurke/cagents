@@ -1,4 +1,3 @@
-use cagents_window_store::StateStore;
 use super::*;
 use cagents::{
     model::OperationId,
@@ -8,6 +7,7 @@ use cagents::{
     },
 };
 use cagents_ui_kit::pull_request_review::CheckoutTarget;
+use cagents_window_store::StateStore;
 
 #[derive(Clone)]
 pub(crate) struct Journal(Arc<StateStore>);
