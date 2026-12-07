@@ -59,13 +59,18 @@ fn candidates(prompt: &str, mut has_image: bool) -> impl Iterator<Item = (usize,
     let command_title = command.and_then(|(name, arguments, _)| {
         candidate(&format!("{name} {arguments}"), false, has_image, None)
     });
-    let (references, rendered) = if command.is_none() && prompt.contains("]:") {
-        reference_markup(prompt)
+    let markup = if command.is_none() && prompt.contains("]:") {
+        parse_link_markup(prompt)
     } else {
-        (Vec::new(), None)
+        None
     };
-    let mut references = references.into_iter().peekable();
-    let mut rendered = rendered.map(|spans| spans.into_iter().peekable());
+    let mut markup = markup.map(|parsed| {
+        (
+            parsed.links.into_iter().peekable(),
+            parsed.visible.into_iter().peekable(),
+            parsed.metadata,
+        )
+    });
     let mut offset = 0;
     let mut fence = None;
     let mut context_depth = 0usize;
@@ -78,11 +83,23 @@ fn candidates(prompt: &str, mut has_image: bool) -> impl Iterator<Item = (usize,
             let line = source
                 .strip_suffix('\n')
                 .map_or(source, |line| line.strip_suffix('\r').unwrap_or(line));
-            let referenced = replace_references(line, start, &mut references);
-            let text = without_image_placeholders(&referenced.display);
-            let with_image = matches!(text, Cow::Owned(_));
-            let text = without_markdown_links(&text);
-            let source = if referenced.unlinked.is_some() {
+            let cleaned;
+            let (text, with_image) = if let Some((links, _, metadata)) = markup.as_mut() {
+                if metadata
+                    .iter()
+                    .any(|span| span.start < offset && start < span.end)
+                {
+                    return None;
+                }
+                replace_parsed_links(line, start, links)
+            } else {
+                cleaned = without_image_placeholders(line);
+                (
+                    without_markdown_links(&cleaned),
+                    matches!(cleaned, Cow::Owned(_)),
+                )
+            };
+            let source = if markup.is_some() && text.unlinked.is_some() {
                 line
             } else {
                 &text.display
@@ -119,26 +136,16 @@ fn candidates(prompt: &str, mut has_image: bool) -> impl Iterator<Item = (usize,
             if context_depth != 0 || source.starts_with("# AGENTS.md") || source.starts_with('<') {
                 return None;
             }
-            if let Some(rendered) = rendered.as_mut() {
-                while rendered.peek().is_some_and(|span| span.end <= start) {
-                    rendered.next();
+            if let Some((_, visible, _)) = markup.as_mut() {
+                while visible.peek().is_some_and(|span| span.end <= start) {
+                    visible.next();
                 }
-                if referenced.unlinked.is_none()
-                    && !rendered.peek().is_some_and(|span| span.start < offset)
+                if text.unlinked.is_none()
+                    && !visible.peek().is_some_and(|span| span.start < offset)
                 {
                     return None;
                 }
             }
-            let unlinked_prose = referenced
-                .unlinked
-                .as_deref()
-                .map(without_image_placeholders);
-            let unlinked_reference = unlinked_prose.as_deref().map(without_markdown_links);
-            let unlinked = unlinked_reference
-                .as_ref()
-                .map_or(text.unlinked.as_deref(), |line| {
-                    Some(line.unlinked.as_deref().unwrap_or(&line.display))
-                });
             if !quoted && with_image {
                 has_image = true;
             }
@@ -146,7 +153,7 @@ fn candidates(prompt: &str, mut has_image: bool) -> impl Iterator<Item = (usize,
                 text.display.trim().trim_start_matches(['>', ' ']),
                 quoted,
                 has_image || with_image,
-                unlinked,
+                text.unlinked.as_deref(),
             )
         });
     command_title.into_iter().chain(lines)
@@ -404,73 +411,100 @@ struct MarkdownTitleLine<'a> {
     unlinked: Option<String>,
 }
 
-struct ReferenceMarkup {
+struct LinkMarkup {
     span: Range<usize>,
     label: String,
 }
 
+#[derive(Default)]
+struct ParsedPrompt {
+    links: Vec<LinkMarkup>,
+    visible: Vec<Range<usize>>,
+    metadata: Vec<Range<usize>>,
+}
+
 /// Use the same reference grammar as the transcript, including definitions
 /// after the request. Only this path needs a document-wide parse.
-fn reference_markup(prompt: &str) -> (Vec<ReferenceMarkup>, Option<Vec<Range<usize>>>) {
-    let parser = Parser::new(prompt);
-    if parser.reference_definitions().iter().next().is_none() {
-        return (Vec::new(), None);
-    }
-    let mut markup = Vec::new();
-    let mut rendered = Vec::new();
-    let mut reference: Option<ReferenceMarkup> = None;
+fn parse_link_markup(prompt: &str) -> Option<ParsedPrompt> {
+    let parser = Parser::new_ext(prompt, crate::pull_request_signals::scope::MARKDOWN_OPTIONS);
+    let has_definitions = parser.reference_definitions().iter().next().is_some();
+    let mut parsed = ParsedPrompt::default();
+    let mut link: Option<LinkMarkup> = None;
+    let mut metadata = false;
     for (event, span) in parser.into_offset_iter() {
-        // The parser omits every definition from its output, including
-        // repeated definitions it did not choose as the destination.
+        match event {
+            Event::Start(Tag::MetadataBlock(_)) => {
+                parsed.metadata.push(span);
+                metadata = true;
+                continue;
+            }
+            Event::End(TagEnd::MetadataBlock(_)) => metadata = false,
+            _ => {}
+        }
+        if metadata {
+            continue;
+        }
+        // Reference definitions emit no events. Keep other rendered text so
+        // the candidate scan can skip both definitions and front matter.
         if matches!(
             event,
-            Event::Text(_) | Event::Code(_) | Event::Html(_) | Event::InlineHtml(_)
+            Event::Text(_)
+                | Event::Code(_)
+                | Event::Html(_)
+                | Event::InlineHtml(_)
+                | Event::InlineMath(_)
+                | Event::DisplayMath(_)
         ) {
-            rendered.push(span.clone());
+            parsed.visible.push(span.clone());
         }
-        if let Some(outer) = &mut reference {
+        if let Some(outer) = &mut link {
             match event {
                 Event::End(TagEnd::Link | TagEnd::Image) if span == outer.span => {
-                    markup.extend(reference.take());
+                    parsed.links.extend(link.take());
                 }
-                Event::Text(text) | Event::Code(text) => outer.label.push_str(&text),
+                Event::Text(text) | Event::Code(text) | Event::InlineMath(text) => {
+                    outer.label.push_str(&text);
+                }
                 Event::SoftBreak | Event::HardBreak => outer.label.push(' '),
                 _ => {}
             }
         } else if matches!(
             event,
             Event::Start(Tag::Link { link_type, .. } | Tag::Image { link_type, .. })
-                if matches!(link_type, LinkType::Reference | LinkType::Collapsed | LinkType::Shortcut)
+                if matches!(link_type, LinkType::Inline | LinkType::Reference | LinkType::Collapsed | LinkType::Shortcut)
         ) {
-            reference = Some(ReferenceMarkup {
+            link = Some(LinkMarkup {
                 span,
                 label: String::new(),
             });
         }
     }
-    (markup, Some(rendered))
+    (has_definitions || !parsed.metadata.is_empty()).then_some(parsed)
 }
 
-fn replace_references<'a>(
+fn replace_parsed_links<'a>(
     line: &'a str,
     start: usize,
-    references: &mut std::iter::Peekable<impl Iterator<Item = ReferenceMarkup>>,
-) -> MarkdownTitleLine<'a> {
+    links: &mut std::iter::Peekable<impl Iterator<Item = LinkMarkup>>,
+) -> (MarkdownTitleLine<'a>, bool) {
     let end = start + line.len();
     let mut display = String::new();
     let mut unlinked = String::new();
+    let mut with_image = false;
     let mut at = start;
-    while let Some(entry) = references.peek() {
+    while let Some(entry) = links.peek() {
         if entry.span.end <= at {
-            references.next();
+            links.next();
         } else if entry.span.start >= end {
             break;
         } else {
             if entry.span.start >= at {
-                let unchanged = &line[at - start..entry.span.start - start];
-                display.push_str(unchanged);
+                let unchanged =
+                    without_image_placeholders(&line[at - start..entry.span.start - start]);
+                with_image |= matches!(unchanged, Cow::Owned(_));
+                display.push_str(&unchanged);
                 display.push_str(&entry.label);
-                unlinked.push_str(unchanged);
+                unlinked.push_str(&unchanged);
             }
             unlinked.push(' ');
             at = entry.span.end.min(end);
@@ -479,19 +513,22 @@ fn replace_references<'a>(
             }
         }
     }
-    if at == start {
-        return MarkdownTitleLine {
-            display: Cow::Borrowed(line),
+    let remaining = without_image_placeholders(&line[at - start..]);
+    with_image |= matches!(remaining, Cow::Owned(_));
+    let title = if at == start {
+        MarkdownTitleLine {
+            display: remaining,
             unlinked: None,
-        };
-    }
-    let remaining = &line[at - start..];
-    display.push_str(remaining);
-    unlinked.push_str(remaining);
-    MarkdownTitleLine {
-        display: Cow::Owned(display),
-        unlinked: Some(unlinked),
-    }
+        }
+    } else {
+        display.push_str(&remaining);
+        unlinked.push_str(&remaining);
+        MarkdownTitleLine {
+            display: Cow::Owned(display),
+            unlinked: Some(unlinked),
+        }
+    };
+    (title, with_image)
 }
 
 /// A Markdown link, such as the `[$solve-task](/home/me/.codex/skills/…)`
@@ -776,6 +813,43 @@ mod tests {
         assert_eq!(
             channel_title_from_prompt(&prompt).as_deref(),
             Some("Audit [the release queue] before deployment"),
+        );
+    }
+
+    #[test]
+    fn title_links_ignore_definitions_inside_transcript_metadata() {
+        for boundary in ["---", "+++"] {
+            let prompt = format!(
+                "{boundary}\n[logs]: https://example.org/ignored\n```\n{boundary}\n\nCompare [logs] with the report."
+            );
+            assert_eq!(
+                channel_title_from_prompt(&prompt).as_deref(),
+                Some("Compare [logs] with the report"),
+                "{boundary} metadata"
+            );
+            assert_eq!(
+                first_title_line(&prompt).as_deref(),
+                Some("Compare [logs] with the report")
+            );
+        }
+    }
+
+    #[test]
+    fn title_links_preserve_rendered_labels_alongside_inline_links() {
+        let prompt = r"Compare [a \[beta\]\(preview\)][doc] with [the report](report.md).
+
+[doc]: https://example.org/doc";
+        assert_eq!(
+            channel_title_from_prompt(prompt).as_deref(),
+            Some("Compare a [beta](preview) with the report")
+        );
+
+        let prompt = r"Explain [what \[Image 1\] means][doc] here.
+
+[doc]: https://example.org/doc";
+        assert_eq!(
+            channel_title_from_prompt(prompt).as_deref(),
+            Some("Explain what [Image 1] means here")
         );
     }
 
