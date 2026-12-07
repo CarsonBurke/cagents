@@ -95,11 +95,22 @@ fn server_with_handshake(
     handshake: impl Into<Option<ServerMessage>>,
     serve: impl FnOnce(&mut UnixStream) + Send + 'static,
 ) -> (tempfile::TempDir, PathBuf, JoinHandle<UnixListener>) {
+    let handshake = handshake.into();
+    server_after_hello(move |peer, hello| {
+        if let Some(handshake) = handshake {
+            reply(peer, &hello, handshake);
+        }
+        serve(peer);
+    })
+}
+
+fn server_after_hello(
+    serve: impl FnOnce(&mut UnixStream, ClientEnvelope) + Send + 'static,
+) -> (tempfile::TempDir, PathBuf, JoinHandle<UnixListener>) {
     let directory = tempfile::Builder::new().prefix("dv-").tempdir().unwrap();
     let socket = directory.path().join("selected.sock");
     let listener = crate::descriptor::bind(&socket).unwrap();
     listener.set_nonblocking(true).unwrap();
-    let handshake = handshake.into();
     let worker = thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(3);
         let mut peer = loop {
@@ -117,10 +128,7 @@ fn server_with_handshake(
             .unwrap();
         let hello: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
         assert!(matches!(&hello.request, ClientRequest::Connect { .. }));
-        if let Some(handshake) = handshake {
-            reply(&mut peer, &hello, handshake);
-        }
-        serve(&mut peer);
+        serve(&mut peer, hello);
         assert!(
             read_frame::<ClientEnvelope>(&mut peer).unwrap().is_none(),
             "no additional device request or User authentication after the result"
@@ -200,7 +208,7 @@ fn a_history_check_stops_waiting_for_the_device_handshake_at_its_deadline() {
     .expect("the handshake must use the history deadline");
     assert_eq!(
         failure,
-        ReadFailure::Failed("the device did not answer before the history read deadline".into())
+        ReadFailure::Failed("the device did not answer before the read deadline".into())
     );
     finished(worker);
 }
@@ -225,7 +233,7 @@ fn a_history_check_stops_waiting_for_device_authentication_at_its_deadline() {
     .expect("authentication must use the history deadline");
     assert_eq!(
         failure,
-        ReadFailure::Failed("the device did not answer before the history read deadline".into())
+        ReadFailure::Failed("the device did not answer before the read deadline".into())
     );
     finished(worker);
 }
@@ -277,9 +285,60 @@ fn later_history_requests_use_the_deadline_of_the_same_connection() {
     assert_eq!(
         read.request(Operation::ConversationHistory("second batch".into()))
             .unwrap_err(),
-        ReadFailure::Failed("the device did not answer before the history read deadline".into())
+        ReadFailure::Failed("the device did not answer before the read deadline".into())
     );
     drop(read);
+    finished(worker);
+}
+
+#[cfg(feature = "ui")]
+#[test]
+fn a_device_mention_retires_the_connection_when_its_read_deadline_expires() {
+    use crate::control::ControlError;
+    use crate::repository::RepositoryRequest;
+
+    let checkout = PathBuf::from("/private/checkout");
+    let request = serde_json::to_string(&RepositoryRequest::MentionFiles {
+        worktree: checkout,
+        previous: None,
+    })
+    .unwrap();
+    let expected = request.clone();
+    let (_directory, socket, worker) = server_after_hello(move |peer, hello| {
+        // Let the handshake spend part of this read's budget. The listing
+        // remains unanswered until the client's own deadline closes the stream.
+        thread::sleep(Duration::from_millis(250));
+        reply(
+            peer,
+            &hello,
+            ServerMessage::Response {
+                response: ServerResponse::Connected {
+                    proof: proof(),
+                    resumed: vec![],
+                },
+            },
+        );
+        let auth = authenticate(peer, &Authority::default());
+        accepted(peer, &auth);
+        let operation: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+        assert_eq!(operation.proof, Some(proof()));
+        assert!(matches!(
+            operation.request,
+            ClientRequest::DeviceOperation { operation: Operation::Repository(encoded) }
+                if encoded == expected
+        ));
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(1);
+    assert!(matches!(
+        super::request_read_on_socket_until(
+            &socket,
+            Authority::default(),
+            Operation::Repository(request),
+            deadline,
+        ),
+        Err(ControlError::DeviceReadTimeout),
+    ));
     finished(worker);
 }
 
