@@ -105,6 +105,7 @@ mod terminal_end_ui;
 mod terminal_failure;
 #[cfg(test)]
 mod terminal_output_tests;
+mod terminal_rejoin;
 mod terminal_save;
 mod terminal_ui;
 mod update_resume;
@@ -4169,6 +4170,15 @@ pub enum Message {
         terminal: TerminalId,
         result: Result<RestoredAgentAttachment, String>,
     },
+    /// An attach-only rejoin of a terminal that lost its connection was
+    /// answered (see `terminal_rejoin`).
+    TerminalRejoined {
+        card: CardId,
+        terminal: TerminalId,
+        result: Result<Box<StartedTerminal>, String>,
+    },
+    /// Look for terminals that lost their connection, after a wake.
+    RejoinLostTerminals,
     TerminalHandoffsCommitted {
         result: Result<Vec<(TerminalSession, Result<(), String>)>, String>,
     },
@@ -19417,6 +19427,12 @@ impl Cagents {
                 terminal,
                 result,
             } => self.retained_terminal_attached(card, terminal, result),
+            Message::TerminalRejoined {
+                card,
+                terminal,
+                result,
+            } => self.terminal_rejoined(card, terminal, result),
+            Message::RejoinLostTerminals => self.rejoin_lost_terminals(),
             Message::RestoredAgentAttached {
                 card,
                 terminal,
@@ -21789,6 +21805,12 @@ impl Cagents {
                 // A daemon that answers again is asked for the conversations
                 // that could not reach it while it was away.
                 let reattach = self.chat_daemon_health_changed(Instant::now());
+                // So are the terminals that lost their connection to it.
+                let rejoin = if answered_again {
+                    self.rejoin_lost_terminals()
+                } else {
+                    Task::none()
+                };
                 let confirmation = if !self.daemon_health_ui.health.unavailable()
                     && self.daemon_health_ui.confirmation
                 {
@@ -21796,7 +21818,7 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
-                Task::batch([inspection, confirmation, reattach])
+                Task::batch([inspection, confirmation, reattach, rejoin])
             }
             Message::AcknowledgeSessionRecovery => {
                 if let Some(health) = &mut self.save_health {
