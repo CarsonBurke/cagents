@@ -5823,6 +5823,24 @@ fn named_device_terminal_recovery_replays_once_and_binds_both_reads_to_its_worke
         assert!(message.contains("captured terminal differs"));
         assert!(client.list().unwrap().is_empty());
     }
+    let mut stale_capture = replay();
+    stale_capture
+        .open
+        .as_mut()
+        .unwrap()
+        .capture
+        .as_mut()
+        .unwrap()
+        .registry = uuid::Uuid::new_v4();
+    assert!(matches!(
+        client.recover_terminal_on_device(stale_capture),
+        Err(crate::control::ControlError::Remote {
+            code: ProtocolErrorCode::ViewConflict,
+            ..
+        })
+    ));
+    assert!(client.list().unwrap().is_empty());
+
     let worker = client
         .recover_terminal_on_device(replay())
         .unwrap()
@@ -5830,14 +5848,12 @@ fn named_device_terminal_recovery_replays_once_and_binds_both_reads_to_its_worke
     assert!(worker.started_here);
     assert_eq!(worker.session.predecessor, Some(source.id));
     assert!(!worker.worker.is_nil());
+    // As in an ordinary shared Retry, the admitting daemon retains the
+    // original pane until the window attaches the worker and saves its source.
     let model = client.read_workspace_model().unwrap();
-    assert!(model.views.iter().any(|view| {
-        view.scope == scope
-            && view.panes.iter().any(|row| {
-                row.id == pane
-                    && matches!(&row.kind, CardKind::Terminal(session) if session.id == worker.session.id)
-            })
-    }));
+    let view = model.views.iter().find(|view| view.scope == scope).unwrap();
+    let pane = view.panes.iter().find(|row| row.id == pane).unwrap();
+    assert!(matches!(&pane.kind, CardKind::Terminal(saved) if saved.id == source.id));
     assert_eq!(client.list().unwrap().len(), 1);
     assert!(
         !client.list().unwrap()[0].attached,
