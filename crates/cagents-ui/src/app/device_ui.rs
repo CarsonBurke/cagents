@@ -2603,9 +2603,14 @@ impl Cagents {
                             kind,
                             closes.get(&key).copied().flatten(),
                         ) {
+                            let browse = queued_browse.map_or_else(Task::none, |path| {
+                                self.device_ui.linked_file = None;
+                                self.device_ui.linked_fragment = None;
+                                self.start_device_operation(Operation::List { path }, read)
+                            });
                             self.device_ui.notice =
                                 Some("Could not open the project. Try opening it again.".into());
-                            return Task::none();
+                            return browse;
                         }
                         let chose = std::mem::take(&mut self.device_ui.choosing);
                         if !read.path_edited && queued_browse.is_none() {
@@ -5128,6 +5133,8 @@ mod tests {
     fn opening_a_project_replaces_the_previous_directory_listing_even_on_failure() {
         for succeeds in [true, false] {
             let mut app = loaded_file();
+            let (publisher, requests) = super::super::workspace_model_sync::test_model_channel();
+            app.workspace_model_tx = publisher;
             drop(app.update_device(Action::DiscardChanges));
             app.device_ui.entries = vec![crate::device_service::Entry {
                 name: "old-file".into(),
@@ -5146,6 +5153,13 @@ mod tests {
                     kind: ProjectKind::Git,
                 }),
             }));
+            let request = requests.try_recv_request().unwrap();
+            assert!(matches!(
+                request.edit,
+                crate::workspace_model::ModelEdit::OpenProject { repository, .. }
+                    if repository == Path::new("/remote/other/.git")
+            ));
+            assert!(request.reopen.is_none());
             assert_eq!(app.device_ui.directory, Path::new("/remote/other"));
             assert_eq!(app.device_ui.path, "/remote/draft");
             assert!(app.device_ui.file.is_none());
@@ -5189,8 +5203,10 @@ mod tests {
 
     #[test]
     fn browsing_while_opening_a_project_runs_after_discovery() {
-        for succeeds in [true, false] {
+        for outcome in ["opened", "not a project", "closed while discovering"] {
             let mut app = super::super::tests::context_inspector_test_app(false);
+            let (publisher, requests) = super::super::workspace_model_sync::test_model_channel();
+            app.workspace_model_tx = publisher;
             app.device_ui.open = true;
             drop(app.update_device(Action::Path("/remote/project".into())));
             drop(app.update_device(Action::OpenProject));
@@ -5200,7 +5216,12 @@ mod tests {
             drop(app.update_device(Action::Browse));
             assert_eq!(app.device_ui.generation, generation);
 
-            let result = if succeeds {
+            if outcome == "closed while discovering" {
+                app.workspace_model
+                    .closed_projects
+                    .push("/remote/project/.git".into());
+            }
+            let result = if outcome != "not a project" {
                 Ok(Reply::Project {
                     path: "/remote/project".into(),
                     key: "/remote/project/.git".into(),
@@ -5210,16 +5231,27 @@ mod tests {
                 Err("Not a project folder".into())
             };
             drop(app.update_device(Action::Loaded { generation, result }));
-            if succeeds {
+            if outcome == "opened" {
+                let request = requests.try_recv_request().unwrap();
+                assert!(matches!(
+                    request.edit,
+                    crate::workspace_model::ModelEdit::OpenProject { repository, .. }
+                        if repository == Path::new("/remote/project/.git")
+                ));
+                assert!(request.reopen.is_none());
                 assert_eq!(
                     app.active_workspace.as_deref(),
                     Some(Path::new("/remote/project"))
                 );
             } else {
-                assert_eq!(
-                    app.device_ui.notice.as_deref(),
-                    Some("Not a project folder")
-                );
+                assert!(requests.try_recv_request().is_err());
+                assert!(app.active_workspace.is_none());
+                let notice = if outcome == "not a project" {
+                    "Not a project folder"
+                } else {
+                    "Could not open the project. Try opening it again."
+                };
+                assert_eq!(app.device_ui.notice.as_deref(), Some(notice));
             }
             assert!(
                 matches!(&app.device_ui.pending, Some(Operation::List { path })
@@ -7626,6 +7658,8 @@ mod tests {
         .unwrap();
         crate::device::select(Some("chooser-test")).unwrap();
         let mut app = super::super::tests::context_inspector_test_app(false);
+        let (publisher, requests) = super::super::workspace_model_sync::test_model_channel();
+        app.workspace_model_tx = publisher;
         // Open repository is a project chooser on the device.
         drop(app.update(Message::OpenRepository));
         assert!(app.device_ui.open);
@@ -7693,6 +7727,13 @@ mod tests {
                 kind: ProjectKind::Git,
             }),
         }));
+        let request = requests.try_recv_request().unwrap();
+        assert!(matches!(
+            request.edit,
+            crate::workspace_model::ModelEdit::OpenProject { repository, .. }
+                if repository == Path::new("/srv/device-only/demo/.git")
+        ));
+        assert!(request.reopen.is_none());
         assert!(!app.device_ui.open);
         assert!(!app.device_ui.choosing);
         assert!(!app.device_ui.busy);
