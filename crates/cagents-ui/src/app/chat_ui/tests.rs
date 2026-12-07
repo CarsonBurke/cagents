@@ -15605,7 +15605,11 @@ fn resume_waits_for_the_exact_stopped_conversations_identity_to_publish() {
         match outcome {
             "confirmed" => drop(app.apply_workspace_model_update(acknowledge)),
             "replaced and returned" => {
-                let (replacement, _) = with_another_conversation(&previous, true);
+                let mut replacement = previous.clone();
+                let CardKind::Chat(peer) = &mut replacement.kind else {
+                    unreachable!()
+                };
+                peer.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
                 let mut replaced = original;
                 replaced.revision += 1;
                 replaced.panes[0] = replacement.clone();

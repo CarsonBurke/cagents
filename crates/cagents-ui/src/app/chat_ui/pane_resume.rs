@@ -1,5 +1,5 @@
 //! A stopped conversation can learn its confirmed identity before publication.
-use cosmic::Task;
+use cosmic::app::Task;
 
 use crate::{
     model::{CardId, CardKind},
