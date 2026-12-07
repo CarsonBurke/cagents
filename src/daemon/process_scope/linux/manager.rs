@@ -15,10 +15,7 @@ use std::{
 
 use serde_json::Value;
 
-use super::{
-    ENROLLMENT_TEST_EVIDENCE, POLL, Refused, manager_runtime, wait_for_scope_call,
-    workload::cgroup_path,
-};
+use super::{POLL, Refused, manager_runtime, wait_for_scope_call, workload::cgroup_path};
 
 /// Bounds each per-unit call of a collection, and settling a request given
 /// up on.
@@ -124,11 +121,9 @@ pub(super) struct Scope {
     /// When the unit last became active, in CLOCK_MONOTONIC microseconds.
     pub(super) active_since: u64,
     pub(super) control_group: String,
-    /// The scope's result at observation time, independent of its start job.
-    result: Option<String>,
 }
 
-fn scope(path: &str, deadline: Instant, include_result: bool) -> io::Result<Scope> {
+fn scope(path: &str, deadline: Instant) -> io::Result<Scope> {
     let unit = busctl(
         &[
             "get-property",
@@ -141,20 +136,16 @@ fn scope(path: &str, deadline: Instant, include_result: bool) -> io::Result<Scop
         ],
         deadline,
     )?;
-    let properties = [
-        "get-property",
-        "org.freedesktop.systemd1",
-        path,
-        "org.freedesktop.systemd1.Scope",
-        "ControlGroup",
-        "Result",
-    ];
-    let property_count = if include_result {
-        properties.len()
-    } else {
-        properties.len() - 1
-    };
-    let scope = busctl(&properties[..property_count], deadline)?;
+    let scope = busctl(
+        &[
+            "get-property",
+            "org.freedesktop.systemd1",
+            path,
+            "org.freedesktop.systemd1.Scope",
+            "ControlGroup",
+        ],
+        deadline,
+    )?;
     let [active_state, job, active_since] = unit.as_slice() else {
         return Err(malformed());
     };
@@ -170,10 +161,6 @@ fn scope(path: &str, deadline: Instant, include_result: bool) -> io::Result<Scop
             .as_str()
             .ok_or_else(malformed)?
             .to_owned(),
-        result: scope
-            .get(1)
-            .and_then(|result| result["data"].as_str())
-            .map(str::to_owned),
     })
 }
 
@@ -229,11 +216,8 @@ impl std::fmt::Display for WithdrawalObservation {
         if let Some(scope) = &self.last_scope {
             write!(
                 formatter,
-                "Last systemd scope state was {:?}, with scope result {:?}, job {}, and cgroup {:?}.",
-                scope.active_state,
-                scope.result.as_deref().unwrap_or("unknown"),
-                scope.job,
-                scope.control_group
+                "Last systemd scope state was {:?}, with job {} and cgroup {:?}.",
+                scope.active_state, scope.job, scope.control_group
             )?;
         } else {
             write!(formatter, "No systemd scope state was available.")?;
@@ -263,7 +247,7 @@ pub(super) fn withdraw(
         let Some(path) = unit_path(unit, deadline)? else {
             return Ok(None);
         };
-        let current = scope(&path, deadline, ENROLLMENT_TEST_EVIDENCE)?;
+        let current = scope(&path, deadline)?;
         // A process systemd placed late is enrolled, whatever is empty.
         if current.job == 0
             && let Ok(membership) = membership()
@@ -340,7 +324,7 @@ pub(super) fn collect_empty_scopes(age: Duration) -> io::Result<usize> {
         else {
             continue;
         };
-        let Ok(current) = scope(path, call(), false) else {
+        let Ok(current) = scope(path, call()) else {
             continue;
         };
         if !running_for(&current, age, monotonic_now()) {
@@ -368,7 +352,6 @@ mod tests {
             job,
             active_since: 0,
             control_group: "/app.slice/cagents-session-x.scope".into(),
-            result: Some("success".into()),
         }
     }
 
@@ -419,14 +402,12 @@ mod tests {
             "No systemd scope state was available."
         );
 
-        let mut failed = scope("failed", 0);
-        failed.result = Some("resources".into());
         let observed = WithdrawalObservation {
-            last_scope: Some(failed),
+            last_scope: Some(scope("failed", 0)),
             cancelled_job: Some(37),
         }
         .to_string();
-        assert!(observed.contains(r#"state was "failed", with scope result "resources", job 0"#));
+        assert!(observed.contains(r#"state was "failed", with job 0"#));
         assert!(observed.contains("/app.slice/cagents-session-x.scope"));
         assert!(observed.contains("Systemd accepted cancellation of job 37."));
     }

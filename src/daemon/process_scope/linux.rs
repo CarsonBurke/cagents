@@ -4,7 +4,7 @@ use std::{
     fs,
     io::{self, Read},
     os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
+        fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
         unix::{ffi::OsStrExt, net::UnixStream, process::CommandExt},
     },
     path::Path,
@@ -686,12 +686,17 @@ fn confirm_scope_membership(
     }
 }
 
-fn scope_start_job(stdout: impl Read) -> Option<u64> {
-    // The successful busctl call returns just one job object path. Read
-    // its bounded reply only when the kernel membership check timed out.
-    let mut reply = String::new();
-    stdout.take(512).read_to_string(&mut reply).ok()?;
-    let reply: serde_json::Value = serde_json::from_str(&reply).ok()?;
+fn scope_start_job(mut stdout: impl AsFd + Read) -> Option<u64> {
+    // The helper has exited and its single reply fits in one bounded read.
+    // A concurrent fork can still retain the write end until it execs.
+    crate::descriptor::set_nonblocking(stdout.as_fd()).ok()?;
+    let mut reply = [0; 512];
+    let length = stdout.read(&mut reply).ok()?;
+    parse_scope_start_job(&reply[..length])
+}
+
+fn parse_scope_start_job(reply: &[u8]) -> Option<u64> {
+    let reply: serde_json::Value = serde_json::from_slice(reply).ok()?;
     reply["data"][0]
         .as_str()?
         .strip_prefix("/org/freedesktop/systemd1/job/")?
@@ -1262,6 +1267,23 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::Other);
     }
     #[test]
+    fn diagnostic_job_reply_does_not_wait_for_a_retained_pipe_writer() {
+        use std::io::Write;
+
+        let job = br#"{"type":"o","data":["/org/freedesktop/systemd1/job/37"]}"#;
+        for (reply, expected) in [(job.as_slice(), Some(37)), (b"".as_slice(), None)] {
+            let (reader, mut writer) = std::io::pipe().unwrap();
+            writer.write_all(reply).unwrap();
+            let (done, observed) = std::sync::mpsc::channel();
+            let run = thread::spawn(move || done.send(scope_start_job(reader)).unwrap());
+            let result = observed.recv_timeout(Duration::from_secs(2));
+            drop(writer);
+            run.join().unwrap();
+            assert_eq!(result.unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn successful_request_requires_exact_confirmed_membership() {
         let job_reply = br#"{"type":"o","data":["/org/freedesktop/systemd1/job/37"]}"#;
         let now = Instant::now();
@@ -1270,7 +1292,7 @@ mod tests {
             now,
             now,
             || Ok("/app.slice/other.scope".into()),
-            || scope_start_job(job_reply.as_slice()),
+            || parse_scope_start_job(job_reply),
         )
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
