@@ -39,7 +39,7 @@ fn terminal_transcript_directory_comes_from_the_negotiated_daemon() {
     use crate::terminal_ipc::{
         ClientEnvelope, ServerEnvelope, ServerMessage,
         capabilities::Capabilities,
-        named::{Frame, NamedEnvelope, Operation, TerminalTranscriptDirectory, read_response},
+        named::{Frame, NamedEnvelope, Operation, TerminalTranscriptDirectory},
         read_frame, write_frame,
     };
     use std::{os::unix::net::UnixStream, thread};
@@ -77,7 +77,11 @@ fn terminal_transcript_directory_comes_from_the_negotiated_daemon() {
         )
         .unwrap();
         write_frame(&mut stream, &request.wire()).unwrap();
-        match read_response(&mut stream).unwrap().unwrap() {
+        let reply = FrameCodec::new(MAX_FRAME_BYTES)
+            .read_decoding(&mut stream, Frame::decode)
+            .unwrap()
+            .unwrap();
+        match reply {
             Frame::Named(reply) if negotiated => {
                 assert_eq!(reply.request_id, 2);
                 assert_eq!(reply.proof, proof);
