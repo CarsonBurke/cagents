@@ -15726,6 +15726,12 @@ impl Cagents {
             .is_some_and(|id| self.update_holds_turns(id))
     }
 
+    pub(super) fn set_chat_drop_hover(&mut self, target: Target, hovering: bool) {
+        if let Some(runtime) = self.chat_runtime_mut(target) {
+            runtime.drop_hover = hovering;
+        }
+    }
+
     fn chat_runtime_mut(&mut self, target: Target) -> Option<&mut Runtime> {
         match self.cards.get_mut(&target.card) {
             Some(CardRuntime::Chat(runtime)) if runtime.target == target => Some(runtime),
@@ -22849,11 +22855,7 @@ impl Cagents {
                 return iced::clipboard::write(text).map(cosmic::Action::App);
             }
             Action::Tick => {}
-            Action::DropHover(target, hovering) => {
-                if let Some(runtime) = self.chat_runtime_mut(target) {
-                    runtime.drop_hover = hovering;
-                }
-            }
+            Action::DropHover(target, hovering) => self.set_chat_drop_hover(target, hovering),
             Action::ClearCopied(target, at) => {
                 if let Some(runtime) = self.chat_runtime_mut(target)
                     && runtime
