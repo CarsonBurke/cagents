@@ -441,6 +441,11 @@ fn codex_draft_permission_mode(recipe: &LaunchRecipe, requirements_file: &Path) 
         }
     }
     let requirements = codex_requirements(requirements_file).unwrap_or_default();
+    if requirements.contains_key("allowed_permission_profiles") {
+        // Managed profiles select their own sandbox even when legacy limits
+        // are also present. The provider reports the effective policy.
+        return None;
+    }
     let sandbox_modes = codex_allowlist(&requirements, "allowed_sandbox_modes");
     if sandbox_modes.is_some_and(|allowed| !allows(allowed, "read-only")) {
         return None;
@@ -640,6 +645,22 @@ mod tests {
             codex_draft_permission_mode(&recipe, &requirements).as_deref(),
             Some("readOnly")
         );
+        fs::write(
+            &requirements,
+            "allowed_approval_policies = ['on-request', 'untrusted']\n\
+             allowed_sandbox_modes = ['read-only', 'workspace-write']\n\
+             [allowed_permission_profiles]\n\
+             ':read-only' = true\n\
+             ':workspace' = true",
+        )
+        .unwrap();
+        assert_eq!(codex_draft_permission_mode(&recipe, &requirements), None);
+
+        fs::write(
+            &requirements,
+            "allowed_approval_policies = ['on-request', 'untrusted']\nallowed_sandbox_modes = ['read-only', 'workspace-write']",
+        )
+        .unwrap();
         recipe.arguments = vec!["--sandbox".into(), "danger-full-access".into()];
         assert_eq!(codex_draft_permission_mode(&recipe, &requirements), None);
 
