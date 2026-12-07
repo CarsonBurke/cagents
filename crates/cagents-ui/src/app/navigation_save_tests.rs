@@ -150,8 +150,8 @@ async fn sidebar_navigation_and_camera_checkpoint_without_saving_settings() {
     assert_eq!(store.load_window_view().unwrap().as_deref(), Some(saved.as_str()));
 }
 
-#[test]
-fn orderly_close_saves_pending_navigation_when_settings_cannot_be_read() {
+#[tokio::test]
+async fn orderly_close_saves_pending_navigation_when_settings_cannot_be_read() {
     let directory = tempfile::tempdir().unwrap();
     let settings_file = directory.path().join("settings.toml");
     let unreadable = b"[unclosed";
@@ -180,7 +180,9 @@ fn orderly_close_saves_pending_navigation_when_settings_cannot_be_read() {
     assert!(app.window_view_save_pending);
     assert!(store.load_window_view().unwrap().is_none());
 
-    drop(app.update(Message::WindowCloseRequested(window)));
+    let reply = window_close::close_save_reply(app.update(Message::WindowCloseRequested(window))).await;
+    assert!(app.exit.is_none());
+    drop(app.update(reply));
     assert!(app.exit.is_some());
     drop(app);
 

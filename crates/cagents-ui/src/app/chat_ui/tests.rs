@@ -31938,7 +31938,7 @@ fn a_close_the_exit_does_not_hear_is_reported_at_the_next_launch() {
         let receipt = app.durable.stopping_chats[0].close_receipt.unwrap();
         let window = window::Id::unique();
         app.core.set_main_window_id(Some(window));
-        let _ = app.update(Message::WindowCloseRequested(window));
+        let _ = app.commit_application_exit(None);
         let _ = app.update(Message::WindowClosed(window));
         let _ = app.update(Message::LanguageServersReaped);
         assert!(!app.exit.unwrap().is_complete());

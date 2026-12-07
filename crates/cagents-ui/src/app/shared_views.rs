@@ -5067,7 +5067,7 @@ impl Cagents {
         // Held reported titles stay held: publishing them on every view
         // acknowledgment would publish each title again as its own echo.
         let save_timing = measure(Stage::Save);
-        self.save_projected_workspace(presentation, |app| {
+        let _ = self.save_projected_workspace(presentation, |app| {
             let revision =
                 matches!(projection, ViewProjection::All).then(|| app.view_topology_revision());
             if revision.is_some_and(|revision| app.reconciled_publication_still_holds(revision)) {

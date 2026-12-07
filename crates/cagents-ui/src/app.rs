@@ -433,6 +433,7 @@ enum NoticeKey {
     /// Saved panes that still need attention after the window opens.
     StartupPaneRecovery,
     ClipboardRead,
+    WindowCloseSave,
     /// A job whose update could not be verified.
     UpdateVerification(String),
     /// Deleting this channel, which stopped short.
@@ -4126,6 +4127,10 @@ pub enum Message {
     CloseCard(CardId),
     CloseCardUnasked(CardId),
     WindowCloseRequested(window::Id),
+    WindowCloseSaved {
+        attempt: u64,
+        result: Result<(), String>,
+    },
     TerminationRequested,
     CancelTransientWorkClose,
     ReturnToDeviceBeforeClose,
@@ -4571,6 +4576,14 @@ pub enum SourceControlRead {
     Unchanged {
         digest: Option<crate::repository::SnapshotDigest>,
     },
+}
+
+struct WindowCloseSave {
+    window: window::Id,
+    writer: crate::session::WriterIdentity,
+    snapshot: Arc<WorkspaceState>,
+    revision: u64,
+    ready: bool,
 }
 
 /// An application exit in progress.
@@ -5242,6 +5255,9 @@ pub struct Cagents {
     update_flush_pending: bool,
     update_generation: u64,
     update_committed: bool,
+    window_close_save: Option<WindowCloseSave>,
+    window_close_attempt: u64,
+    verified_exit_snapshot: Option<Arc<WorkspaceState>>,
     /// Set once the application has committed to exiting. No later close
     /// request may start the exit again.
     exit: Option<ApplicationExit>,
@@ -8219,8 +8235,12 @@ impl Cagents {
 
     /// Saves the workspace and publishes its views, reported titles included.
     fn persist(&mut self) {
+        let _ = self.persist_workspace();
+    }
+
+    fn persist_workspace(&mut self) -> Option<Arc<WorkspaceState>> {
         self.reported_title_save.cards.clear();
-        self.save_workspace();
+        self.save_workspace_with_view_publication(Self::publish_view_changes)
     }
 
     /// Hands the writer this window's snapshot without projecting shared
@@ -8234,23 +8254,30 @@ impl Cagents {
         if self.snapshot_workspace_scope() {
             self.persist();
         } else {
-            self.save_workspace_with_view_publication(|_| {});
+            let _ = self.save_workspace_with_view_publication(|_| {});
         }
     }
 
     /// [`Self::persist`] that leaves reported titles waiting for their
     /// deferred save held back from shared views.
     fn save_workspace(&mut self) {
-        self.save_workspace_with_view_publication(Self::publish_view_changes);
+        let _ = self.save_workspace_with_view_publication(Self::publish_view_changes);
     }
 
     /// Snapshot the active strip before publishing its exact pane projection.
     /// Shared reconciliation supplies an already projected publication pass.
-    fn save_workspace_with_view_publication(&mut self, publish: impl FnOnce(&mut Self)) {
-        self.save_projected_workspace(false, publish);
+    fn save_workspace_with_view_publication(
+        &mut self,
+        publish: impl FnOnce(&mut Self),
+    ) -> Option<Arc<WorkspaceState>> {
+        self.save_projected_workspace(false, publish)
     }
 
-    fn save_projected_workspace(&mut self, replica: bool, publish: impl FnOnce(&mut Self)) {
+    fn save_projected_workspace(
+        &mut self,
+        replica: bool,
+        publish: impl FnOnce(&mut Self),
+    ) -> Option<Arc<WorkspaceState>> {
         self.shared_views.prune_restoration_requests(&self.durable);
         if !self.durable.pending_terminal_creations.is_empty() {
             let open = self
@@ -8289,8 +8316,9 @@ impl Cagents {
             && self.shared_views.chat_adoptions.is_empty()
         {
             self.mark_replica_snapshot(Instant::now());
+            None
         } else {
-            self.capture_prepared_workspace(true);
+            self.capture_prepared_workspace(true)
         }
     }
 
@@ -8350,7 +8378,7 @@ impl Cagents {
         }
     }
 
-    fn capture_prepared_workspace(&mut self, ordinary: bool) {
+    fn capture_prepared_workspace(&mut self, ordinary: bool) -> Option<Arc<WorkspaceState>> {
         let started =
             tracing::enabled!(target: "cagents::workspace_pipeline", tracing::Level::DEBUG)
                 .then(Instant::now);
@@ -8385,7 +8413,7 @@ impl Cagents {
                     })
             })
             .collect();
-        let offer = self.snapshot_offer(saved, ordinary);
+        let offer = self.snapshot_offer(Arc::clone(&saved), ordinary);
         if let Some(writer) = &self.session {
             let result = if self.shared_views.adoptions.is_empty()
                 && self.shared_views.restorations.is_empty()
@@ -8424,11 +8452,12 @@ impl Cagents {
                 elapsed_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
                 parent, had_replica_debt, accepted, "Prepared a local window snapshot");
         }
+        accepted.then_some(saved)
     }
 
     fn materialize_replica_snapshot(&mut self) {
         if self.replica_capture.pending.is_some() {
-            self.capture_prepared_workspace(false);
+            let _ = self.capture_prepared_workspace(false);
         }
     }
 
@@ -15556,6 +15585,148 @@ impl Cagents {
         self.commit_application_exit(None)
     }
 
+    fn request_window_close(&mut self, window: window::Id) -> Task<Message> {
+        if self.window_close_transient_blocker().is_some() {
+            self.automation_close_generation = self.automation_close_generation.wrapping_add(1);
+            self.transient_work_close = Some(window);
+            return dialog_ui::Question::CloseWithUnsavedWork.focus(
+                widget::Id::new(TRANSIENT_CLOSE_CANCEL),
+                widget::Id::new(TRANSIENT_CLOSE_DISCARD),
+            );
+        }
+        self.transient_work_close = None;
+        let dirty = self.dirty_window_editors().collect();
+        self.begin_dirty_close(DirtyCloseIntent::Application(window), dirty)
+    }
+
+    fn dirty_window_editors(&self) -> impl Iterator<Item = CardId> + '_ {
+        self.durable
+            .cards
+            .iter()
+            .filter(|card| card.existence.is_open())
+            .map(|card| card.id)
+            .filter(|card| {
+                matches!(self.cards.get(card), Some(CardRuntime::Repository(runtime)) if runtime.blocks_navigation())
+            })
+    }
+
+    fn begin_window_close_save(&mut self, window: window::Id) -> Task<Message> {
+        if self.core.main_window_id() != Some(window)
+            || self.exit.is_some()
+            || self.window_close_save.is_some()
+            || self.update_prepared
+        {
+            return Task::none();
+        }
+        let snapshot = self.persist_workspace();
+        let (Some(snapshot), Some(writer)) = (snapshot, self.session.as_ref()) else {
+            self.report_window_close_save_error("Workspace storage is unavailable.".into());
+            return Task::none();
+        };
+        let flush = match writer.request_flush() {
+            Ok(flush) => flush,
+            Err(error) => {
+                self.report_window_close_save_error(error);
+                return Task::none();
+            }
+        };
+        self.window_close_attempt = self.window_close_attempt.wrapping_add(1);
+        let attempt = self.window_close_attempt;
+        self.window_close_save = Some(WindowCloseSave {
+            window,
+            writer: writer.writer_identity(),
+            snapshot,
+            revision: self.replica_capture.generation,
+            ready: false,
+        });
+        cosmic::task::future(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                flush
+                    .recv_timeout(Duration::from_secs(20))
+                    .map_err(|error| format!("Workspace save did not complete: {error}"))?
+            })
+            .await
+            .unwrap_or_else(|error| Err(format!("Workspace save did not complete: {error}")));
+            Message::WindowCloseSaved { attempt, result }
+        })
+    }
+
+    fn report_window_close_save_error(&mut self, error: String) {
+        self.report_notice(
+            TransientNotice::error(
+                "Window could not close because the workspace could not be saved.",
+            )
+            .with_details(format!(
+                "{error} Your work is still open. Close the window again to retry."
+            ))
+            .with_key(NoticeKey::WindowCloseSave)
+            .answering_request(),
+        );
+        self.open_chrome_popup_by_itself(chrome_ui::Popup::Notices);
+    }
+
+    fn window_close_saved(&mut self, attempt: u64, result: Result<(), String>) {
+        let Some(save) = self.window_close_save.as_mut() else {
+            return;
+        };
+        if self.window_close_attempt != attempt {
+            return;
+        }
+        if self.core.main_window_id() != Some(save.window)
+            || !self
+                .session
+                .as_ref()
+                .is_some_and(|writer| writer.owns_writer(&save.writer))
+            || self.durable.id != save.snapshot.id
+        {
+            self.window_close_save = None;
+            return;
+        }
+        match result {
+            Ok(()) => save.ready = true,
+            Err(error) => {
+                self.window_close_save = None;
+                self.report_window_close_save_error(error);
+            }
+        }
+    }
+
+    // Run after the update tail, which can settle pane closes, commit drafts
+    // and queue newer workspace snapshots.
+    fn finish_window_close_save(&mut self) -> Task<Message> {
+        let Some(save) = self.window_close_save.take_if(|save| save.ready) else {
+            return Task::none();
+        };
+        if self.dirty_repository_close.is_some() {
+            return Task::none();
+        }
+        if self.window_close_transient_blocker().is_some()
+            || self.dirty_window_editors().next().is_some()
+        {
+            return self.request_window_close(save.window);
+        }
+        // A newer offer could have coalesced the snapshot the writer received.
+        // Also capture live work whose deferred autosave hasn't run yet.
+        self.snapshot_workspace_scope();
+        let current = self.persistent_workspace();
+        if save.revision != self.replica_capture.generation || save.snapshot != current {
+            return self.begin_window_close_save(save.window);
+        }
+        self.verified_exit_snapshot = Some(current);
+        self.close_application(None)
+    }
+
+    fn commit_application_exit(
+        &mut self,
+        device_placement: Option<device_ui::SwitchPlacement>,
+    ) -> Task<Message> {
+        if self.exit.is_some() {
+            return Task::none();
+        }
+        self.persist();
+        self.close_application(device_placement)
+    }
+
     /// Leaves the application: the window first, the process once the window
     /// is gone and the language servers have actually been reaped.
     ///
@@ -15572,13 +15743,12 @@ impl Cagents {
     /// `rust-analyzer` - and the proc-macro server it owns - from outliving the
     /// application that spawned it. The wait is bounded by the module's own
     /// reap timeout, so a server that refuses to die cannot hold the exit.
-    fn commit_application_exit(
+    fn close_application(
         &mut self,
         device_placement: Option<device_ui::SwitchPlacement>,
     ) -> Task<Message> {
-        if self.exit.is_some() {
-            return Task::none();
-        }
+        self.window_close_save = None;
+        self.notices.resolve(NoticeKey::WindowCloseSave);
         if let Err(error) = crate::performance::chat_stage::flush() {
             tracing::warn!(target: "cagents::chat_stage", error_code = ?error.raw_os_error(),
                 "Could not flush opt-in chat stage measurements");
@@ -15589,9 +15759,6 @@ impl Cagents {
         // launcher waits for this process to release the window lease and
         // starts a fresh window.
         self.activation_rx.close();
-        // `Drop` writes the final state; this snapshot is queued now because
-        // someone who has watched the window close may power off before then.
-        self.persist();
         let reaped = self.lsp.begin_shutdown();
         let reap = cosmic::task::future(async move {
             reaped.await;
@@ -15658,7 +15825,7 @@ impl Cagents {
     ///
     /// libcosmic answers the main window closing with an immediate
     /// `iced::exit()`, which would take the runtime away from the reap that
-    /// [`Self::exit_after_language_servers`] is still waiting on and orphan
+    /// [`Self::close_application`] is still waiting on and orphan
     /// every server not yet stopped. With no main window the close is only a
     /// close; [`Application::view_window`] draws the window empty until iced
     /// removes it.
@@ -15781,7 +15948,7 @@ impl Cagents {
             return match intent {
                 DirtyCloseIntent::PaneGroup => self.close_pane_group(),
                 DirtyCloseIntent::Card(card) => self.dispatch(Message::CloseCard(card)),
-                DirtyCloseIntent::Application(_) => self.exit_after_language_servers(),
+                DirtyCloseIntent::Application(window) => self.begin_window_close_save(window),
                 DirtyCloseIntent::Channel(channel) => self.resume_channel_deletion(channel),
             };
         };
@@ -15946,7 +16113,7 @@ impl Cagents {
             // Called rather than sent: a queued pane could start meanwhile and
             // leave this close, the one the reader just asked for, turned away.
             DirtyCloseIntent::Card(card) => self.dispatch(Message::CloseCard(card)),
-            DirtyCloseIntent::Application(_) => self.exit_after_language_servers(),
+            DirtyCloseIntent::Application(window) => self.begin_window_close_save(window),
             DirtyCloseIntent::Channel(channel) => self.resume_channel_deletion(channel),
         }
     }
@@ -17609,6 +17776,9 @@ impl Application for Cagents {
             update_flush_pending: false,
             update_generation: 0,
             update_committed: false,
+            window_close_save: None,
+            window_close_attempt: 0,
+            verified_exit_snapshot: None,
             exit: None,
             document_tone_stale: false,
             settings,
@@ -18534,6 +18704,15 @@ impl Application for Cagents {
                 oracle_message,
             },
         );
+        let task = if self
+            .window_close_save
+            .as_ref()
+            .is_some_and(|save| save.ready)
+        {
+            Task::batch([task, self.finish_window_close_save()])
+        } else {
+            task
+        };
         self.sync_refresh_reconciliation_deadline();
         self.attention_scope_changed = enclosing_scope_changed;
         task
@@ -19894,30 +20073,17 @@ impl Cagents {
                 }
                 // libcosmic reports the closed window through this same
                 // request, and a second close must not reopen the exit.
-                if self.exit.is_some() || self.dirty_repository_close.is_some() {
+                if self.exit.is_some()
+                    || self.window_close_save.is_some()
+                    || self.dirty_repository_close.is_some()
+                {
                     return Task::none();
                 }
-                if self.window_close_transient_blocker().is_some() {
-                    self.automation_close_generation =
-                        self.automation_close_generation.wrapping_add(1);
-                    self.transient_work_close = Some(window);
-                    return dialog_ui::Question::CloseWithUnsavedWork.focus(
-                        widget::Id::new(TRANSIENT_CLOSE_CANCEL),
-                        widget::Id::new(TRANSIENT_CLOSE_DISCARD),
-                    );
-                }
-                self.transient_work_close = None;
-                let dirty = self
-                    .durable
-                    .cards
-                    .iter()
-                    .filter(|card| card.existence.is_open())
-                    .map(|card| card.id)
-                    .filter(|card| {
-                        matches!(self.cards.get(card), Some(CardRuntime::Repository(runtime)) if runtime.blocks_navigation())
-                    })
-                    .collect::<VecDeque<_>>();
-                self.begin_dirty_close(DirtyCloseIntent::Application(window), dirty)
+                self.request_window_close(window)
+            }
+            Message::WindowCloseSaved { attempt, result } => {
+                self.window_close_saved(attempt, result);
+                Task::none()
             }
             // A session manager can end the process regardless of any close
             // question. Persist through the usual exit while it can finish.
@@ -21626,7 +21792,14 @@ impl Cagents {
 impl Drop for Cagents {
     fn drop(&mut self) {
         self.latency.abandon_pending();
-        self.persist();
+        // A verified exit already saved the workspace. Keep the last-chance
+        // save for forced exits and any work that changed during teardown.
+        if self.verified_exit_snapshot.take().is_none_or(|verified| {
+            self.snapshot_workspace_scope();
+            self.persistent_workspace() != verified
+        }) {
+            self.persist();
+        }
         self.fold_settings_drafts();
         if let Err(error) = self.save_settings_now() {
             crate::diagnostics::record(crate::diagnostics::Event::SettingsFailed {
