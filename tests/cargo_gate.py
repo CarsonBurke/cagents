@@ -1390,15 +1390,15 @@ exec sleep {10 * HANG_GUARD}
                 return True
         return False
 
-    def assert_gate_queues(self, *command, env=None):
+    def assert_gate_queues(self, command=None, *, pass_fds=()):
         child = subprocess.Popen(
-            [*command, str(self.gate), "exec", "true"], env=env or self.env,
+            command if command is not None else [str(self.gate), "exec", "true"],
+            env=self.env, pass_fds=pass_fds,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
         )
         self.children.append(child)
         self.addCleanup(self.end_group, child.pid)
-        time.sleep(1)
-        self.assertIsNone(child.poll(), "the gate must queue")
+        self.wait_for_gate_request(child)
 
     def test_a_flock_further_up_still_counts_as_the_callers_slot(self):
         script = f'"{self.gate}" exec true; :'
@@ -1422,12 +1422,14 @@ exec sleep {10 * HANG_GUARD}
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.hold_slot_elsewhere()
-        self.assert_gate_queues("flock", "--close", str(second))
+        self.assert_gate_queues(["flock", "--close", str(second), str(self.gate), "exec", "true"])
 
     def test_flock_on_the_queue_or_another_file_is_not_a_slot(self):
         self.hold_slot_elsewhere()
         for name in (".queue", ".cost", ".1.queue", ".00"):
-            self.assert_gate_queues("flock", "--close", f"{self.lock}{name}")
+            self.assert_gate_queues([
+                "flock", "--close", f"{self.lock}{name}", str(self.gate), "exec", "true",
+            ])
 
     def test_flock_through_a_symlink_counts_as_the_callers_slot(self):
         link = self.root / "link.lock"
@@ -1441,32 +1443,15 @@ exec sleep {10 * HANG_GUARD}
         other = self.root / "other.lock"
         self.hold_slot_elsewhere()
         with self.lock.open("a") as opened:
-            child = subprocess.Popen(
+            self.assert_gate_queues(
                 ["flock", "--close", str(other), str(self.gate), "exec", "true"],
-                env=self.env, pass_fds=(opened.fileno(),),
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+                pass_fds=(opened.fileno(),),
             )
-        self.children.append(child)
-        self.addCleanup(self.end_group, child.pid)
-        time.sleep(1)
-        self.assertIsNone(child.poll(), "an open descriptor is not a held slot")
 
     def test_a_leftover_that_is_not_flock_does_not_admit_what_it_starts(self):
         # A held slot on an ancestor that isn't flock, and that closes it for its children.
         script = f'exec 7>>"{self.lock}"; flock 7; "{self.gate}" exec true 7>&-; :'
-        self.assert_gate_queues_script(script)
-
-    def assert_gate_queues_script(self, script):
-        ready = self.root / "started"
-        child = subprocess.Popen(
-            ["sh", "-c", f': > "{ready}"; {script}'], env=self.env,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
-        )
-        self.children.append(child)
-        self.addCleanup(self.end_group, child.pid)
-        self.wait_for(ready.exists, "the holder")
-        time.sleep(1)
-        self.assertIsNone(child.poll(), "only a running flock's slot counts")
+        self.assert_gate_queues(["sh", "-c", script])
 
     def wait_for_gate_request(self, gate):
         """Pin this private gate's waiting tree until its build-host waits on
@@ -1475,6 +1460,8 @@ exec sleep {10 * HANG_GUARD}
         queue = os.path.realpath(f"{self.lock}.queue")
 
         def requesting():
+            status = gate.poll()
+            self.assertIsNone(status, f"gate exited with status {status} before requesting a slot")
             parents = [gate.pid]
             found = False
             for parent in parents:
