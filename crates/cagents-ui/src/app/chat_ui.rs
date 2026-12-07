@@ -12950,6 +12950,17 @@ impl Cagents {
         }
     }
 
+    pub(super) fn chat_only_holds_history(&self, card: CardId, session: &chat::Session) -> bool {
+        self.chat_ui
+            .explicit_starts
+            .get(&card)
+            .is_some_and(|(requested, intent)| {
+                requested == session && *intent == chat::Intent::OpenHistory
+            })
+            || matches!(self.cards.get(&card), Some(CardRuntime::Chat(runtime))
+                if runtime.session.id == session.id && runtime.snapshot.read_only_reason.is_some())
+    }
+
     /// Opens the conversation card `card` holds: its draft, when nothing has
     /// ever run it, or else a connection to it.
     ///

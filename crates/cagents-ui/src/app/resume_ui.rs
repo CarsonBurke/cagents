@@ -2537,8 +2537,21 @@ impl Cagents {
         if !read_history && let Some(refused) = self.refused_close_of(&entry.session) {
             return self.reopen_refused_close(refused);
         }
-        // Includes a pane still being reopened for this conversation.
-        if let Some(card) = self.existing_conversation_card(&entry.session, None) {
+        let recover_draft = !read_history
+            && self
+                .kept_chat_entry(entry.card)
+                .is_some_and(|kept| kept.session.id == entry.session.id);
+        // Includes a pane still being reopened for this conversation. A
+        // detached reader cannot take custody of an explicitly reopened draft.
+        if let Some(card) = self.existing_conversation_card_where(&entry.session, |card| {
+            let CardKind::Chat(session) = &card.kind else {
+                return true;
+            };
+            !recover_draft
+                || !self.durable.local_only_cards.contains(&card.id)
+                || !(self.reopen_awaits_stop_for_history(card.id)
+                    || self.chat_only_holds_history(card.id, session))
+        }) {
             return self.reveal_resume_card(card, &entry.session);
         }
         let local_pending = self.chat_awaiting_admission(entry.card)
@@ -4888,6 +4901,57 @@ mod tests {
         assert_eq!(resumed_session.launch, source.launch);
         assert_eq!(app.held_chat_draft(resumed).map(str::trim), Some(draft));
         assert!(app.held_chat_draft(history).is_none());
+    }
+
+    #[test]
+    fn reopening_a_stopped_panes_draft_does_not_focus_a_detached_reader() {
+        use super::super::chat_ui::tests::{live_chat_in, write};
+
+        for keep_recently_closed in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path().canonicalize().unwrap();
+            let checkout = root.join("checkout");
+            let runtime = root.join("runtime");
+            std::fs::create_dir(&checkout).unwrap();
+            std::fs::create_dir(&runtime).unwrap();
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            app.worktree_protections.use_fixture_runtime(runtime);
+            let original = live_chat_in(
+                &mut app,
+                Provider::Claude,
+                &checkout,
+                Some("7c50b3a3-6f7c-4a41-b4f9-cab5307e692a"),
+            );
+            let draft = "Recover the unsent prompt when the checkout returns";
+            write(&mut app, original, draft);
+            drop(app.update(Message::CloseCard(original)));
+            let stop = app.background_close_for_test(original).unwrap();
+            assert_eq!(app.durable.kept_chat_drafts[&original].text.trim(), draft);
+
+            std::fs::remove_dir(&checkout).unwrap();
+            let entry = app.kept_chat_entry(original).unwrap();
+            drop(app.resume_saved_conversation_with_intent(entry.clone(), true));
+            let history = app.workspace.focused().unwrap();
+            let reader = saved_chat(&app, history).unwrap();
+            assert!(app.reopen_awaits_stop_for_history(history));
+            drop(app.update(Message::ChatUi(chat_ui::Action::Retired(stop, Ok(())))));
+            assert!(!app.reopen_pending(history));
+            assert!(app.chat_only_holds_history(history, &reader));
+            assert!(app.held_chat_draft(history).is_none());
+
+            std::fs::create_dir(&checkout).unwrap();
+            if !keep_recently_closed {
+                app.recently_closed.retain(|(card, _)| card.id != original);
+            }
+            drop(app.reopen_closed_pane(original));
+            let reopened = app.workspace.focused().unwrap();
+            assert_ne!(reopened, original);
+            assert_ne!(reopened, history);
+            assert_eq!(app.held_chat_draft(reopened).map(str::trim), Some(draft));
+            assert_eq!(saved_chat(&app, history), Some(reader));
+            assert!(app.held_chat_draft(history).is_none());
+            assert!(app.kept_chat_entry(original).is_none());
+        }
     }
 
     #[test]
