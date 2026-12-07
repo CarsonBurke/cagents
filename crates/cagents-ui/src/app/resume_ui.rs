@@ -4696,6 +4696,13 @@ mod tests {
 
     #[test]
     fn reselecting_history_after_stop_refusal_preserves_the_actor_and_exact_account() {
+        fn saved_chat(app: &Cagents, card: CardId) -> Option<chat::Session> {
+            match &app.card_state(card)?.kind {
+                CardKind::Chat(session) => Some(session.clone()),
+                _ => None,
+            }
+        }
+
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap();
         let checkout = root.join("returned-checkout");
@@ -4710,7 +4717,7 @@ mod tests {
             &checkout,
             Some("7c50b3a3-6f7c-4a41-b4f9-cab5307e692a"),
         );
-        let source = app.chat_return_session(original).unwrap();
+        let source = saved_chat(&app, original).unwrap();
         drop(app.update(Message::CloseCard(original)));
         let stop = app.background_close_for_test(original).unwrap();
 
@@ -4739,7 +4746,7 @@ mod tests {
         // The checkout came back before the user activated the indexed History row.
         select_history(&mut app, entry.card);
         let card = app.workspace.focused().unwrap();
-        let reader = app.chat_return_session(card).unwrap();
+        let reader = saved_chat(&app, card).unwrap();
         assert!(app.reopen_awaits_stop_for_history(card));
         assert!(app.durable.local_only_cards.contains(&card));
         assert!(app.history_workspace().is_none());
@@ -4749,18 +4756,18 @@ mod tests {
             Err("Stop was refused".into()),
         ))));
         assert!(!app.reopen_pending(card));
-        assert_eq!(app.chat_return_session(card), Some(reader.clone()));
+        assert_eq!(saved_chat(&app, card), Some(reader.clone()));
         assert_eq!(app.refused_close_of(&source), Some(source.id));
 
         select_history(&mut app, entry.card);
         assert_eq!(app.workspace.focused(), Some(card));
-        assert_eq!(app.chat_return_session(card), Some(reader));
+        assert_eq!(saved_chat(&app, card), Some(reader));
         assert_eq!(app.refused_close_of(&source), Some(source.id));
 
         select_history(&mut app, other.card);
         let other_card = app.workspace.focused().unwrap();
         assert_ne!(other_card, card);
-        let other_reader = app.chat_return_session(other_card).unwrap();
+        let other_reader = saved_chat(&app, other_card).unwrap();
         assert_ne!(other_reader.id, other.session.id);
         assert_eq!(other_reader.launch, other.session.launch);
         assert!(app.durable.local_only_cards.contains(&other_card));
@@ -4774,7 +4781,7 @@ mod tests {
         let reopened = app.workspace.focused().unwrap();
         assert_ne!(reopened, card);
         assert_ne!(reopened, other_card);
-        assert_eq!(app.chat_return_session(reopened), Some(source.clone()));
+        assert_eq!(saved_chat(&app, reopened), Some(source.clone()));
         assert!(app.chat_start_began(reopened));
         assert!(app.refused_close_of(&source).is_none());
     }
