@@ -870,6 +870,120 @@ fn oversized_resume_returns_a_correlated_refusal_without_replay() {
 }
 
 #[test]
+fn a_device_mention_stops_its_blocked_git_read_when_the_peer_disconnects() {
+    use crate::device_service::{Operation, Reply};
+    use crate::repository::{MentionFilesRead, RepositoryRequest};
+    use std::{ffi::CString, fs, os::unix::fs::OpenOptionsExt};
+
+    let (proof, host) = panic_test_host("device-mention-disconnect");
+    let directory = crate::fixture_tempdir().unwrap();
+    let blocked = directory.path().join("blocked");
+    let ready = directory.path().join("ready");
+    let git = |worktree: &std::path::Path, args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(worktree)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+    };
+    for worktree in [&blocked, &ready] {
+        fs::create_dir(worktree).unwrap();
+        git(worktree, &["init", "-q", "--template="]);
+    }
+    fs::write(ready.join("checked.txt"), "ready to list").unwrap();
+    let fifo = directory.path().join("blocked-config");
+    let name = CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: the terminated path names a new FIFO within the private fixture.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    git(
+        &blocked,
+        &[
+            "config",
+            "--local",
+            "--add",
+            "include.path",
+            fifo.to_str().unwrap(),
+        ],
+    );
+
+    let connect = |id| {
+        let (stream, peer) = UnixStream::pair().unwrap();
+        stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).unwrap();
+        let host = Arc::clone(&host);
+        let (done, completed) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            serve(peer, id, host);
+            let _ = done.send(());
+        });
+        let (stream, _) = crate::control::ControlClient::from_stream(stream)
+            .unwrap()
+            .into_handshaken_stream();
+        stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).unwrap();
+        (stream, completed, worker)
+    };
+    let listing = |worktree| ClientRequest::DeviceOperation {
+        operation: Operation::Repository(
+            serde_json::to_string(&RepositoryRequest::MentionFiles {
+                worktree,
+                previous: None,
+            })
+            .unwrap(),
+        ),
+    };
+    let (mut stream, completed, worker) = connect(1);
+    wire_control_request(&mut stream, &proof, 2, listing(blocked));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let writer = loop {
+        match fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo)
+        {
+            Ok(writer) => break writer,
+            Err(error)
+                if error.raw_os_error() == Some(libc::ENXIO) && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("the admitted read never opened its Git config: {error}"),
+        }
+    };
+    // Git cannot finish reading this included file while the writer remains
+    // open. Closing the client must release its server before that happens.
+    drop(stream);
+    let cancelled = completed.recv_timeout(Duration::from_secs(5));
+    drop(writer);
+    worker.join().unwrap();
+    cancelled.expect("disconnect must stop Git while its config remains blocked");
+
+    let (mut stream, _, worker) = connect(2);
+    wire_control_request(&mut stream, &proof, 2, listing(ready));
+    stream.shutdown(Shutdown::Write).unwrap();
+    let reply: ServerEnvelope = FrameCodec::new(MAX_FRAME_BYTES)
+        .read(&mut stream)
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.request_id, Some(2));
+    let ServerMessage::Response {
+        response:
+            ServerResponse::DeviceOperation {
+                reply: Reply::Repository(reply),
+            },
+    } = reply.message
+    else {
+        panic!("a new read can finish after the client closes only its write half");
+    };
+    let reply = serde_json::from_str::<crate::repository::RepositoryReply>(&reply)
+        .unwrap()
+        .into_mention_files()
+        .unwrap();
+    assert!(matches!(reply, MentionFilesRead::Listed { paths, .. } if paths == ["checked.txt"]));
+    drop(stream);
+    worker.join().unwrap();
+}
+
+#[test]
 fn a_queued_account_switch_can_be_withdrawn_while_the_daemon_is_busy() {
     let (proof, host) = panic_test_host("withdraw-account-switch");
     let (client, server) = UnixStream::pair().unwrap();

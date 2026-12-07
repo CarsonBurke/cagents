@@ -1,7 +1,10 @@
 use std::{
     io::{self, Read},
     net::Shutdown,
-    os::{fd::AsRawFd, unix::net::UnixStream},
+    os::{
+        fd::{AsFd, AsRawFd},
+        unix::net::UnixStream,
+    },
     sync::{Arc, TryLockError},
     thread,
     time::{Duration, Instant},
@@ -2184,9 +2187,10 @@ fn process_admitted_request(
                         Operation::AccountsRead | Operation::AccountsRefresh => {
                             device_service::accounts(|| drop(_shared))
                         }
-                        Operation::Repository(request) => {
-                            cagents_source_control::device::execute(request)
-                        }
+                        Operation::Repository(request) => cagents_source_control::device::execute(
+                            request,
+                            stream.map(AsFd::as_fd),
+                        ),
                         // A page reads up to hundreds of transcripts, which
                         // must not hold back shutdown or an upgrade, so
                         // reading lets the gate go. Asking an agent starts
