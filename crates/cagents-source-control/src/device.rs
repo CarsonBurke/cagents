@@ -13,7 +13,14 @@ use cagents::process::{CommandSpec, ProcessFailure, ProcessOutput, SystemProcess
 use cagents::repository::{MentionFilesRead, MentionFilesUnavailable};
 use std::{os::fd::BorrowedFd, path::PathBuf};
 
-pub fn execute(request: String, output_peer: Option<BorrowedFd<'_>>) -> Result<Reply, String> {
+pub fn execute(request: String) -> Result<Reply, String> {
+    execute_for_peer(request, None)
+}
+
+pub fn execute_for_peer(
+    request: String,
+    output_peer: Option<BorrowedFd<'_>>,
+) -> Result<Reply, String> {
     serde_json::from_str(&request)
         .map_err(|error| format!("{UNREADABLE_REQUEST}: {error}"))
         .and_then(|request| repository(request, MAX_DEVICE_IMAGE_BYTES, output_peer))

@@ -2194,10 +2194,12 @@ fn process_admitted_request(
                         Operation::AccountsRead | Operation::AccountsRefresh => {
                             device_service::accounts(|| drop(_shared))
                         }
-                        Operation::Repository(request) => cagents_source_control::device::execute(
-                            request,
-                            stream.map(AsFd::as_fd),
-                        ),
+                        Operation::Repository(request) => {
+                            cagents_source_control::device::execute_for_peer(
+                                request,
+                                stream.map(AsFd::as_fd),
+                            )
+                        }
                         // A page reads up to hundreds of transcripts, which
                         // must not hold back shutdown or an upgrade, so
                         // reading lets the gate go. Asking an agent starts
