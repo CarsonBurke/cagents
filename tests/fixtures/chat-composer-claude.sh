@@ -436,7 +436,7 @@ plan_answered() {
         jq -cn --arg session "$session" --arg mode "$mode" '{type:"system",subtype:"status",status:null,permissionMode:$mode,session_id:$session}'
         emit_record "$(jq -cn --arg id "$id" --arg tool "$tool" --arg path "$plan_path" --rawfile plan "$plan_path" '{type:"user",uuid:("fixture-plan-result-"+$id),tool_use_result:{plan:$plan,isAgent:false,filePath:$path},message:{role:"user",content:[{type:"tool_result",tool_use_id:$tool,content:("User has approved your plan. You can now start coding. Start with updating your todo list if applicable\n\nYour plan has been saved to: "+$path+"\nYou can refer back to it if needed during implementation.\n\n## Approved Plan:\n"+$plan)}]}}')"
         emit_record "$(jq -cn --arg id "$id" '{type:"assistant",uuid:("fixture-plan-reply-"+$id),message:{id:("fixture-plan-reply-"+$id),role:"assistant",content:[{type:"text",text:"Plan approved. Starting with the first step."}],usage:{input_tokens:4200,output_tokens:60}}}')"
-        busy=false
+        end_turn
         jq -cn --arg session "$session" --arg turn "$turn" --argjson denials "$plan_denials" \
             '{type:"result",uuid:("fixture-result-"+$turn),subtype:"success",is_error:false,permission_denials:$denials,session_id:$session}'
         session_idle
@@ -494,30 +494,44 @@ plan_answered() {
 # "later" input waits for the turn's end.
 frames_file=$config/fixture-frames.jsonl
 frames_ended=0
-# The control requests the frames sent that are still unanswered, by id.
-open_controls=
+# Keep IDs as JSON strings so all characters survive shell handling.
+open_controls=()
+track_open_control() {
+    local request_id id
+    request_id=$(jq -c '.request_id | strings | select(length > 0)' <<< "$1")
+    [ -n "$request_id" ] || return 0
+    for id in "${open_controls[@]}"; do
+        [ "$id" != "$request_id" ] || return 0
+    done
+    open_controls+=("$request_id")
+}
 # Claude Code 2.1.296 withdraws each permission or question request still
 # waiting when it is interrupted, before it answers the interrupt.
 cancel_open_controls() {
     local id
-    for id in $open_controls; do
-        jq -cn --arg id "$id" '{type:"control_cancel_request",request_id:$id}'
+    for id in "${open_controls[@]}"; do
+        jq -cn --argjson id "$id" '{type:"control_cancel_request",request_id:$id}'
     done
-    open_controls=
+    open_controls=()
 }
-# The person's answer settles a request the frames sent.
-control_answered() {
-    local id kept=
-    for id in $open_controls; do
-        [ "$id" = "$1" ] || kept="$kept $id"
+# An answer or a replayed withdrawal settles a request the frames sent.
+settle_control() {
+    local id kept=()
+    for id in "${open_controls[@]}"; do
+        [ "$id" = "$1" ] || kept+=("$id")
     done
-    open_controls=${kept# }
+    open_controls=("${kept[@]}")
+}
+
+end_turn() {
+    busy=false
+    open_controls=()
 }
 # The turn reads the frames it opened as it began, which the turn log's
 # "frames" line marks, so a scene may then replace the file for the next
 # conversation without this one reading those.
 frames_turn() {
-    local command_uuid=$1
+    local command_uuid=$1 kind
     log_turn frames
     open_tools=
     frames_ended=0
@@ -563,7 +577,7 @@ frames_turn() {
         fi
         if [ "$(printf '%s' "$spec" | jq -r '._end // false')" = true ]; then
             frames_ended=1
-            busy=false
+            end_turn
             return
         fi
         status=$(printf '%s' "$spec" | jq -r '._exit // empty')
@@ -594,11 +608,17 @@ frames_turn() {
             fi
             continue
         fi
+        kind=$(jq -r '.type' <<< "$frame")
+        case $kind in
+            control_request) track_open_control "$frame" ;;
+            control_cancel_request) settle_control "$(jq -c '.request_id' <<< "$frame")" ;;
+            result) open_controls=() ;;
+        esac
         if [ "$(printf '%s' "$frame" | jq -r '._live // false')" = true ]; then
             printf '%s\n' "$frame" | jq -c 'del(._live)'
             continue
         fi
-        case $(printf '%s' "$frame" | jq -r '.type') in
+        case $kind in
             assistant|user)
                 emit_record "$frame"
                 # The main conversation's calls still awaiting a result,
@@ -611,10 +631,6 @@ frames_turn() {
                           - [$blocks[] | select(.type == "tool_result") | .tool_use_id]
                         | join(" ")')
                 fi
-                ;;
-            control_request)
-                printf '%s\n' "$frame"
-                open_controls="$open_controls $(printf '%s' "$frame" | jq -r '.request_id')"
                 ;;
             *) printf '%s\n' "$frame" ;;
         esac
@@ -916,7 +932,7 @@ handle_control() {
     elif [ "$subtype" = interrupt ]; then
         cancel_open_controls
         if [ "$busy" = true ] && [ -e "$config/fixture-stop-without-reply" ]; then
-            busy=false
+            end_turn
             open_tools=
             log_turn interrupted
             jq -cn --arg session "$session" --arg turn "$turn" \
@@ -1041,7 +1057,7 @@ handle_control() {
             queued_frames=()
             for tool in $background_agents; do stop_agent "$tool"; done
             if [ "$busy" = true ]; then
-                busy=false
+                end_turn
                 log_turn interrupted
                 if [ -e "$config/fixture-stop-without-record" ]; then
                     open_tools=
@@ -1060,7 +1076,7 @@ handle_control() {
             # The compaction's end starts what is queued.
             [ "$compacting" = 1 ] && return 0
             sleep "$send_now_delay"
-            busy=false
+            end_turn
             settle_at=
             if [ "$answer" = stopped ]; then
                 record_stop
@@ -1145,7 +1161,7 @@ deliver_queued() {
         jq -cn --arg uuid "$uuid" '{type:"command_lifecycle",command_uuid:$uuid,state:"completed"}'
     done
     # A compaction marked the turn busy; its result ends it.
-    busy=false
+    end_turn
     jq -cn --arg session "$session" --arg turn "$turn" \
         '{type:"result",uuid:("fixture-result-"+$turn),subtype:"success",is_error:false,terminal_reason:"completed",session_id:$session}'
     log_turn succeeded
@@ -1234,7 +1250,7 @@ wait_stream_input() {
             printf -v timeout '%d.%06d' "$((remaining / 1000000))" "$((remaining % 1000000))"
         fi
         if [ "$input_eof" = true ]; then
-            if [ "$eof_mode" = cancel ]; then busy=false; return 1; fi
+            if [ "$eof_mode" = cancel ]; then end_turn; return 1; fi
             sleep "$timeout"
             break
         fi
@@ -1242,13 +1258,13 @@ wait_stream_input() {
             kind=$(printf '%s' "$frame" | jq -r '.type')
             case $kind in
                 control_request) handle_control "$frame" ;;
-                control_response) control_answered "$(printf '%s' "$frame" | jq -r '.response.request_id // ""')" ;;
+                control_response) settle_control "$(jq -c '.response.request_id' <<< "$frame")" ;;
                 user) queue_user "$frame" ;;
             esac
             if [ "$busy" = false ]; then return 1; fi
         fi
         if [ "$input_eof" = true ] && [ "$eof_mode" = cancel ]; then
-            busy=false
+            end_turn
             return 1
         fi
         # A steady flow of controls must not starve the next delta.
@@ -1278,7 +1294,7 @@ stream_reply_turn() {
 settle_first_turn() {
     settle_at=
     if [ "$busy" = true ]; then
-        busy=false
+        end_turn
         jq -cn --arg session "$session" --arg turn "$turn" \
             '{type:"result",uuid:("fixture-result-"+$turn),subtype:"success",is_error:false,session_id:$session}'
         log_turn succeeded
@@ -1297,7 +1313,7 @@ settle_first_turn() {
                     break
                     ;;
                 control_request/*) handle_control "$frame" ;;
-                control_response/) control_answered "$(printf '%s' "$frame" | jq -r '.response.request_id // ""')" ;;
+                control_response/) settle_control "$(jq -c '.response.request_id' <<< "$frame")" ;;
                 user/) queue_user "$frame" ;;
             esac
         done
@@ -1340,7 +1356,7 @@ while next_frame; do
         control_response)
             # Only a proposed plan waits on an answer; see plan_turn.
             request=$(printf '%s' "$frame" | jq -r '.response.request_id // ""')
-            control_answered "$request"
+            settle_control "$(jq -c '.response.request_id' <<< "$frame")"
             case $request in
                 fixture-plan-*) plan_answered "$request" "$(printf '%s' "$frame" | jq -c '.response.response // {}')" ;;
             esac
@@ -1370,7 +1386,7 @@ while next_frame; do
                     + (if $send_now == 1 then {capabilities:["interrupt_send_now_v1"]} else {} end)'
                 if [ -n "$task_scene" ]; then
                     task_receipt_turn
-                    busy=false
+                    end_turn
                     continue
                 fi
                 # Optional provider failure for a prompt with an image, settled
@@ -1446,7 +1462,7 @@ while next_frame; do
                         settle_at=$((${EPOCHREALTIME/./} + first_turn_seconds * 1000000))
                     fi
                 else
-                    busy=false
+                    end_turn
                     jq -cn --arg session "$session" --arg turn "$turn" \
                         '{type:"result",uuid:("fixture-result-"+$turn),subtype:"success",is_error:false,session_id:$session}'
                     log_turn succeeded
