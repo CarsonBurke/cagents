@@ -3053,17 +3053,14 @@ impl Cagents {
             .get_mut(&card)
             .expect("matching reopen");
         if let Some(reader) = reopening.pending_reader.take() {
-            if still_running.is_some() {
-                // The refused actor still owns the original draft and queue.
-                // The pane already holds the local-only history descriptor.
-                self.resume_ui.reopening.remove(&card);
-                self.persist();
-                return self.open_chat(card, *reader, chat::Intent::OpenHistory);
-            }
-            return self.start_reopened(card, *reader, true);
+            // The pane already holds the local-only reader. The original
+            // conversation retains its draft and queue, whatever Stop did.
+            self.resume_ui.reopening.remove(&card);
+            self.persist();
+            return self.open_chat(card, *reader, chat::Intent::OpenHistory);
         }
         if let Some(session) = still_running {
-            return self.start_reopened(card, session, false);
+            return self.start_reopened(card, session);
         }
         let source = reopening.entry.session.clone();
         if source.native_continuity.retains_provider()
@@ -3072,7 +3069,7 @@ impl Cagents {
             reopening.stage = ReopenStage::Preparing;
             return self.prepare_reopening(card);
         }
-        self.start_reopened(card, unprepared_resume(source), false)
+        self.start_reopened(card, unprepared_resume(source))
     }
 
     fn reopen_stage(&self, card: CardId) -> Option<ReopenStage> {
@@ -3186,7 +3183,7 @@ impl Cagents {
             let error = missing_directory(&session);
             return self.fail_reopening(card, &error);
         }
-        self.start_reopened(card, session, false)
+        self.start_reopened(card, session)
     }
 
     /// Gives up the pane `card` put in place to reopen a conversation that
@@ -3213,12 +3210,7 @@ impl Cagents {
 
     /// Starts the prepared `session` in the pane put in place for it, which
     /// from now on is saved and shared like any other.
-    fn start_reopened(
-        &mut self,
-        card: CardId,
-        session: chat::Session,
-        read_history: bool,
-    ) -> Task<Message> {
+    fn start_reopened(&mut self, card: CardId, session: chat::Session) -> Task<Message> {
         let Some(reopening) = self.resume_ui.reopening.remove(&card) else {
             return Task::none();
         };
@@ -3238,15 +3230,8 @@ impl Cagents {
         if session.is_unstarted() {
             self.restore_reopened_queue_to_unstarted_draft(card, reopening.entry.session.id);
         }
-        if read_history {
-            self.retain_local_pane(card);
-        }
         self.persist();
-        let open = if read_history {
-            self.open_chat(card, session, chat::Intent::OpenHistory)
-        } else {
-            self.open_placed_chat(card, session)
-        };
+        let open = self.open_placed_chat(card, session);
         Task::batch([open, self.release_saved_direct_queue(card, release)])
     }
 
@@ -3291,12 +3276,9 @@ impl Cagents {
     /// pane it reopened is kept for this one instead, which a later reopen
     /// brings back.
     pub(super) fn forget_reopening(&mut self, card: CardId) {
-        let Some(reopening) = self
-            .resume_ui
-            .reopening
-            .remove(&card)
-            .filter(|reopening| reopening.stage != ReopenStage::Superseded)
-        else {
+        let Some(reopening) = self.resume_ui.reopening.remove(&card).filter(|reopening| {
+            reopening.stage != ReopenStage::Superseded && reopening.pending_reader.is_none()
+        }) else {
             return;
         };
         let source = reopening.entry.card;
@@ -3395,8 +3377,10 @@ impl Cagents {
         let user_title = self.chrome_ui.user_titles.get(&entry.card).cloned();
         let replace = self.resume_ui.replace;
         self.close_resume();
-        self.recently_closed
-            .retain(|(card, _)| card.id != entry.card);
+        if !read_history {
+            self.recently_closed
+                .retain(|(card, _)| card.id != entry.card);
+        }
         // The draft `/resume` was asked from gives its place to the
         // conversation, where both belong to the same strip.
         let replace = replace.filter(|card| {
@@ -3404,13 +3388,14 @@ impl Cagents {
         });
         // What it had not sent when its card closed comes back with it, once
         // it starts.
-        let release = if attempt.is_none() {
+        let claims_draft = attempt.is_none() && !read_history;
+        let release = if claims_draft {
             self.direct_queue_release(entry.card)
         } else {
             None
         };
         let draft_from =
-            (attempt.is_none() && self.reclaim_kept_draft(entry.card)).then_some(entry.card);
+            (claims_draft && self.reclaim_kept_draft(entry.card)).then_some(entry.card);
         let title = entry.title.clone();
         let unstarted = session.is_unstarted();
         let source = entry.session.id;
@@ -3429,7 +3414,7 @@ impl Cagents {
             reopening,
             read_history,
         );
-        if attempt.is_none() && unstarted {
+        if claims_draft && unstarted {
             self.restore_reopened_queue_to_unstarted_draft(card, source);
             self.persist();
         }
@@ -4791,11 +4776,23 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let entry = retained(directory.path());
+        let kept = crate::model::KeptChatDraft {
+            text: "Keep the refused actor's unsent prompt".into(),
+            closed_at_unix_ms: unix_millis(),
+            ..Default::default()
+        };
+        Arc::make_mut(&mut app.durable)
+            .kept_chat_drafts
+            .insert(entry.card, kept.clone());
         let (card, placed) = app.reopen_after_stop(entry.clone(), true);
         let card = card.unwrap();
         drop(placed);
         hold_workspace(&mut app);
-        assert_eq!(app.reopen_once_stopped(card, None).units(), 0);
+        assert_eq!(
+            app.reopen_once_stopped(card, Some(entry.session.clone()))
+                .units(),
+            0
+        );
 
         app.workspace_model.identity = uuid::Uuid::new_v4();
         app.set_workspace_reopening(None);
@@ -4812,12 +4809,78 @@ mod tests {
         assert_ne!(reader.id, entry.session.id);
         assert_eq!(reader.launch, entry.session.launch);
         assert!(app.chat_start_began(card));
+        assert_eq!(app.durable.kept_chat_drafts.get(&entry.card), Some(&kept));
+        assert!(app.held_chat_draft(card).is_none());
         app.cards
             .insert(card, CardRuntime::Failed("missing reply".into()));
         assert_eq!(
             app.chat_retry_intent(card, &reader),
             chat::Intent::OpenHistory
         );
+    }
+
+    #[test]
+    fn closing_and_reopening_history_leave_the_unsent_prompt_with_the_refused_actor() {
+        use super::super::chat_ui::tests::{live_chat_in, write};
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let runtime = root.join("runtime");
+        let checkout = root.join("checkout");
+        std::fs::create_dir(&runtime).unwrap();
+        std::fs::create_dir(&checkout).unwrap();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.worktree_protections.use_fixture_runtime(runtime);
+        let original = live_chat_in(
+            &mut app,
+            Provider::Claude,
+            &checkout,
+            Some("7c50b3a3-6f7c-4a41-b4f9-cab5307e692a"),
+        );
+        let source = app.chat_return_session(original).unwrap();
+        let draft = "Keep this unsent prompt for the running conversation";
+        write(&mut app, original, draft);
+        drop(app.update(Message::CloseCard(original)));
+        let stop = app.background_close_for_test(original).unwrap();
+        let kept = app.durable.kept_chat_drafts[&original].clone();
+        assert_eq!(kept.text.trim(), draft);
+
+        let entry = SavedConversation {
+            card: original,
+            title: "Saved conversation".into(),
+            session: source.clone(),
+            open: false,
+            updated_at_unix_ms: 1,
+        };
+        let _ = app.resume_saved_conversation_with_intent(entry.clone(), true);
+        let pending = app.workspace.focused().unwrap();
+        assert!(app.reopen_awaits_stop_for_history(pending));
+        drop(app.update(Message::CloseCard(pending)));
+        assert!(!app.reopen_pending(pending));
+        assert_eq!(app.durable.kept_chat_drafts.get(&original), Some(&kept));
+        assert!(!app.durable.kept_chat_drafts.contains_key(&pending));
+
+        drop(app.update(Message::ChatUi(chat_ui::Action::Retired(
+            stop,
+            Err("Stop was refused".into()),
+        ))));
+        assert_eq!(app.refused_close_of(&source), Some(source.id));
+        let _ = app.resume_saved_conversation_with_intent(entry, true);
+        let history = app.workspace.focused().unwrap();
+        assert_ne!(history, pending);
+        assert!(app.durable.local_only_cards.contains(&history));
+        assert!(app.held_chat_draft(history).is_none());
+        assert_eq!(app.durable.kept_chat_drafts.get(&original), Some(&kept));
+
+        drop(
+            app.update(Message::ChatUi(chat_ui::Action::ReopenRefusedClose(
+                source.id,
+            ))),
+        );
+        let resumed = app.workspace.focused().unwrap();
+        assert_eq!(app.chat_return_session(resumed), Some(source));
+        assert_eq!(app.held_chat_draft(resumed).map(str::trim), Some(draft));
+        assert!(app.held_chat_draft(history).is_none());
     }
 
     #[test]
