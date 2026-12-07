@@ -23,6 +23,7 @@
 use crate::account::login::is_sign_in;
 use cagents_ui_settings::DefaultChoice;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_ACCOUNT_OWNER: AtomicU64 = AtomicU64::new(1);
@@ -62,6 +63,7 @@ use crate::interaction::{RichTip, TipRow, TipTone};
 use crate::settings::AccountUsageDisplay;
 
 mod address_display;
+mod forecast;
 pub(super) mod resets;
 mod table;
 use address_display::AddressDisplay;
@@ -185,6 +187,14 @@ pub(super) struct State {
     /// Providers the settings turn off: their accounts are neither listed
     /// nor checked, and nothing offers them for new work.
     turned_off: BTreeSet<Provider>,
+    /// How each account drains and when it runs out, read from the usage
+    /// history while an accounts surface is open.
+    forecasts: Arc<forecast::Forecasts>,
+    /// Whether forecasts are being computed.
+    forecasting: bool,
+    /// Whether figures changed while they were, so they are computed again
+    /// once done.
+    forecast_again: bool,
 }
 
 /// Omp's usage record, which lists the accounts Omp keeps and is read
@@ -390,6 +400,9 @@ impl State {
             saving_live: false,
             omp: OmpRecord::default(),
             turned_off: BTreeSet::new(),
+            forecasts: Arc::default(),
+            forecasting: false,
+            forecast_again: false,
         };
         state.sync_accounts();
         state
@@ -1405,6 +1418,8 @@ pub enum Action {
     RemoteLogin(AccountId, u64, Result<LaunchRecipe, String>),
     Install(Provider),
     Tick,
+    /// Forecasts were computed from the usage history.
+    Forecasted(Arc<forecast::Forecasts>),
     Loaded(Loaded),
     /// Presence judged again on the shell's `PATH`, once it is known.
     Located {
@@ -3448,6 +3463,43 @@ impl Cagents {
         })
     }
 
+    /// Computes the forecasts again on the blocking pool, while the pane or
+    /// a popover shows them: the figures may have moved, the history file
+    /// may have grown, and a reading ages into staleness by itself.
+    fn refresh_forecasts(&mut self) -> Task<Message> {
+        let shown =
+            self.utility_card(&CardKind::Accounts).is_some() || self.account_ui.popover.is_some();
+        let Some(cache) = self.account_ui.cache.clone().filter(|_| shown) else {
+            return Task::none();
+        };
+        if self.account_ui.forecasting {
+            self.account_ui.forecast_again = true;
+            return Task::none();
+        }
+        self.account_ui.forecasting = true;
+        let state = &self.account_ui;
+        let inputs: Vec<forecast::Input> = state
+            .accounts
+            .iter()
+            .filter(|account| !account.account.is_brokered())
+            .map(|account| forecast::Input {
+                id: account.id.clone(),
+                account: account.account.clone(),
+                snapshot: account.usage().snapshot.clone(),
+                listed: table::listed(state, account),
+            })
+            .collect();
+        let previous = state.forecasts.clone();
+        cosmic::task::future(async move {
+            let forecasts = tokio::task::spawn_blocking(move || {
+                forecast::compute(inputs, &cache, &previous, now_ms())
+            })
+            .await
+            .unwrap_or_default();
+            Message::AccountUi(Action::Forecasted(Arc::new(forecasts)))
+        })
+    }
+
     /// The status bar was shown or hidden, or the Accounts pane opened.
     pub(super) fn accounts_surface_changed(&mut self) -> Task<Message> {
         if !self.settings.show_status_bar {
@@ -4065,7 +4117,10 @@ impl Cagents {
         } else {
             Task::none()
         };
-        Task::batch([save, probe])
+        // New figures move the verdicts at once; a forecast must not
+        // contradict the figure beside it for a tick. The pace follows once
+        // the save records the reading.
+        Task::batch([save, probe, self.refresh_forecasts()])
     }
 
     /// Takes the models a running conversation listed and queues them for
@@ -4337,7 +4392,20 @@ impl Cagents {
                 }
                 task
             }
-            Action::Tick => self.probe_accounts(Trigger::Tick),
+            Action::Tick => {
+                let probe = self.probe_accounts(Trigger::Tick);
+                Task::batch([probe, self.refresh_forecasts()])
+            }
+            Action::Forecasted(forecasts) => {
+                self.account_ui.forecasting = false;
+                self.account_ui.forecasts = forecasts;
+                // Figures that landed meanwhile get their own round.
+                if std::mem::take(&mut self.account_ui.forecast_again) {
+                    self.refresh_forecasts()
+                } else {
+                    Task::none()
+                }
+            }
             Action::Loaded(loaded) => {
                 let now = now_ms();
                 let current_discovery = loaded.generation == self.account_ui.discovery_generation;
@@ -4422,7 +4490,10 @@ impl Cagents {
                 let drafts = self.move_drafts_off_missing_providers();
                 Task::batch([self.probe_after_discovery(), drafts])
             }
-            Action::ProbeFinished(reply) => self.account_probed(reply),
+            Action::ProbeFinished(reply) => {
+                let probed = self.account_probed(reply);
+                Task::batch([probed, self.refresh_forecasts()])
+            }
             Action::OmpRead(history) => {
                 let now = now_ms();
                 self.account_ui.now_ms = now;
@@ -4492,12 +4563,14 @@ impl Cagents {
                 else {
                     return Task::none();
                 };
-                cosmic::iced::Task::future(async move {
+                let stored = cosmic::iced::Task::future(async move {
                     let _ =
                         tokio::task::spawn_blocking(move || store_live(&cache, entries, catalogs))
                             .await;
                 })
-                .discard()
+                .discard();
+                // The history now holds the readings: their pace follows.
+                stored.chain(self.refresh_forecasts())
             }
             Action::Escape(opener) => {
                 self.account_ui.escape_answered = true;
@@ -4532,7 +4605,7 @@ impl Cagents {
                 let probe = self
                     .probe_account(&id, Trigger::Focus, now)
                     .unwrap_or_else(Task::none);
-                Task::batch([open, probe])
+                Task::batch([open, probe, self.refresh_forecasts()])
             }
             Action::PreviewRow { id, key, included } => {
                 let Some(account) = self.account_ui.account(&id) else {
@@ -4597,7 +4670,8 @@ impl Cagents {
                 self.close_account_popover();
                 self.dismiss_chat_picker();
                 let open = self.open_utility_card(CardKind::Accounts);
-                Task::batch([open, self.accounts_surface_changed()])
+                let changed = self.accounts_surface_changed();
+                Task::batch([open, changed, self.refresh_forecasts()])
             }
             Action::UseReportedLogin {
                 id,
@@ -7345,6 +7419,23 @@ impl Cagents {
                             self.settings.account_usage_display,
                         )
                     }));
+                    if let Some(words) = self
+                        .account_ui
+                        .forecasts
+                        .accounts
+                        .get(&account.id)
+                        .and_then(|forecast| forecast.weekly.as_ref())
+                        .and_then(|weekly| {
+                            forecast::verdict_words(weekly, unix_seconds(now) as u64)
+                        })
+                    {
+                        let mut line = design::caption(words.line)
+                            .wrapping(cosmic::iced::widget::text::Wrapping::Word);
+                        if words.warning {
+                            line = line.class(cosmic::theme::Text::Custom(design::warning_text));
+                        }
+                        rows.push(line.into());
+                    }
                     if snapshot.windows.is_empty() {
                         rows.push(
                             if let Some(reason) = unread_limits(account.account.provider, snapshot)
@@ -13888,6 +13979,37 @@ mod app_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn figures_that_land_while_forecasting_are_forecast_again() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = context_inspector_test_app(false);
+        app.account_ui.cache = Some(Cache::at(directory.path()));
+        let id = app.account_ui.add_managed_fixture(Provider::Claude, 910);
+        let recipe = recipe_on(&app, &id);
+        let _ = app.update(Message::AccountUi(Action::OpenPane));
+        assert!(app.account_ui.forecasting, "opening the pane forecasts");
+        let _ = app.account_reported(
+            Provider::Claude,
+            &recipe,
+            vec![(claude_report(0.43), now_ms())],
+        );
+        assert!(
+            app.account_ui.forecast_again,
+            "a reading during a round asks for another"
+        );
+        let _ = app.update(Message::AccountUi(Action::Forecasted(Arc::default())));
+        assert!(app.account_ui.forecasting && !app.account_ui.forecast_again);
+        let _ = app.update(Message::AccountUi(Action::Forecasted(Arc::default())));
+        assert!(!app.account_ui.forecasting);
+        // With no round in flight, a reading starts one.
+        let _ = app.account_reported(
+            Provider::Claude,
+            &recipe,
+            vec![(claude_report(0.5), now_ms())],
+        );
+        assert!(app.account_ui.forecasting);
     }
 
     fn claude_report(used: f64) -> LiveReport {

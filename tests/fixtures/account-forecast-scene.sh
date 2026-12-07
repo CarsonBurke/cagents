@@ -1,0 +1,100 @@
+#!/bin/bash
+# Native evidence for the accounts pane's forecasts: two offline Codex
+# accounts (from account-usage-scene.sh) with ten days of invented usage
+# history behind their figures (from account-history.py), shown in the status
+# bar's account popover and in the Accounts pane.
+#
+# Start with --codex tool-rows --width 1500 --height 900; a pair steps file
+# can run
+#   CAGENTS_EVIDENCE_TASK=$task "$tool/tests/fixtures/account-forecast-scene.sh" capture
+# For each theme in THEMES (default "light dark") it relaunches the app on
+# fresh figures and fresh history, and takes its shots: the popover, the
+# pane, and the pane with the pointer over its chart where the side draws
+# one. Shots are named after the theme, such as dark-pane.
+set -euo pipefail
+. "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh"
+require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixture/home}"
+[ "${1:-}" = capture ] || { echo 'usage: account-forecast-scene.sh capture' >&2; exit 2; }
+here=$(cd "$(dirname "$0")" && pwd)
+ne=${CAGENTS_EVIDENCE_COMMAND:-$here/../../scripts/native-evidence}
+: "${CAGENTS_EVIDENCE_TASK:?name the native-evidence task}"
+width=${WIDTH:-1500}
+notes=$CAGENTS_EVIDENCE_TASK/scene-${SIDE:-side}-account-forecast
+require_fixture_home CAGENTS_EVIDENCE_NOTES "$notes"
+mkdir -p "$notes"
+
+# Both accounts, linked, with their figures written.
+"$here/account-usage-scene.sh" prepare
+
+step() {
+    echo "== $1" >&2
+    "$ne" drive observe >"$notes/$1.txt" 2>&1 || :
+}
+shot() { # name [leave the pointer where it is]
+    if [ -z "${2:-}" ]; then "$ne" drive hover 1,1 >/dev/null; fi
+    sleep 1
+    "$ne" shot "$theme-$1"
+    step "$theme-$1"
+}
+await() {
+    "$ne" drive wait "$@" >/dev/null && return
+    step "unread-${theme:-start}-${1//[^A-Za-z]/}"
+    "$ne" shot "${theme:-start}-unread-${1//[^A-Za-z]/}" >/dev/null || :
+}
+relaunch() { # theme
+    if "$ne" drive observe 2>/dev/null | rg -F Projects >/dev/null; then
+        "$ne" drive click "$((width - 33)),21" >/dev/null
+        await Projects --gone --timeout 20
+        sleep 1
+    fi
+    "$ne" env sh -c 'set -e
+        settings=$XDG_CONFIG_HOME/cagents-development/settings.toml
+        mkdir -p "${settings%/*}"
+        touch "$settings"
+        sed -i "/^app_theme *=/d" "$settings"
+        printf "app_theme = \"%s\"\n%s\n" "$1" "$(cat "$settings")" >"$settings"' sh "$1"
+    # Fresh figures, checked into the cache the app starts from, and the
+    # history leading up to them.
+    "$here/account-usage-scene.sh" prepare
+    for account in $("$ne" cli --json account list | jq -r '.data.accounts[] | select(.provider == "codex") | .id'); do
+        "$ne" cli account info --account "$account" --refresh >/dev/null
+    done
+    "$ne" env sh -c 'python3 -I "$1" "$XDG_CACHE_HOME/cagents-development"' \
+        sh "$here/account-history.py"
+    "$ne" relaunch >/dev/null 2>&1 &
+    await Projects --timeout 60
+}
+
+for theme in ${THEMES:-light dark}; do
+    relaunch "$theme"
+    sleep 3
+    # The status bar's Codex chip opens the popover.
+    "$ne" drive click 190,886 >/dev/null
+    await 'second@invalid' --timeout 10
+    sleep 2
+    shot popover keep-pointer
+    # Its pop-out button, the icon at the right end of its "Codex" title row,
+    # opens the pane. The popover's height depends on what the account
+    # reports, so it is found from the title rather than a fixed point.
+    popout=$("$ne" drive --json observe 2>/dev/null |
+        python3 -I -c 'import json, sys
+for run in json.load(sys.stdin)["runs"]:
+    if run["text"].strip() == "Codex" and run["x"] < 400 and run["y"] > 300:
+        print("%d,%d" % (run["x"] + 254, run["y"] + run["height"] / 2 + 8))
+        break' || :)
+    "$ne" drive click "${popout:-309,561}" >/dev/null
+    await 'Add account' --timeout 15
+    sleep 2
+    shot pane
+    # Over the chart, where this side draws one: left of its Now rule.
+    now=$("$ne" drive --json observe 2>/dev/null |
+        python3 -I -c 'import json, sys
+for run in json.load(sys.stdin)["runs"]:
+    if run["text"].strip() == "Now":
+        print("%d,%d" % (run["x"] - 140, run["y"] + 60))
+        break' || :)
+    if [ -n "$now" ]; then
+        "$ne" drive hover "$now" >/dev/null
+        shot pane-hover keep-pointer
+    fi
+done
