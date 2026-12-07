@@ -22,6 +22,8 @@ const POLL: Duration = Duration::from_millis(10);
 const EARLY_MEMBERSHIP_POLL: Duration = Duration::from_millis(2);
 const EARLY_MEMBERSHIP_WINDOW: Duration = Duration::from_millis(30);
 const INVISIBLE_MANAGER: &str = "user manager peer is not visible and owned";
+// The Host test runner enables test-support in its matched cagentsd helper.
+const ENROLLMENT_TEST_EVIDENCE: bool = cfg!(any(test, feature = "test-support"));
 
 fn cgroup(pid: u32) -> io::Result<String> {
     Procfs::open()?.cgroup(pid)
@@ -459,6 +461,11 @@ fn enroll_proven_process(
                 let mut observation = manager::WithdrawalObservation::default();
                 match manager::withdraw(&unit, &membership, &mut observation) {
                     Ok(Some(membership)) => Ok(membership),
+                    Ok(None) if !ENROLLMENT_TEST_EVIDENCE => Err(error),
+                    Err(withdrawal) if !ENROLLMENT_TEST_EVIDENCE => Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("{error}; withdrawing the request failed: {withdrawal}"),
+                    )),
                     outcome => {
                         let mut reason = format!("{error}. Target PID {pid}. {observation}");
                         if let Err(withdrawal) = outcome {
@@ -523,6 +530,11 @@ fn first_accepted(
 
 fn scope_request(unit: &str, pid: u32, properties: &[&str]) -> Command {
     let mut command = Command::new("busctl");
+    if ENROLLMENT_TEST_EVIDENCE {
+        command.arg("--json=short").stdout(Stdio::piped());
+    } else {
+        command.stdout(Stdio::null());
+    }
     command
         .env("XDG_RUNTIME_DIR", manager_runtime())
         .env_remove("DBUS_SESSION_BUS_ADDRESS");
@@ -535,7 +547,6 @@ fn scope_request(unit: &str, pid: u32, properties: &[&str]) -> Command {
             // end it first: a request systemd may still run would read as
             // refused, and be followed by a second one.
             "--timeout=60s",
-            "--json=short",
             "call",
             "org.freedesktop.systemd1",
             "/org/freedesktop/systemd1",
@@ -559,7 +570,6 @@ fn scope_request(unit: &str, pid: u32, properties: &[&str]) -> Command {
         .args(properties)
         .arg("0")
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
         .stderr(Stdio::null());
     // SAFETY: only the existing close_range syscall runs after fork. In
     // particular busctl never receives the holder's IPC or cwd capabilities.
@@ -618,10 +628,13 @@ fn enroll_with(
         None => {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("user scope request timed out for {unit}"),
-            ));
+            let reason = "user scope request timed out";
+            let reason = if ENROLLMENT_TEST_EVIDENCE {
+                format!("{reason} for {unit}")
+            } else {
+                reason.into()
+            };
+            return Err(io::Error::new(io::ErrorKind::TimedOut, reason));
         }
     }
     confirm_scope_membership(unit, started, deadline, membership, || {
@@ -649,12 +662,16 @@ fn confirm_scope_membership(
         let now = Instant::now();
         let remaining = deadline.saturating_duration_since(now);
         if remaining.is_zero() {
+            let reason = "user scope membership was not confirmed";
+            if !ENROLLMENT_TEST_EVIDENCE {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, reason));
+            }
             let job = start_job().map_or_else(|| "unknown".into(), |job| job.to_string());
             let elapsed_ms = acknowledged.duration_since(started).as_millis();
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!(
-                    "user scope membership was not confirmed for {unit}. \
+                    "{reason} for {unit}. \
                      Systemd acknowledged start job {job} after {elapsed_ms} ms. \
                      Kernel cgroup was {current:?}"
                 ),
