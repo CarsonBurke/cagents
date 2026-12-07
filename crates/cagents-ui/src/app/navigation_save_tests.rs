@@ -2,8 +2,8 @@
 // than by a full workspace save on the UI thread. Window-view state has its
 // own checkpoint so sidebar controls and scrolling need no settings change.
 
-use super::super::terminal_output_tests::persists;
 use super::*;
+use super::super::terminal_output_tests::persists;
 
 /// Saves whatever the navigation burst holds, as its timer does.
 fn finish_burst(app: &mut Cagents) {
@@ -63,16 +63,8 @@ fn revealing_a_pane_saves_the_unfolded_sidebar_with_the_window_view() {
     let generation = app.settings_save_generation;
     drop(app.update(Message::ChromeUi(chrome_ui::Action::Reveal(card))));
     assert!(!app.chrome_ui.projects_collapsed);
-    assert!(
-        app.settings_save_generation > generation,
-        "the view is saved"
-    );
-    assert!(
-        !app.capture_settings_save()
-            .unwrap()
-            .view
-            .projects_sidebar_collapsed
-    );
+    assert!(app.settings_save_generation > generation, "the view is saved");
+    assert!(!app.capture_settings_save().unwrap().view.projects_sidebar_collapsed);
     assert_eq!(persists(), saved, "revealing a row changes no workspace");
 }
 
@@ -84,8 +76,7 @@ async fn sidebar_navigation_and_camera_checkpoint_without_saving_settings() {
     let (session, _) = SessionRuntime::open(
         directory.path().join("window.sqlite3"),
         crate::model::BootId::new("window-view-navigation"),
-    )
-    .unwrap();
+    ).unwrap();
     let store = session.operation_store();
     let mut app = context_inspector_test_app(true);
     app.settings_path = Some(directory.path().join("settings.toml"));
@@ -127,15 +118,9 @@ async fn sidebar_navigation_and_camera_checkpoint_without_saving_settings() {
             user_input: true,
         }),
     }));
-    assert!(
-        app.window_view_save_pending,
-        "scrolling arms its own checkpoint"
-    );
+    assert!(app.window_view_save_pending, "scrolling arms its own checkpoint");
     let expected = app.capture_window_view();
-    assert_ne!(
-        serde_json::to_value(&expected.sidebar).unwrap(),
-        old_sidebar
-    );
+    assert_ne!(serde_json::to_value(&expected.sidebar).unwrap(), old_sidebar);
     assert!(expected.worktree_offsets[directory.path()] > 0.0);
     assert!(store.load_window_view().unwrap().is_none());
 
@@ -143,10 +128,9 @@ async fn sidebar_navigation_and_camera_checkpoint_without_saving_settings() {
     assert!(!app.window_view_save_pending);
     let mut messages = iced::runtime::task::into_stream(checkpoint).unwrap();
     while let Some(message) = messages.next().await {
-        if let iced::runtime::Action::Output(cosmic::Action::App(Message::WindowViewSaved(
-            result,
-        ))) = message
-        {
+        if let iced::runtime::Action::Output(cosmic::Action::App(
+            Message::WindowViewSaved(result),
+        )) = message {
             result.unwrap();
         }
     }
@@ -163,10 +147,7 @@ async fn sidebar_navigation_and_camera_checkpoint_without_saving_settings() {
     // Older settings work can still commit the preferences it captured.
     // Its older navigation must not replace the view the checkpoint wrote.
     old_settings.run().unwrap();
-    assert_eq!(
-        store.load_window_view().unwrap().as_deref(),
-        Some(saved.as_str())
-    );
+    assert_eq!(store.load_window_view().unwrap().as_deref(), Some(saved.as_str()));
 }
 
 #[tokio::test]
@@ -207,11 +188,7 @@ async fn orderly_close_saves_pending_navigation_when_settings_cannot_be_read() {
     drop(app);
 
     let (reopened, _) = SessionRuntime::open(database, boot).unwrap();
-    let saved = reopened
-        .operation_store()
-        .load_window_view()
-        .unwrap()
-        .unwrap();
+    let saved = reopened.operation_store().load_window_view().unwrap().unwrap();
     let view = serde_json::from_str::<WindowView>(&saved).unwrap();
     let sidebar = serde_json::to_value(view.sidebar).unwrap();
     assert_eq!(sidebar["query"], "query before close");
@@ -257,17 +234,17 @@ fn a_window_view_restores_the_file_filter_only_for_its_saved_checkout() {
     let saved = serde_json::to_string(&writer.capture_window_view()).unwrap();
 
     // The view checkpoint can reach SQLite before the workspace snapshot.
-    for (restored, files_query) in [(first, ""), (second, "only in the second checkout")] {
+    for (restored, files_query) in [
+        (first, ""),
+        (second, "only in the second checkout"),
+    ] {
         let mut app = context_inspector_test_app(false);
         app.sidebar_model.projects = projects.to_vec().into();
         Arc::make_mut(&mut app.durable).active_worktree = Some(restored.repository.clone());
         let view = serde_json::from_str(&saved).unwrap();
         drop(app.restore_window_view(Some(view), Some(restored.id)));
 
-        assert_eq!(
-            app.sidebar_state.active_worktree().unwrap().project_id,
-            restored.id
-        );
+        assert_eq!(app.sidebar_state.active_worktree().unwrap().project_id, restored.id);
         assert_eq!(app.sidebar_state.files_query(), files_query);
         let sidebar = serde_json::to_value(app.sidebar_state.saved_view()).unwrap();
         assert_eq!(sidebar["query"], "all projects");
@@ -283,9 +260,7 @@ fn opening_and_moving_settings_saves_with_the_navigation_burst() {
 
     let saved = persists();
     drop(app.update(Message::Sidebar(SidebarAction::OpenSettings)));
-    let settings = app
-        .utility_card(&CardKind::Settings)
-        .expect("settings opened");
+    let settings = app.utility_card(&CardKind::Settings).expect("settings opened");
     assert_eq!(app.workspace.focused(), Some(settings));
     assert_saved_with_the_burst(&mut app, saved, "opening settings");
 
@@ -294,11 +269,7 @@ fn opening_and_moving_settings_saves_with_the_navigation_burst() {
     assert!(app.workspace.order().all(|card| card != settings));
     let saved = persists();
     drop(app.update(Message::Sidebar(SidebarAction::OpenSettings)));
-    assert_eq!(
-        app.workspace.focused(),
-        Some(settings),
-        "the pane moved here"
-    );
+    assert_eq!(app.workspace.focused(), Some(settings), "the pane moved here");
     assert!(
         app.durable.channels[0].cards.contains(&settings),
         "the moved pane is part of the channel the next save writes"
