@@ -56,12 +56,17 @@ pub(super) fn view(
     if cached.placeholder {
         return widget::text::caption("Loading message…").into();
     }
+    renderer(cached, target, find).items(cached.markdown.items(), settings)
+}
+
+/// What draws `cached`'s own Markdown, from its root.
+fn renderer(cached: &CachedItem, target: Target, find: Option<&str>) -> Renderer {
     Renderer {
         document: cached.document.clone().expect("prepared prose document"),
         root_path: 1,
         target,
         palette: cached.fences.palette(cosmic::theme::is_dark()),
-        revision: cached.revision,
+        presentation: cached.presentation,
         flow_cache: cached.flow_cache.clone(),
         reader_memory: cached.reader_memory.clone(),
         reader_context: cached.reader_context.clone(),
@@ -78,7 +83,6 @@ pub(super) fn view(
         dark: cosmic::theme::is_dark(),
         find: find.map(|_| find_navigation::render_revision(target)),
     }
-    .items(cached.markdown.items(), settings)
 }
 
 /// Markdown the item carries beside its own body, such as a message an
@@ -101,7 +105,7 @@ pub(super) fn content_view(
         root_path: 2,
         target,
         palette: cached.fences.palette(cosmic::theme::is_dark()),
-        revision: cached.revision,
+        presentation: cached.presentation,
         flow_cache: cached.flow_cache.clone(),
         reader_memory: cached.reader_memory.clone(),
         reader_context: cached.reader_context.clone(),
@@ -151,7 +155,7 @@ fn renderer_for_test(cached: &CachedItem, items: &[markdown::Item], target: Targ
         root_path: 1,
         target,
         palette: cached.fences.palette(cosmic::theme::is_dark()),
-        revision: cached.revision,
+        presentation: cached.presentation,
         flow_cache: cached.flow_cache.clone(),
         reader_memory: cached.reader_memory.clone(),
         reader_context: cached.reader_context.clone(),
@@ -183,7 +187,8 @@ struct Renderer {
     find: Option<u64>,
     target: Target,
     palette: syntax_fences::Palette,
-    revision: u64,
+    /// The item's [presentation](CachedItem::presentation).
+    presentation: u64,
     dark: bool,
 }
 
@@ -217,7 +222,7 @@ impl Renderer {
             reader_context: self.reader_context.clone(),
             figures: self.figures.clone(),
             palette: self.palette.clone(),
-            revision: self.revision,
+            presentation: self.presentation,
             dark: self.dark,
         }
     }
@@ -232,18 +237,43 @@ impl Renderer {
         };
         self.item(item, index, settings)
     }
-    /// What every block of this document is kept by, before anything a
-    /// block adds of its own, colours included.
+    /// What the block or row at this renderer's path is kept by, before
+    /// anything it adds of its own: its own content, which the document
+    /// fingerprinted off the UI thread, the highlighting of the fences in
+    /// it, and how it is drawn, colours included. Nothing else in the
+    /// answer enters it, so a streaming answer builds only the block that
+    /// grew again rather than every block shown (#7161).
+    #[cfg(test)]
     fn block_revision(&self, settings: &markdown::Settings) -> crate::fingerprint::Hasher {
+        self.node_revision(&self.style_revision(settings))
+    }
+    /// [`Self::block_revision`] from `style`, the [`Self::style_revision`]
+    /// its siblings share, so a long list or table hashes that once.
+    fn node_revision(&self, style: &crate::fingerprint::Hasher) -> crate::fingerprint::Hasher {
+        use std::hash::Hash;
+        let path = &self.path[self.root_path..];
+        let mut revision = style.clone();
+        self.document.fingerprint(path).hash(&mut revision);
+        self.document.fences(path, |fence| {
+            self.palette.fingerprint(fence).hash(&mut revision)
+        });
+        revision
+    }
+    /// How every block under this renderer is drawn, whatever it holds.
+    fn style_revision(&self, settings: &markdown::Settings) -> crate::fingerprint::Hasher {
         use std::hash::Hash;
         let mut revision = crate::fingerprint::hasher();
         (
-            self.revision,
+            // What its links, copy buttons and scroll memory act on.
+            self.target,
+            self.presentation,
             settings.text_size.0.to_bits(),
             settings.style.font,
             &self.find,
             self.dark,
             inks(&settings.style),
+            // Names the scroll memory its code blocks and tables keep.
+            &self.reader_context,
         )
             .hash(&mut revision);
         revision
@@ -280,6 +310,7 @@ impl Renderer {
             .spacing(settings.spacing.0)
             .into();
         }
+        let style = self.style_revision(&settings);
         let rows = items
             .iter()
             .enumerate()
@@ -287,7 +318,7 @@ impl Renderer {
                 use std::hash::{Hash, Hasher};
                 let renderer = self.child(index as u32);
                 let key = selection::logical_identity(&renderer.item, &renderer.path);
-                let mut revision = self.block_revision(&settings);
+                let mut revision = renderer.node_revision(&style);
                 // A block showing an image draws again once its preview is
                 // decoded, released or found missing.
                 if markdown::shows_image(item) {
@@ -424,6 +455,7 @@ impl Renderer {
                 .log10()
                 .ceil()
         });
+        let style = self.style_revision(&settings);
         let rows = bullets
             .iter()
             .enumerate()
@@ -432,10 +464,17 @@ impl Renderer {
                 let (markdown::Bullet::Point { items } | markdown::Bullet::Task { items, .. }) =
                     bullet;
                 let descendants = renderer.logical_descendants(items);
-                let key = selection::logical_identity(&self.item, &self.child(index as u32).path);
+                let key = selection::logical_identity(&self.item, &renderer.path);
+                let revision = {
+                    use std::hash::{Hash, Hasher};
+                    let mut revision = renderer.node_revision(&style);
+                    // A number's width allows for the list's last one.
+                    (start, digits.map(f32::to_bits)).hash(&mut revision);
+                    revision.finish()
+                };
                 let mut descriptor = virtualized::Row::new(
                     key,
-                    self.revision,
+                    revision,
                     renderer.stats().estimate(nested) + settings.spacing.0 * 0.75,
                     None,
                     move || {
@@ -526,15 +565,26 @@ impl Renderer {
         // shaping every hidden cell to discover its natural width.
         let width = 240.0;
         let alignments: Arc<[_]> = columns.iter().map(alignment).collect::<Vec<_>>().into();
+        let style = {
+            use std::hash::Hash;
+            let mut style = self.style_revision(&settings);
+            for alignment in alignments.iter() {
+                std::mem::discriminant(alignment).hash(&mut style);
+            }
+            style
+        };
         let descriptors = (0..=rows.len())
             .map(|row| {
+                use std::hash::{Hash, Hasher};
                 let renderer = self.child(row as u32);
+                let revision = renderer.node_revision(&style).finish();
+                let style = style.clone();
                 let key = selection::logical_identity(&self.item, &renderer.path);
                 let descendants = renderer.descendants(false);
                 let estimate = renderer.stats().estimate(settings) + settings.spacing.0;
                 let alignments = alignments.clone();
                 let mut descriptor =
-                    virtualized::Row::new(key, self.revision, estimate, None, move || {
+                    virtualized::Row::new(key, revision, estimate, None, move || {
                         let descriptors = alignments
                             .iter()
                             .enumerate()
@@ -547,9 +597,11 @@ impl Renderer {
                                     unreachable!("cell path")
                                 };
                                 let descendants = renderer.descendants(true);
+                                let mut revision = renderer.node_revision(&style);
+                                column.hash(&mut revision);
                                 let mut descriptor = virtualized::Row::new(
                                     key,
-                                    renderer.revision,
+                                    revision.finish(),
                                     width,
                                     None,
                                     move || {
@@ -1029,6 +1081,92 @@ mod tests {
         let blue = Srgba::new(0.2, 0.4, 0.9, 1.0);
         assert_eq!(revision(blue), revision(blue));
         assert_ne!(revision(blue), revision(Srgba::new(0.9, 0.5, 0.1, 1.0)));
+    }
+
+    /// While an answer streams, each update installs a new revision of it.
+    /// A block or row is kept by its own content, so only the block that
+    /// grew is built, laid out and diffed again; the rest stay as they were
+    /// (#7161). A new syntax theme still draws its fences again.
+    #[test]
+    fn a_streamed_append_keys_anew_only_the_block_it_grew() {
+        use std::hash::Hasher;
+        let theme = crate::settings::EditorSyntaxTheme::Auto;
+        let target = Target {
+            card: CardId::new(),
+            generation: 0,
+        };
+        let settings = design::markdown_settings(&cosmic::Theme::dark(), design::TEXT_TRANSCRIPT);
+        let head = "First paragraph.\n\n```rust\nfn main() { let x = 1; }\n```\n\n\
+                    - one\n- [x] two\n\n> quoted\n\n| a | b |\n| - | - |\n| 1 | 2 |\n\n";
+        // The top-level blocks, a bullet, a table row and a table cell.
+        let paths: [&[u32]; 9] = [
+            &[0],
+            &[1],
+            &[2],
+            &[3],
+            &[4],
+            &[5],
+            &[2, 1],
+            &[4, 1],
+            &[4, 1, 0],
+        ];
+        let keys = |cached: &CachedItem| {
+            let root = renderer(cached, target, None);
+            paths
+                .iter()
+                .map(|path| {
+                    let mut renderer = root.clone();
+                    renderer.path.extend_from_slice(path);
+                    renderer.block_revision(&settings).finish()
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut cached = CachedItem::updated(
+            &ItemContent::Text {
+                text: format!("{head}The last").into(),
+                thinking: false,
+                phase: chat::Phase::Final,
+            },
+            theme,
+            None,
+            false,
+            true,
+            None,
+        );
+        assert_eq!(cached.markdown.items().len(), 6);
+        let before = keys(&cached);
+        let revision = cached.revision;
+        cached.extend(&format!("{head}The last paragraph grows"), true, theme);
+        assert_ne!(cached.revision, revision, "the item has a new revision");
+        let after = keys(&cached);
+        assert_eq!(after[..5], before[..5], "earlier blocks keep their keys");
+        assert_eq!(after[6..], before[6..], "and so do their rows and cells");
+        assert_ne!(after[5], before[5], "the grown paragraph is keyed anew");
+
+        // A block's links, copy buttons and scroll memory act on its card and
+        // the item's handles, so a kept block never outlives either.
+        let elsewhere = Target {
+            card: CardId::new(),
+            generation: 0,
+        };
+        let mut moved = renderer(&cached, elsewhere, None);
+        moved.path.push(0);
+        assert_ne!(moved.block_revision(&settings).finish(), after[0]);
+        let presented_anew = CachedItem::new(
+            &ItemContent::Text {
+                text: format!("{head}The last paragraph grows").into(),
+                thinking: false,
+                phase: chat::Phase::Final,
+            },
+            theme,
+        );
+        assert_ne!(keys(&presented_anew)[0], after[0]);
+
+        cached.rehighlight(crate::settings::EditorSyntaxTheme::SolarizedDark);
+        let recoloured = keys(&cached);
+        assert_ne!(recoloured[1], after[1], "a recoloured fence is drawn again");
+        assert_eq!(recoloured[0], after[0], "text without a fence is kept");
+        assert_eq!(recoloured[2..], after[2..]);
     }
 
     #[test]
