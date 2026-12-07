@@ -70,6 +70,9 @@ fn repository(mut request: RepositoryRequest) -> Result<String, String> {
         RepositoryRequest::Diff(_) => {
             "This comparison is too large to send from the device. Open the file on the device instead."
         }
+        RepositoryRequest::FileInventory { .. } => {
+            "This checkout has too many files to list from the device. Browse its folders instead."
+        }
         _ => {
             "The device's answer is too large to send. Run git in a terminal on the device instead."
         }
@@ -79,8 +82,17 @@ fn repository(mut request: RepositoryRequest) -> Result<String, String> {
         .then(|| fs_safety::Root::open(&worktree))
         .transpose()
         .map_err(|error| error.to_string())?;
+    // A pane's save also waits for Device files' save of the same file,
+    // which holds only the file. The worktree is always taken first.
+    let file = match &request {
+        RepositoryRequest::WriteFile(write) => Some(mutation_lock(worktree.join(&write.path))),
+        _ => None,
+    };
     let lock = selected.as_ref().map(|_| mutation_lock(worktree));
     let _guard = lock
+        .as_ref()
+        .map(|lock| lock.lock().unwrap_or_else(|poison| poison.into_inner()));
+    let _file_guard = file
         .as_ref()
         .map(|lock| lock.lock().unwrap_or_else(|poison| poison.into_inner()));
     if let Some(selected) = &selected {

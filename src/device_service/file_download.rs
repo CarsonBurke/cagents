@@ -459,6 +459,78 @@ fn sweep(directory: &std::path::Path, now: std::time::SystemTime) {
     }
 }
 
+/// Keeps the read-only copy of the device file `path` that `fill` writes,
+/// in a private folder of its own under `directory`, after clearing copies
+/// from before [`LOCAL_RETENTION`], and answers its path. A copy `fill`
+/// fails to write is removed; its error is the answer.
+#[cfg(any(feature = "ui", all(test, feature = "host")))]
+pub(super) fn keep_copy_in(
+    directory: &std::path::Path,
+    path: &std::path::Path,
+    now: std::time::SystemTime,
+    fill: impl FnOnce(&mut std::fs::File) -> Result<(), String>,
+) -> Result<PathBuf, String> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let name = display_name(path);
+    let storage = |error: std::io::Error| {
+        format!(
+            "Couldn't keep a copy of {name} in {}: {error}",
+            directory.display()
+        )
+    };
+    crate::secure_file::prepare_private_directory(directory).map_err(storage)?;
+    sweep(directory, now);
+    let folder = directory.join(uuid::Uuid::new_v4().simple().to_string());
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&folder)
+        .map_err(storage)?;
+    let copy = folder.join(local_name(path));
+    let kept = (|| {
+        // Read-only from the start: the app it opens in may not change it,
+        // which would only change this computer's copy.
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o400)
+            .open(&copy)
+            .map_err(storage)?;
+        fill(&mut file)?;
+        file.sync_all().map_err(storage)
+    })();
+    match kept {
+        Ok(()) => Ok(copy),
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(&folder);
+            Err(error)
+        }
+    }
+}
+
+/// [`keep_copy_in`] this computer's cache, for a device file this window
+/// reads from a copy: one opened in another app, or a document whose pages
+/// a pane renders.
+#[cfg(feature = "ui")]
+pub fn keep_copy(
+    path: &std::path::Path,
+    fill: impl FnOnce(&mut std::fs::File) -> Result<(), String>,
+) -> Result<PathBuf, String> {
+    keep_copy_in(
+        &local_directory()?,
+        path,
+        std::time::SystemTime::now(),
+        fill,
+    )
+}
+
+#[cfg(feature = "ui")]
+fn local_directory() -> Result<PathBuf, String> {
+    Ok(crate::instance::project_dirs()
+        .ok_or("This computer has no cache folder to keep the file in.")?
+        .cache_dir()
+        .join(LOCAL_DIRECTORY))
+}
+
 /// Fetches the device file `path` in parts through `request`, and keeps a
 /// read-only copy in a private folder of its own under `directory`, after
 /// clearing copies from before [`LOCAL_RETENTION`]. `received` hears the
@@ -473,35 +545,10 @@ pub(super) fn fetch_with(
     mut request: impl FnMut(super::Operation) -> Result<super::Reply, String>,
 ) -> Result<PathBuf, String> {
     use sha2::Digest;
-    use std::{
-        io::Write,
-        os::unix::fs::{DirBuilderExt, OpenOptionsExt},
-    };
+    use std::io::Write;
     let name = display_name(path);
-    let storage = |error: std::io::Error| {
-        format!(
-            "Couldn't keep a copy of {name} in {}: {error}",
-            directory.display()
-        )
-    };
-    crate::secure_file::prepare_private_directory(directory).map_err(storage)?;
-    sweep(directory, now);
     let download = uuid::Uuid::new_v4();
-    let folder = directory.join(download.simple().to_string());
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&folder)
-        .map_err(storage)?;
-    let copy = folder.join(local_name(path));
-    let fetched = (|| {
-        // Read-only from the start: the app it opens in may not change it,
-        // which would only change this computer's copy.
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o400)
-            .open(&copy)
-            .map_err(storage)?;
+    keep_copy_in(directory, path, now, |file| {
         let mut hasher = sha2::Sha256::new();
         let mut offset = 0u64;
         let mut whole: Option<(u64, String)> = None;
@@ -527,7 +574,12 @@ pub(super) fn fetch_with(
             {
                 return Err(format!("{name} arrived incomplete. Open it again."));
             }
-            file.write_all(&part.bytes).map_err(storage)?;
+            file.write_all(&part.bytes).map_err(|error| {
+                format!(
+                    "Couldn't keep a copy of {name} in {}: {error}",
+                    directory.display()
+                )
+            })?;
             hasher.update(&part.bytes);
             offset += part.bytes.len() as u64;
             received(offset, part.total);
@@ -539,13 +591,8 @@ pub(super) fn fetch_with(
         if format!("{:x}", hasher.finalize()) != sha256 {
             return Err(format!("{name} changed on its way here. Open it again."));
         }
-        file.sync_all().map_err(storage)?;
-        Ok(copy.clone())
-    })();
-    if fetched.is_err() {
-        let _ = std::fs::remove_dir_all(&folder);
-    }
-    fetched
+        Ok(())
+    })
 }
 
 /// Fetches the device file `path` from the selected device into a private,
@@ -560,10 +607,7 @@ pub fn fetch(
 ) -> Result<PathBuf, String> {
     use super::ReadFailure;
     let name = display_name(path);
-    let directory = crate::instance::project_dirs()
-        .ok_or("This computer has no cache folder to keep the file in.")?
-        .cache_dir()
-        .join(LOCAL_DIRECTORY);
+    let directory = local_directory()?;
     let failure = |failure: ReadFailure| match failure {
         ReadFailure::Disconnected { device, .. } => format!(
             "Lost the connection to {device} while opening {name}. Open it again once {device} is back."

@@ -1245,22 +1245,9 @@ pub fn load_repository_diff(
     font: cosmic::iced::Font,
     cancellation: &CancellationToken,
 ) -> RenderedDiff {
-    // `RepoPath` *is* the path validation: it rejects an absolute path, `.`,
-    // `..`, an empty component and an interior NUL, which is what makes the
-    // pathspec safe to hand to Git.
-    let path = match RepoPath::parse(relative_path) {
-        Ok(path) => path,
-        Err(error) => return RenderedDiff::Error(error.to_string()),
-    };
-    let old_path = match previous_path.map(RepoPath::parse).transpose() {
-        Ok(old_path) => old_path,
-        Err(error) => return RenderedDiff::Error(error.to_string()),
-    };
-    let request = DiffRequest {
-        worktree: worktree.to_path_buf(),
-        basis: basis.clone(),
-        path,
-        old_path,
+    let request = match diff_request(worktree, relative_path, basis, previous_path) {
+        Ok(request) => request,
+        Err(error) => return RenderedDiff::Error(error),
     };
     match RepositoryService::system("git").diff(&request, cancellation) {
         Ok(content) => {
@@ -1268,6 +1255,26 @@ pub fn load_repository_diff(
         }
         Err(error) => RenderedDiff::Error(error.to_string()),
     }
+}
+
+/// The request for one path's comparison. `RepoPath` *is* the path
+/// validation: it rejects an absolute path, `.`, `..`, an empty component
+/// and an interior NUL, which is what makes the pathspec safe to hand to Git.
+pub(crate) fn diff_request(
+    worktree: &Path,
+    relative_path: &Path,
+    basis: &DiffBasis,
+    previous_path: Option<&Path>,
+) -> Result<DiffRequest, String> {
+    Ok(DiffRequest {
+        worktree: worktree.to_path_buf(),
+        basis: basis.clone(),
+        path: RepoPath::parse(relative_path).map_err(|error| error.to_string())?,
+        old_path: previous_path
+            .map(RepoPath::parse)
+            .transpose()
+            .map_err(|error| error.to_string())?,
+    })
 }
 
 pub fn build_diff(before: &str, after: &str) -> DiffModel {

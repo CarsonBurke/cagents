@@ -731,7 +731,6 @@ fn write_editor_text(
     sync_parent: impl FnOnce(&crate::fs_safety::Root) -> std::io::Result<()>,
 ) -> Result<editor::Saved, String> {
     use crate::fs_safety;
-    use std::io::Write;
     let canonical_root = std::fs::canonicalize(root).map_err(|error| error.to_string())?;
     let lock = mutation_lock(canonical_root.join(path));
     let _guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
@@ -740,46 +739,19 @@ fn write_editor_text(
     }
     let root = fs_safety::Root::open(root).map_err(|error| error.to_string())?;
     verify_editor_text(&root, path, expected, revision)?;
-    let original = fs_safety::open_beneath(&root, path).map_err(|error| error.to_string())?;
-    let metadata = original.metadata().map_err(|error| error.to_string())?;
-    let (parent, target) =
-        fs_safety::open_parent_beneath(&root, path).map_err(|error| error.to_string())?;
-    let (mut file, temporary) =
-        fs_safety::create_temporary_in(&parent, 0o600).map_err(|error| error.to_string())?;
-    let published = (|| {
-        // Keep the replacement private until the source's access rules
-        // are installed, before writing any sensitive content.
-        fs_safety::copy_ownership(&original, &file).map_err(|error| error.to_string())?;
-        fs_safety::copy_access_acl(&original, &file).map_err(|error| error.to_string())?;
-        file.write_all(content.as_bytes())
-            .map_err(|error| error.to_string())?;
-        // Creation applies the daemon's umask and writing can clear set-ID bits.
-        // Restore the exact source mode after writing, then its ACL because
-        // chmod rewrites the ACL mask.
-        file.set_permissions(metadata.permissions())
-            .map_err(|error| error.to_string())?;
-        fs_safety::copy_access_acl(&original, &file).map_err(|error| error.to_string())?;
-        if !fs_safety::copy_extended_attributes(&original, &file).is_empty() {
-            return Err("remote save cannot preserve this file's extended attributes".into());
-        }
-        file.sync_all().map_err(|error| error.to_string())?;
-        // Recheck after writing the temporary, before replacing disk bytes.
-        verify_editor_text(&root, path, expected, revision)?;
-        fs_safety::rename_within(&parent, &temporary, &target).map_err(|error| error.to_string())
-    })();
-    if let Err(error) = published {
-        let _ = fs_safety::unlink_within(&parent, &temporary);
-        return Err(error);
-    }
-    // The new bytes are visible after rename. A directory-sync failure cannot
-    // undo publication or leave callers comparing against their old baseline.
-    let durability_error = sync_parent(&parent).err().map(|error| error.to_string());
+    let published = crate::repository::editor_file::publish_replacement(
+        &root,
+        path,
+        content.as_bytes(),
+        || verify_editor_text(&root, path, expected, revision),
+        sync_parent,
+    )?;
     // Rename can change ctime. Report the installed descriptor's revision
     // after publication, while the mutation lock still orders editor saves.
-    let revision = revision.and_then(|_| crate::fs_safety::FileRevision::of(&file).ok());
+    let revision = revision.and_then(|_| crate::fs_safety::FileRevision::of(&published.file).ok());
     Ok(editor::Saved {
         revision,
-        durability_error,
+        durability_error: published.durability_error,
     })
 }
 #[cfg(feature = "host")]
@@ -3567,10 +3539,26 @@ pub fn request_editor_read(root: PathBuf, path: PathBuf) -> Result<editor::Loade
     }
 }
 
+/// Sends a repository pane's save on the existing Device operation.
+#[cfg(feature = "ui")]
+pub fn request_editor_save(operation: Operation) -> Result<Reply, FileSaveFailure> {
+    let mut client = editor_client().map_err(|message| FileSaveFailure {
+        message,
+        outcome_unknown: false,
+    })?;
+    client.device_operation(operation).map_err(|error| {
+        let outcome_unknown = !matches!(error, crate::control::ControlError::Remote { .. });
+        FileSaveFailure {
+            message: reader_message(error),
+            outcome_unknown,
+        }
+    })
+}
+
 /// Sends a fenced editor write on the selected connection. A transport
 /// error can follow publication, so the window retains the submission.
 #[cfg(feature = "ui")]
-pub fn request_editor_save(
+pub fn request_versioned_editor_save(
     operation: Operation,
     revision: Option<crate::fs_safety::FileRevision>,
 ) -> Result<editor::Saved, FileSaveFailure> {

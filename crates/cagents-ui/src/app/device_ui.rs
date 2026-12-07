@@ -2808,7 +2808,10 @@ impl Cagents {
             let save = Task::perform(
                 async move {
                     tokio::task::spawn_blocking(move || {
-                        crate::device_service::request_editor_save(operation, file_revision)
+                        crate::device_service::request_versioned_editor_save(
+                            operation,
+                            file_revision,
+                        )
                     })
                     .await
                     .unwrap_or_else(|error| {
@@ -4843,7 +4846,7 @@ mod tests {
             ]
         };
         let listed = |follow_links| {
-            source_control_ui::device_listing_files(Path::new("sub"), entries(), follow_links)
+            crate::device_folders::device_listing_files(Path::new("sub"), entries(), follow_links)
                 .into_iter()
                 .map(|file| (file.path, file.directory))
                 .collect::<Vec<_>>()

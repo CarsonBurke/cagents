@@ -95,7 +95,7 @@ CASES = (
 )
 
 SCENES = (
-    "account-switch-busy-scene.sh", "automation-request-scene.sh", "account-usage-scene.sh", "courier-steer-scene.sh", "interrupt-scene.sh",
+    "activity-timeline-scene.sh", "account-switch-busy-scene.sh", "automation-request-scene.sh", "account-usage-scene.sh", "courier-steer-scene.sh", "interrupt-scene.sh",
     "live-agent-status-scene.sh",
     "message-card-scene.sh", "mobile-scene.sh", "nested-agents-scene.sh", "reasoning-row-scene.sh",
     "seed-refusal-scene.sh", "sidebar-rail-scene.sh", "spawn-label-attention-scene.sh",
@@ -119,6 +119,7 @@ NOT_APPLICABLE = {
     "composer-attachments-scene.sh": "all writes go through native-evidence env/nested",
     "notification-server.py": "notification recorder on the session bus; writes only the record, cursor and shot paths native-evidence gives it",
     "many-subagents-frames.py": "generates a static JSONL asset from an explicit output path",
+    "activity-timeline-scene/frames.py": "writes only the frames path the guarded scene gives it",
     "codex-transcript-benchmark.py": "creates JSONL assets in an explicit output directory",
     "check-claude-resume-history.py": "unittest harness creates invented fixture roots",
     "test_seed_refusal_registry.py": "unittest harness creates invented fixture roots",

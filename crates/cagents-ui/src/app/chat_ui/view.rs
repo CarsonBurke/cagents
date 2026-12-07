@@ -1035,6 +1035,9 @@ const QUEUE_PREVIEW_BYTES: usize = prompt::QUEUE_PREVIEW_BYTES;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QueueTiming {
     NextStep,
+    /// Sent into the running turn, which the agent reads at its next step;
+    /// it can no longer be taken back.
+    WithAgent,
     NextTurn,
     /// Held by a stop or a refusal until the reader sends it.
     Held,
@@ -1058,6 +1061,8 @@ impl QueueTiming {
         send_now: Option<chat::SendNow>,
     ) -> Self {
         match (delivery, send_now) {
+            // Already sent, it goes nowhere else, whatever else is asked.
+            (chat::QueueDelivery::WithAgent, _) => Self::WithAgent,
             _ if recalling => Self::Leaving,
             (_, Some(chat::SendNow::Delivering)) => Self::NextStep,
             (_, Some(chat::SendNow::Requested | chat::SendNow::Stopped)) => Self::Leaving,
@@ -1073,6 +1078,10 @@ impl QueueTiming {
     fn mark(self) -> Option<(Icon, &'static str)> {
         Some(match self {
             Self::NextStep => (Icon::Send, "Goes in at the agent's next step"),
+            Self::WithAgent => (
+                Icon::Send,
+                "With the agent, which reads it at its next step; it can't be taken back",
+            ),
             Self::NextTurn => (Icon::Last, "Sent when this turn ends"),
             Self::Held => (
                 Icon::AgentWaiting,
@@ -3280,11 +3289,13 @@ impl Runtime {
         }
         let snapshot = &self.snapshot;
         let carries = if snapshot.busy && !snapshot.has_later {
+            // A thought listed last among the steps spins on its own row
+            // where the strip is open, and on the strip where it is not.
             self.work_shown(None)
-                && turn
-                    .steps
-                    .last()
-                    .is_some_and(|step| step.index + 1 == snapshot.items.len())
+                && turn.steps.last().is_some_and(|step| {
+                    step.index + 1 == snapshot.items.len()
+                        && (step.slot != turn::Slot::Thinking || !self.steps_shown(turn))
+                })
         } else {
             turn.newest_running && !self.closing_spins()
         };
@@ -3375,7 +3386,11 @@ impl Runtime {
         self.snapshot
             .queued_messages
             .iter()
-            .filter(|queued| !self.queue_taken_back(&queued.id) && !self.is_recalling(&queued.id))
+            .filter(|queued| {
+                !self.queue_taken_back(&queued.id)
+                    && !self.is_recalling(&queued.id)
+                    && queued.delivery != chat::QueueDelivery::WithAgent
+            })
             .count()
     }
 
@@ -3439,6 +3454,20 @@ impl Runtime {
                 format!("Queued · {count} · held for the update")
             }
             _ if self.queue_held() => format!("Queued · {count} · waiting for you"),
+            // Everything listed has gone to the agent, which has yet to read it.
+            _ if self
+                .snapshot
+                .queued_messages
+                .iter()
+                .filter(|queued| queued.delivery == chat::QueueDelivery::WithAgent)
+                .count()
+                == count =>
+            {
+                format!(
+                    "Sent · {count} · {provider} reads {} at its next step",
+                    if count == 1 { "it" } else { "them" }
+                )
+            }
             _ => format!("Queued · {count}"),
         }
     }
@@ -7665,8 +7694,10 @@ impl Runtime {
                 .filter_map(|placed| items.get(placed.index))
         };
         // A step shown as a failure is drawn as one rather than on the
-        // strip.
-        if steps().any(|item| self.failure_ui.item(&item.id).is_none()) {
+        // strip, which is drawn while it has other work to show; the
+        // thoughts among the steps are not work of their own.
+        let work = || turn.work().filter_map(|placed| items.get(placed.index));
+        if work().any(|item| self.failure_ui.item(&item.id).is_none()) {
             visit(Placement::Row(TurnPart::Steps, None));
         } else {
             steps().for_each(|item| visit(Placement::Unplaced(item)));
@@ -8123,6 +8154,15 @@ impl Runtime {
                         // A message keeps the row it has alone, its
                         // recipient and how it stands.
                         let row = match cached.coordination.as_deref() {
+                            // A thought among the steps is drawn as one
+                            // among prose is, folded to its first line.
+                            _ if placed_step.slot == turn::Slot::Thinking => self.text_view(
+                                placed_step.index,
+                                item,
+                                cached,
+                                turn::Slot::Thinking,
+                                settings,
+                            ),
                             Some(coordinated) if turn.messages => {
                                 let raw = self
                                     .row_expanded(item)
@@ -8174,10 +8214,21 @@ impl Runtime {
                             .then(|| self.step_detail(item, cached, settings));
                         self.coordination_card(item, coordinated, raw)
                     }
-                    (_, ItemContent::Text { .. }) => {
+                    // A thought is a row of the timeline, whose glyph sits
+                    // where the words around it start.
+                    (_, ItemContent::Text { .. }) if slot == turn::Slot::Thinking => {
                         self.text_view(turn.prose[prose].index, item, cached, slot, settings)
                     }
-                    (_, ItemContent::Image { .. }) => self.image_preview(item, cached),
+                    (_, ItemContent::Text { .. }) => step::on_timeline_edge(self.text_view(
+                        turn.prose[prose].index,
+                        item,
+                        cached,
+                        slot,
+                        settings,
+                    )),
+                    (_, ItemContent::Image { .. }) => {
+                        step::on_timeline_edge(self.image_preview(item, cached))
+                    }
                     // Anything else in the answer slot is a step the grouping
                     // did not recognize, drawn the way a step is.
                     _ => self.step_view(item, cached, settings),
@@ -8186,7 +8237,15 @@ impl Runtime {
             }
             TurnPart::Gallery { prompt, .. } => {
                 let pictures = self.turn_gallery(turn, part);
-                scroll::item(&pictures[0].id, self.gallery_view(&pictures, prompt))
+                let gallery = self.gallery_view(&pictures, prompt);
+                // The reader's own pictures are on their side, as their words
+                // are; the agent's start where its words do.
+                let gallery = if prompt {
+                    gallery
+                } else {
+                    step::on_timeline_edge(gallery)
+                };
+                scroll::item(&pictures[0].id, gallery)
             }
         }
     }
@@ -8413,7 +8472,9 @@ impl Runtime {
                 })
                 .into_iter()
                 .collect();
-            if caps.queue_remove {
+            // Already sent, it can only be copied.
+            let with_agent = queued.delivery == chat::QueueDelivery::WithAgent;
+            if caps.queue_remove && !with_agent {
                 // An entry the composer cannot hold whole keeps the control,
                 // so its absence is not left to be wondered at.
                 controls.push(if queued.editable {
@@ -8432,7 +8493,7 @@ impl Runtime {
                     )
                 });
             }
-            if caps.queue_start {
+            if caps.queue_start && !with_agent {
                 controls.push(control(
                     Icon::ChevronUp,
                     if held {
@@ -8449,7 +8510,7 @@ impl Runtime {
                     ),
                 ));
             }
-            if caps.queue_remove {
+            if caps.queue_remove && !with_agent {
                 controls.push(control(
                     Icon::Close,
                     "Remove from the queue",
@@ -9436,8 +9497,9 @@ impl Runtime {
             )
         };
         if slot == turn::Slot::Commentary {
-            // Notes written between steps recede, so the answer the turn
-            // ends with is what stands out.
+            // Notes written between steps are the agent speaking to the
+            // reader, as its answer is, so they keep the answer's ink; it is
+            // the timeline of what it did around them that recedes.
             return widget::container(prose_actions(prose::view(
                 cached,
                 settings,
@@ -9446,12 +9508,6 @@ impl Runtime {
             )))
             .max_width(design::READABLE_MEASURE)
             .width(Length::Fill)
-            .class(cosmic::theme::Container::custom(|theme| {
-                widget::container::Style {
-                    text_color: Some(design::narration_color(theme)),
-                    ..Default::default()
-                }
-            }))
             .into();
         }
         if slot == turn::Slot::Thinking {
@@ -9537,7 +9593,7 @@ impl Runtime {
                     .class(cosmic::theme::Container::custom(move |theme| {
                         widget::container::Style {
                             background: expanded.then(|| design::sunken(theme).into()),
-                            text_color: Some(design::muted_color(theme)),
+                            text_color: Some(design::timeline_color(theme)),
                             border: iced::Border {
                                 radius: if expanded {
                                     design::RADIUS_M.into()
@@ -9619,7 +9675,7 @@ fn pause_line(millis: u64) -> Element<'static, Message> {
         .padding(iced::Padding::ZERO.top(step::GAP_XS))
         .class(cosmic::theme::Container::custom(|theme| {
             widget::container::Style {
-                text_color: Some(design::muted_color(theme)),
+                text_color: Some(design::timeline_color(theme)),
                 ..Default::default()
             }
         }))

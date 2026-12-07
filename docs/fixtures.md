@@ -1846,6 +1846,7 @@ The first of these words a prompt contains chooses what it does:
 | `permission` | asks to edit `config.toml` with allow once, allow always and reject options, then acts on the answer |
 | `hold` | runs a long step and thinks until stopped |
 | `background` | starts a build in the background, says it is waiting, and stays silent until the build ends after `FAKE_ACP_BACKGROUND_SECONDS` (default 20); Stop fails the build |
+| `foreground` | runs `cargo test` in the foreground and waits for it, `FAKE_ACP_FOREGROUND_SECONDS` (default 8) or until `release-foreground` exists; a message sent meanwhile is read only after the command returns. Stop fails the command |
 | `subagent` | starts a Release Checker subagent as Antigravity 1.5.17 does, whose `make check` asks for approval under its own session ID. Once allowed, it runs for two seconds and reports. Deny leaves the checks unrun. Stop fails them. A loaded conversation replays only the call that started it. Add `parallel` to start two roles and have the one whose prompt gives no command ask first. Add `late` to start two roles and have only Release Checker stream steps, with its command first appearing in the approval request. Add `recorded` to give the two roles no matching command in their prompts, with Release Checker identifiable by its saved invocation result. Add `idle approval` or `idle question` for a Release Checker request after the parent prompt has replied |
 | `long` | runs `FAKE_ACP_LONG_STEPS` rounds (default 160) as Antigravity's long turns do, each a streamed thought and two commands, so the transcript grows past its window while the reader scrolls; Stop ends it, and a steer is answered between rounds |
 | `garbage` | writes a line that is not JSON between two parts of its answer |
@@ -1862,8 +1863,12 @@ Anything else gets a thought and `Fake answer to: ...`.
 A prompt sent during a turn is handled the way Antigravity 1.5.17 handles
 one. The running prompt ends at once with `end_turn`. The turn then goes
 on under the new prompt, answers it with `Fake answer to: ...`, and ends
-with that prompt's reply. In Muse's shape, a prompt sent during a turn is
-refused because a prompt is already running.
+with that prompt's reply. As Antigravity 1.5.25 does, the agent echoes
+nothing of the new prompt and reads it only at its next model response, after
+the running step's commands return and any response it was writing reports
+its usage. It saves the prompt for a later load only once it reads it; a stop
+before then forgets it. In Muse's shape, a prompt sent
+during a turn is refused because a prompt is already running.
 
 These variables add failures:
 
@@ -1876,6 +1881,7 @@ These variables add failures:
 | `FAKE_ACP_REPLAY=N` | loading a session first replays `N` invented exchanges |
 | `FAKE_ACP_LOG=PATH` | every frame the agent receives is appended to `PATH` |
 | `FAKE_ACP_BACKGROUND_SECONDS=N` | how long the `background` turn's build runs |
+| `FAKE_ACP_FOREGROUND_SECONDS=N` | how long the `foreground` turn's command runs |
 | `FAKE_ACP_LONG_STEPS=N` | how many rounds the `long` turn runs |
 | `FAKE_ACP_WORK=PATH` | the Claude Code transcript a `work` prompt replays. The installed `agy` and `muse-upstream` read the fixture's `home/.claude/fixture-frames.jsonl`, which `conversation-work.py` writes |
 | `FAKE_ACP_AUTH_FILE=PATH` | the sign-in record Muse's `login` writes and `logout` removes; only ever a fixture's own file |
@@ -1895,6 +1901,8 @@ These files under `FAKE_ACP_STATE` switch states that last across processes:
 | `quota-hangs` | Antigravity's `/usage` stalls for 30 seconds, past the account check's deadline |
 | `background-seconds` | in the native-evidence fixture only, how long a `background` prompt's build runs, where `FAKE_ACP_BACKGROUND_SECONDS` cannot reach the app's agent |
 | `long-steps` | in the native-evidence fixture only, how many rounds a `long` prompt runs, in place of `FAKE_ACP_LONG_STEPS` |
+| `foreground-seconds` | in the native-evidence fixture only, how long a `foreground` prompt's command runs, in place of `FAKE_ACP_FOREGROUND_SECONDS` |
+| `release-foreground` | ends a running `foreground` prompt's command at once |
 
 Run with `--app-data-dir DIR`, as the Antigravity account probe runs
 `agy acp`, it saves each new session's files under `~/.gemini/DIR` the way

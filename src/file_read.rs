@@ -40,6 +40,8 @@ pub struct FileInfo {
     pub bytes: u64,
     pub regular: bool,
     pub directory: bool,
+    /// Which version of the file the descriptor holds.
+    pub fingerprint: crate::repository::editor_file::FileFingerprint,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -130,6 +132,7 @@ enum Request {
     Prefix(u8),
     ReadOnce(u16),
     Read {
+        offset: Option<u64>,
         bytes: u64,
         versioned: bool,
     },
@@ -240,24 +243,38 @@ impl Reader {
 
     /// Returns up to `bytes` bytes, with EOF allowed before the limit.
     pub fn read_up_to(self, bytes: u64) -> io::Result<Vec<u8>> {
-        self.read_bounded(bytes, false)
+        self.read_bounded(None, bytes, false)
+            .map(|(contents, _)| contents)
+    }
+
+    /// Returns up to `bytes` bytes from `offset`, with EOF allowed before the limit.
+    pub fn read_at(self, offset: u64, bytes: u64) -> io::Result<Vec<u8>> {
+        self.read_bounded(Some(offset), bytes, false)
             .map(|(contents, _)| contents)
     }
 
     /// Read a bounded snapshot and version from the same descriptor.
     #[cfg(feature = "host")]
     pub(crate) fn read_versioned(self, bytes: u64) -> io::Result<(Vec<u8>, FileRevision)> {
-        let (contents, revision) = self.read_bounded(bytes, true)?;
+        let (contents, revision) = self.read_bounded(None, bytes, true)?;
         let revision = revision.ok_or_else(|| io::Error::other("missing file revision"))?;
         Ok((contents, revision))
     }
 
     fn read_bounded(
         mut self,
+        offset: Option<u64>,
         bytes: u64,
         versioned: bool,
     ) -> io::Result<(Vec<u8>, Option<FileRevision>)> {
-        send(&mut self.control, &Request::Read { bytes, versioned })?;
+        send(
+            &mut self.control,
+            &Request::Read {
+                offset,
+                bytes,
+                versioned,
+            },
+        )?;
         let output = self.child.stdout.take().expect("piped file reader output");
         let mut contents = Vec::new();
         output.take(bytes).read_to_end(&mut contents)?;
@@ -353,6 +370,7 @@ fn serve() -> io::Result<()> {
                 bytes: metadata.len(),
                 regular: metadata.is_file(),
                 directory: metadata.is_dir(),
+                fingerprint: crate::repository::editor_file::FileFingerprint::of(&metadata),
             },
         ))
     });
@@ -371,12 +389,19 @@ fn serve() -> io::Result<()> {
                 let result = read_once(&mut file, bytes).map_err(FileError::from);
                 return send(&mut control, &result);
             }
-            Request::Read { bytes, versioned } => {
+            Request::Read {
+                offset,
+                bytes,
+                versioned,
+            } => {
                 // Finish writing stdout before reporting the byte count. The
                 // parent drains it up to the limit or until we exit.
                 let mut output = File::from(io::stdout().as_fd().try_clone_to_owned()?);
                 let result = (|| {
                     let revision = versioned.then(|| FileRevision::of(&file)).transpose()?;
+                    if let Some(offset) = offset {
+                        file.seek(io::SeekFrom::Start(offset))?;
+                    }
                     let read = io::copy(&mut (&mut file).take(bytes), &mut output)?;
                     if let Some(revision) = revision
                         && FileRevision::of(&file)? != revision
@@ -516,6 +541,21 @@ mod tests {
         assert_eq!(file.info.bytes, 1);
         fs::write(&path, b"abcdef").unwrap();
         assert_eq!(file.read_up_to(3).unwrap(), b"abc");
+    }
+
+    #[test]
+    fn reads_a_range_and_names_the_version_it_opened() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("range");
+        fs::write(&path, b"abcdef").unwrap();
+        let file = Reader::open(&path).unwrap();
+        assert_eq!(
+            file.info.fingerprint,
+            crate::repository::editor_file::FileFingerprint::of(&fs::metadata(&path).unwrap())
+        );
+        assert_eq!(file.read_at(2, 3).unwrap(), b"cde");
+        assert_eq!(Reader::open(&path).unwrap().read_at(4, 10).unwrap(), b"ef");
+        assert_eq!(Reader::open(&path).unwrap().read_at(9, 10).unwrap(), b"");
     }
 
     #[test]

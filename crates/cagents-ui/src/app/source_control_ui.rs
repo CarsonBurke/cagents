@@ -1,6 +1,7 @@
 //! Applying source control results to the bound worktree: a loaded status
 //! snapshot, a page of commit history, and the end of a staged mutation.
 use super::*;
+use crate::device_folders::{DeviceFolders, DeviceSession};
 use crate::repository::SnapshotDigest;
 use std::ops::ControlFlow;
 
@@ -226,7 +227,7 @@ impl Cagents {
     }
 
     /// Searches a device's folder once typing in its filter pauses. Each
-    /// search asks the device for up to [`DEVICE_FOLDER_SEARCH_FOLDERS`]
+    /// search asks the device for up to [`DEVICE_FOLDER_SEARCH_FOLDERS`](crate::device_folders::DEVICE_FOLDER_SEARCH_FOLDERS)
     /// folders, so one per keystroke would keep it listing for queries
     /// already replaced. The panel shows it is searching meanwhile.
     pub(super) fn settle_device_folder_search(&mut self, key: &ActiveWorktreeKey) {
@@ -432,11 +433,6 @@ impl Cagents {
     }
 }
 
-/// The most folders a device folder search lists. Each is a request to the
-/// device, so a filter over a large tree reports more matches than it shows
-/// rather than walking all of it.
-const DEVICE_FOLDER_SEARCH_FOLDERS: usize = 500;
-
 /// How long typing in a device folder's filter must pause before the device
 /// is searched.
 const DEVICE_FOLDER_SEARCH_SETTLE: Duration = Duration::from_millis(300);
@@ -529,20 +525,7 @@ fn read_device_folder(
 ) -> Result<(Vec<repository_widget::RepositoryFile>, usize), String> {
     let mut folders = DeviceFolders::open()?;
     if !query.is_empty() {
-        // Links are listed rather than followed, as on this computer, so a
-        // link back up the tree is not walked again. A folder beneath the
-        // top that the device cannot read is skipped; failing to read the
-        // top, or losing the device, fails the search.
-        return repository_widget::search_listed_files(
-            query,
-            cancellation,
-            DEVICE_FOLDER_SEARCH_FOLDERS,
-            |relative| match folders.listing(root, relative, false) {
-                Ok(files) => Ok(Some(files)),
-                Err(error) if folders.lost || relative.as_os_str().is_empty() => Err(error),
-                Err(_) => Ok(None),
-            },
-        );
+        return folders.search(root, query, cancellation);
     }
     let files = folders.listing(root, Path::new(""), true)?;
     with_expanded_folders(files, expanded, cancellation, |path| {
@@ -632,145 +615,6 @@ pub(super) fn device_folder_reply(
     Ok(Reply::Directory { path, entries })
 }
 
-/// One connection to the window's device for the folders one read lists,
-/// and whether its daemon lists them a page at a time.
-struct DeviceFolders {
-    connection: crate::device_service::ReadConnection,
-    paged: bool,
-    /// The connection to the device failed, so no later folder can be read.
-    lost: bool,
-}
-
-impl DeviceFolders {
-    fn open() -> Result<Self, String> {
-        // Every daemon lists folders; an older one only in one reply.
-        let connection = crate::device_service::ReadConnection::open(0, |_| String::new())
-            .map_err(read_failure)?;
-        let paged = connection.protocol() >= crate::terminal_ipc::DIRECTORY_PAGE_PROTOCOL;
-        Ok(Self {
-            connection,
-            paged,
-            lost: false,
-        })
-    }
-
-    /// The folder at `path`, as the device names it, and its entries.
-    fn entries(
-        &mut self,
-        path: &Path,
-    ) -> Result<(PathBuf, Vec<crate::device_service::Entry>), String> {
-        let Self {
-            connection,
-            paged,
-            lost,
-        } = self;
-        device_folder_entries(path, *paged, |operation| {
-            connection.request(operation).map_err(|failure| {
-                *lost |= matches!(
-                    failure,
-                    crate::device_service::ReadFailure::Disconnected { .. }
-                );
-                read_failure(failure)
-            })
-        })
-    }
-
-    /// One folder beneath `root`, as
-    /// [`repository_widget::load_directory_listing`] lists one on this
-    /// computer. A link to a folder is a folder the tree can open, unless
-    /// `follow_links` is false.
-    fn listing(
-        &mut self,
-        root: &Path,
-        relative: &Path,
-        follow_links: bool,
-    ) -> Result<Vec<repository_widget::RepositoryFile>, String> {
-        let (_, entries) = self.entries(&root.join(relative))?;
-        Ok(device_listing_files(relative, entries, follow_links))
-    }
-}
-
-fn read_failure(failure: crate::device_service::ReadFailure) -> String {
-    match failure {
-        crate::device_service::ReadFailure::Disconnected { device, detail } => {
-            tracing::warn!(%detail, "lost the device while listing a folder");
-            format!("Lost the connection to {device} while listing this folder.")
-        }
-        crate::device_service::ReadFailure::Failed(message) => message,
-    }
-}
-
-/// As many entries as [`repository_widget::load_directory_listing`] lists
-/// from a folder on this computer.
-const DEVICE_FOLDER_ENTRIES: usize = 20_000;
-
-/// Every entry of the device folder at `path`, read a page at a time from a
-/// daemon that pages, or in its one listing from an older one, and the path
-/// as the device names it.
-fn device_folder_entries(
-    path: &Path,
-    paged: bool,
-    mut request: impl FnMut(
-        crate::device_service::Operation,
-    ) -> Result<crate::device_service::Reply, String>,
-) -> Result<(PathBuf, Vec<crate::device_service::Entry>), String> {
-    use crate::device_service::{Operation, Reply};
-    let unexpected = || "The device answered a folder listing with something else.".to_owned();
-    if !paged {
-        return match request(Operation::List {
-            path: path.to_owned(),
-        })? {
-            Reply::Directory { path, entries } => Ok((path, entries)),
-            _ => Err(unexpected()),
-        };
-    }
-    let mut entries = Vec::new();
-    let mut after = None;
-    loop {
-        let Reply::DirectoryPage {
-            path: named,
-            entries: page,
-            more,
-        } = request(Operation::ListPage {
-            path: path.to_owned(),
-            after: after.take(),
-        })?
-        else {
-            return Err(unexpected());
-        };
-        after = page.last().map(|entry| entry.name.clone());
-        entries.extend(page);
-        if entries.len() > DEVICE_FOLDER_ENTRIES {
-            return Err("This folder has more than 20,000 entries; open a narrower folder.".into());
-        }
-        if !more || after.is_none() {
-            return Ok((named, entries));
-        }
-    }
-}
-
-pub(super) fn device_listing_files(
-    relative: &Path,
-    entries: Vec<crate::device_service::Entry>,
-    follow_links: bool,
-) -> Vec<repository_widget::RepositoryFile> {
-    let mut files = entries
-        .into_iter()
-        .filter(|entry| entry.name != ".git")
-        .filter_map(|entry| {
-            let path = relative.join(&entry.name);
-            crate::repository::RepoPath::parse(&path).ok()?;
-            Some(repository_widget::RepositoryFile {
-                path,
-                directory: entry.directory && (follow_links || !entry.symlink),
-                ..Default::default()
-            })
-        })
-        .collect::<Vec<_>>();
-    files.sort_by(|left, right| left.path.cmp(&right.path));
-    files
-}
-
 /// What a read that builds `tree` may compare with: the snapshot `source` was
 /// built from and its digest, unless its rows cannot stand for that read.
 pub(super) fn kept_source(
@@ -849,68 +693,6 @@ mod tests {
 
     fn repo_path(path: &str) -> RepoPath {
         RepoPath::parse(path).unwrap()
-    }
-
-    fn entry(name: &str) -> crate::device_service::Entry {
-        crate::device_service::Entry {
-            name: name.into(),
-            directory: false,
-            symlink: false,
-        }
-    }
-
-    /// A device folder is read page after page from the last name, and a
-    /// daemon that predates pages is asked for its single listing instead.
-    #[test]
-    fn device_folders_are_read_a_page_at_a_time() {
-        use crate::device_service::{Operation, Reply};
-        let folder = Path::new("/device/project");
-        let mut asked = Vec::new();
-        let (named, entries) = device_folder_entries(folder, true, |operation| {
-            let Operation::ListPage { after, .. } = &operation else {
-                panic!("a paging device is asked for pages: {operation:?}");
-            };
-            asked.push(after.clone());
-            Ok(match after.as_deref() {
-                None => Reply::DirectoryPage {
-                    path: "/device/real".into(),
-                    entries: vec![entry("a"), entry("b")],
-                    more: true,
-                },
-                Some("b") => Reply::DirectoryPage {
-                    path: "/device/real".into(),
-                    entries: vec![entry("c")],
-                    more: false,
-                },
-                Some(other) => panic!("asked after {other}"),
-            })
-        })
-        .unwrap();
-        assert_eq!(asked, [None, Some("b".to_owned())]);
-        assert_eq!(named, Path::new("/device/real"));
-        assert_eq!(entries, [entry("a"), entry("b"), entry("c")]);
-
-        let (_, entries) = device_folder_entries(folder, false, |operation| match operation {
-            Operation::List { .. } => Ok(Reply::Directory {
-                path: folder.into(),
-                entries: vec![entry("only")],
-            }),
-            other => panic!("an older device is asked for its one listing: {other:?}"),
-        })
-        .unwrap();
-        assert_eq!(entries, [entry("only")]);
-
-        let error = device_folder_entries(folder, true, |operation| match operation {
-            Operation::ListPage { after: None, .. } => Ok(Reply::DirectoryPage {
-                path: folder.into(),
-                entries: vec![entry("a")],
-                more: true,
-            }),
-            Operation::ListPage { .. } => Err("Permission denied".into()),
-            other => panic!("unexpected {other:?}"),
-        })
-        .unwrap_err();
-        assert_eq!(error, "Permission denied");
     }
 
     /// An unchanged folder poll builds nothing on the window's thread.

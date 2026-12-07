@@ -290,6 +290,15 @@ impl Calls {
         live.peek().is_some() && live.all(|call| call.background)
     }
 
+    /// Whether a call the agent waits on is still running: one that is
+    /// neither in the background nor refused. A model response begins
+    /// once none is.
+    pub fn foreground_live(&self) -> bool {
+        self.calls
+            .values()
+            .any(|call| !call.declined && !call.background && call.state.status().is_live())
+    }
+
     /// A fresh request proves that a call we stopped at parent settlement
     /// is still active. A provider result or a reader's refusal stands.
     pub fn reopen_request(&mut self, id: &str) -> Option<(String, ItemContent)> {
