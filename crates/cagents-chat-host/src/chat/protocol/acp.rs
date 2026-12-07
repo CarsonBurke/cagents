@@ -2893,6 +2893,16 @@ impl Acp {
                     if self.profile.subagents {
                         events.extend(self.subagents.invoked(update, live));
                     }
+                    // A response that wrote nothing, and whose usage was not
+                    // taken for its own, still began: its call shows it, after
+                    // what it read.
+                    if live && new_parent_call && self.generating && !self.responding {
+                        self.read_steered(&mut events);
+                    }
+                    let questions = self
+                        .antigravity_records
+                        .as_ref()
+                        .zip(self.session.as_deref());
                     let waited = self.calls.foreground_live();
                     if let Some((id, content)) = self.calls.merge(true, update, questions) {
                         self.segment = None;

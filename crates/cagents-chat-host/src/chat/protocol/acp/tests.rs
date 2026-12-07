@@ -2698,6 +2698,54 @@ fn usage_while_only_subagents_work_reads_no_steer() {
     assert_eq!(user_texts(&step), ["Only the source files."]);
 }
 
+/// A response that only calls tools while a subagent works may report
+/// usage that is not taken for its own; the call it makes shows it began,
+/// and read what was sent before it.
+#[test]
+fn a_tool_only_response_while_a_subagent_works_reads_the_steer_at_its_call() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    prompt(&mut acp, "Have a subagent list the files.");
+    let call = "call_12362618081845022504";
+    let usage = || {
+        update(
+            &session,
+            json!({"sessionUpdate": "usage_update", "used": 12000, "size": 1048576}),
+        )
+    };
+    acp.receive(usage()).unwrap();
+    acp.receive(update(
+        &session,
+        invoke(call, "File Lister", "List the files.", "in_progress"),
+    ))
+    .unwrap();
+    acp.command(send("Only the source files.", PromptMode::Steer))
+        .unwrap();
+    acp.receive(update(
+        &session,
+        invoke(call, "File Lister", "List the files.", "completed"),
+    ))
+    .unwrap();
+    acp.receive(update(
+        &session,
+        child_command(CHILD, "call_6533409358328079481", "ls -la", "in_progress"),
+    ))
+    .unwrap();
+    acp.receive(usage()).unwrap();
+    assert_eq!(queue_texts(&acp).len(), 1);
+    let step = acp
+        .receive(update(
+            &session,
+            json!({"sessionUpdate": "tool_call", "toolCallId": "status", "kind": "execute",
+                "title": "git status", "status": "in_progress"}),
+        ))
+        .unwrap();
+    assert_eq!(user_texts(&step), ["Only the source files."]);
+    let shown = items(&step);
+    assert_eq!(shown.last().unwrap().role, Role::Assistant, "{shown:?}");
+    assert!(queue_texts(&acp).is_empty());
+}
+
 /// Only a turn the agent finished took what it had yet to read. One that
 /// failed, or that answered a stop as finished, returns it held.
 #[test]
