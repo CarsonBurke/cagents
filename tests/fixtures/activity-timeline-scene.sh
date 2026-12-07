@@ -97,6 +97,12 @@ open_channel() {
 
 # The app reads its theme only at startup: close the window, write the
 # theme, and start the app again.
+# Whether the app's window is mapped. Reading the screen can miss any one
+# label over a busy transcript, so this asks for the window itself.
+window_open() {
+    evidence drive observe 2>/dev/null | grep -q '^window dev\.cagents'
+}
+
 relaunch() {
     # A click can land while the window is settling and do nothing; close
     # until the window is gone, since relaunch refuses an app still running.
@@ -104,10 +110,13 @@ relaunch() {
     for _ in 1 2 3; do
         evidence drive hover 1,1 >/dev/null
         evidence drive click "$((width - 33)),21" >/dev/null
-        if evidence drive wait Projects --gone --timeout 15 >/dev/null 2>&1; then
-            closed=true
-            break
-        fi
+        for _ in $(seq 8); do
+            sleep 2
+            if ! window_open; then
+                closed=true
+                break 2
+            fi
+        done
     done
     [ "$closed" = true ] || { printf '%s\n' 'activity-timeline-scene: the app window did not close' >&2; exit 1; }
     sleep 1
@@ -130,11 +139,14 @@ relaunch() {
     for _ in 1 2 3; do
         evidence relaunch >"$log" 2>&1 &
         relaunched=$!
-        # A restored long conversation can keep the first frame back a while.
-        if evidence drive wait Projects --timeout 120 >/dev/null 2>&1; then
+        # Wait for the window, then for its first frames.
+        for _ in $(seq 60); do
+            if window_open; then
+                sleep 5
+                return 0
+            fi
             sleep 2
-            return 0
-        fi
+        done
         # Retry only a relaunch that gave up; one still starting has failed.
         kill -0 "$relaunched" 2>/dev/null && break
         sleep 2
