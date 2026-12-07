@@ -1,7 +1,8 @@
 //! Native tools for remote files and source control. They never resolve a
 //! selected device's path through the local filesystem.
 use super::*;
-use crate::device_service::{FileSaveFailure, GitOperation, Operation, ReadFailure, Reply};
+use crate::device_service::{FileSaveFailure, GitOperation, Operation, ReadFailure, Reply, editor};
+use crate::fs_safety::FileRevision;
 use cosmic::widget::text_editor;
 use std::collections::{BTreeMap, HashSet};
 
@@ -281,13 +282,17 @@ pub enum Action {
         generation: u64,
         result: Result<Reply, String>,
     },
+    EditorLoaded {
+        generation: u64,
+        result: Result<editor::Reply, String>,
+    },
     SaveFailed {
         generation: u64,
         failure: FileSaveFailure,
     },
     SaveVerified {
         generation: u64,
-        result: Result<Reply, String>,
+        result: Result<editor::Loaded, String>,
     },
     /// The device's answer to a channel's Recreate of the worktree at `path`.
     Recreated {
@@ -431,6 +436,7 @@ pub(super) struct State {
     entries: Vec<crate::device_service::Entry>,
     file: Option<PathBuf>,
     original: String,
+    file_revision: Option<FileRevision>,
     unconfirmed_save: Option<UnconfirmedFileSave>,
     content: text_editor::Content<cosmic::Renderer>,
     /// The open Markdown file rendered, while it is read rather than edited.
@@ -757,6 +763,7 @@ impl Default for State {
             entries: Vec::new(),
             file: None,
             original: String::new(),
+            file_revision: None,
             unconfirmed_save: None,
             content: text_editor::Content::new(),
             preview: None,
@@ -1816,6 +1823,7 @@ impl Cagents {
             && !matches!(
                 &action,
                 Action::Loaded { .. }
+                    | Action::EditorLoaded { .. }
                     | Action::SaveFailed { .. }
                     | Action::SaveVerified { .. }
                     | Action::Recreated { .. }
@@ -2311,7 +2319,9 @@ impl Cagents {
                 return Task::none();
             }
             Action::Edit(action) => {
-                self.device_ui.content.perform(action);
+                if !action.is_edit() || self.device_ui.file_revision.is_some() {
+                    self.device_ui.content.perform(action);
+                }
                 return Task::none();
             }
             Action::Preview(preview) => {
@@ -2364,12 +2374,17 @@ impl Cagents {
                     path,
                 })
             }
-            Action::Save => self.device_ui.file.as_ref().map(|path| Operation::Write {
-                root: self.device_ui.directory.clone(),
-                path: path.clone(),
-                expected: self.device_ui.original.clone(),
-                content: self.device_ui.content.text(),
-            }),
+            Action::Save => {
+                if self.device_ui.file_revision.is_none() {
+                    return Task::none();
+                }
+                self.device_ui.file.as_ref().map(|path| Operation::Write {
+                    root: self.device_ui.directory.clone(),
+                    path: path.clone(),
+                    expected: self.device_ui.original.clone(),
+                    content: self.device_ui.content.text(),
+                })
+            }
             Action::CreateWorktreeFromBranch => {
                 let Some(source) = &self.device_ui.worktree_source else {
                     return Task::none();
@@ -2492,7 +2507,23 @@ impl Cagents {
             Action::SaveVerified { generation, result } => {
                 return self.finish_device_save_verification(generation, result);
             }
-            Action::Loaded { generation, result } => {
+            loaded @ (Action::Loaded { .. } | Action::EditorLoaded { .. }) => {
+                let (generation, result, file_revision) = match loaded {
+                    Action::Loaded { generation, result } => (generation, result, None),
+                    Action::EditorLoaded { generation, result } => match result {
+                        Ok(editor::Reply::Read(loaded)) => {
+                            (generation, Ok(Reply::Text(loaded.text)), loaded.revision)
+                        }
+                        Ok(editor::Reply::Saved(saved)) => {
+                            let reply = saved
+                                .durability_error
+                                .map_or(Reply::Saved, |error| Reply::SavedUnconfirmed { error });
+                            (generation, Ok(reply), saved.revision)
+                        }
+                        Err(error) => (generation, Err(error), None),
+                    },
+                    _ => unreachable!(),
+                };
                 if generation != self.device_ui.generation || self.device_ui.image.is_some() {
                     return Task::none();
                 }
@@ -2593,6 +2624,7 @@ impl Cagents {
                             self.device_ui.file = Some(path);
                         }
                         self.device_ui.unconfirmed_save = None;
+                        self.device_ui.file_revision = file_revision;
                         self.device_ui.content = text_editor::Content::with_text(&text);
                         let linked = self.device_ui.linked_file.take().is_some();
                         let fragment = self.device_ui.linked_fragment.take();
@@ -2674,6 +2706,7 @@ impl Cagents {
                         };
                         self.device_ui.unconfirmed_save = None;
                         self.device_ui.original = content;
+                        self.device_ui.file_revision = file_revision;
                         self.device_ui.notice = Some(match reply {
                             Reply::SavedUnconfirmed { error } => format!(
                                 "Saved on device; durability could not be confirmed: {error}"
@@ -2873,10 +2906,14 @@ impl Cagents {
             operation => operation,
         };
         if writing_file && !checking_save {
+            let file_revision = self.device_ui.file_revision;
             let save = Task::perform(
                 async move {
                     tokio::task::spawn_blocking(move || {
-                        crate::device_service::request_editor_save(operation)
+                        crate::device_service::request_versioned_editor_save(
+                            operation,
+                            file_revision,
+                        )
                     })
                     .await
                     .unwrap_or_else(|error| {
@@ -2888,9 +2925,9 @@ impl Cagents {
                 },
                 move |result| {
                     let action = match result {
-                        Ok(reply) => Action::Loaded {
+                        Ok(saved) => Action::EditorLoaded {
                             generation,
-                            result: Ok(reply),
+                            result: Ok(editor::Reply::Saved(saved)),
                         },
                         Err(failure) => Action::SaveFailed {
                             generation,
@@ -2905,6 +2942,36 @@ impl Cagents {
                 save,
             ]);
         }
+        if let Operation::Read { root, path } = operation {
+            let read = Task::perform(
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        crate::device_service::request_editor_read(root, path)
+                    })
+                    .await
+                    .unwrap_or_else(|error| Err(error.to_string()))
+                },
+                move |result| {
+                    let action = if checking_save {
+                        Action::SaveVerified { generation, result }
+                    } else {
+                        Action::EditorLoaded {
+                            generation,
+                            result: result.map(editor::Reply::Read),
+                        }
+                    };
+                    cosmic::Action::App(Message::Device(action))
+                },
+            );
+            return if writing_file {
+                Task::batch([
+                    iced::widget::operation::focus(file_editor_id()).map(cosmic::Action::App),
+                    read,
+                ])
+            } else {
+                read
+            };
+        }
         let request: fn(Operation) -> Result<Reply, String> = match &operation {
             Operation::Git {
                 operation: GitOperation::CreateWorktreeFromBranch { .. },
@@ -2914,34 +2981,21 @@ impl Cagents {
             Operation::List { .. } => source_control_ui::device_folder_reply,
             _ => crate::device_service::request,
         };
-        let load = Task::perform(
+        Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || request(operation))
                     .await
                     .unwrap_or_else(|error| Err(error.to_string()))
             },
             move |result| {
-                let action = if checking_save {
-                    Action::SaveVerified { generation, result }
-                } else {
-                    Action::Loaded { generation, result }
-                };
-                cosmic::Action::App(Message::Device(action))
+                cosmic::Action::App(Message::Device(Action::Loaded { generation, result }))
             },
-        );
-        if writing_file {
-            Task::batch([
-                iced::widget::operation::focus(file_editor_id()).map(cosmic::Action::App),
-                load,
-            ])
-        } else {
-            load
-        }
+        )
     }
     fn finish_device_save_verification(
         &mut self,
         generation: u64,
-        result: Result<Reply, String>,
+        result: Result<editor::Loaded, String>,
     ) -> Task<Message> {
         if generation != self.device_ui.generation
             || !matches!(self.device_ui.pending, Some(Operation::Write { .. }))
@@ -2958,12 +3012,11 @@ impl Cagents {
         else {
             return Task::none();
         };
-        let observed = match result {
-            Ok(Reply::Text(text)) => text,
-            Ok(_) => {
-                self.device_ui.notice = Some("Unexpected device response".into());
-                return Task::none();
-            }
+        let editor::Loaded {
+            text: observed,
+            revision,
+        } = match result {
+            Ok(loaded) => loaded,
             Err(error) => {
                 self.device_ui.notice = Some(format!(
                     "Could not verify the previous device save. {error}"
@@ -2971,7 +3024,13 @@ impl Cagents {
                 return Task::none();
             }
         };
-        if observed != expected {
+        let Some(revision) = revision else {
+            self.device_ui.notice = Some(
+                "Update cagents on the device to verify the previous save. Your edits are still in the editor.".into(),
+            );
+            return Task::none();
+        };
+        if observed != expected || Some(revision) != self.device_ui.file_revision {
             let matches_submission = self
                 .device_ui
                 .unconfirmed_save
@@ -2992,6 +3051,7 @@ impl Cagents {
 
             self.device_ui.unconfirmed_save = None;
             self.device_ui.original = observed.clone();
+            self.device_ui.file_revision = Some(revision);
             if content == observed {
                 self.device_ui.notice = Some("Saved text verified on device".into());
                 return Task::none();
@@ -3000,8 +3060,8 @@ impl Cagents {
         // If the device still has the old baseline, an earlier write might
         // publish before this retry. Keep its submission until an advance
         // of the baseline or an acknowledgement rules it out.
-        // Keep the snapshot from the Save action. Newer edits remain dirty,
-        // and the daemon still compares against the exact verified bytes.
+        // Keep the snapshot from the Save action. Newer edits remain dirty.
+        // The daemon compares both the verified bytes and file revision.
         self.send_device_operation(
             Operation::Write {
                 root,
@@ -3713,7 +3773,10 @@ impl Cagents {
             .width(Length::Fill),
             state.directory.join(file).display().to_string(),
         )];
-        if dirty {
+        let editable = state.file_revision.is_some();
+        if !editable {
+            header.push(design::caption("Update cagents on the device to edit").into());
+        } else if dirty {
             header.push(design::caption("Unsaved changes").into());
         }
         let previewing = state.preview.is_some();
@@ -3740,6 +3803,11 @@ impl Cagents {
         };
         let file_action = |glyph: Icon, label: &'static str, value: Action| {
             let discard = matches!(value, Action::DiscardChanges);
+            let unavailable = if !discard && !editable {
+                Some("Update cagents on the device to edit")
+            } else {
+                unavailable
+            };
             let control = crate::ui_controls::icon_button(glyph, label)
                 .selected(!discard && dirty)
                 .on_press_maybe(unavailable.is_none().then(|| action(value)));
@@ -7032,15 +7100,36 @@ mod tests {
         );
     }
 
+    fn editor_revision(inode: u64) -> FileRevision {
+        serde_json::from_value(serde_json::json!({
+            "device": 3, "inode": inode, "changed_seconds": 7, "changed_nanoseconds": 9,
+        }))
+        .unwrap()
+    }
+
+    fn acknowledge_editor_save(app: &mut Cagents, durability_error: Option<&str>) {
+        let generation = app.device_ui.generation;
+        drop(app.update_device(Action::EditorLoaded {
+            generation,
+            result: Ok(editor::Reply::Saved(editor::Saved {
+                revision: Some(editor_revision(generation + 10)),
+                durability_error: durability_error.map(str::to_owned),
+            })),
+        }));
+    }
+
     fn loaded_file() -> Cagents {
         let mut app = super::super::tests::context_inspector_test_app(false);
         app.device_ui.open = true;
         app.device_ui.directory = "/remote/project".into();
         app.device_ui.path = "/remote/project".into();
         drop(app.update_device(Action::Read("first".into())));
-        drop(app.update_device(Action::Loaded {
+        drop(app.update_device(Action::EditorLoaded {
             generation: app.device_ui.generation,
-            result: Ok(Reply::Text("original".into())),
+            result: Ok(editor::Reply::Read(editor::Loaded {
+                text: "original".into(),
+                revision: Some(editor_revision(1)),
+            })),
         }));
         assert!(!app.device_ui.dirty());
         app.device_ui.content = text_editor::Content::with_text("unsaved draft");
@@ -7409,10 +7498,7 @@ mod tests {
         assert!(!app.device_ui.open);
         let mut app = loaded_file();
         drop(app.update_device(Action::Save));
-        drop(app.update_device(Action::Loaded {
-            generation: app.device_ui.generation,
-            result: Ok(Reply::Saved),
-        }));
+        acknowledge_editor_save(&mut app, None);
         assert!(!app.device_ui.dirty());
         drop(app.update_device(Action::Read("second".into())));
         assert!(
@@ -7422,12 +7508,10 @@ mod tests {
 
     #[test]
     fn save_acknowledgement_leaves_edits_made_during_the_write_dirty() {
-        for (reply, notice) in [
-            (Reply::Saved, "Saved on device"),
+        for (durability_error, notice) in [
+            (None, "Saved on device"),
             (
-                Reply::SavedUnconfirmed {
-                    error: "directory sync failed".into(),
-                },
+                Some("directory sync failed"),
                 "Saved on device; durability could not be confirmed: directory sync failed",
             ),
         ] {
@@ -7448,10 +7532,7 @@ mod tests {
                 Some(Operation::Write { expected, content, .. })
                     if expected == "original" && content == "unsaved draft"
             ));
-            drop(app.update_device(Action::Loaded {
-                generation,
-                result: Ok(reply),
-            }));
+            acknowledge_editor_save(&mut app, durability_error);
             assert!(!app.device_ui.busy);
             assert_eq!(app.device_ui.notice.as_deref(), Some(notice));
             assert_eq!(app.device_ui.content.text(), "unsaved draft!");
@@ -7462,10 +7543,7 @@ mod tests {
                 Some(Operation::Write { expected, content, .. })
                     if expected == "unsaved draft" && content == "unsaved draft!"
             ));
-            drop(app.update_device(Action::Loaded {
-                generation: app.device_ui.generation,
-                result: Ok(Reply::Saved),
-            }));
+            acknowledge_editor_save(&mut app, None);
             assert_eq!(app.device_ui.content.text(), "unsaved draft!");
             assert!(!app.device_ui.dirty());
         }
@@ -7613,6 +7691,68 @@ mod tests {
     }
 
     #[test]
+    fn a_legacy_file_keeps_selection_but_cannot_be_edited_until_reopened() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        app.device_ui.directory = "/remote/project".into();
+        drop(app.update_device(Action::Read("notes".into())));
+        drop(app.update_device(Action::EditorLoaded {
+            generation: app.device_ui.generation,
+            result: Ok(editor::Reply::Read(editor::Loaded {
+                text: "legacy text".into(),
+                revision: None,
+            })),
+        }));
+        drop(app.update_device(Action::Edit(text_editor::Action::SelectAll)));
+        assert_eq!(
+            app.device_ui.content.selection().as_deref(),
+            Some("legacy text")
+        );
+        drop(app.update_device(Action::Edit(text_editor::Action::Edit(
+            text_editor::Edit::Insert('!'),
+        ))));
+        drop(app.update_device(Action::Save));
+        assert_eq!(app.device_ui.content.text(), "legacy text");
+        assert!(!app.device_ui.dirty());
+        assert!(app.device_ui.pending.is_none());
+
+        drop(app.update_device(Action::Read("notes".into())));
+        drop(app.update_device(Action::EditorLoaded {
+            generation: app.device_ui.generation,
+            result: Ok(editor::Reply::Read(editor::Loaded {
+                text: "after upgrade".into(),
+                revision: Some(editor_revision(1)),
+            })),
+        }));
+        drop(app.update_device(Action::Edit(text_editor::Action::SelectAll)));
+        drop(app.update_device(Action::Edit(text_editor::Action::Edit(
+            text_editor::Edit::Insert('!'),
+        ))));
+        assert!(app.device_ui.dirty());
+        assert_eq!(app.device_ui.content.text(), "!");
+    }
+
+    #[test]
+    fn a_legacy_read_cannot_resolve_an_unconfirmed_device_save() {
+        let mut app = loaded_file();
+        drop(app.update_device(Action::Save));
+        fail_device_save(&mut app, "connection closed before replying", true);
+        drop(app.update_device(Action::Save));
+        drop(app.update_device(Action::SaveVerified {
+            generation: app.device_ui.generation,
+            result: Ok(editor::Loaded {
+                text: "unsaved draft".into(),
+                revision: None,
+            }),
+        }));
+        assert!(app.device_ui.pending.is_none());
+        assert!(app.device_ui.unconfirmed_save.is_some());
+        assert_eq!(app.device_ui.file_revision, Some(editor_revision(1)));
+        assert_eq!(app.device_ui.original, "original");
+        assert_eq!(app.device_ui.content.text(), "unsaved draft");
+        assert!(app.device_ui.dirty());
+    }
+
+    #[test]
     fn a_lost_device_save_reply_reconciles_the_submitted_bytes_before_writing_new_edits() {
         for observed in ["unsaved draft", "original"] {
             let mut app = loaded_file();
@@ -7627,7 +7767,10 @@ mod tests {
             app.device_ui.content = text_editor::Content::with_text("third draft");
             drop(app.update_device(Action::SaveVerified {
                 generation: verifying,
-                result: Ok(Reply::Text(observed.into())),
+                result: Ok(editor::Loaded {
+                    text: observed.into(),
+                    revision: Some(editor_revision(if observed == "original" { 1 } else { 2 })),
+                }),
             }));
             assert_ne!(app.device_ui.generation, verifying);
             assert_eq!(app.device_ui.original, observed);
@@ -7636,10 +7779,7 @@ mod tests {
                     if expected == observed && content == "second draft"
             ));
 
-            drop(app.update_device(Action::Loaded {
-                generation: app.device_ui.generation,
-                result: Ok(Reply::Saved),
-            }));
+            acknowledge_editor_save(&mut app, None);
             assert_eq!(app.device_ui.original, "second draft");
             assert_eq!(app.device_ui.content.text(), "third draft");
             assert!(app.device_ui.dirty());
@@ -7656,7 +7796,10 @@ mod tests {
         drop(app.update_device(Action::Save));
         drop(app.update_device(Action::SaveVerified {
             generation: app.device_ui.generation,
-            result: Ok(Reply::Text("original".into())),
+            result: Ok(editor::Loaded {
+                text: "original".into(),
+                revision: Some(editor_revision(1)),
+            }),
         }));
         assert!(matches!(&app.device_ui.pending,
             Some(Operation::Write { expected, content, .. })
@@ -7672,16 +7815,16 @@ mod tests {
         drop(app.update_device(Action::Save));
         drop(app.update_device(Action::SaveVerified {
             generation: app.device_ui.generation,
-            result: Ok(Reply::Text("unsaved draft".into())),
+            result: Ok(editor::Loaded {
+                text: "unsaved draft".into(),
+                revision: Some(editor_revision(2)),
+            }),
         }));
         assert!(matches!(&app.device_ui.pending,
             Some(Operation::Write { expected, content, .. })
                 if expected == "unsaved draft" && content == "second draft"
         ));
-        drop(app.update_device(Action::Loaded {
-            generation: app.device_ui.generation,
-            result: Ok(Reply::Saved),
-        }));
+        acknowledge_editor_save(&mut app, None);
         assert_eq!(app.device_ui.original, "second draft");
         assert!(!app.device_ui.dirty());
     }
@@ -7704,7 +7847,10 @@ mod tests {
         drop(app.update_device(Action::Save));
         drop(app.update_device(Action::SaveVerified {
             generation: app.device_ui.generation,
-            result: Ok(Reply::Text("unsaved draft".into())),
+            result: Ok(editor::Loaded {
+                text: "unsaved draft".into(),
+                revision: Some(editor_revision(2)),
+            }),
         }));
         assert!(matches!(
             &app.device_ui.pending,
@@ -7730,7 +7876,10 @@ mod tests {
         let generation = app.device_ui.generation;
         drop(app.update_device(Action::SaveVerified {
             generation: generation.wrapping_sub(1),
-            result: Ok(Reply::Text("unsaved draft".into())),
+            result: Ok(editor::Loaded {
+                text: "unsaved draft".into(),
+                revision: Some(editor_revision(2)),
+            }),
         }));
         assert!(app.device_ui.busy());
         drop(app.update_device(Action::SaveVerified {
@@ -7742,7 +7891,10 @@ mod tests {
         drop(app.update_device(Action::Save));
         drop(app.update_device(Action::SaveVerified {
             generation: app.device_ui.generation,
-            result: Ok(Reply::Text("other person's edits".into())),
+            result: Ok(editor::Loaded {
+                text: "other person's edits".into(),
+                revision: Some(editor_revision(3)),
+            }),
         }));
         assert!(!app.device_ui.busy());
         assert!(app.device_ui.pending.is_none());
@@ -7761,11 +7913,52 @@ mod tests {
         drop(app.update_device(Action::Save));
         drop(app.update_device(Action::SaveVerified {
             generation: app.device_ui.generation,
-            result: Ok(Reply::Text("unsaved draft".into())),
+            result: Ok(editor::Loaded {
+                text: "unsaved draft".into(),
+                revision: Some(editor_revision(2)),
+            }),
         }));
         assert!(!app.device_ui.busy());
         assert!(app.device_ui.pending.is_none());
         assert!(!app.device_ui.dirty());
+    }
+
+    #[test]
+    fn device_save_verification_checks_the_revision_even_when_the_bytes_match() {
+        for submitted_baseline in [false, true] {
+            let mut app = loaded_file();
+            let original = editor_revision(4);
+            let replacement = editor_revision(5);
+            app.device_ui.file_revision = Some(original);
+            if submitted_baseline {
+                app.device_ui.content = text_editor::Content::with_text("original");
+            }
+            drop(app.update_device(Action::Save));
+            fail_device_save(&mut app, "connection closed before replying", true);
+            drop(app.update_device(Action::Save));
+            drop(app.update_device(Action::SaveVerified {
+                generation: app.device_ui.generation,
+                result: Ok(editor::Loaded {
+                    text: "original".into(),
+                    revision: Some(replacement),
+                }),
+            }));
+            assert!(app.device_ui.pending.is_none());
+            if submitted_baseline {
+                assert_eq!(app.device_ui.file_revision, Some(replacement));
+                assert!(!app.device_ui.dirty());
+            } else {
+                assert_eq!(app.device_ui.file_revision, Some(original));
+                assert_eq!(app.device_ui.content.text(), "unsaved draft");
+                assert!(
+                    app.device_ui
+                        .notice
+                        .as_deref()
+                        .unwrap()
+                        .contains("changed on the device")
+                );
+            }
+        }
     }
 
     #[test]

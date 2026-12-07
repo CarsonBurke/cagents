@@ -5,7 +5,7 @@
 
 use crate::{
     descriptor_frame::{FrameByteOrder, receive_json_with_fds_until, send_json_with_fds_until},
-    fs_safety::{self, ResolveError, Root},
+    fs_safety::{self, FileRevision, ResolveError, Root},
     terminal::ipc::{read_frame_with_limit, write_frame},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -131,15 +131,14 @@ impl OpenFailure {
 enum Request {
     Prefix(u8),
     ReadOnce(u16),
-    Read(u64),
+    Read {
+        offset: Option<u64>,
+        bytes: u64,
+        versioned: bool,
+    },
     Copy,
     /// [`Request::Copy`] that stops after this many bytes.
     CopyUpTo(u64),
-    /// [`Request::Read`] from an offset.
-    ReadAt {
-        offset: u64,
-        bytes: u64,
-    },
 }
 
 /// One open file in a child process. Metadata, probes and bytes describe the
@@ -244,27 +243,49 @@ impl Reader {
 
     /// Returns up to `bytes` bytes, with EOF allowed before the limit.
     pub fn read_up_to(self, bytes: u64) -> io::Result<Vec<u8>> {
-        self.read_with(bytes, Request::Read(bytes))
+        self.read_bounded(None, bytes, false)
+            .map(|(contents, _)| contents)
     }
 
-    /// Returns up to `bytes` bytes from `offset`, with EOF allowed before
-    /// the limit.
+    /// Returns up to `bytes` bytes from `offset`, with EOF allowed before the limit.
     pub fn read_at(self, offset: u64, bytes: u64) -> io::Result<Vec<u8>> {
-        self.read_with(bytes, Request::ReadAt { offset, bytes })
+        self.read_bounded(Some(offset), bytes, false)
+            .map(|(contents, _)| contents)
     }
 
-    fn read_with(mut self, bytes: u64, request: Request) -> io::Result<Vec<u8>> {
-        send(&mut self.control, &request)?;
+    /// Read a bounded snapshot and version from the same descriptor.
+    #[cfg(feature = "host")]
+    pub(crate) fn read_versioned(self, bytes: u64) -> io::Result<(Vec<u8>, FileRevision)> {
+        let (contents, revision) = self.read_bounded(None, bytes, true)?;
+        let revision = revision.ok_or_else(|| io::Error::other("missing file revision"))?;
+        Ok((contents, revision))
+    }
+
+    fn read_bounded(
+        mut self,
+        offset: Option<u64>,
+        bytes: u64,
+        versioned: bool,
+    ) -> io::Result<(Vec<u8>, Option<FileRevision>)> {
+        send(
+            &mut self.control,
+            &Request::Read {
+                offset,
+                bytes,
+                versioned,
+            },
+        )?;
         let output = self.child.stdout.take().expect("piped file reader output");
         let mut contents = Vec::new();
         output.take(bytes).read_to_end(&mut contents)?;
-        let read = receive::<Result<u64, FileError>>(&mut self.control)??;
+        let (read, revision) =
+            receive::<Result<(u64, Option<FileRevision>), FileError>>(&mut self.control)??;
         if contents.len() as u64 != read {
             return Err(io::Error::other(
                 "the file reader returned an incomplete read",
             ));
         }
-        Ok(contents)
+        Ok((contents, revision))
     }
 
     /// Copies directly into an already-open destination so kernel-assisted
@@ -368,19 +389,28 @@ fn serve() -> io::Result<()> {
                 let result = read_once(&mut file, bytes).map_err(FileError::from);
                 return send(&mut control, &result);
             }
-            Request::ReadAt { offset, bytes } => {
-                let mut output = File::from(io::stdout().as_fd().try_clone_to_owned()?);
-                let result = file
-                    .seek(io::SeekFrom::Start(offset))
-                    .and_then(|_| io::copy(&mut (&mut file).take(bytes), &mut output))
-                    .map_err(FileError::from);
-                return send(&mut control, &result);
-            }
-            Request::Read(bytes) => {
+            Request::Read {
+                offset,
+                bytes,
+                versioned,
+            } => {
                 // Finish writing stdout before reporting the byte count. The
                 // parent drains it up to the limit or until we exit.
                 let mut output = File::from(io::stdout().as_fd().try_clone_to_owned()?);
-                let result = io::copy(&mut file.take(bytes), &mut output).map_err(FileError::from);
+                let result = (|| {
+                    let revision = versioned.then(|| FileRevision::of(&file)).transpose()?;
+                    if let Some(offset) = offset {
+                        file.seek(io::SeekFrom::Start(offset))?;
+                    }
+                    let read = io::copy(&mut (&mut file).take(bytes), &mut output)?;
+                    if let Some(revision) = revision
+                        && FileRevision::of(&file)? != revision
+                    {
+                        return Err(io::Error::other("file changed while it was being read"));
+                    }
+                    Ok((read, revision))
+                })()
+                .map_err(FileError::from);
                 return send(&mut control, &result);
             }
             request @ (Request::Copy | Request::CopyUpTo(_)) => {

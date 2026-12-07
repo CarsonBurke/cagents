@@ -417,6 +417,89 @@ mod tests {
     }
 
     #[test]
+    fn device_editor_frames_match_the_recording() {
+        use crate::device_service::editor::{Reply, Request, Saved};
+
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/wire-formats/capabilities/device.editor.file.v1.json"
+        ))
+        .unwrap();
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let revision = |inode| {
+            serde_json::from_value(serde_json::json!({
+                "device": 3, "inode": inode, "changed_seconds": 7, "changed_nanoseconds": 9,
+            }))
+            .unwrap()
+        };
+        let feature = Request::CAPABILITY;
+        assert_eq!(fixture["feature"], feature.name());
+        // Freeze the header at the baseline where this operation shipped.
+        let request = NamedEnvelope::new(
+            284,
+            41,
+            proof.clone(),
+            feature,
+            Request::Write {
+                root: "/project".into(),
+                path: "note.txt".into(),
+                expected: "A".into(),
+                revision: revision(4),
+                content: "A".into(),
+            },
+        )
+        .unwrap();
+        let response = NamedEnvelope::new(
+            284,
+            41,
+            proof.clone(),
+            feature,
+            Reply::Saved(Saved {
+                revision: Some(revision(5)),
+                durability_error: None,
+            }),
+        )
+        .unwrap();
+        for (name, envelope) in [("request", request), ("response", response)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            let mut hex = String::new();
+            for byte in &bytes {
+                write!(hex, "{byte:02x}").unwrap();
+            }
+            assert_eq!(hex, fixture[name].as_str().unwrap());
+            let Frame::<ClientEnvelope>::Named(decoded) = Frame::decode(&bytes[4..]).unwrap()
+            else {
+                panic!("expected a named frame");
+            };
+            assert_eq!(decoded.proof, proof);
+            assert_eq!(decoded.capability(), Some(feature));
+            assert_eq!(decoded.request_id, 41);
+            if name == "request" {
+                let Request::Write {
+                    revision: prior,
+                    expected,
+                    content,
+                    ..
+                } = decoded.decode_payload().unwrap()
+                else {
+                    panic!("expected a version-fenced write");
+                };
+                assert_eq!(prior, revision(4));
+                assert_eq!((expected.as_str(), content.as_str()), ("A", "A"));
+            } else {
+                let Reply::Saved(saved) = decoded.decode_payload().unwrap() else {
+                    panic!("expected a versioned save receipt");
+                };
+                assert_eq!(saved.revision, Some(revision(5)));
+            }
+        }
+    }
+
+    #[test]
     fn terminal_prepare_transcript_frames_match_the_recording() {
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
             "../../../tests/fixtures/wire-formats/capabilities/terminal.prepare_transcript.v1.json"
