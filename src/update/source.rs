@@ -933,7 +933,8 @@ pub(crate) const RELEASED_SOURCES: &[ReleasedSource] = &[
     },
 ];
 
-/// Protocols retired since live-update qualification began, with their reasons.
+/// Baseline protocols retired since live-update qualification began.
+/// Named capability revisions do not enter this list.
 #[cfg(test)]
 pub(crate) const RETIRED_SOURCES: &[(u16, &str)] = &[
     (160, "superseded before update sources were pinned"),
@@ -1245,6 +1246,14 @@ pub(crate) const RETIRED_SOURCES: &[(u16, &str)] = &[
     (
         282,
         "the intermediate protocol from #6844 has no release qualified for live update",
+    ),
+    (
+        283,
+        "the intermediate protocol from #6877 has no release qualified for live update",
+    ),
+    (
+        284,
+        "the intermediate protocol from #6814 has no release qualified for live update",
     ),
 ];
 

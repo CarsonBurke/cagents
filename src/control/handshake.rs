@@ -11,19 +11,20 @@ use std::{
 use crate::{
     model::HostSessionProof,
     terminal::ipc::{
-        ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ProtocolErrorCode, ServerEnvelope,
-        ServerMessage,
+        ClientEnvelope, ClientRequest, FrameError, MAX_FRAME_BYTES, PROTOCOL_VERSION,
+        ProtocolErrorCode, ServerEnvelope, ServerMessage,
+        capabilities::{Capabilities, Hello, read_hello},
         client_session::{
             DeadlineReader, DeadlineWriter, HandshakeError, ReplyError, connect_until,
             validate_handshake,
         },
-        write_frame,
+        decoding_from, write_frame,
     },
 };
 
 use super::{
     ControlClient, ControlError, Hangup, REMOTE_HANDSHAKE_TIMEOUT, io_timeout, message_name,
-    read_server_frame_from, reply_error,
+    reply_error,
 };
 
 impl ControlClient {
@@ -192,7 +193,7 @@ impl ControlClient {
             stream,
             deadline,
             deadline,
-            HandshakePolicy::Correlated(protocol),
+            HandshakePolicy::Source(protocol),
             None::<fn() -> Instant>,
         )
     }
@@ -231,7 +232,7 @@ impl ControlClient {
             next_request_id: 1,
             policy,
         };
-        let proof = client.handshake(deadline, write_deadline, extend)?;
+        let (proof, capabilities) = client.handshake(deadline, write_deadline, extend)?;
         client
             .stream
             .set_read_timeout(Some(io_timeout()))
@@ -244,6 +245,7 @@ impl ControlClient {
             stream: client.stream,
             proof,
             protocol: policy.protocol(),
+            capabilities,
             next_request_id: client.next_request_id,
             observed: VecDeque::new(),
             observed_model: VecDeque::new(),
@@ -295,13 +297,14 @@ impl<F: FnOnce() -> Instant> Read for HandshakeReplyReader<'_, F> {
 #[derive(Clone, Copy)]
 pub(super) enum HandshakePolicy {
     Correlated(u16),
+    Source(u16),
     ReportCapacity,
 }
 
 impl HandshakePolicy {
     fn protocol(self) -> u16 {
         match self {
-            Self::Correlated(protocol) => protocol,
+            Self::Correlated(protocol) | Self::Source(protocol) => protocol,
             Self::ReportCapacity => PROTOCOL_VERSION,
         }
     }
@@ -319,7 +322,7 @@ impl HandshakeClient {
         deadline: Instant,
         write_deadline: Instant,
         extend: Option<impl FnOnce() -> Instant>,
-    ) -> Result<HostSessionProof, ControlError> {
+    ) -> Result<(HostSessionProof, Capabilities), ControlError> {
         let request_id = self.next_request_id;
         self.next_request_id += 1;
         let protocol = self.policy.protocol();
@@ -335,23 +338,39 @@ impl HandshakeClient {
         // Defaults keep the original five-second write budget, including when
         // remote handshakes allow longer reads. Explicit callers retain their
         // own complete operation deadline for both directions.
-        write_frame(
-            &mut DeadlineWriter::new(&mut self.stream, write_deadline),
-            &request,
-        )?;
+        let mut writer = DeadlineWriter::new(&mut self.stream, write_deadline);
+        let negotiates =
+            protocol == PROTOCOL_VERSION && !matches!(self.policy, HandshakePolicy::Source(_));
+        let offer = if negotiates {
+            let offer = Capabilities::supported();
+            write_frame(&mut writer, &offer.with_frame(request))?;
+            offer
+        } else {
+            write_frame(&mut writer, &request)?;
+            Capabilities::default()
+        };
         let started = Instant::now();
         let mut reader = HandshakeReplyReader {
             reader: DeadlineReader::new(&mut self.stream, deadline),
             extend,
         };
-        let envelope: ServerEnvelope = read_server_frame_from(protocol, &mut reader)
-            .map_err(|error| {
-                reply_error(
-                    error,
-                    Some(reader.reader.deadline.saturating_duration_since(started)),
-                )
-            })?
-            .ok_or(ControlError::ConnectionClosed)?;
+        let Hello {
+            mut envelope,
+            capabilities: answer,
+        }: Hello<ServerEnvelope> =
+            decoding_from(protocol, || read_hello(&mut reader, MAX_FRAME_BYTES))
+                .map_err(|error| {
+                    reply_error(
+                        error,
+                        Some(reader.reader.deadline.saturating_duration_since(started)),
+                    )
+                })?
+                .ok_or(ControlError::ConnectionClosed)?;
+        if envelope.version == protocol
+            && let ServerMessage::Error(error) = &mut envelope.message
+        {
+            error.adapt_legacy_refusal(protocol);
+        }
         // The accept loop can reject a client before reading Connect. Only
         // observers opt into handling this separate, uncorrelated reply.
         if matches!(self.policy, HandshakePolicy::ReportCapacity)
@@ -367,9 +386,8 @@ impl HandshakeClient {
                 retryable: error.retryable,
             });
         }
-        validate_handshake(&envelope, protocol, request_id)
-            .cloned()
-            .map_err(|error| match error {
+        let proof =
+            validate_handshake(&envelope, protocol, request_id).map_err(|error| match error {
                 HandshakeError::InvalidReply(ReplyError::UnsupportedVersion { actual }) => {
                     ControlError::UnsupportedVersion { actual }
                 }
@@ -392,6 +410,12 @@ impl HandshakeClient {
                     expected: "the connect response",
                     actual: message_name(message),
                 },
-            })
+            })?;
+        let capabilities = if negotiates {
+            offer.intersect(answer.map_err(FrameError::from)?.unwrap_or_default())
+        } else {
+            Capabilities::default()
+        };
+        Ok((proof.clone(), capabilities))
     }
 }

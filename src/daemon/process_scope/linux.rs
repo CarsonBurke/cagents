@@ -1,9 +1,10 @@
 //! The systemd backend: a transient scope from the OS user manager, divided
 //! into cgroup v2 leaves that systemd-oomd chooses between.
 use std::{
-    fs, io,
+    fs,
+    io::{self, Read},
     os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
+        fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
         unix::{ffi::OsStrExt, net::UnixStream, process::CommandExt},
     },
     path::Path,
@@ -21,6 +22,8 @@ const POLL: Duration = Duration::from_millis(10);
 const EARLY_MEMBERSHIP_POLL: Duration = Duration::from_millis(2);
 const EARLY_MEMBERSHIP_WINDOW: Duration = Duration::from_millis(30);
 const INVISIBLE_MANAGER: &str = "user manager peer is not visible and owned";
+// The Host test runner enables test-support in its matched cagentsd helper.
+const ENROLLMENT_TEST_EVIDENCE: bool = cfg!(any(test, feature = "test-support"));
 
 fn cgroup(pid: u32) -> io::Result<String> {
     Procfs::open()?.cgroup(pid)
@@ -455,13 +458,22 @@ fn enroll_proven_process(
             // has exited or is exiting: the scope it starts holds nothing and
             // is never stopped. Settle it before the process goes on.
             Err(error) if error.kind() == io::ErrorKind::TimedOut => {
-                match manager::withdraw(&unit, &membership) {
+                let mut observation = manager::WithdrawalObservation::default();
+                match manager::withdraw(&unit, &membership, &mut observation) {
                     Ok(Some(membership)) => Ok(membership),
-                    Ok(None) => Err(error),
-                    Err(withdrawal) => Err(io::Error::new(
+                    Ok(None) if !ENROLLMENT_TEST_EVIDENCE => Err(error),
+                    Err(withdrawal) if !ENROLLMENT_TEST_EVIDENCE => Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         format!("{error}; withdrawing the request failed: {withdrawal}"),
                     )),
+                    outcome => {
+                        let mut reason = format!("{error}. Target PID {pid}. {observation}");
+                        if let Err(withdrawal) = outcome {
+                            use std::fmt::Write as _;
+                            let _ = write!(reason, " Withdrawing the request failed: {withdrawal}");
+                        }
+                        Err(io::Error::new(io::ErrorKind::TimedOut, reason))
+                    }
                 }
             }
             result => result,
@@ -518,6 +530,11 @@ fn first_accepted(
 
 fn scope_request(unit: &str, pid: u32, properties: &[&str]) -> Command {
     let mut command = Command::new("busctl");
+    if ENROLLMENT_TEST_EVIDENCE {
+        command.arg("--json=short").stdout(Stdio::piped());
+    } else {
+        command.stdout(Stdio::null());
+    }
     command
         .env("XDG_RUNTIME_DIR", manager_runtime())
         .env_remove("DBUS_SESSION_BUS_ADDRESS");
@@ -553,7 +570,6 @@ fn scope_request(unit: &str, pid: u32, properties: &[&str]) -> Command {
         .args(properties)
         .arg("0")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
         .stderr(Stdio::null());
     // SAFETY: only the existing close_range syscall runs after fork. In
     // particular busctl never receives the holder's IPC or cwd capabilities.
@@ -599,9 +615,10 @@ fn enroll_with(
     mut command: Command,
     unit: &str,
     timeout: Duration,
-    mut membership: impl FnMut() -> io::Result<String>,
+    membership: impl FnMut() -> io::Result<String>,
 ) -> io::Result<String> {
-    let deadline = Instant::now() + timeout;
+    let started = Instant::now();
+    let deadline = started + timeout;
     // Held until this function's final wait. A retained actor's orphan sweep
     // must not consume the status this scope request is waiting for.
     let (mut child, _registration) = crate::daemon::adopted_orphans::spawn_owned(&mut command)?;
@@ -611,16 +628,32 @@ fn enroll_with(
         None => {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "user scope request timed out",
-            ));
+            let reason = "user scope request timed out";
+            let reason = if ENROLLMENT_TEST_EVIDENCE {
+                format!("{reason} for {unit}")
+            } else {
+                reason.into()
+            };
+            return Err(io::Error::new(io::ErrorKind::TimedOut, reason));
         }
     }
-    // StartTransientUnit acknowledges a queued job, not completed migration.
-    // Verify the exact unique unit before any provider can inherit this scope.
+    confirm_scope_membership(unit, started, deadline, membership, || {
+        child.stdout.take().and_then(scope_start_job)
+    })
+}
+
+/// StartTransientUnit acknowledges a queued job. Require kernel proof of
+/// membership in the exact unit before the provider can start.
+fn confirm_scope_membership(
+    unit: &str,
+    started: Instant,
+    deadline: Instant,
+    mut membership: impl FnMut() -> io::Result<String>,
+    start_job: impl FnOnce() -> Option<u64>,
+) -> io::Result<String> {
     // Check more closely just after the reply, when membership usually moves.
-    let early_until = Instant::now() + EARLY_MEMBERSHIP_WINDOW;
+    let acknowledged = Instant::now();
+    let early_until = acknowledged + EARLY_MEMBERSHIP_WINDOW;
     loop {
         let current = membership()?;
         if current.rsplit('/').next() == Some(unit) {
@@ -629,9 +662,19 @@ fn enroll_with(
         let now = Instant::now();
         let remaining = deadline.saturating_duration_since(now);
         if remaining.is_zero() {
+            let reason = "user scope membership was not confirmed";
+            if !ENROLLMENT_TEST_EVIDENCE {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, reason));
+            }
+            let job = start_job().map_or_else(|| "unknown".into(), |job| job.to_string());
+            let elapsed_ms = acknowledged.duration_since(started).as_millis();
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "user scope membership was not confirmed",
+                format!(
+                    "{reason} for {unit}. \
+                     Systemd acknowledged start job {job} after {elapsed_ms} ms. \
+                     Kernel cgroup was {current:?}"
+                ),
             ));
         }
         let interval = if now < early_until {
@@ -641,6 +684,24 @@ fn enroll_with(
         };
         thread::sleep(interval.min(remaining));
     }
+}
+
+fn scope_start_job(mut stdout: impl AsFd + Read) -> Option<u64> {
+    // The helper has exited and its single reply fits in one bounded read.
+    // A concurrent fork can still retain the write end until it execs.
+    crate::descriptor::set_nonblocking(stdout.as_fd()).ok()?;
+    let mut reply = [0; 512];
+    let length = stdout.read(&mut reply).ok()?;
+    parse_scope_start_job(&reply[..length])
+}
+
+fn parse_scope_start_job(reply: &[u8]) -> Option<u64> {
+    let reply: serde_json::Value = serde_json::from_slice(reply).ok()?;
+    reply["data"][0]
+        .as_str()?
+        .strip_prefix("/org/freedesktop/systemd1/job/")?
+        .parse()
+        .ok()
 }
 
 /// The session scope a membership path belongs to: the scope itself, or a
@@ -1206,20 +1267,45 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::Other);
     }
     #[test]
+    fn diagnostic_job_reply_does_not_wait_for_a_retained_pipe_writer() {
+        use std::io::Write;
+
+        let job = br#"{"type":"o","data":["/org/freedesktop/systemd1/job/37"]}"#;
+        for (reply, expected) in [(job.as_slice(), Some(37)), (b"".as_slice(), None)] {
+            let (reader, mut writer) = std::io::pipe().unwrap();
+            writer.write_all(reply).unwrap();
+            let (done, observed) = std::sync::mpsc::channel();
+            let run = thread::spawn(move || done.send(scope_start_job(reader)).unwrap());
+            let result = observed.recv_timeout(Duration::from_secs(2));
+            drop(writer);
+            run.join().unwrap();
+            assert_eq!(result.unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn successful_request_requires_exact_confirmed_membership() {
-        let error = enroll_with(
-            Command::new("true"),
+        let job_reply = br#"{"type":"o","data":["/org/freedesktop/systemd1/job/37"]}"#;
+        let now = Instant::now();
+        let error = confirm_scope_membership(
             "fixture.scope",
-            Duration::from_millis(30),
+            now,
+            now,
             || Ok("/app.slice/other.scope".into()),
+            || parse_scope_start_job(job_reply),
         )
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        enroll_with(
-            Command::new("true"),
+        let detail = error.to_string();
+        assert!(detail.contains("membership was not confirmed for fixture.scope"));
+        assert!(detail.contains("acknowledged start job 37 after"));
+        assert!(detail.contains("Kernel cgroup was \"/app.slice/other.scope\""));
+        confirm_scope_membership(
             "fixture.scope",
-            Duration::from_secs(1),
+            now,
+            now,
             || Ok("/app.slice/fixture.scope".into()),
+            || panic!("collect the job reply only on failure"),
         )
         .unwrap();
     }

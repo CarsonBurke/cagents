@@ -683,6 +683,11 @@ pub fn maintain_close_receipts(proof: &HostSessionProof) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(feature = "test-support")]
+pub fn fixture_initialize_close_receipts() -> Result<(), String> {
+    Store::writer(&registry::directory(Kind::Native)?).map(drop)
+}
+
 /// The stopped-store maintenance operation restores receipts in the format
 /// understood by the preceding daemon before it can be selected again.
 pub fn export_close_receipts_for_downgrade() -> Result<(), String> {

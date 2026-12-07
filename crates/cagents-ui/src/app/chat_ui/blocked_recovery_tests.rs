@@ -485,6 +485,318 @@ fn a_stopped_pane_follows_a_new_conversation_another_window_started() {
 }
 
 #[test]
+fn a_startup_refusal_follows_the_peers_fresh_chat_on_either_side_of_projection() {
+    for peer_first in [false, true] {
+        let (mut app, card) = shared_blocked_app();
+        let CardKind::Chat(source) = &app.card_state(card).unwrap().kind else {
+            panic!("the shared pane holds a saved chat");
+        };
+        let source = source.clone();
+        app.cards.insert(card, CardRuntime::Loading);
+        app.chat_ui.blocked_starts.remove(&card);
+        app.chat_ui.drafts.insert(card, "Saved unsent note.".into());
+        drop(app.start_chat(card, source.clone(), chat::Intent::Restore, None, false));
+        let target = chat_runtime_attempt(&app, card);
+
+        let early = peer_first.then(|| publish_peer_fresh(&mut app, card));
+        answer_start(
+            &mut app,
+            target,
+            Err(chat::StartFailure {
+                message: "The previous conversation could not reopen".into(),
+                recovery: chat::Recovery::Blocked,
+            }),
+        );
+
+        let canonical = early.unwrap_or_else(|| {
+            assert!(matches!(
+                app.cards.get(&card),
+                Some(CardRuntime::Failed(terminal_failure::Failure::ChatStart {
+                    source: refused,
+                    ..
+                })) if refused.as_ref() == &source
+            ));
+            publish_peer_fresh(&mut app, card)
+        });
+        assert_eq!(
+            app.card_state(card).unwrap().kind,
+            CardKind::Chat(canonical)
+        );
+        assert!(!app.chat_ui.blocked_starts.contains_key(&card));
+        assert!(!matches!(
+            app.cards.get(&card),
+            Some(CardRuntime::Failed(_))
+        ));
+        assert_eq!(
+            app.chat_composer_text(card).as_deref(),
+            Some("Saved unsent note.")
+        );
+    }
+}
+
+#[test]
+fn only_the_sending_conversation_can_match_a_reclaimed_close_send() {
+    let prompt = "Keep this unsent note.";
+    for peer_replaced in [false, true] {
+        let (mut app, card) = shared_blocked_app();
+        assert_eq!(chat_runtime(&app, card).composer.text(), prompt);
+        let target = chat_runtime(&app, card).target;
+        let theme = chat_runtime(&app, card).syntax_theme;
+        Arc::make_mut(&mut app.durable).kept_chat_drafts.insert(
+            card,
+            crate::model::KeptChatDraft {
+                text: prompt.into(),
+                sending: true,
+                sent_after: SentAfter::Different,
+                closed_at_unix_ms: unix_millis(),
+                ..Default::default()
+            },
+        );
+        assert!(app.reclaim_kept_draft(card));
+
+        if peer_replaced {
+            let view = &mut app.workspace_model.views[0];
+            let CardKind::Chat(canonical) = &mut view.panes[0].kind else {
+                panic!("the shared pane holds a saved chat");
+            };
+            canonical.launch.session_id = Some("peer-conversation".into());
+            view.revision += 1;
+            drop(app.reconcile_shared_views());
+        }
+        let CardKind::Chat(session) = app.card_state(card).unwrap().kind.clone() else {
+            panic!("the pane holds the conversation to attach");
+        };
+        let snapshot = Snapshot {
+            generation: 1,
+            ready: true,
+            session_id: session.launch.session_id.clone(),
+            items: vec![super::tests::item(
+                "matching-prompt",
+                chat::Role::User,
+                super::tests::text(prompt),
+            )],
+            ..Snapshot::default()
+        };
+        let handle = Arc::new(ClientHandle::fixture(session.clone(), snapshot));
+        let mut runtime = Runtime::new(target, session, Connection::Live(handle), true, theme);
+        runtime.refresh();
+        assert_eq!(
+            user_messages(&runtime.snapshot).next_back().unwrap().1,
+            prompt
+        );
+        app.restore_saved_draft(card, &mut runtime);
+
+        assert_eq!(
+            runtime.composer.text(),
+            if peer_replaced { prompt } else { "" }
+        );
+        assert!(!app.chat_ui.sending_on_close.contains_key(&card));
+    }
+}
+
+#[test]
+fn a_superseded_start_cannot_reinstate_an_update_hold() {
+    let (mut app, card) = shared_blocked_app();
+    let CardKind::Chat(source) = app.card_state(card).unwrap().kind.clone() else {
+        panic!("the shared pane holds a saved chat");
+    };
+    app.cards.insert(card, CardRuntime::Loading);
+    app.chat_ui.blocked_starts.remove(&card);
+    app.chat_ui
+        .drafts
+        .insert(card, "Keep this while reopening.".into());
+    drop(app.start_chat(card, source, chat::Intent::Restore, None, false));
+    let target = chat_runtime_attempt(&app, card);
+    let canonical = publish_peer_fresh(&mut app, card);
+
+    answer_start(
+        &mut app,
+        target,
+        Err(chat::StartFailure {
+            message: "The daemon was restoring conversations".into(),
+            recovery: chat::Recovery::UpdateRecovery,
+        }),
+    );
+
+    assert_eq!(
+        app.card_state(card).unwrap().kind,
+        CardKind::Chat(canonical)
+    );
+    assert_eq!(app.chat_ui.update_recovery.wait, UpdateWait::Unconfirmed);
+    assert!(!app.chat_ui.blocked_starts.contains_key(&card));
+    assert_eq!(
+        app.chat_composer_text(card).as_deref(),
+        Some("Keep this while reopening.")
+    );
+}
+
+#[test]
+fn a_new_named_chat_does_not_attribute_the_change_to_another_window() {
+    let (mut app, card) = shared_blocked_app();
+    let mut view = app.workspace_model.views[0].clone();
+    let CardKind::Chat(canonical) = &mut view.panes[0].kind else {
+        panic!("the shared pane holds a chat");
+    };
+    canonical.launch.session_id = Some("new-provider-conversation".into());
+    view.revision += 1;
+    app.workspace_model.views = vec![view];
+    drop(app.reconcile_shared_views());
+
+    let notice = &app.status.as_ref().unwrap().message;
+    assert!(notice.starts_with(blocked_recovery::REPLACED_CONVERSATION));
+    assert!(notice.ends_with(blocked_recovery::REPLACED_KEEPS_MESSAGE));
+    assert!(app.card_state(card).is_some_and(|state| {
+        matches!(&state.kind, CardKind::Chat(chat)
+                if chat.launch.session_id.as_deref() == Some("new-provider-conversation"))
+    }));
+}
+
+#[test]
+fn a_superseded_start_carries_update_held_work_without_sending_it_or_restoring_the_old_account() {
+    let (mut app, card) = shared_blocked_app();
+    let CardKind::Chat(source) = &app.card_state(card).unwrap().kind else {
+        panic!("the shared pane holds a saved chat");
+    };
+    let source = source.clone();
+    app.cards.insert(card, CardRuntime::Loading);
+    app.chat_ui.blocked_starts.remove(&card);
+    app.chat_ui.drafts.insert(card, "Newer draft".into());
+    let attachment = Attachment {
+        path: PathBuf::from("/checkout/note.txt"),
+        reference: None,
+    };
+    app.chat_ui.held_for_update.insert(
+        card,
+        vec![crate::model::UpdateHeldPrompt {
+            text: "Old update-held prompt".into(),
+            attachments: vec![attachment.clone()],
+            anchor: None,
+        }],
+    );
+    let request = uuid::Uuid::new_v4();
+    app.chat_ui.restorable_accounts.insert(
+        card,
+        RestorableAccount {
+            provider: source.launch.provider,
+            key: uuid::Uuid::new_v4(),
+            request: Some(request),
+            failure: None,
+            resend: None,
+        },
+    );
+    drop(app.start_chat(card, source, chat::Intent::Restore, None, false));
+    let attempt = chat_runtime_attempt(&app, card);
+    let mut view = app.workspace_model.views[0].clone();
+    let CardKind::Chat(canonical) = &mut view.panes[0].kind else {
+        panic!("the shared pane holds a chat");
+    };
+    canonical.launch.session_id = Some("new-provider-conversation".into());
+    view.revision += 1;
+    app.workspace_model.views = vec![view];
+    drop(app.reconcile_shared_views());
+    let failure = chat::StartFailure {
+        message: "The old account could not reopen".into(),
+        recovery: chat::Recovery::Account(None),
+    };
+    let reply = Ready(Arc::new(Mutex::new(Some(Err(failure)))));
+    drop(app.handle_chat_ui(Action::Ready(attempt, reply)));
+    let replacement_notice = app.status.as_ref().unwrap().message.clone();
+    drop(app.handle_chat_ui(Action::AccountRestored(
+        card,
+        request,
+        Err("Old restore failed".into()),
+    )));
+
+    assert_eq!(app.status.as_ref().unwrap().message, replacement_notice);
+    assert!(!app.chat_ui.restorable_accounts.contains_key(&card));
+    assert!(!app.chat_ui.removed_accounts.contains(&card));
+    let saved = app.persistent_workspace();
+    assert_eq!(
+        saved.chat_drafts[&card],
+        "Old update-held prompt\nNewer draft"
+    );
+    assert_eq!(saved.chat_draft_attachments[&card], [attachment]);
+    assert!(!saved.chat_update_held.contains_key(&card));
+    assert!(!app.chat_ui.held_for_update.contains_key(&card));
+}
+
+#[test]
+fn a_previous_runtime_cannot_name_a_peers_fresh_conversation() {
+    use crate::model::ChannelTitleSource;
+    use crate::workspace_model::ModelEdit;
+
+    let (mut app, card) = shared_blocked_app();
+    let previous = app.workspace_model.views[0].clone();
+    let CardKind::Chat(source) = &previous.panes[0].kind else {
+        panic!("the shared pane holds a chat");
+    };
+    let fresh = source.fresh_start().unwrap();
+    let target = chat_runtime(&app, card).target;
+    let (publisher, requests) = crate::app::workspace_model_sync::test_model_channel();
+    app.workspace_model_tx = publisher;
+    let channel = &mut Arc::make_mut(&mut app.durable).channels[0];
+    channel.title.clear();
+    channel.title_source = ChannelTitleSource::Prompt;
+    app.workspace_model.views[0].revision += 1;
+    app.workspace_model.views[0].panes[0].kind = CardKind::Chat(fresh);
+
+    app.publish_observed_channel_name(
+        target,
+        "Previous title".into(),
+        ChannelTitleSource::Provider,
+    );
+    assert!(requests.try_recv().is_err());
+    assert!(app.durable.channels[0].title.is_empty());
+
+    // Clearing the name of the current conversation can still suggest it.
+    app.workspace_model.views = vec![previous];
+    app.publish_observed_channel_name(
+        target,
+        "Previous title".into(),
+        ChannelTitleSource::Provider,
+    );
+    assert!(matches!(requests.try_recv().unwrap(),
+        ModelEdit::SuggestConversationTitle { title, .. } if title == "Previous title"));
+}
+
+#[test]
+fn a_peer_fresh_edit_replaces_only_an_automatic_pane_title() {
+    use crate::workspace_model::{ModelEdit, views::Change};
+
+    for manual in [false, true] {
+        let (mut app, card) = shared_blocked_app();
+        let canonical = &mut app.workspace_model.views[0].panes[0];
+        canonical.title = "Title from the previous conversation".into();
+        canonical.user_title = manual.then(|| "Title chosen by the user".into());
+        let CardKind::Chat(source) = &canonical.kind else {
+            panic!("the shared pane holds a chat");
+        };
+        let source = source.clone();
+        let draft = source.fresh_start().unwrap();
+        let automatic = draft.launch.provider.chat_title();
+        let (publisher, requests) = crate::app::workspace_model_sync::test_model_channel();
+        app.workspace_model_tx = publisher;
+        assert!(app.queue_shared_fresh_chat(card, &source, draft).is_some());
+        let edit = requests.try_recv().unwrap();
+        let ModelEdit::ChangeView {
+            change: Change::Update { pane, .. },
+            ..
+        } = edit
+        else {
+            panic!("expected a shared pane update");
+        };
+        assert_eq!(
+            pane.title,
+            if manual {
+                "Title chosen by the user"
+            } else {
+                automatic
+            }
+        );
+    }
+}
+
+#[test]
 fn a_stopped_pane_with_nothing_unsent_only_explains_the_new_conversation() {
     let (mut app, card) = shared_blocked_app();
     let target = chat_runtime(&app, card).target;

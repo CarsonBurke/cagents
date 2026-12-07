@@ -18,6 +18,9 @@
 # --evidence-task "$CAGENTS_EVIDENCE_TASK", which runs its bridge in this
 # fixture, and drive the emulator with scripts/mobile-emulator.
 #
+# Its chats offer Claude Code's commands, `/compact` among them, and two
+# skills (fixture-commands.json in the fixture's config directory).
+#
 # The working chat, "Fix the invoice rounding drift", plans, runs the tests,
 # reads and edits a file, then holds until `stream` (or five minutes) and
 # streams its answer slowly enough to capture. It is spawned last, so the
@@ -111,6 +114,14 @@ terminal() {
 }
 
 cmd_live() {
+    # What Claude Code offers to run: its own commands, compaction among
+    # them, and two skills, so the phone's composer has something to suggest.
+    # An existing file is kept, so a capture can offer something else.
+    if [ ! -e "$config/fixture-commands.json" ]; then
+        cat >"$config/fixture-commands.json" <<'JSON'
+{"commands":[{"name":"compact","description":"Clear the history but keep a summary in context"},{"name":"review","description":"Review a pull request"},{"name":"init","description":"Write a CLAUDE.md for this project"},{"name":"cost","description":"Show this session's cost and duration"}],"skills":[{"name":"release-notes","description":"Draft release notes from the merged pull requests"},{"name":"bisect-regression","description":"Find the commit that introduced a regression"}]}
+JSON
+    fi
     # Finished: tests run, one file edited, a short answer.
     cat >"$frames" <<'JSON'
 {"type":"assistant","uuid":"m-done-@TURN@-a","message":{"id":"m-done-@TURN@-a","role":"assistant","content":[{"type":"text","text":"The export drops the last row when the report ends on a page boundary. I'll check the paging."}]}}
@@ -224,6 +235,11 @@ All four rounding tests pass now. Next I'll run the tax export comparison and
 report any invoice whose total moved.
 MD
     printf '0.25\n6\n' >"$config/fixture-stream-reply"
+    # The release lets the answer stream. The fixture needs an explicit
+    # first-turn settlement to report success after the last text delta.
+    if [ ! -e "$config/fixture-first-turn-seconds" ]; then
+        printf '0\n' >"$config/fixture-first-turn-seconds"
+    fi
     rm -f -- "$config/fixture-release.mobile-stream"
     chat billing-service "Invoice rounding" "Fix the invoice rounding drift on large invoices" working
     rm -f -- "$frames"

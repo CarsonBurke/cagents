@@ -105,6 +105,7 @@ const ROW_TEXT_LINE: f32 = 21.0;
 /// spacing, because `row_interaction`'s pointer regions and the rail's
 /// row width are derived from it and neither of those can ask a theme.
 const ROW_GUTTER: f32 = space::XS;
+const _: () = assert!(ROW_ICON_WIDTH + ROW_GUTTER == design::list::TEXT_INDENT);
 /// The column a live indicator takes at a row's end while it has one. A
 /// spinner, a state's mark, and a one-figure unread or chat count all fit
 /// in it, so indicators line up down the list; a count of ten or more, or
@@ -2519,6 +2520,15 @@ pub enum BranchChanges {
     },
 }
 
+/// What one read of a folder project found: its folders' entries or, for a
+/// filter, the files it matched and how many more there were.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FolderListing {
+    pub query: String,
+    pub files: Vec<crate::repository_widget::RepositoryFile>,
+    pub hidden: usize,
+}
+
 /// Immutable source-control data for one worktree.
 ///
 /// Everything a frame needs is derived once, here: filter keys, widget
@@ -2614,6 +2624,10 @@ pub struct SourceControlModel {
     /// False when the snapshot's Files tree was left unbuilt because only
     /// Changes was showing; see [`FileTree`].
     files_built: bool,
+    /// The folder listing a folder project's rows were built from. Such a
+    /// project has no Git checkout: no branch to push and no worktree to
+    /// name.
+    listing: Option<Arc<FolderListing>>,
     /// The snapshot these rows were built from, while they still show
     /// exactly what it builds. A reload that reads an equal snapshot then
     /// keeps the model instead of rebuilding it; anything that edits
@@ -2722,20 +2736,22 @@ impl SourceControlModel {
     pub fn directory(key: ActiveWorktreeKey, paths: &[RepoPath]) -> Self {
         Self::directory_listing(
             key,
-            &paths
-                .iter()
-                .map(|path| crate::repository_widget::RepositoryFile {
-                    path: path.as_path().to_path_buf(),
-                    ..crate::repository_widget::RepositoryFile::default()
-                })
-                .collect::<Vec<_>>(),
+            Arc::new(FolderListing {
+                files: paths
+                    .iter()
+                    .map(|path| crate::repository_widget::RepositoryFile {
+                        path: path.as_path().to_path_buf(),
+                        ..crate::repository_widget::RepositoryFile::default()
+                    })
+                    .collect(),
+                ..FolderListing::default()
+            }),
         )
     }
 
-    pub fn directory_listing(
-        key: ActiveWorktreeKey,
-        files: &[crate::repository_widget::RepositoryFile],
-    ) -> Self {
+    /// A folder project's panel: the folders `listing` read, or the files
+    /// its filter found.
+    pub fn directory_listing(key: ActiveWorktreeKey, listing: Arc<FolderListing>) -> Self {
         let mut model = Self::empty(key, SidebarDataState::Ready);
         model.chrome.subheading = model
             .key
@@ -2744,7 +2760,15 @@ impl SourceControlModel {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| model.key.canonical_path.display().to_string())
             .into_boxed_str();
-        model.files = file_rows_from_listing(files);
+        model.files = file_rows_from_listing(&listing.files);
+        if !listing.query.is_empty() {
+            model.file_search = FileSearch::Ready {
+                query: listing.query.clone(),
+                files: model.files.clone(),
+                hidden: listing.hidden,
+            };
+        }
+        model.listing = Some(listing);
         model
     }
 
@@ -2762,6 +2786,12 @@ impl SourceControlModel {
             files: file_rows_from_listing(files),
             hidden,
         }
+    }
+
+    /// The listing a folder project's panel was built from; see
+    /// [`Self::directory_listing`].
+    pub fn folder_listing(&self) -> Option<&Arc<FolderListing>> {
+        self.listing.as_ref()
     }
 
     /// The panel before its first snapshot has arrived.
@@ -2809,6 +2839,7 @@ impl SourceControlModel {
             chrome,
             file_search: FileSearch::Inactive,
             files_built: true,
+            listing: None,
             source_snapshot: None,
             source_digest: None,
         }
@@ -2911,6 +2942,7 @@ impl SourceControlModel {
             chrome,
             file_search: FileSearch::Inactive,
             files_built: tree == FileTree::Built,
+            listing: None,
             source_snapshot: None,
             source_digest: None,
         }
@@ -3254,7 +3286,7 @@ impl SourceControlModel {
     /// neither; an upstream `git status` reported but this could not name
     /// cannot be pushed to without re-pointing the branch.
     pub fn unpushable_reason(&self) -> Option<&'static str> {
-        if self.detached || self.unborn {
+        if self.listing.is_some() || self.detached || self.unborn {
             None
         } else if self.branch.is_none() {
             Some(if self.head_oid.is_some() {
@@ -3821,6 +3853,8 @@ pub struct SidebarState {
     hide_worktree_changes_icons: bool,
     agent_updates: BTreeMap<CardId, Option<(ProjectId, WorktreeId)>>,
     failed_updates: BTreeSet<CardId>,
+    /// Cards whose agent asked for scheduled work the user has not decided.
+    approval_requests: BTreeSet<CardId>,
     worktree_attention: BTreeMap<(ProjectId, WorktreeId), AttentionSummary>,
     raw_project_attention: BTreeMap<ProjectId, AttentionSummary>,
     attention_projection: Option<AttentionProjection>,
@@ -4496,6 +4530,7 @@ impl SidebarState {
         self.change_attention(card, |state| {
             state.agent_updates.remove(&card);
             state.failed_updates.remove(&card);
+            state.approval_requests.remove(&card);
             state.agent_activity.remove(&card);
         });
     }
@@ -4646,6 +4681,29 @@ impl SidebarState {
             self.failed_updates.contains(&card),
         )
         .limited(activity.is_some_and(|entry| entry.limited))
+        .requesting(self.approval_requests.contains(&card))
+    }
+
+    /// Replaces the cards whose agent waits on the user to review a request
+    /// outside its provider's prompts, such as scheduled work. Returns
+    /// whether any card's attention changed.
+    pub fn set_approval_requests(&mut self, cards: BTreeSet<CardId>) -> bool {
+        let changed: Vec<_> = self
+            .approval_requests
+            .symmetric_difference(&cards)
+            .copied()
+            .collect();
+        for card in &changed {
+            let card = *card;
+            self.change_attention(card, |state| {
+                if cards.contains(&card) {
+                    state.approval_requests.insert(card);
+                } else {
+                    state.approval_requests.remove(&card);
+                }
+            });
+        }
+        !changed.is_empty()
     }
 
     /// Whether a usage limit stops `card`'s agent. A pane reporting no
@@ -7058,7 +7116,12 @@ fn view_inner<'a>(
         content = content.push(
             widget::container(search(state, modal_open))
                 .class(theme::Container::Primary)
-                .padding(space::S),
+                // The field's edges are the rows' highlight edges below
+                // it, which keep the scrollbar's rail at their end.
+                .padding(design::with_vertical_rail(Padding::from([
+                    space::S,
+                    ROW_GUTTER,
+                ]))),
         );
     }
 
@@ -7478,6 +7541,12 @@ fn search<'a>(state: &'a SidebarState, modal_open: bool) -> Element<'a, SidebarA
     let width = Length::Fill;
     let mut input =
         crate::ui_controls::field::search("Search projects, branches, channels", &state.query)
+            // The rows' inset rather than the list grid's, so the field's
+            // placeholder starts on the rows' label column. COSMIC keeps 8px
+            // between a field's glyph and its text, where the rows keep 4px
+            // after a wider icon column, so the glyph's centre sits 2px
+            // before the row icons' centres; the text lines up exactly.
+            .padding([crate::ui_controls::field::INSET_Y, ROW_GUTTER])
             .width(width);
     if !modal_open {
         input = input
@@ -10959,36 +11028,74 @@ impl widget::menu::Action for FileContextCommand<'_> {
     }
 }
 
+/// What a file row's menu can offer beyond copying its path: the host's
+/// willingness to mutate the working tree, this computer's external editors,
+/// and the device the window works on, if it isn't this computer.
+#[derive(Clone, Copy, Debug, Default)]
+struct FileMenus<'a> {
+    editors: &'a [SidebarEditor],
+    file_management: bool,
+    device: Option<&'a str>,
+}
+
+impl<'a> FileMenus<'a> {
+    fn of(model: &'a SidebarModel) -> Self {
+        let device = model.device.as_deref();
+        Self {
+            // Editors run on this computer, so a device's files have none.
+            editors: if device.is_some() {
+                &[]
+            } else {
+                &model.external_editors
+            },
+            file_management: device.is_none()
+                && model.file_management
+                && matches!(model.data_state, SidebarDataState::Ready),
+            device,
+        }
+    }
+}
+
 /// The file commands a row offers, in the order its menu draws them.
 ///
 /// `file_management` is the host's willingness to mutate the working tree, so
 /// it gates Rename and Duplicate and nothing else: copying a path is a
 /// clipboard write, and a row that offers no command at all reads as dead
 /// chrome. Directories are copyable for the same reason, and only the two
-/// mutations have nothing to do on one.
+/// mutations have nothing to do on one. A device's file shows in its own
+/// folder in cagents' device browser, since this computer's file manager
+/// can't reach it.
 fn file_commands(
     directory: bool,
-    file_management: bool,
-) -> impl Iterator<Item = (&'static str, Icon, FileCommand)> {
+    menus: FileMenus<'_>,
+) -> impl Iterator<Item = (String, Icon, FileCommand)> {
+    let reveal = match menus.device {
+        Some(device) => format!("Browse folder on {device}"),
+        None => "Reveal in file manager".to_owned(),
+    };
     [
-        ("Rename…", Icon::Rename, FileCommand::Rename),
-        ("Duplicate file…", Icon::Copy, FileCommand::CopyFile),
-        ("Copy path", Icon::CopyPath, FileCommand::CopyPath),
+        ("Rename…".to_owned(), Icon::Rename, FileCommand::Rename),
         (
-            "Copy relative path",
+            "Duplicate file…".to_owned(),
+            Icon::Copy,
+            FileCommand::CopyFile,
+        ),
+        (
+            "Copy path".to_owned(),
+            Icon::CopyPath,
+            FileCommand::CopyPath,
+        ),
+        (
+            "Copy relative path".to_owned(),
             Icon::CopyRelativePath,
             FileCommand::CopyRelativePath,
         ),
-        (
-            "Reveal in file manager",
-            Icon::OpenFolder,
-            FileCommand::RevealInFileManager,
-        ),
+        (reveal, Icon::OpenFolder, FileCommand::RevealInFileManager),
     ]
     .into_iter()
     .filter(move |(_, _, command)| {
         !matches!(command, FileCommand::Rename | FileCommand::CopyFile)
-            || (file_management && !directory)
+            || (menus.file_management && !directory)
     })
 }
 
@@ -10998,17 +11105,17 @@ fn file_context_controls<'a>(
     content: Element<'a, SidebarAction>,
     key: &ActiveWorktreeKey,
     row: &FileRow,
-    editors: &'a [SidebarEditor],
-    file_management: bool,
+    menus: FileMenus<'a>,
     blocked: bool,
 ) -> Element<'a, SidebarAction> {
     if blocked {
         return content;
     }
     let path = &row.path;
+    let editors = menus.editors;
     let mut entries = Vec::with_capacity(5 + editors.len());
     let mut previous_group = None;
-    for (label, icon, command) in file_commands(row.directory, file_management) {
+    for (label, icon, command) in file_commands(row.directory, menus) {
         let group = match command {
             FileCommand::Rename | FileCommand::CopyFile => 0,
             FileCommand::CopyPath | FileCommand::CopyRelativePath => 1,
@@ -11019,7 +11126,7 @@ fn file_context_controls<'a>(
         }
         previous_group = Some(group);
         entries.push(widget::menu::Item::Button(
-            label.to_owned(),
+            label,
             Some(icon.handle()),
             FileContextCommand::Manage { key, path, command },
         ));
@@ -11401,8 +11508,7 @@ fn worktree_panel<'a>(
             state,
             source,
             bound_worktree(model, source),
-            &model.external_editors,
-            model.file_management && matches!(model.data_state, SidebarDataState::Ready),
+            FileMenus::of(model),
             modal_open,
             panel,
             navigation,
@@ -11499,20 +11605,23 @@ fn source_control_header_parts<'a>(
 ) -> HeaderParts<'a> {
     let chrome = &source.chrome;
     let key = &source.key;
-    let activity = source.progress_label().or_else(|| {
-        if matches!(source.data_state, SidebarDataState::Loading) {
-            Some("Loading worktree…")
-        } else if matches!(view, PanelView::Files)
-            && matches!(source.file_search, FileSearch::Pending { .. })
-            && !state.files_query().trim().is_empty()
-        {
-            Some("Searching files…")
-        } else if matches!(view, PanelView::Git(ChangesTab::History)) && source.history_loading {
-            Some("Loading commits…")
-        } else {
-            None
-        }
-    });
+    // A folder project's filter is answered by reading the folder again,
+    // so that read is the search the filter asked for.
+    let searching = matches!(view, PanelView::Files)
+        && !state.files_query().trim().is_empty()
+        && (matches!(source.file_search, FileSearch::Pending { .. })
+            || (source.listing.is_some() && source.reloading));
+    let activity = if searching && source.mutation.is_none() {
+        Some("Searching files…")
+    } else if let Some(label) = source.progress_label() {
+        Some(label)
+    } else if matches!(source.data_state, SidebarDataState::Loading) {
+        Some("Loading worktree…")
+    } else if matches!(view, PanelView::Git(ChangesTab::History)) && source.history_loading {
+        Some("Loading commits…")
+    } else {
+        None
+    };
     let scale = |button: crate::ui_controls::IconButton<'a, SidebarAction>| {
         if compact { button.compact() } else { button }
     };
@@ -11605,11 +11714,17 @@ fn source_control_header<'a>(
         crate::interaction::tooltip(
             widget::container(if parts.activity.is_some() {
                 crate::ui_controls::activity_spinner(14.0, design::muted_icon_color)
+            } else if source.listing.is_some() {
+                crate::file_icon::folder(false).size(ROW_ICON_SIZE).into()
             } else {
                 worktree_icon().icon().size(ROW_ICON_SIZE).into()
             })
             .center(Length::Fixed(ROW_ICON_WIDTH)),
-            parts.activity.unwrap_or("Worktree"),
+            parts.activity.unwrap_or(if source.listing.is_some() {
+                "Folder"
+            } else {
+                "Worktree"
+            }),
         ),
         widget::container(crate::interaction::tooltip(
             crate::ui_controls::FadeText::heading(parts.title).width(Length::Fill),
@@ -11689,8 +11804,7 @@ enum PanelContent<'a> {
 fn panel_parts<'a>(
     state: &'a SidebarState,
     source: &'a SourceControlModel,
-    editors: &'a [SidebarEditor],
-    file_management: bool,
+    menus: FileMenus<'a>,
     modal_open: bool,
     view: PanelView,
 ) -> PanelParts<'a> {
@@ -11701,61 +11815,60 @@ fn panel_parts<'a>(
         || matches!(source.data_state, SidebarDataState::Error(_))
         || (matches!(source.data_state, SidebarDataState::Ready)
             && source.unpushable_reason().is_some());
-    let content =
-        match (&source.data_state, view) {
-            // A read usually finishes within a frame or two, and a caption that
-            // says "loading" for that long is a flash of text where the files
-            // are about to be. The panel stays blank under its header; the
-            // header's own busy spinner is what says a read is running.
-            (SidebarDataState::Loading, _) => PanelContent::None,
-            (SidebarDataState::Error(message), _) => {
-                notices = notices
-                    .push(
-                        design::caption(format!("Couldn’t read this worktree. {message}"))
-                            .wrapping(cosmic::iced::widget::text::Wrapping::Word),
-                    )
-                    .push(
-                        crate::ui_controls::button::secondary("Try again")
-                            .id(chrome.retry_id.clone())
-                            .on_press_maybe(gated(
-                                SidebarAction::RefreshWorktree { key: key.clone() },
-                                modal_open,
-                            )),
-                    );
-                PanelContent::None
-            }
-            (SidebarDataState::Ready, PanelView::PullRequests) => PanelContent::None,
-            (SidebarDataState::Ready, PanelView::Files) => PanelContent::Files(
-                files_section_parts(state, source, modal_open, editors, file_management),
-            ),
-            (SidebarDataState::Ready, PanelView::Git(tab)) => {
-                let body = match tab {
-                    ChangesTab::Changes => changes_section(state, source, modal_open),
-                    ChangesTab::Branch => branch_changes_section(state, source, modal_open),
-                    ChangesTab::History => history_section(state, source, modal_open),
-                };
-                // The publish form is several rows tall and grows a wrapping
-                // refusal, so it scrolls with the rows: pinned beside the commit
-                // box it could push its own Cancel and Publish past the bottom of
-                // a short panel. The header opens it from any view, so every
-                // view shows it.
-                PanelContent::Git(
-                    match state
-                        .publish_draft()
-                        .filter(|draft| draft.key == source.key)
-                    {
-                        Some(publish) => widget::column::with_children(vec![
-                            body,
-                            crate::design::horizontal_rule(),
-                            publish_picker(source, publish, modal_open),
-                        ])
-                        .spacing(space::XS)
-                        .into(),
-                        None => body,
-                    },
+    let content = match (&source.data_state, view) {
+        // A read usually finishes within a frame or two, and a caption that
+        // says "loading" for that long is a flash of text where the files
+        // are about to be. The panel stays blank under its header; the
+        // header's own busy spinner is what says a read is running.
+        (SidebarDataState::Loading, _) => PanelContent::None,
+        (SidebarDataState::Error(message), _) => {
+            notices = notices
+                .push(
+                    design::caption(format!("Couldn’t read this worktree. {message}"))
+                        .wrapping(cosmic::iced::widget::text::Wrapping::Word),
                 )
-            }
-        };
+                .push(
+                    crate::ui_controls::button::secondary("Try again")
+                        .id(chrome.retry_id.clone())
+                        .on_press_maybe(gated(
+                            SidebarAction::RefreshWorktree { key: key.clone() },
+                            modal_open,
+                        )),
+                );
+            PanelContent::None
+        }
+        (SidebarDataState::Ready, PanelView::PullRequests) => PanelContent::None,
+        (SidebarDataState::Ready, PanelView::Files) => {
+            PanelContent::Files(files_section_parts(state, source, modal_open, menus))
+        }
+        (SidebarDataState::Ready, PanelView::Git(tab)) => {
+            let body = match tab {
+                ChangesTab::Changes => changes_section(state, source, modal_open),
+                ChangesTab::Branch => branch_changes_section(state, source, modal_open),
+                ChangesTab::History => history_section(state, source, modal_open),
+            };
+            // The publish form is several rows tall and grows a wrapping
+            // refusal, so it scrolls with the rows: pinned beside the commit
+            // box it could push its own Cancel and Publish past the bottom of
+            // a short panel. The header opens it from any view, so every
+            // view shows it.
+            PanelContent::Git(
+                match state
+                    .publish_draft()
+                    .filter(|draft| draft.key == source.key)
+                {
+                    Some(publish) => widget::column::with_children(vec![
+                        body,
+                        crate::design::horizontal_rule(),
+                        publish_picker(source, publish, modal_open),
+                    ])
+                    .spacing(space::XS)
+                    .into(),
+                    None => body,
+                },
+            )
+        }
+    };
     // Committing is the panel's terminal action, so it sits at the panel's
     // bottom edge rather than after however many change rows there are. It
     // belongs to the working tree, so only the working-tree view carries it,
@@ -11777,8 +11890,7 @@ fn source_control_panel<'a>(
     state: &'a SidebarState,
     source: &'a SourceControlModel,
     worktree: Option<&'a SidebarWorktree>,
-    editors: &'a [SidebarEditor],
-    file_management: bool,
+    menus: FileMenus<'a>,
     modal_open: bool,
     panel: WorktreePanel,
     navigation: PanelNavigation,
@@ -11787,7 +11899,7 @@ fn source_control_panel<'a>(
     let view = PanelView::new(panel, navigation, state);
     let header = source_control_header(state, source, worktree, modal_open, view);
     let tabs = panel_navigation(source, modal_open, view, navigation, width);
-    let parts = panel_parts(state, source, editors, file_management, modal_open, view);
+    let parts = panel_parts(state, source, menus, modal_open, view);
     let notices = parts.notices.into();
     match parts.content {
         PanelContent::None => worktree_panel_chrome(header, tabs, notices, None),
@@ -11902,16 +12014,7 @@ fn inspector_panel<'a>(
     let worktree = bound_worktree(model, source);
     let view = PanelView::new(panel, PanelNavigation::GitViews, state);
     let header = source_control_header_parts(state, source, worktree, modal_open, view, true);
-    let file_management =
-        model.file_management && matches!(model.data_state, SidebarDataState::Ready);
-    let parts = panel_parts(
-        state,
-        source,
-        &model.external_editors,
-        file_management,
-        modal_open,
-        view,
-    );
+    let parts = panel_parts(state, source, FileMenus::of(model), modal_open, view);
     // Natural height, so nothing absent may leave a gap: the notices take
     // room only when they say something. Each child stays in its slot, so
     // the rows' state survives a notice coming and going.
@@ -12221,8 +12324,7 @@ fn files_section_parts<'a>(
     state: &'a SidebarState,
     source: &'a SourceControlModel,
     modal_open: bool,
-    editors: &'a [SidebarEditor],
-    file_management: bool,
+    menus: FileMenus<'a>,
 ) -> FilesParts<'a> {
     let key = &source.key;
     let filter_key = key.clone();
@@ -12362,8 +12464,7 @@ fn files_section_parts<'a>(
             identity,
             key,
             row,
-            editors,
-            file_management,
+            menus,
             modal_open || source.reloading || source.busy(),
         ));
         if expanded && let Some(error) = source.ignored_directory_errors.get(&row.path) {

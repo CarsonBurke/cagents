@@ -100,21 +100,30 @@ fn containing(
         .then_some(repository)
 }
 
-/// A card named by its worktree's path is sent as that path made canonical,
-/// as the daemon knows it; anything else is a branch name, or a path the
-/// daemon reads relative to the project's primary checkout. A leading `~`
-/// is the home directory, as a listing shows it, even when quoted.
+/// A local worktree path can be resolved against this shell's filesystem.
+/// For a device, expand its home directory and let its daemon resolve the
+/// card, including any paths relative to the project's primary checkout.
 fn item_argument(item: String) -> String {
-    item_in(item, std::env::var_os("HOME").as_deref().map(Path::new))
+    if cagents::device::is_remote() {
+        return item_in(item, cagents::device::home().map(PathBuf::as_path), false);
+    }
+    item_in(
+        item,
+        std::env::var_os("HOME").as_deref().map(Path::new),
+        true,
+    )
 }
 
-fn item_in(item: String, home: Option<&Path>) -> String {
-    let expanded = match (item.strip_prefix("~/"), home) {
-        (Some(rest), Some(home)) => home.join(rest),
-        _ => PathBuf::from(&item),
-    };
+fn item_in(item: String, home: Option<&Path>, local: bool) -> String {
+    let expanded = home
+        .zip(item.strip_prefix("~/"))
+        .map(|(home, rest)| home.join(rest.trim_start_matches('/')));
+    if !local {
+        return expanded.map_or(item, |path| path.to_string_lossy().into_owned());
+    }
+    let expanded = expanded.as_deref().unwrap_or_else(|| Path::new(&item));
     if cagents::git_marker::present(&expanded.join(".git")).unwrap_or(false)
-        && let Ok(canonical) = std::fs::canonicalize(&expanded)
+        && let Ok(canonical) = std::fs::canonicalize(expanded)
     {
         return canonical.to_string_lossy().into_owned();
     }
@@ -196,10 +205,7 @@ fn remove(
         (_, None) => return Err(AppError::new("work_removal_refused", described)),
     };
     // This command's own working directory would refuse the removal.
-    if std::env::current_dir()
-        .and_then(std::fs::canonicalize)
-        .is_ok_and(|directory| directory.starts_with(&plan.inspection.path))
-    {
+    if local_directory().is_some_and(|directory| directory.starts_with(&plan.inspection.path)) {
         return Err(AppError::new(
             "work_removal_refused",
             format!("{described}\n\nThis shell is inside the worktree; leave it and retry"),
@@ -219,12 +225,15 @@ fn remove(
         delete_branch: arguments.delete_branch,
     }));
     let unanswered = |error: ControlError| match error {
-        ControlError::ReplyTimeout { .. } | ControlError::ConnectionClosed => AppError::new(
-            "work_removal_unanswered",
-            format!(
-                "{error}. The removal may still finish: see `cagents work list`, and `cagents work snapshots` for unsaved work it kept"
-            ),
-        ),
+        ControlError::ReplyTimeout { .. } | ControlError::ConnectionClosed => {
+            let program = super::format::program();
+            AppError::new(
+                "work_removal_unanswered",
+                format!(
+                    "{error}. The removal may still finish. Check `{program} work list` and look for saved changes in `{program} work snapshots`."
+                ),
+            )
+        }
         error => protocol_error(error),
     };
     let Response::Removed(removed) =
@@ -412,10 +421,8 @@ fn list(
         board.items.retain(|item| item.column == column);
     }
     // The card of the worktree this shell is in is always listed.
-    let current = (!cagents::device::is_remote())
-        .then(|| std::env::current_dir().and_then(std::fs::canonicalize).ok())
-        .flatten()
-        .and_then(|directory| current_worktree(&board.items, &directory));
+    let current =
+        local_directory().and_then(|directory| current_worktree(&board.items, &directory));
     let listing = Listing {
         column: arguments.column,
         limit: arguments.limit.unwrap_or(DEFAULT_LIMIT),
@@ -441,6 +448,13 @@ fn list(
             board_json(&board, &scope, &cards, &arguments.fields)
         },
     ))
+}
+
+fn local_directory() -> Option<PathBuf> {
+    if cagents::device::is_remote() {
+        return None;
+    }
+    std::env::current_dir().and_then(std::fs::canonicalize).ok()
 }
 
 fn pin(
@@ -1683,22 +1697,49 @@ mod tests {
         std::fs::create_dir_all(home.join("linked")).unwrap();
         std::fs::write(home.join("linked/.git"), "gitdir: elsewhere\n").unwrap();
         assert_eq!(
-            item_in("~/linked".into(), Some(&home)),
+            item_in("~/linked".into(), Some(&home), true),
             home.join("linked").to_string_lossy()
         );
         // A branch, or a path only the daemon can place, is sent as given.
-        assert_eq!(item_in("fix/login".into(), Some(&home)), "fix/login");
-        assert_eq!(item_in("~/absent".into(), Some(&home)), "~/absent");
+        assert_eq!(item_in("fix/login".into(), Some(&home), true), "fix/login");
+        assert_eq!(item_in("~/absent".into(), Some(&home), true), "~/absent");
         std::fs::create_dir_all(home.join("placeholder/.git")).unwrap();
         assert_eq!(
-            item_in("~/placeholder".into(), Some(&home)),
+            item_in("~/placeholder".into(), Some(&home), true),
             "~/placeholder"
         );
         assert_eq!(
-            item_in(".worktrees/linked".into(), Some(&home)),
+            item_in(".worktrees/linked".into(), Some(&home), true),
             ".worktrees/linked"
         );
     }
+
+    #[test]
+    fn remote_card_paths_are_expanded_without_opening_local_checkouts() {
+        let fixture = tempfile::tempdir().unwrap();
+        let checkout = fixture.path().join("checkout");
+        let alias = fixture.path().join("alias");
+        std::fs::create_dir(&checkout).unwrap();
+        std::fs::write(checkout.join(".git"), "gitdir: elsewhere\n").unwrap();
+        std::os::unix::fs::symlink(&checkout, &alias).unwrap();
+
+        let target = alias.to_str().unwrap();
+        assert_eq!(item_in(target.into(), None, false), target);
+        assert_eq!(
+            item_in("~/alias".into(), Some(fixture.path()), false),
+            target
+        );
+        assert_eq!(
+            item_in("~//alias".into(), Some(fixture.path()), false),
+            target
+        );
+        assert_eq!(
+            item_in(target.into(), None, true),
+            checkout.canonicalize().unwrap().to_str().unwrap()
+        );
+        assert_eq!(item_in("fix/login".into(), None, false), "fix/login");
+    }
+
     #[test]
     fn non_utf8_card_json_preserves_the_action_identifier_and_escaped_label() {
         let mut invalid = card(r"legacy-\xFF", Column::InProgress);

@@ -43,8 +43,8 @@ pub enum TranscriptPrune {
     Deferred,
 }
 
-/// Collect instance-local facts. `hosted` returns the roster and the guard
-/// that keeps it stable through the final unlink of a conversation's facts.
+/// Collect instance-local facts. Each call to `hosted` returns the roster and
+/// the guard that fences new registrations until the current batch is unlinked.
 pub fn prune_saved_transcripts<G>(
     hosted: impl Fn() -> Option<(HostedTranscriptSessions, G)>,
 ) -> std::io::Result<TranscriptPrune> {
@@ -640,6 +640,18 @@ pub struct Step {
     pub history_append: Option<HistoryAppend>,
     /// Private settlement of the adapter's current tracked compaction.
     pub compaction: Option<crate::agent_execution::CompactionOutcome>,
+    /// A provider reply for one exact interactive submission, separate from
+    /// the output and lifecycle of whichever turn is currently running.
+    pub prompt_acknowledgement: Option<PromptAcknowledgement>,
+}
+
+#[derive(Debug)]
+pub enum PromptAcknowledgement {
+    Pending(String),
+    Settled {
+        request: String,
+        result: Result<(), String>,
+    },
 }
 
 #[derive(Debug)]

@@ -1886,8 +1886,10 @@ impl Cagents {
                 .collect()
         }
 
-        fn closed_panes(model: &WorkspaceModel) -> impl Iterator<Item = CardId> + '_ {
-            let open = open_panes(model);
+        fn closed_panes<'a>(
+            model: &'a WorkspaceModel,
+            open: &'a HashSet<CardId>,
+        ) -> impl Iterator<Item = CardId> + 'a {
             model
                 .views
                 .iter()
@@ -1905,6 +1907,7 @@ impl Cagents {
             self.shared_views.view_sequences.clear();
             self.shared_views.scope_absences.clear();
             self.shared_views.closed.clear();
+            self.shared_views.terminal_retirements.clear();
             // A different registry has not heard this window's order, and
             // its order is the one to show.
             self.shared_views.project_order_offered = false;
@@ -1931,7 +1934,7 @@ impl Cagents {
             // Only the incoming snapshot can distinguish a transfer's source
             // tombstone from a closed pane. The newer reads may have removed
             // the source before the matching destination arrived.
-            snapshot_closed = Some(closed_panes(&model).collect::<Vec<_>>());
+            snapshot_closed = Some(closed_panes(&model, &open_panes(&model)).collect::<Vec<_>>());
             let sequence = model.sequence;
             let (protected_channels, protected_projects) = self.newer_live_ancestors(sequence);
             let newer = |key: &MetadataKey| {
@@ -2072,15 +2075,22 @@ impl Cagents {
                 observations.shrink_to_fit();
             }
         }
-        if let Some(closed) = snapshot_closed {
-            if !closed.is_empty() {
-                let open = open_panes(&model);
+        if snapshot_closed
+            .as_ref()
+            .is_none_or(|closed| !closed.is_empty())
+            || !self.shared_views.terminal_retirements.is_empty()
+        {
+            let open = open_panes(&model);
+            self.shared_views
+                .terminal_retirements
+                .retain(|id, _| !open.contains(id));
+            if let Some(closed) = snapshot_closed {
                 self.shared_views
                     .closed
                     .extend(closed.into_iter().filter(|id| !open.contains(id)));
+            } else {
+                self.shared_views.closed.extend(closed_panes(&model, &open));
             }
-        } else {
-            self.shared_views.closed.extend(closed_panes(&model));
         }
         // Fence what this snapshot fences before anything publishes against
         // it. Only projection lifts a fence, with the aliases it recomputes.
@@ -2152,6 +2162,7 @@ impl Cagents {
         self.observed_run = enclosing;
         if enclosing.is_none() {
             tasks.push(self.settle_fresh_chat_starts());
+            tasks.push(self.settle_pane_resumes());
         }
         (Task::batch(tasks), projection)
     }
@@ -2225,10 +2236,11 @@ impl Cagents {
             task
         } else {
             let fresh = self.settle_fresh_chat_starts();
-            if fresh.units() == 0 {
+            let resumed = self.settle_pane_resumes();
+            if fresh.units() == 0 && resumed.units() == 0 {
                 task
             } else {
-                Task::batch([task, fresh])
+                Task::batch([task, fresh, resumed])
             }
         };
         (task, projection.widen(settled_projection))
@@ -3249,6 +3261,9 @@ impl Cagents {
                 | ModelEdit::RetiredChannelWorkChanged
         );
         let closed = self.shared_views.closed.len();
+        if sequence >= self.shared_views.snapshot_sequence {
+            self.observe_terminal_retirement(sequence, edit, &changes);
+        }
         self.shared_views
             .closed
             .extend(changes.effects.closed.iter().copied());
@@ -3261,6 +3276,7 @@ impl Cagents {
             // A later edge in this run may restore the same descriptor after
             // a transfer or replacement that revoked the original attachment.
             self.validate_reopening_chat_panes();
+            self.validate_deferred_pane_resumes();
         }
         if sequence < self.shared_views.snapshot_sequence {
             // A later snapshot can show the absence without telling us that
@@ -3490,6 +3506,79 @@ impl Cagents {
         })
     }
 
+    fn observe_terminal_retirement(
+        &mut self,
+        sequence: u64,
+        edit: &ModelEdit,
+        changes: &EdgeChanges,
+    ) {
+        use crate::workspace_model::views::{Change, same_removal_source};
+        if changes.identity != Some(self.workspace_model.identity) {
+            return;
+        }
+        // The publisher's receipt and the observer can deliver the same
+        // close. Only a subsequent close can invalidate the known witness.
+        for card in &changes.effects.closed {
+            if let std::collections::hash_map::Entry::Occupied(known) =
+                self.shared_views.terminal_retirements.entry(*card)
+                && known.get().sequence < sequence
+            {
+                known.remove();
+            }
+        }
+        let ModelEdit::ChangeView {
+            scope,
+            change:
+                Change::RemoveSource {
+                    registry,
+                    before,
+                    capture: Some(capture),
+                    ..
+                },
+            ..
+        } = edit
+        else {
+            return;
+        };
+        let CardKind::Terminal(terminal) = &before.kind else {
+            return;
+        };
+        if changes.identity != Some(*registry)
+            || *registry == crate::workspace_model::NO_REGISTRY
+            || capture.registry != *registry
+            || &capture.scope != scope
+            || !same_removal_source(&capture.before, before)
+            || !changes.effects.closed.contains(&before.id)
+            || self
+                .shared_views
+                .view_sequences
+                .get(scope)
+                .is_some_and(|known| *known > sequence)
+            || self
+                .shared_views
+                .scope_absences
+                .get(scope)
+                .is_some_and(|known| *known > sequence)
+        {
+            return;
+        }
+        if self.card_state(before.id).is_some_and(|card| {
+            matches!(&card.kind, CardKind::Terminal(source) if source.continuity.live_proof().is_some())
+                && same_removal_source(before, &crate::workspace_model::views::Pane {
+                    kind: card.kind.clone(),
+                    ..before.clone()
+                })
+        }) {
+            self.shared_views
+                .terminal_retirements
+                .entry(before.id)
+                .or_insert(super::shared_views::TerminalRetirement {
+                    terminal: terminal.id,
+                    sequence,
+                });
+        }
+    }
+
     fn settle_removed_channel(&mut self, edit: &ModelEdit, id: ChannelId) -> Task<Message> {
         self.reject_move_back_channel(
             id,
@@ -3555,11 +3644,17 @@ impl Cagents {
             }
             match views.iter_mut().find(|held| held.scope == view.scope) {
                 Some(held) if held.revision < view.revision => {
+                    for pane in &view.panes {
+                        self.shared_views.terminal_retirements.remove(&pane.id);
+                    }
                     *held = view;
                     changed = true;
                 }
                 Some(_) => {}
                 None if read.map_or(current, |sequence| sequence > floor) => {
+                    for pane in &view.panes {
+                        self.shared_views.terminal_retirements.remove(&pane.id);
+                    }
                     views.push(view);
                     changed = true;
                 }
@@ -5301,7 +5396,7 @@ impl Cagents {
         let edit = &request.edit;
         #[cfg(test)]
         super::reconcile_oracle::published();
-        self.capture_view_update_source(edit);
+        let source_operation = self.capture_view_update_source(edit);
         let navigation = matches!(
             edit,
             ModelEdit::ReorderNavigation { .. }
@@ -5358,6 +5453,9 @@ impl Cagents {
             None
         };
         if let Err(error) = self.workspace_model_tx.enqueue(admission, request) {
+            if let Some(operation) = source_operation {
+                self.forget_unqueued_view_update(operation);
+            }
             if let Some((scope, attempt)) = seed {
                 self.refuse_view_seed(
                     scope,

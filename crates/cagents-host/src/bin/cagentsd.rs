@@ -46,6 +46,9 @@ fn command() -> clap::Command {
 cagents::stamp_version!();
 
 fn main() -> std::process::ExitCode {
+    if cagents::model::agent_recovery::reports::hook_entry() {
+        return std::process::ExitCode::SUCCESS;
+    }
     if let Some(code) = cagents::file_read::hook() {
         return code;
     }

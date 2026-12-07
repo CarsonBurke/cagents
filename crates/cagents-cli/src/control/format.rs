@@ -207,9 +207,12 @@ pub(super) fn clip(text: &str, width: usize) -> String {
 }
 
 /// `path` as a listing scoped to the checkout at `root` shows it: relative
-/// to that root, `.` for the root itself, and otherwise with the home
-/// directory shortened to `~`.
+/// to that root or `.` for the root itself. Absolute local paths may use
+/// `~` so they can be reused in this shell.
 pub(super) fn location(path: &Path, root: Option<&Path>) -> String {
+    if cagents::device::is_remote() {
+        return location_in(path, root, None);
+    }
     location_in(
         path,
         root,

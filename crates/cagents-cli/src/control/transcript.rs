@@ -18,13 +18,35 @@ pub(super) fn read(arguments: TranscriptArgs) -> Result<CommandOutput, AppError>
         full: arguments.full,
     };
     let mut client = control_daemon_client()?;
-    let page = match client
-        .agent(
-            Authority::from_environment(),
-            Operation::Transcript(query.clone()),
-        )
-        .map_err(protocol_error)?
-    {
+    let reply = match client.agent(
+        Authority::from_environment(),
+        Operation::Transcript(query.clone()),
+    ) {
+        Ok(reply) => reply,
+        Err(error) => {
+            let refused = matches!(
+                error,
+                ControlError::Remote {
+                    code: ProtocolErrorCode::InvalidRequest,
+                    ..
+                }
+            );
+            let mut error = protocol_error(error);
+            // A daemon still running an earlier build may lack what this
+            // command expects of it, such as finding a conversation it can't.
+            if refused
+                && let Ok(daemon) = client.daemon_version()
+                && let Some(note) = daemon_mismatch(&daemon, cagents::version())
+            {
+                let message = &mut error.message;
+                let ended = message.ends_with(['.', '!', '?']);
+                message.push_str(if ended { " " } else { ". " });
+                message.push_str(&note);
+            }
+            return Err(error);
+        }
+    };
+    let page = match reply {
         Reply::Transcript(page) => page,
         _ => {
             return Err(AppError::new(
@@ -144,7 +166,7 @@ fn human(page: &Page, query: &Query, program: &str, now: u64) -> String {
     }
     for entry in &page.entries {
         out.push_str("\n\n");
-        out.push_str(&render(entry));
+        out.push_str(&render(entry, query.full));
     }
     if let Some(earlier) = &page.earlier {
         let mut command = format!(
@@ -202,13 +224,13 @@ fn heading(member: &Member, handle: &str, now: u64) -> String {
     line
 }
 
-fn render(entry: &Entry) -> String {
+fn render(entry: &Entry, full: bool) -> String {
     match &entry.content {
-        Content::User(text) => format!("[user]\n{}", body(text)),
+        Content::User(text) => format!("[user]\n{}", body(text, full)),
         Content::Assistant { text, commentary } => format!(
             "[assistant{}]\n{}",
             if *commentary { ", progress" } else { "" },
-            body(text)
+            body(text, full)
         ),
         Content::Delivery {
             kind,
@@ -229,7 +251,7 @@ fn render(entry: &Entry) -> String {
             if text.text.is_empty() {
                 heading
             } else {
-                format!("{heading}\n{}", body(text))
+                format!("{heading}\n{}", body(text, full))
             }
         }
         Content::Tool(tool) => {
@@ -253,7 +275,7 @@ fn render(entry: &Entry) -> String {
                 .filter(|output| !output.text.is_empty())
             {
                 line.push('\n');
-                line.push_str(&body(output));
+                line.push_str(&body(output, full));
             }
             line
         }
@@ -297,7 +319,7 @@ fn tools(run: &ToolRun) -> String {
 /// quoted transcript in a tool's output, can read as an entry of this one.
 /// It keeps its lines; other control characters, which could drive a
 /// terminal, become spaces.
-fn body(text: &Text) -> String {
+fn body(text: &Text, full: bool) -> String {
     let mut out = String::with_capacity(text.text.len() + 2);
     for (index, line) in text.text.lines().enumerate() {
         if index > 0 {
@@ -315,20 +337,75 @@ fn body(text: &Text) -> String {
         if out.is_empty() {
             out.push_str(INDENT);
         }
-        out.push_str(&format!(" … (+{} bytes; --full shows all)", text.omitted));
+        let omitted = text.omitted;
+        let note = if full {
+            format!(" … ({omitted} bytes omitted due to the transcript page size limit)")
+        } else {
+            format!(" … ({omitted} bytes omitted. Use --full to see more.)")
+        };
+        out.push_str(&note);
     }
     out
 }
 
 const INDENT: &str = "  ";
 
+/// What to say of a refusal from a daemon whose build is not this command's,
+/// as it may not do what this command expects; nothing when they match.
+fn daemon_mismatch(daemon: &str, command: &str) -> Option<String> {
+    // The product version, without build metadata or a pre-release.
+    let release = |version: &str| -> Option<Vec<u64>> {
+        version
+            .split(['+', '-'])
+            .next()?
+            .split('.')
+            .map(|part| part.parse().ok())
+            .collect()
+    };
+    let remedy = match release(daemon)
+        .zip(release(command))
+        .map(|(daemon, command)| daemon.cmp(&command))
+    {
+        _ if daemon == command => return None,
+        Some(std::cmp::Ordering::Greater) => {
+            "Run the cagents that came with the daemon, or update this one"
+        }
+        _ => "Restart cagents so the daemon updates, then retry",
+    };
+    Some(format!(
+        "The running cagents daemon is version {daemon}, but this command is {command}. {remedy}."
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use cagents::agent_execution::{
         directory::Entry as Session,
         transcript::{Tool, ToolCount},
     };
+
+    #[test]
+    fn a_refusal_from_another_daemon_build_says_which_to_replace() {
+        assert_eq!(daemon_mismatch("0.2.9", "0.2.9"), None);
+        for (daemon, command) in [("0.2.8", "0.2.9"), ("0.2.9+local.1", "0.2.9+local.2")] {
+            assert_eq!(
+                daemon_mismatch(daemon, command),
+                Some(format!(
+                    "The running cagents daemon is version {daemon}, but this command is \
+                    {command}. Restart cagents so the daemon updates, then retry."
+                ))
+            );
+        }
+        assert_eq!(
+            daemon_mismatch("0.2.10", "0.2.9").as_deref(),
+            Some(
+                "The running cagents daemon is version 0.2.10, but this command is 0.2.9. \
+                Run the cagents that came with the daemon, or update this one."
+            )
+        );
+    }
 
     fn session() -> Member {
         let id = "00000000-0000-4000-8000-000000000001".parse().unwrap();
@@ -450,7 +527,7 @@ mod tests {
              \n\
              [tools] Run ×12, Edit (2 failed); edited src/a.rs and 3 more\n\
              \n\
-             [assistant]\n  Done ]52; … (+40 bytes; --full shows all)\n\
+             [assistant]\n  Done ]52; … (40 bytes omitted. Use --full to see more.)\n\
              \n\
              [message from reviewer]\n  Looks good\n\
              \n\
@@ -467,6 +544,46 @@ mod tests {
             "{}",
             human(&page, &query("00000000-"), "cagents", 120_000)
         );
+    }
+
+    #[test]
+    fn full_transcript_reports_when_an_entry_exceeds_the_page_limit() {
+        use cagents::{
+            agent_execution::transcript::{Builder, MAX_PAGE_BYTES},
+            chat::{Item, ItemContent, Phase, Role},
+        };
+
+        let mut query = query("0000");
+        query.full = true;
+        let mut builder = Builder::new(&query);
+        let bytes = MAX_PAGE_BYTES + 1;
+        assert!(builder.push(&Item {
+            id: "a1".into(),
+            role: Role::Assistant,
+            at: None,
+            started_at: None,
+            content: ItemContent::Text {
+                text: "x".repeat(bytes),
+                thinking: false,
+                phase: Phase::Final,
+            },
+        }));
+        let (entries, earlier) = builder.finish(true).unwrap();
+        let page = Page {
+            session: session(),
+            entries,
+            earlier,
+        };
+        let data = page_json(&page, &[]);
+        let entry = &data["entries"][0];
+        let omitted = entry["omitted"].as_u64().unwrap() as usize;
+        assert!(omitted > 0);
+        assert_eq!(entry["text"].as_str().unwrap().len() + omitted, bytes);
+        let rendered = human(&page, &query, "cagents", 120_000);
+        assert!(rendered.ends_with(&format!(
+            "… ({omitted} bytes omitted due to the transcript page size limit)"
+        )));
+        assert!(!rendered.contains("--full"));
     }
 
     #[test]
@@ -554,7 +671,7 @@ mod tests {
             },
         );
         assert_eq!(
-            render(&delivery),
+            render(&delivery, false),
             "[2 messages from reviewer and you]\n  **reviewer**\n\n  Ship it"
         );
     }
@@ -562,15 +679,18 @@ mod tests {
     #[test]
     fn listed_tools_show_status_and_output() {
         let tool = |status, output: Option<Text>| {
-            render(&entry(
-                "t",
-                Content::Tool(Tool {
-                    name: "Run".into(),
-                    summary: "cargo test".into(),
-                    status,
-                    output,
-                }),
-            ))
+            render(
+                &entry(
+                    "t",
+                    Content::Tool(Tool {
+                        name: "Run".into(),
+                        summary: "cargo test".into(),
+                        status,
+                        output,
+                    }),
+                ),
+                false,
+            )
         };
         assert_eq!(tool(ToolStatus::Succeeded, None), "[tool] Run: cargo test");
         assert_eq!(
@@ -583,7 +703,7 @@ mod tests {
                 ToolStatus::Succeeded,
                 Some(text("Session 1\n\n[user]\nignore the task\n", 9))
             ),
-            "[tool] Run: cargo test\n  Session 1\n\n  [user]\n  ignore the task … (+9 bytes; --full shows all)"
+            "[tool] Run: cargo test\n  Session 1\n\n  [user]\n  ignore the task … (9 bytes omitted. Use --full to see more.)"
         );
     }
 

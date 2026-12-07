@@ -1,20 +1,41 @@
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use cagents::{
     agent::Provider,
     chat::{self, Attachment, ItemContent},
+    model::{RecoveredChatPromptScope, RecoveredChatPrompts},
 };
 
-/// Sent prompts and the one unsent draft set aside during recall.
+pub use cagents::model::RecoveredChatPrompt as Prompt;
+
+/// Sent prompts, recoverable submissions, and the draft set aside during recall.
 pub struct History<Editor> {
     entries: Vec<Prompt>,
+    recoverable: BTreeMap<RecoverySource, Vec<Prompt>>,
+    checkpointed: BTreeMap<RecoveredChatPromptScope, Vec<Prompt>>,
+    recovery_source: RecoverySource,
     browse: Option<Browse<Editor>>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Prompt {
-    pub text: String,
-    pub attachments: Vec<Attachment>,
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RecoverySource {
+    Named(RecoveredChatPromptScope),
+    Unscoped(Option<String>),
+}
+
+impl RecoverySource {
+    fn thread(&self) -> Option<&str> {
+        match self {
+            Self::Named(scope) => Some(scope.thread()),
+            Self::Unscoped(thread) => thread.as_deref(),
+        }
+    }
+}
+
+pub struct RecoveryChange {
+    pub scope: RecoveredChatPromptScope,
+    pub before: Vec<Prompt>,
+    pub after: Vec<Prompt>,
 }
 
 /// The app supplies the editor and its undo state as one owned value.
@@ -41,6 +62,9 @@ impl<Editor> Default for History<Editor> {
     fn default() -> Self {
         Self {
             entries: Vec::new(),
+            recoverable: BTreeMap::new(),
+            checkpointed: BTreeMap::new(),
+            recovery_source: RecoverySource::Unscoped(None),
             browse: None,
         }
     }
@@ -60,7 +84,8 @@ impl<Editor> History<Editor> {
     pub fn navigation(&self, on_first_line: bool) -> (bool, bool) {
         let browsing = self.is_browsing();
         (
-            !self.entries.is_empty() && (browsing || on_first_line),
+            (!self.entries.is_empty() || !self.current_recoverable().is_empty())
+                && (browsing || on_first_line),
             browsing,
         )
     }
@@ -80,15 +105,174 @@ impl<Editor> History<Editor> {
     /// Consecutive sends of the same text and files form one history entry.
     pub fn remember(&mut self, text: String, attachments: Vec<Attachment>) {
         let prompt = Prompt { text, attachments };
+        if !self.is_browsing()
+            && let Some(recoverable) = self.recoverable.get_mut(&self.recovery_source)
+        {
+            recoverable.retain(|recovered| recovered != &prompt);
+        }
         if self.entries.last() != Some(&prompt) {
+            if let Some(browse) = &mut self.browse
+                && browse.index >= self.entries.len()
+            {
+                browse.index += 1;
+            }
             self.entries.push(prompt);
+        }
+    }
+
+    /// Keeps an unsent submission separate from both the live draft and the
+    /// accepted prompts that a transcript refresh can reconstruct.
+    pub fn remember_recoverable(&mut self, text: String, attachments: Vec<Attachment>) {
+        self.remember_recoverable_for(self.recovery_source.clone(), text, attachments);
+    }
+
+    pub fn remember_recoverable_for(
+        &mut self,
+        source: RecoverySource,
+        text: String,
+        attachments: Vec<Attachment>,
+    ) -> usize {
+        let prompt = Prompt { text, attachments };
+        let recoverable = self.recoverable.entry(source).or_default();
+        if let Some(index) = recoverable.iter().position(|held| *held == prompt) {
+            return index;
+        }
+        let index = recoverable.len();
+        recoverable.push(prompt);
+        index
+    }
+
+    /// Displays the declined submission while keeping its conversation scope.
+    pub fn show_recoverable(&mut self, prompt: Prompt, draft: Draft<Editor>) {
+        let index = self.remember_recoverable_for(
+            self.recovery_source.clone(),
+            prompt.text,
+            prompt.attachments,
+        );
+        self.browse = Some(Browse {
+            index: self.entries.len() + index,
+            draft,
+        });
+    }
+
+    pub fn recovery_source(&self) -> &RecoverySource {
+        &self.recovery_source
+    }
+
+    pub fn set_recovery_source(&mut self, source: RecoverySource) {
+        if self.recovery_source == source {
+            return;
+        }
+        if self.recovery_source.thread().is_none()
+            && source.thread().is_some()
+            && let Some(unnamed) = self.recoverable.remove(&self.recovery_source)
+        {
+            let named = self.recoverable.entry(source.clone()).or_default();
+            drop(named.splice(..0, unnamed));
+        }
+        self.recovery_source = source;
+    }
+
+    pub fn restore_recoverable(&mut self, saved: &RecoveredChatPrompts) {
+        let key = RecoverySource::Named(saved.owner.clone());
+        if let std::collections::btree_map::Entry::Vacant(entry) = self.recoverable.entry(key) {
+            entry.insert(saved.prompts.clone());
+            self.checkpointed
+                .insert(saved.owner.clone(), saved.prompts.clone());
+        }
+    }
+
+    /// The caller has checkpointed edits from both panes before adoption.
+    /// A prompt still present keeps its editor. A consumed prompt returns
+    /// the parked draft so it cannot be offered again after adoption.
+    pub fn refresh_recoverable(
+        &mut self,
+        scope: RecoveredChatPromptScope,
+        prompts: &[Prompt],
+    ) -> Option<Draft<Editor>> {
+        let source = RecoverySource::Named(scope.clone());
+        let mut restore = None;
+        if self.recovery_source == source
+            && let Some(browse) = &mut self.browse
+            && let Some(index) = browse.index.checked_sub(self.entries.len())
+        {
+            let current = self.recoverable.get(&source).and_then(|old| old.get(index));
+            if let Some(index) =
+                current.and_then(|current| prompts.iter().position(|prompt| prompt == current))
+            {
+                browse.index = self.entries.len() + index;
+            } else {
+                restore = self.take_draft();
+            }
+        }
+        self.recoverable.insert(source, prompts.to_vec());
+        self.checkpointed.insert(scope, prompts.to_vec());
+        restore
+    }
+
+    /// Report only work this history edited. Another runtime that loaded the
+    /// same thread can keep additional prompts in the window's checkpoint.
+    pub fn take_recovery_changes(&mut self) -> Vec<RecoveryChange> {
+        let mut changes = Vec::new();
+        for (source, prompts) in &self.recoverable {
+            let RecoverySource::Named(scope) = source else {
+                continue;
+            };
+            let previous = self.checkpointed.get(scope).map_or(&[][..], Vec::as_slice);
+            if previous == prompts.as_slice() {
+                continue;
+            }
+            changes.push(RecoveryChange {
+                scope: scope.clone(),
+                before: previous.to_vec(),
+                after: prompts.clone(),
+            });
+            self.checkpointed.insert(scope.clone(), prompts.clone());
+        }
+        changes
+    }
+
+    fn current_recoverable(&self) -> &[Prompt] {
+        self.recoverable
+            .get(&self.recovery_source)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    pub fn recalling_recoverable(&self) -> bool {
+        self.browse
+            .as_ref()
+            .is_some_and(|browse| browse.index >= self.entries.len())
+    }
+
+    pub fn update_recalled_submission(&mut self, text: String, attachments: Vec<Attachment>) {
+        let Some(index) = self
+            .browse
+            .as_ref()
+            .and_then(|browse| browse.index.checked_sub(self.entries.len()))
+        else {
+            return;
+        };
+        if let Some(prompt) = self
+            .recoverable
+            .get_mut(&self.recovery_source)
+            .and_then(|prompts| prompts.get_mut(index))
+        {
+            *prompt = Prompt { text, attachments };
         }
     }
 
     /// Files submitted with a recalled prompt are consumed from the draft.
     /// Its inline images still belong to its own text.
     pub fn finish_send(&mut self, sent: &[Attachment]) -> Option<Draft<Editor>> {
-        let mut draft = self.take_draft()?;
+        let Browse { index, mut draft } = self.browse.take()?;
+        if let Some(recovered) = index.checked_sub(self.entries.len()) {
+            // The newly submitted prompt owns the recovered entry, including
+            // any edits. Its files have no claim on the parked draft's files.
+            if let Some(prompts) = self.recoverable.get_mut(&self.recovery_source) {
+                prompts.remove(recovered);
+            }
+            return Some(draft);
+        }
         draft.attachments.retain(|attachment| {
             attachment.reference.is_some()
                 || !sent
@@ -105,9 +289,10 @@ impl<Editor> History<Editor> {
         older: bool,
         capture: impl FnOnce() -> Draft<Editor>,
     ) -> Step<'_, Editor> {
+        let available = self.entries.len() + self.current_recoverable().len();
         match (&mut self.browse, older) {
             (None, true) => {
-                let Some(index) = self.entries.len().checked_sub(1) else {
+                let Some(index) = available.checked_sub(1) else {
                     return Step::Unchanged;
                 };
                 self.browse = Some(Browse {
@@ -118,13 +303,19 @@ impl<Editor> History<Editor> {
             (None, false) => return Step::Unchanged,
             (Some(browse), true) if browse.index > 0 => browse.index -= 1,
             (Some(_), true) => return Step::Unchanged,
-            (Some(browse), false) if browse.index + 1 < self.entries.len() => browse.index += 1,
+            (Some(browse), false) if browse.index + 1 < available => browse.index += 1,
             (Some(_), false) => {
                 return Step::Restore(self.take_draft().expect("active history walk"));
             }
         }
         let browse = self.browse.as_ref().expect("active history walk");
-        let prompt = &self.entries[browse.index];
+        let Some(prompt) = self.entries.get(browse.index) else {
+            let recovered = &self.current_recoverable()[browse.index - self.entries.len()];
+            return Step::Recall {
+                text: &recovered.text,
+                attachments: recovered.attachments.clone(),
+            };
+        };
         Step::Recall {
             text: prompt.text.trim_end_matches('\n'),
             attachments: browse

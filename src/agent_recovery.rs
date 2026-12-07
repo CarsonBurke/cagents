@@ -10,6 +10,10 @@ use serde::{Deserialize, Serialize};
 use super::LaunchRecipe;
 use crate::agent::Provider;
 
+#[cfg(feature = "host")]
+#[path = "agent_recovery/reports.rs"]
+pub mod reports;
+
 const MAX_HINT_BYTES: usize = 16 * 1024;
 const MAX_ARGV_BYTES: usize = 8 * 1024;
 #[cfg(feature = "host")]
@@ -88,6 +92,9 @@ const RECOGNIZED: u8 = 2;
 /// conversation its launch names, if any, but the launch carries options exact
 /// recovery won't replay.
 const CONFIRMED: u8 = 3;
+/// A provider report withheld exact identity, and the observed launch could
+/// not fit in a saved hint. The original launch is not recovery authority.
+const UNCONFIRMED_REPORT_HINT: &str = r#"{"version":4}"#;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -176,6 +183,9 @@ pub fn names_conversation(launch: &LaunchRecipe) -> bool {
 /// left: the hint is recognition-only, observation never confirmed the
 /// conversation the launch, or the agent's observed launch, names.
 pub fn reopens_unconfirmed_conversation(hint: &str, launch: &LaunchRecipe) -> bool {
+    if hint == UNCONFIRMED_REPORT_HINT {
+        return true;
+    }
     if hint.len() > MAX_HINT_BYTES {
         return false;
     }
@@ -495,6 +505,11 @@ pub fn observed_hint_from_launch(launch: &LaunchRecipe) -> Option<String> {
     })
     .ok()?;
     (hint.len() <= MAX_HINT_BYTES).then_some(hint)
+}
+
+/// Whether a saved hint prevents using the terminal's original resume arguments.
+pub fn withholds_original_resume(hint: &str) -> bool {
+    hint == UNCONFIRMED_REPORT_HINT || observed_launch_from_hint(hint).is_some()
 }
 
 pub fn observed_launch_from_hint(hint: &str) -> Option<LaunchRecipe> {
@@ -989,6 +1004,11 @@ fn antigravity_conversation_at(
     })
 }
 
+#[cfg(feature = "host")]
+fn claude_process_record(session_root: &Path, pid: i32) -> std::path::PathBuf {
+    session_root.join("sessions").join(format!("{pid}.json"))
+}
+
 /// The conversation Claude Code says process `pid` holds.
 ///
 /// Claude does not keep its transcript open between writes, so the open-file
@@ -1005,15 +1025,44 @@ fn claude_process_identity(
     launch: &LaunchRecipe,
     start: u64,
 ) -> Option<SessionIdentity> {
-    // Claude refuses a relative configuration directory, so one never holds
-    // this process's record.
+    let record = read_claude_process_record(session_root, pid, start)?;
+    Some(record.identity(session_root, launch))
+}
+
+#[cfg(feature = "host")]
+struct ClaudeProcessRecord {
+    id: Option<String>,
+    interactive: bool,
+}
+
+#[cfg(feature = "host")]
+impl ClaudeProcessRecord {
+    fn identity(self, session_root: &Path, launch: &LaunchRecipe) -> SessionIdentity {
+        let session = (|| {
+            if !self.interactive {
+                return None;
+            }
+            let id = self.id?;
+            let cwd = fs::canonicalize(&launch.working_directory).ok()?;
+            crate::agent::claude_transcript(session_root, &cwd, &id)
+                .ok()
+                .filter(|transcript| transcript.is_file())
+                .map(|_| SessionIdentity::Exact(id))
+        })();
+        session.unwrap_or(SessionIdentity::Ambiguous)
+    }
+}
+
+#[cfg(feature = "host")]
+fn read_claude_process_record(
+    session_root: &Path,
+    pid: i32,
+    start: u64,
+) -> Option<ClaudeProcessRecord> {
     if !session_root.is_absolute() {
         return None;
     }
-    let record = bounded_read(
-        session_root.join("sessions").join(format!("{pid}.json")),
-        MAX_HINT_BYTES,
-    )?;
+    let record = bounded_read(claude_process_record(session_root, pid), MAX_HINT_BYTES)?;
     let record: serde_json::Value = serde_json::from_slice(&record).ok()?;
     let started = record["procStart"]
         .as_str()
@@ -1021,18 +1070,13 @@ fn claude_process_identity(
     if record["pid"].as_i64() != Some(i64::from(pid)) || started != Some(start) {
         return None;
     }
-    let identity = (|| {
-        if record["kind"] != "interactive" || !record["parkedJobId"].is_null() {
-            return None;
-        }
-        let id = record["sessionId"].as_str().filter(|id| exact_id(id))?;
-        let cwd = fs::canonicalize(&launch.working_directory).ok()?;
-        crate::agent::claude_transcript(session_root, &cwd, id)
-            .ok()
-            .filter(|transcript| transcript.is_file())
-            .map(|_| SessionIdentity::Exact(id.to_owned()))
-    })();
-    Some(identity.unwrap_or(SessionIdentity::Ambiguous))
+    Some(ClaudeProcessRecord {
+        id: record["sessionId"]
+            .as_str()
+            .filter(|id| exact_id(id))
+            .map(str::to_owned),
+        interactive: record["kind"] == "interactive" && record["parkedJobId"].is_null(),
+    })
 }
 
 #[cfg(all(feature = "host", any(target_os = "linux", test)))]
@@ -1064,16 +1108,8 @@ fn omp_terminal_identity(
             return None;
         }
         let session = Path::new(lines.next()?);
-        let mut session_directory = session_root.join("sessions");
-        for (index, arg) in launch.arguments.iter().enumerate() {
-            if let Some(directory) = arg.strip_prefix("--session-dir=").or_else(|| {
-                (arg == "--session-dir")
-                    .then(|| launch.arguments.get(index + 1).map(String::as_str))
-                    .flatten()
-            }) {
-                session_directory = launch.working_directory.join(directory);
-            }
-        }
+        let session_directory = crate::agent::omp_explicit_session_directory(launch)
+            .unwrap_or_else(|| session_root.join("sessions"));
         // Whether OMP records the directory as named or resolved is its own
         // choice, so a linked session root is accepted either way.
         let resolved = fs::canonicalize(&session_directory).ok();
@@ -1789,6 +1825,18 @@ struct ForegroundRequest<'a> {
     hint: Option<&'a LaunchRecipe>,
     /// Exact, process-bound activity evidence.
     agent: bool,
+    reports: &'a [reports::Report],
+}
+
+#[cfg(feature = "host")]
+impl ForegroundRequest<'_> {
+    fn process_only() -> Self {
+        Self {
+            hint: None,
+            agent: true,
+            reports: &[],
+        }
+    }
 }
 
 /// Outcome of one half of a descent. `Failed` is what the single-purpose
@@ -1843,7 +1891,7 @@ fn observed_half<T>(result: Result<Option<T>, ()>) -> Half<T> {
 
 #[cfg(feature = "host")]
 struct ForegroundEvidence {
-    hint: Half<String>,
+    hint: Half<(Option<String>, Option<reports::ReportedSession>)>,
     agent: Half<AgentProcess>,
 }
 
@@ -1892,6 +1940,7 @@ pub struct ForegroundObservation {
     pub hint: Option<String>,
     /// Raw executable/script/account identity of the foreground agent.
     pub agent: Option<AgentProcess>,
+    pub reported_session: Option<reports::ReportedSession>,
 }
 
 /// Follow the actual PTY foreground group's launcher children once, answering
@@ -1902,7 +1951,11 @@ pub struct ForegroundObservation {
 /// `environ` and lists its children, so the second descent doubled the cost of
 /// an observation without being able to see anything the first could not.
 #[cfg(feature = "host")]
-pub fn foreground_observation(pid: libc::pid_t, base: &LaunchRecipe) -> ForegroundObservation {
+pub fn foreground_observation(
+    pid: libc::pid_t,
+    base: &LaunchRecipe,
+    reports: &[reports::Report],
+) -> ForegroundObservation {
     let Some(group) = foreground_group(pid) else {
         return ForegroundObservation::default();
     };
@@ -1914,11 +1967,14 @@ pub fn foreground_observation(pid: libc::pid_t, base: &LaunchRecipe) -> Foregrou
         ForegroundRequest {
             hint: Some(base),
             agent: true,
+            reports,
         },
     );
+    let (hint, reported_session) = evidence.hint.resolve().ok().flatten().unwrap_or_default();
     ForegroundObservation {
-        hint: evidence.hint.resolve().ok().flatten(),
+        hint,
         agent: evidence.agent.resolve().ok().flatten(),
+        reported_session,
     }
 }
 
@@ -1934,10 +1990,7 @@ pub fn foreground_agent(pid: libc::pid_t) -> Option<AgentProcess> {
         pid,
         group,
         &mut 64,
-        ForegroundRequest {
-            hint: None,
-            agent: true,
-        },
+        ForegroundRequest::process_only(),
     )
     .agent
     .resolve()
@@ -1963,10 +2016,7 @@ fn inspect_agent_process(
         pid,
         group,
         remaining,
-        ForegroundRequest {
-            hint: None,
-            agent: true,
-        },
+        ForegroundRequest::process_only(),
     )
     .agent
     .resolve()
@@ -1990,10 +2040,12 @@ fn inspect_process(
         ForegroundRequest {
             hint: Some(base),
             agent: true,
+            reports: &[],
         },
     )
     .hint
     .resolve()
+    .map(|result| result.and_then(|(hint, _)| hint))
 }
 
 #[cfg(feature = "host")]
@@ -2094,13 +2146,26 @@ fn walk_foreground(
     } = launch;
     if observe_hint {
         evidence.hint = match inherited {
-            Some(launch) => observed_half(recovery_observation(
-                &view,
-                pid,
-                launch,
-                start,
-                runtime_environment,
-            )),
+            Some(launch) => {
+                let reported = exact.as_ref().and_then(|exact| {
+                    let provider = Provider::recognize_launch(exact)?;
+                    let report = request
+                        .reports
+                        .iter()
+                        .find(|report| report.process() == AgentProcessIdentity { pid, start })?;
+                    let homes = crate::account::home::Homes::installation()?;
+                    report.session(&homes, AgentProcessIdentity { pid, start }, provider, exact)
+                });
+                let hint = recovery_observation(
+                    &view,
+                    pid,
+                    launch,
+                    start,
+                    runtime_environment,
+                    reported.as_ref(),
+                );
+                recovery_evidence(hint, reported)
+            }
             None => Half::Failed,
         };
     }
@@ -2125,15 +2190,40 @@ fn walk_foreground(
 }
 
 #[cfg(feature = "host")]
+fn recovery_evidence(
+    hint: Result<Option<String>, ()>,
+    reported: Option<reports::ReportedSession>,
+) -> Half<(Option<String>, Option<reports::ReportedSession>)> {
+    // Even when the launch is too large to persist a hint, a live report can
+    // revoke old resume authority before a native handoff uses other evidence.
+    if reported.is_some() {
+        let hint = hint
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| UNCONFIRMED_REPORT_HINT.into());
+        Half::Found((Some(hint), reported))
+    } else {
+        observed_half(hint.map(|hint| hint.map(|hint| (Some(hint), None))))
+    }
+}
+
+#[cfg(feature = "host")]
 fn recovery_observation(
     view: &ProcessView,
     pid: i32,
     raw: LaunchRecipe,
     start: u64,
     runtime_environment: bool,
+    reported: Option<&reports::ReportedSession>,
 ) -> Result<Option<String>, ()> {
     let launch = Provider::normalize_launch(raw).ok_or(())?;
-    let identity = if runtime_environment {
+    let identity = if let Some(reported) = reported {
+        Some(if reported.saved {
+            SessionIdentity::Exact(reported.id.clone())
+        } else {
+            SessionIdentity::Ambiguous
+        })
+    } else if runtime_environment {
         process_runtime_identity(view, pid, &launch, start)
     } else {
         Some(SessionIdentity::Ambiguous)
@@ -2323,6 +2413,9 @@ mod tests {
                 "CODEX_THREAD_ID",
                 "CODEX_ESCALATE_SOCKET",
                 "OMP_SESSION_ID",
+                reports::REPORTER_ENV,
+                reports::SOCKET_ENV,
+                reports::TOKEN_ENV,
             ] {
                 for persistable in [false, true] {
                     assert!(
@@ -2854,6 +2947,7 @@ mod tests {
                 ForegroundRequest {
                     hint: Some(&base),
                     agent: true,
+                    reports: &[],
                 },
             )
             .unwrap();
@@ -2866,6 +2960,7 @@ mod tests {
             ForegroundRequest {
                 hint: Some(&base),
                 agent: true,
+                reports: &[],
             },
         )
         .unwrap();
@@ -2927,6 +3022,7 @@ mod tests {
                     ForegroundRequest {
                         hint: Some(&base),
                         agent: true,
+                        reports: &[],
                     },
                 )
                 .unwrap();
@@ -2955,6 +3051,7 @@ mod tests {
         let request = ForegroundRequest {
             hint: Some(&base),
             agent: true,
+            reports: &[],
         };
         assert!(read_process_launch(&ProcessView::Proc(root.clone()), request).is_none());
         let mut environment = b"UNOBSERVED=".to_vec();
@@ -2971,6 +3068,7 @@ mod tests {
         let request = ForegroundRequest {
             hint: Some(&base),
             agent: true,
+            reports: &[],
         };
         let observed = read_process_launch(&ProcessView::Proc(root), request).unwrap();
         assert_eq!(observed.inherited.unwrap().arguments, base.arguments);
@@ -4364,7 +4462,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(2);
         let recipe = loop {
             let pid = child.0.id() as libc::pid_t;
-            let observation = foreground_observation(pid, &base);
+            let observation = foreground_observation(pid, &base, &[]);
             if let Some(recipe) = observation.hint.as_deref().and_then(recipe_from_hint) {
                 let agent = foreground_agent(pid).expect("the foreground agent is inspectable");
                 assert_eq!(agent.provider, Provider::Codex);
@@ -4384,6 +4482,6 @@ mod tests {
             directory.path().canonicalize().unwrap()
         );
         drop(child);
-        assert!(foreground_observation(0, &base).hint.is_none());
+        assert!(foreground_observation(0, &base, &[]).hint.is_none());
     }
 }

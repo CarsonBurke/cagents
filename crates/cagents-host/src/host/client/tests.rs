@@ -3311,9 +3311,7 @@ pub(in crate::host) fn slow_chat_close_allows_list_but_fences_upgrade_and_shutdo
         }
         fn command(&mut self, _: Command) -> Result<Step, String> {
             self.entered.send(()).map_err(|error| error.to_string())?;
-            self.release
-                .recv_timeout(Duration::from_secs(5))
-                .map_err(|error| error.to_string())?;
+            self.release.recv().map_err(|error| error.to_string())?;
             Ok(Step::default())
         }
         fn receive(&mut self, _: serde_json::Value) -> Result<Step, String> {
@@ -3388,23 +3386,23 @@ pub(in crate::host) fn slow_chat_close_allows_list_but_fences_upgrade_and_shutdo
         );
         state.shutdown_preflight(Instant::now()).unwrap().capability
     };
+    // These bounds report a missing handshake. They never let the worker
+    // proceed and stand in for the fixture's explicit release.
+    let handshake = Duration::from_secs(10);
     let command_handle = handle.clone();
     let command = thread::spawn(move || command_handle.command(Command::Interrupt));
-    pending.recv_timeout(Duration::from_secs(2)).unwrap();
+    pending
+        .recv_timeout(handshake)
+        .expect("provider received the blocked command");
     let close_host = Arc::clone(&host);
     let close = thread::spawn(move || {
         process_request(&close_host, 1, ClientRequest::ChatClose { chat_id })
     });
     let gate = control_gate(&host);
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        match gate.try_exclusive() {
-            None => break,
-            Some(guard) => drop(guard),
-        }
-        assert!(Instant::now() < deadline, "chat close was not admitted");
-        thread::yield_now();
-    }
+    assert!(
+        gate.wait_for_shared_admission(handshake),
+        "chat close was not admitted"
+    );
 
     // The actual close is joining the blocked provider worker. A separate
     // client's ordinary request must complete before that worker is released.
@@ -3417,44 +3415,40 @@ pub(in crate::host) fn slow_chat_close_allows_list_but_fences_upgrade_and_shutdo
     });
     assert!(matches!(
         listing
-            .recv_timeout(Duration::from_secs(1))
-            .unwrap()
+            .recv_timeout(handshake)
+            .expect("List must reply while the provider command is held")
             .unwrap()
             .0,
         ServerResponse::Listed { .. }
     ));
     list.join().unwrap();
 
+    // Observe that Upgrade reached the exclusive queue while Close still
+    // owns shared admission, then release the worker. A quiet result channel
+    // could also mean the upgrade thread had not been scheduled yet.
     let upgrade_host = Arc::clone(&host);
-    let (upgraded, upgrading) = crossbeam_channel::bounded(1);
     let upgrade = thread::spawn(move || {
-        upgraded
-            .send(process_request(
-                &upgrade_host,
-                2,
-                ClientRequest::PrepareUpgrade {
-                    capability,
-                    relaunch_agents: false,
-                },
-            ))
-            .unwrap();
+        process_request(
+            &upgrade_host,
+            2,
+            ClientRequest::PrepareUpgrade {
+                capability,
+                relaunch_agents: false,
+            },
+        )
     });
-    assert!(matches!(
-        upgrading.recv_timeout(Duration::from_millis(100)),
-        Err(crossbeam_channel::RecvTimeoutError::Timeout)
-    ));
+    assert!(
+        gate.wait_for_queued_exclusive(handshake),
+        "upgrade never queued behind Close"
+    );
     release.send(()).unwrap();
     let _ = command.join().unwrap();
     assert!(matches!(
         close.join().unwrap().unwrap().0,
         ServerResponse::ChatClosed { chat_id: id, .. } if id == chat_id
     ));
-    let error = upgrading
-        .recv_timeout(Duration::from_secs(2))
-        .unwrap()
-        .unwrap_err();
+    let error = upgrade.join().unwrap().unwrap_err();
     assert!(error.message.contains("inventory changed"));
-    upgrade.join().unwrap();
     assert!(!host.lock().unwrap().shutting_down);
     assert!(!host.lock().unwrap().chats.contains_key(&chat_id));
 
@@ -5499,4 +5493,128 @@ fn oversized_terminal_inventory_lists_through_the_connection_writer() {
                 .all(|terminal| terminal.session.launch == recipe)
         );
     });
+}
+
+#[test]
+fn capability_hello_answers_only_clients_that_offered_capabilities() {
+    use crate::terminal_ipc::{capabilities::Capability, write_frame};
+
+    let (proof, host) = panic_test_host("capability-hello");
+    for offer in [
+        None,
+        Some(Capabilities::default()),
+        Some(Capabilities::supported()),
+    ] {
+        let (mut client, daemon) = UnixStream::pair().unwrap();
+        client.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).unwrap();
+        let host = Arc::clone(&host);
+        let server = thread::spawn(move || serve(daemon, 1, host));
+        let connect = ClientEnvelope {
+            version: PROTOCOL_VERSION,
+            request_id: 1,
+            proof: None,
+            request: ClientRequest::Connect {
+                expected_host: Some(proof.clone()),
+                resume: Vec::new(),
+            },
+        };
+        match offer {
+            Some(offer) => write_frame(&mut client, &offer.with_frame(connect)).unwrap(),
+            None => write_frame(&mut client, &connect).unwrap(),
+        }
+        let hello = read_hello::<ServerEnvelope>(&mut client, MAX_FRAME_BYTES)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hello.envelope.request_id, Some(1));
+        assert!(matches!(
+            hello.envelope.message,
+            ServerMessage::Response {
+                response: ServerResponse::Connected { proof: connected, .. },
+            } if connected == proof
+        ));
+        assert_eq!(
+            hello
+                .capabilities
+                .unwrap()
+                .map(|names| names.contains(Capability::WorkspaceSequence)),
+            offer.map(|names| names.contains(Capability::WorkspaceSequence)),
+        );
+        drop(client);
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn named_workspace_read_requires_a_negotiated_capability() {
+    use crate::{
+        control::ControlClient,
+        terminal_ipc::{capabilities::Capability, named::NamedEnvelope, read_frame, write_frame},
+    };
+
+    let (proof, host) = panic_test_host("named-workspace");
+    let directory = crate::fixture_tempdir().unwrap();
+    host.lock().unwrap().install_model(
+        super::super::model::Registry::at(&directory.path().join("registry.sqlite3")).unwrap(),
+    );
+    let capability = Capability::WorkspaceSequenceNamed;
+    let (stream, peer) = UnixStream::pair().unwrap();
+    let daemon_host = Arc::clone(&host);
+    let daemon = thread::spawn(move || serve(peer, 1, daemon_host));
+    let mut client = ControlClient::from_stream(stream).unwrap();
+    assert!(client.supports(capability));
+    assert!(client.read_workspace_sequence().unwrap().is_some());
+    drop(client);
+    daemon.join().unwrap();
+
+    let (mut stream, peer) = UnixStream::pair().unwrap();
+    stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).unwrap();
+    let daemon = thread::spawn(move || serve(peer, 2, host));
+    let connect = ClientEnvelope {
+        version: PROTOCOL_VERSION,
+        request_id: 1,
+        proof: None,
+        request: ClientRequest::Connect {
+            expected_host: Some(proof.clone()),
+            resume: Vec::new(),
+        },
+    };
+    write_frame(&mut stream, &connect).unwrap();
+    let welcome: ServerEnvelope = read_frame(&mut stream).unwrap().unwrap();
+    assert!(matches!(
+        welcome.message,
+        ServerMessage::Response {
+            response: ServerResponse::Connected { .. }
+        }
+    ));
+
+    let named = NamedEnvelope::new(PROTOCOL_VERSION, 2, proof.clone(), capability, ()).unwrap();
+    write_frame(&mut stream, &named.wire()).unwrap();
+    let refusal: ServerEnvelope = read_frame(&mut stream).unwrap().unwrap();
+    assert_eq!(refusal.request_id, Some(2));
+    assert!(matches!(
+        refusal.message,
+        ServerMessage::Error(error) if error.code == ProtocolErrorCode::InvalidRequest
+    ));
+
+    let legacy = ClientEnvelope {
+        version: PROTOCOL_VERSION,
+        request_id: 3,
+        proof: Some(proof),
+        request: ClientRequest::ReadWorkspaceMetadata {
+            query: crate::workspace_model::metadata::Query::Sequence,
+        },
+    };
+    write_frame(&mut stream, &legacy).unwrap();
+    let sequence: ServerEnvelope = read_frame(&mut stream).unwrap().unwrap();
+    assert_eq!(sequence.request_id, Some(3));
+    assert!(matches!(
+        sequence.message,
+        ServerMessage::Response {
+            response: ServerResponse::WorkspaceMetadata(
+                crate::workspace_model::metadata::Reply::Sequence { .. },
+            ),
+        }
+    ));
+    drop(stream);
+    daemon.join().unwrap();
 }

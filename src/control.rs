@@ -43,6 +43,7 @@ mod handshake;
 #[cfg(any(test, feature = "ui", feature = "test-support"))]
 pub(crate) mod invocation;
 mod launch;
+mod named_client;
 mod permission_review_client;
 pub mod transcript_output;
 
@@ -490,6 +491,7 @@ pub struct ControlClient {
     /// The envelope version this connection speaks: `PROTOCOL_VERSION`,
     /// except for an update source admitted by `from_stream_at_source_protocol`.
     protocol: u16,
+    capabilities: crate::terminal_ipc::capabilities::Capabilities,
     next_request_id: u64,
     /// Inventory edges that arrived while a correlated response was pending.
     ///
@@ -596,6 +598,11 @@ impl ControlClient {
 
     pub fn proof(&self) -> &HostSessionProof {
         &self.proof
+    }
+
+    /// Whether this connection negotiated the optional daemon operation.
+    pub fn supports(&self, capability: crate::terminal_ipc::capabilities::Capability) -> bool {
+        self.capabilities.contains(capability)
     }
 
     /// The stream and proof of a connection that has asked nothing since its
@@ -1106,10 +1113,15 @@ impl ControlClient {
 
     /// The shared model's identity and sequence, which name exactly one
     /// [`WorkspaceModel`]: a reader holding the model they name need not read
-    /// it again. `None` from a daemon older than
-    /// [`terminal::ipc::WORKSPACE_SEQUENCE_PROTOCOL`], which can't say.
+    /// it again. Use the original sequence query when the daemon supports it
+    /// by protocol number. Return `None` if the daemon supports neither form.
     pub fn read_workspace_sequence(&mut self) -> Result<Option<(uuid::Uuid, u64)>, ControlError> {
-        if self.protocol < terminal::ipc::WORKSPACE_SEQUENCE_PROTOCOL {
+        if let Some(reply) = self.request_named(terminal::ipc::named::WorkspaceSequence)? {
+            return Ok(Some((reply.identity, reply.sequence)));
+        }
+        if !self.supports(terminal::ipc::capabilities::Capability::WorkspaceSequence)
+            && self.protocol < terminal::ipc::WORKSPACE_SEQUENCE_PROTOCOL
+        {
             return Ok(None);
         }
         match self.request_strict(ClientRequest::ReadWorkspaceMetadata {
@@ -3020,27 +3032,12 @@ impl ControlClient {
         sign: Signer,
         deadline: Option<Instant>,
     ) -> Result<ClientRequest, ControlError> {
-        if let Some(peer) = &self.device_peer
-            && peer.proved.elapsed() >= crate::device_trust::CAPABILITY_RENEWAL
-            // A proof's own requests, which renewing sends.
-            && !matches!(
-                request,
-                ClientRequest::PeerChallenge | ClientRequest::PeerAuthenticate { .. }
-            )
-        {
-            let (session, device) = (peer.session.clone(), peer.device.clone());
-            // A refusal ends the connection's use of the device; nothing
-            // falls back to the capability it held.
-            self.device_peer = None;
-            // Timed from before the device issues it, so it is renewed early
-            // rather than late.
-            let proved = Instant::now();
-            self.device_peer = Some(DevicePeer {
-                capability: self.prove_session(session.clone(), &device, sign, deadline)?,
-                proved,
-                session,
-                device,
-            });
+        // A proof's own requests are part of renewal.
+        if !matches!(
+            request,
+            ClientRequest::PeerChallenge | ClientRequest::PeerAuthenticate { .. }
+        ) {
+            self.renew_device_peer(sign, deadline)?;
         }
         let session = match &request {
             ClientRequest::Agent { authority, .. }
@@ -3085,6 +3082,31 @@ impl ControlClient {
             ClientRequest::Authenticate { .. } => ClientRequest::Authenticate { authority: peer },
             request => request,
         })
+    }
+
+    fn renew_device_peer(
+        &mut self,
+        sign: Signer,
+        deadline: Option<Instant>,
+    ) -> Result<(), ControlError> {
+        if let Some(peer) = &self.device_peer
+            && peer.proved.elapsed() >= crate::device_trust::CAPABILITY_RENEWAL
+        {
+            let (session, device) = (peer.session.clone(), peer.device.clone());
+            // A refusal ends the connection's use of the device; nothing
+            // falls back to the capability it held.
+            self.device_peer = None;
+            // Timed from before the device issues it, so it is renewed early
+            // rather than late.
+            let proved = Instant::now();
+            self.device_peer = Some(DevicePeer {
+                capability: self.prove_session(session.clone(), &device, sign, deadline)?,
+                proved,
+                session,
+                device,
+            });
+        }
+        Ok(())
     }
 
     fn device_proof_request(
@@ -3346,6 +3368,15 @@ impl ControlClient {
         result
     }
 
+    fn take_request_id(&mut self) -> u64 {
+        let request_id = self.next_request_id;
+        self.next_request_id = self.next_request_id.wrapping_add(1);
+        if self.next_request_id == 0 {
+            self.next_request_id = 1;
+        }
+        request_id
+    }
+
     fn request_inner_unobserved(
         &mut self,
         request: ClientRequest,
@@ -3355,11 +3386,7 @@ impl ControlClient {
         let reply_timeout = deadline
             .map(|end| end.saturating_duration_since(Instant::now()))
             .unwrap_or(io_timeout());
-        let request_id = self.next_request_id;
-        self.next_request_id = self.next_request_id.wrapping_add(1);
-        if self.next_request_id == 0 {
-            self.next_request_id = 1;
-        }
+        let request_id = self.take_request_id();
         let envelope = ClientEnvelope {
             version: self.protocol,
             request_id,
@@ -3407,37 +3434,40 @@ impl ControlClient {
                     });
                 }
                 Some(_) => return response_from_message(envelope.message),
-                None => match self.absorb_counted(envelope.message, frame_bytes) {
-                    #[cfg(feature = "ui")]
-                    None if self.workspace_backlog.overflow => {
-                        // Workspace edges carry actions a snapshot cannot
-                        // reconstruct. Take the hard connection-failure path.
-                        return Err(ControlError::WorkspaceObservationOverflow);
-                    }
-                    #[cfg(feature = "ui")]
-                    None if self.inventory_backlog.overflow => {
-                        return Err(ControlError::TerminalObservationOverflow);
-                    }
-                    None => {}
-                    Some(message)
-                        if streaming_terminal.is_some_and(|id| message_targets(&message, id)) => {}
-                    // The daemon's notice that it is dropping this connection,
-                    // such as an overflowing delivery queue, says why.
-                    Some(ServerMessage::Error(error)) => {
-                        return Err(ControlError::ConnectionRejected {
-                            code: error.code,
-                            message: error.message,
-                            retryable: error.retryable,
-                        });
-                    }
-                    Some(message) => {
-                        return Err(ControlError::UnexpectedMessage {
-                            expected: "a correlated response",
-                            actual: message_name(&message),
-                        });
-                    }
-                },
+                None => self.absorb_for_reply(envelope.message, frame_bytes, streaming_terminal)?,
             }
+        }
+    }
+
+    fn absorb_for_reply(
+        &mut self,
+        message: ServerMessage,
+        frame_bytes: usize,
+        streaming_terminal: Option<TerminalId>,
+    ) -> Result<(), ControlError> {
+        match self.absorb_counted(message, frame_bytes) {
+            #[cfg(feature = "ui")]
+            None if self.workspace_backlog.overflow => {
+                Err(ControlError::WorkspaceObservationOverflow)
+            }
+            #[cfg(feature = "ui")]
+            None if self.inventory_backlog.overflow => {
+                Err(ControlError::TerminalObservationOverflow)
+            }
+            None => Ok(()),
+            Some(message) if streaming_terminal.is_some_and(|id| message_targets(&message, id)) => {
+                Ok(())
+            }
+            // A daemon dropping a connection sends its reason when it can.
+            Some(ServerMessage::Error(error)) => Err(ControlError::ConnectionRejected {
+                code: error.code,
+                message: error.message,
+                retryable: error.retryable,
+            }),
+            Some(message) => Err(ControlError::UnexpectedMessage {
+                expected: "a correlated response",
+                actual: message_name(&message),
+            }),
         }
     }
 
@@ -3630,15 +3660,21 @@ impl ControlClient {
     }
 
     fn validate_pinned_envelope(&self, envelope: &ServerEnvelope) -> Result<(), ControlError> {
-        if envelope.version != self.protocol {
-            return Err(ControlError::UnsupportedVersion {
-                actual: envelope.version,
-            });
+        self.validate_pinned_peer(envelope.version, &envelope.proof)
+    }
+
+    fn validate_pinned_peer(
+        &self,
+        protocol: u16,
+        proof: &HostSessionProof,
+    ) -> Result<(), ControlError> {
+        if protocol != self.protocol {
+            return Err(ControlError::UnsupportedVersion { actual: protocol });
         }
-        if !envelope.proof.is_complete() {
+        if !proof.is_complete() {
             return Err(ControlError::IncompleteProof);
         }
-        if envelope.proof != self.proof {
+        if *proof != self.proof {
             return Err(ControlError::ProofMismatch);
         }
         Ok(())

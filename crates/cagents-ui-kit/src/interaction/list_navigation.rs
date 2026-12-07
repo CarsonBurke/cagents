@@ -21,6 +21,11 @@ pub struct UniformRows {
     pub height: f32,
     pub gap: f32,
     pub padding: f32,
+    /// Whether the vertical scrollbar's rail lies inside the trailing
+    /// `padding`, as on the list grid ([`design::list::scroll_padding`]),
+    /// rather than being added to it. Inside, the rows span the same width
+    /// as a field above the list that keeps the same gutter.
+    pub rail_in_padding: bool,
 }
 
 impl UniformRows {
@@ -84,9 +89,14 @@ impl UniformRows {
         if built.end < count {
             rows.push(room(count - built.end));
         }
+        let padding = iced::Padding::new(self.padding);
         widget::column::with_children(rows)
             .spacing(self.gap)
-            .padding(design::with_vertical_rail(iced::Padding::new(self.padding)))
+            .padding(if self.rail_in_padding {
+                padding
+            } else {
+                design::with_vertical_rail(padding)
+            })
             .into()
     }
 
@@ -184,6 +194,7 @@ mod tests {
         height: 52.0,
         gap: 4.0,
         padding: 8.0,
+        rail_in_padding: false,
     };
 
     #[test]

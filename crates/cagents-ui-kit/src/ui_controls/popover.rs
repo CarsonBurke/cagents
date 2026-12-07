@@ -1690,9 +1690,11 @@ pub fn popover_item<'a, Message: Clone + 'a>(
     let title = title.into();
     widget::button::custom(
         widget::row::with_children(vec![
+            // As wide as the icon, so the icon starts on the row's inset,
+            // where a heading above the items starts its text.
             widget::container(widget::icon(icon.into()).size(design::STATUS_ICON_SIZE))
                 .class(design::transparent())
-                .center_x(design::DENSE_ROW_HEIGHT)
+                .center_x(f32::from(design::STATUS_ICON_SIZE))
                 .center_y(design::ROW_HEIGHT + space::XS)
                 .into(),
             widget::column::with_children(vec![

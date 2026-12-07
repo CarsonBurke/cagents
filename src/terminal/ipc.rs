@@ -7,7 +7,9 @@ use std::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 
+pub mod capabilities;
 pub(crate) mod client_session;
+pub mod named;
 
 use crate::{
     instance,
@@ -500,8 +502,18 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// Every reply carrying a `Member` is already refused to the candidate line's
 /// CLI, so no older client decodes it.
 /// Version 283 adds exact pane ownership to an explicit shared chat resume.
-pub const PROTOCOL_VERSION: u16 = 283;
+/// Version 284 appends the device folder pages of `DIRECTORY_PAGE_PROTOCOL`.
+/// Version 285 appends the device image stamps of `IMAGE_STAMPS_PROTOCOL`.
+pub const PROTOCOL_VERSION: u16 = 285;
 pub const FILE_DOWNLOAD_PROTOCOL: u16 = 281;
+/// Version 284 appends the `ListPage` device operation and its
+/// `DirectoryPage` reply, which read a device folder a page at a time.
+pub const DIRECTORY_PAGE_PROTOCOL: u16 = 284;
+/// Version 285 appends the `ImageStamps` device operation and its reply, which
+/// tell a device window which images its transcript shows have changed, so
+/// it reads only those again. A window doesn't ask an older device, and
+/// reads its images as before.
+pub const IMAGE_STAMPS_PROTOCOL: u16 = 285;
 pub const CANDIDATES_PROTOCOL: u16 = 272;
 /// The first protocol whose daemon moves a pane to another project's channel,
 /// and places an agent in one, keeping it at work in its own checkout. A CLI
@@ -3144,6 +3156,14 @@ impl FrameCodec {
         &mut self,
         reader: &mut impl Read,
     ) -> Result<Option<T>, FrameError> {
+        self.read_decoding(reader, |payload| Ok(postcard::from_bytes(payload)?))
+    }
+
+    pub fn read_decoding<T>(
+        &mut self,
+        reader: &mut impl Read,
+        decode: impl FnOnce(&[u8]) -> Result<T, FrameError>,
+    ) -> Result<Option<T>, FrameError> {
         let length = if let Some(length) = self.payload_length {
             length
         } else {
@@ -3190,7 +3210,7 @@ impl FrameCodec {
         let started =
             tracing::enabled!(target: "cagents::terminal_pipeline", tracing::Level::TRACE)
                 .then(std::time::Instant::now);
-        let value = postcard::from_bytes(&self.read_buffer[..length]);
+        let value = decode(&self.read_buffer[..length]);
         self.prefix_read = 0;
         self.payload_length = None;
         self.payload_read = 0;
@@ -3320,6 +3340,16 @@ pub fn read_frame_with_limit<T: DeserializeOwned>(
     reader: &mut impl Read,
     maximum: usize,
 ) -> Result<Option<T>, FrameError> {
+    read_frame_decoding(reader, maximum, |payload| {
+        Ok(postcard::from_bytes(payload)?)
+    })
+}
+
+fn read_frame_decoding<T>(
+    reader: &mut impl Read,
+    maximum: usize,
+    decode: impl FnOnce(&[u8]) -> Result<T, FrameError>,
+) -> Result<Option<T>, FrameError> {
     let Some(length) = read_frame_length(reader)? else {
         return Ok(None);
     };
@@ -3330,7 +3360,7 @@ pub fn read_frame_with_limit<T: DeserializeOwned>(
         .map_err(|_| FrameError::Allocation { requested: length })?;
     payload.resize(length, 0);
     reader.read_exact(&mut payload)?;
-    Ok(Some(postcard::from_bytes(&payload)?))
+    decode(&payload).map(Some)
 }
 
 /// Reads the big-endian length prefix, returning `None` only for a clean

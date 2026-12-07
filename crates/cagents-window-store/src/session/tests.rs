@@ -236,6 +236,7 @@ fn workspace() -> WorkspaceState {
         chat_draft_models: HashMap::new(),
         chat_waiting_messages: HashMap::new(),
         chat_update_held: HashMap::new(),
+        recovered_chat_prompts: Vec::new(),
         kept_chat_drafts: HashMap::new(),
         returned_chat_queues: Default::default(),
         stopping_chats: Vec::new(),
@@ -3595,6 +3596,7 @@ fn a_pane_barrier_is_not_failed_by_another_panes_refusal_beside_a_restoration() 
         vec![crate::persistence::TerminalPaneRestoration {
             canonical: stuck,
             terminal: source.id,
+            retired_terminal_panes: Default::default(),
         }],
     );
     runtime
@@ -4153,8 +4155,13 @@ fn writer_resolves_terminal_restoration_after_pending_closure_and_before_later_s
     let restoration = crate::persistence::TerminalPaneRestoration {
         canonical: canonical_id,
         terminal,
+        retired_terminal_panes: Default::default(),
     };
-    runtime.snapshot_terminal_panes(Arc::new(state.clone()), Vec::new(), vec![restoration]);
+    runtime.snapshot_terminal_panes(
+        Arc::new(state.clone()),
+        Vec::new(),
+        vec![restoration.clone()],
+    );
     state.cards[1].title = "canonical shell".into();
     runtime.snapshot(Arc::new(state.clone()));
     runtime.flush(timeout).unwrap();
@@ -4164,7 +4171,7 @@ fn writer_resolves_terminal_restoration_after_pending_closure_and_before_later_s
     runtime.snapshot_terminal_panes(
         Arc::new(state.clone()),
         Vec::new(),
-        vec![restoration, restoration],
+        vec![restoration.clone(), restoration],
     );
     runtime.flush(timeout).unwrap();
     // A successful idempotent checkpoint does not change save health, so

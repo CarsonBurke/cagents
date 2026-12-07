@@ -1,0 +1,187 @@
+//! Optional feature names carried after the postcard Connect or Connected value.
+
+use std::io::Read;
+
+use serde::{Serialize, de::DeserializeOwned};
+
+use super::{FrameError, read_frame_decoding};
+
+const MAGIC: [u8; 4] = *b"CAC1";
+const MAX_NAMES_BYTES: usize = 1024;
+
+/// A capability name identifies an immutable revision of an optional operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Capability {
+    WorkspaceSequence,
+    WorkspaceSequenceNamed,
+    ChatOpenHistory,
+}
+
+impl Capability {
+    const ALL: &[Self] = &[
+        Self::WorkspaceSequence,
+        Self::WorkspaceSequenceNamed,
+        Self::ChatOpenHistory,
+    ];
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::WorkspaceSequence => "workspace.sequence.v1",
+            Self::WorkspaceSequenceNamed => "workspace.sequence.named.v1",
+            Self::ChatOpenHistory => "chat.open_history.v1",
+        }
+    }
+
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|entry| entry.name() == name)
+    }
+
+    fn bit(self) -> u64 {
+        1 << self as u8
+    }
+}
+
+/// The locally understood feature names from a single hello.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Capabilities(u64);
+
+impl Capabilities {
+    pub fn supported() -> Self {
+        Self(
+            Capability::ALL
+                .iter()
+                .fold(0, |bits, name| bits | name.bit()),
+        )
+    }
+
+    pub fn contains(self, capability: Capability) -> bool {
+        self.0 & capability.bit() != 0
+    }
+
+    pub fn intersect(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
+    pub fn with_frame(self, envelope: impl Serialize) -> impl Serialize {
+        let names = Capability::ALL
+            .iter()
+            .copied()
+            .filter(|name| self.contains(*name))
+            .map(Capability::name)
+            .collect::<Vec<_>>()
+            .join("\n");
+        (envelope, MAGIC, names)
+    }
+}
+
+/// The baseline envelope and the result of decoding its optional trailer.
+pub struct Hello<T> {
+    pub envelope: T,
+    pub capabilities: Result<Option<Capabilities>, postcard::Error>,
+}
+
+/// Read one handshake frame. Callers decide whether the envelope admits
+/// capability negotiation before consulting the result for its trailer.
+pub fn read_hello<T: DeserializeOwned>(
+    reader: &mut impl Read,
+    maximum: usize,
+) -> Result<Option<Hello<T>>, FrameError> {
+    read_frame_decoding(reader, maximum, |payload| {
+        let (envelope, trailing) = postcard::take_from_bytes(payload)?;
+        Ok(Hello {
+            envelope,
+            capabilities: read_capabilities(trailing),
+        })
+    })
+}
+
+fn read_capabilities(trailing: &[u8]) -> Result<Option<Capabilities>, postcard::Error> {
+    let Some(trailing) = trailing.strip_prefix(&MAGIC) else {
+        return Ok(None);
+    };
+    if trailing.len() > MAX_NAMES_BYTES {
+        return Err(postcard::Error::DeserializeBadEncoding);
+    }
+    let (names, remaining): (&str, _) = postcard::take_from_bytes(trailing)?;
+    if !remaining.is_empty() {
+        return Err(postcard::Error::DeserializeBadEncoding);
+    }
+    let mut known = Capabilities::default();
+    for name in names.split('\n') {
+        if let Some(capability) = Capability::from_name(name) {
+            known.0 |= capability.bit();
+        }
+    }
+    Ok(Some(known))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::terminal_ipc::{MAX_FRAME_BYTES, read_frame, write_frame};
+
+    #[test]
+    fn capability_hello_preserves_legacy_postcard_decoding() {
+        let mut frame = Vec::new();
+        write_frame(&mut frame, &Capabilities::supported().with_frame(283_u16)).unwrap();
+        assert_eq!(read_frame(&mut frame.as_slice()).unwrap(), Some(283_u16));
+        let hello = read_hello::<u16>(&mut frame.as_slice(), MAX_FRAME_BYTES)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hello.envelope, 283);
+        assert_eq!(hello.capabilities.unwrap(), Some(Capabilities::supported()));
+
+        frame.clear();
+        write_frame(&mut frame, &273_u16).unwrap();
+        let hello = read_hello::<u16>(&mut frame.as_slice(), MAX_FRAME_BYTES)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hello.envelope, 273);
+        assert_eq!(hello.capabilities.unwrap(), None);
+    }
+
+    #[test]
+    fn capability_hello_ignores_unknown_and_repeated_names() {
+        let mut frame = Vec::new();
+        write_frame(
+            &mut frame,
+            &(
+                283_u16,
+                MAGIC,
+                "workspace.sequence.v1\nfuture.v1\nworkspace.sequence.named.v1\nworkspace.sequence.v1",
+            ),
+        )
+        .unwrap();
+        let hello = read_hello::<u16>(&mut frame.as_slice(), MAX_FRAME_BYTES)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hello.envelope, 283);
+        let offered =
+            Capability::WorkspaceSequence.bit() | Capability::WorkspaceSequenceNamed.bit();
+        assert_eq!(hello.capabilities.unwrap(), Some(Capabilities(offered)));
+    }
+
+    #[test]
+    fn capability_hello_refuses_a_truncated_or_oversized_recognized_trailer() {
+        let mut frame = Vec::new();
+        write_frame(&mut frame, &(283_u16, MAGIC)).unwrap();
+        assert!(
+            read_hello::<u16>(&mut frame.as_slice(), MAX_FRAME_BYTES)
+                .unwrap()
+                .unwrap()
+                .capabilities
+                .is_err()
+        );
+
+        frame.clear();
+        let oversized = "x".repeat(MAX_NAMES_BYTES);
+        write_frame(&mut frame, &(283_u16, MAGIC, oversized)).unwrap();
+        assert!(
+            read_hello::<u16>(&mut frame.as_slice(), MAX_FRAME_BYTES)
+                .unwrap()
+                .unwrap()
+                .capabilities
+                .is_err()
+        );
+    }
+}

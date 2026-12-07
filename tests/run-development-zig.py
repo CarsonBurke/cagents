@@ -1128,7 +1128,12 @@ for argument do
     case $argument in
         env) printf "XDG_RUNTIME_DIR='%s'\\n" '{runtime}'; exit 0 ;;
         stop) exit 0 ;;
-        exec) exit 1 ;;
+        exec)
+            [ "${{FAKE_HARNESS_EXEC:-}}" = 1 ] || exit 1
+            while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done
+            [ "$#" -gt 0 ] || exit 2
+            shift
+            exec "$@" ;;
     esac
 done
 exit 1
@@ -1163,6 +1168,30 @@ exit 1
                 else:
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertIn("stopped instance hx", result.stdout)
+        self.assertFalse(self.cargo_calls.exists(), "stopping built")
+
+    def test_stopping_a_running_daemon_uses_the_existing_cli_without_zig(self):
+        runtime = self.fake_harness_session()
+        socket = runtime / "cagents-development-hx/cagentsd.sock"
+        socket.parent.mkdir()
+        socket.touch()
+        calls = self.root / "stop-calls"
+        cli = self.target / "dev-runtime/cagents"
+        cli.parent.mkdir(parents=True)
+        cli.write_text(
+            '#!/bin/sh\nprintf "%s\\n" "$CAGENTS_DEVELOPMENT_INSTANCE" "$@" > "$STOP_CALLS"\n'
+            'unlink "$STOP_SOCKET"\n')
+        cli.chmod(0o755)
+        result = self.below_daemon(
+            ["--stop-instance", "hx"], [f"XDG_RUNTIME_DIR={self.root / 'elsewhere'}"],
+            FAKE_HARNESS_EXEC="1", STOP_CALLS=str(calls), STOP_SOCKET=str(socket),
+            CAGENTS_ZIG=str(self.root / "missing-zig"))
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("stopped instance hx", result.stdout)
+        self.assertEqual(calls.read_text().splitlines(),
+                         ["hx", "daemon", "stop-for-rebuild", "--including-subagents"])
+        self.assertFalse(socket.exists())
         self.assertFalse(self.cargo_calls.exists(), "stopping built")
 
     def test_a_hosted_stop_with_no_daemon_above_it_is_refused(self):
@@ -1368,22 +1397,56 @@ case " $* " in *" start --help "*) exit 0 ;; esac
 sessions='{self.sessions}'
 printf '%s\\n' "$*" >>'{self.harness_calls}'
 session=
+json=false
 while [ "$#" -gt 0 ]; do
     case $1 in
         --session) session=$2; shift 2 ;;
+        --json) json=true; shift ;;
         list)
+            separator=
+            [ "$json" = false ] || printf '['
             for file in "$sessions"/*; do
                 [ -f "$file" ] || continue
-                read -r state runtime <"$file"
-                printf '%s %s headless 0%%  %s/%s root\\n' "${{file##*/}}" "$state" "$sessions" "${{file##*/}}.d"
+                read -r state runtime pid <"$file"
+                if [ "$json" = true ]; then
+                    alive=true
+                    [ "$state" != dead ] || alive=false
+                    printf '%s{{"name":"%s","pid":%s,"alive":%s}}' "$separator" "${{file##*/}}" "${{pid:-null}}" "$alive"
+                    separator=,
+                else
+                    printf '%s %s headless 0%%  %s/%s root\\n' "${{file##*/}}" "$state" "$sessions" "${{file##*/}}.d"
+                fi
             done
+            [ "$json" = false ] || printf ']\\n'
             exit 0 ;;
         env)
             [ -f "$sessions/$session" ] || exit 1
-            read -r state runtime <"$sessions/$session"
+            read -r state runtime pid <"$sessions/$session"
             printf "export XDG_RUNTIME_DIR='%s'\\n" "$runtime"
             exit 0 ;;
-        stop) rm -f "$sessions/$session"; exit 0 ;;
+        stop)
+            if [ "${{FAKE_HARNESS_STOP:-}}" = refuse ]; then
+                printf '%s\n' 'fixture harness refused to stop the session' >&2
+                exit 1
+            fi
+            if [ "${{FAKE_HARNESS_STOP:-}}" = runtime-left ]; then
+                read -r state runtime pid <"$sessions/$session"
+                printf 'dead %s %s\\n' "$runtime" 2147483647 >"$sessions/$session"
+                printf '%s\n' 'fixture harness left the runtime behind' >&2
+                exit 1
+            fi
+            if [ "${{FAKE_HARNESS_STOP:-}}" = socket-lost ]; then
+                read -r state runtime pid <"$sessions/$session"
+                printf 'dead %s %s\\n' "$runtime" "$pid" >"$sessions/$session"
+                printf '%s\\n' 'fixture harness lost the compositor socket' >&2
+                exit 1
+            fi
+            rm -f "$sessions/$session"
+            if [ "${{FAKE_HARNESS_STOP:-}}" = record-unreadable ]; then
+                printf '%s\n' 'fixture harness cannot read the session record' >&2
+                exit 1
+            fi
+            exit 0 ;;
         start)
             # Started as the runner names it, with a fresh runtime.
             if [ "${{CHECK_STORAGE_LOCK:-}}" = yes ] && flock -n "$XDG_STATE_HOME" true; then
@@ -1414,7 +1477,6 @@ exit 1
         started with its runtime, and the runner's record when given."""
         runtime = self.runtime_root / f"nh-{name}"
         runtime.mkdir()
-        (self.sessions / f"cagents-{name}").write_text(f"{state} {runtime}\n")
         root = self.sessions / f"cagents-{name}.d root"
         root.mkdir()
         if age is not None:
@@ -1426,6 +1488,8 @@ exit 1
         process = subprocess.Popen(["sleep", "infinity"], env={"XDG_RUNTIME_DIR": str(runtime),
                                                           "PATH": "/usr/bin:/bin"})
         self.addCleanup(lambda: (process.kill(), process.wait()))
+        compositor_pid = 2147483647 if state == "dead" else process.pid
+        (self.sessions / f"cagents-{name}").write_text(f"{state} {runtime} {compositor_pid}\n")
         # The runner finds this process by its exact entry in procfs. Wait for
         # that entry before letting a sweep decide the runtime is already empty.
         environ = Path(f"/proc/{process.pid}/environ")
@@ -1601,6 +1665,64 @@ exit 1
         self.assertIn("caller-survived", result.stdout, result.stderr)
         self.assert_stopped(runtime, process)
 
+    def test_a_refused_stop_keeps_the_live_session_and_blocks_replacement(self):
+        runtime, process = self.session("refused", state="live")
+        for flags in (["--stop-instance", "refused"],
+                      ["--browserless", "--instance", "refused", "--fresh-daemon", "--keep"]):
+            with self.subTest(flags=flags):
+                result = self.run_runner(*flags, FAKE_HARNESS_STOP="refuse")
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("fixture harness refused to stop the session", result.stderr)
+                self.assertNotIn("stopped instance refused", result.stdout)
+                self.assertTrue(runtime.is_dir())
+                self.assertIsNone(process.poll())
+        self.assertNotIn("start --backend", self.harness_calls.read_text())
+
+    def test_a_stop_cleans_up_after_the_harness_stopped_the_session_but_left_the_runtime(self):
+        runtime, process = self.session("cleanup", state="live")
+        result = self.run_runner("--stop-instance", "cleanup", FAKE_HARNESS_STOP="runtime-left")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("stopped instance cleanup", result.stdout)
+        self.assert_stopped(runtime, process)
+
+    def test_a_missing_session_listing_does_not_prove_a_failed_stop(self):
+        runtime, process = self.session("unverified", state="live")
+        result = self.run_runner("--browserless", "--instance", "unverified", "--fresh-daemon", "--keep",
+                                 FAKE_HARNESS_STOP="record-unreadable")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("fixture harness cannot read the session record", result.stderr)
+        self.assertTrue(runtime.is_dir())
+        self.assertIsNone(process.poll())
+        self.assertNotIn("start --backend", self.harness_calls.read_text())
+
+    def test_a_missing_compositor_socket_does_not_prove_a_failed_stop(self):
+        runtime, process = self.session("disconnected", state="live")
+        result = self.run_runner("--browserless", "--instance", "disconnected", "--fresh-daemon", "--keep",
+                                 FAKE_HARNESS_STOP="socket-lost")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("fixture harness lost the compositor socket", result.stderr)
+        self.assertTrue(runtime.is_dir())
+        self.assertIsNone(process.poll())
+        self.assertNotIn("start --backend", self.harness_calls.read_text())
+
+    def test_an_aged_session_without_its_socket_keeps_its_live_compositor(self):
+        runtime, process = self.session("aged", state="live", age=120)
+        (self.sessions / "cagents-aged").write_text(f"dead {runtime} {process.pid}\n")
+
+        collected = self.run_runner("--gc")
+        self.assertEqual(collected.returncode, 0, collected.stderr)
+        self.assertTrue(runtime.is_dir())
+        self.assertIsNone(process.poll())
+
+        for flags in ([], ["--fresh-daemon"]):
+            with self.subTest(flags=flags):
+                result = self.run_runner("--browserless", "--instance", "aged", "--keep", *flags,
+                                         FAKE_HARNESS_STOP="socket-lost")
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertTrue(runtime.is_dir())
+                self.assertIsNone(process.poll())
+        self.assertNotIn("start --backend", self.harness_calls.read_text())
+
     def test_only_a_private_session_runtime_is_stopped_or_swept(self):
         shared = self.root / "shared-runtime"
         shared.mkdir()
@@ -1710,6 +1832,27 @@ exit 1
         (self.sessions / "cagents-short").unlink()
         self.assertEqual(watcher.wait(timeout=HANG_GUARD), 0)
         self.assertIsNone(process.poll(), "a watcher whose session ended stopped something")
+
+    def test_the_watcher_enforces_ttl_after_the_compositor_socket_is_lost(self):
+        started = int(time.time())
+        runtime, process = self.session("socket-lost", state="live", record=self.living_owner() | {
+            "lifetime": "kept", "ttl": 600, "started_at": started})
+        (self.sessions / "cagents-socket-lost").write_text(f"dead {runtime} {process.pid}\n")
+        watcher = subprocess.Popen([str(self.runner), "__watch-instance", "socket-lost", str(runtime)],
+                                   env=self.env | {"CAGENTS_INSTANCE_WATCH_SECONDS": "0.05"})
+        self.addCleanup(lambda: (watcher.kill(), watcher.wait()))
+        wait_until(lambda: watcher.poll() is not None or (
+            self.harness_calls.exists() and "--json list" in self.harness_calls.read_text()),
+            "the watcher did not inspect the compositor")
+        self.assertIsNone(watcher.poll(), "socket loss ended the watcher")
+        self.assertIsNone(process.poll())
+
+        record = runtime / "cagents-run-development.owner"
+        expired = record.with_suffix(".expired")
+        expired.write_text(record.read_text().replace(f"started_at={started}\n", f"started_at={started - 601}\n"))
+        expired.replace(record)
+        self.assert_stopped(runtime, process)
+        self.assertEqual(watcher.wait(timeout=HANG_GUARD), 0)
 
     def test_storage_unused_for_the_given_days_is_removed_but_not_running_or_unnamed(self):
         old = time.time() - 10 * 86400

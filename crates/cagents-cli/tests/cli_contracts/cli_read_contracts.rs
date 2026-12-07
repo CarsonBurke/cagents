@@ -242,7 +242,7 @@ fn configure_remote_fixture(fixture: &Fixture, failing_ssh: bool) {
 }
 
 #[test]
-fn daemon_recovery_hints_keep_the_callers_device() {
+fn daemon_requests_and_recovery_hints_keep_the_callers_device() {
     use cagents::{
         agent::Provider,
         agent_execution::{Operation, Reply, resume::Resumed},
@@ -253,6 +253,7 @@ fn daemon_recovery_hints_keep_the_callers_device() {
             SOCKET_FILE_NAME, ServerEnvelope, ServerMessage, ServerResponse, read_frame,
             write_frame,
         },
+        work::{Column, Request as WorkRequest, Scope},
     };
     use std::{io, os::unix::net::UnixListener, sync::mpsc, thread, time::Instant};
 
@@ -261,8 +262,15 @@ fn daemon_recovery_hints_keep_the_callers_device() {
     }
     const SESSION: &str = "00000000-0000-4000-8000-000000000001";
     const PAIRED: &str = "00000000-0000-4000-8000-000000000002";
+    const WORK_REFUSAL: &str = "Fixture received the Work target";
     let fixture = Fixture::new();
     configure_remote_fixture(&fixture, false);
+    let checkout = fixture.root.path().join("project");
+    fs::create_dir(&checkout).unwrap();
+    fs::write(checkout.join(".git"), "gitdir: elsewhere\n").unwrap();
+    let alias = fixture.root.path().join("home/alias");
+    std::os::unix::fs::symlink(&checkout, &alias).unwrap();
+    let expected_alias = alias.clone();
     let directory = fixture
         .root
         .path()
@@ -321,6 +329,32 @@ fn daemon_recovery_hints_keep_the_callers_device() {
                             },
                         },
                     },
+                    ClientRequest::Work(operation) => {
+                        match operation {
+                            WorkRequest::Pin {
+                                scope,
+                                item,
+                                column: Some(Column::Active),
+                            } => {
+                                assert_eq!(scope, Scope::Project("project".into()));
+                                assert_eq!(item, "/fixture/alias");
+                            }
+                            WorkRequest::RemovalPlan {
+                                scope,
+                                item,
+                                fetch: false,
+                            } => {
+                                assert_eq!(scope, Scope::Project("project".into()));
+                                assert_eq!(std::path::Path::new(&item), expected_alias.as_path());
+                            }
+                            other => panic!("unexpected Work request: {other:?}"),
+                        }
+                        ServerMessage::Error(ProtocolError::new(
+                            ProtocolErrorCode::InvalidRequest,
+                            WORK_REFUSAL,
+                            false,
+                        ))
+                    }
                     ClientRequest::Agent {
                         operation: Operation::Deliver(_),
                         ..
@@ -424,6 +458,28 @@ fn daemon_recovery_hints_keep_the_callers_device() {
             )
         );
         if device == Some("fixture") {
+            for work in [
+                ["pin", "~/alias", "active", "--project", "project"],
+                [
+                    "rm",
+                    alias.to_str().unwrap(),
+                    "--dry-run",
+                    "--project",
+                    "project",
+                ],
+            ] {
+                let output = fixture.run(command.clone().arg("work").args(work));
+                assert_eq!(output.exit_code, Some(1), "{output:?}");
+                let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+                assert_eq!(error["error"]["details"]["code"], "invalid_request");
+                assert!(
+                    error["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .ends_with(WORK_REFUSAL),
+                    "{error}"
+                );
+            }
             command.arguments.remove(0); // The fixture defaults to --json.
             let repaired = fixture.run(command.clone().args(["resume", PAIRED]));
             let repaired = String::from_utf8(repaired.stdout).unwrap();

@@ -53,6 +53,9 @@ const MENU_WIDTH: f32 = 280.0;
 /// A worktree row's height before it has been measured: name and facts, then
 /// its path and the panes working in it.
 const ROW_ESTIMATE: f32 = 58.0;
+/// From a checkout row's edge to its glyph, and from a project heading's
+/// edge to the project's glyph above them.
+const ROW_INSET: f32 = design::list::INSET;
 
 /// What an agent or terminal working in a checkout is doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -927,13 +930,17 @@ impl<'a> View<'a> {
                 .project(project, id)
                 .map_or_else(skipped, |project| self.folder(project)),
             Entry::Empty { project, id } => self.project(project, id).map_or_else(skipped, |p| {
-                design::caption(match &p.unreachable {
-                    Some(reason) => format!("This project could not be read: {reason}"),
-                    None if p.reloading => "Reading checkouts…".to_owned(),
-                    None => "No checkouts listed yet.".to_owned(),
-                })
-                .class(cosmic::theme::Text::Custom(design::muted_text))
-                .width(Length::Fill)
+                // On the name column, under the project's name.
+                widget::container(
+                    design::caption(match &p.unreachable {
+                        Some(reason) => format!("This project could not be read: {reason}"),
+                        None if p.reloading => "Reading checkouts…".to_owned(),
+                        None => "No checkouts listed yet.".to_owned(),
+                    })
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .width(Length::Fill),
+                )
+                .padding(Padding::ZERO.left(ROW_INSET + design::list::TEXT_INDENT))
                 .into()
             }),
         }
@@ -942,15 +949,18 @@ impl<'a> View<'a> {
     /// The project's name and path, how many worktrees it has and how many
     /// agents work in its checkouts, and its own actions.
     fn project_heading(&self, project: &'a SidebarProject, first: bool) -> Element<'a, Action> {
-        let icon: Element<'a, Action> = match &project.avatar {
-            Some(handle) => iced::widget::image(handle.clone())
-                .width(20)
-                .height(20)
-                .into(),
+        // An avatar at the icon column's size, like the folder in its
+        // place, so the name after it starts where the checkouts' names do.
+        let icon = crate::ui_controls::icon_slot::<Action>(match &project.avatar {
+            Some(handle) => Element::from(
+                iced::widget::image(handle.clone())
+                    .width(design::list::ICON)
+                    .height(design::list::ICON),
+            ),
             None => widget::icon(Icon::Folder.handle())
                 .size(design::ROW_ICON_SIZE)
                 .into(),
-        };
+        });
         let worktrees = project
             .worktrees
             .iter()
@@ -1047,10 +1057,13 @@ impl<'a> View<'a> {
                 .spacing(space::S)
                 .align_y(Alignment::Center),
         )
+        // The project's glyph and name stand on its checkouts' glyph and
+        // name columns, inside the rows' inset.
         .padding(Padding {
             top: if first { 0.0 } else { space::M },
             bottom: space::XXS,
-            ..Padding::ZERO
+            left: ROW_INSET,
+            right: ROW_INSET,
         })
         .width(Length::Fill)
         .into()
@@ -1284,10 +1297,7 @@ impl<'a> View<'a> {
                 .align_y(Alignment::Center)
                 .into(),
             widget::container(widget::column::with_children(details).spacing(space::XXS))
-                .padding(Padding {
-                    left: f32::from(design::ROW_ICON_SIZE) + space::S,
-                    ..Padding::ZERO
-                })
+                .padding(Padding::ZERO.left(design::list::TEXT_INDENT))
                 .into(),
         ])
         .spacing(space::XS);
@@ -1302,7 +1312,7 @@ impl<'a> View<'a> {
             .name(name)
             .id(menu.control_id("open"))
             .class(crate::work_ui::card_style(selected))
-            .padding([space::XS + space::XXS, space::S])
+            .padding([space::XS + space::XXS, ROW_INSET])
             .width(Length::Fill)
             .on_press_maybe(self.sidebar(SidebarAction::ActivateRow(Activation::open(
                 Current::Project(project),
@@ -1444,10 +1454,7 @@ impl<'a> View<'a> {
                 .align_y(Alignment::Center)
                 .into(),
             widget::container(widget::column::with_children(details).spacing(space::XXS))
-                .padding(Padding {
-                    left: f32::from(design::ROW_ICON_SIZE) + space::S,
-                    ..Padding::ZERO
-                })
+                .padding(Padding::ZERO.left(design::list::TEXT_INDENT))
                 .into(),
         ])
         .spacing(space::XS);
@@ -1468,7 +1475,7 @@ impl<'a> View<'a> {
             ))
             .id(menu.control_id("open"))
             .class(crate::work_ui::card_style(selected))
-            .padding([space::XS + space::XXS, space::S])
+            .padding([space::XS + space::XXS, ROW_INSET])
             .width(Length::Fill)
             .on_press_maybe(open.and_then(|open| self.sidebar(open)));
         let row = widget::mouse_area(button);

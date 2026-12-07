@@ -21,7 +21,7 @@ use crate::design::{self, space};
 /// The line box of a field's text, which with [`INSET_Y`] makes the field one
 /// dense row high.
 const LINE_HEIGHT: f32 = 18.0;
-const INSET_Y: f32 = (design::DENSE_ROW_HEIGHT - LINE_HEIGHT) / 2.0;
+pub const INSET_Y: f32 = (design::DENSE_ROW_HEIGHT - LINE_HEIGHT) / 2.0;
 
 /// A single-line text field.
 ///
@@ -49,12 +49,9 @@ pub fn search<'a, Message: Clone + 'static>(
 ) -> TextInput<'a, Message> {
     text(placeholder, value)
         .padding([INSET_Y, design::list::INSET])
-        .leading_icon(
-            widget::container(widget::icon(Icon::Search.handle()).size(design::ROW_ICON_SIZE))
-                .class(design::transparent())
-                .center_x(Length::Fixed(design::list::ICON))
-                .into(),
-        )
+        .leading_icon(super::icon_slot(
+            widget::icon(Icon::Search.handle()).size(design::ROW_ICON_SIZE),
+        ))
 }
 
 /// The trailing control that empties a field, for `.trailing_icon(..)`.
@@ -304,5 +301,41 @@ mod tests {
             );
             assert_eq!(node.size().height, design::DENSE_ROW_HEIGHT, "{query:?}");
         }
+    }
+
+    /// A search field above a list puts its glyph's centre on the rows' icon
+    /// column and its text on their label column. COSMIC's input sets its
+    /// own 8px between the glyph and the text, which `list::GAP` matches; if
+    /// a libcosmic update changes it, the placeholders above every list
+    /// drift off their rows' labels, and this fails.
+    #[test]
+    fn a_search_field_starts_its_text_on_the_list_grid_label_column() {
+        use cosmic::iced::Size;
+        use cosmic::iced::advanced::{layout, widget::Tree};
+
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut element: Element<'_, ()> = search::<()>("Search", "").into();
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(240.0, 200.0)),
+        );
+        // The input's children are the text, then the leading glyph's slot,
+        // both measured from the field's edge.
+        fn input(node: &layout::Node) -> Option<&layout::Node> {
+            if node.children().len() >= 2 && node.children()[1].bounds().width == design::list::ICON
+            {
+                return Some(node);
+            }
+            node.children().iter().find_map(input)
+        }
+        let input = input(&node).expect("a text node and a glyph slot");
+        let (text, glyph) = (input.children()[0].bounds(), input.children()[1].bounds());
+        assert_eq!(
+            glyph.center_x(),
+            design::list::INSET + design::list::ICON / 2.0
+        );
+        assert_eq!(text.x, design::list::label_offset());
     }
 }

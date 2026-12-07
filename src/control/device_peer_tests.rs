@@ -638,3 +638,86 @@ fn local_signer(
         );
     })
 }
+
+#[test]
+fn a_named_request_renews_the_device_capability_before_sending() {
+    use crate::terminal_ipc::{
+        FrameCodec, MAX_FRAME_BYTES,
+        capabilities::Capabilities,
+        named::{Frame, NamedEnvelope, Operation as _, WorkspaceSequence, WorkspaceSequenceReply},
+    };
+
+    let (client, mut server) = UnixStream::pair().unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let served = thread::spawn(move || {
+        let connect: ClientEnvelope = read_frame(&mut server).unwrap().unwrap();
+        write_frame(
+            &mut server,
+            &Capabilities::supported().with_frame(ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: Some(connect.request_id),
+                proof: proof(),
+                message: ServerMessage::Response {
+                    response: ServerResponse::Connected {
+                        proof: proof(),
+                        resumed: vec![],
+                    },
+                },
+            }),
+        )
+        .unwrap();
+
+        let challenge: ClientEnvelope = read_frame(&mut server).unwrap().unwrap();
+        assert_eq!(challenge.request, ClientRequest::PeerChallenge);
+        let mut reply = challenge_then_capability("peer-renewed");
+        respond(&mut server, challenge.request_id, reply(challenge.request));
+        let authenticate: ClientEnvelope = read_frame(&mut server).unwrap().unwrap();
+        assert!(matches!(
+            authenticate.request,
+            ClientRequest::PeerAuthenticate { .. }
+        ));
+        respond(
+            &mut server,
+            authenticate.request_id,
+            reply(authenticate.request),
+        );
+
+        let Frame::Named(request) = FrameCodec::new(MAX_FRAME_BYTES)
+            .read_decoding(&mut server, Frame::<ClientEnvelope>::decode)
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected a named request after device renewal");
+        };
+        assert_eq!(request.request_id, authenticate.request_id + 1);
+        assert_eq!(request.capability(), Some(WorkspaceSequence::CAPABILITY));
+        request.decode_payload::<WorkspaceSequence>().unwrap();
+        let answer = NamedEnvelope::new(
+            PROTOCOL_VERSION,
+            request.request_id,
+            proof(),
+            WorkspaceSequence::CAPABILITY,
+            WorkspaceSequenceReply {
+                identity: uuid::Uuid::nil(),
+                sequence: 12,
+            },
+        )
+        .unwrap();
+        write_frame(&mut server, &answer.wire()).unwrap();
+    });
+
+    let mut client = ControlClient::from_stream(client).unwrap();
+    proved(&mut client, CAPABILITY_RENEWAL);
+    let reply = client
+        .request_named_with(WorkspaceSequence, vouches)
+        .unwrap()
+        .unwrap();
+    assert_eq!((reply.identity, reply.sequence), (uuid::Uuid::nil(), 12));
+    assert_eq!(
+        client.device_peer.as_ref().unwrap().capability,
+        Authority::session("peer-renewed".into())
+    );
+    served.join().unwrap();
+}

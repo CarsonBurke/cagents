@@ -25,7 +25,9 @@
  *
  * Each message and an invented reply join the conversation as the ACP agent
  * saves it (acp/agy/sessions/ID.jsonl), so a native chat opened on it shows
- * them.
+ * them, and as agy logs its steps
+ * (~/.gemini/antigravity-cli/brain/ID/.system_generated/logs/transcript.jsonl),
+ * which `cagents transcript` reads.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -194,6 +196,32 @@ static void save(const char *kind, const char *text)
     fclose(saved);
 }
 
+/* Appends a finished step to the conversation's log, numbered after the
+ * steps it already holds, as agy does. A person's message is wrapped as agy
+ * wraps it. */
+static void log_step(int person, const char *text)
+{
+    char path[PATH_MAX];
+    snprintf(path, sizeof path, "%s/brain/%s/.system_generated/logs", data, conversation);
+    mkdirs(path);
+    strncat(path, "/transcript.jsonl", sizeof path - strlen(path) - 1);
+    int steps = 0;
+    FILE *log = fopen(path, "r");
+    if (log) {
+        for (int c; (c = fgetc(log)) != EOF;)
+            steps += c == '\n';
+        fclose(log);
+    }
+    if (!(log = fopen(path, "a")))
+        return;
+    fprintf(log, "{\"step_index\": %d, \"source\": \"%s\", \"type\": \"%s\", \"status\": \"DONE\", \"content\": \"%s",
+            steps, person ? "USER_EXPLICIT" : "MODEL", person ? "USER_INPUT" : "PLANNER_RESPONSE",
+            person ? "<USER_REQUEST>" : "");
+    json_text(log, text);
+    fprintf(log, "%s\"}\n", person ? "</USER_REQUEST>" : "");
+    fclose(log);
+}
+
 static int interactive(int argc, char **argv)
 {
     if (!isatty(STDIN_FILENO))
@@ -278,11 +306,13 @@ int main(int argc, char **argv)
             enter(id);
         }
         save("user_message_chunk", line);
+        log_step(1, line);
         for (int i = 0; i < subagents; i++)
             start_subagent();
         char reply[256];
         snprintf(reply, sizeof reply, "Fixture reply in conversation %.8s.", conversation);
         save("agent_message_chunk", reply);
+        log_step(0, reply);
         printf("  %s\n", reply);
     }
     free(line);

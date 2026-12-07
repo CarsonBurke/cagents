@@ -593,12 +593,8 @@ impl Cagents {
         };
         // The worktree this inspector shows heads its section by its branch,
         // with its controls on the header's row and its commit box pinned
-        // to the card. A device's files are browsed in the device tools.
-        let panel = (open
-            && owner
-            && readable
-            && !(crate::device::is_remote() && view == WorkspaceView::Files))
-            .then(|| self.workspace_panel(view));
+        // to the card.
+        let panel = (open && owner && readable).then(|| self.workspace_panel(view));
         let mut title: Cow<'_, str> = view.label().into();
         let mut tip = None;
         let mut spoken = None;
@@ -669,9 +665,8 @@ impl Cagents {
                 } => self.elsewhere_body(repository, number, url),
                 pull_request_ui::WorkScope::Unlisted { label } => self.unlisted_body(label),
                 pull_request_ui::WorkScope::Removed(missing) => self.removed_body(&missing),
-                _ if !owner => self.elsewhere_pane_body(card, view),
-                // Only a device's files reach here.
-                _ => self.device_files_body(),
+                // This window's own worktree has its panel above.
+                _ => self.elsewhere_pane_body(card, view),
             }),
         };
         Pane {
@@ -863,8 +858,8 @@ impl Cagents {
     }
 
     /// The source control or files of the worktree the window shows, as
-    /// the inspector's card lays them out. A device's changes are read
-    /// through its own Git and drawn as a local worktree's are.
+    /// the inspector's card lays them out. A device's changes and files are
+    /// read through its own daemon and Git, and drawn as a local worktree's are.
     fn workspace_panel(&self, view: WorkspaceView) -> sidebar::InspectorPanel<'_> {
         let panel = match view {
             WorkspaceView::Files => sidebar::files_inspector_panel,
@@ -875,44 +870,6 @@ impl Cagents {
             &self.sidebar_state,
             self.modal_is_open(),
         )
-    }
-
-    /// A remote device's files are browsed in the device tools rather than
-    /// read through this computer's file list.
-    fn device_files_body(&self) -> Element<'_, Message> {
-        let path = self.active_workspace.as_ref();
-        widget::container(
-            widget::column::with_children(vec![
-                crate::interaction::tooltip(
-                    design::caption(
-                        path.and_then(|path| path.file_name())
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "Device".into()),
-                    )
-                    .width(Length::Fill),
-                    path.map(|path| path.display().to_string())
-                        .unwrap_or_else(|| {
-                            crate::device::selected()
-                                .map(|device| device.name.clone())
-                                .unwrap_or_default()
-                        }),
-                ),
-                crate::ui_controls::button::secondary("Open files")
-                    .icon(Icon::OpenFolder)
-                    .name("Open device files")
-                    .on_press_maybe((!self.modal_is_open()).then_some(Message::Device(
-                        device_ui::Action::OpenIn {
-                            path: path.cloned(),
-                            panel: device_ui::Panel::Files,
-                        },
-                    )))
-                    .into(),
-            ])
-            .spacing(space::M),
-        )
-        .padding(space::L)
-        .width(Length::Fill)
-        .into()
     }
 
     /// An editor pane's Problems and its definition or references results,

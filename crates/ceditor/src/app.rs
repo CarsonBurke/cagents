@@ -24,7 +24,7 @@ use cagents_ui_kit::{
         OldPath, RepositoryAction, RepositoryFile, RepositoryRuntime,
     },
     sidebar::{
-        self, ActiveWorktreeKey, FileCommand, FileSearch, MutationKind, SidebarAction,
+        self, ActiveWorktreeKey, FileCommand, FileSearch, FolderListing, MutationKind, SidebarAction,
         SidebarFocus, SidebarMode, SidebarModel, SidebarProject, SidebarState, SidebarWorktree,
         SourceControlModel, WorktreePanel,
     },
@@ -1108,7 +1108,7 @@ fn review_panel<'a>(
         return review.browser(modal_open);
     }
     let rows = vec![
-        review.header(modal_open),
+        review.header(modal_open, false),
         design::horizontal_rule(),
         review.summary(modal_open),
         review.notice(modal_open),
@@ -4068,7 +4068,13 @@ impl Application for Editor {
                             .map(|source| source.file_search.clone())
                             .unwrap_or_default();
                         let mut model =
-                            SourceControlModel::directory_listing(key, tab.runtime.listed_files());
+                            SourceControlModel::directory_listing(
+                                key,
+                                std::sync::Arc::new(FolderListing {
+                                    files: tab.runtime.listed_files().to_vec(),
+                                    ..FolderListing::default()
+                                }),
+                            );
                         model.set_file_search(search);
                         tab.sidebar.source_control = Some(model);
                     }

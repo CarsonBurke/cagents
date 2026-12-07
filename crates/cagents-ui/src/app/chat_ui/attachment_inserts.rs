@@ -191,6 +191,16 @@ impl Runtime {
         self.attachment_inserts.admission.chooser_open()
     }
 
+    pub(super) fn reconnect_attachment_refusal(&self) -> Option<&'static str> {
+        if self.choosing_attachments() {
+            Some("Finish or cancel the file chooser before reconnecting the chat.")
+        } else if self.attachment_inserts.count() > 0 {
+            Some("Wait for the attachments to finish loading before reconnecting the chat.")
+        } else {
+            None
+        }
+    }
+
     pub(super) fn mutate_attachment_draft(&mut self, mutation: Mutation<'_>) {
         let measured_edit = matches!(&mutation, Mutation::Text(_));
         let cleanup = self

@@ -5,6 +5,30 @@ mod courier_receipts;
 mod login_recovery;
 
 #[test]
+fn transcript_collection_can_defer_on_a_busy_actor_snapshot() {
+    let snapshot = Mutex::new(Snapshot {
+        session_id: Some("saved-session".into()),
+        ..Snapshot::default()
+    });
+    let active_reader = snapshot.lock().unwrap();
+    let busy = std::thread::scope(|scope| {
+        let (observed, result) = std::sync::mpsc::channel();
+        let snapshot = &snapshot;
+        scope.spawn(move || {
+            let _ = observed.send(session_id_if_available(snapshot, |state| &state.session_id));
+        });
+        let busy = result.recv_timeout(crate::test_timing::EVENTUALLY);
+        drop(active_reader);
+        busy
+    });
+    assert_eq!(busy.unwrap(), None);
+    assert_eq!(
+        session_id_if_available(&snapshot, |state| &state.session_id),
+        Some(Some("saved-session".into()))
+    );
+}
+
+#[test]
 fn notification_frame_fixture_preserves_busy_capture_and_acknowledges_teardown() {
     struct Waiting;
     impl Adapter for Waiting {
@@ -691,6 +715,7 @@ fn notification_final_provider_proof_survives_a_pending_transcript_flush_failure
                 detached_turn_content: None,
                 execution_without_usage: None,
                 execution_capture: None,
+                prompt_acknowledgement: None,
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -715,6 +740,7 @@ fn notification_final_provider_proof_survives_a_pending_transcript_flush_failure
                 detached_turn_content: None,
                 execution_without_usage: None,
                 execution_capture: None,
+                prompt_acknowledgement: None,
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -3634,6 +3660,7 @@ impl Adapter for Echo {
             detached_turn_content: None,
             execution_without_usage: None,
             execution_capture: None,
+            prompt_acknowledgement: None,
             notification_preview: None,
             released_reservation: None,
             compaction: None,
@@ -3651,6 +3678,7 @@ impl Adapter for Echo {
             detached_turn_content: None,
             execution_without_usage: None,
             execution_capture: None,
+            prompt_acknowledgement: None,
             notification_preview: None,
             released_reservation: None,
             compaction: None,
@@ -3665,6 +3693,7 @@ impl Adapter for Echo {
             detached_turn_content: None,
             execution_without_usage: None,
             execution_capture: None,
+            prompt_acknowledgement: None,
             notification_preview: None,
             released_reservation: None,
             compaction: None,
@@ -4433,6 +4462,7 @@ fn an_account_report_reaches_the_surfaces_without_touching_the_conversation() {
                 detached_turn_content: None,
                 execution_without_usage: None,
                 execution_capture: None,
+                prompt_acknowledgement: None,
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -4450,6 +4480,7 @@ fn an_account_report_reaches_the_surfaces_without_touching_the_conversation() {
                 detached_turn_content: None,
                 execution_without_usage: None,
                 execution_capture: None,
+                prompt_acknowledgement: None,
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -4611,6 +4642,7 @@ fn agent_addresses_publish_once_per_step_and_keep_the_first_observation() {
                 detached_turn_content: None,
                 execution_without_usage: None,
                 execution_capture: None,
+                prompt_acknowledgement: None,
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -4633,6 +4665,7 @@ fn agent_addresses_publish_once_per_step_and_keep_the_first_observation() {
                 detached_turn_content: None,
                 execution_without_usage: None,
                 execution_capture: None,
+                prompt_acknowledgement: None,
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -4748,6 +4781,7 @@ fn a_frame_confirms_its_conversation_before_announcing_its_outcome() {
                 detached_turn_content: None,
                 execution_without_usage: None,
                 execution_capture: None,
+                prompt_acknowledgement: None,
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -4766,6 +4800,7 @@ fn a_frame_confirms_its_conversation_before_announcing_its_outcome() {
                 detached_turn_content: None,
                 execution_without_usage: None,
                 execution_capture: None,
+                prompt_acknowledgement: None,
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,
@@ -4937,6 +4972,7 @@ impl Adapter for WebSocketFixture {
                 detached_turn_content: None,
                 execution_without_usage: None,
                 execution_capture: None,
+                prompt_acknowledgement: None,
                 notification_preview: None,
                 released_reservation: None,
                 compaction: None,

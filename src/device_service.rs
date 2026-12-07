@@ -132,7 +132,30 @@ pub enum Operation {
     /// snapshot the first part takes. Appended wire tag, since
     /// [`crate::terminal_ipc::FILE_DOWNLOAD_PROTOCOL`].
     ReadFilePart(file_download::PartRequest),
+    /// Up to [`LIST_PAGE_ENTRIES`] of a folder's entries in name order,
+    /// those after `after`, so a reader can walk a folder too large for
+    /// one [`Operation::List`]. Answered with [`Reply::DirectoryPage`].
+    /// Appended wire tag, since [`crate::terminal_ipc::DIRECTORY_PAGE_PROTOCOL`].
+    ListPage {
+        path: PathBuf,
+        after: Option<String>,
+    },
+    /// What identifies the contents of each image file a device window's
+    /// transcript shows, so its preview is read again only once the file
+    /// changes. Each path resolves as [`Operation::ReadImage`]'s does;
+    /// answered with [`Reply::ImageStamps`], at most [`MAX_IMAGE_STAMPS`] at
+    /// a time. Appended wire tag, since
+    /// [`crate::terminal_ipc::IMAGE_STAMPS_PROTOCOL`].
+    ImageStamps {
+        root: PathBuf,
+        paths: Vec<PathBuf>,
+    },
 }
+
+/// The most entries one [`Operation::ListPage`] answers with. Names are at
+/// most 255 bytes, so a page stays well inside one reply frame.
+pub const LIST_PAGE_ENTRIES: usize = 4096;
+
 /// Removing a project preserves independently owned sessions. Deleting a
 /// checkout closes all sessions inside the directory that is going away.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -335,6 +358,55 @@ pub enum Reply {
     },
     /// The answer to [`Operation::ReadFilePart`]. Appended wire tag.
     FilePart(file_download::Part),
+    /// This device's answer to [`Operation::ListPage`]: entries in name
+    /// order, and whether more follow the last. Appended wire tag.
+    DirectoryPage {
+        path: PathBuf,
+        entries: Vec<Entry>,
+        more: bool,
+    },
+    /// One stamp per path of an [`Operation::ImageStamps`], in request order,
+    /// or none for a path that names no regular file the daemon can see.
+    /// Appended wire tag.
+    ImageStamps(Vec<Option<FileStamp>>),
+}
+
+/// The most paths one [`Operation::ImageStamps`] asks about.
+pub const MAX_IMAGE_STAMPS: usize = 256;
+
+/// What identifies the contents of a file without reading it: its length and
+/// modification time. A file rewritten in place or replaced changes one or
+/// the other, so a reader that kept what it decoded under a stamp reads the
+/// file again only once its stamp differs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FileStamp {
+    pub len: u64,
+    /// Since the Unix epoch; none where the filesystem keeps no time.
+    pub modified: Option<std::time::Duration>,
+}
+
+impl FileStamp {
+    pub fn of(metadata: &std::fs::Metadata) -> Self {
+        Self {
+            len: metadata.len(),
+            modified: metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok()),
+        }
+    }
+}
+
+/// The stamp of the image file `path` names, resolved as [`read_image_file`]
+/// resolves it, if it is a regular file. Never opens the file, so a FIFO or
+/// device node under the name cannot hold the daemon.
+#[cfg(feature = "host")]
+fn image_stamp(root: &std::path::Path, path: &std::path::Path) -> Option<FileStamp> {
+    if !path.is_absolute() && !root.is_absolute() {
+        return None;
+    }
+    let metadata = std::fs::metadata(root.join(path)).ok()?;
+    metadata.is_file().then(|| FileStamp::of(&metadata))
 }
 
 /// Daemon-resolved directories used for workspace navigation. No displaying
@@ -385,6 +457,18 @@ mod wire_json {
             serde_json::from_str(&encoded).map_err(serde::de::Error::custom)
         }
     }
+}
+
+#[cfg(feature = "host")]
+fn listed_entry(name: String, entry: &std::fs::DirEntry) -> Result<Entry, String> {
+    let kind = entry.file_type().map_err(|error| error.to_string())?;
+    // A link to a folder is a folder to anyone choosing one.
+    let directory = kind.is_dir() || (kind.is_symlink() && entry.path().is_dir());
+    Ok(Entry {
+        name,
+        directory,
+        symlink: kind.is_symlink(),
+    })
 }
 
 #[cfg(feature = "host")]
@@ -483,18 +567,12 @@ pub fn execute(operation: Operation) -> Result<Reply, String> {
                 .take(4097)
             {
                 let entry = entry.map_err(|error| error.to_string())?;
-                let kind = entry.file_type().map_err(|error| error.to_string())?;
-                let name = entry
-                    .file_name()
-                    .into_string()
-                    .map_err(|_| "directory contains a non-UTF-8 name")?;
-                // A link to a folder is a folder to anyone choosing one.
-                let directory = kind.is_dir() || (kind.is_symlink() && entry.path().is_dir());
-                entries.push(Entry {
-                    name,
-                    directory,
-                    symlink: kind.is_symlink(),
-                });
+                // The reply names entries in UTF-8, so one that has no such
+                // name is left out rather than failing the whole folder.
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                entries.push(listed_entry(name, &entry)?);
             }
             if entries.len() > 4096 {
                 return Err("directory has more than 4096 entries; open a narrower path".into());
@@ -505,6 +583,44 @@ pub fn execute(operation: Operation) -> Result<Reply, String> {
                     .then_with(|| a.name.cmp(&b.name))
             });
             Ok(Reply::Directory { path, entries })
+        }
+        Operation::ListPage { path, after } => {
+            let path = fs::canonicalize(path).map_err(|error| error.to_string())?;
+            // The first names after the cursor, held to a bounded buffer so
+            // a huge folder costs the device a page's memory, not its own.
+            let mut names = Vec::new();
+            let mut more = false;
+            let mut keep_first = |names: &mut Vec<(String, fs::DirEntry)>| {
+                if names.len() > LIST_PAGE_ENTRIES {
+                    names.select_nth_unstable_by(LIST_PAGE_ENTRIES, |a, b| a.0.cmp(&b.0));
+                    names.truncate(LIST_PAGE_ENTRIES);
+                    more = true;
+                }
+            };
+            for entry in fs::read_dir(&path).map_err(|error| error.to_string())? {
+                let entry = entry.map_err(|error| error.to_string())?;
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                if after.as_deref().is_none_or(|after| name.as_str() > after) {
+                    names.push((name, entry));
+                    if names.len() == 2 * LIST_PAGE_ENTRIES {
+                        keep_first(&mut names);
+                    }
+                }
+            }
+            keep_first(&mut names);
+            // Only the page's own entries are sorted and have their kind read.
+            names.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            let entries = names
+                .into_iter()
+                .map(|(name, entry)| listed_entry(name, &entry))
+                .collect::<Result<_, _>>()?;
+            Ok(Reply::DirectoryPage {
+                path,
+                entries,
+                more,
+            })
         }
         Operation::Read { root, path } => {
             let root = fs_safety::Root::open(&root).map_err(|error| error.to_string())?;
@@ -525,6 +641,16 @@ pub fn execute(operation: Operation) -> Result<Reply, String> {
         }
         Operation::ImageAssetSizes(references) => {
             crate::chat::attachment_assets::sizes(&references).map(Reply::ImageAssetSizes)
+        }
+        Operation::ImageStamps { root, paths } => {
+            if paths.len() > MAX_IMAGE_STAMPS {
+                return Err(format!(
+                    "ask about at most {MAX_IMAGE_STAMPS} images at a time"
+                ));
+            }
+            Ok(Reply::ImageStamps(
+                paths.iter().map(|path| image_stamp(&root, path)).collect(),
+            ))
         }
         Operation::Write {
             root,
@@ -1555,6 +1681,68 @@ mod tests {
         assert_eq!(kind("dangling"), (false, true));
     }
 
+    /// One name the reply can't spell leaves that entry out, not the folder.
+    #[test]
+    fn listing_leaves_out_a_name_that_is_not_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("readable"), "").unwrap();
+        std::fs::write(
+            root.path().join(std::ffi::OsStr::from_bytes(b"latin-\xe9")),
+            "",
+        )
+        .unwrap();
+        let Reply::Directory { entries, .. } = execute(Operation::List {
+            path: root.path().to_owned(),
+        })
+        .unwrap() else {
+            panic!("a listing replies with a directory");
+        };
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            ["readable"]
+        );
+    }
+
+    /// A folder larger than one page is read whole, in name order, a page
+    /// after the last name at a time.
+    #[test]
+    fn a_large_folder_is_listed_a_page_at_a_time() {
+        let root = tempfile::tempdir().unwrap();
+        // Past twice a page, so the device also trims its buffer mid-read.
+        let count = 2 * LIST_PAGE_ENTRIES + 5;
+        for index in 0..count {
+            std::fs::write(root.path().join(format!("{index:05}")), "").unwrap();
+        }
+        std::fs::create_dir(root.path().join("zz-folder")).unwrap();
+        let mut names = Vec::new();
+        let mut after = None;
+        let mut pages = 0;
+        loop {
+            let Reply::DirectoryPage { entries, more, .. } = execute(Operation::ListPage {
+                path: root.path().to_owned(),
+                after: after.clone(),
+            })
+            .unwrap() else {
+                panic!("a page replies with a directory page");
+            };
+            pages += 1;
+            assert!(entries.len() <= LIST_PAGE_ENTRIES);
+            after = entries.last().map(|entry| entry.name.clone());
+            names.extend(entries);
+            if !more {
+                break;
+            }
+        }
+        assert_eq!(pages, 3);
+        assert_eq!(names.len(), count + 1);
+        assert!(names.windows(2).all(|pair| pair[0].name < pair[1].name));
+        assert!(names.last().is_some_and(|entry| entry.directory));
+    }
+
     /// Another window saving the account list refuses a preference change,
     /// such as a rename, at once, in its own words and
     /// retryably; the same change is saved once the list is free.
@@ -1830,6 +2018,53 @@ mod tests {
         assert_eq!(
             read_image_file(&cwd, Path::new("../actual/image.png"), 32).unwrap(),
             b"correct image"
+        );
+    }
+
+    /// A transcript's images are checked together, each resolved as reading
+    /// it would be, without opening any of them.
+    #[test]
+    fn image_stamps_identify_each_regular_file_without_reading_it() {
+        let device = tempfile::tempdir().unwrap();
+        std::fs::write(device.path().join("mockup.png"), b"first").unwrap();
+        std::fs::create_dir(device.path().join("folder")).unwrap();
+        let fifo = device.path().join("pipe.png");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let stamps = |root: &Path, paths: Vec<PathBuf>| match execute(Operation::ImageStamps {
+            root: root.into(),
+            paths,
+        }) {
+            Ok(Reply::ImageStamps(stamps)) => stamps,
+            reply => panic!("unexpected reply {reply:?}"),
+        };
+        let asked = vec![
+            "mockup.png".into(),
+            device.path().join("mockup.png"),
+            "missing.png".into(),
+            "folder".into(),
+            "pipe.png".into(),
+        ];
+        let first = stamps(device.path(), asked.clone());
+        let stamp = first[0].expect("a regular file has a stamp");
+        assert_eq!(stamp.len, 5);
+        assert!(stamp.modified.is_some());
+        assert_eq!(first, vec![Some(stamp), Some(stamp), None, None, None]);
+        // A relative name has nothing to resolve against without a root.
+        assert_eq!(
+            stamps(Path::new("relative"), vec!["mockup.png".into()]),
+            vec![None]
+        );
+
+        std::fs::write(device.path().join("mockup.png"), b"rewritten").unwrap();
+        assert_ne!(stamps(device.path(), asked)[0], Some(stamp));
+
+        assert!(
+            execute(Operation::ImageStamps {
+                root: device.path().into(),
+                paths: vec!["mockup.png".into(); MAX_IMAGE_STAMPS + 1],
+            })
+            .is_err()
         );
     }
 
@@ -3481,6 +3716,12 @@ impl ReadConnection {
 
     pub fn request(&mut self, operation: Operation) -> Result<Reply, ReadFailure> {
         self.0.device_operation(operation).map_err(read_failure)
+    }
+
+    /// The protocol of the daemon answering, for a reader that asks an
+    /// older one in the form it understands.
+    pub fn protocol(&self) -> u16 {
+        self.0.protocol()
     }
 }
 
