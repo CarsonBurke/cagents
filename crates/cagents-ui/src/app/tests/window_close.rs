@@ -148,6 +148,33 @@ async fn window_close_flushes_a_draft_edited_after_the_first_offer() {
 }
 
 #[tokio::test]
+async fn final_save_replaces_an_intervening_offer_even_when_the_draft_matches_close() {
+    let (mut app, window, card, _directory) = chat_window();
+    let original = "Save this final draft";
+    set_composer(&mut app, card, original);
+    let close = close_save_reply(app.update(Message::WindowCloseRequested(window))).await;
+    drop(app.update(close));
+    assert_eq!(app.exit.unwrap().closing, Some(window));
+
+    // Background work can finish while the app waits for teardown. Its
+    // snapshot must not become the last save after the composer changes again.
+    let intervening = "An intervening draft";
+    set_composer(&mut app, card, intervening);
+    app.persist();
+    let writer = app.session.as_ref().unwrap();
+    writer.flush(Duration::from_secs(5)).unwrap();
+    let store = writer.operation_store();
+    let workspace = app.durable.id;
+    let stored = store.load_workspace(workspace, None).unwrap().unwrap();
+    assert_eq!(stored.chat_drafts[&card], intervening);
+    set_composer(&mut app, card, original);
+    drop(app);
+
+    let stored = store.load_workspace(workspace, None).unwrap().unwrap();
+    assert_eq!(stored.chat_drafts[&card], original);
+}
+
+#[tokio::test]
 async fn window_close_rechecks_dirty_editors_after_saving() {
     let mut app = context_inspector_test_app(true);
     let directory = tempfile::tempdir().unwrap();

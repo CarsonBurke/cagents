@@ -5257,7 +5257,7 @@ pub struct Cagents {
     update_committed: bool,
     window_close_save: Option<WindowCloseSave>,
     window_close_attempt: u64,
-    verified_exit_snapshot: Option<Arc<WorkspaceState>>,
+    verified_exit_snapshot: Option<(u64, Arc<WorkspaceState>)>,
     /// Set once the application has committed to exiting. No later close
     /// request may start the exit again.
     exit: Option<ApplicationExit>,
@@ -15732,7 +15732,7 @@ impl Cagents {
         if save.revision != self.replica_capture.generation || save.snapshot != current {
             return self.begin_window_close_save(save.window);
         }
-        self.verified_exit_snapshot = Some(current);
+        self.verified_exit_snapshot = Some((save.revision, current));
         self.close_application(None)
     }
 
@@ -21814,10 +21814,17 @@ impl Drop for Cagents {
         self.latency.abandon_pending();
         // A verified exit already saved the workspace. Keep the last-chance
         // save for forced exits and any work that changed during teardown.
-        if self.verified_exit_snapshot.take().is_none_or(|verified| {
-            self.snapshot_workspace_scope();
-            self.persistent_workspace() != verified
-        }) {
+        if self
+            .verified_exit_snapshot
+            .take()
+            .is_none_or(|(revision, verified)| {
+                if revision != self.replica_capture.generation {
+                    return true;
+                }
+                self.snapshot_workspace_scope();
+                self.persistent_workspace() != verified
+            })
+        {
             self.persist();
         }
         self.fold_settings_drafts();
