@@ -5,7 +5,7 @@
 //! `snapshot_channel_name`). A channel whose automatic name was lost, or one a
 //! long conversation was resumed into, keeps "New channel" until its provider
 //! reports a title. Opening its chat reads
-//! the head of the conversation's transcript once, off the window's thread,
+//! the head of the conversation's transcript off the window's thread,
 //! and offers the first prompt's name through the observation that snapshot
 //! names use, so it is published with the same shared-view proof and never
 //! replaces a name the reader gave.
@@ -15,32 +15,31 @@ use super::*;
 /// channels queues their reads rather than contending for the disk.
 static READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
-/// The channel name the conversation `launch` resumes opens with: the first
-/// prompt in its transcript's head that names a task, read by the device's
-/// daemon in a device window. `None` for a provider whose history this cannot
-/// locate by conversation, a missing, unreadable or linked transcript, one
-/// with no such prompt within [`cagents_conversation_history::HEAD_BYTES`],
-/// or a device that can't say.
-pub(super) fn read(launch: &chat::Launch) -> Option<String> {
+const FIRST_RETRY_DELAY: Duration = Duration::from_secs(2);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
+
+pub(super) enum ReadState {
+    Reading { retry_delay: Duration },
+    RetryAt { at: Instant, next_delay: Duration },
+    Settled(Option<String>),
+}
+
+/// Reads the first prompt that names a task. A successful empty read is
+/// final. A Device connection failure can be retried.
+fn read(launch: &chat::Launch) -> Result<Option<String>, String> {
     if crate::device::is_remote() {
-        return cagents_conversation_history::remote::opening_name(launch.clone())
-            .inspect_err(|error| {
-                tracing::debug!(%error, "the device did not name a channel from its conversation");
-            })
-            .ok()
-            .flatten();
+        return cagents_conversation_history::remote::opening_name(launch.clone());
     }
-    cagents_conversation_history::opening_name(launch)
+    Ok(cagents_conversation_history::opening_name(launch))
 }
 
 impl Cagents {
-    /// Names the channel `target` is the primary chat of from its
-    /// conversation's opening, when the channel has no name and nothing the
-    /// chat has shown names it. Each pane's conversation is read at most once
-    /// while the window runs; a later attach of the same conversation, after a
-    /// reconnect or when the pane becomes primary, offers what that read found.
-    /// The task is the read, when one starts.
+    /// Starts or reuses the opening-name read for an eligible primary chat.
     pub(super) fn request_opening_name(&mut self, target: Target) -> Option<Task<Message>> {
+        self.request_opening_name_at(target, Instant::now())
+    }
+
+    fn request_opening_name_at(&mut self, target: Target, now: Instant) -> Option<Task<Message>> {
         if self.workspace_write_held()
             || self
                 .chat_ui
@@ -57,61 +56,110 @@ impl Cagents {
         if launch.provider == Provider::Omp {
             return None;
         }
-        // Cloned only when a read starts: the recipe carries its environment.
-        let launch = launch.clone();
         let key = (target.card, conversation);
-        match self.chat_ui.opening_names.get(&key) {
-            Some(Some(Some(title))) => {
+        let retry_delay = match self.chat_ui.opening_names.get(&key) {
+            Some(ReadState::Settled(Some(title))) => {
                 let title = title.clone();
                 self.offer_opening_name(target, title);
                 return None;
             }
-            // Read already, or being read.
+            Some(ReadState::RetryAt { at, next_delay }) if *at <= now => *next_delay,
             Some(_) => return None,
-            None => {}
-        }
-        self.chat_ui.opening_names.insert(key.clone(), None);
+            None => FIRST_RETRY_DELAY,
+        };
+        let launch = self.chat_runtime_mut(target)?.session.launch.clone();
+        self.chat_ui
+            .opening_names
+            .insert(key.clone(), ReadState::Reading { retry_delay });
         tracing::debug!(card = %target.card, provider = ?launch.provider, "reading a conversation's opening to name its channel");
         let (card, conversation) = key;
         Some(cosmic::task::future(async move {
-            let title = match READS.acquire().await {
+            let read = match READS.acquire().await {
                 Ok(_permit) => tokio::task::spawn_blocking(move || read(&launch))
                     .await
-                    .ok()
-                    .flatten(),
-                Err(_) => None,
+                    .map_err(|error| error.to_string())
+                    .and_then(std::convert::identity),
+                Err(error) => Err(error.to_string()),
             };
-            Message::ChatUi(Action::OpeningName(card, conversation, title))
+            Message::ChatUi(Action::OpeningName(card, conversation, read))
         }))
     }
 
-    /// Keeps what the opening of `card`'s conversation named, and offers it
-    /// through the pane's current runtime if it still shows that conversation.
+    /// A reply can name only the current runtime of the same conversation.
+    fn opening_name_target(&self, card: CardId, conversation: &str) -> Option<Target> {
+        let runtime = match self.cards.get(&card) {
+            Some(CardRuntime::Chat(runtime)) => Some(runtime.as_ref()),
+            _ => self.chat_ui.parked.get(&card).map(Box::as_ref),
+        }?;
+        (runtime.session.launch.session_id.as_deref() == Some(conversation))
+            .then_some(runtime.target)
+    }
+
     pub(super) fn opening_name_read(
         &mut self,
         card: CardId,
         conversation: String,
-        title: Option<String>,
-    ) {
-        tracing::debug!(%card, named = title.is_some(), "read a conversation's opening");
-        self.chat_ui
-            .opening_names
-            .insert((card, conversation.clone()), Some(title.clone()));
-        let Some(title) = title else {
-            return;
+        result: Result<Option<String>, String>,
+    ) -> Task<Message> {
+        let key = (card, conversation);
+        let Some(state) = self.chat_ui.opening_names.get_mut(&key) else {
+            return Task::none();
         };
-        let runtime = match self.cards.get(&card) {
-            Some(CardRuntime::Chat(runtime)) => Some(runtime.as_ref()),
-            _ => self.chat_ui.parked.get(&card).map(Box::as_ref),
+        let ReadState::Reading { retry_delay } = *state else {
+            return Task::none();
         };
-        if let Some(target) = runtime
-            .filter(|runtime| {
-                runtime.session.launch.session_id.as_deref() == Some(conversation.as_str())
-            })
-            .map(|runtime| runtime.target)
-        {
-            self.offer_opening_name(target, title);
+        match result {
+            Ok(title) => {
+                tracing::debug!(%card, named = title.is_some(), "read a conversation's opening");
+                *state = ReadState::Settled(title.clone());
+                if let Some(title) = title
+                    && let Some(target) = self.opening_name_target(card, &key.1)
+                {
+                    self.offer_opening_name(target, title);
+                }
+                Task::none()
+            }
+            Err(error) => {
+                tracing::debug!(%card, %error, "could not read a conversation's opening");
+                let at = Instant::now() + retry_delay;
+                *state = ReadState::RetryAt {
+                    at,
+                    next_delay: (retry_delay * 2).min(MAX_RETRY_DELAY),
+                };
+                cosmic::task::future(async move {
+                    tokio::time::sleep_until(at.into()).await;
+                    Message::ChatUi(Action::RetryOpeningName(card, key.1, at))
+                })
+            }
         }
+    }
+
+    pub(super) fn retry_opening_name(
+        &mut self,
+        card: CardId,
+        conversation: String,
+        due: Instant,
+        now: Instant,
+    ) -> Task<Message> {
+        let key = (card, conversation);
+        let Some(ReadState::RetryAt { at, .. }) = self.chat_ui.opening_names.get(&key) else {
+            return Task::none();
+        };
+        if *at != due || now < due {
+            return Task::none();
+        }
+        let Some(target) = self.opening_name_target(card, &key.1) else {
+            return Task::none();
+        };
+        if self.workspace_write_held() {
+            // Reconciliation will revisit this unnamed pane once writes resume.
+            if let Some(observation) = self.chat_ui.channel_names.get_mut(&target) {
+                observation.last_view = None;
+            }
+            return Task::none();
+        }
+        self.request_opening_name_at(target, now)
+            .unwrap_or_else(Task::none)
     }
 
     /// Offers `title` as the name of the channel `target` is the primary chat
@@ -207,7 +255,9 @@ mod tests {
             .extend((0..2_000).map(|turn| claude_user(&cwd, json!(format!("Later task {turn}")))));
         write(&claude_path(&home, &cwd), &records);
         assert_eq!(
-            read(&launch(Provider::Claude, &home, &cwd)).as_deref(),
+            read(&launch(Provider::Claude, &home, &cwd))
+                .unwrap()
+                .as_deref(),
             Some("Fix the token refresh race in the auth client")
         );
     }
@@ -223,20 +273,20 @@ mod tests {
         std::fs::create_dir_all(&cwd).unwrap();
         let cwd = cwd.canonicalize().unwrap();
         let claude = launch(Provider::Claude, &home, &cwd);
-        assert_eq!(read(&claude), None, "missing");
+        assert_eq!(read(&claude).unwrap(), None, "missing");
 
         let path = claude_path(&home, &cwd);
         let whole = claude_user(&cwd, json!("Fix the token refresh race")).to_string();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, &whole[..whole.len() / 2]).unwrap();
-        assert_eq!(read(&claude), None, "truncated");
+        assert_eq!(read(&claude).unwrap(), None, "truncated");
 
         let filler = json!({"type":"progress","data":"x".repeat(200_000)});
         let mut records =
             vec![filler; (cagents_conversation_history::HEAD_BYTES / 200_000 + 1) as usize];
         records.push(claude_user(&cwd, json!("Fix the token refresh race")));
         write(&path, &records);
-        assert_eq!(read(&claude), None, "beyond the head");
+        assert_eq!(read(&claude).unwrap(), None, "beyond the head");
 
         let elsewhere = directory.path().join("elsewhere.jsonl");
         write(
@@ -245,12 +295,12 @@ mod tests {
         );
         std::fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
-        assert_eq!(read(&claude), None, "linked");
+        assert_eq!(read(&claude).unwrap(), None, "linked");
 
-        assert_eq!(read(&launch(Provider::Omp, &home, &cwd)), None);
+        assert_eq!(read(&launch(Provider::Omp, &home, &cwd)).unwrap(), None);
         let mut unconfirmed = claude;
         unconfirmed.session_id = None;
-        assert_eq!(read(&unconfirmed), None);
+        assert_eq!(read(&unconfirmed).unwrap(), None);
     }
 
     /// A Codex rollout is found by its thread and named by its first prompt,
@@ -277,7 +327,7 @@ mod tests {
         );
         let codex = launch(Provider::Codex, &home, &cwd);
         assert_eq!(
-            read(&codex).as_deref(),
+            read(&codex).unwrap().as_deref(),
             Some("Add retries to the webhook sender")
         );
         // Newer Codex versions report a prompt as a completed item.
@@ -288,7 +338,10 @@ mod tests {
                 json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"input_text","text":"Cache the pricing lookups"}]}}}),
             ],
         );
-        assert_eq!(read(&codex).as_deref(), Some("Cache the pricing lookups"));
+        assert_eq!(
+            read(&codex).unwrap().as_deref(),
+            Some("Cache the pricing lookups")
+        );
         write(
             &path,
             &[
@@ -296,7 +349,7 @@ mod tests {
                 prompt("Add retries to the webhook sender"),
             ],
         );
-        assert_eq!(read(&codex), None);
+        assert_eq!(read(&codex).unwrap(), None);
     }
 
     /// An unnamed channel's opening is read once per pane and conversation,
@@ -369,13 +422,42 @@ mod tests {
             !reads(app.request_opening_name(target)),
             "the same conversation is read once"
         );
+        let failed = app.update(Message::ChatUi(Action::OpeningName(
+            card,
+            ID.into(),
+            Err("Device connection closed".into()),
+        )));
+        assert!(cosmic::iced::runtime::task::into_stream(failed).is_some());
+        let key = (card, ID.to_owned());
+        let ReadState::RetryAt { at, next_delay } = app.chat_ui.opening_names[&key] else {
+            panic!("a disconnected Device must leave the opening eligible for another read");
+        };
+        assert_eq!(next_delay, FIRST_RETRY_DELAY * 2);
+        assert!(!reads(
+            app.request_opening_name_at(target, at - Duration::from_millis(1))
+        ));
+        app.set_workspace_reopening(Some(
+            crate::app::shared_views::WorkspaceReopening::Unverified,
+        ));
+        let held = app.retry_opening_name(card, ID.into(), at, at);
+        assert!(cosmic::iced::runtime::task::into_stream(held).is_none());
+        app.set_workspace_reopening(None);
+        let retry = app.retry_opening_name(card, ID.into(), at, at);
+        assert!(cosmic::iced::runtime::task::into_stream(retry).is_some());
+        let duplicate = app.retry_opening_name(card, ID.into(), at, at);
+        assert!(cosmic::iced::runtime::task::into_stream(duplicate).is_none());
+
         // An opening with no task in it leaves the channel as it was, and is
         // not read again.
-        drop(app.update(Message::ChatUi(Action::OpeningName(card, ID.into(), None))));
+        drop(app.update(Message::ChatUi(Action::OpeningName(
+            card,
+            ID.into(),
+            Ok(None),
+        ))));
         assert_eq!(app.durable.channels[0].title, "");
         assert!(!reads(app.request_opening_name(target)));
         // A read for a conversation the pane no longer shows names nothing.
-        app.opening_name_read(card, "another".into(), Some("Stale task".into()));
+        drop(app.opening_name_read(card, "another".into(), Ok(Some("Stale task".into()))));
         assert_eq!(app.durable.channels[0].title, "");
 
         app.chat_ui.opening_names.clear();
@@ -406,7 +488,11 @@ mod tests {
         app.set_workspace_reopening(Some(
             crate::app::shared_views::WorkspaceReopening::Unverified,
         ));
-        app.opening_name_read(card, ID.into(), Some("Fix the token refresh race".into()));
+        drop(app.opening_name_read(
+            card,
+            ID.into(),
+            Ok(Some("Fix the token refresh race".into())),
+        ));
         assert!(app.chat_ui.channel_names[&target].pending);
         assert!(app.durable.channels[0].title.is_empty());
         assert!(requests.try_recv().is_err());
@@ -469,11 +555,19 @@ mod tests {
         );
 
         // A name the reader gave while the read ran is never replaced.
+        Arc::make_mut(&mut app.durable).channels[0].title.clear();
+        app.chat_ui.opening_names.clear();
+        app.chat_ui.channel_names.insert(target, unnamed());
+        assert!(reads(app.request_opening_name(target)));
         let channel = &mut Arc::make_mut(&mut app.durable).channels[0];
         channel.title = "Auth work".into();
         channel.title_source = ChannelTitleSource::Manual;
         app.chat_ui.channel_names.insert(target, unnamed());
-        app.opening_name_read(card, ID.into(), Some("Fix the token refresh race".into()));
+        drop(app.opening_name_read(
+            card,
+            ID.into(),
+            Ok(Some("Fix the token refresh race".into())),
+        ));
         assert_eq!(app.durable.channels[0].title, "Auth work");
         assert!(app.chat_ui.channel_names[&target].title.is_none());
         app.chat_ui.opening_names.clear();

@@ -541,7 +541,8 @@ pub enum Action {
     Wake(Target, Wake),
     /// What the opening of a pane's conversation names its channel, read
     /// once because the chat's loaded window starts after it.
-    OpeningName(CardId, String, Option<String>),
+    OpeningName(CardId, String, Result<Option<String>, String>),
+    RetryOpeningName(CardId, String, Instant),
     UpdatesAcknowledged(Target, Result<(), String>, bool),
     Reconnect(Target),
     DraftStartCheckpointed(
@@ -1225,6 +1226,7 @@ impl Action {
             Self::ReturnedLocally(..) => "ReturnedLocally",
             Self::Wake(..) => "Wake",
             Self::OpeningName(..) => "OpeningName",
+            Self::RetryOpeningName(..) => "RetryOpeningName",
             Self::UpdatesAcknowledged(..) => "UpdatesAcknowledged",
             Self::Reconnect(..) => "Reconnect",
             Self::DraftStartCheckpointed(..) => "DraftStartCheckpointed",
@@ -1889,10 +1891,8 @@ impl PendingCompletedChatQueues {
 
 pub(super) struct State {
     channel_names: HashMap<Target, ChannelNameObservation>,
-    /// What the opening of each pane's conversation named, read at most once
-    /// while the window runs for a channel with no name: `None` while the
-    /// read runs, then the name it found, if any.
-    opening_names: HashMap<(CardId, String), Option<Option<String>>>,
+    /// Opening-name reads belonging to each pane's conversation.
+    opening_names: HashMap<(CardId, String), opening_name::ReadState>,
     /// The image viewer as a dialog, for an image no conversation shows. A
     /// conversation's own images open in its pane: [`Runtime::image_viewer`].
     pub(super) image_dialog: Option<images::Gallery>,
@@ -17964,8 +17964,11 @@ impl Cagents {
             Action::AccountRestored(card, request, result) => {
                 return self.chat_account_restored(card, request, result);
             }
-            Action::OpeningName(card, conversation, title) => {
-                self.opening_name_read(card, conversation, title);
+            Action::OpeningName(card, conversation, result) => {
+                return self.opening_name_read(card, conversation, result);
+            }
+            Action::RetryOpeningName(card, conversation, due) => {
+                return self.retry_opening_name(card, conversation, due, Instant::now());
             }
             Action::DraftPermissionResolved(target, read, mode) => {
                 let starting = self.chat_start_pending(target.card);
