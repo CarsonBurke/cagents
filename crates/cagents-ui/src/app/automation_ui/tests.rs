@@ -97,6 +97,7 @@ fn run_notice(detail: &mut RunDetail, revision: u64, kind: Kind) -> Notice {
 
 fn open_automations() -> Cagents {
     let mut app = super::super::tests::context_inspector_test_app(false);
+    app.workspace.resize_viewport(1_500.0);
     drop(app.open_utility_card(CardKind::Automations));
     app.refresh_ui.focused = true;
     app
@@ -249,6 +250,50 @@ fn an_explicit_receipt_waits_for_pane_focus_and_an_uncovered_window() {
     assert!(!app.notification_ui.acknowledged_for_test(notice.id));
 
     drop(app.update(Message::Device(device_ui::Action::Close)));
+    assert!(app.notification_ui.acknowledged_for_test(notice.id));
+}
+
+#[test]
+fn an_explicit_receipt_waits_for_the_focused_pane_to_enter_the_viewport() {
+    let mut app = open_automations();
+    app.workspace.resize_viewport(500.0);
+    let automation_card = app.workspace.focused().unwrap();
+    drop(app.open_utility_card(CardKind::Work));
+    drop(app.open_utility_card(CardKind::Settings));
+    drop(app.update(Message::FocusCard(automation_card)));
+    for _ in 0..60 {
+        app.workspace.tick(Duration::from_millis(16));
+    }
+
+    let scroll = |app: &mut Cagents, offset| {
+        drop(app.update(Message::Viewport {
+            generation: app.workspace_view_generation,
+            event: WorkspaceViewportEvent::Scrolled(workspace_widget::ViewportSample {
+                offset,
+                width: 500.0,
+                user_input: true,
+            }),
+        }));
+    };
+    scroll(&mut app, 0.0);
+    assert!(app.workspace.is_in_viewport(automation_card));
+    let host = host("receipt-host");
+    drop(app.update_notifications(NotificationAction::HostBound(host.clone())));
+    let mut detail = receipt();
+    let notice = run_notice(&mut detail, 3, Kind::Waiting);
+    observe(&mut app, &notice);
+    drop(app.update_automation_ui(Action::Run(detail.firing.id)));
+
+    let last = app.workspace.geometry().cards().last().unwrap().start;
+    scroll(&mut app, last);
+    assert_eq!(app.workspace.focused(), Some(automation_card));
+    assert!(!app.workspace.is_in_viewport(automation_card));
+    reply(&mut app, 1, detail, &host);
+    assert!(!app.notification_ui.acknowledged_for_test(notice.id));
+
+    scroll(&mut app, 0.0);
+    assert_eq!(app.workspace.focused(), Some(automation_card));
+    assert!(app.workspace.is_in_viewport(automation_card));
     assert!(app.notification_ui.acknowledged_for_test(notice.id));
 }
 

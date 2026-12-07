@@ -691,7 +691,10 @@ impl Cagents {
             self.notification_ui.pending_run_read = None;
             return;
         }
-        if !self.pane_is_active(*card) || self.commands.shown() {
+        if !self.pane_is_active(*card)
+            || self.commands.shown()
+            || !self.workspace.is_in_viewport(*card)
+        {
             return;
         }
 
