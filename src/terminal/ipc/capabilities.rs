@@ -58,10 +58,6 @@ impl Capability {
 pub struct Capabilities(u64);
 
 impl Capabilities {
-    pub fn only(capability: Capability) -> Self {
-        Self(capability.bit())
-    }
-
     /// The control connection does not handle streaming terminal replay.
     pub fn for_control_client() -> Self {
         Self(Self::supported().0 & !Capability::AttachCheckedTerminal.bit())
