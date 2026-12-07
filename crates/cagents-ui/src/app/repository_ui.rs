@@ -5,7 +5,8 @@ use std::ops::ControlFlow;
 
 /// What the workspace projection reads of one editor pane, captured on
 /// either side of an action that confines itself to the pane: typing, caret
-/// and selection moves, scrolling and the diff and preview viewports.
+/// and selection moves, scrolling and the diff, preview and disk comparison
+/// viewports.
 ///
 /// The projection reads the pane's card, the file it shows (its chrome
 /// title and caption, the source control's selected file, and the worktree
@@ -34,6 +35,7 @@ impl EditorProjectionInputs {
                 | RepositoryAction::ClipboardPasteRead { .. }
                 | RepositoryAction::DiffViewport { .. }
                 | RepositoryAction::PreviewViewport { .. }
+                | RepositoryAction::DiskComparisonViewport { .. }
         )
         .then(|| action.card())
     }
