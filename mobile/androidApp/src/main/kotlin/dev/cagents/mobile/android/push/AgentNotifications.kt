@@ -24,7 +24,12 @@ import dev.cagents.mobile.protocol.Session
  * needs the person or whose run failed, tagged with the computer and the
  * session, grouped under a summary.
  */
-class AgentNotifications(private val context: Context, private val store: PushStore) {
+class AgentNotifications(
+    private val context: Context,
+    private val store: PushStore,
+    /** How they show on a secure lock screen; see [LockScreenContent]. */
+    private val lockScreen: () -> LockScreenContent = { LockScreenContent.AsSystemDecides },
+) {
     private val manager = context.getSystemService(NotificationManager::class.java)
 
     /** Makes the channels, or renames them for an update; the system keeps the person's choices. */
@@ -109,7 +114,7 @@ class AgentNotifications(private val context: Context, private val store: PushSt
     @Synchronized
     fun clear() {
         manager.activeNotifications
-            .filter { it.id == AGENT || it.id == SUMMARY || it.id == UNKNOWN }
+            .filter { it.id == AGENT || it.id == SUMMARY || it.id == UNKNOWN || it.id == LOCKED_NOTICE }
             .forEach { manager.cancel(it.tag, it.id) }
         store.shown = emptySet()
     }
@@ -133,7 +138,7 @@ class AgentNotifications(private val context: Context, private val store: PushSt
             PostedAlert(tag.removePrefix(prefix), key)
         }.also {
             manager.activeNotifications
-                .filter { (it.id == SUMMARY || it.id == UNKNOWN) && it.tag != computer }
+                .filter { (it.id == SUMMARY || it.id == UNKNOWN || it.id == LOCKED_NOTICE) && it.tag != computer }
                 .forEach { manager.cancel(it.tag, it.id) }
         }
     }
@@ -150,8 +155,7 @@ class AgentNotifications(private val context: Context, private val store: PushSt
             .setContentTitle(sessionTitle(session))
             .setContentText(text)
             .setStyle(Notification.BigTextStyle().bigText(text))
-            .setVisibility(Notification.VISIBILITY_PRIVATE)
-            .setPublicVersion(builder(AGENTS).setContentTitle(NEEDS_YOU).build())
+            .onLockScreen(lockScreen())
             .setOnlyAlertOnce(!post.alerting)
             .setGroup(group(computer))
             // Agents waiting on the person before failed runs, and each
@@ -169,16 +173,17 @@ class AgentNotifications(private val context: Context, private val store: PushSt
     private fun summarize(computer: String, showing: Set<String>) {
         if (showing.isEmpty()) {
             manager.cancel(computer, SUMMARY)
+            manager.cancel(computer, LOCKED_NOTICE)
             return
         }
         val count = showing.size
+        val content = lockScreen()
         manager.notify(
             computer,
             SUMMARY,
             builder(AGENTS)
                 .setContentTitle(if (count == 1) NEEDS_YOU else "$count agents need you")
-                .setVisibility(Notification.VISIBILITY_PRIVATE)
-                .setPublicVersion(builder(AGENTS).setContentTitle(NEEDS_YOU).build())
+                .onLockScreen(content)
                 .setGroup(group(computer))
                 .setGroupSummary(true)
                 .setGroupAlertBehavior(Notification.GROUP_ALERT_CHILDREN)
@@ -187,6 +192,69 @@ class AgentNotifications(private val context: Context, private val store: PushSt
                 .setAutoCancel(true)
                 .build(),
         )
+        when (content) {
+            LockScreenContent.AsSystemDecides -> manager.cancel(computer, LOCKED_NOTICE)
+            LockScreenContent.NeedsYouOnly -> showLockedNotice(computer)
+        }
+    }
+
+    /**
+     * With [LockScreenContent.AsSystemDecides] an agent's notification is
+     * private, so Android's lock-screen setting decides whether a secure
+     * lock screen shows it or only that an agent needs the person. With
+     * [LockScreenContent.NeedsYouOnly] it is secret there, and [summarize]
+     * adds a public notice that says only that.
+     */
+    private fun Notification.Builder.onLockScreen(content: LockScreenContent) = when (content) {
+        LockScreenContent.AsSystemDecides -> setVisibility(Notification.VISIBILITY_PRIVATE)
+            .setPublicVersion(builder(AGENTS).setContentTitle(NEEDS_YOU).build())
+        LockScreenContent.NeedsYouOnly -> setVisibility(Notification.VISIBILITY_SECRET)
+    }
+
+    /**
+     * What a secure lock screen shows of [computer]'s agents under the app
+     * lock. Android hides a group there when its notifications are secret,
+     * summary and all, even with a public one among them, so this stands
+     * apart in a group of its own, where a child doesn't alert: the agents'
+     * notifications do.
+     */
+    private fun showLockedNotice(computer: String) {
+        manager.notify(
+            computer,
+            LOCKED_NOTICE,
+            builder(AGENTS)
+                .setContentTitle(NEEDS_YOU)
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .setGroup("locked/$computer")
+                .setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY)
+                .setOnlyAlertOnce(true)
+                .setContentIntent(openApp())
+                .setAutoCancel(true)
+                .build(),
+        )
+    }
+
+    /**
+     * Shows what is posted under the current [lockScreen] rule, as after
+     * the app lock is turned on or off, without alerting again.
+     */
+    @Synchronized
+    fun applyLockScreen() {
+        val content = lockScreen()
+        val active = manager.activeNotifications
+        active.filter { it.id == AGENT }.forEach { posted ->
+            val rebuilt = Notification.Builder.recoverBuilder(context, posted.notification)
+                .setOnlyAlertOnce(true)
+                .onLockScreen(content)
+            manager.notify(posted.tag, AGENT, rebuilt.build())
+        }
+        active.filter { it.id == SUMMARY }.forEach { summary ->
+            val prefix = "${summary.tag.orEmpty()}/"
+            val showing = active.mapNotNullTo(mutableSetOf()) { posted ->
+                posted.tag?.takeIf { posted.id == AGENT && it.startsWith(prefix) }?.removePrefix(prefix)
+            }
+            summarize(summary.tag.orEmpty(), showing)
+        }
     }
 
     private fun builder(channel: String) = Notification.Builder(context, channel).setSmallIcon(R.drawable.ic_notification)
@@ -206,6 +274,7 @@ class AgentNotifications(private val context: Context, private val store: PushSt
         private const val AGENT = 1
         private const val SUMMARY = 2
         private const val UNKNOWN = 3
+        private const val LOCKED_NOTICE = 5
 
         /** The foreground service's while a check runs. */
         const val CHECKING_ID = 4

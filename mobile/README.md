@@ -220,9 +220,17 @@ waits for one, asks to pair again when the computer doesn't know this phone
 or its key, and says the next connection tries again when the computer
 couldn't take it.
 
-Each notification names the agent and what it asks. Where the phone hides
-sensitive content on its lock screen, a locked phone shows only "An agent
-needs you"; Android's default shows the full notification there. Opening
+Each notification names the agent and what it asks. With the app lock on, a
+phone locked with a PIN, pattern or password shows only "An agent needs you"
+on its lock screen, whatever Android's lock-screen setting says, and the full
+notifications once it is unlocked. Android lets an app force that redaction
+neither for one notification nor, in practice, for a channel, so the agents'
+notifications are secret there and a separate public one says only "An agent
+needs you"; it stays in the shade after unlocking, above the agents', and
+doesn't alert. With the app lock off, Android's setting decides: where it
+hides sensitive content, the lock screen shows "An agent needs you"; its
+default shows the full notification. Turning the app lock on or off shows the
+notifications already posted under the new rule, without alerting again. Opening
 a conversation takes down its notification, and a notification about a
 computer the phone is no longer paired with opens nothing.
 
