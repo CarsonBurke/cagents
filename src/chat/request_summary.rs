@@ -83,14 +83,16 @@ impl ApprovalLine {
         let [(key, value)] = object.iter().collect::<Vec<_>>()[..] else {
             return None;
         };
-        let value = match value {
-            serde_json::Value::String(value) => value.clone(),
-            serde_json::Value::Number(number) => number.to_string(),
-            serde_json::Value::Bool(flag) => flag.to_string(),
+        // A number or a flag means nothing without its key, which the line
+        // leaves out, so it shows but never makes the call whole.
+        let (value, telling) = match value {
+            serde_json::Value::String(value) => (value.clone(), true),
+            serde_json::Value::Number(number) => (number.to_string(), false),
+            serde_json::Value::Bool(flag) => (flag.to_string(), false),
             _ => return None,
         };
         // Spaces around the value go to the call but not into the line.
-        let whole = value.trim() == value;
+        let whole = telling && value.trim() == value;
         (!secret(key) && !value.trim().is_empty()).then(|| Self {
             tool: tool.to_owned(),
             target: ApprovalTarget::Argument(value),

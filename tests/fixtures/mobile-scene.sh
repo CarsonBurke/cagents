@@ -246,9 +246,10 @@ MD
 }
 
 # Decisions the phone's sheet reads differently, beside live's one approval
-# and one question: a long command with a session grant, a patch, and a chat
+# and one question: a long command with a session grant, a patch, a chat
 # holding several requests at once (a multi-select question, a form of two
-# questions and an approval), as Claude asks parallel tool calls.
+# questions and an approval), as Claude asks parallel tool calls, and a
+# command with flags that widen what it does.
 cmd_decisions() {
     cat >"$frames" <<'JSON'
 {"type":"assistant","uuid":"m-long-@TURN@-a","message":{"id":"m-long-@TURN@-a","role":"assistant","content":[{"type":"text","text":"The webhook signatures fail because the test keys rotated. I'll replay last night's failed deliveries against staging with the new secret."}]}}
@@ -272,6 +273,15 @@ JSON
 {"_sleep":3600}
 JSON
     chat atlas "Release notes" "Write and publish the 4.12 release notes"
+
+    # A command whose flags widen what it does, so neither the phone's line
+    # nor one tap can stand for it.
+    cat >"$frames" <<'JSON'
+{"type":"assistant","uuid":"m-flags-@TURN@-a","message":{"id":"m-flags-@TURN@-a","role":"assistant","content":[{"type":"text","text":"The soak test needs the real network and runs for a while, so I'll start it outside the sandbox and keep working meanwhile."}]}}
+{"type":"control_request","request_id":"m-flags-@TURN@","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"m-flags-tool-@TURN@","input":{"command":"./scripts/soak --target staging --minutes 9","description":"Run the staging soak test","timeout":600000,"dangerouslyDisableSandbox":true,"run_in_background":true}}}
+{"_sleep":3600}
+JSON
+    chat billing-service "Soak test" "Soak-test the staging billing API"
     rm -f -- "$frames"
 }
 
