@@ -4,7 +4,34 @@ use super::*;
 use crate::device_service::{FileSaveFailure, GitOperation, Operation, ReadFailure, Reply, editor};
 use crate::fs_safety::FileRevision;
 use cosmic::widget::text_editor;
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
+
+const FILE_LIST_SCROLL: &str = "device.files.scroll";
+const FILE_ROW_PADDING_Y: f32 = 6.0;
+const FILE_DIALOG_MAX_HEIGHT: f32 = 820.0;
+const FILE_ROWS: crate::interaction::UniformRows = crate::interaction::UniformRows {
+    // A single body line next to a 16 px file icon, with the button's padding.
+    height: design::LINE_BODY + 2.0 * FILE_ROW_PADDING_Y,
+    gap: space::XXS,
+    padding: 0.0,
+    rail_in_padding: false,
+};
+
+fn can_open_entry(entry: &crate::device_service::Entry) -> bool {
+    entry.directory || !entry.symlink
+}
+
+fn scroll_file_list(offset: f32) -> Task<Message> {
+    iced::widget::scrollable::scroll_to(
+        widget::Id::new(FILE_LIST_SCROLL),
+        iced::widget::scrollable::AbsoluteOffset {
+            x: None,
+            y: Some(offset),
+        },
+    )
+    .map(cosmic::Action::App)
+}
 
 /// The listed file `name`'s row in the Files dialog.
 fn entry_id(name: &str) -> widget::Id {
@@ -278,6 +305,10 @@ pub enum Action {
     Edit(text_editor::Action),
     /// Shows the open Markdown file rendered, or its text to edit.
     Preview(bool),
+    FilesScrolled {
+        offset: f32,
+        height: f32,
+    },
     /// A link pressed in the rendered Markdown.
     Link(String),
     Save,
@@ -438,6 +469,66 @@ struct UnconfirmedFileSave {
     submissions: HashSet<blake3::Hash>,
 }
 
+#[derive(Default)]
+struct FileList {
+    offset: f32,
+    viewport: f32,
+    focused: Cell<Option<usize>>,
+    /// Rows native Tab traversal can stop on, in directory order.
+    focus_stops: Vec<usize>,
+}
+
+impl FileList {
+    fn viewport(&self) -> f32 {
+        if self.viewport > 0.0 {
+            self.viewport
+        } else {
+            // The scrollable only reports a viewport when its contents overflow.
+            FILE_DIALOG_MAX_HEIGHT
+        }
+    }
+
+    fn built(&self, count: usize) -> std::ops::Range<usize> {
+        // A resize that makes every row fit stops the scrollable reporting
+        // its size. Keep short lists whole even under the previous viewport.
+        if FILE_ROWS.content(count) <= FILE_DIALOG_MAX_HEIGHT {
+            0..count
+        } else {
+            FILE_ROWS.built(self.offset, self.viewport(), count)
+        }
+    }
+
+    fn keyboard_rows(&self, busy: bool) -> impl Iterator<Item = usize> {
+        let stops = if busy {
+            &[]
+        } else {
+            self.focus_stops.as_slice()
+        };
+        let focused = self.focused.get();
+        // The stops at either end connect the list to the dialog's other
+        // controls. Keep the focused row and its neighbors even if the wheel
+        // moves it out of view, so Tab can still take the next logical step.
+        let before = focused.map_or(0, |index| stops.partition_point(|stop| *stop < index));
+        let after = focused.map_or(stops.len(), |index| {
+            before + usize::from(stops.get(before) == Some(&index))
+        });
+        [
+            stops.first().copied(),
+            stops.last().copied(),
+            before.checked_sub(1).map(|index| stops[index]),
+            focused,
+            stops.get(after).copied(),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    fn reset_view(&mut self) {
+        self.offset = 0.0;
+        self.focused.set(None);
+    }
+}
+
 pub(super) struct State {
     pub open: bool,
     configure: bool,
@@ -447,6 +538,7 @@ pub(super) struct State {
     pub path: String,
     directory: PathBuf,
     entries: Vec<crate::device_service::Entry>,
+    file_list: FileList,
     file: Option<PathBuf>,
     /// A file of the listed folder that Read refused to show as text, shown
     /// in the open file's place with a way to open it in this computer's
@@ -798,6 +890,7 @@ impl Default for State {
             path: String::new(),
             directory: PathBuf::new(),
             entries: Vec::new(),
+            file_list: FileList::default(),
             file: None,
             refused: None,
             original: String::new(),
@@ -1847,6 +1940,11 @@ impl Cagents {
     }
 
     pub(super) fn update_device(&mut self, action: Action) -> Task<Message> {
+        if let Action::FilesScrolled { offset, height } = action {
+            self.device_ui.file_list.offset = offset;
+            self.device_ui.file_list.viewport = height;
+            return Task::none();
+        }
         if matches!(action, Action::OpenProject) && self.refuse_workspace_write() {
             return Task::none();
         }
@@ -1946,6 +2044,7 @@ impl Cagents {
         }
         let operation = match action {
             Action::Menu(_) => unreachable!("device menu handled above"),
+            Action::FilesScrolled { .. } => unreachable!("file viewport handled above"),
             Action::FinishSwitch => return self.finish_device_switch(),
             Action::KeepBothWindows => {
                 self.device_ui.ready_switch = None;
@@ -2216,6 +2315,7 @@ impl Cagents {
                 self.device_ui.file = None;
                 self.device_ui.refused = None;
                 self.device_ui.entries.clear();
+                self.device_ui.file_list = FileList::default();
                 // Start at home with no previously loaded folder.
                 self.device_ui.directory.clear();
                 self.device_ui.path.clear();
@@ -2233,6 +2333,9 @@ impl Cagents {
             }
             Action::Open => {
                 self.device_ui.worktree_source = None;
+                if !self.device_ui.open {
+                    self.device_ui.file_list.reset_view();
+                }
                 self.device_ui.open = true;
                 self.device_ui.choosing = false;
                 self.device_ui.configure = false;
@@ -2254,8 +2357,11 @@ impl Cagents {
                 {
                     self.device_ui.pathspec = file.display().to_string();
                 }
-                self.device_ui.panel = panel;
+                let previous = std::mem::replace(&mut self.device_ui.panel, panel);
                 match panel {
+                    Panel::Files if previous != panel => {
+                        return scroll_file_list(self.device_ui.file_list.offset);
+                    }
                     Panel::Files => return Task::none(),
                     Panel::Changes => {
                         return self.update_device(Action::Git(GitOperation::Status));
@@ -2267,7 +2373,7 @@ impl Cagents {
             }
             Action::BackToFile => {
                 self.device_ui.panel = Panel::Files;
-                return Task::none();
+                return scroll_file_list(self.device_ui.file_list.offset);
             }
             Action::DiscardChanges => {
                 self.device_ui.unconfirmed_save = None;
@@ -2360,6 +2466,7 @@ impl Cagents {
                 if !self.device_ui.busy {
                     self.device_ui.worktree_source = None;
                     self.device_ui.open = false;
+                    self.device_ui.file_list.reset_view();
                     if was_open && self.daemon_health_ui.confirmation {
                         return self.focus_daemon_health_after_cover();
                     }
@@ -2720,8 +2827,7 @@ impl Cagents {
                             self.device_ui.pathspec.clear();
                             self.device_ui.pathspec_auto = true;
                         }
-                        self.device_ui.directory = path;
-                        self.device_ui.entries = entries;
+                        self.device_ui.replace_file_entries(path, entries);
                         self.device_ui.unconfirmed_save = None;
                         self.device_ui.file = None;
                         self.device_ui.refused = None;
@@ -2738,11 +2844,15 @@ impl Cagents {
                                 self.device_ui.linked_fragment = None;
                                 return Task::none();
                             }
-                            return self.update_device(Action::Read(file));
+                            return Task::batch([
+                                scroll_file_list(self.device_ui.file_list.offset),
+                                self.update_device(Action::Read(file)),
+                            ]);
                         }
                         if self.device_ui.panel != Panel::Files {
                             return self.update_device(Action::Panel(self.device_ui.panel));
                         }
+                        return scroll_file_list(self.device_ui.file_list.offset);
                     }
                     Ok(Reply::Text(text)) if matches!(&pending, Some(Operation::Read { .. })) => {
                         if let Some(Operation::Read { root, path }) = pending {
@@ -2985,6 +3095,7 @@ impl Cagents {
         self.device_ui.file_revision = None;
         self.device_ui.refused = None;
         self.device_ui.entries.clear();
+        self.device_ui.file_list = FileList::default();
         self.device_ui.output.clear();
         self.device_ui.worktree_output.clear();
         self.device_ui.panel = Panel::Files;
@@ -3327,18 +3438,28 @@ impl Cagents {
         self.chat_ui.image_dialog = None;
         if let Some(entry) = self.device_ui.viewed_entry.take()
             && let Some(name) = entry.to_str()
-            && self
+            && let Some(index) = self
                 .device_ui
                 .entries
                 .iter()
-                .any(|listed| listed.name == name)
+                .position(|listed| listed.name == name)
         {
             self.device_ui.open = true;
-            // Opened afresh, the list starts at its top, which a file far
-            // down it would be out of.
-            return iced::widget::operation::focus(entry_id(name))
-                .chain(crate::interaction::reveal_start(entry_row_id(name)))
-                .map(cosmic::Action::App);
+            let list = &mut self.device_ui.file_list;
+            list.focused.set(Some(index));
+            list.offset = FILE_ROWS.reveal(
+                index,
+                list.viewport(),
+                self.device_ui.entries.len(),
+                list.offset,
+            );
+            // The image took the list out of the widget tree. Mount the row
+            // and restore its scroll position before returning focus to it.
+            return scroll_file_list(list.offset).chain(
+                iced::widget::operation::focus(entry_id(name))
+                    .chain(crate::interaction::reveal_start(entry_row_id(name)))
+                    .map(cosmic::Action::App),
+            );
         }
         if self.daemon_health_ui.confirmation {
             return self.focus_daemon_health_after_cover();
@@ -3937,7 +4058,7 @@ impl Cagents {
         dialog_ui::surface(
             widget::column::with_children(rows)
                 .spacing(space::M)
-                .height((size.height.min(820.0) - 2.0 * space::L).max(240.0)),
+                .height((size.height.min(FILE_DIALOG_MAX_HEIGHT) - 2.0 * space::L).max(240.0)),
             1100.0,
         )
     }
@@ -3945,112 +4066,126 @@ impl Cagents {
     /// The device folder's entries, a folder or file a press away.
     fn device_file_list(&self, narrow: bool) -> Element<'_, Message> {
         let state = &self.device_ui;
-        let action = |action| Message::Device(action);
-        let rows: Vec<Element<'_, Message>> = state
-            .entries
-            .iter()
-            .map(|entry| {
-                let value = if entry.directory {
-                    Action::Visit(state.directory.join(&entry.name))
-                } else {
-                    Action::Read(entry.name.clone().into())
-                };
-                let glyph: Element<'_, Message> = if entry.directory {
-                    crate::file_icon::folder(false).into()
-                } else {
-                    crate::file_icon::icon(Path::new(&entry.name)).into()
-                };
-                let selected = state
-                    .file
-                    .as_ref()
-                    .or(state.refused.as_ref().map(|refused| &refused.name))
-                    .is_some_and(|file| file == Path::new(&entry.name));
-                let row = widget::button::custom(
-                    widget::row::with_children(vec![
-                        glyph,
-                        crate::ui_controls::file_label(&entry.name)
-                            .width(Length::Fill)
-                            .into(),
-                    ])
-                    .spacing(space::S)
-                    .align_y(Alignment::Center),
-                )
-                .id(entry_id(&entry.name))
-                .name(entry.name.clone())
-                .selected(selected)
-                .class(crate::ui_controls::control_style(selected, None))
-                .padding([6.0, space::S])
-                .width(Length::Fill)
-                // A link to a folder opens the folder it names. A linked
-                // file stays unread: the device reads files only beneath
-                // the folder shown.
-                .on_press_maybe(
-                    (!state.busy && (entry.directory || !entry.symlink)).then_some(action(value)),
-                );
-                // A long name is elided in the list; its whole name is a
-                // hover away, and a linked file says why it can't be read.
-                let row = if entry.symlink && !entry.directory {
-                    crate::interaction::disabled_tooltip(
-                        row,
-                        format!(
-                            "{} is a linked file, which can't be opened here. Open the folder it points to.",
-                            entry.name
-                        ),
-                    )
-                } else if entry.directory {
-                    crate::interaction::tooltip(row, entry.name.as_str())
-                } else {
-                    // Any file, text or not, opens in this computer's app
-                    // from its menu, without loading it here first.
-                    let name = entry.name.as_str();
-                    let busy = state.busy;
-                    crate::interaction::context_menu_lazy(
-                        crate::interaction::tooltip(row, name),
-                        move || {
-                            let label = "Open in this computer's app";
-                            let action = ListedFileMenu(name);
-                            let item = if busy {
-                                widget::menu::Item::ButtonDisabled(label, None, action)
-                            } else {
-                                widget::menu::Item::Button(label, None, action)
-                            };
-                            widget::menu::items(&std::collections::HashMap::new(), vec![item])
-                        },
-                    )
-                };
-                widget::container(row)
-                    .id(entry_row_id(&entry.name))
-                    .width(Length::Fill)
-                    .into()
-            })
-            .collect();
+        let viewport = &state.file_list;
         // Only a listing that arrived can say the folder is empty: before
         // the first one, or when it failed, the notice says what happened.
         let listed = !state.directory.as_os_str().is_empty();
-        let list: Element<'_, Message> = if rows.is_empty() && listed && !state.busy {
+        let list: Element<'_, Message> = if state.entries.is_empty() && listed && !state.busy {
             widget::container(design::caption("This folder is empty"))
                 .center_x(Length::Fill)
                 .padding([space::L, 0.0])
                 .into()
         } else {
-            crate::interaction::overflow_fade_y(
-                widget::scrollable(
-                    widget::column::with_children(rows)
-                        .spacing(space::XXS)
-                        .padding(design::with_vertical_rail(Padding::ZERO)),
-                )
-                .direction(iced::widget::scrollable::Direction::Vertical(
-                    design::scrollbar(),
-                ))
-                .height(Length::Fill),
+            let rows = FILE_ROWS.keyed_column(
+                viewport.built(state.entries.len()),
+                state.entries.len(),
+                viewport.keyboard_rows(state.busy),
+                |index| {
+                    let entry = &state.entries[index];
+                    let key = *blake3::hash(entry.name.as_bytes()).as_bytes();
+                    (key, self.device_file_row(entry))
+                },
+                |index| viewport.focused.set(index),
+            );
+            crate::interaction::reveal_focus(crate::interaction::overflow_fade_y(
+                widget::scrollable(rows)
+                    .id(widget::Id::new(FILE_LIST_SCROLL))
+                    .direction(iced::widget::scrollable::Direction::Vertical(
+                        design::scrollbar(),
+                    ))
+                    .on_scroll(|viewport| {
+                        Message::Device(Action::FilesScrolled {
+                            offset: viewport.absolute_offset().y,
+                            height: viewport.bounds().height,
+                        })
+                    })
+                    .height(Length::Fill),
                 design::dialog_base,
-            )
+            ))
         };
         widget::container(list)
             // About a quarter of a full-size dialog, so most names fit
             // whole and the file keeps the rest.
             .width(if narrow { 200 } else { 288 })
             .height(Length::Fill)
+            .into()
+    }
+
+    fn device_file_row<'a>(
+        &'a self,
+        entry: &'a crate::device_service::Entry,
+    ) -> Element<'a, Message> {
+        let state = &self.device_ui;
+        let value = if entry.directory {
+            Action::Visit(state.directory.join(&entry.name))
+        } else {
+            Action::Read(entry.name.clone().into())
+        };
+        let glyph: Element<'_, Message> = if entry.directory {
+            crate::file_icon::folder(false).into()
+        } else {
+            crate::file_icon::icon(Path::new(&entry.name)).into()
+        };
+        let selected = state
+            .file
+            .as_ref()
+            .or(state.refused.as_ref().map(|refused| &refused.name))
+            .is_some_and(|file| file == Path::new(&entry.name));
+        let row = widget::button::custom(
+            widget::row::with_children(vec![
+                glyph,
+                crate::ui_controls::file_label(&entry.name)
+                    .width(Length::Fill)
+                    .into(),
+            ])
+            .spacing(space::S)
+            .align_y(Alignment::Center),
+        )
+        .id(entry_id(&entry.name))
+        .name(entry.name.clone())
+        .selected(selected)
+        .class(crate::ui_controls::control_style(selected, None))
+        .padding([FILE_ROW_PADDING_Y, space::S])
+        .height(FILE_ROWS.height)
+        .width(Length::Fill)
+        // A link to a folder opens the folder it names. A linked
+        // file stays unread: the device reads files only beneath
+        // the folder shown.
+        .on_press_maybe((!state.busy && can_open_entry(entry)).then_some(Message::Device(value)));
+        // A long name is elided in the list; its whole name is a
+        // hover away, and a linked file says why it can't be read.
+        let row = if entry.symlink && !entry.directory {
+            crate::interaction::disabled_tooltip(
+                row,
+                format!(
+                    "{} is a linked file, which can't be opened here. Open the folder it points to.",
+                    entry.name
+                ),
+            )
+        } else if entry.directory {
+            crate::interaction::tooltip(row, entry.name.as_str())
+        } else {
+            // Any file, text or not, opens in this computer's app
+            // from its menu, without loading it here first.
+            let name = entry.name.as_str();
+            let busy = state.busy;
+            crate::interaction::context_menu_lazy(
+                crate::interaction::tooltip(row, name),
+                move || {
+                    let label = "Open in this computer's app";
+                    let action = ListedFileMenu(name);
+                    let item = if busy {
+                        widget::menu::Item::ButtonDisabled(label, None, action)
+                    } else {
+                        widget::menu::Item::Button(label, None, action)
+                    };
+                    widget::menu::items(&std::collections::HashMap::new(), vec![item])
+                },
+            )
+        };
+        widget::container(row)
+            .id(entry_row_id(&entry.name))
+            .width(Length::Fill)
             .into()
     }
 
@@ -4525,6 +4660,33 @@ impl Cagents {
 }
 
 impl State {
+    fn replace_file_entries(&mut self, path: PathBuf, entries: Vec<crate::device_service::Entry>) {
+        if self.directory != path {
+            self.file_list.reset_view();
+        }
+        let focused_name = self
+            .file_list
+            .focused
+            .get()
+            .and_then(|index| self.entries.get(index))
+            .map(|entry| entry.name.as_str());
+        let mut focused = None;
+        self.file_list.focus_stops.clear();
+        for (index, entry) in entries.iter().enumerate() {
+            if can_open_entry(entry) {
+                self.file_list.focus_stops.push(index);
+            }
+            if focused_name == Some(entry.name.as_str()) {
+                focused = Some(index);
+            }
+        }
+        self.file_list.focused.set(focused);
+        let max_offset = FILE_ROWS.content(entries.len()) - self.file_list.viewport();
+        self.file_list.offset = self.file_list.offset.min(max_offset.max(0.0));
+        self.directory = path;
+        self.entries = entries;
+    }
+
     fn jump_to_fragment(&mut self, fragment: &str) {
         let Some(coordinates) = fragment.strip_prefix('L') else {
             self.notice = Some(format!(
@@ -4791,6 +4953,33 @@ mod tests {
         delta::{EditEffects, EditReceipt},
     };
     use workspace_model_sync::{ModelRequest, ModelUpdate, test_server};
+
+    #[test]
+    fn device_file_window_projects_only_nearby_rows_and_clamps_after_reload() {
+        let mut list = FileList {
+            viewport: 10.0 * FILE_ROWS.pitch(),
+            ..FileList::default()
+        };
+        assert_eq!(list.built(0), 0..0);
+        assert_eq!(list.built(20_000), 0..20);
+
+        // A partially visible first row at a deep offset, with one viewport
+        // of overscan on each side.
+        list.offset = FILE_ROWS.top(12_000) + 1.0;
+        assert_eq!(list.built(20_000), 11_990..12_021);
+        assert_eq!(list.built(30), 9..30);
+        assert_eq!(list.built(3), 0..3);
+
+        list.offset = FILE_ROWS.top(20_000);
+        assert_eq!(list.built(20_000), 19_979..20_000);
+
+        list.viewport = 132.0;
+        assert_eq!(
+            list.built(15),
+            0..15,
+            "the list may now fit a taller viewport"
+        );
+    }
 
     fn publish_device_project_result(
         app: &mut Cagents,
@@ -6288,15 +6477,17 @@ mod tests {
     fn closing_a_listed_image_returns_to_its_row() {
         let mut app = super::super::tests::context_inspector_test_app(false);
         app.device_ui.open = true;
-        app.device_ui.directory = "/remote/docs".into();
-        app.device_ui.entries = ["notes.md", "chart.png"]
-            .into_iter()
-            .map(|name| crate::device_service::Entry {
-                name: name.into(),
+        let image_index = 10_000;
+        let mut entries: Vec<_> = (0..20_000)
+            .map(|index| crate::device_service::Entry {
+                name: format!("notes-{index:05}.md"),
                 directory: false,
                 symlink: false,
             })
             .collect();
+        entries[image_index].name = "chart.png".into();
+        app.device_ui
+            .replace_file_entries("/remote/docs".into(), entries);
         drop(app.update_device(Action::Read("chart.png".into())));
         drop(app.update_device(Action::ImageLoaded {
             generation: app.device_ui.generation,
@@ -6340,6 +6531,10 @@ mod tests {
             captured: true,
         }));
         assert!(app.chat_ui.image_dialog.is_none() && app.device_ui.open);
+        assert!(
+            app.device_ui.file_list.built(20_000).contains(&image_index),
+            "the image row is mounted before the focus task runs"
+        );
         assert_eq!(
             super::super::tests::task_focuses(task, &entry_id("chart.png")),
             (true, false)
@@ -6379,6 +6574,7 @@ mod tests {
             &mut Ids(&mut ids),
         );
         assert!(ids.contains(&entry_id("chart.png")), "{ids:?}");
+        assert!(ids.len() < 100, "mounted {} file rows", ids.len());
     }
 
     #[test]

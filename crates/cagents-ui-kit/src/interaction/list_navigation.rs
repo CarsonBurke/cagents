@@ -10,6 +10,12 @@ use cosmic::{
     widget,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum RowKey {
+    SpaceBefore(usize),
+    Row([u8; 32]),
+}
+
 /// A scrolled list of rows of one height, `gap` apart, held `padding` in from
 /// its scrollable's edges (and off the scrollbar's rail).
 ///
@@ -89,15 +95,68 @@ impl UniformRows {
         if built.end < count {
             rows.push(room(count - built.end));
         }
-        let padding = iced::Padding::new(self.padding);
         widget::column::with_children(rows)
             .spacing(self.gap)
-            .padding(if self.rail_in_padding {
-                padding
-            } else {
-                design::with_vertical_rail(padding)
-            })
+            .padding(self.column_padding())
             .into()
+    }
+
+    /// Like [`Self::column`], with widget state kept by row identity as the
+    /// window moves. A few extra indices can stay mounted for native focus
+    /// traversal, with gaps wherever no widgets are needed.
+    pub fn keyed_column<'a, Message: 'a>(
+        self,
+        built: std::ops::Range<usize>,
+        count: usize,
+        retained: impl IntoIterator<Item = usize>,
+        mut row: impl FnMut(usize) -> ([u8; 32], Element<'a, Message>),
+        on_focus: impl Fn(Option<usize>) + 'a,
+    ) -> Element<'a, Message> {
+        let mut indices: Vec<_> = built
+            .chain(retained)
+            .filter(|index| *index < count)
+            .collect();
+        indices.sort_unstable();
+        indices.dedup();
+
+        let mut children = Vec::with_capacity(indices.len() + 2);
+        let mut sources = Vec::with_capacity(children.capacity());
+        let mut next = 0;
+        for index in indices.into_iter().chain([count]) {
+            if next < index {
+                children.push((
+                    RowKey::SpaceBefore(index),
+                    iced::widget::Space::new()
+                        .height(self.span(index - next))
+                        .into(),
+                ));
+                sources.push(None);
+            }
+            if index < count {
+                let (key, element) = row(index);
+                children.push((RowKey::Row(key), element));
+                sources.push(Some(index));
+            }
+            next = index + 1;
+        }
+
+        super::keyed_list::vertical_observed(
+            children,
+            self.gap,
+            self.column_padding(),
+            Some(Box::new(move |child| {
+                on_focus(child.and_then(|index| sources[index]))
+            })),
+        )
+    }
+
+    fn column_padding(self) -> iced::Padding {
+        let padding = iced::Padding::new(self.padding);
+        if self.rail_in_padding {
+            padding
+        } else {
+            design::with_vertical_rail(padding)
+        }
     }
 
     /// The scroll offset that reveals row `index` from `current`, in a view
