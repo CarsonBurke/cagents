@@ -475,8 +475,8 @@ down:
   whole: a command Codex asks to run as written in the session's own
   directory, a command Claude Code asks to run as written in its shell,
   whose directory a previous `cd` may have changed, or a Claude Code tool
-  call whose single argument is text. What the agent wrote around it, such as its reason, never
-  makes a summary whole.
+  call whose single argument is text. What the agent wrote around it,
+  such as its reason, never makes a summary whole.
 - a question with one field and at most two short choices, none described
   further, offers each choice. Claude Code describes every choice of its
   questions, so they offer nothing.
