@@ -1270,6 +1270,26 @@ fn a_permission_is_declined_by_its_kind_never_its_label() {
     assert!(acp.answer_declines(&request.id, "allow"));
     assert!(acp.answer_declines(&request.id, "never"));
     assert!(!acp.answer_declines("another-request", "never"));
+    // The reviewer's projection of these choices agrees with the actor.
+    use crate::permission_review::{Outcome, Verdict, VerdictKind, resolve};
+    for (action, outcome) in [("yes", Outcome::Approved), ("allow", Outcome::Denied)] {
+        let resolution = resolve(
+            &request,
+            &Verdict {
+                reference: "P1".into(),
+                decision: VerdictKind::Answer,
+                action: Some(action.into()),
+                answers: Vec::new(),
+                reason: "Test verdict".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(resolution.outcome, outcome);
+        assert_eq!(
+            outcome == Outcome::Denied,
+            acp.answer_declines(&request.id, action)
+        );
+    }
     // An action no option has cancels the request, which declines it.
     assert!(acp.answer_declines(&request.id, "cancel"));
     // One tap allows and refuses by the options' kinds: the refusal whose ID
