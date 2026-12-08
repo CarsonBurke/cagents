@@ -88,7 +88,7 @@ fn late_adoption_or_cache_report_cannot_confirm_actual_detach() {
         holder.acknowledged = Some(stream.acknowledgements.clone());
         let (finished, result) = crossbeam_channel::bounded(1);
         let waiter = thread::spawn(move || {
-            let outcome = holder.detach(Path::new("unused-typed-ack-fixture"), b"screen");
+            let outcome = holder.detach(Path::new("unused-typed-ack-fixture"), b"screen", None);
             finished.send((outcome, holder)).unwrap();
         });
         let (request, descriptors) = receive::<Request>(stream.peer.as_ref().unwrap())

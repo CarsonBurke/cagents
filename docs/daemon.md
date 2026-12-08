@@ -487,10 +487,19 @@ actors also reap tool processes that their provider left behind and that have
 exited, without signalling any process that is still running. They reap when a
 child exits, read from a signalfd, rather than on a timer, so an idle actor
 does not wake.
-The live emulator's screen before an unexpected crash is unavailable; the UI
-warns once for the affected pane, preserves subsequent output, and requests that
-foreground programs redraw through the PTY. That redraw temporarily toggles one
-pixel-size bit and restores the exact rows, columns, and pixel dimensions.
+On Linux, a registered terminal holder keeps up to 1 MiB of shared PTY
+history, plus a bounded list of emulator resizes and scrollback clears. The
+replacement daemon replays it from launch or from the last planned handover.
+It draws that history without repeating replies or bells, then processes
+the bytes the holder read while detached and resumes reading the same PTY.
+The shared history lives only as long as the holder.
+
+When the budget runs out, the holder cannot replay a byte suffix from the
+middle of an escape sequence or after a mode change. The pane marks the
+missing output after reattachment. The same fallback covers a changed
+terminal theme, an interrupted PTY read, and holders without shared history. The UI also warns once for that pane and requests a redraw
+from foreground programs. The redraw temporarily toggles one pixel-size
+bit and restores the exact rows, columns, and pixel dimensions.
 
 The rest of this section concerns the sessions that are restarted.
 

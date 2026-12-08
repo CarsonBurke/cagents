@@ -912,7 +912,7 @@ fn a_terminal_whose_root_exits_ends_its_output_without_an_error() {
     )
     .unwrap();
     nonblocking_writer(&File::from(held.master.duplicate().unwrap())).unwrap();
-    let reader = Reader::start(&held.master, 8, Vec::new()).unwrap();
+    let reader = Reader::start(&held.master, 8, Vec::new(), None).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut output = Vec::new();
     loop {
@@ -3746,7 +3746,7 @@ fn shutdown_bounds_a_root_that_ignores_hangup_and_preserves_graceful_exit() {
             // XNU waits for the master to drain before reporting the shell's
             // exit. Use the same cancellable reader as the normal worker.
             drop(reader);
-            let mut reader = Reader::start(&held.master, 8, Vec::new()).unwrap();
+            let mut reader = Reader::start(&held.master, 8, Vec::new(), None).unwrap();
             reader.task.discard_pending();
             let result = shutdown();
             reader.task.stop();

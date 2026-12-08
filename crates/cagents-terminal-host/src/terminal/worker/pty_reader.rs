@@ -17,7 +17,7 @@ use tokio::{
     sync::{Notify, oneshot},
 };
 
-use super::{PTY_READ_SIZE, PtyMessage, holder::PtyMaster};
+use super::{PTY_READ_SIZE, PtyMessage, crash_history::History, holder::PtyMaster};
 
 thread_local! {
     // A static array would put the entire scratch buffer in every thread's
@@ -73,8 +73,9 @@ impl Reader {
         master: &PtyMaster,
         capacity: usize,
         pending: Vec<u8>,
+        history: Option<Arc<History>>,
     ) -> Result<Self, String> {
-        let mut reader = Self::prepare(master, capacity, pending)?;
+        let mut reader = Self::prepare(master, capacity, pending, history)?;
         if let Some(start) = reader.task.start.take() {
             let _ = start.send(());
         }
@@ -87,18 +88,20 @@ impl Reader {
         master: &PtyMaster,
         capacity: usize,
         pending: Vec<u8>,
+        history: Option<Arc<History>>,
     ) -> Result<Self, String> {
         let file = master
             .duplicate()
             .map(File::from)
             .map_err(|error| format!("duplicate PTY descriptor for reading: {error}"))?;
-        Self::prepare_file(file, capacity, pending)
+        Self::prepare_file(file, capacity, pending, history)
     }
 
     pub(super) fn prepare_file(
         file: File,
         capacity: usize,
         pending: Vec<u8>,
+        history: Option<Arc<History>>,
     ) -> Result<Self, String> {
         let runtime = super::super::reactor::runtime()?;
         let master = {
@@ -123,7 +126,7 @@ impl Reader {
             let _finished = done_sender;
             let master = master;
             if started.await.is_ok() {
-                read_pty(&master, sender, stopped, &reader_flow).await;
+                read_pty(&master, sender, stopped, &reader_flow, history.as_deref()).await;
             }
         });
         #[cfg(test)]
@@ -150,6 +153,7 @@ async fn read_pty(
     sender: Sender<PtyMessage>,
     mut stopped: oneshot::Receiver<()>,
     flow: &Flow,
+    history: Option<&History>,
 ) {
     loop {
         // Only this task enqueues while active. Reserving space by checking
@@ -168,8 +172,14 @@ async fn read_pty(
             ready = master.readable() => ready,
         };
         let message = match ready {
-            Ok(mut ready) => match ready.try_io(|fd| read_message(fd.get_ref())) {
+            Ok(mut ready) => match ready.try_io(|fd| {
+                let file = fd.get_ref();
+                history
+                    .and_then(|history| history.read(file, PTY_READ_SIZE))
+                    .unwrap_or_else(|| read_message(file))
+            }) {
                 Ok(Ok(message)) => message,
+                Ok(Err(error)) if error.raw_os_error() == Some(libc::EIO) => PtyMessage::Eof,
                 Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
                 // The original readiness may have gone before this read.
                 Err(_would_block) => continue,
