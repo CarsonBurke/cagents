@@ -965,16 +965,21 @@ impl Cagents {
             .device_copies
             .remove(&id)
             .expect("the copy was just found");
-        self.resolve_notice(NoticeKey::DeviceCopy(id));
-        // The keyboard was on the notice that just went. The popup stays
-        // open for the answer, which takes the keyboard when it comes.
-        let refocused = self.refocus_notices();
         let EditedCopy {
             copy: path,
             name,
             hold,
             ..
         } = copy;
+        // In the question's place until the answer replaces it, so the
+        // notices stay open for that answer; the keyboard was on a choice
+        // that went with the question.
+        self.status = Some(TransientNotice::progress(
+            NoticeKey::DeviceCopy(id),
+            format!("Discarding your edits to {name}…"),
+        ));
+        self.report_status_notice();
+        let refocused = self.refocus_notices();
         let folder = folder(&path).to_owned();
         let discarded = Task::perform(
             async move {
@@ -1830,8 +1835,6 @@ pub(super) mod tests {
         });
         // The question replaces the notice whose button the keyboard was
         // on; the keyboard goes to keeping the edits.
-        // Another notice keeps the popup open once the question goes.
-        app.status = Some(TransientNotice::success("Revealed in file manager"));
         drop(app.update(Message::ChromeUi(chrome_ui::Action::ToggleNotices)));
         let focused = |app: &Cagents| app.focused_popup_control().unwrap_or_default();
         round(&mut app, ask.clone()).await;
@@ -1869,7 +1872,10 @@ pub(super) mod tests {
         changed(&mut app, id, "mine, more");
         assert!(matches!(state(&app, id), State::Sending));
         assert!(in_window(&app, id).is_none());
+        // It was the only notice, so the popup closed with it.
+        assert!(app.focused_popup_control().is_none());
         sent(&mut app, id, "mine, more", Sent::Failed("refused".into()));
+        drop(app.update(Message::ChromeUi(chrome_ui::Action::ToggleNotices)));
 
         // Rescued beside the copy, through the file manager.
         let rescued = folder.join("notes (copy).md");
@@ -1877,7 +1883,8 @@ pub(super) mod tests {
         round(&mut app, ask).await;
         round(&mut app, confirm).await;
         assert!(!app.device_copies.contains_key(&id));
-        // The keyboard stays in the notices, off the question that went.
+        // The notices stay open for the answer, with the keyboard in them,
+        // though the question was the only one.
         assert!(app.focused_popup_control().is_some());
         assert!(!test.copy.exists(), "the copy is gone");
         assert_eq!(
