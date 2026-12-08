@@ -1112,6 +1112,8 @@ impl State {
                 break;
             };
             entry.claim.set(Claim::HandedOver);
+            // Read before the parse can record this run's own time.
+            let expected = Duration::from_micros(entry.shared.parsed_in.load(Ordering::Relaxed));
             let handoff = Arc::new(Handoff::default());
             executor.spawn_blocking({
                 let handoff = handoff.clone();
@@ -1126,7 +1128,6 @@ impl State {
                     handoff.fill(result);
                 }
             });
-            let expected = Duration::from_micros(entry.shared.parsed_in.load(Ordering::Relaxed));
             handed.push((id.clone(), entry.run, handoff, expected));
         }
         let deadline = std::time::Instant::now() + budget;
@@ -1137,12 +1138,12 @@ impl State {
                 // A parse that took longer than what is left last time takes
                 // longer still now: waiting for it would hold the update for
                 // the whole budget and still leave it to arrive on its own.
-                let ready = if expected > left {
-                    None
+                // One that has already finished is still installed now.
+                match handoff.wait(if expected > left {
+                    Duration::ZERO
                 } else {
-                    handoff.wait(left)
-                };
-                match ready {
+                    left
+                }) {
                     Some(result) => Settled::Ready(id, run, Ready::new(result)),
                     None => Settled::Pending(cosmic::task::future(async move {
                         let result = handoff.arrival().await;
