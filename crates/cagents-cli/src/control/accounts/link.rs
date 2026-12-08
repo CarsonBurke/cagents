@@ -2,7 +2,7 @@
 //! never opens a provider home or submits a registry replacement.
 use super::super::*;
 use cagents::control::grammar::accounts::{
-    parse_link_home as parse_home, parse_link_provider as parse_provider,
+    parse_home_provider as parse_provider, parse_link_home as parse_home,
 };
 use cagents::{
     account::AccountId,

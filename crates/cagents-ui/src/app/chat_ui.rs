@@ -10700,12 +10700,10 @@ impl Cagents {
     /// Offers to restore `own`'s account after the daemon refused `card`
     /// because its account list does not name it, and asks for that at once.
     ///
-    /// Restoring is what the daemon does by itself for such a home, so the
-    /// refusal asks for it rather than waiting on a click or the daemon's next
-    /// look. Unless `again`, a later refusal for the same account keeps its
-    /// reason on screen and leaves retrying, or another account, to the
-    /// reader. A draft's message, back in its composer, is remembered to be
-    /// sent once the account is restored.
+    /// The refused start requests restoration of the conversation's account.
+    /// Unless `again`, a later refusal for the same account keeps its reason
+    /// on screen and leaves retrying, or another account, to the reader. A
+    /// draft's message is sent once the account is restored.
     fn offer_chat_account_restore(
         &mut self,
         card: CardId,

@@ -1,9 +1,9 @@
 //! Regression for #2118: a lost account registry leaves its managed homes,
-//! with their logins and histories, on disk. The daemon's startup sweep
-//! restores each home its provider confirms a login for, under its original
-//! key, and leaves every other one exactly as it was.
+//! with their histories on disk. Maintenance never launches a provider in
+//! those homes. A caller can restore a specific home under its original key.
 
 use super::account_lifecycle;
+use crate::account::remote::{Operation, RestoredHome, execute_reserved};
 use crate::account::{
     Account,
     home::Homes,
@@ -23,6 +23,7 @@ fn install_claude(program: &Path) {
         program,
         r#"#!/bin/sh
 home="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+: > "$home/provider-started"
 if [ ! -f "$home/login" ]; then
   if [ "$1" = auth ]; then echo '{"loggedIn": false}'; fi
   exit 1
@@ -47,14 +48,8 @@ fn sign_in(home: &Path, email: &str) {
     std::fs::write(home.join("login"), email).unwrap();
 }
 
-/// Directory creation times order the sweep; keep them distinct.
-fn create_home(homes: &Homes) -> (uuid::Uuid, std::path::PathBuf) {
-    std::thread::sleep(std::time::Duration::from_millis(20));
-    homes.create(Provider::Claude, None).unwrap()
-}
-
 #[test]
-fn startup_restores_signed_in_homes_a_lost_registry_no_longer_names() {
+fn unregistered_homes_are_only_probed_on_request() {
     if std::env::var_os(CHILD).is_none() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
@@ -64,7 +59,7 @@ fn startup_restores_signed_in_homes_a_lost_registry_no_longer_names() {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "host::account_restore_tests::startup_restores_signed_in_homes_a_lost_registry_no_longer_names",
+                "host::account_restore_tests::unregistered_homes_are_only_probed_on_request",
                 "--nocapture",
             ])
             .env_clear()
@@ -77,7 +72,10 @@ fn startup_restores_signed_in_homes_a_lost_registry_no_longer_names() {
             .env("XDG_STATE_HOME", root.join("state"))
             .env("XDG_RUNTIME_DIR", root)
             .env("TMPDIR", root)
-            .env("PATH", format!("{}:/usr/bin:/bin", root.join("bin").display()))
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", root.join("bin").display()),
+            )
             .status()
             .unwrap();
         assert!(status.success(), "account restore fixture failed");
@@ -85,19 +83,21 @@ fn startup_restores_signed_in_homes_a_lost_registry_no_longer_names() {
     }
     let homes = Homes::installation().unwrap();
     let store = Store::installation().unwrap();
-    let (plan, plan_home) = create_home(&homes);
+    let (plan, plan_home) = homes.create(Provider::Claude, None).unwrap();
     sign_in(&plan_home, "plan2@example.com");
     std::fs::write(plan_home.join("history.jsonl"), "saved conversation").unwrap();
-    let (copy, copy_home) = create_home(&homes);
+    let (copy, copy_home) = homes.create(Provider::Claude, None).unwrap();
     sign_in(&copy_home, "plan2@example.com");
-    let (system_copy, system_copy_home) = create_home(&homes);
+    let (system_copy, system_copy_home) = homes.create(Provider::Claude, None).unwrap();
     sign_in(&system_copy_home, "system@example.com");
-    // A sign-in that never finished: its home holds no login.
-    let (unfinished, unfinished_home) = create_home(&homes);
-    std::fs::write(unfinished_home.join("partial"), "left alone").unwrap();
+    // An external sign-in can allocate a new UUID directory before it is
+    // ready for cagents to register it.
+    let unfinished = uuid::Uuid::new_v4();
+    let unfinished_home = homes.path(Provider::Claude, unfinished);
+    std::fs::create_dir(&unfinished_home).unwrap();
     // A sign-in given up as a duplicate of a listed account keeps its home
     // and its login, but was never an account the list lost.
-    let (released, released_home) = create_home(&homes);
+    let (released, released_home) = homes.create(Provider::Claude, None).unwrap();
     sign_in(&released_home, "plan2@example.com");
     store
         .update(|registry| {
@@ -107,7 +107,7 @@ fn startup_restores_signed_in_homes_a_lost_registry_no_longer_names() {
         .unwrap();
     // One given up after releases were marked beside their homes: the list
     // that recorded it is gone, and only the marker remains.
-    let (marked, marked_home) = create_home(&homes);
+    let (marked, marked_home) = homes.create(Provider::Claude, None).unwrap();
     sign_in(&marked_home, "marked@example.com");
     homes.mark_released(Provider::Claude, marked).unwrap();
     let parked = homes
@@ -121,7 +121,6 @@ fn startup_restores_signed_in_homes_a_lost_registry_no_longer_names() {
             registry.set_label(&Account::system(Provider::Claude), Some("Work".into()))
         })
         .unwrap();
-    let unfinished_before = std::fs::read_dir(&unfinished_home).unwrap().count();
 
     let host = account_lifecycle::tests::host();
     // A requested restore waits out another control operation, such as the
@@ -147,7 +146,7 @@ fn startup_restores_signed_in_homes_a_lost_registry_no_longer_names() {
         drop(writer);
         waiting.join().unwrap().unwrap();
     }
-    // A restore already asking the provider about a home - the sweep's, say
+    // Another window restoring the same home
     // - neither holds up a shutdown or a chat's attachment, nor makes a
     // requested restore of the same home fail: that one waits for it.
     {
@@ -155,7 +154,7 @@ fn startup_restores_signed_in_homes_a_lost_registry_no_longer_names() {
             provider: Provider::Claude,
             key: plan,
         };
-        let sweeping = account_lifecycle::Reservation::for_operation(&host, &operation).unwrap();
+        let restoring = account_lifecycle::Reservation::for_operation(&host, &operation).unwrap();
         account_lifecycle::ensure_idle(&host).unwrap();
         assert!(account_lifecycle::Reservation::for_operation(&host, &operation).is_err());
         let waiting = {
@@ -165,30 +164,48 @@ fn startup_restores_signed_in_homes_a_lost_registry_no_longer_names() {
             })
         };
         std::thread::sleep(std::time::Duration::from_millis(300));
-        drop(sweeping);
+        drop(restoring);
         waiting.join().unwrap().unwrap();
     }
     let marker = released_home.with_file_name(format!(".released-{}", released.hyphenated()));
     std::fs::create_dir(&marker).unwrap();
-    let mut sweep = account_lifecycle::RestoreSweep::default();
-    assert!(account_lifecycle::restore_pass(
-        &std::sync::Arc::downgrade(&host),
-        &mut sweep
-    ));
-    assert!(sweep.deferred.is_empty(), "every home's check finished");
-    assert_eq!(
-        sweep.examined,
-        [(Provider::Claude, unfinished), (Provider::Claude, released)].into(),
-        "the sweep remembers the abandoned sign-in even if marking failed"
-    );
+    assert!(account_lifecycle::repair_released_home_markers_pass());
     assert!(!homes.is_released(Provider::Claude, released));
 
-    // The next pass retries the marker even though the home was examined.
+    // The next pass retries the marker. Neither pass runs the provider,
+    // even in a home that holds a login.
     std::fs::remove_dir(&marker).unwrap();
-    assert!(account_lifecycle::restore_pass(
-        &std::sync::Arc::downgrade(&host),
-        &mut sweep
-    ));
+    assert!(account_lifecycle::repair_released_home_markers_pass());
+    assert_eq!(store.load().unwrap(), before);
+    assert!(
+        std::fs::read_dir(&unfinished_home)
+            .unwrap()
+            .next()
+            .is_none()
+    );
+    for home in [
+        &plan_home,
+        &copy_home,
+        &system_copy_home,
+        &released_home,
+        &marked_home,
+    ] {
+        assert!(
+            !home.join("provider-started").exists(),
+            "a provider touched {home:?}"
+        );
+    }
+
+    for key in [plan, copy, system_copy] {
+        let operation = Operation::Restore {
+            provider: Provider::Claude,
+            key,
+        };
+        let reservation = account_lifecycle::reserve_restore(&host, &operation).unwrap();
+        let _: RestoredHome =
+            serde_json::from_value(execute_reserved(operation, &reservation).unwrap()).unwrap();
+    }
+    assert!(plan_home.join("provider-started").is_file());
 
     let registry = store.load().unwrap();
     assert!(registry.revision() > before.revision());
@@ -231,9 +248,11 @@ fn startup_restores_signed_in_homes_a_lost_registry_no_longer_names() {
         "a marked sign-in is not adopted without the list's record"
     );
     assert!(marked_home.join("login").exists());
-    assert_eq!(
-        std::fs::read_dir(&unfinished_home).unwrap().count(),
-        unfinished_before
+    assert!(
+        std::fs::read_dir(&unfinished_home)
+            .unwrap()
+            .next()
+            .is_none()
     );
     assert!(
         parked.join("login").exists(),
@@ -272,7 +291,7 @@ fn startup_restores_signed_in_homes_a_lost_registry_no_longer_names() {
             .lock()
             .unwrap()
             .is_empty(),
-        "no reservation outlives the sweep"
+        "no reservation outlives its request"
     );
     std::fs::remove_file(store.path()).unwrap();
     let lost = store.load().unwrap();

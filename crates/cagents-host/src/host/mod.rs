@@ -1801,9 +1801,9 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             .startup_recovery()
             .is_some();
     if !recovery_only
-        && let Err(error) = account_lifecycle::restore_unregistered_homes(Arc::downgrade(&host))
+        && let Err(error) = account_lifecycle::repair_released_home_markers(Arc::downgrade(&host))
     {
-        tracing::warn!(%error, "lost accounts will not be restored automatically");
+        tracing::warn!(%error, "released account markers will not be repaired automatically");
     }
     if !recovery_only {
         if let Err(error) = start_transcript_collection(Arc::downgrade(&host)) {
