@@ -9702,6 +9702,7 @@ fn an_attached_repository_pane_is_held_by_the_lifecycle() {
         app.lifecycle.state(card).map(|(_, residency)| residency),
         Some(&Residency::Hot)
     );
+    assert!(app.lifecycle.is_unbudgeted(card));
 }
 
 #[test]

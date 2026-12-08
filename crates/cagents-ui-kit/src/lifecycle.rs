@@ -271,7 +271,10 @@ impl LifecycleManager {
             .filter(|card| self.unbudgeted.contains(card) && self.is_cold(card))
             .collect();
         for card in waking {
-            self.hydrate(card, &mut actions);
+            // A card can be both visible and prefetched.
+            if self.is_cold(&card) {
+                self.hydrate(card, &mut actions);
+            }
         }
         let mut preemptible = None;
         for (card, on_screen) in candidates() {
@@ -442,6 +445,11 @@ impl LifecycleManager {
         }
         runtime.residency = Residency::Hibernated;
         true
+    }
+
+    /// Whether the card hibernates offscreen without holding a hot slot.
+    pub fn is_unbudgeted(&self, card: CardId) -> bool {
+        self.unbudgeted.contains(&card)
     }
 
     pub fn state(&self, card: CardId) -> Option<(&Exposure, &Residency)> {
@@ -830,6 +838,17 @@ mod tests {
         let woken: HashSet<_> = hydrated(&actions).into_iter().collect();
         assert_eq!(woken, HashSet::from([editor, editor_prefetch]));
         assert!(hibernated(&actions).is_empty());
+    }
+
+    #[test]
+    fn an_unbudgeted_card_both_visible_and_prefetched_wakes_once() {
+        let now = Instant::now();
+        let mut manager = LifecycleManager::new(LifecycleBudget::default());
+        let editor = CardId::new();
+        manager.register_unbudgeted(editor, Exposure::Visible, Residency::Hibernated, now);
+        let actions = manager.reconcile(&HashSet::from([editor]), &HashSet::from([editor]), now);
+        assert_eq!(hydrated(&actions), vec![editor]);
+        assert!(manager.is_unbudgeted(editor));
     }
 
     fn hibernated(actions: &[LifecycleAction]) -> Vec<CardId> {
