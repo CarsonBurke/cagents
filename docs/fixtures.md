@@ -914,7 +914,7 @@ the separate option below.
 | `child-errors` | `codex-child-errors.py` | reports subagent diagnostics before a failed turn. `failed-turn`, `retry`, `disconnect`, `closed-after-finish` and `auth-required` pick the neighbouring cases. `delete-with-pending-approval` deletes a child after it asks for command approval. `delete-with-late-approval` sends a second approval after deletion. `request-limit` leaves 130 approvals pending, two more than cagents holds. |
 | `terminal-escape` | `terminal-escape-codex.py` | streams terminal escapes; see the script for the file that completes the stream |
 | `usage-resets` | `codex-usage-resets.py` | reports invented usage and reset credits; consumes update only its private fixture state |
-| `permission-review` | `codex-permission-review.py` | asks to run a command and waits on its approval: "clean" asks to delete old builds outside the worktree, "deploy" to deploy to production, anything else to run the tests. The Permission reviewer's prompt gets its verdicts instead: approve the tests, deny the deletion, leave the deploy for the person |
+| `permission-review` | `codex-permission-review.py` | asks to run a command and waits on its approval: "clean" asks to delete old builds outside the worktree, "deploy" to deploy to production, anything else to run the tests. The Permission reviewer's prompt gets its verdicts instead: approve the tests, deny the deletion, leave the deploy for the person. A prompt whose words include "take your time" keeps the reviewer deciding for 25 seconds first |
 
 `start` copies the peers and their shared helpers into
 `TASK/fixture/libexec/codex`, since the peers load their transport from beside them, creates `home/.codex`, and

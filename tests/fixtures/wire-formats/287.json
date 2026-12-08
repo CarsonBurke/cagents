@@ -12060,6 +12060,10 @@
           {
             "Option": "Bytes"
           }
+        ],
+        [
+          "summary",
+          "Str"
         ]
       ]
     },
@@ -18959,6 +18963,10 @@
           {
             "Option": "Str"
           }
+        ],
+        [
+          "internal",
+          "Bool"
         ]
       ]
     },

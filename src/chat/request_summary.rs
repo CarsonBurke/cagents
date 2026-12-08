@@ -55,6 +55,33 @@ impl Request {
         self.summary_read_by(directory, |action| self.plain_answer_by_id(action))
     }
 
+    /// The first line of what [`Self::summary`] reads, at most
+    /// [`SUMMARY_CHARS`] characters and cut with an ellipsis: what a record
+    /// of the request keeps. A longer command's later lines are left out,
+    /// since a record outlasts the conversation and they may hold what it
+    /// should not keep. Empty when the request says nothing a line can carry.
+    pub fn headline(&self) -> String {
+        let text = self.reading(None).text;
+        let text = if text.is_empty() {
+            fallback(self)
+        } else {
+            text
+        };
+        let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+        let first = lines.next().unwrap_or_default();
+        let ending = if lines.next().is_some() { "…" } else { "" };
+        presentation::line_ending_with(first, ending, SUMMARY_CHARS)
+    }
+
+    fn reading(&self, directory: Option<&Path>) -> Read {
+        match self.kind {
+            RequestKind::Question => question(self),
+            RequestKind::Approval => approval(self, directory),
+            RequestKind::Plan => Read::part(first_line(scanned(&self.description)), 0),
+            RequestKind::Consent => Read::part(String::new(), 0),
+        }
+    }
+
     /// [`Self::summary`], offering one-tap answers as `read`, the provider's
     /// plain reading of each action by ID, reads them.
     pub fn summary_read_by(
@@ -62,12 +89,7 @@ impl Request {
         directory: Option<&Path>,
         read: impl Fn(&str) -> Option<PlainAnswer>,
     ) -> Option<RequestSummary> {
-        let Read { text, more, whole } = match self.kind {
-            RequestKind::Question => question(self),
-            RequestKind::Approval => approval(self, directory),
-            RequestKind::Plan => Read::part(first_line(scanned(&self.description)), 0),
-            RequestKind::Consent => Read::part(String::new(), 0),
-        };
+        let Read { text, more, whole } = self.reading(directory);
         let (text, whole) = if text.is_empty() {
             (fallback(self), false)
         } else {

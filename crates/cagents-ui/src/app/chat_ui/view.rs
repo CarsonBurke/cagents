@@ -4950,9 +4950,9 @@ impl Runtime {
                                         }),
                                         available,
                                         RequestSurface::Transcript,
-                                        permission_reviewer
-                                            .as_ref()
-                                            .map(|review| review.prompt(&request.id)),
+                                        permission_reviewer.as_ref().map(|review| {
+                                            (review.prompt(&request.id), review.error.clone())
+                                        }),
                                     )
                                     .map(move |message| {
                                         capture_document_link(message, target, &document)
@@ -5818,8 +5818,9 @@ impl Runtime {
         };
         let footer = crate::ui_controls::scrolling_popover(
             footer_row,
-            self.permission_picker
-                .then(|| self.permissions_view(available, content_width - 32.0)),
+            self.permission_picker.then(|| {
+                self.permissions_view(available, content_width - 32.0, permission_reviewer.clone())
+            }),
             widget::popover::Position::Top,
             // The footer only places the picker above itself: a press on it,
             // such as on its spend or status, is outside the picker, but for
@@ -9747,7 +9748,7 @@ pub(super) fn request_view<'a>(
     plan: Option<PlanView<'a>>,
     available: bool,
     surface: RequestSurface,
-    permission_reviewer: Option<crate::permission_review_ui::PromptReview>,
+    permission_reviewer: Option<(crate::permission_review_ui::PromptReview, Option<String>)>,
 ) -> Element<'a, Message> {
     // A plan is Markdown to read, not a question with material beside it.
     let (question, context) = if request.kind == chat::RequestKind::Plan {
@@ -9820,8 +9821,8 @@ pub(super) fn request_view<'a>(
         ));
     }
     rows.push(answers_view(target, request, answers, available, surface));
-    if let Some(review) = permission_reviewer {
-        rows.push(permission_reviewer_view(target, review));
+    if let Some((review, error)) = permission_reviewer {
+        rows.push(permission_reviewer_view(target, review, error));
     }
     widget::container(
         widget::column::with_children(rows)
@@ -9840,9 +9841,12 @@ pub(super) fn request_view<'a>(
 
 /// Whether the Permission reviewer will answer this prompt, with the
 /// session's own switch for it. Shown only while the reviewer is on.
+/// A failed change of the switch says why beneath it, since the person
+/// pressed it here.
 fn permission_reviewer_view<'a>(
     target: Target,
     review: crate::permission_review_ui::PromptReview,
+    error: Option<String>,
 ) -> Element<'a, Message> {
     use crate::permission_review_ui::PromptReview;
     let (note, switch, enabled) = match review {
@@ -9862,7 +9866,7 @@ fn permission_reviewer_view<'a>(
             true,
         ),
     };
-    widget::row::with_children(vec![
+    let row = widget::row::with_children(vec![
         design::caption(note)
             .class(cosmic::theme::Text::Custom(design::muted_text))
             .into(),
@@ -9872,8 +9876,18 @@ fn permission_reviewer_view<'a>(
     ])
     .spacing(step::GAP_S)
     .align_y(Alignment::Center)
-    .wrap()
-    .into()
+    .wrap();
+    match error {
+        Some(error) => widget::column::with_children(vec![
+            row.into(),
+            design::caption(error)
+                .class(cosmic::theme::Text::Custom(design::destructive_text))
+                .into(),
+        ])
+        .spacing(step::GAP_XS)
+        .into(),
+        None => row.into(),
+    }
 }
 
 /// What a pending plan's request draws beside the request itself.

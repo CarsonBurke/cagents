@@ -230,6 +230,7 @@ impl Fixture {
                     title_source: Default::default(),
                     ordinal: ordinal as u32,
                     checkout: None,
+                    internal: false,
                 })
                 .collect(),
             views: vec![
@@ -428,6 +429,7 @@ fn public_user_open_and_spawn_preserve_folder_identity_order_and_readiness_polic
                         title_source: *title_source,
                         ordinal: 9,
                         checkout: None,
+                        internal: false,
                     });
                     model_reply(peer, &created, result);
                 }
@@ -649,6 +651,7 @@ fn public_lists_remain_global_unauthenticated_reads_with_explicit_folder_filter_
                 title_source: Default::default(),
                 ordinal: 99,
                 checkout: None,
+                internal: false,
             });
             let peer = Peer::new(connected(), move |peer| {
                 if mode == "filtered" {

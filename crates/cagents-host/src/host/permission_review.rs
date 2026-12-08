@@ -750,6 +750,7 @@ impl Handle {
                 reason: resolution.reason,
                 at_ms: now,
                 reviewer: Some(turn.agent),
+                summary: review::summary(expected),
             };
             let decision =
                 self.answer_if_still_on(host, registry, key, expected, resolution.answer, decision);
@@ -1053,6 +1054,7 @@ fn timed_out(key: &Key, request: &chat::Request, reviewer: Option<AgentId>, now:
         reason: "No decision within a minute, so the prompt was left for you".into(),
         at_ms: now,
         reviewer,
+        summary: review::summary(request),
     }
 }
 
@@ -1096,6 +1098,7 @@ fn unanswered(
         reason: reason.into(),
         at_ms: now,
         reviewer,
+        summary: review::summary(request),
     }
 }
 

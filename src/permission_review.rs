@@ -183,6 +183,30 @@ pub struct Decision {
     pub reason: String,
     pub at_ms: u64,
     pub reviewer: Option<AgentId>,
+    /// What the prompt asked, in a line: the command's, the question's or the
+    /// plan's first line, cut short (see [`chat::Request::headline`]). Empty
+    /// when the prompt says nothing a line can carry, and for decisions
+    /// recorded before it was kept.
+    #[serde(default)]
+    pub summary: String,
+}
+
+impl Decision {
+    /// What the prompt asked, as a list of decisions names it: its line,
+    /// or its title when it has none.
+    pub fn asked(&self) -> &str {
+        if self.summary.is_empty() {
+            &self.prompt
+        } else {
+            &self.summary
+        }
+    }
+}
+
+/// What `request` asks, in a line, as a [`Decision`] records it: only its
+/// first line, kept as long as the decision is.
+pub fn summary(request: &chat::Request) -> String {
+    request.headline()
 }
 
 /// The transcript note that records `decision` in its session, shown where

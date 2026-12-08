@@ -118,6 +118,7 @@ impl RestoredWorkspace {
             title_source: Default::default(),
             ordinal: 1,
             checkout: None,
+            internal: false,
         });
         let mut view = View::empty(unrelated_channel);
         view.revision = 1;
@@ -160,6 +161,7 @@ impl RestoredWorkspace {
                 title_source: Default::default(),
                 ordinal: index as u32 + 2,
                 checkout: None,
+                internal: false,
             });
             let mut channel = View::empty(project.channel);
             channel.revision = 3;

@@ -96,6 +96,12 @@ pub struct ModelChannel {
     /// worktree of [`Self::repository`]. A recorded path can outlive its worktree.
     #[serde(default)]
     pub checkout: Option<PathBuf>,
+    /// Whether the daemon keeps this channel for an automation's own
+    /// sessions, such as the Permission reviewer's. The person never works
+    /// in it, so windows leave it out of every list of channels. Derived by
+    /// the daemon from the agents placed in the channel; never edited.
+    #[serde(default)]
+    pub internal: bool,
 }
 
 /// As derived, except that a client from before channels had a checkout is
@@ -597,6 +603,7 @@ impl WorkspaceModel {
                         title: title.clone(),
                         ordinal: PENDING_ORDINAL,
                         checkout: checkout.clone(),
+                        internal: false,
                     });
                 }
             }
@@ -1390,6 +1397,7 @@ mod tests {
             title_source: ChannelTitleSource::Manual,
             ordinal: 3,
             checkout: Some("/repo/worktrees/feature".into()),
+            internal: false,
         };
         #[derive(Deserialize)]
         struct OlderChannel {

@@ -506,7 +506,12 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// Version 285 appends the device image stamps of `IMAGE_STAMPS_PROTOCOL`.
 /// Version 286 appends `QueueDelivery::WithAgent`, restated for older clients;
 /// see `QUEUE_WITH_AGENT`.
-pub const PROTOCOL_VERSION: u16 = 286;
+/// Version 287 appends to a Permission reviewer decision the line its prompt
+/// asked, and to a workspace model channel whether it is internal: kept for
+/// an automation's own sessions, which windows leave out of their lists. No
+/// older client served here can ask the reviewer anything, and one from
+/// before channels had a checkout is sent channels without the mark.
+pub const PROTOCOL_VERSION: u16 = 287;
 pub const FILE_DOWNLOAD_PROTOCOL: u16 = 281;
 /// Version 284 appends the `ListPage` device operation and its
 /// `DirectoryPage` reply, which read a device folder a page at a time.

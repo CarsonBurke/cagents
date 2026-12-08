@@ -3005,10 +3005,12 @@ impl Cagents {
     /// newest first.
     fn channel_successor(&self, index: usize) -> (ProjectId, Option<ChannelId>) {
         let leaving = &self.durable.channels[index];
+        let internal = self.internal_channels();
         let stays = |channel: &ProjectChannel| {
             channel.id != leaving.id
                 && channel.project_id == leaving.project_id
                 && !self.channel_ui.is_deleting(channel.id)
+                && !internal.contains(&channel.id)
         };
         let rows = self.visible_sidebar_rows();
         let shown = || {
@@ -3053,6 +3055,42 @@ impl Cagents {
             leaving.project_id,
             below.or(above).map(|channel| channel.id),
         )
+    }
+
+    /// The channels the daemon keeps for automations' own sessions, such as
+    /// the Permission reviewer's. They hold its instructions, which quote
+    /// other sessions, not the person's work, so no list of channels shows
+    /// them and the workspace never stays in one.
+    pub(super) fn internal_channels(&self) -> HashSet<ChannelId> {
+        self.workspace_model
+            .channels
+            .iter()
+            .filter(|channel| channel.internal)
+            .map(|channel| channel.id)
+            .collect()
+    }
+
+    /// Leaves an internal channel the workspace was left in, such as one
+    /// selected before the daemon marked it, for the channel the sidebar
+    /// draws beside where its row would be.
+    pub(super) fn leave_internal_channel(&mut self) -> Task<Message> {
+        let Some(index) = self.durable.active_channel.and_then(|active| {
+            self.workspace_model
+                .channels
+                .iter()
+                .any(|channel| channel.id == active && channel.internal)
+                .then(|| {
+                    self.durable
+                        .channels
+                        .iter()
+                        .position(|channel| channel.id == active)
+                })
+                .flatten()
+        }) else {
+            return Task::none();
+        };
+        let (project_id, successor) = self.channel_successor(index);
+        self.land_after_channel(project_id, successor)
     }
 
     /// A scope that is going away cannot stay selected, and the workspace has
@@ -3248,9 +3286,15 @@ impl Cagents {
         let previews = &self.notification_ui.previews;
         let allow_previews = self.settings.notifications.message_previews;
         // One pass groups channels by project, keeping the durable vector's
-        // order, so the refresh stays linear in channels and cards.
+        // order, so the refresh stays linear in channels and cards. An
+        // internal channel gets no row.
+        let internal = self.internal_channels();
         let mut project_channels = HashMap::<_, Vec<_>>::new();
-        for channel in &durable.channels {
+        for channel in durable
+            .channels
+            .iter()
+            .filter(|channel| !internal.contains(&channel.id))
+        {
             project_channels
                 .entry(channel.project_id)
                 .or_default()
@@ -3666,6 +3710,7 @@ pub(in crate::app) mod tests {
                 title_source: Default::default(),
                 ordinal: home.creation_ordinal,
                 checkout: None,
+                internal: false,
             }],
             views: vec![View {
                 scope: Scope::Channel(home.channel),

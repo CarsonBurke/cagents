@@ -825,8 +825,10 @@ mod tests {
                 assert_eq!(after.remove(table).unwrap(), Vec::<Vec<_>>::new());
             }
             // Schema 30 adds each channel's checkout, which a channel made
-            // before it lacks: it works in the main checkout.
+            // before it lacks: it works in the main checkout. Schema 51 marks
+            // a channel internal, which none of these is.
             for channel in after.get_mut("channels").unwrap() {
+                assert_eq!(channel.pop(), Some(rusqlite::types::Value::Integer(0)));
                 assert_eq!(channel.pop(), Some(rusqlite::types::Value::Null));
             }
             // Schema 43 adds a nullable courier claim to each message.

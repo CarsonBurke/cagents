@@ -254,6 +254,7 @@ impl Listing {
                         title_source: Default::default(),
                         ordinal: 1,
                         checkout: None,
+                        internal: false,
                     }]
                 } else {
                     vec![]
@@ -740,6 +741,7 @@ fn accepted_wait_output(
                                         title_source: Default::default(),
                                         ordinal: 0,
                                         checkout: None,
+                                        internal: false,
                                     }],
                                     ..Default::default()
                                 },

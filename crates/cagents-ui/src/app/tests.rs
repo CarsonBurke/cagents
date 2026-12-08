@@ -2417,6 +2417,7 @@ fn shared_channel_edges_leave_every_channel_id_naming_one_node() {
         title: title.to_owned(),
         ordinal,
         checkout: None,
+        internal: false,
     };
 
     draw_frames(&mut app, 4, |app, frame| {

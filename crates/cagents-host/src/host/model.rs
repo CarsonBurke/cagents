@@ -90,7 +90,7 @@ mod views;
 mod workspace_snapshot_tests;
 mod worktree_repair;
 
-const SCHEMA_VERSION: u32 = 50;
+const SCHEMA_VERSION: u32 = 51;
 #[cfg(test)]
 const COMMAND_RUNTIME_TABLES: &[&str] = &[
     "command_project_defaults",
@@ -99,6 +99,7 @@ const COMMAND_RUNTIME_TABLES: &[&str] = &[
     "command_run_receipts",
 ];
 const BROWSER_OWNERS_SCHEMA: u32 = 39;
+const INTERNAL_CHANNELS_SCHEMA: u32 = 51;
 
 /// Wait for another connection's writer rather than failing at admission.
 /// Read-then-write transactions must start immediate so SQLite can use this
@@ -651,7 +652,12 @@ impl Registry {
         let channels = self
             .db
             .prepare(&format!(
-                "SELECT {CHANNEL_COLUMNS} FROM channels ORDER BY ordinal"
+                "SELECT {} FROM channels ORDER BY ordinal",
+                if version >= INTERNAL_CHANNELS_SCHEMA {
+                    CHANNEL_COLUMNS
+                } else {
+                    CHANNEL_COLUMNS_BEFORE_INTERNAL
+                }
             ))
             .map_err(|error| error.to_string())?
             .query_map([], channel_columns)
@@ -1400,7 +1406,11 @@ fn record_channel(
     Ok(())
 }
 
-const CHANNEL_COLUMNS: &str = "id, repository, title, ordinal, title_source, checkout";
+const CHANNEL_COLUMNS: &str = "id, repository, title, ordinal, title_source, checkout, internal";
+/// [`CHANNEL_COLUMNS`] of a published schema from before channels were
+/// marked internal (51), as a reopening daemon reads its predecessor's.
+const CHANNEL_COLUMNS_BEFORE_INTERNAL: &str =
+    "id, repository, title, ordinal, title_source, checkout, 0";
 
 /// A `channels` row as [`CHANNEL_COLUMNS`] selects it.
 struct ChannelColumns {
@@ -1410,6 +1420,7 @@ struct ChannelColumns {
     ordinal: i64,
     title_source: i64,
     checkout: Option<String>,
+    internal: bool,
 }
 
 fn channel_columns(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelColumns> {
@@ -1420,6 +1431,7 @@ fn channel_columns(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelColumns> 
         ordinal: row.get(3)?,
         title_source: row.get(4)?,
         checkout: row.get(5)?,
+        internal: row.get(6)?,
     })
 }
 
@@ -1437,6 +1449,7 @@ impl ChannelColumns {
             title: self.title,
             ordinal: self.ordinal as u32,
             checkout: self.checkout.map(PathBuf::from),
+            internal: self.internal,
         })
     }
 }
@@ -1793,6 +1806,12 @@ fn migrate_through(
         tx.execute_batch(views::store::OPERATIONS_BY_SCOPE)
             .map_err(|error| error.to_string())?;
         schema::migration_checkpoint(50)?;
+    }
+    // Mark the channels the Permission reviewer's sessions run in as
+    // internal, which windows leave out of their lists.
+    if version < INTERNAL_CHANNELS_SCHEMA && target >= INTERNAL_CHANNELS_SCHEMA {
+        permission_review::migrate_internal_channels(tx)?;
+        schema::migration_checkpoint(INTERNAL_CHANNELS_SCHEMA)?;
     }
     Ok(())
 }

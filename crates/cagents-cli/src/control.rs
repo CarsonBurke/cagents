@@ -4514,6 +4514,7 @@ mod tests {
             title_source: Default::default(),
             ordinal: 1,
             checkout: None,
+            internal: false,
         };
         let human = channel_list_human(&[&channel]);
         assert_eq!(human.lines().count(), 2);
@@ -4958,6 +4959,7 @@ mod tests {
                     title,
                     ordinal: 4,
                     checkout: None,
+                    internal: false,
                 }],
                 closed_projects: Vec::new(),
                 views: Vec::new(),
@@ -5910,6 +5912,7 @@ mod tests {
                     title: (*title).to_owned(),
                     ordinal: *ordinal,
                     checkout: None,
+                    internal: false,
                 })
                 .collect(),
             closed_projects: Vec::new(),

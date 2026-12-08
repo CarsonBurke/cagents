@@ -6676,6 +6676,7 @@ fn a_reviewed_answer_goes_only_to_the_request_it_read_and_notes_who_gave_it() {
         reason: reason.into(),
         at_ms: 1,
         reviewer: None,
+        summary: String::new(),
     };
     let review = |expected: super::super::Request, reason: &str| crate::chat::ReviewedAnswer {
         answer: Some(Command::Answer {

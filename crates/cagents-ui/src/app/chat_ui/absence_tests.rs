@@ -71,6 +71,7 @@ fn world() -> World {
             title_source: Default::default(),
             ordinal,
             checkout: None,
+            internal: false,
         });
         app.workspace_model.views.push(View {
             revision: 1,
@@ -120,6 +121,7 @@ fn unrelated_snapshot(world: &World, shape: Unrelated, step: u64) -> WorkspaceMo
                 title_source: Default::default(),
                 ordinal: 10 + step as u32,
                 checkout: None,
+                internal: false,
             });
             model.views.push(View {
                 revision: 1,

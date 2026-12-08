@@ -73,7 +73,7 @@ impl Cagents {
         }
     }
 
-    pub(super) fn open_session_link(&mut self, prefix: String) -> Task<Message> {
+    pub(in crate::app) fn open_session_link(&mut self, prefix: String) -> Task<Message> {
         if let Ok(session) = prefix.parse::<TerminalId>()
             && self.durable.cards.iter().any(|card| {
                 card.existence.is_open() && notification_ui::card_session(card) == Some(session)

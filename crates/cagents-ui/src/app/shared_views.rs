@@ -2789,7 +2789,10 @@ impl Cagents {
         crosses: bool,
         destination: &crate::workspace_model::ModelChannel,
     ) -> bool {
-        *source != Scope::Channel(destination.id)
+        // An internal channel holds an automation's own sessions; nothing
+        // the person works on moves there.
+        !destination.internal
+            && *source != Scope::Channel(destination.id)
             && (crosses || destination.repository == shown_in)
             && self
                 .workspace_model

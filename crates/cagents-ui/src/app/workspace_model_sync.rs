@@ -4293,6 +4293,7 @@ impl Cagents {
         phase.mark("reconcile_shared_views");
         if changed {
             self.refresh_sidebar_channels();
+            tasks.push(self.leave_internal_channel());
             tasks.push(self.sync_chrome());
         }
         // The reconcile oracle compares everything before this stage, which a

@@ -4308,6 +4308,7 @@ pub(in crate::app) mod tests {
                 title_source: Default::default(),
                 ordinal: 1,
                 checkout: None,
+                internal: false,
             });
 
             let (queued, publisher) = crate::app::workspace_model_sync::model_channel();
@@ -4541,6 +4542,7 @@ pub(in crate::app) mod tests {
                 title_source: Default::default(),
                 ordinal: 1,
                 checkout: None,
+                internal: false,
             };
             app.workspace_model.channels.push(row(confirmed));
             drop(app.handle_project_action(Action::Command {

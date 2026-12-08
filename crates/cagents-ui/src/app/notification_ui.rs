@@ -2995,6 +2995,7 @@ mod tests {
                 title_source: Default::default(),
                 ordinal: 0,
                 checkout: None,
+                internal: false,
             });
         app.chrome_ui
             .agent_labels

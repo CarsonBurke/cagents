@@ -360,6 +360,7 @@ mod tests {
                     title_source: Default::default(),
                     ordinal: 1,
                     checkout: None,
+                    internal: false,
                 })
                 .collect(),
             views: vec![View {
@@ -741,6 +742,7 @@ mod tests {
             title_source: Default::default(),
             ordinal: 3,
             checkout: None,
+            internal: false,
         });
         let served = model.clone();
         let expected = pane.clone();

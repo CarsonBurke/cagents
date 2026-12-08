@@ -5,6 +5,9 @@ use crate::permission_review_ui::{Action, Effect};
 
 impl Cagents {
     pub(super) fn update_permission_reviewer(&mut self, action: Action) -> Task<Message> {
+        if let Action::OpenSession(session) = action {
+            return self.open_session_link(session.to_string());
+        }
         let Some(Effect { sequence, request }) = self.permission_reviewer.update(action) else {
             return Task::none();
         };
@@ -27,6 +30,28 @@ impl Cagents {
                 result: Arc::new(result),
             }))
         })
+    }
+
+    /// The reviewer's card, naming the sessions open in this window.
+    pub(super) fn permission_reviewer_view(&self) -> Element<'_, Message> {
+        let titles: HashMap<crate::model::TerminalId, &str> = self
+            .durable
+            .cards
+            .iter()
+            .filter(|card| card.existence.is_open())
+            .filter_map(|card| {
+                Some((
+                    super::notification_ui::card_session(card)?,
+                    self.card_display_title(card),
+                ))
+            })
+            .collect();
+        self.permission_reviewer
+            .view(
+                |session| titles.get(&session).map(|title| (*title).to_owned()),
+                crate::chat::now_ms().unwrap_or(0),
+            )
+            .map(Message::PermissionReviewer)
     }
 
     /// Whether the reviewer answers the prompts of the conversation `target`
@@ -59,3 +84,65 @@ impl Cagents {
 /// How often a waiting prompt's reviewer status is read again: well within
 /// the minute the reviewer has to decide it.
 const REFRESH: Duration = Duration::from_secs(5);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{ChannelId, ProjectChannel};
+
+    fn rows(app: &Cagents) -> Vec<ChannelId> {
+        app.sidebar_model.projects[0]
+            .channels
+            .iter()
+            .map(|channel| channel.id)
+            .collect()
+    }
+
+    /// An internal channel, such as the reviewer's, gets no sidebar row, and
+    /// a workspace left in one moves to a channel the person works in.
+    #[test]
+    fn an_internal_channel_has_no_row_and_is_never_left_selected() {
+        let (mut app, person) = super::super::tests::alt_tab_test_app();
+        let reviewer = ChannelId::new();
+        let durable = Arc::make_mut(&mut app.durable);
+        let project = durable.channels[0].project_id;
+        durable.channels.push(ProjectChannel {
+            title_source: crate::model::ChannelTitleSource::Manual,
+            id: reviewer,
+            project_id: project,
+            title: crate::permission_review::NAME.into(),
+            ordinal: 1,
+            shared: false,
+            cards: Vec::new(),
+            focused: None,
+            checkout: None,
+        });
+        durable.active_channel = Some(reviewer);
+        let repository = app.sidebar_model.projects[0].repository.clone();
+        app.workspace_model
+            .channels
+            .push(crate::workspace_model::ModelChannel {
+                id: reviewer,
+                repository,
+                title: crate::permission_review::NAME.into(),
+                title_source: crate::model::ChannelTitleSource::Manual,
+                ordinal: 1,
+                checkout: None,
+                internal: false,
+            });
+        app.refresh_sidebar_channels();
+        assert_eq!(rows(&app).len(), 2, "an ordinary channel until marked");
+        drop(app.leave_internal_channel());
+        assert_eq!(app.durable.active_channel, Some(reviewer));
+
+        app.workspace_model.channels.last_mut().unwrap().internal = true;
+        app.refresh_sidebar_channels();
+        assert_eq!(rows(&app), vec![person]);
+        drop(app.leave_internal_channel());
+        assert_eq!(
+            app.durable.active_channel,
+            Some(person),
+            "the workspace leaves the channel it can no longer show"
+        );
+    }
+}
