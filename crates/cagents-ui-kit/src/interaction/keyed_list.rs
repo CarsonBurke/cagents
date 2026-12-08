@@ -1,35 +1,41 @@
 //! Stable child state with the standard layout's native accessibility tree.
 use super::*;
 use cosmic::iced::Padding;
-use std::hash::Hash;
+use std::{hash::Hash, rc::Rc};
 
 pub(super) fn view<'a, Message: 'a>(
     rows: Vec<([u8; 32], Element<'a, Message>)>,
     spacing: f32,
 ) -> Element<'a, Message> {
-    vertical_observed(rows, spacing, Padding::ZERO, None)
+    vertical_observed(rows, spacing, Padding::ZERO, None, None)
 }
+
+type ListPositions = (usize, Rc<[Option<usize>]>);
 
 pub(super) fn vertical_observed<'a, Key, Message: 'a>(
     rows: Vec<(Key, Element<'a, Message>)>,
     spacing: f32,
     padding: Padding,
     on_focus: Option<Box<dyn Fn(Option<usize>) + 'a>>,
+    positions: Option<ListPositions>,
 ) -> Element<'a, Message>
 where
     Key: Copy + Eq + Hash + 'static,
 {
     let (keys, children): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+    let mut column = widget::column::with_children(children)
+        .spacing(spacing)
+        .padding(padding)
+        .width(Length::Fill);
+    if let Some((count, positions)) = positions {
+        column = column.a11y_virtual_list(count, positions);
+    }
     Element::new(KeyedList {
         keys,
         on_focus: on_focus.map(|observe| {
             Box::new(move |_: &[Key], index| observe(index)) as FocusObserver<'a, Key>
         }),
-        content: widget::column::with_children(children)
-            .spacing(spacing)
-            .padding(padding)
-            .width(Length::Fill)
-            .into(),
+        content: column.into(),
     })
 }
 
