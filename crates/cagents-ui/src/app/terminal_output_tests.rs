@@ -152,7 +152,7 @@ enum ObservedInput {
 
 pub(super) struct Peer {
     _directory: tempfile::TempDir,
-    handle: HostedTerminalHandle,
+    pub(super) handle: HostedTerminalHandle,
     send: crossbeam_channel::Sender<ServerMessage>,
     stop: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
@@ -162,7 +162,7 @@ pub(super) struct Peer {
     observed: crossbeam_channel::Receiver<ObservedInput>,
 }
 impl Peer {
-    fn new(session: TerminalSession, proof: HostSessionProof) -> Self {
+    pub(super) fn new(session: TerminalSession, proof: HostSessionProof) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("output.sock");
         let listener = UnixListener::bind(&socket).unwrap();

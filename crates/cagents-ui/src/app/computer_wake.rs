@@ -9,7 +9,8 @@
 //!
 //! The tick only runs while something could be waiting on a wake: in a
 //! window on another device, whose link a sleep cuts, or while a
-//! conversation is on its way back or the daemon can't be reached.
+//! conversation or a terminal waits to rejoin, or the daemon can't be
+//! reached.
 use super::*;
 use std::time::{Duration, SystemTime};
 
@@ -53,6 +54,7 @@ impl Cagents {
         if crate::device::is_remote()
             || self.daemon_health_ui.health.unavailable()
             || self.chat_reattach_follows_any()
+            || !self.uncertain_terminal_proofs.is_empty()
         {
             Subscription::run(wakes).map(Message::ComputerWoke)
         } else {
@@ -66,11 +68,13 @@ impl Cagents {
         let now = Instant::now();
         // A device's projects are read again now rather than at the probe's
         // next turn, and the conversations that lost their connection are
-        // asked for again with their attempts restored.
+        // asked for again with their attempts restored, and the terminals
+        // that did rejoin what their daemon still hosts.
         if crate::device::is_remote() {
             self.device_ui.probe.answered(now);
         }
-        self.chat_computer_woke(now)
+        let chats = self.chat_computer_woke(now);
+        Task::batch([chats, self.rejoin_lost_terminals_after_wake()])
     }
 }
 
