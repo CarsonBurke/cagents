@@ -1033,12 +1033,12 @@ pub(super) mod tests {
         let test = writable("/remote/project", "notes.md", "original");
         let folder = folder(&test.copy);
         copy_edits::save_record(folder, &test.writable.record).unwrap();
-        let device = test.writable.record.device.clone();
+        let mut recovery = copy_edits::Recovery::new(&test.writable.record.device);
         let cache = folder.parent().unwrap().to_owned();
         let (checked, checks) = async_channel::bounded(1);
         let recovery = left_copies(
             move || {
-                let left = copy_edits::left_in(&cache, &device);
+                let left = recovery.scan(&cache);
                 let _ = checked.try_send(left.len());
                 left
             },
