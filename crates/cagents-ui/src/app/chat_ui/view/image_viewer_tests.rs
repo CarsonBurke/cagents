@@ -1527,12 +1527,31 @@ fn enter_held_on_close_leaves_the_draft_unsent() {
     window.focus(card_control_id(card, "chat-composer"));
     for _ in 0..3 {
         let (messages, _) = window.key(enter().repeat(true).event());
-        assert!(!sends(&messages), "{messages:?}");
+        assert!(messages.is_empty(), "{messages:?}");
     }
+    assert_eq!(chat_runtime(&app, card).composer.text(), "Ship it");
     window.key(release);
     let (messages, _) = window.key(enter().event());
     assert!(
         sends(&messages),
         "the composer's own Enter sends: {messages:?}"
     );
+}
+
+/// A held Tab that reaches the composer moves on past it, as through any
+/// other control: only the keys the composer would act on are held back.
+#[test]
+fn a_held_tab_moves_on_past_the_composer() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat(&mut app, Some("session"));
+    let composer = card_control_id(card, "chat-composer");
+    let mut window = Window::new(app.chat_view(card));
+    window.focus(composer.clone());
+    let tab = crate::app::tests::KeyPress::named(Named::Tab)
+        .code(keyboard::key::Code::Tab)
+        .repeat(true)
+        .event();
+    let (messages, captured) = window.key(tab);
+    assert!(!captured && messages.is_empty(), "{messages:?}");
+    assert_ne!(window.focused().and_then(|(id, _)| id), Some(composer));
 }

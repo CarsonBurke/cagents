@@ -1,4 +1,4 @@
-use crate::keyboard::{Event, key};
+use crate::keyboard::{Event, Key, key};
 
 /// The key a control saw go down while it had focus and has not yet seen
 /// released, so the control can tell the repeats of a key held on it from
@@ -18,6 +18,9 @@ impl Held {
     /// of a key that did not go down while it had focus.
     pub fn admits(&mut self, event: &Event, focused: bool) -> bool {
         match event {
+            // A modifier joining a held key, as Shift does to select while
+            // an arrow repeats, leaves that key repeating.
+            Event::KeyPressed { key, .. } if modifier(key) => true,
             Event::KeyPressed {
                 physical_key,
                 repeat: false,
@@ -42,14 +45,36 @@ impl Held {
     }
 }
 
+/// A key that only changes what the others mean.
+fn modifier(key: &Key) -> bool {
+    matches!(
+        key,
+        Key::Named(
+            key::Named::Shift
+                | key::Named::Control
+                | key::Named::Alt
+                | key::Named::AltGraph
+                | key::Named::Super
+                | key::Named::Meta
+                | key::Named::Hyper
+                | key::Named::Fn
+                | key::Named::CapsLock
+                | key::Named::NumLock
+        )
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keyboard::{Key, Location, Modifiers};
+    use crate::keyboard::{Location, Modifiers};
 
     fn press(code: key::Code, repeat: bool) -> Event {
         Event::KeyPressed {
-            key: Key::Unidentified,
+            key: match code {
+                key::Code::ShiftLeft => Key::Named(key::Named::Shift),
+                _ => Key::Unidentified,
+            },
             modified_key: Key::Unidentified,
             physical_key: key::Physical::Code(code),
             location: Location::Standard,
@@ -104,5 +129,13 @@ mod tests {
     fn an_unfocused_control_is_not_told_to_refuse() {
         let mut held = Held::default();
         assert!(held.admits(&press(key::Code::Enter, true), false));
+    }
+
+    #[test]
+    fn a_modifier_joining_a_held_key_leaves_it_repeating() {
+        let mut held = Held::default();
+        assert!(held.admits(&press(key::Code::ArrowRight, false), true));
+        assert!(held.admits(&press(key::Code::ShiftLeft, false), true));
+        assert!(held.admits(&press(key::Code::ArrowRight, true), true));
     }
 }

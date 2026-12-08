@@ -956,12 +956,10 @@ where
         // A key held down on the control that gave this editor focus keeps
         // repeating here: a held Enter would send or break lines in a draft
         // its press never reached.
-        if let Event::Keyboard(key) = event
-            && !state.held.admits(key, state.focus.is_some())
-        {
-            shell.capture_event();
-            return;
-        }
+        let refused = matches!(
+            event,
+            Event::Keyboard(key) if !state.held.admits(key, state.focus.is_some())
+        );
 
         if let Some(update) = Update::from_event(
             event,
@@ -971,6 +969,12 @@ where
             cursor,
             self.key_binding.as_deref(),
         ) {
+            // Taken but not acted on; a key the editor leaves alone, such
+            // as a held Tab moving on through the window, still passes.
+            if refused {
+                shell.capture_event();
+                return;
+            }
             match update {
                 Update::Click(click) => {
                     let action = match click.kind() {
