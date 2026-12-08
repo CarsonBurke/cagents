@@ -48,6 +48,11 @@ pub mod skills;
 mod work_hold;
 pub use work_hold::{BackgroundStops, Held, HeldSubagent, WorkHold};
 
+// The ACP adapter puts the permission kind in the option description, since
+// option IDs and names are assigned by the provider.
+pub const ACP_ALLOW_ONCE_DESCRIPTION: &str = "Allow this time";
+pub const ACP_REJECT_ONCE_DESCRIPTION: &str = "Refuse this time";
+
 /// Whether answering a request with `action` turns its work down rather than
 /// authorizing it.
 pub fn declines(action: &str) -> bool {

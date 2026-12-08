@@ -114,7 +114,7 @@ fn a_prompt_not_decided_within_the_window_stays_for_the_person() {
 }
 
 #[test]
-fn an_answer_whose_time_ran_out_while_others_were_sent_is_not_sent() {
+fn a_claimed_answer_carries_its_original_deadline() {
     let session = TerminalId::new();
     let (first, second) = (request("r1", "Push"), request("r2", "Tag"));
     let mut ledger = Ledger::default();
@@ -128,9 +128,11 @@ fn an_answer_whose_time_ran_out_while_others_were_sent_is_not_sent() {
     let (_, key, expected) = &turn.prompts[0];
     assert_eq!(
         ledger.claim(key, expected, ANSWER_WINDOW_MS - 1),
-        Claim::Current
+        Claim::Current {
+            deadline_ms: ANSWER_WINDOW_MS
+        }
     );
-    // Sending the first answer took the rest of the window.
+    // The second claim came after the same deadline.
     let (_, key, expected) = &turn.prompts[1];
     assert_eq!(ledger.claim(key, expected, ANSWER_WINDOW_MS), Claim::Late);
     assert_eq!(
@@ -267,12 +269,22 @@ fn a_claimed_prompt_is_decided_once() {
     assert!(ledger.turn_is_live());
     ledger.end_turn();
     let (_, key, expected) = &turn.prompts[0];
-    assert_eq!(ledger.claim(key, expected, 1_000), Claim::Current);
+    assert_eq!(
+        ledger.claim(key, expected, 1_000),
+        Claim::Current {
+            deadline_ms: ANSWER_WINDOW_MS
+        }
+    );
     // The answer was refused, so the prompt still waits: it stays the
     // person's rather than going to the reviewer again.
     ledger.observe([(session, prompt.clone())], none(), 2_000);
     assert!(ledger.due(2_000).is_empty());
-    assert_ne!(ledger.claim(key, expected, 2_000), Claim::Current);
+    assert_ne!(
+        ledger.claim(key, expected, 2_000),
+        Claim::Current {
+            deadline_ms: ANSWER_WINDOW_MS
+        }
+    );
 }
 
 #[test]
