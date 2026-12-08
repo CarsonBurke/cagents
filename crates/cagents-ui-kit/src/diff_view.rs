@@ -1678,6 +1678,10 @@ pub(crate) fn line_spans<'a, Link>(
     spans
 }
 
+/// How far toward its hue a version's row is tinted: as far as
+/// `design::diff_added_color` tints a change's.
+const VERSION_TONE: f32 = 0.22;
+
 /// The colours diff rows draw with, resolved from the theme once for a whole
 /// view rather than once per row.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1694,21 +1698,54 @@ pub struct DiffPalette {
 
 impl DiffPalette {
     pub fn new(theme: &cosmic::Theme) -> Self {
+        Self::toned(
+            theme,
+            diff_row_background(theme, DiffRowKind::Addition),
+            diff_row_background(theme, DiffRowKind::Deletion),
+            crate::design::success_color(theme),
+            crate::design::destructive_color(theme),
+        )
+    }
+
+    /// For two versions of a file that differ without either being wrong,
+    /// such as a conflict's: the lines only in one are tinted in a hue that
+    /// names their side rather than judging it, as success and failure would.
+    pub fn versions(theme: &cosmic::Theme) -> Self {
+        let palette = &theme.cosmic().palette;
+        let added: cosmic::iced::Color = palette.accent_blue.into();
+        let removed: cosmic::iced::Color = palette.accent_purple.into();
+        let tone = |hue| crate::design::mix(crate::design::base(theme), hue, VERSION_TONE);
+        Self::toned(theme, tone(added), tone(removed), added, removed)
+    }
+
+    /// Rows tinted `added` and `removed`, whose changed words are emphasised
+    /// in `added_hue` and `removed_hue`.
+    fn toned(
+        theme: &cosmic::Theme,
+        added: cosmic::iced::Color,
+        removed: cosmic::iced::Color,
+        added_hue: cosmic::iced::Color,
+        removed_hue: cosmic::iced::Color,
+    ) -> Self {
         let dark = theme.theme_type.is_dark();
         // Keep additions and deletions distinct without obscuring their text.
         let alpha = if dark { 0.24 } else { 0.18 };
-        let added = diff_row_background(theme, DiffRowKind::Addition);
-        let removed = diff_row_background(theme, DiffRowKind::Deletion);
         Self {
             context: diff_row_background(theme, DiffRowKind::Context),
             added,
             removed,
             added_emphasis: diff_tint(
-                diff_highlight_color(theme, DiffRowKind::Addition, alpha),
+                cosmic::iced::Color {
+                    a: alpha,
+                    ..added_hue
+                },
                 added,
             ),
             removed_emphasis: diff_tint(
-                diff_highlight_color(theme, DiffRowKind::Deletion, alpha),
+                cosmic::iced::Color {
+                    a: alpha,
+                    ..removed_hue
+                },
                 removed,
             ),
             foreground: theme.cosmic().on_bg_color().into(),
@@ -1769,22 +1806,6 @@ pub fn styled_line_spans<'a, Link>(
         span.color = Some(readable_diff_color(foreground, background));
     }
     spans
-}
-
-pub(crate) fn diff_highlight_color(
-    theme: &cosmic::Theme,
-    kind: DiffRowKind,
-    alpha: f32,
-) -> cosmic::iced::Color {
-    let mut color = match kind {
-        DiffRowKind::Addition => crate::design::success_color(theme),
-        DiffRowKind::Deletion => crate::design::destructive_color(theme),
-        DiffRowKind::Context | DiffRowKind::Modification => {
-            return cosmic::iced::Color::TRANSPARENT;
-        }
-    };
-    color.a = alpha;
-    color
 }
 
 fn color_over(
@@ -3133,10 +3154,14 @@ mod tests {
 
     #[test]
     fn faint_diff_syntax_remains_readable_over_both_highlight_layers() {
-        for theme in [cosmic::Theme::light(), cosmic::Theme::dark()] {
+        let themes = [cosmic::Theme::light(), cosmic::Theme::dark()];
+        let palettes = themes
+            .iter()
+            .flat_map(|theme| [DiffPalette::new(theme), DiffPalette::versions(theme)]);
+        for palette in palettes {
             for kind in [DiffRowKind::Addition, DiffRowKind::Deletion] {
-                let row = diff_row_background(&theme, kind);
-                let highlight = color_over(diff_highlight_color(&theme, kind, 0.18), row);
+                let row = palette.row_background(kind);
+                let highlight = palette.emphasis(kind);
                 let faint = cosmic::iced::Color::from_rgba(0.6, 0.6, 0.6, 0.7);
                 for background in [row, highlight] {
                     let foreground = readable_diff_color(faint, background);

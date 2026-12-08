@@ -3680,6 +3680,7 @@ impl Cagents {
                     state.directory.parent().is_some(),
                 ),
                 crate::ui_controls::field::text("Directory", &state.path)
+                    .id(widget::Id::new(DIRECTORY_ID))
                     .on_input(|value| Message::Device(Action::Path(value)))
                     .on_submit_maybe(
                         state
@@ -4271,6 +4272,8 @@ impl Cagents {
 }
 
 const WORKTREE_BRANCH_ID: &str = "device.worktree.branch";
+/// The focus identity of the field naming the directory the dialog lists.
+pub(super) const DIRECTORY_ID: &str = "device.directory";
 const CHOOSER_FOLDER_ID: &str = "device.project-chooser.folder";
 
 /// The name a project opened on a device gets: its checkout's folder, not a
@@ -4545,6 +4548,12 @@ impl State {
         Some(format!("Waiting to go to {folder}…"))
     }
     /// A read can be abandoned; a write or Git change must be seen through.
+    /// Whether it asks where to create a worktree, in place of anything
+    /// else it would show.
+    pub(super) fn asks_for_worktree(&self) -> bool {
+        self.worktree_source.is_some()
+    }
+
     pub(super) fn can_close(&self) -> bool {
         !self.busy
             || self.image.is_some()

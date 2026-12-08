@@ -15730,6 +15730,9 @@ impl Cagents {
         if let Some(action) = self.automation_ui.keep_draft_action() {
             return self.update_automation_ui(action);
         }
+        if self.device_copy_comparison_shown() {
+            return self.close_device_copy_comparison();
+        }
         if self.device_ui.open {
             return self.update_device(device_ui::Action::Close);
         }
@@ -17621,9 +17624,7 @@ impl Cagents {
         if self.device_ui.open {
             return Some(dialog_ui::overlay(
                 self.device_dialog(),
-                self.device_ui
-                    .can_close()
-                    .then_some(Message::Device(device_ui::Action::Close)),
+                self.device_dialog_dismissal(),
                 1.0,
             ));
         }

@@ -4,18 +4,17 @@
 //! person may read before choosing which to keep.
 use super::*;
 use crate::app::device_ui::diff::{self, Prepared};
+use crate::diff_view::{DiffPalette, DiffRowKind};
 use chat_ui::patch_view;
 use std::sync::atomic::AtomicU64;
 
 /// Reads outlive the comparison that asked for them, so each belongs to this
 /// process rather than to one dialog.
 static NEXT_READ: AtomicU64 = AtomicU64::new(1);
-/// About how wide a character of the comparison's explanation is, and how
-/// tall its lines are, for the room its scrolled region leaves it.
-const EXPLANATION_ADVANCE: f32 = 7.5;
-const EXPLANATION_LINE_HEIGHT: f32 = 20.0;
 /// The focus identity of the control that leaves the comparison.
 const LEAVE_ID: &str = "device-dialog.comparison.leave";
+/// Below this width the comparison's choices wrap under the way out.
+const NARROW_WIDTH: f32 = 640.0;
 
 /// A copy in conflict, compared with the device's version in the device
 /// dialog, in place of its tools.
@@ -167,7 +166,7 @@ impl Cagents {
 
     /// Leaves whatever copy's comparison the dialog shows, for the banner
     /// it was asked from or the dialog it opened.
-    pub(super) fn close_device_copy_comparison(&mut self) -> Task<Message> {
+    pub(in crate::app) fn close_device_copy_comparison(&mut self) -> Task<Message> {
         let Some(id) = self
             .device_ui
             .comparison
@@ -183,6 +182,91 @@ impl Cagents {
         left
     }
 
+    /// Puts the keyboard, which was on a choice about the copy `chose` that
+    /// went with its banner, where [`Self::device_copy_focus_after`] says.
+    pub(super) fn refocus_after_device_copy_choice(
+        &self,
+        chose: uuid::Uuid,
+        waiting: &[uuid::Uuid],
+    ) -> Task<Message> {
+        match self.device_copy_focus_after(chose, waiting) {
+            Some(target) => {
+                iced::widget::operation::focus(widget::Id::new(target)).map(cosmic::Action::App)
+            }
+            None => Task::none(),
+        }
+    }
+
+    /// Where the keyboard goes once a choice about the copy `chose` took its
+    /// banner from the device dialog: the first choice of the banner that
+    /// took its place among those `waiting` showed, or, with none left, the
+    /// comparison's way out or the dialog's directory field. Nowhere while
+    /// the banner stays.
+    fn device_copy_focus_after(&self, chose: uuid::Uuid, waiting: &[uuid::Uuid]) -> Option<String> {
+        if !self.device_ui.open || !self.device_copy_choices(chose).is_empty() {
+            return None;
+        }
+        let compared = self
+            .device_copy_comparison_shown()
+            .then(|| {
+                self.device_ui
+                    .comparison
+                    .as_ref()
+                    .map(|comparison| comparison.id)
+            })
+            .flatten();
+        let banner = |&id: &uuid::Uuid| {
+            if id == chose || Some(id) == compared {
+                return None;
+            }
+            let (_, _, _, choice) = self.device_copy_choices(id).into_iter().next()?;
+            Some(banner_choice_id(id, choice))
+        };
+        let position = waiting
+            .iter()
+            .position(|&id| id == chose)
+            .unwrap_or(waiting.len());
+        let next = waiting[position..]
+            .iter()
+            .find_map(banner)
+            .or_else(|| waiting[..position].iter().rev().find_map(banner));
+        Some(next.unwrap_or_else(|| {
+            if compared.is_some() {
+                LEAVE_ID.to_owned()
+            } else {
+                device_ui::DIRECTORY_ID.to_owned()
+            }
+        }))
+    }
+
+    /// Whether the device dialog shows a copy's comparison in place of its
+    /// tools.
+    pub(in crate::app) fn device_copy_comparison_shown(&self) -> bool {
+        self.device_ui.open
+            && !self.device_ui.asks_for_worktree()
+            && self
+                .device_ui
+                .comparison
+                .as_ref()
+                .is_some_and(|comparison| {
+                    self.device_copies
+                        .get(&comparison.id)
+                        .is_some_and(|copy| matches!(copy.state, State::Conflict(_)))
+                })
+    }
+
+    /// What dismissing the device dialog, with Escape or a click beside it,
+    /// does: what the comparison's Back or Close does while it shows one,
+    /// and otherwise closes the dialog, when it can close.
+    pub(in crate::app) fn device_dialog_dismissal(&self) -> Option<Message> {
+        if self.device_copy_comparison_shown() {
+            return Some(Message::DeviceCopy(Event::CloseComparison));
+        }
+        self.device_ui
+            .can_close()
+            .then_some(Message::Device(device_ui::Action::Close))
+    }
+
     /// The comparison the device dialog shows in place of its tools, `size`
     /// at most.
     pub(in crate::app) fn device_copy_comparison_layout(
@@ -195,36 +279,45 @@ impl Cagents {
             return None;
         }
         let device = &copy.record.device;
-        let mut context = Vec::with_capacity(3);
+        let mut header = vec![
+            design::heading(copy.name.as_str())
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                .into(),
+        ];
         if let Some(directory) = copy
             .record
             .path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
         {
-            context.push(directory.display().to_string());
+            header.push(
+                design::caption(directory.display().to_string())
+                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                    .into(),
+            );
         }
-        context.push(format!("{device}'s version → this computer's copy"));
-        if let Some((added, removed)) = comparison.prepared.as_ref().and_then(Prepared::counts) {
-            context.push(format!("+{added} −{removed}"));
-        }
-        let header = widget::column::with_children(vec![
-            design::heading(copy.name.as_str())
-                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                .into(),
-            design::caption(context.join(" · "))
-                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                .into(),
+        // Neither version is wrong, so each side's lines are told apart by
+        // a hue the key names rather than by red and green.
+        let counts = comparison.prepared.as_ref().and_then(Prepared::counts);
+        let key = widget::flex_row(vec![
+            side_key(
+                DiffRowKind::Deletion,
+                format!("Only in {device}'s version"),
+                counts.map(|(_, removed)| removed),
+            ),
+            side_key(
+                DiffRowKind::Addition,
+                "Only in this computer's copy".to_owned(),
+                counts.map(|(added, _)| added),
+            ),
         ])
-        .spacing(space::XXS);
-        let explanation = format!(
-            "Lines marked + are only in this computer's copy, and lines marked − only in \
-             {device}'s version. Keeping {device}'s version loses the + lines; saving this \
-             computer's version loses the − lines."
-        );
-        let explanation_len = explanation.chars().count();
-        let explanation =
-            design::body(explanation).wrapping(iced::widget::text::Wrapping::WordOrGlyph);
+        .spacing(space::XS as u16)
+        .row_spacing(space::XS as u16);
+        let explanation = design::body(format!(
+            "Keeping {device}'s version loses the lines only in this computer's copy; saving \
+             this computer's version loses the lines only in {device}'s."
+        ))
+        .wrapping(iced::widget::text::Wrapping::WordOrGlyph);
         let width = size.width.min(diff::MAX_WIDTH);
         let body_width = (width - 2.0 * space::L - design::SCROLLBAR_GUTTER).max(1.0);
         let body: Element<'_, Message> = match (&copy.local, &comparison.prepared) {
@@ -232,6 +325,7 @@ impl Cagents {
                 &comparison.view,
                 body_width,
                 self.settings.editor_syntax_theme,
+                patch_view::Sides::Versions,
                 |event| Message::DeviceCopy(Event::CompareView(event)),
             ),
             (Change::Text(_), None) => design::body("Comparing the two versions…").into(),
@@ -245,48 +339,68 @@ impl Cagents {
         } else {
             "Back"
         };
-        let mut actions: Vec<Element<'_, Message>> = vec![
-            crate::ui_controls::button::secondary(leave)
-                .id(widget::Id::new(LEAVE_ID))
-                .on_press(Message::DeviceCopy(Event::CloseComparison))
+        let leave = crate::ui_controls::button::secondary(leave)
+            .id(widget::Id::new(LEAVE_ID))
+            .on_press(Message::DeviceCopy(Event::CloseComparison))
+            .into();
+        let choices = self
+            .device_copy_conflict_choices(comparison.id)
+            .into_iter()
+            .map(|(label, name, message, _)| {
+                crate::ui_controls::button::secondary(label)
+                    .name(name)
+                    .on_press(message)
+                    .into()
+            });
+        // Where the choices fit beside it, the way out stands apart from
+        // them; in a narrow window they wrap under it.
+        let actions: Element<'_, Message> = if width >= NARROW_WIDTH {
+            widget::row::with_children(
+                std::iter::once(leave)
+                    .chain(std::iter::once(
+                        widget::Space::new().width(Length::Fill).into(),
+                    ))
+                    .chain(choices)
+                    .collect::<Vec<_>>(),
+            )
+            .spacing(space::S)
+            .align_y(Alignment::Center)
+            .into()
+        } else {
+            widget::flex_row(std::iter::once(leave).chain(choices).collect())
+                .spacing(space::S as u16)
+                .row_spacing(space::S as u16)
+                .into()
+        };
+        // Banners for the other copies waiting on the person, which the
+        // comparison would otherwise hide until they leave it.
+        let mut content = self.device_copy_banners_except(Some(comparison.id));
+        content.extend([
+            widget::column::with_children(header)
+                .spacing(space::XXS)
                 .into(),
-            widget::Space::new().width(Length::Fill).into(),
-        ];
-        actions.extend(
-            self.device_copy_conflict_choices(comparison.id)
-                .into_iter()
-                .map(|(label, name, message, _)| {
-                    crate::ui_controls::button::secondary(label)
-                        .name(name)
-                        .on_press(message)
-                        .into()
-                }),
-        );
-        // About how many lines the explanation wraps to at this width.
-        let lines = (explanation_len as f32 * EXPLANATION_ADVANCE / (width - 2.0 * space::L))
-            .ceil()
-            .max(1.0);
-        let height =
-            (size.height - diff::CHROME_HEIGHT - lines * EXPLANATION_LINE_HEIGHT - space::M)
-                .max(120.0);
-        Some(dialog_ui::surface(
-            widget::column::with_children(vec![
-                header.into(),
-                explanation.into(),
-                dialog_ui::scrolled_region(body, height),
-                widget::row::with_children(actions)
-                    .spacing(space::S)
-                    .align_y(Alignment::Center)
-                    .into(),
-            ])
-            .spacing(space::M),
+            key.into(),
+            explanation.into(),
+            body,
+        ]);
+        // However short the window, the choices stay in reach and the rest
+        // scrolls.
+        Some(dialog_ui::scrolling_surface_with_actions(
+            widget::column::with_children(content).spacing(space::M),
+            actions,
             width,
+            size.height,
         ))
     }
 
     /// The device dialog's banners: one for each copy waiting on the person,
     /// saying what its notice in the window says, with its choices.
     pub(in crate::app) fn device_copy_banners(&self) -> Vec<Element<'_, Message>> {
+        self.device_copy_banners_except(None)
+    }
+
+    /// The copies waiting on the person, in the order their banners show.
+    pub(super) fn device_copies_waiting(&self) -> Vec<uuid::Uuid> {
         let mut waiting: Vec<_> = self
             .device_copies
             .iter()
@@ -294,9 +408,15 @@ impl Cagents {
             .filter(|&(_, id)| !self.device_copy_choices(id).is_empty())
             .collect();
         waiting.sort_unstable();
-        waiting
+        waiting.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// The banners of [`Self::device_copy_banners`] but `except`'s.
+    fn device_copy_banners_except(&self, except: Option<uuid::Uuid>) -> Vec<Element<'_, Message>> {
+        self.device_copies_waiting()
             .into_iter()
-            .filter_map(|(_, id)| {
+            .filter(|&id| Some(id) != except)
+            .filter_map(|id| {
                 // What the window says, such as why keeping the device's
                 // version failed, until it is dismissed.
                 let key = NoticeKey::DeviceCopy(id);
@@ -344,6 +464,36 @@ impl Cagents {
             })
             .collect()
     }
+}
+
+/// The key to the side whose lines are drawn as `kind`: its marker and
+/// label on their tint, with how many lines it alone holds once that's known.
+fn side_key<'a>(kind: DiffRowKind, label: String, lines: Option<u32>) -> Element<'a, Message> {
+    let marker = if kind == DiffRowKind::Addition {
+        "+"
+    } else {
+        "−"
+    };
+    let label = match lines {
+        Some(1) => format!("{marker} {label} · 1 line"),
+        Some(lines) => format!("{marker} {label} · {lines} lines"),
+        None => format!("{marker} {label}"),
+    };
+    widget::container(design::caption(label))
+        .padding([space::XXS, space::XS])
+        .class(cosmic::theme::Container::custom(move |theme| {
+            widget::container::Style {
+                background: Some(iced::Background::Color(
+                    DiffPalette::versions(theme).row_background(kind),
+                )),
+                border: iced::Border {
+                    radius: theme.cosmic().corner_radii.radius_s.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        }))
+        .into()
 }
 
 #[cfg(test)]
@@ -518,5 +668,92 @@ mod tests {
             "{:?}",
             app.device_ui.notice
         );
+    }
+
+    /// Escape and a click beside the dialog do what the comparison's way out
+    /// does: back to the dialog's tools, or closing the dialog it opened.
+    #[tokio::test]
+    async fn dismissing_a_comparison_leaves_it_as_its_way_out_does() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let (id, _test) = in_conflict(&mut app, "one\nmine\n", "one\ntheirs\n");
+        app.device_ui.open = true;
+        round(&mut app, Message::DeviceCopy(Event::Compare(id))).await;
+        assert!(matches!(
+            app.device_dialog_dismissal(),
+            Some(Message::DeviceCopy(Event::CloseComparison))
+        ));
+        drop(app.cancel_form_dialog());
+        assert!(app.device_ui.comparison.is_none());
+        assert!(app.device_ui.open, "back to the tools");
+        assert!(matches!(
+            app.device_dialog_dismissal(),
+            Some(Message::Device(device_ui::Action::Close))
+        ));
+        drop(app.cancel_form_dialog());
+        assert!(!app.device_ui.open);
+
+        round(&mut app, Message::DeviceCopy(Event::Compare(id))).await;
+        assert!(app.device_ui.open);
+        drop(app.cancel_form_dialog());
+        assert!(app.device_ui.comparison.is_none());
+        assert!(!app.device_ui.open, "closed, as it was");
+    }
+
+    /// A choice that takes its banner from the dialog moves the keyboard to
+    /// the next banner's first choice, then, with none left, to the
+    /// directory field, or to the way out of the comparison it was made
+    /// beside. A banner that stays keeps it.
+    #[tokio::test]
+    async fn a_choice_in_a_banner_moves_the_keyboard_on() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.device_ui.open = true;
+        let (_first, _a) = in_conflict(&mut app, "one\nmine\n", "one\ntheirs\n");
+        let (_second, _b) = in_conflict(&mut app, "one\nmine\n", "one\ntheirs\n");
+        let waiting = app.device_copies_waiting();
+        let [chose, other] = waiting[..] else {
+            panic!("two banners: {waiting:?}");
+        };
+        assert_eq!(app.device_copy_focus_after(other, &waiting), None);
+
+        round(&mut app, Message::DeviceCopy(Event::KeepDevice(chose))).await;
+        assert_eq!(
+            app.device_copy_focus_after(chose, &waiting),
+            Some(banner_choice_id(other, "compare"))
+        );
+        let waiting = app.device_copies_waiting();
+        round(&mut app, Message::DeviceCopy(Event::KeepDevice(other))).await;
+        assert_eq!(
+            app.device_copy_focus_after(other, &waiting).as_deref(),
+            Some(device_ui::DIRECTORY_ID)
+        );
+
+        let (compared, _c) = in_conflict(&mut app, "one\nmine\n", "one\ntheirs\n");
+        let (beside, _d) = in_conflict(&mut app, "one\nmine\n", "one\ntheirs\n");
+        round(&mut app, Message::DeviceCopy(Event::Compare(compared))).await;
+        let waiting = app.device_copies_waiting();
+        round(&mut app, Message::DeviceCopy(Event::KeepDevice(beside))).await;
+        assert!(app.device_copy_comparison_shown());
+        assert_eq!(
+            app.device_copy_focus_after(beside, &waiting).as_deref(),
+            Some(LEAVE_ID)
+        );
+    }
+
+    /// The comparison lays out at a narrow window's width, and shows the
+    /// other copies waiting on the person beside it.
+    #[tokio::test]
+    async fn a_comparison_shows_the_other_banners_at_any_width() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.device_ui.open = true;
+        let (compared, _a) = in_conflict(&mut app, "one\nmine\n", "one\ntheirs\n");
+        let (_other, _b) = in_conflict(&mut app, "one\nmine\n", "one\ntheirs\n");
+        round(&mut app, Message::DeviceCopy(Event::Compare(compared))).await;
+        assert_eq!(app.device_copy_banners_except(Some(compared)).len(), 1);
+        for width in [320.0, 600.0, 1200.0] {
+            assert!(
+                app.device_copy_comparison_layout(iced::Size::new(width, 500.0))
+                    .is_some()
+            );
+        }
     }
 }
