@@ -18,6 +18,17 @@ use super::*;
 /// After a wake the network may take a while to come back, and nothing else
 /// says when it has. These are when the window looks again.
 const AFTER_WAKE: [Duration; 2] = [Duration::from_secs(15), Duration::from_secs(60)];
+/// How many terminals rejoin at once.
+const CONCURRENT: usize = 4;
+
+/// The terminals of one round of rejoining.
+#[derive(Debug, Default)]
+pub(super) struct Rejoins {
+    /// Waiting their turn, in the order they go.
+    queued: std::collections::VecDeque<CardId>,
+    /// Rejoining now.
+    in_flight: HashSet<CardId>,
+}
 
 impl Cagents {
     /// Whether `card` is a terminal pane that failed because its connection
@@ -45,20 +56,44 @@ impl Cagents {
     }
 
     /// Attaches every terminal that lost its connection to what the daemon
-    /// still hosts. Each attempt is the only one for its pane.
+    /// still hosts, the panes on screen first. A few go at once, as with
+    /// chats, so a window full of terminals doesn't open a connection for
+    /// each in the same instant; each answer starts the next. Each attempt
+    /// is the only one for its pane in this round.
     pub(super) fn rejoin_lost_terminals(&mut self) -> Task<Message> {
-        let lost = self
+        let mut lost = self
             .durable
             .cards
             .iter()
-            .filter_map(|state| Some((state.id, self.terminal_rejoins(state.id)?)))
+            .map(|state| state.id)
+            .filter(|card| {
+                !self.rejoining_terminals.queued.contains(card)
+                    && !self.rejoining_terminals.in_flight.contains(card)
+                    && self.terminal_rejoins(*card).is_some()
+            })
             .collect::<Vec<_>>();
-        let tasks = lost.into_iter().map(|(card, session)| {
+        lost.sort_by_key(|card| self.exposure(*card) != Exposure::Visible);
+        self.rejoining_terminals.queued.extend(lost);
+        self.pump_terminal_rejoins()
+    }
+
+    /// Starts queued rejoins while fewer than [`CONCURRENT`] are under way.
+    /// A pane that something else took up meanwhile is passed over.
+    fn pump_terminal_rejoins(&mut self) -> Task<Message> {
+        let mut tasks = Vec::new();
+        while self.rejoining_terminals.in_flight.len() < CONCURRENT {
+            let Some(card) = self.rejoining_terminals.queued.pop_front() else {
+                break;
+            };
+            let Some(session) = self.terminal_rejoins(card) else {
+                continue;
+            };
             tracing::debug!(%card, terminal = %session.id, "rejoining a terminal that lost its connection");
+            self.rejoining_terminals.in_flight.insert(card);
             self.begin_terminal_start(card);
             let sender = self.terminal_wake_tx.clone();
             let terminal = session.id;
-            cosmic::task::future(async move {
+            tasks.push(cosmic::task::future(async move {
                 let result = tokio::task::spawn_blocking(move || {
                     attach_initial_terminal(card, session, sender)
                 })
@@ -70,9 +105,9 @@ impl Cagents {
                     terminal,
                     result: result.map(Box::new),
                 }
-            })
-        });
-        Task::batch(tasks.collect::<Vec<_>>())
+            }));
+        }
+        Task::batch(tasks)
     }
 
     /// The computer woke: look now, and again as its network comes back.
@@ -89,6 +124,17 @@ impl Cagents {
     /// A rejoin was answered. A terminal the daemon still hosted is back in
     /// its pane; any other answer leaves the pane as it was, with its Retry.
     pub(super) fn terminal_rejoined(
+        &mut self,
+        card: CardId,
+        terminal: TerminalId,
+        result: Result<Box<StartedTerminal>, String>,
+    ) -> Task<Message> {
+        self.rejoining_terminals.in_flight.remove(&card);
+        let answered = self.answer_terminal_rejoin(card, terminal, result);
+        Task::batch([answered, self.pump_terminal_rejoins()])
+    }
+
+    fn answer_terminal_rejoin(
         &mut self,
         card: CardId,
         terminal: TerminalId,
@@ -175,6 +221,63 @@ mod tests {
             result,
         }));
         assert!(!app.terminal_start_in_flight(card), "the start is released");
+    }
+
+    /// A window full of terminals rejoins a few at a time, each answer
+    /// starting the next, and none twice in one round.
+    #[test]
+    fn terminals_rejoin_a_few_at_a_time() {
+        let (mut app, first, peer) = fixture();
+        let (_, proof) = lose(&mut app, first, &peer);
+        let template = app.card_state(first).unwrap().clone();
+        let mut cards = vec![first];
+        for _ in 0..CONCURRENT + 1 {
+            let mut state = template.clone();
+            state.id = CardId::new();
+            let CardKind::Terminal(session) = &mut state.kind else {
+                panic!("a terminal card")
+            };
+            session.id = TerminalId::new();
+            let other = Peer::new(session.clone(), proof.clone());
+            Arc::make_mut(&mut app.durable).cards.push(state.clone());
+            app.cards
+                .insert(state.id, CardRuntime::Terminal(other.handle.clone().into()));
+            lose(&mut app, state.id, &other);
+            cards.push(state.id);
+        }
+        assert!(
+            cards
+                .iter()
+                .all(|card| app.terminal_rejoins(*card).is_some())
+        );
+
+        drop(app.rejoin_lost_terminals());
+        let rejoining = &app.rejoining_terminals;
+        assert_eq!(rejoining.in_flight.len(), CONCURRENT);
+        assert_eq!(rejoining.queued.len(), cards.len() - CONCURRENT);
+        // Looking again meanwhile adds nothing already on its way.
+        drop(app.rejoin_lost_terminals());
+        assert_eq!(
+            app.rejoining_terminals.queued.len(),
+            cards.len() - CONCURRENT
+        );
+
+        // Each answer starts the next.
+        let answered = *app.rejoining_terminals.in_flight.iter().next().unwrap();
+        let CardKind::Terminal(session) = app.card_state(answered).unwrap().kind.clone() else {
+            panic!("a terminal card")
+        };
+        drop(app.update(Message::TerminalRejoined {
+            card: answered,
+            terminal: session.id,
+            result: Err("fixture: not hosted".into()),
+        }));
+        assert_eq!(app.rejoining_terminals.in_flight.len(), CONCURRENT);
+        assert_eq!(
+            app.rejoining_terminals.queued.len(),
+            cards.len() - CONCURRENT - 1
+        );
+        assert!(!app.rejoining_terminals.in_flight.contains(&answered));
     }
 
     #[test]

@@ -5606,6 +5606,9 @@ pub struct Cagents {
     /// must not start again.
     proven_gone_cards: HashSet<CardId>,
     uncertain_terminal_proofs: HashMap<CardId, HostSessionProof>,
+    /// Terminals waiting to rejoin what the daemon still hosts, and those
+    /// rejoining now (see `terminal_rejoin`).
+    rejoining_terminals: terminal_rejoin::Rejoins,
     terminal_recovery_attempts: HashSet<TerminalId>,
     /// Restored ended terminals whose final screen the daemon was asked for.
     retained_outputs: HashMap<TerminalId, terminal_end_ui::RetainedOutput>,
@@ -18194,6 +18197,7 @@ impl Application for Cagents {
             closed_terminal_cards: HashSet::new(),
             proven_gone_cards: HashSet::new(),
             uncertain_terminal_proofs: HashMap::new(),
+            rejoining_terminals: terminal_rejoin::Rejoins::default(),
             terminal_recovery_attempts: HashSet::new(),
             retained_outputs: HashMap::new(),
             pending_terminal_handoffs: HashMap::new(),
