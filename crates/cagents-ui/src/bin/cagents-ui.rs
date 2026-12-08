@@ -687,7 +687,7 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
     // into iced. Build the daemon through the public shell API so interface
     // scaling changes the actual viewport, not only Core's preference.
     type Shell = Cosmic<cagents_ui::app::Cagents>;
-    cagents::performance::ui_trace::install();
+    cagents::performance::ui_trace::install(env!("CAGENTS_UI_OPT_LEVEL") != "0");
     cosmic::icon_theme::set_default(cosmic::config::icon_theme());
     let app_id = if first_frame_probe {
         "dev.cagents.Cagents.StartupProbe"
