@@ -6372,3 +6372,112 @@ fn pending_requests_are_read_as_the_session_listing_is() {
     drop(client);
     daemon.join().unwrap();
 }
+
+#[test]
+fn a_phones_watch_lasts_as_long_as_the_bridge_connection_that_reported_it() {
+    use crate::control::{ControlClient, ControlError};
+
+    let (_, host) = panic_test_host("named-phone-watching");
+    let watch = host.lock().unwrap().phone_watch.clone();
+    let phone = "SHA256:lbmsoA0yIEcEiVDRnMWuzm+nV+3ZEEpVIURqFoeSspg";
+    let connect = |client_id| {
+        let (stream, peer) = UnixStream::pair().unwrap();
+        let daemon_host = Arc::clone(&host);
+        let daemon = thread::spawn(move || serve_fixture_user(peer, client_id, daemon_host));
+        (ControlClient::from_stream(stream).unwrap(), daemon)
+    };
+    let watching = || watch.at(std::time::Instant::now()).is_watching(phone);
+
+    let (mut client, daemon) = connect(1);
+    assert!(client.report_phone_watching(phone, true).unwrap());
+    assert!(watching());
+    assert!(client.report_phone_watching(phone, false).unwrap());
+    assert!(!watching());
+    assert!(client.report_phone_watching(phone, true).unwrap());
+    // The bridge exits, crashes or loses its SSH session: its connection
+    // closes, and the watch ends with it.
+    drop(client);
+    daemon.join().unwrap();
+    assert!(!watching());
+
+    // A fingerprint that names nothing is refused.
+    let (mut client, daemon) = connect(2);
+    assert!(matches!(
+        client.report_phone_watching("", true),
+        Err(ControlError::Remote {
+            code: ProtocolErrorCode::InvalidRequest,
+            ..
+        })
+    ));
+    drop(client);
+    daemon.join().unwrap();
+
+    // An agent's connection may not keep the person's phone from waking.
+    host.lock()
+        .unwrap()
+        .agent_clients
+        .insert(3, crate::agent_execution::Lineage(TerminalId::new()));
+    let (mut client, daemon) = connect(3);
+    assert!(matches!(
+        client.report_phone_watching(phone, true),
+        Err(ControlError::Remote {
+            code: ProtocolErrorCode::PermissionDenied,
+            ..
+        })
+    ));
+    assert!(!watching());
+    drop(client);
+    daemon.join().unwrap();
+}
+
+#[test]
+fn a_phones_watch_requires_a_negotiated_capability() {
+    use crate::terminal_ipc::{
+        capabilities::Capability,
+        named::{NamedEnvelope, PhoneWatching},
+        read_frame, write_frame,
+    };
+
+    let (proof, host) = panic_test_host("named-phone-watching-offer");
+    let watch = host.lock().unwrap().phone_watch.clone();
+    let (mut stream, peer) = UnixStream::pair().unwrap();
+    stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).unwrap();
+    let daemon = thread::spawn(move || serve(peer, 1, host));
+    // A Connect without a capability offer, as an older client sends.
+    let connect = ClientEnvelope {
+        version: PROTOCOL_VERSION,
+        request_id: 1,
+        proof: None,
+        request: ClientRequest::Connect {
+            expected_host: Some(proof.clone()),
+            resume: Vec::new(),
+        },
+    };
+    write_frame(&mut stream, &connect).unwrap();
+    let _: ServerEnvelope = read_frame(&mut stream).unwrap().unwrap();
+    let named = NamedEnvelope::new(
+        PROTOCOL_VERSION,
+        2,
+        proof,
+        Capability::PhoneWatching,
+        PhoneWatching {
+            phone: "SHA256:phone".into(),
+            watching: true,
+        },
+    )
+    .unwrap();
+    write_frame(&mut stream, &named.wire()).unwrap();
+    let refusal: ServerEnvelope = read_frame(&mut stream).unwrap().unwrap();
+    assert_eq!(refusal.request_id, Some(2));
+    assert!(matches!(
+        refusal.message,
+        ServerMessage::Error(error) if error.code == ProtocolErrorCode::InvalidRequest
+    ));
+    assert!(
+        !watch
+            .at(std::time::Instant::now())
+            .is_watching("SHA256:phone")
+    );
+    drop(stream);
+    daemon.join().unwrap();
+}

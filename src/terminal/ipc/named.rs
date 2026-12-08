@@ -349,6 +349,40 @@ impl PendingRequestLine {
     }
 }
 
+/// Which paired phone this connection serves, and whether it is watching
+/// its notices, so the daemon doesn't wake a phone that sees them live. The
+/// mobile bridge sends it once the phone has proved its pairing key, and
+/// again whenever the watch opens or closes.
+///
+/// The report holds only for the connection that sent it: closing that
+/// connection ends it, as does [`PHONE_WATCHING_LEASE`] passing without
+/// another report, so a phone that silently lost its network is woken again.
+/// Only the person may send it: an agent's connection is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhoneWatching {
+    /// The SHA-256 fingerprint of the phone's pairing key, as its push
+    /// registration names it.
+    pub phone: String,
+    pub watching: bool,
+}
+
+/// The daemon holds the report until its connection closes or its lease ends.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PhoneWatchingReply;
+
+impl Operation for PhoneWatching {
+    const CAPABILITY: Capability = Capability::PhoneWatching;
+    type Reply = PhoneWatchingReply;
+}
+
+/// How long a [`PhoneWatching`] report that the phone is watching holds
+/// without being renewed. The bridge renews it while the phone keeps talking,
+/// which the app does at least every 10 seconds while it shows the computer.
+pub const PHONE_WATCHING_LEASE: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// The longest [`PhoneWatching::phone`] the daemon takes.
+pub const MAX_PHONE_FINGERPRINT_BYTES: usize = 256;
+
 /// A valid legacy envelope starts with a positive postcard protocol number.
 /// Zero is reserved for this separate, capability-gated envelope.
 const MARKER: u8 = 0;
@@ -984,5 +1018,44 @@ mod tests {
         let (chat, summary) = reply.requests[0].clone().into_summary();
         assert_eq!(chat.as_uuid(), reply.requests[0].chat_id);
         assert_eq!(PendingRequestLine::new(chat, summary), reply.requests[0]);
+    }
+
+    #[test]
+    fn phone_watching_frames_match_the_recording() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/wire-formats/capabilities/mobile.phone_watching.v1.json"
+        ))
+        .unwrap();
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = PhoneWatching::CAPABILITY;
+        assert_eq!(fixture["feature"], feature.name());
+        // Fixed at the baseline this feature was introduced beside.
+        let version = 286;
+        let report = PhoneWatching {
+            phone: "SHA256:lbmsoA0yIEcEiVDRnMWuzm+nV+3ZEEpVIURqFoeSspg".into(),
+            watching: true,
+        };
+        let request = NamedEnvelope::new(version, 42, proof.clone(), feature, &report).unwrap();
+        let response = NamedEnvelope::new(version, 42, proof, feature, PhoneWatchingReply).unwrap();
+        for (name, envelope) in [("request", &request), ("response", &response)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            let mut hex = String::new();
+            for byte in &bytes {
+                write!(hex, "{byte:02x}").unwrap();
+            }
+            assert_eq!(hex, fixture[name].as_str().unwrap(), "{name}");
+        }
+        let mut frame = Vec::new();
+        write_frame(&mut frame, &request.wire()).unwrap();
+        let Frame::<ClientEnvelope>::Named(decoded) = Frame::decode(&frame[4..]).unwrap() else {
+            panic!("expected a named frame");
+        };
+        assert_eq!(decoded.capability(), Some(feature));
+        assert_eq!(decoded.decode_payload::<PhoneWatching>().unwrap(), report);
     }
 }

@@ -20,6 +20,7 @@
 mod conversation;
 mod details;
 mod overview;
+mod presence;
 mod push;
 mod terminal;
 mod translate;
@@ -541,6 +542,8 @@ struct Bridge {
     outbox: Outbox,
     /// What the welcome offered for push wake, if anything.
     push: Option<push::Offer>,
+    /// What the daemon knows of the phone's watch.
+    presence: presence::Presence,
 }
 
 impl Bridge {
@@ -563,6 +566,7 @@ impl Bridge {
             terminal: None,
             outbox,
             push,
+            presence: presence::Presence::default(),
         }
     }
 
@@ -577,12 +581,24 @@ impl Bridge {
             }
         };
         let id = request.id;
-        match self.call(id, request.call) {
-            Ok(Answered::Now) => self.outbox.ok(id),
-            Ok(Answered::Later) => {}
-            Err(failure) => return failure.reply(id, &self.outbox),
+        let stop = match self.call(id, request.call) {
+            Ok(Answered::Now) => {
+                self.outbox.ok(id);
+                None
+            }
+            Ok(Answered::Later) => None,
+            Err(failure) => failure.reply(id, &self.outbox),
+        };
+        if stop.is_none() {
+            // Each line shows the phone is still there, which renews its
+            // watch; a watch opened or closed is reported here too.
+            self.presence.report(
+                &mut self.control,
+                self.notifications.is_some(),
+                std::time::Instant::now(),
+            );
         }
-        None
+        stop
     }
 
     fn call(&mut self, id: u64, call: api::Call) -> Result<Answered, Failure> {
@@ -594,16 +610,21 @@ impl Bridge {
                 p256dh,
                 auth,
                 signature,
-            } => push::register(
-                self.push.as_ref(),
-                &phone,
-                &endpoint,
-                &p256dh,
-                &auth,
-                &signature,
-            )
-            .map(|()| Answered::Now)
-            .map_err(Failure::Refused),
+            } => {
+                push::register(
+                    self.push.as_ref(),
+                    &phone,
+                    &endpoint,
+                    &p256dh,
+                    &auth,
+                    &signature,
+                )
+                .map_err(Failure::Refused)?;
+                // The signature over this connection's challenge proves the
+                // phone holds that pairing key.
+                self.presence.identified(&phone);
+                Ok(Answered::Now)
+            }
             api::Call::UnregisterPush { phone, signature } => {
                 push::unregister(self.push.as_ref(), &phone, &signature)
                     .map(|()| Answered::Now)
