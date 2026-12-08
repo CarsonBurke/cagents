@@ -564,7 +564,7 @@ mod receipts {
             let home = dir.path().join("selected");
             fs::create_dir(&home).unwrap();
             std::os::unix::fs::symlink("selected", dir.path().join("alias")).unwrap();
-            let command_home = |key| (key == "CLAUDE_CONFIG_DIR").then(|| "alias".into());
+            let command_home = |key: &str| (key == "CLAUDE_CONFIG_DIR").then(|| "alias".into());
             let expected = home_digest(&format!(
                 "claude:{}",
                 home.canonicalize().unwrap().display()
