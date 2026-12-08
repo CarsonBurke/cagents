@@ -755,28 +755,33 @@ fn write_with_sync(
     })
 }
 
-/// Picks the root and the save lock together. Keep the opened directory if
-/// an ancestor symlink is retargeted while the save waits for that lock.
+/// Picks a retained root and the canonical path used for the save lock.
 #[cfg(feature = "host")]
-fn editor_write_target(
-    root: &std::path::Path,
-    path: &std::path::Path,
-) -> Result<(crate::fs_safety::Root, PathBuf), String> {
+fn editor_write_root(root: &std::path::Path) -> std::io::Result<(crate::fs_safety::Root, PathBuf)> {
+    let opened = crate::fs_safety::Root::open(root)?;
+    let canonical = root.canonicalize()?;
+    Ok((opened, canonical))
+}
+
+/// The directory selected by the lock must still have the same name and
+/// identity. A symlink used to reach it can move without changing either.
+#[cfg(feature = "host")]
+fn verify_editor_write_root(
+    root: &crate::fs_safety::Root,
+    canonical: &std::path::Path,
+) -> std::io::Result<()> {
     use std::os::unix::fs::MetadataExt as _;
 
-    let selection = (|| {
-        let opened = crate::fs_safety::Root::open(root)?;
-        let canonical = root.canonicalize()?;
-        let retained = opened.metadata()?;
-        let named = std::fs::metadata(&canonical)?;
-        if (retained.dev(), retained.ino()) != (named.dev(), named.ino()) {
-            return Err(std::io::Error::other(
-                "the device folder changed before saving",
-            ));
-        }
-        Ok((opened, canonical.join(path)))
-    })();
-    selection.map_err(|error: std::io::Error| error.to_string())
+    let named = std::fs::metadata(canonical)?;
+    let retained = root.metadata()?;
+    if (retained.dev(), retained.ino()) != (named.dev(), named.ino())
+        || canonical.canonicalize()? != canonical
+    {
+        return Err(std::io::Error::other(
+            "the device folder changed before saving",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(feature = "host")]
@@ -788,18 +793,25 @@ fn write_editor_text(
     content: &str,
     sync_parent: impl FnOnce(&crate::fs_safety::Root) -> std::io::Result<()>,
 ) -> Result<editor::Saved, String> {
-    let (root, lock_path) = editor_write_target(root, path)?;
-    let lock = mutation_lock(lock_path);
+    let (root, canonical) = editor_write_root(root).map_err(|error| error.to_string())?;
+    let lock = mutation_lock(canonical.join(path));
     let _guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
     if content.len() as u64 > MAX_TEXT_BYTES {
         return Err(ReadRefusal::TooLarge.message().into());
     }
-    verify_editor_text(&root, path, expected, revision)?;
+    let verify_root =
+        || verify_editor_write_root(&root, &canonical).map_err(|error| error.to_string());
+    let verify_file = || verify_editor_text(&root, path, expected, revision);
+    verify_root()?;
+    verify_file()?;
     let published = crate::repository::editor_file::publish_replacement(
         &root,
         path,
         content.as_bytes(),
-        || verify_editor_text(&root, path, expected, revision),
+        || {
+            verify_file()?;
+            verify_root()
+        },
         sync_parent,
     )?;
     // Rename can change ctime. Report the installed descriptor's revision
@@ -3505,17 +3517,18 @@ mod tests {
         symlink("original", &alias).unwrap();
         let path = Path::new("draft.txt");
         assert!(
-            editor_write_target(&alias, path).is_err(),
+            editor_write_root(&alias).is_err(),
             "a final symlink is refused"
         );
-        let (selected, key) = editor_write_target(&alias.join("project"), path).unwrap();
-        let (_, direct_key) = editor_write_target(&original, path).unwrap();
-        assert_eq!(key, direct_key, "both callers use the same save lock");
+        let (selected, canonical) = editor_write_root(&alias.join("project")).unwrap();
+        let (_, direct) = editor_write_root(&original).unwrap();
+        assert_eq!(canonical, direct, "both callers use the same save lock");
 
         std::fs::remove_file(&alias).unwrap();
         symlink("elsewhere", &alias).unwrap();
-        let lock = mutation_lock(key);
+        let lock = mutation_lock(canonical.join(path));
         let _guard = lock.lock().unwrap();
+        verify_editor_write_root(&selected, &canonical).unwrap();
         let (_, revision) = read_editor_text(&selected, path).unwrap();
         crate::repository::editor_file::publish_replacement(
             &selected,
@@ -3533,6 +3546,21 @@ mod tests {
             std::fs::read_to_string(elsewhere.join(path)).unwrap(),
             "second"
         );
+    }
+
+    #[test]
+    fn a_save_refuses_a_root_moved_outside_its_lock_path() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let original = directory.path().join("original");
+        let moved = directory.path().join("moved");
+        std::fs::create_dir(&original).unwrap();
+        let (selected, canonical) = editor_write_root(&original).unwrap();
+        std::fs::rename(&original, &moved).unwrap();
+        // Even an alias to the same directory now names a different lock.
+        symlink(&moved, &original).unwrap();
+        assert!(verify_editor_write_root(&selected, &canonical).is_err());
     }
 
     #[test]
