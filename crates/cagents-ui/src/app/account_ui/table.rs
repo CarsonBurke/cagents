@@ -1906,7 +1906,7 @@ fn most_to_spare<'a>(app: &'a Cagents, provider: Provider) -> Option<Element<'a,
         design::body(format!("Most to spare: {}", state.name(account, false)))
             .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
             .into(),
-        design::caption(next.caption())
+        design::caption(next.caption(state.forecasts.accounts.get(&next.account)))
             .wrapping(cosmic::iced::widget::text::Wrapping::Word)
             .into(),
     ])

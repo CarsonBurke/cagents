@@ -73,15 +73,25 @@ pub struct NextUp {
 
 impl NextUp {
     /// Why it is next, in a few words: `64% left with 30% of its week to
-    /// go`.
-    pub(super) fn caption(&self) -> String {
+    /// go`. Routing judges by an even spend over the window, while the
+    /// account's `forecast` goes by its recent pace; where that pace runs
+    /// the judged window out, the caption says so rather than leave "most to
+    /// spare" beside a "May run out" verdict unexplained.
+    pub(super) fn caption(&self, forecast: Option<&AccountForecast>) -> String {
         let percent = |basis_points: u16| format!("{:.0}%", f64::from(basis_points) / 100.0);
-        let period = match self.window {
-            ScoredWindow::Session => "session",
-            ScoredWindow::Weekly | ScoredWindow::Other => "week",
+        let (period, window) = match self.window {
+            ScoredWindow::Session => ("session", forecast.and_then(|f| f.session.as_ref())),
+            ScoredWindow::Weekly | ScoredWindow::Other => {
+                ("week", forecast.and_then(|f| f.weekly.as_ref()))
+            }
+        };
+        let caveat = match window.map(|window| window.verdict) {
+            Some(Verdict::RunsOut { .. }) => ", but its recent pace runs it out first",
+            Some(Verdict::MayRunOut { .. }) => ", but it may run out at its fastest recent pace",
+            _ => "",
         };
         format!(
-            "{} left with {} of its {period} to go",
+            "{} left with {} of its {period} to go{caveat}",
             percent(self.remaining_basis_points),
             percent(self.window_remaining_basis_points)
         )
@@ -958,12 +968,40 @@ mod tests {
         assert_eq!(next.account, expected);
         assert_eq!(next.remaining_basis_points, 6_000);
         assert_eq!(next.window, ScoredWindow::Weekly);
-        assert_eq!(next.caption(), "60% left with 43% of its week to go");
+        assert_eq!(next.caption(None), "60% left with 43% of its week to go");
         let session = NextUp {
             window: ScoredWindow::Session,
-            ..next
+            ..next.clone()
         };
-        assert_eq!(session.caption(), "60% left with 43% of its session to go");
+        assert_eq!(
+            session.caption(None),
+            "60% left with 43% of its session to go"
+        );
+        // Ahead of an even spend, but not of its recent pace: the caption
+        // reconciles the advice with the account's own forecast.
+        let outlook = |verdict| AccountForecast {
+            weekly: Some(weekly(Pace::Rough(0.1 / 86_400.0), verdict)),
+            session: None,
+            chart: None,
+        };
+        let may = outlook(Verdict::MayRunOut {
+            earliest: NOW_MS / 1000 + DAY,
+            resets_at: None,
+        });
+        assert_eq!(
+            next.caption(Some(&may)),
+            "60% left with 43% of its week to go, but it may run out at its fastest recent pace"
+        );
+        let lasts = outlook(Verdict::LastsUntilReset { resets_at: None });
+        assert_eq!(
+            next.caption(Some(&lasts)),
+            "60% left with 43% of its week to go"
+        );
+        // The session's advice is not qualified by the weekly forecast.
+        assert_eq!(
+            session.caption(Some(&may)),
+            "60% left with 43% of its session to go"
+        );
     }
 
     #[test]
