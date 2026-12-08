@@ -307,7 +307,7 @@ fn change(
             }
             let account = Account::managed(provider, key, homes.path(provider, key));
             let (identity, snapshot) =
-                match runtime.block_on(probe::run(account.clone(), None, true)) {
+                match runtime.block_on(probe::run_with_standard_deadline(account.clone(), None)) {
                     Outcome::Answered {
                         identity, snapshot, ..
                     } => (identity, snapshot),
@@ -528,7 +528,10 @@ fn restore_reserved(
     let cli = probe::cli_name(provider);
     let account = Account::managed(provider, key, homes.path(provider, key));
     let outcome = with_restore_probe(provider, key, || {
-        runtime.block_on(probe::run(account, Cache::installation(), true))
+        runtime.block_on(probe::run_with_standard_deadline(
+            account,
+            Cache::installation(),
+        ))
     })
     .ok_or_else(|| {
         RestoreFailure::from("This account is already being restored; try again in a moment")

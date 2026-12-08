@@ -149,6 +149,7 @@ pub(super) fn read(
         .transpose()
         .map_err(|e| e.to_string())?;
     let mut accounts = Vec::new();
+    let multiple_accounts = selected.len() > 1;
     for account in selected {
         let registered = account.registry_key().and_then(|key| {
             registry
@@ -191,7 +192,14 @@ pub(super) fn read(
         }
         if let Some(runtime) = &runtime {
             let outcome = with_refresh_admission(host, &account, || {
-                runtime.block_on(probe::run(account.clone(), cache.clone(), true))
+                if multiple_accounts {
+                    runtime.block_on(probe::run_with_standard_deadline(
+                        account.clone(),
+                        cache.clone(),
+                    ))
+                } else {
+                    runtime.block_on(probe::run(account.clone(), cache.clone(), true))
+                }
             })?;
             match outcome {
                 probe::Outcome::Answered {
