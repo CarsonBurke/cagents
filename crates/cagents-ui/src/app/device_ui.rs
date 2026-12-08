@@ -3189,24 +3189,29 @@ impl Cagents {
             },
         )
     }
+
     /// Shows the device file `path` in `root` again in Files after a copy
     /// open in this computer's app saved it or found it changed, when Files
-    /// shows it without edits of its own. With them, its next Save finds the file changed.
+    /// shows it without edits of its own. With them, its next Save finds the
+    /// file changed. Files may name the same file from another folder, such
+    /// as a project's for a file deeper in it, so the whole paths compare.
     pub(super) fn reload_device_file_saved_elsewhere(
         &mut self,
         root: &std::path::Path,
         path: &std::path::Path,
     ) -> Task<Message> {
         let state = &self.device_ui;
+        let Some(file) = state.file.clone() else {
+            return Task::none();
+        };
         if !state.open
             || state.busy
             || state.dirty()
-            || state.directory != root
-            || state.file.as_deref() != Some(path)
+            || state.directory.join(&file) != root.join(path)
         {
             return Task::none();
         }
-        self.update_device(Action::Read(path.to_owned()))
+        self.update_device(Action::Read(file))
     }
 
     fn finish_device_save_verification(
@@ -7610,6 +7615,59 @@ mod tests {
         assert!(!app.device_ui.dirty());
         app.device_ui.content = text_editor::Content::with_text("unsaved draft");
         app
+    }
+
+    /// Files shows a file a copy saved again however it names it: from the
+    /// file's own folder, or from a folder above it as a project or a chat
+    /// link opens it. A different file, or one with edits in Files, stays.
+    #[test]
+    fn files_reloads_the_file_a_copy_saved_by_its_whole_path() {
+        for (directory, file) in [
+            ("/remote/project/docs", "notes.md"),
+            ("/remote/project", "docs/notes.md"),
+        ] {
+            let mut app = super::super::tests::context_inspector_test_app(false);
+            app.device_ui.open = true;
+            app.device_ui.directory = directory.into();
+            app.device_ui.path = directory.into();
+            drop(app.update_device(Action::Read(file.into())));
+            drop(app.update_device(Action::EditorLoaded {
+                generation: app.device_ui.generation,
+                result: Ok(editor::Reply::Read(editor::Loaded {
+                    text: "notes".into(),
+                    revision: Some(editor_revision(1)),
+                })),
+            }));
+            assert!(!app.device_ui.busy);
+
+            drop(app.reload_device_file_saved_elsewhere(
+                Path::new("/remote/project/docs"),
+                Path::new("other.md"),
+            ));
+            assert!(!app.device_ui.busy, "another file stays");
+
+            app.device_ui.content = text_editor::Content::with_text("edited in Files");
+            drop(app.reload_device_file_saved_elsewhere(
+                Path::new("/remote/project/docs"),
+                Path::new("notes.md"),
+            ));
+            assert!(!app.device_ui.busy, "edits in Files stay");
+
+            app.device_ui.content = text_editor::Content::with_text("notes");
+            drop(app.reload_device_file_saved_elsewhere(
+                Path::new("/remote/project/docs"),
+                Path::new("notes.md"),
+            ));
+            assert!(
+                matches!(
+                    &app.device_ui.pending,
+                    Some(Operation::Read { root, path })
+                        if root == Path::new(directory) && path == Path::new(file)
+                ),
+                "{directory} {file}: {:?}",
+                app.device_ui.pending
+            );
+        }
     }
 
     #[test]

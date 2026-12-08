@@ -284,8 +284,21 @@ pub fn save_record(folder: &Path, record: &Record) -> std::io::Result<()> {
     write_whole(&folder.join(RECORD), &bytes)
 }
 
+/// `folder`'s record: none for a copy that was never writable, or an error
+/// for one that is there but this build can't read, such as a newer
+/// cagents's.
+fn stored_record(folder: &Path) -> std::io::Result<Option<Record>> {
+    match std::fs::read(folder.join(RECORD)) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(std::io::Error::other),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 fn read_record(folder: &Path) -> Option<Record> {
-    serde_json::from_slice(&std::fs::read(folder.join(RECORD)).ok()?).ok()
+    stored_record(folder).ok().flatten()
 }
 
 /// Locks `folder`, a copy's, for as long as the answer is held, or says why
@@ -318,16 +331,21 @@ fn unsent(folder: &Path, record: &Record) -> bool {
 }
 
 /// Removes `folder`, a copy's, unless a window watches it or it holds an edit
-/// its device file doesn't. Locked while it goes, so no window takes it over
-/// meanwhile.
+/// its device file doesn't. A record this build can't read may describe
+/// such an edit, so its folder stays too. Locked while it goes, so no window
+/// takes it over meanwhile.
 pub(super) fn remove_unless_kept(folder: &Path) {
     let Ok(_hold) = hold(folder) else {
         return;
     };
-    if read_record(folder).is_some_and(|record| unsent(folder, &record)) {
-        return;
+    let kept = match stored_record(folder) {
+        Ok(None) => false,
+        Ok(Some(record)) => unsent(folder, &record),
+        Err(_) => true,
+    };
+    if !kept {
+        let _ = std::fs::remove_dir_all(folder);
     }
-    let _ = std::fs::remove_dir_all(folder);
 }
 
 /// A copy a window that closed left with an edit its device file doesn't
@@ -612,6 +630,33 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+    }
+
+    /// A record this build can't read, from a newer cagents or one that
+    /// broke, may describe an unsent edit: its folder outlasts the sweep,
+    /// and no window takes it over.
+    #[test]
+    fn the_sweep_keeps_a_folder_whose_record_it_cannot_read() {
+        let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+        let copy = copy_in_new_folder(directory.path(), "edited");
+        let folder = copy.parent().unwrap().to_owned();
+        std::fs::write(
+            folder.join(RECORD),
+            br#"{"version":2,"device":"fw16","edits":[]}"#,
+        )
+        .unwrap();
+        remove_unless_kept(&folder);
+        assert!(copy.exists(), "an unreadable record keeps its copy");
+        assert!(left_in(directory.path(), "fw16").is_empty());
+
+        std::fs::write(folder.join(RECORD), b"{").unwrap();
+        remove_unless_kept(&folder);
+        assert!(copy.exists(), "a broken record keeps its copy");
+
+        // A copy that was never writable has no record and goes.
+        std::fs::remove_file(folder.join(RECORD)).unwrap();
+        swept(&folder);
+        assert!(!folder.exists());
     }
 
     /// Sweeps `folder` once nothing shares its lock.

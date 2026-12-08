@@ -853,10 +853,15 @@ impl Cagents {
                 copy.record.base = device;
                 copy.record.submitted.clear();
                 copy.state = State::Idle;
+                // An editor holding the edit in memory saves it again over
+                // the version kept unless it reloads; the system's opener
+                // doesn't say which app that is. A warning stays until read.
                 self.report_device_copy(
                     id,
-                    TransientNotice::success(format!(
-                        "Kept {device_name}'s version of {name} in this computer's copy"
+                    TransientNotice::warning(format!(
+                        "Kept {device_name}'s version of {name} in this computer's copy. If \
+                         this computer's app still shows your edits, reload it there; saving \
+                         them again sends them to {device_name}."
                     )),
                     false,
                 );
@@ -1409,6 +1414,19 @@ pub(super) mod tests {
         assert_eq!(copy.record.base, theirs);
         assert!(std::fs::read_to_string(&record).unwrap().contains("theirs"));
         assert!(app.device_copy_choices(id).is_empty());
+        let notice = in_window(&app, id).unwrap();
+        assert_eq!(
+            notice.severity,
+            NoticeSeverity::Warning,
+            "stays until the person has read it"
+        );
+        assert!(
+            notice
+                .message
+                .contains("reload it there; saving them again sends them to"),
+            "{}",
+            notice.message
+        );
     }
 
     #[tokio::test]
