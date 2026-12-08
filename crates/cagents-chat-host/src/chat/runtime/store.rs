@@ -116,6 +116,13 @@ const ORDINAL_STRIDE: i64 = 1 << 32;
 const ORDINAL_LIMIT: i64 = i64::MAX / 2;
 /// Matches `journal_size_limit`: the WAL bytes retained between writes.
 const WAL_LIMIT: u64 = 1024 * 1024;
+/// The heap page cache. The file lives in the runtime directory, normally
+/// memory, so every cached page is a second copy of one. Writes fill the
+/// cache to this size and it stays full until the turn finishes; long text is
+/// read straight from overflow pages and barely uses it. The bundled SQLite
+/// manages memory, so every connection in the process shares one cache whose
+/// limit is the sum of the open connections' sizes.
+const PAGE_CACHE_BYTES: i64 = 1024 * 1024;
 /// The serialized item carries identity only, so it is not pageable and must stay small.
 const METADATA_LIMIT: usize = 64 * 1024;
 /// An identity string a provider can make arbitrarily long is trimmed to this
@@ -708,7 +715,7 @@ impl Store {
                     }
                 }
             } else {
-                db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-8192; PRAGMA wal_autocheckpoint=256; PRAGMA journal_size_limit=1048576; PRAGMA busy_timeout=0; PRAGMA foreign_keys=ON;").map_err(|error| error.to_string())?;
+                db.execute_batch(&format!("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-{}; PRAGMA wal_autocheckpoint=256; PRAGMA journal_size_limit=1048576; PRAGMA busy_timeout=0; PRAGMA foreign_keys=ON;", PAGE_CACHE_BYTES / 1024)).map_err(|error| error.to_string())?;
             }
             db.execute_batch("CREATE TABLE items(id TEXT PRIMARY KEY, ordinal INTEGER UNIQUE NOT NULL, metadata BLOB NOT NULL, len0 INTEGER NOT NULL, len1 INTEGER NOT NULL, len2 INTEGER NOT NULL, spans BLOB NOT NULL);
                 CREATE TABLE chunks(id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE, field INTEGER NOT NULL, position INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY(id,field,position));").map_err(|e| e.to_string())?;
@@ -801,6 +808,23 @@ impl Store {
         {
             let _ = self.db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
         }
+    }
+    /// Checkpoints and empties the WAL. Best-effort, like [`Self::trim_wal`]:
+    /// a reader holding a snapshot makes it return at once, and the next
+    /// trim or settled turn retries.
+    fn release_wal(&self) {
+        if fs::metadata(self.directory.join("transcript.sqlite-wal")).is_ok_and(|wal| wal.len() > 0)
+        {
+            let _ = self.db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
+        }
+    }
+    /// Returns what an idle chat holds in memory besides the file itself: the
+    /// WAL, and the page cache, whose pages are copies of the file's. The
+    /// cache is shared by the process, so this also drops other connections'
+    /// unused pages; they reload cheaply from the file when next needed.
+    fn settle(&self) {
+        self.release_wal();
+        let _ = self.db.execute_batch("PRAGMA shrink_memory");
     }
     fn exists(&self, id: &str) -> Result<bool, StoreError> {
         self.db
@@ -2111,6 +2135,14 @@ impl Store {
                 self.latest_boundary = None;
                 self.pending_earlier = None;
                 self.pending_pivot = None;
+                out.push(event);
+                return Ok(out);
+            }
+            event @ Event::TurnFinished { .. } => {
+                // An idle chat rarely writes, so the WAL's retained megabyte
+                // and the page cache would otherwise sit in memory until its
+                // next turn.
+                self.settle();
                 out.push(event);
                 return Ok(out);
             }
@@ -3490,7 +3522,7 @@ mod tests {
         }
         for (pragma, expected) in [
             ("synchronous", 1),
-            ("cache_size", -8192),
+            ("cache_size", -PAGE_CACHE_BYTES / 1024),
             ("wal_autocheckpoint", 256),
             ("journal_size_limit", WAL_LIMIT as i64),
         ] {
@@ -3500,6 +3532,65 @@ mod tests {
                 .unwrap();
             assert_eq!(actual, expected, "{pragma}");
         }
+    }
+
+    fn page_cache_bytes(store: &Store) -> i64 {
+        let (mut current, mut highwater) = (0, 0);
+        // SAFETY: the handle belongs to the store's open connection, which
+        // outlives this call.
+        let status = unsafe {
+            rusqlite::ffi::sqlite3_db_status(
+                store.db.handle(),
+                rusqlite::ffi::SQLITE_DBSTATUS_CACHE_USED,
+                &mut current,
+                &mut highwater,
+                0,
+            )
+        };
+        assert_eq!(status, rusqlite::ffi::SQLITE_OK);
+        i64::from(current)
+    }
+
+    #[test]
+    fn a_finished_turn_empties_the_wal_and_the_page_cache() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::at(root.path().to_owned()).unwrap();
+        store
+            .apply(Event::Item(history_item("answer", &"text ".repeat(4096))))
+            .unwrap();
+        assert!(wal_bytes(&store) > 0);
+        let finished = || Event::TurnFinished {
+            key: None,
+            outcome: crate::notifications::Kind::Succeeded,
+        };
+        // A reader's snapshot keeps the WAL; finishing the turn still succeeds.
+        let reader = Connection::open(store.directory.join("transcript.sqlite")).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        reader
+            .query_row("SELECT count(*) FROM chunks", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap();
+        let events = store.apply(finished()).unwrap();
+        assert!(matches!(events.as_slice(), [Event::TurnFinished { .. }]));
+        assert!(wal_bytes(&store) > 0);
+        drop(reader);
+        store.apply(finished()).unwrap();
+        assert_eq!(wal_bytes(&store), 0);
+        store
+            .apply(Event::Item(history_item(
+                "more",
+                &"more ".repeat(256 * 1024),
+            )))
+            .unwrap();
+        let written = page_cache_bytes(&store);
+        store.apply(finished()).unwrap();
+        // Other tests' connections share the cache and may shrink it too, so
+        // only the settled size is pinned.
+        let settled = page_cache_bytes(&store);
+        eprintln!("page cache: {written} bytes after writing, {settled} after the turn");
+        assert!(settled <= 64 * 1024, "{settled}");
+        assert_copy(&store, "answer", &"text ".repeat(4096));
     }
 
     #[test]
