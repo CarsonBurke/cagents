@@ -118,7 +118,7 @@ const ORDINAL_LIMIT: i64 = i64::MAX / 2;
 const WAL_LIMIT: u64 = 1024 * 1024;
 /// The heap page cache. The file lives in the runtime directory, normally
 /// memory, so every cached page is a second copy of one. Writes fill the
-/// cache to this size and it stays full while the chat is open; long text is
+/// cache to this size and it stays full until the turn finishes; long text is
 /// read straight from overflow pages and barely uses it. SQLite's caches
 /// share one process-wide limit, the sum of every open store's size.
 const PAGE_CACHE_BYTES: i64 = 1024 * 1024;
