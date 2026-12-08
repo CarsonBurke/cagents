@@ -1908,12 +1908,14 @@ fn serve(control: UnixStream) -> i32 {
                 continue;
             }
         };
-        if !replay.screen_lost
-            && let Some(history) = &history
-        {
-            match (master_size(master), STANDARD.decode(&replay.screen)) {
-                (Ok(size), Ok(bytes)) => history.reset(size, &bytes),
-                _ => history.invalidate(),
+        if let (Some(parser_size), Some(history)) = (baseline, &history) {
+            if let Some(size) = parser_size
+                && replay.screen.len() <= History::MAX_SCREEN_ENCODING
+                && let Ok(bytes) = STANDARD.decode(&replay.screen)
+            {
+                history.reset(size, &bytes);
+            } else {
+                history.invalidate();
             }
         }
         if !replay.screen_lost
