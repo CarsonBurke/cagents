@@ -8,6 +8,8 @@ use cagents::{
 };
 
 mod link;
+mod login_history;
+pub(super) use login_history::execute as login_history;
 mod list;
 mod preferences;
 pub(super) mod reference;
@@ -77,6 +79,7 @@ pub(super) fn execute(command: AccountCommand) -> Result<CommandOutput, AppError
             };
             return removal::archive(account, move_to, yes);
         }
+        AccountCommand::LoginHistory { account } => return login_history(account.as_ref()),
         AccountCommand::List { provider, ids } => {
             let mut client = control_daemon_client()?;
             let report = read_report(

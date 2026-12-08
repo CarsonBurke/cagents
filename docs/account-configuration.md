@@ -68,6 +68,25 @@ for the reported limit and usage. Unlimited, missing, or incompatible values
 remain unknown. Conversation token counts and API-equivalent cost estimates
 are never converted into subscription plan allowance.
 
+## Investigating sign-in changes
+
+```sh
+cagents account login-history
+cagents account login-history --account claude/system --json
+```
+
+The timeline keeps up to 32 changes per account on this installation. Use
+`account list --ids` to find a particular account. A login loss follows a
+confirmed sign-in. If the first useful reading is signed out, the timeline
+shows when sign-in was first required. Times refer to cagents' observations.
+
+For Claude and Codex, sign-out entries include the direct provider processes
+cagents recorded for that home around the observation. The process list can
+include chats, provider terminals and usage probes. Providers started from
+inside a shell, processes launched outside cagents and attached servers are
+outside this record. The command reads local diagnostics without starting a
+daemon or a provider.
+
 ## Using a usage reset
 
 The account usage menu and Accounts pane show available resets. When a covered

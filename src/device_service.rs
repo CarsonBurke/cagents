@@ -543,11 +543,9 @@ pub fn execute(operation: Operation) -> Result<Reply, String> {
             ) = serde_json::from_value(reports).map_err(|error| error.to_string())?;
             let cache = Cache::installation().ok_or("The device account cache is unavailable")?;
             for (account, entry) in entries {
-                if let Some(key) = account.cache_key() {
-                    cache
-                        .store(&key, entry)
-                        .map_err(|error| error.to_string())?;
-                }
+                cache
+                    .store_account(&account, entry)
+                    .map_err(|error| error.to_string())?;
             }
             for (provider, catalog) in catalogs {
                 cache

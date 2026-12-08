@@ -3097,7 +3097,7 @@ fn spawn_provider(
             });
         }
     };
-    let _account =
+    let account_lease =
         crate::account::registry::authorize_command(&process).map_err(|e| e.to_string())?;
     if stop.load(Ordering::Acquire) {
         return Err("Provider startup was cancelled before process creation".into());
@@ -3118,6 +3118,13 @@ fn spawn_provider(
     };
     // A retained actor sweeps its unregistered exited children; this
     // registration keeps the provider's status for its ChildGuard.
+    let activity = crate::account::login_activity::Launch::for_program(
+        std::ffi::OsStr::new(&spec.program),
+        spec.arguments.first().map(std::ffi::OsStr::new),
+        Some(&spec.working_directory),
+        |key| spec.environment.get(key).map(std::ffi::OsString::from),
+        crate::account::login_activity::ProcessKind::Chat,
+    );
     let failure = |e| format!("Cannot start {}: {e}", spec.program);
     #[cfg(target_os = "linux")]
     let isolate = |error| format!("Cannot isolate hosted provider {}: {error}", spec.program);
@@ -3191,6 +3198,8 @@ fn spawn_provider(
             tracing::warn!(%error, pid, "cannot monitor provider command cgroups");
         }
     }
+    drop(account_lease);
+    child.activity = activity.and_then(|activity| activity.started(child.child.id()));
     Ok(Some(child))
 }
 
@@ -3277,6 +3286,7 @@ struct ChildGuard {
     // Dropped after `Drop::drop` has run the final reap in `terminate`.
     _registration: crate::daemon::adopted_orphans::Registration,
     _temp: Option<crate::daemon::codex_temp::PrivateDir>,
+    activity: Option<crate::account::login_activity::Activity>,
 }
 impl ChildGuard {
     /// Wait on the original child capability without reaping it or releasing
@@ -3367,6 +3377,7 @@ impl ChildGuard {
             scope: None,
             _registration: registration,
             _temp: None,
+            activity: None,
         })
     }
 
@@ -3457,6 +3468,9 @@ impl ChildGuard {
         }
         self.child.wait()?;
         self.terminated = true;
+        if let Some(activity) = self.activity.take() {
+            activity.reaped();
+        }
         #[cfg(target_os = "macos")]
         descendants?;
         Ok(())

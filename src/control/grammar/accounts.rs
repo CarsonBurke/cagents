@@ -76,6 +76,15 @@ pub enum AccountCommand {
         #[arg(long)]
         ids: bool,
     },
+    /// Show locally observed sign-in changes and provider processes.
+    #[command(
+        after_help = "Reads this installation's last 32 changes per account. Use account list --ids to look up an ID. The timestamp is when cagents observed the state."
+    )]
+    LoginHistory {
+        /// Limit the history to this account ID, for example claude/system.
+        #[arg(long)]
+        account: Option<crate::account::AccountId>,
+    },
     /// Show each account's plan, usage windows, resets and extra usage in detail.
     #[command(
         after_help = "Inside a cagents session, also shows the caller's context occupancy and account. Reads the selected daemon's last usage readings and probes no provider unless --refresh asks. For one line per account, use account list."

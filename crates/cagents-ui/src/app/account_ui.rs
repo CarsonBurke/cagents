@@ -1700,10 +1700,7 @@ fn store_live(
     catalogs: Vec<(Provider, CatalogObservation)>,
 ) {
     for (account, entry) in entries {
-        let Some(key) = account.cache_key() else {
-            continue;
-        };
-        if let Err(error) = cache.store(&key, entry) {
+        if let Err(error) = cache.store_account(&account, entry) {
             tracing::debug!(%error, "live account usage could not be cached");
         }
     }
