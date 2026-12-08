@@ -119,8 +119,9 @@ const WAL_LIMIT: u64 = 1024 * 1024;
 /// The heap page cache. The file lives in the runtime directory, normally
 /// memory, so every cached page is a second copy of one. Writes fill the
 /// cache to this size and it stays full until the turn finishes; long text is
-/// read straight from overflow pages and barely uses it. SQLite's caches
-/// share one process-wide limit, the sum of every open store's size.
+/// read straight from overflow pages and barely uses it. The bundled SQLite
+/// manages memory, so every connection in the process shares one cache whose
+/// limit is the sum of the open connections' sizes.
 const PAGE_CACHE_BYTES: i64 = 1024 * 1024;
 /// The serialized item carries identity only, so it is not pageable and must stay small.
 const METADATA_LIMIT: usize = 64 * 1024;
@@ -818,7 +819,9 @@ impl Store {
         }
     }
     /// Returns what an idle chat holds in memory besides the file itself: the
-    /// WAL, and the page cache, whose pages are copies of the file's.
+    /// WAL, and the page cache, whose pages are copies of the file's. The
+    /// cache is shared by the process, so this also drops other connections'
+    /// unused pages; they reload cheaply from the file when next needed.
     fn settle(&self) {
         self.release_wal();
         let _ = self.db.execute_batch("PRAGMA shrink_memory");
@@ -3572,6 +3575,8 @@ mod tests {
         assert!(matches!(events.as_slice(), [Event::TurnFinished { .. }]));
         assert!(wal_bytes(&store) > 0);
         drop(reader);
+        store.apply(finished()).unwrap();
+        assert_eq!(wal_bytes(&store), 0);
         store
             .apply(Event::Item(history_item(
                 "more",
@@ -3579,12 +3584,11 @@ mod tests {
             )))
             .unwrap();
         let written = page_cache_bytes(&store);
-        let events = store.apply(finished()).unwrap();
-        assert!(matches!(events.as_slice(), [Event::TurnFinished { .. }]));
-        assert_eq!(wal_bytes(&store), 0);
+        store.apply(finished()).unwrap();
+        // Other tests' connections share the cache and may shrink it too, so
+        // only the settled size is pinned.
         let settled = page_cache_bytes(&store);
         eprintln!("page cache: {written} bytes after writing, {settled} after the turn");
-        assert!(settled < written, "{settled} >= {written}");
         assert!(settled <= 64 * 1024, "{settled}");
         assert_copy(&store, "answer", &"text ".repeat(4096));
     }
