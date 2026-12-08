@@ -458,6 +458,19 @@ command replaces only that device, keeps the rest of the fixture, and saves
 the seed, so both sides of a comparison start with the same histories. Use a
 seed other than the fixture's own so the two computers' conversations differ.
 
+To exercise **Device files** with 20,000 entries, start a native evidence
+session with `--ui-trace`. Seed the folder once inside that session:
+
+```sh
+evidence env /usr/bin/python3 -c "$(cat tests/fixtures/device-files-large.py)"
+```
+
+Open the fixture device's window and choose **Browse device files…** from
+its device menu. Paste the printed directory into **Directory** and press
+Enter. Use the same viewport and scroll gestures for both revisions, then
+compare the frame work in their `logs/ui-SIDE.log`. Stop the first session
+and run `evidence save-seed` to use the same folder on the other revision.
+
 To see a transfer's progress, slow the link: a positive whole number in
 `devices/fixture-device/link-bytes-per-second` paces what this computer sends
 the device from the next connection on, so `400000` takes about eight seconds

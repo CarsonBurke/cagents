@@ -19467,7 +19467,14 @@ impl Cagents {
                 Task::none()
             }
             Message::SavedTerminal(action) => self.update_saved_terminal(action),
-            Message::Device(action) => self.update_device(action),
+            Message::Device(action) => {
+                if matches!(action, device_ui::Action::FilesScrolled { .. })
+                    && !self.update_tail_may_close_or_commit()
+                {
+                    projection = Projection::Unchanged;
+                }
+                self.update_device(action)
+            }
             Message::DeviceUpdate(action) => self.update_device_update(action),
             Message::Phone(action) => self.update_phone(action),
             Message::Palette(action) => {
