@@ -686,6 +686,7 @@ impl Runtime {
                                     patch_view::Options {
                                         width,
                                         theme: self.syntax_theme,
+                                        sides: patch_view::Sides::Change,
                                     },
                                     move |event| action(Action::ChangePatchView(target, event)),
                                     patch_view::plain,

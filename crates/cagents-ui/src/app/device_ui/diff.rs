@@ -208,6 +208,7 @@ impl Prepared {
         view: &patch_view::ViewState,
         width: f32,
         theme: crate::settings::EditorSyntaxTheme,
+        sides: patch_view::Sides,
         on_event: impl Fn(patch_view::Event) -> Message,
     ) -> Element<'a, Message> {
         match self {
@@ -223,7 +224,11 @@ impl Prepared {
             Self::Patch { model, text } => model
                 .view(
                     view,
-                    patch_view::Options { width, theme },
+                    patch_view::Options {
+                        width,
+                        theme,
+                        sides,
+                    },
                     on_event,
                     patch_view::plain,
                 )
@@ -777,6 +782,7 @@ impl Cagents {
                     &diff.view,
                     body_width,
                     self.settings.editor_syntax_theme,
+                    patch_view::Sides::Change,
                     move |event| action(Action::View(event)),
                 ),
             }

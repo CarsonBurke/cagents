@@ -633,6 +633,28 @@ impl Cagents {
     }
 
     pub(super) fn update_device_copy(&mut self, event: Event) -> Task<Message> {
+        // A choice in the device dialog's banner can take the banner, and
+        // the control the keyboard was on, with it.
+        let chose = match event {
+            Event::KeepDevice(id)
+            | Event::KeepLocal(id)
+            | Event::Retry(id)
+            | Event::Discard {
+                id,
+                confirmed: true,
+            } if self.device_ui.open => Some((id, self.device_copies_waiting())),
+            _ => None,
+        };
+        let task = self.device_copy_event(event);
+        match chose {
+            Some((id, waiting)) => {
+                Task::batch([task, self.refocus_after_device_copy_choice(id, &waiting)])
+            }
+            None => task,
+        }
+    }
+
+    fn device_copy_event(&mut self, event: Event) -> Task<Message> {
         match event {
             Event::Changed(id, change) => self.device_copy_changed(id, change),
             Event::Unread { id, asked } => self.device_copy_unread(id, asked),
