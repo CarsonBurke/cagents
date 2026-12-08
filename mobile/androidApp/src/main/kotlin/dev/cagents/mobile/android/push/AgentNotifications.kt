@@ -364,7 +364,7 @@ class AgentNotifications(
                 .setContentTitle(NEEDS_YOU)
                 // Unlocked, it sits beside the agents' own notifications;
                 // this says why.
-                .setContentText("The app lock keeps details off the lock screen.")
+                .setContentText("Details are hidden on the lock screen.")
                 .setVisibility(Notification.VISIBILITY_PUBLIC)
                 .setGroup("locked/$computer")
                 .setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY)
