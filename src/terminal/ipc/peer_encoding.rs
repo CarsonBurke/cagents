@@ -16,6 +16,11 @@ pub const ENDED_TOOL_STATUS: u16 = 177;
 /// in at the agent's next step, as it was before.
 pub const QUEUE_WITH_AGENT: u16 = 286;
 
+/// The first protocol whose channels say whether they are internal: kept
+/// for an automation's own sessions. A client before it is sent channels
+/// without the mark.
+pub const INTERNAL_CHANNELS: u16 = 287;
+
 /// Earlier clients receive retryable Internal errors for store contention.
 pub(super) const STORE_BUSY_ERROR: u16 = 179;
 

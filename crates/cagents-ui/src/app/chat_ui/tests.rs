@@ -8867,7 +8867,7 @@ fn permission_settings_add_buttons_say_why_they_are_disabled() {
     Arc::make_mut(&mut runtime.snapshot).permissions = Some(chat::PermissionSettings::default());
     let described = |app: &Cagents, enabled: bool, name: &str| {
         let renderer = crate::app::tests::headless_renderer();
-        let mut element = chat_runtime(app, card).permissions_view(enabled, 520.0);
+        let mut element = chat_runtime(app, card).permissions_view(enabled, 520.0, None);
         let mut tree = Tree::new(element.as_widget());
         let node = element.as_widget_mut().layout(
             &mut tree,
