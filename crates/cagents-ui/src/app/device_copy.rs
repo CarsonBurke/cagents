@@ -972,7 +972,7 @@ impl Cagents {
         let EditedCopy {
             copy: path,
             name,
-            _hold: hold,
+            hold,
             ..
         } = copy;
         let folder = folder(&path).to_owned();
@@ -1892,7 +1892,11 @@ pub(super) mod tests {
             "Discarded your edits to notes.md. If this computer's app still shows them, close \
              it there without saving. Other files in its folder were kept."
         );
-        assert!(copy_edits::left_in(&cache, "the device").is_empty());
+        assert!(
+            copy_edits::Recovery::new("the device")
+                .scan(&cache)
+                .is_empty()
+        );
     }
 
     /// A copy whose watch fails says so once, and stops saying it once the
