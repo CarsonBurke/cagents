@@ -2143,19 +2143,24 @@ impl<E: ProcessExecutor> GitHubService<E> {
         query: &str,
         variables: Vec<(&str, GraphQlValue)>,
         cancellation: &CancellationToken,
+        read: GraphQlRead,
     ) -> Result<serde_json::Value, GitHubError> {
         self.with_transport_scope(&repository.authority(), "graphql", || {
             repository.validate()?;
             if let Some(limit) = polling::rate_limit(&repository.authority()) {
                 return Err(GitHubError::RateLimited { limit });
             }
-            let command = self.graphql_command(repository, query, variables);
+            let mut command = self.graphql_command(repository, query, variables);
+            if let Some(timeout) = read.timeout {
+                command = command.timeout(timeout);
+            }
             let output = self
                 .execute(&command, cancellation)
                 .map_err(GitHubError::from);
             if let Ok(output) = &output
                 && !output.success
-                && let Some(data) = not_found_data(graphql_body(&output.stdout))
+                && let Some(data) =
+                    not_found_data(graphql_body(&output.stdout), read.repository_may_be_missing)
             {
                 // The answer is complete, but its headers can still exhaust the
                 // host's quota, exactly as for a successful request.
@@ -3544,35 +3549,55 @@ fn charge_host<T>(
     result
 }
 
+/// How [`GitHubService::graphql_allowing_not_found`] reads.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct GraphQlRead {
+    /// A `repository` GitHub cannot resolve, because it doesn't exist or
+    /// isn't visible, is an answer, `null` in the data, not a failure.
+    pub repository_may_be_missing: bool,
+    /// How long the request may take, rather than the default.
+    pub timeout: Option<Duration>,
+}
+
 /// The data of a GraphQL envelope whose errors all say a nested object is
 /// missing: each is `NOT_FOUND` at a path whose parent object was found. A
 /// missing top-level object, such as a renamed or inaccessible repository,
-/// stays a failure.
-fn not_found_data(output: &[u8]) -> Option<serde_json::Value> {
+/// stays a failure unless `repository_may_be_missing` and it is the
+/// `repository`.
+fn not_found_data(output: &[u8], repository_may_be_missing: bool) -> Option<serde_json::Value> {
     let mut envelope: serde_json::Value = serde_json::from_slice(output).ok()?;
     let data = envelope.as_object_mut()?.remove("data")?;
     let errors = envelope.get("errors")?.as_array()?;
-    let nested_not_found = |error: &serde_json::Value| {
+    let missing_repository = |path: &[serde_json::Value]| {
+        repository_may_be_missing
+            && matches!(path, [serde_json::Value::String(root)] if root == "repository")
+            && data
+                .get("repository")
+                .is_some_and(serde_json::Value::is_null)
+    };
+    let found_parent = |path: &[serde_json::Value]| {
+        path.split_last().is_some_and(|(_, parent)| {
+            !parent.is_empty()
+                && parent
+                    .iter()
+                    .try_fold(&data, |value, segment| match segment {
+                        serde_json::Value::String(key) => value.get(key.as_str()),
+                        serde_json::Value::Number(index) => {
+                            value.get(usize::try_from(index.as_u64()?).ok()?)
+                        }
+                        _ => None,
+                    })
+                    .is_some_and(serde_json::Value::is_object)
+        })
+    };
+    let not_found = |error: &serde_json::Value| {
         error.get("type").and_then(serde_json::Value::as_str) == Some("NOT_FOUND")
             && error
                 .get("path")
                 .and_then(serde_json::Value::as_array)
-                .and_then(|path| path.split_last())
-                .is_some_and(|(_, parent)| {
-                    !parent.is_empty()
-                        && parent
-                            .iter()
-                            .try_fold(&data, |value, segment| match segment {
-                                serde_json::Value::String(key) => value.get(key.as_str()),
-                                serde_json::Value::Number(index) => {
-                                    value.get(usize::try_from(index.as_u64()?).ok()?)
-                                }
-                                _ => None,
-                            })
-                            .is_some_and(serde_json::Value::is_object)
-                })
+                .is_some_and(|path| found_parent(path) || missing_repository(path))
     };
-    (data.is_object() && !errors.is_empty() && errors.iter().all(nested_not_found)).then_some(data)
+    (data.is_object() && !errors.is_empty() && errors.iter().all(not_found)).then_some(data)
 }
 
 fn parse_graphql(output: &[u8]) -> Result<serde_json::Value, GitHubError> {

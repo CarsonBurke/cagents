@@ -299,7 +299,8 @@ fn the_fixture_forge_answers_with_a_seeded_pull_request() {
     assert_eq!(attached.number, 7);
     // A conversation's mentions by number in one request: the seed, and
     // GitHub's NOT_FOUND for a number with no pull request.
-    let (numbered, failure) = service.view_pull_requests(&key, &[7, 8], &cancellation);
+    let (numbered, failure) =
+        service.view_pull_requests(&key, &[7, 8], Duration::from_secs(30), &cancellation);
     assert!(failure.is_none(), "{failure:?}");
     let [
         NumberedPullRequest::Found(mentioned),

@@ -749,76 +749,87 @@ fn a_new_rate_limit_ends_an_outage_but_a_near_reset_backs_off() {
     }
 }
 
+/// Answers the batched query with every asked number but 13, an issue, and
+/// 14, whose answer is another pull request's; a repository owned by
+/// `ghost` GitHub can't resolve; and `gh pr view` with the one pull request
+/// asked.
+#[derive(Default)]
+struct BatchForge(Mutex<Vec<String>>);
+
+impl crate::repository::ProcessExecutor for BatchForge {
+    fn execute(
+        &self,
+        command: &crate::repository::CommandSpec,
+        _: &crate::repository::CancellationToken,
+    ) -> Result<crate::repository::ProcessOutput, crate::repository::ProcessFailure> {
+        let arguments = command
+            .arguments
+            .iter()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        self.0.lock().unwrap().push(arguments.join(" "));
+        let owner = arguments
+            .iter()
+            .find_map(|argument| argument.strip_prefix("owner="))
+            .unwrap_or("me");
+        let pull_request = |number: u64| {
+            serde_json::json!({
+                "number": number, "title": format!("PR {number}"), "state": "MERGED",
+                "isDraft": false, "headRefName": format!("b{number}"), "headRefOid": "abc",
+                "baseRefName": "main", "updatedAt": "2026-11-01T00:00:00Z",
+                "url": format!("https://github.com/{owner}/repo/pull/{number}"),
+                "headRepository": {"name": "repo", "owner": {"login": owner}},
+                "headRepositoryOwner": {"login": owner},
+            })
+        };
+        let stdout = if arguments.first().map(String::as_str) != Some("api") {
+            pull_request(arguments[2].parse().unwrap())
+        } else if owner == "ghost" {
+            serde_json::json!({
+                "data": {"repository": null},
+                "errors": [{"type": "NOT_FOUND", "path": ["repository"],
+                            "message": "Could not resolve to a Repository with the name 'ghost/repo'."}],
+            })
+        } else {
+            let mut repository = serde_json::Map::new();
+            let mut errors = Vec::new();
+            for (name, number) in arguments
+                .iter()
+                .filter_map(|argument| argument.split_once('='))
+                .filter(|(name, _)| name.starts_with('p') && name[1..].parse::<u8>().is_ok())
+            {
+                let number = number.parse::<u64>().unwrap();
+                if number == 13 {
+                    errors.push(
+                        serde_json::json!({"type": "NOT_FOUND", "path": ["repository", name]}),
+                    );
+                    repository.insert(name.into(), serde_json::Value::Null);
+                } else if number == 14 {
+                    repository.insert(name.into(), pull_request(41));
+                } else {
+                    repository.insert(name.into(), pull_request(number));
+                }
+            }
+            let mut body = serde_json::json!({"data": {"repository": repository}});
+            if !errors.is_empty() {
+                body["errors"] = errors.into();
+            }
+            body
+        };
+        let success = stdout.get("errors").is_none();
+        Ok(crate::repository::ProcessOutput {
+            success,
+            exit_code: Some(i32::from(!success)),
+            signal: None,
+            stdout: stdout.to_string().into_bytes(),
+            stderr: Vec::new(),
+        })
+    }
+}
+
 #[test]
 fn mentioned_pull_requests_are_read_in_one_request_per_repository() {
-    use crate::repository::{
-        CancellationToken, CommandSpec, ProcessExecutor, ProcessFailure, ProcessOutput,
-    };
-
-    /// Answers the batched query with every asked number but 13, an issue,
-    /// and `gh pr view` with the one pull request asked.
-    #[derive(Default)]
-    struct Forge(Mutex<Vec<String>>);
-    impl ProcessExecutor for Forge {
-        fn execute(
-            &self,
-            command: &CommandSpec,
-            _: &CancellationToken,
-        ) -> Result<ProcessOutput, ProcessFailure> {
-            let arguments = command
-                .arguments
-                .iter()
-                .map(|argument| argument.to_string_lossy().into_owned())
-                .collect::<Vec<_>>();
-            self.0.lock().unwrap().push(arguments.join(" "));
-            let pull_request = |number: u64| {
-                serde_json::json!({
-                    "number": number, "title": format!("PR {number}"), "state": "MERGED",
-                    "isDraft": false, "headRefName": format!("b{number}"), "headRefOid": "abc",
-                    "baseRefName": "main", "updatedAt": "2026-11-01T00:00:00Z",
-                    "url": format!("https://github.com/me/repo/pull/{number}"),
-                    "headRepository": {"name": "repo", "owner": {"login": "me"}},
-                    "headRepositoryOwner": {"login": "me"},
-                })
-            };
-            let stdout = if arguments.first().map(String::as_str) == Some("api") {
-                let mut repository = serde_json::Map::new();
-                let mut errors = Vec::new();
-                for (name, number) in arguments
-                    .iter()
-                    .filter_map(|argument| argument.split_once('='))
-                    .filter(|(name, _)| name.starts_with('p') && name[1..].parse::<u8>().is_ok())
-                {
-                    let number = number.parse::<u64>().unwrap();
-                    if number == 13 {
-                        errors.push(
-                            serde_json::json!({"type": "NOT_FOUND", "path": ["repository", name]}),
-                        );
-                        repository.insert(name.into(), serde_json::Value::Null);
-                    } else {
-                        repository.insert(name.into(), pull_request(number));
-                    }
-                }
-                let mut body = serde_json::json!({"data": {"repository": repository}});
-                if !errors.is_empty() {
-                    body["errors"] = errors.into();
-                }
-                body
-            } else {
-                pull_request(arguments[2].parse().unwrap())
-            };
-            let success = stdout.get("errors").is_none();
-            Ok(ProcessOutput {
-                success,
-                exit_code: Some(i32::from(!success)),
-                signal: None,
-                stdout: stdout.to_string().into_bytes(),
-                stderr: Vec::new(),
-            })
-        }
-    }
-
-    let forge = Arc::new(Forge::default());
+    let forge = Arc::new(BatchForge::default());
     let gh = GitHubService::new("gh", forge.clone());
     let work = Handle::idle(Weak::new());
     // More mentions than single reads in a pass, and one pull request the
@@ -832,13 +843,18 @@ fn mentioned_pull_requests_are_read_in_one_request_per_repository() {
 
     let commands = forge.0.lock().unwrap();
     assert_eq!(commands.len(), 2, "{commands:#?}");
-    assert!(commands[0].contains("query CagentsPullRequestsByNumber("));
-    // What the conversation worked on is still read with its checks.
-    assert!(commands[1].starts_with("pr view 7 "));
+    // What the conversation worked on is read first, still with its checks.
+    assert!(commands[0].starts_with("pr view 7 "));
+    assert!(commands[1].contains("query CagentsPullRequestsByNumber("));
     let state = work.conversations();
     assert_eq!(state.observed.len(), 21);
     assert!(state.observed[&key("me", 13)].missing);
-    for number in (10..30).filter(|&number| number != 13) {
+    // An answer that isn't of the number asked waits as a failed read does.
+    let unreadable = &state.observed[&key("me", 14)];
+    assert!(unreadable.pull_request.is_none() && !unreadable.missing);
+    assert_eq!(unreadable.failures, 1);
+    assert!(unreadable.refresh_at(false).unwrap() > Instant::now());
+    for number in (10..30).filter(|&number| number != 13 && number != 14) {
         let read = &state.observed[&key("me", number)];
         assert_eq!(
             read.pull_request.as_ref().unwrap().state,
@@ -847,6 +863,60 @@ fn mentioned_pull_requests_are_read_in_one_request_per_repository() {
         assert!(read.observed_at_unix_ms.is_some());
     }
     assert!(state.forge_error.is_none());
+    assert!(state.failed.is_none());
+}
+
+/// A placeholder such as `ghost/repo#5` names a repository GitHub can't
+/// resolve: its numbers name no pull request, as `gh pr view` used to say,
+/// without failing the pass or holding up any other lookup.
+#[test]
+fn mentions_in_a_repository_github_cannot_resolve_are_missing() {
+    let forge = Arc::new(BatchForge::default());
+    let gh = GitHubService::new("gh", forge.clone());
+    let work = Handle::idle(Weak::new());
+    let lookups = [5, 6]
+        .map(|number| {
+            (
+                Relation::Mentioned,
+                Lookup::PullRequest(key("ghost", number)),
+            )
+        })
+        .into_iter()
+        .chain([(Relation::Mentioned, Lookup::PullRequest(key("me", 20)))]);
+    polling::with_scope("conversation-missing-repository-test", || {
+        work.run_lookups(&gh, lookups)
+    });
+    assert_eq!(forge.0.lock().unwrap().len(), 2);
+    let state = work.conversations();
+    assert!(state.observed[&key("ghost", 5)].missing);
+    assert!(state.observed[&key("ghost", 6)].missing);
+    assert!(state.observed[&key("me", 20)].pull_request.is_some());
+    assert!(state.failed.is_none() && state.forge_error.is_none());
+}
+
+/// Mentions in many repositories take one read each, but never all of a
+/// pass's reads before what the conversation worked on.
+#[test]
+fn mentions_in_many_repositories_leave_reads_for_what_was_worked_on() {
+    let forge = Arc::new(BatchForge::default());
+    let gh = GitHubService::new("gh", forge.clone());
+    let work = Handle::idle(Weak::new());
+    let lookups = ["a", "b", "c", "d", "e"]
+        .map(|owner| (Relation::Mentioned, Lookup::PullRequest(key(owner, 20))))
+        .into_iter()
+        .chain([7, 8].map(|number| (Relation::Pushed, Lookup::PullRequest(key("me", number)))));
+    polling::with_scope("conversation-crowded-mentions-test", || {
+        work.run_lookups(&gh, lookups)
+    });
+    let commands = forge.0.lock().unwrap();
+    assert_eq!(commands.len(), LOOKUPS_PER_PASS, "{commands:#?}");
+    assert!(commands[0].starts_with("pr view 7 "));
+    assert!(commands[1].starts_with("pr view 8 "));
+    assert!(
+        commands[2..]
+            .iter()
+            .all(|command| command.contains("query CagentsPullRequestsByNumber("))
+    );
 }
 
 #[test]
@@ -2017,7 +2087,7 @@ fn a_poll_from_before_a_close_does_not_overwrite_a_reopened_checkout() {
 }
 
 #[test]
-fn closing_projects_and_watches_releases_forge_history_before_restart() {
+fn closing_projects_and_watches_releases_branch_history_but_keeps_reads_before_restart() {
     use crate::{
         host::{
             model::Registry,

@@ -82,7 +82,7 @@ const LOOKUPS_PER_PASS: usize = 4;
 const MEASURES_PER_PASS: usize = 4;
 /// Pull request reads kept once no watch names them, the most recently read
 /// first, so a conversation watched again lists them before asking again.
-const KEPT_OBSERVED: usize = 4096;
+const KEPT_OBSERVED: usize = 1024;
 /// Of the mentions, only the most recent are looked up: as many as one
 /// batched read asks about.
 const MENTIONS_LOOKED_UP: usize = crate::github::PULL_REQUEST_NUMBER_BATCH;
@@ -94,6 +94,9 @@ const FINISHED_FOR: Duration = Duration::from_secs(30 * 60);
 const NOT_A_PULL_REQUEST_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 const BRANCH_MISSING_FOR: Duration = Duration::from_secs(10 * 60);
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+/// A batch of mentioned pull requests asks about up to fifty at once, so it
+/// may take longer than one read, but not hold up the pass much more.
+const BATCH_LOOKUP_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
 pub(super) struct Conversations {
@@ -1587,12 +1590,13 @@ impl Handle {
         gh: &GitHubService<E>,
         lookups: impl IntoIterator<Item = (Relation, Lookup)>,
     ) -> NextPass {
-        let cancellation = &self.0.cancellation;
         let mut pass = Pass::default();
         // Pull requests only mentioned show their state and title, which one
         // aliased query per repository reads for up to fifty at one point.
-        // They go first: a conversation's prose names them by the dozen, and
-        // each would otherwise wait its turn behind slower single reads.
+        // What the conversations worked on goes first, as ranked, but leaves
+        // a read for those: a conversation's prose names them by the dozen,
+        // and they would otherwise wait whole passes behind slower single
+        // reads.
         let (mentioned, single): (Vec<_>, Vec<_>) =
             lookups.into_iter().partition(|(relation, lookup)| {
                 !relation.worked_on() && matches!(lookup, Lookup::PullRequest(_))
@@ -1606,126 +1610,181 @@ impl Handle {
                     .push(key.number);
             }
         }
+        let (worked_on, single): (Vec<_>, Vec<_>) = single
+            .into_iter()
+            .partition(|(relation, _)| relation.worked_on());
+        let kept_for_batches = usize::from(!batches.is_empty());
+        for (relation, lookup) in worked_on {
+            if self.run_single(gh, &mut pass, relation, lookup, kept_for_batches) {
+                return pass.next;
+            }
+        }
         for (repository, numbers) in batches {
             let repository = GitHubRepoKey::from(&repository);
             for numbers in numbers.chunks(crate::github::PULL_REQUEST_NUMBER_BATCH) {
-                if !pass.admits(&repository) {
+                if !pass.admits(&repository, 0) {
                     break;
                 }
-                let reading = crate::github::Reading::start();
-                let (answers, failure) = gh.view_pull_requests(&repository, numbers, cancellation);
-                let read = failure.is_none().then(|| reading.finish()).flatten();
-                let mut state = self.conversations();
-                for (&number, answer) in numbers.iter().zip(answers) {
-                    let key = PullRequestKeyOrd {
-                        repository: (&repository).into(),
-                        number,
-                    };
-                    let found = match answer {
-                        crate::github::NumberedPullRequest::Found(found) => Some(*found),
-                        crate::github::NumberedPullRequest::Missing => None,
-                        crate::github::NumberedPullRequest::Unanswered => continue,
-                    };
-                    state.succeeded();
-                    record(
-                        &mut state,
-                        key,
-                        found,
-                        &reading,
-                        read,
-                        false,
-                        &mut pass.next,
-                    );
-                }
-                drop(state);
-                if let Some(error) = failure
-                    && pass.failed(self, &repository, &error, |state| {
-                        for &number in numbers {
-                            let key = PullRequestKeyOrd {
-                                repository: (&repository).into(),
-                                number,
-                            };
-                            let entry = state.observed.entry(key).or_default();
-                            entry.checked = Some(Instant::now());
-                            entry.failures = entry.failures.saturating_add(1);
-                        }
-                    })
-                {
+                if self.run_batch(gh, &mut pass, &repository, numbers) {
                     return pass.next;
                 }
             }
         }
         for (relation, lookup) in single {
-            let repository = lookup.repository();
-            if !pass.admits(&repository) {
-                continue;
-            }
-            let reading = crate::github::Reading::start();
-            let result = match &lookup {
-                Lookup::Branch { head, branch, .. } => {
-                    gh.resolve_branch(&repository, &head.into(), branch, None, cancellation)
-                }
-                Lookup::PullRequest(key) => gh
-                    .view_with_timeout(&key.into(), cancellation, LOOKUP_TIMEOUT)
-                    .map(Some),
-            };
-            let read = result.is_ok().then(|| reading.finish()).flatten();
-            let found = match result {
-                Ok(found) => {
-                    self.conversations().succeeded();
-                    found
-                }
-                Err(error) if answered(&error) => None,
-                Err(error) => {
-                    if pass.failed(self, &repository, &error, |state| {
-                        if let Lookup::PullRequest(key) = &lookup {
-                            let entry = state.observed.entry(key.clone()).or_default();
-                            entry.checked = Some(Instant::now());
-                            entry.failures = entry.failures.saturating_add(1);
-                        }
-                    }) {
-                        return pass.next;
-                    }
-                    continue;
-                }
-            };
-            let mut state = self.conversations();
-            match lookup {
-                Lookup::Branch { base, branch, .. } => {
-                    if let Some(found) = &found
-                        && let Ok(key) = PullRequestKey::new(repository, found.number)
-                    {
-                        let observed = observed_now(found, reading.at_unix_ms, read);
-                        if let Some(due) = observed.refresh_at(relation.worked_on()) {
-                            sooner(&mut pass.next.deadline, due);
-                        }
-                        state.observed.insert((&key).into(), observed);
-                    }
-                    let checked = Instant::now();
-                    if found.is_none() {
-                        sooner(&mut pass.next.deadline, checked + BRANCH_MISSING_FOR);
-                    }
-                    state.branches.insert(
-                        (base, branch),
-                        BranchLookup {
-                            number: found.map(|found| found.number),
-                            checked,
-                        },
-                    );
-                }
-                Lookup::PullRequest(key) => record(
-                    &mut state,
-                    key,
-                    found,
-                    &reading,
-                    read,
-                    relation.worked_on(),
-                    &mut pass.next,
-                ),
+            if self.run_single(gh, &mut pass, relation, lookup, 0) {
+                return pass.next;
             }
         }
         pass.finish(self)
     }
+
+    /// Reads one batch of `repository`'s mentioned pull requests `numbers`,
+    /// and says whether its failure ends the pass.
+    fn run_batch<E: crate::repository::ProcessExecutor>(
+        &self,
+        gh: &GitHubService<E>,
+        pass: &mut Pass,
+        repository: &GitHubRepoKey,
+        numbers: &[u64],
+    ) -> bool {
+        let key = |number| PullRequestKeyOrd {
+            repository: repository.into(),
+            number,
+        };
+        let reading = crate::github::Reading::start();
+        let (answers, failure) = gh.view_pull_requests(
+            repository,
+            numbers,
+            BATCH_LOOKUP_TIMEOUT,
+            &self.0.cancellation,
+        );
+        let read = failure.is_none().then(|| reading.finish()).flatten();
+        let mut state = self.conversations();
+        let mut answered = false;
+        for (&number, answer) in numbers.iter().zip(&answers) {
+            let found = match answer {
+                crate::github::NumberedPullRequest::Found(found) => Some((**found).clone()),
+                crate::github::NumberedPullRequest::Missing => None,
+                crate::github::NumberedPullRequest::Unanswered => {
+                    // GitHub answered the batch but not this one, as when
+                    // its answer can't be read; it waits as a failed read
+                    // does, rather than being asked again each pass.
+                    if failure.is_none() && !self.0.cancellation.is_cancelled() {
+                        unanswered(&mut state, key(number));
+                    }
+                    continue;
+                }
+            };
+            answered = true;
+            record(
+                &mut state,
+                key(number),
+                found,
+                &reading,
+                read,
+                false,
+                &mut pass.next,
+            );
+        }
+        if answered {
+            state.succeeded();
+        }
+        drop(state);
+        let Some(error) = failure else {
+            return false;
+        };
+        pass.failed(self, repository, &error, |state| {
+            for (&number, answer) in numbers.iter().zip(&answers) {
+                if *answer == crate::github::NumberedPullRequest::Unanswered {
+                    unanswered(state, key(number));
+                }
+            }
+        })
+    }
+
+    /// Reads one pull request or branch, and says whether its failure ends
+    /// the pass. It runs only while `kept` reads remain for others.
+    fn run_single<E: crate::repository::ProcessExecutor>(
+        &self,
+        gh: &GitHubService<E>,
+        pass: &mut Pass,
+        relation: Relation,
+        lookup: Lookup,
+        kept: usize,
+    ) -> bool {
+        let cancellation = &self.0.cancellation;
+        let repository = lookup.repository();
+        if !pass.admits(&repository, kept) {
+            return false;
+        }
+        let reading = crate::github::Reading::start();
+        let result = match &lookup {
+            Lookup::Branch { head, branch, .. } => {
+                gh.resolve_branch(&repository, &head.into(), branch, None, cancellation)
+            }
+            Lookup::PullRequest(key) => gh
+                .view_with_timeout(&key.into(), cancellation, LOOKUP_TIMEOUT)
+                .map(Some),
+        };
+        let read = result.is_ok().then(|| reading.finish()).flatten();
+        let found = match result {
+            Ok(found) => {
+                self.conversations().succeeded();
+                found
+            }
+            Err(error) if answered(&error) => None,
+            Err(error) => {
+                return pass.failed(self, &repository, &error, |state| {
+                    if let Lookup::PullRequest(key) = &lookup {
+                        unanswered(state, key.clone());
+                    }
+                });
+            }
+        };
+        let mut state = self.conversations();
+        match lookup {
+            Lookup::Branch { base, branch, .. } => {
+                if let Some(found) = &found
+                    && let Ok(key) = PullRequestKey::new(repository, found.number)
+                {
+                    let observed = observed_now(found, reading.at_unix_ms, read);
+                    if let Some(due) = observed.refresh_at(relation.worked_on()) {
+                        sooner(&mut pass.next.deadline, due);
+                    }
+                    state.observed.insert((&key).into(), observed);
+                }
+                let checked = Instant::now();
+                if found.is_none() {
+                    sooner(&mut pass.next.deadline, checked + BRANCH_MISSING_FOR);
+                }
+                state.branches.insert(
+                    (base, branch),
+                    BranchLookup {
+                        number: found.map(|found| found.number),
+                        checked,
+                    },
+                );
+            }
+            Lookup::PullRequest(key) => record(
+                &mut state,
+                key,
+                found,
+                &reading,
+                read,
+                relation.worked_on(),
+                &mut pass.next,
+            ),
+        }
+        false
+    }
+}
+
+/// Marks pull request `key` as asked about without an answer, so it waits
+/// as long as its failures say before it is asked again.
+fn unanswered(state: &mut State, key: PullRequestKeyOrd) {
+    let entry = state.observed.entry(key).or_default();
+    entry.checked = Some(Instant::now());
+    entry.failures = entry.failures.saturating_add(1);
 }
 
 /// One pass's requests: the hosts whose quota is spent, and how many reads
@@ -1739,9 +1798,9 @@ struct Pass {
 }
 
 impl Pass {
-    /// Whether another read of `repository` may run in this pass, and counts
-    /// it when it may.
-    fn admits(&mut self, repository: &GitHubRepoKey) -> bool {
+    /// Whether another read of `repository` may run in this pass, leaving
+    /// `kept` reads for others, and counts it when it may.
+    fn admits(&mut self, repository: &GitHubRepoKey, kept: usize) -> bool {
         let authority = repository.authority();
         // A transport worker binds the credential context. Use its
         // published budget here without reading the credentials for a
@@ -1754,7 +1813,7 @@ impl Pass {
         if self.limited.contains_key(&authority) {
             return false;
         }
-        if self.reads == LOOKUPS_PER_PASS {
+        if self.reads + kept >= LOOKUPS_PER_PASS {
             sooner(&mut self.next.deadline, Instant::now() + TICK);
             return false;
         }

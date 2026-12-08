@@ -25,33 +25,51 @@ pub enum NumberedPullRequest {
 
 impl<E: ProcessExecutor> GitHubService<E> {
     /// Reads each of `repository`'s pull requests `numbers`, in the order
-    /// given, with one request per [`PULL_REQUEST_NUMBER_BATCH`] numbers.
-    /// Once a request fails, such as for a spent quota, or the read is
-    /// cancelled, the rest go unasked; the error is the failure.
+    /// given, with one request per [`PULL_REQUEST_NUMBER_BATCH`] numbers,
+    /// each allowed `timeout`. A number GraphQL can't ask about, past its
+    /// 32-bit `Int`, names no pull request and asks nothing. Once a request
+    /// fails, such as for a spent quota, or the read is cancelled, the rest
+    /// go unasked; the error is the failure.
     pub fn view_pull_requests(
         &self,
         repository: &GitHubRepoKey,
         numbers: &[u64],
+        timeout: Duration,
         cancellation: &CancellationToken,
     ) -> (Vec<NumberedPullRequest>, Option<GitHubError>) {
-        let mut answers = Vec::with_capacity(numbers.len());
+        let mut answers = numbers
+            .iter()
+            .map(|&number| {
+                if askable(number) {
+                    NumberedPullRequest::Unanswered
+                } else {
+                    NumberedPullRequest::Missing
+                }
+            })
+            .collect::<Vec<_>>();
+        let asked = (0..numbers.len())
+            .filter(|&index| askable(numbers[index]))
+            .collect::<Vec<_>>();
         let mut failure = None;
-        let mut asking = true;
-        for batch in numbers.chunks(PULL_REQUEST_NUMBER_BATCH) {
-            asking = asking && !cancellation.is_cancelled();
-            if asking {
-                match self.numbered_batch(repository, batch, cancellation) {
-                    Ok(batch) => {
-                        answers.extend(batch);
-                        continue;
-                    }
-                    Err(error) => {
-                        failure = Some(error);
-                        asking = false;
+        for batch in asked.chunks(PULL_REQUEST_NUMBER_BATCH) {
+            if cancellation.is_cancelled() {
+                break;
+            }
+            let batch_numbers = batch
+                .iter()
+                .map(|&index| numbers[index])
+                .collect::<Vec<_>>();
+            match self.numbered_batch(repository, &batch_numbers, timeout, cancellation) {
+                Ok(found) => {
+                    for (&index, answer) in batch.iter().zip(found) {
+                        answers[index] = answer;
                     }
                 }
+                Err(error) => {
+                    failure = Some(error);
+                    break;
+                }
             }
-            answers.extend(batch.iter().map(|_| NumberedPullRequest::Unanswered));
         }
         (answers, failure)
     }
@@ -60,6 +78,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
         &self,
         repository: &GitHubRepoKey,
         numbers: &[u64],
+        timeout: Duration,
         cancellation: &CancellationToken,
     ) -> Result<Vec<NumberedPullRequest>, GitHubError> {
         let names = (0..numbers.len())
@@ -70,35 +89,49 @@ impl<E: ProcessExecutor> GitHubService<E> {
             ("name", repository.name.as_str().into()),
         ];
         for (name, &number) in names.iter().zip(numbers) {
-            let number = i64::try_from(number)
-                .map_err(|_| GitHubValidationError::InvalidPullRequestUrl(format!("#{number}")))?;
-            variables.push((name.as_str(), GraphQlValue::Int(number)));
+            // Every number asked is askable, so within an `i64`.
+            variables.push((name.as_str(), GraphQlValue::Int(number as i64)));
         }
         // A number that is an issue, or nothing, is a `NOT_FOUND` error at
-        // its alias and `null` in the data, not a failed batch.
+        // its alias and `null` in the data, not a failed batch. So is a
+        // repository that doesn't exist or isn't visible, as an agent's
+        // placeholder `owner/repo#5` names: every number in it names none.
         let data = self.graphql_allowing_not_found(
             repository,
             &numbered_query(numbers.len()),
             variables,
             cancellation,
+            GraphQlRead {
+                repository_may_be_missing: true,
+                timeout: Some(timeout),
+            },
         )?;
+        let Some(found) = data.get("repository").filter(|found| !found.is_null()) else {
+            return Ok(numbers
+                .iter()
+                .map(|_| NumberedPullRequest::Missing)
+                .collect());
+        };
         Ok(names
             .iter()
             .zip(numbers)
-            .map(
-                |(name, &number)| match data.pointer(&format!("/repository/{name}")) {
-                    Some(serde_json::Value::Null) => NumberedPullRequest::Missing,
-                    Some(node) => match decode_branch_pull_request(node.clone(), repository) {
-                        Ok(found) if found.number == number => {
-                            NumberedPullRequest::Found(Box::new(found))
-                        }
-                        _ => NumberedPullRequest::Unanswered,
-                    },
-                    None => NumberedPullRequest::Unanswered,
+            .map(|(name, &number)| match found.get(name) {
+                Some(serde_json::Value::Null) => NumberedPullRequest::Missing,
+                Some(node) => match decode_branch_pull_request(node.clone(), repository) {
+                    Ok(found) if found.number == number => {
+                        NumberedPullRequest::Found(Box::new(found))
+                    }
+                    _ => NumberedPullRequest::Unanswered,
                 },
-            )
+                None => NumberedPullRequest::Unanswered,
+            })
             .collect())
     }
+}
+
+/// Whether GraphQL can ask about pull request `number`: its `Int` is 32 bits.
+fn askable(number: u64) -> bool {
+    number > 0 && number <= i32::MAX as u64
 }
 
 /// One aliased `pullRequest` object per number, each named by a variable.
@@ -120,11 +153,15 @@ fn numbered_query(numbers: usize) -> String {
 mod tests {
     use super::*;
 
+    const TIMEOUT: Duration = Duration::from_secs(9);
+
     /// Answers each batch from `pull_requests`, by number, counting requests.
     struct Forge {
         pull_requests: Vec<serde_json::Value>,
         queries: Mutex<Vec<String>>,
         fail: bool,
+        /// GitHub can't resolve the repository, as for a placeholder.
+        no_repository: bool,
     }
 
     impl ProcessExecutor for Forge {
@@ -144,6 +181,25 @@ mod tests {
                 .unwrap()
                 .to_owned();
             self.queries.lock().unwrap().push(query);
+            assert_eq!(command.timeout, Some(TIMEOUT));
+            if self.no_repository {
+                return Ok(ProcessOutput {
+                    success: false,
+                    exit_code: Some(1),
+                    signal: None,
+                    stdout: serde_json::json!({
+                        "data": {"repository": null},
+                        "errors": [{
+                            "type": "NOT_FOUND", "path": ["repository"],
+                            "message": "Could not resolve to a Repository with the name 'owner/repo'.",
+                        }],
+                    })
+                    .to_string()
+                    .into_bytes(),
+                    stderr: b"gh: Could not resolve to a Repository with the name 'owner/repo'."
+                        .to_vec(),
+                });
+            }
             if self.fail {
                 return Ok(ProcessOutput {
                     success: false,
@@ -196,6 +252,7 @@ mod tests {
             pull_requests,
             queries: Mutex::default(),
             fail,
+            no_repository: false,
         })
     }
 
@@ -232,7 +289,7 @@ mod tests {
         let service = GitHubService::new("gh", forge.clone());
         let numbers = (1..=120).collect::<Vec<_>>();
         let (answers, failure) =
-            service.view_pull_requests(&repository(), &numbers, &CancellationToken::new());
+            service.view_pull_requests(&repository(), &numbers, TIMEOUT, &CancellationToken::new());
         assert!(failure.is_none());
         assert_eq!(
             answers.iter().map(number).collect::<Vec<_>>(),
@@ -259,8 +316,12 @@ mod tests {
             false,
         );
         let service = GitHubService::new("gh", forge);
-        let (answers, failure) =
-            service.view_pull_requests(&repository(), &[1, 2, 3], &CancellationToken::new());
+        let (answers, failure) = service.view_pull_requests(
+            &repository(),
+            &[1, 2, 3],
+            TIMEOUT,
+            &CancellationToken::new(),
+        );
         assert!(failure.is_none(), "{failure:?}");
         assert_eq!(
             answers[0..1].iter().map(number).collect::<Vec<_>>(),
@@ -280,7 +341,7 @@ mod tests {
         let service = GitHubService::new("gh", forge.clone());
         let numbers = (1..=120).collect::<Vec<_>>();
         let (answers, failure) =
-            service.view_pull_requests(&repository(), &numbers, &CancellationToken::new());
+            service.view_pull_requests(&repository(), &numbers, TIMEOUT, &CancellationToken::new());
         assert!(failure.is_some());
         assert_eq!(answers.len(), 120);
         assert!(
@@ -289,5 +350,85 @@ mod tests {
                 .all(|answer| *answer == NumberedPullRequest::Unanswered)
         );
         assert_eq!(forge.queries.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_repository_github_cannot_resolve_names_no_pull_requests() {
+        let forge = Arc::new(Forge {
+            pull_requests: vec![],
+            queries: Mutex::default(),
+            fail: false,
+            no_repository: true,
+        });
+        let service = GitHubService::new("gh", forge.clone());
+        let (answers, failure) =
+            service.view_pull_requests(&repository(), &[5, 6], TIMEOUT, &CancellationToken::new());
+        assert!(failure.is_none(), "{failure:?}");
+        assert_eq!(
+            answers,
+            [NumberedPullRequest::Missing, NumberedPullRequest::Missing]
+        );
+        assert_eq!(forge.queries.lock().unwrap().len(), 1);
+    }
+
+    /// GraphQL's `Int` is 32 bits: a larger number would fail its whole
+    /// batch, every time it is asked again.
+    #[test]
+    fn a_number_graphql_cannot_carry_is_missing_unasked() {
+        let forge = forge(vec![pull_request(7, "OPEN")], false);
+        let service = GitHubService::new("gh", forge.clone());
+        let too_large = i32::MAX as u64 + 1;
+        let (answers, failure) = service.view_pull_requests(
+            &repository(),
+            &[too_large, 7, u64::MAX],
+            TIMEOUT,
+            &CancellationToken::new(),
+        );
+        assert!(failure.is_none(), "{failure:?}");
+        assert_eq!(answers[0], NumberedPullRequest::Missing);
+        assert_eq!(number(&answers[1]), Some(7));
+        assert_eq!(answers[2], NumberedPullRequest::Missing);
+        let queries = forge.queries.lock().unwrap();
+        assert_eq!(queries.len(), 1);
+        assert_eq!(queries[0].matches(":pullRequest(").count(), 1);
+    }
+
+    #[test]
+    fn a_failure_after_answered_batches_keeps_their_answers() {
+        struct Flaky(Arc<Forge>, Mutex<usize>);
+        impl ProcessExecutor for Flaky {
+            fn execute(
+                &self,
+                command: &CommandSpec,
+                cancellation: &CancellationToken,
+            ) -> Result<ProcessOutput, ProcessFailure> {
+                let mut calls = self.1.lock().unwrap();
+                *calls += 1;
+                if *calls == 2 {
+                    return Ok(ProcessOutput {
+                        success: false,
+                        exit_code: Some(1),
+                        signal: None,
+                        stdout: vec![],
+                        stderr: b"HTTP 502".to_vec(),
+                    });
+                }
+                self.0.execute(command, cancellation)
+            }
+        }
+        let pulls = (1..=120)
+            .map(|number| pull_request(number, "MERGED"))
+            .collect();
+        let service = GitHubService::new("gh", Arc::new(Flaky(forge(pulls, false), Mutex::new(0))));
+        let numbers = (1..=120).collect::<Vec<_>>();
+        let (answers, failure) =
+            service.view_pull_requests(&repository(), &numbers, TIMEOUT, &CancellationToken::new());
+        assert!(failure.is_some());
+        assert!(answers[..50].iter().all(|answer| number(answer).is_some()));
+        assert!(
+            answers[50..]
+                .iter()
+                .all(|answer| *answer == NumberedPullRequest::Unanswered)
+        );
     }
 }
