@@ -1330,7 +1330,7 @@ mod tests {
                 &account.cache_key().unwrap(),
                 entry,
                 None,
-                &account,
+                account,
                 Some(catalog),
                 quota,
             );
