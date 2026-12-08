@@ -115,7 +115,7 @@ refresh() { # Ask the app to check the system Codex account again now.
     IFS=, read -r x y <<< "$at"
     # Aim inside the chip so a shorter countdown or count cannot move it.
     "$ne" drive click "$((x - 55)),$y" >/dev/null
-    "$ne" drive wait 'System default' --timeout 10 >/dev/null
+    "$ne" drive wait "Codex's own login" --timeout 10 >/dev/null
     step refresh-open
     # The check button sits just right of the account's plan chip. Without
     # a chip to find, the popover opens with the keyboard on that button.

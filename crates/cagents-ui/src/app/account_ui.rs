@@ -521,7 +521,12 @@ impl State {
     fn referred_name(&self, account: &AccountState) -> String {
         let name = self.name(account, false);
         if account.account.is_system() && self.registry.label(&account.account).is_none() {
-            format!("System default ({name})")
+            let own = format!("{}'s own login", probe::cli_name(account.account.provider));
+            if name == own {
+                name
+            } else {
+                format!("{own} ({name})")
+            }
         } else {
             name
         }
@@ -563,7 +568,9 @@ impl State {
             return format!("{} · {hint}", account.name());
         }
         if account.account.is_system() {
-            "System default".into()
+            // Named for its CLI rather than as a "default", which another
+            // account may be.
+            format!("{}'s own login", probe::cli_name(account.account.provider))
         } else if let Some(number) = self.unnamed_number(account) {
             format!("{} account {number}", account.name())
         } else {
@@ -859,6 +866,91 @@ impl State {
             self.table.filter = None;
         }
         true
+    }
+
+    /// The account `provider` starts new work on outside a project at
+    /// `now`, where there is a choice of accounts to start on. Omp picks
+    /// between its accounts itself.
+    fn starts_new_work(&self, provider: Provider, now: Millis) -> Option<StartsNewWork> {
+        if provider == Provider::Omp
+            || self
+                .of(provider)
+                .filter(|account| table::listed(self, account))
+                .take(2)
+                .count()
+                < 2
+        {
+            return None;
+        }
+        Some(StartsNewWork {
+            account: self.new_work_account(provider, now).id(),
+            automatic: self.registry.automatic(provider),
+        })
+    }
+
+    /// The account `provider` starts new work on outside a project at
+    /// `now`: the default, or while cagents chooses, the account it has
+    /// moved to once the default ran out.
+    fn new_work_account(&self, provider: Provider, now: Millis) -> Account {
+        let preferred = self.registry.default_account(provider, self.homes.as_ref());
+        let preferred = self
+            .account(&preferred.id())
+            .map_or(preferred.clone(), |state| state.account.clone());
+        if self.registry.automatic(provider) {
+            self.automatic_alternate(&preferred, now)
+                .unwrap_or(preferred)
+        } else {
+            preferred
+        }
+    }
+
+    /// The account automatic switching moves to from `current` at `now`,
+    /// once `current` reports exhaustion. Alternatives need current
+    /// successful quota evidence and a nonconflicting identity.
+    fn automatic_alternate(&self, current: &Account, now: Millis) -> Option<Account> {
+        let source = self.account(&current.id())?;
+        if !source
+            .usage()
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| account::routing::needs_alternate_for(current, snapshot, now))
+        {
+            return None;
+        }
+        self.of(current.provider)
+            .filter(|candidate| {
+                candidate.id != source.id
+                    && candidate.usage().present
+                    && candidate.usage().failure.is_none()
+            })
+            .filter(|candidate| self.login_conflict(candidate).is_none())
+            .filter(|candidate| {
+                !candidate
+                    .account
+                    .registry_key()
+                    .is_some_and(|key| self.registry.is_archived(key))
+            })
+            .filter(|candidate| {
+                candidate
+                    .usage()
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| account::routing::available(snapshot, now))
+            })
+            .max_by(|left, right| {
+                let allowance = |candidate: &AccountState| {
+                    candidate
+                        .usage()
+                        .snapshot
+                        .as_ref()
+                        .and_then(UsageSnapshot::binding_window)
+                        .map_or(1.0, UsageWindow::left)
+                };
+                allowance(left)
+                    .total_cmp(&allowance(right))
+                    .then_with(|| right.id.cmp(&left.id))
+            })
+            .map(|candidate| candidate.account.clone())
     }
 
     /// Whether `account` is listed, rather than archived.
@@ -2488,8 +2580,8 @@ impl StartsNewWork {
     pub(super) fn tag(&self, id: &AccountId) -> Option<(&'static str, &'static str)> {
         (&self.account == id).then_some(if self.automatic {
             (
-                "Starts new work",
-                "New conversations start on this account until it runs out; cagents then moves them to another. Set an account as the default to stay on it.",
+                "Used for new chats",
+                "New conversations start on this account until it runs out; after that they start on another. Set an account as the default to stay on it.",
             )
         } else {
             ("Default", "New conversations start on this account.")
@@ -3034,6 +3126,7 @@ struct Choice {
 
 impl ProviderChoices {
     fn of(state: &State, provider: Provider, display: AccountUsageDisplay) -> Self {
+        let starts = state.starts_new_work(provider, state.now_ms);
         let mut choices = Self {
             provider,
             accounts: Vec::new(),
@@ -3089,8 +3182,8 @@ impl ProviderChoices {
                 }
                 _ => {}
             }
-            if state.registry.is_default(&account.account) {
-                detail.push("Default".into());
+            if let Some((label, _)) = starts.as_ref().and_then(|starts| starts.tag(&account.id)) {
+                detail.push(label.into());
             }
             choices.accounts.push(Choice {
                 id: account.id.clone(),
@@ -6895,40 +6988,25 @@ impl Cagents {
         })
     }
 
-    /// Which of `provider`'s accounts new work outside a project starts on,
-    /// and whether the reader chose it or cagents does, where there is a
-    /// choice of accounts to make.
+    /// Which of `provider`'s accounts new work started from the pane's
+    /// project, or outside one, starts on, and whether the reader chose it
+    /// or cagents does. None where the project's own choice decides, which
+    /// the pane tags "This project".
     pub(super) fn starts_new_work(&self, provider: Provider) -> Option<StartsNewWork> {
-        let state = &self.account_ui;
-        let choices = state
-            .of(provider)
-            .filter(|account| table::listed(state, account))
-            .take(2)
-            .count();
-        if choices < 2 {
+        let registry = &self.account_ui.registry;
+        if registry.automatic(provider)
+            && self.accounts_project().is_some_and(|(_, _, repository)| {
+                registry.project_choice(repository, provider).is_some()
+            })
+        {
             return None;
         }
-        Some(StartsNewWork {
-            account: self.default_account(provider).id(),
-            automatic: state.registry.automatic(provider),
-        })
+        self.account_ui.starts_new_work(provider, now_ms())
     }
 
     /// The account `provider` starts new work on outside a project.
     pub(super) fn default_account(&self, provider: Provider) -> Account {
-        let preferred = self
-            .account_ui
-            .registry
-            .default_account(provider, self.account_ui.homes.as_ref());
-        let preferred = self
-            .account_ui
-            .account(&preferred.id())
-            .map_or(preferred.clone(), |state| state.account.clone());
-        if self.account_ui.registry.automatic(provider) {
-            self.automatic_account(&preferred).unwrap_or(preferred)
-        } else {
-            preferred
-        }
+        self.account_ui.new_work_account(provider, now_ms())
     }
 
     pub(super) fn automatic_accounts_for_directory(
@@ -6950,51 +7028,7 @@ impl Cagents {
     /// Keep an account until the provider reports exhaustion. Alternatives
     /// need current successful quota evidence and a nonconflicting identity.
     pub(super) fn automatic_account(&self, current: &Account) -> Option<Account> {
-        let now = now_ms();
-        let source = self.account_ui.account(&current.id())?;
-        if !source
-            .usage()
-            .snapshot
-            .as_ref()
-            .is_some_and(|snapshot| account::routing::needs_alternate_for(current, snapshot, now))
-        {
-            return None;
-        }
-        self.account_ui
-            .of(current.provider)
-            .filter(|candidate| {
-                candidate.id != source.id
-                    && candidate.usage().present
-                    && candidate.usage().failure.is_none()
-            })
-            .filter(|candidate| self.account_ui.login_conflict(candidate).is_none())
-            .filter(|candidate| {
-                !candidate
-                    .account
-                    .registry_key()
-                    .is_some_and(|key| self.account_ui.registry.is_archived(key))
-            })
-            .filter(|candidate| {
-                candidate
-                    .usage()
-                    .snapshot
-                    .as_ref()
-                    .is_some_and(|snapshot| account::routing::available(snapshot, now))
-            })
-            .max_by(|left, right| {
-                let allowance = |candidate: &AccountState| {
-                    candidate
-                        .usage()
-                        .snapshot
-                        .as_ref()
-                        .and_then(UsageSnapshot::binding_window)
-                        .map_or(1.0, UsageWindow::left)
-                };
-                allowance(left)
-                    .total_cmp(&allowance(right))
-                    .then_with(|| right.id.cmp(&left.id))
-            })
-            .map(|candidate| candidate.account.clone())
+        self.account_ui.automatic_alternate(current, now_ms())
     }
 
     /// The longest known worktree or repository root containing `directory`
@@ -7581,9 +7615,16 @@ impl Cagents {
                     widget::column::with_children(vec![
                         name,
                         widget::row::with_children(vec![
-                            crate::ui_controls::FadeText::caption(
-                                state.account_origin(account).into_owned(),
-                            )
+                            crate::ui_controls::FadeText::caption({
+                                // An unnamed system login is already named
+                                // for where it lives.
+                                let origin = state.account_origin(account).into_owned();
+                                if origin == state.display_name(account) {
+                                    String::new()
+                                } else {
+                                    origin
+                                }
+                            })
                             .width(Length::Fill)
                             .into(),
                             design::caption(usage)

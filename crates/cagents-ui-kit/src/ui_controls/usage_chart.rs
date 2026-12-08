@@ -332,9 +332,10 @@ fn draw_chart(frame: &mut canvas::Frame, data: &UsageChartData, palette: Palette
 /// They go on whichever side of the marker has room and crosses no upright
 /// line (the now hairline, or the projection climbing back at a reset),
 /// the right first, and sit just above the baseline, or above whatever
-/// line runs beneath them, so no line strikes through them. Where neither
-/// side is clear, as in a popover, they stay on the baseline inside the
-/// chart: lifting them there only meets the lines higher up.
+/// line runs beneath them, so no line strikes through them. A side whose
+/// line would lift them out of the chart is passed over. Where neither
+/// side will do, as in a popover, they stay on the baseline inside the
+/// chart.
 fn run_out_label(plot: Plot, size: Size, data: &UsageChartData, marker: f32, width: f32) -> Point {
     const GAP: f32 = 6.0;
     let baseline = plot.y(0.0);
@@ -343,10 +344,11 @@ fn run_out_label(plot: Plot, size: Size, data: &UsageChartData, marker: f32, wid
     if now >= plot.area.x && now <= plot.area.x + plot.area.width {
         uprights.push((now, now));
     }
+    // The central projection only falls, but where a window resets.
     uprights.extend(
         data.projected
             .windows(2)
-            .filter(|pair| pair[1].1 - pair[0].1 > 0.2)
+            .filter(|pair| pair[1].1 > pair[0].1)
             .map(|pair| (plot.x(pair[0].0), plot.x(pair[1].0))),
     );
     let inside = |x: f32| x >= 0.0 && x + width <= size.width;
@@ -356,39 +358,44 @@ fn run_out_label(plot: Plot, size: Size, data: &UsageChartData, marker: f32, wid
                 .iter()
                 .any(|&(from, to)| to >= x - 2.0 && from <= x + width + 2.0)
     };
+    // The highest any drawn line reaches across the span from `x`.
+    let top = |x: f32| {
+        std::iter::once(data.projected.as_slice())
+            .chain(data.observed.iter().map(Vec::as_slice))
+            .flat_map(|line| line.windows(2))
+            .filter_map(|pair| {
+                let (from, to) = (plot.point(pair[0]), plot.point(pair[1]));
+                let (low, high) = (from.x.max(x), to.x.min(x + width));
+                (low <= high).then(|| {
+                    let at = |edge: f32| {
+                        let run = to.x - from.x;
+                        if run <= f32::EPSILON {
+                            from.y.min(to.y)
+                        } else {
+                            from.y + (to.y - from.y) * (edge - from.x) / run
+                        }
+                    };
+                    at(low).min(at(high))
+                })
+            })
+            .fold(f32::INFINITY, f32::min)
+    };
     let right = marker + GAP;
     let left = marker - GAP - width;
-    let Some(x) = [right, left].into_iter().find(|x| clear(*x)) else {
-        let x = if inside(right) {
-            right
-        } else {
-            left.clamp(0.0, (size.width - width).max(0.0))
-        };
-        return Point::new(x, baseline - GAP);
-    };
-    // The highest any drawn line reaches across the words' span.
-    let lines =
-        std::iter::once(data.projected.as_slice()).chain(data.observed.iter().map(Vec::as_slice));
-    let top = lines
-        .flat_map(|line| line.windows(2))
-        .filter_map(|pair| {
-            let (from, to) = (plot.point(pair[0]), plot.point(pair[1]));
-            let (low, high) = (from.x.max(x), to.x.min(x + width));
-            (low <= high).then(|| {
-                let at = |edge: f32| {
-                    let run = to.x - from.x;
-                    if run <= f32::EPSILON {
-                        from.y.min(to.y)
-                    } else {
-                        from.y + (to.y - from.y) * (edge - from.x) / run
-                    }
-                };
-                at(low).min(at(high))
-            })
+    let ceiling = plot.area.y + LABEL_SIZE;
+    [right, left]
+        .into_iter()
+        .filter(|x| clear(*x))
+        .map(|x| Point::new(x, (baseline - GAP).min(top(x) - 4.0)))
+        .find(|at| at.y >= ceiling)
+        .unwrap_or_else(|| {
+            let x = if inside(right) {
+                right
+            } else {
+                left.clamp(0.0, (size.width - width).max(0.0))
+            };
+            Point::new(x, baseline - GAP)
         })
-        .fold(f32::INFINITY, f32::min);
-    let bottom = (baseline - GAP).min(top - 4.0);
-    Point::new(x, bottom.max(plot.area.y + LABEL_SIZE))
 }
 
 /// The line box of a readout's lines.
@@ -658,6 +665,13 @@ mod tests {
         let at = run_out_label(plot, size, &open, marker, width);
         assert!(at.x > marker);
         assert_eq!(at.y, plot.y(0.0) - 6.0);
+
+        // Where the line over the clear side would lift them out of the
+        // chart, they keep to the baseline instead.
+        let mut high = data.clone();
+        high.observed = vec![vec![(6_000, 1.0), (6_900, 1.0)]];
+        let at = run_out_label(plot, size, &high, marker, width);
+        assert_eq!(at.y, plot.y(0.0) - 6.0, "{at:?}");
 
         // In a chart too narrow for either side to be clear, they stay
         // inside it, on the baseline.
