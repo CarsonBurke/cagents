@@ -924,9 +924,6 @@ async fn run_instance<P>(
 
     let mut compositor = None;
     let mut events = Vec::new();
-    // Input each window keeps for after its next frame.
-    let mut held_events: FxHashMap<window::Id, Vec<core::Event>> =
-        FxHashMap::default();
     let mut messages = Vec::new();
     let mut actions = 0;
 
@@ -1446,8 +1443,6 @@ async fn run_instance<P>(
                 match presented {
                     Ok(()) => {
                         present_span.finish();
-                        // Held input may go on now that its frame is out.
-                        window.input_held_since = None;
                         if let Some(clock) = &frame_clock {
                             clock.presented();
                         }
@@ -1606,10 +1601,7 @@ async fn run_instance<P>(
                     proxy.free_slots(actions);
                     actions = 0;
                 }
-                held_events.retain(|id, _| window_manager.get(*id).is_some());
-                let skip = events.is_empty()
-                    && messages.is_empty()
-                    && held_events.is_empty();
+                let skip = events.is_empty() && messages.is_empty();
 
                 if skip && window_manager.is_idle() {
                     continue;
@@ -1637,140 +1629,34 @@ async fn run_instance<P>(
                             true
                         }
                     });
-                    // Input that arrives faster than the widgets handle it,
-                    // such as keys typed at a few milliseconds apiece, piles
-                    // up while the last of it is handled. Handled in one go,
-                    // a pile shows nothing until it is through, and the next
-                    // one is bigger. So a window handles about
-                    // `INPUT_BUDGET` of its input at a time, by what its
-                    // events have lately cost, and the rest waits for the
-                    // frame that shows what was handled, or for
-                    // `INPUT_HOLD`, as when the compositor withholds frames
-                    // from a hidden window.
-                    if window.input_held_since.is_some_and(|since| {
-                        since.elapsed() < INPUT_HOLD
-                    }) {
-                        let held = held_events.entry(id).or_default();
-                        held.append(&mut window_events);
-                        coalesce_pointer_motion(held);
-                        continue;
-                    }
-                    window.input_held_since = None;
-                    if let Some(mut held) = held_events.remove(&id) {
-                        held.append(&mut window_events);
-                        window_events = held;
-                    }
-                    // The resize request only asks this window's widgets to
-                    // report their size, once per batch, after its input.
                     #[cfg(wayland_platform)]
-                    let resize_request = {
+                    let appended_resize = {
                         let requested = _request_resize_events || window.resize_enabled;
-                        if !requested && window_events.is_empty() {
+                        if requested {
+                            window_events.push(core::Event::PlatformSpecific(
+                                core::event::PlatformSpecific::Wayland(
+                                    core::event::wayland::Event::RequestResize,
+                                ),
+                            ));
+                        } else if window_events.is_empty() {
                             // Application messages are processed below. An
                             // empty window batch has no widget input to route.
                             continue;
                         }
-                        requested.then(|| {
-                            core::Event::PlatformSpecific(
-                                core::event::PlatformSpecific::Wayland(
-                                    core::event::wayland::Event::RequestResize,
-                                ),
-                            )
-                        })
+                        requested
                     };
-                    #[cfg(not(wayland_platform))]
-                    let resize_request: Option<core::Event> = None;
 
                     clipboard.set_read_window(id);
-                    let interface =
-                        user_interfaces.get_mut(&id).expect("Get user interface");
-                    let handling = Instant::now();
-                    let mut ui_state: Option<user_interface::State> = None;
-                    let mut statuses = Vec::with_capacity(window_events.len());
-                    let mut handled = 0;
-                    // Each share is sized by the running cost, so that a
-                    // stale estimate only splits the batch into more calls;
-                    // the budget itself is measured.
-                    while handled < window_events.len() {
-                        let share = input_share(
-                            INPUT_BUDGET.saturating_sub(handling.elapsed()),
-                            window.input_event_cost,
-                        );
-                        let end = window_events.len().min(handled + share);
-                        // The widgets take the cursor as where the pointer is
-                        // at the end of the events they are given. The live
-                        // position is that only for the end of the queue; a
-                        // share before it ends where its own last motion, or
-                        // the input before it, left the pointer, so that a
-                        // press isn't aimed where the pointer went later.
-                        let cursor = if end == window_events.len() {
-                            window.state.cursor()
-                        } else {
-                            pointer_after(
-                                &window_events[handled..end],
-                                window.input_cursor.unwrap_or_else(|| {
-                                    window.state.cursor()
-                                }),
-                            )
-                        };
-                        window.input_cursor = Some(cursor);
-                        let started = Instant::now();
-                        let (state, share_statuses) = interface.update(
-                            &window_events[handled..end],
-                            cursor,
+                    let (ui_state, statuses) = user_interfaces
+                        .get_mut(&id)
+                        .expect("Get user interface")
+                        .update(
+                            &window_events,
+                            window.state.cursor(),
                             &mut window.renderer,
                             &mut clipboard,
                             &mut messages,
                         );
-                        window.input_event_cost = blended_input_cost(
-                            window.input_event_cost,
-                            started.elapsed(),
-                            end - handled,
-                        );
-                        ui_state = Some(merged_ui_state(ui_state, state));
-                        statuses.extend(share_statuses);
-                        handled = end;
-                        if handling.elapsed() >= INPUT_BUDGET {
-                            break;
-                        }
-                    }
-                    let cursor = if handled == window_events.len() {
-                        window.state.cursor()
-                    } else {
-                        window.input_cursor.unwrap_or_else(|| window.state.cursor())
-                    };
-                    if let Some(resize_request) = &resize_request {
-                        let (state, _) = interface.update(
-                            std::slice::from_ref(resize_request),
-                            cursor,
-                            &mut window.renderer,
-                            &mut clipboard,
-                            &mut messages,
-                        );
-                        ui_state = Some(merged_ui_state(ui_state, state));
-                    }
-                    // A window with no input still hears that the batch
-                    // happened, as it did before input was shared out.
-                    let ui_state = ui_state.unwrap_or_else(|| {
-                        interface
-                            .update(
-                                &[],
-                                cursor,
-                                &mut window.renderer,
-                                &mut clipboard,
-                                &mut messages,
-                            )
-                            .0
-                    });
-                    let mut deferred = window_events.split_off(handled);
-                    if !deferred.is_empty() {
-                        coalesce_pointer_motion(&mut deferred);
-                        let _ = held_events.insert(id, deferred);
-                        window.input_held_since = Some(Instant::now());
-                        window.request_redraw(
-                            core::window::RedrawRequest::NextFrame,
-                        );
-                    }
                     let mut needs_redraw = !messages.is_empty();
                     if let Some(requested_size) =
                         clipboard.requested_logical_size.lock().unwrap().take()
@@ -1854,9 +1740,15 @@ async fn run_instance<P>(
                         }
                     }
 
-                    // The resize request is left out of what subscriptions
-                    // hear: none reads it, and broadcasting it on every
-                    // batch filled listeners' queues (#3644).
+                    // The resize request appended above only asks this
+                    // window's widgets to report their size. No subscription
+                    // reads it, and broadcasting it on every batch filled
+                    // listeners' queues (#3644).
+                    #[cfg(wayland_platform)]
+                    if appended_resize {
+                        let _ = window_events.pop();
+                    }
+
                     for (event, status) in
                         window_events.into_iter().zip(statuses.into_iter())
                     {
@@ -1925,18 +1817,9 @@ async fn run_instance<P>(
                 }
 
                 window_manager.request_due_redraws(Instant::now());
-                let held_until = window_manager
-                    .iter_mut()
-                    .filter_map(|(_, window)| window.input_held_since)
-                    .min()
-                    .map(|since| since + INPUT_HOLD);
-                let wake_at = match (window_manager.redraw_at(), held_until) {
-                    (Some(redraw), Some(held)) => Some(redraw.min(held)),
-                    (redraw, held) => redraw.or(held),
-                };
-                if let Some(wake_at) = wake_at {
+                if let Some(redraw_at) = window_manager.redraw_at() {
                     let _ = control_sender.start_send(Control::ChangeFlow(
-                        ControlFlow::WaitUntil(wake_at),
+                        ControlFlow::WaitUntil(redraw_at),
                     ));
                 } else {
                     let _ = control_sender
@@ -3119,97 +3002,6 @@ fn system_information(
     }
 }
 
-/// About how long a window spends on its input before it shows the result.
-const INPUT_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
-
-/// How long input left over from a batch waits for the frame showing the
-/// batch, at most.
-const INPUT_HOLD: std::time::Duration = std::time::Duration::from_millis(33);
-
-/// How many input events fit what is left of the budget at `cost` each, at
-/// least one.
-fn input_share(left: std::time::Duration, cost: std::time::Duration) -> usize {
-    let share = left.as_secs_f64() / cost.as_secs_f64().max(1e-6);
-    (share as usize).max(1)
-}
-
-/// Where the pointer is after `events`, from where it was before them.
-fn pointer_after(events: &[core::Event], before: core::mouse::Cursor) -> core::mouse::Cursor {
-    events.iter().fold(before, |cursor, event| match event {
-        core::Event::Mouse(mouse::Event::CursorMoved { position }) => {
-            mouse::Cursor::Available(*position)
-        }
-        core::Event::Mouse(mouse::Event::CursorLeft) => mouse::Cursor::Unavailable,
-        _ => cursor,
-    })
-}
-
-/// Keeps only the last of each run of pointer motions in a backlog. Each
-/// motion only says where the pointer is, so the last one of a run says all
-/// the run does to the input after it; a fast mouse delivers several a frame,
-/// and handling each would let the backlog outgrow what a frame can take.
-fn coalesce_pointer_motion(events: &mut Vec<core::Event>) {
-    let motion = |event: &core::Event| {
-        matches!(event, core::Event::Mouse(mouse::Event::CursorMoved { .. }))
-    };
-    let mut kept: Vec<core::Event> = Vec::with_capacity(events.len());
-    for event in events.drain(..) {
-        if motion(&event) && kept.last().is_some_and(motion) {
-            let _ = kept.pop();
-        }
-        kept.push(event);
-    }
-    *events = kept;
-}
-
-/// The running cost of one input event once `count` events took `elapsed`,
-/// weighting the newest batch a quarter. A batch with no input leaves it.
-fn blended_input_cost(
-    previous: std::time::Duration,
-    elapsed: std::time::Duration,
-    count: usize,
-) -> std::time::Duration {
-    match u32::try_from(count) {
-        Ok(count) if count > 0 => (previous * 3 + elapsed / count) / 4,
-        _ => previous,
-    }
-}
-
-/// What a window's widgets reported over two shares of one batch: the later
-/// share's pointer and input method, the sooner of their redraws and
-/// animations, and whether either changed the layout or the interface.
-fn merged_ui_state(
-    earlier: Option<user_interface::State>,
-    later: user_interface::State,
-) -> user_interface::State {
-    use user_interface::State;
-    match (earlier, later) {
-        (None, later) => later,
-        (Some(State::Outdated), _) | (_, State::Outdated) => State::Outdated,
-        (
-            Some(State::Updated {
-                redraw_request,
-                animation_request,
-                has_layout_changed,
-                ..
-            }),
-            State::Updated {
-                mouse_interaction,
-                redraw_request: later_redraw,
-                animation_request: later_animation,
-                input_method,
-                has_layout_changed: later_layout,
-            },
-        ) => State::Updated {
-            mouse_interaction,
-            redraw_request: redraw_request.min(later_redraw),
-            animation_request: animation_request.min(later_animation),
-            input_method,
-            has_layout_changed: has_layout_changed || later_layout,
-        },
-    }
-}
-
 /// The control flow to adopt when `requested` arrives while `current` is in
 /// effect, or `None` to keep `current`.
 ///
@@ -3243,62 +3035,6 @@ mod control_flow_tests {
     use super::*;
     use std::time::Duration;
     use winit::event_loop::ControlFlow;
-
-    #[test]
-    fn a_backlog_is_handled_in_shares_that_fit_the_budget() {
-        assert_eq!(input_share(INPUT_BUDGET, Duration::from_millis(2)), 4);
-        assert_eq!(input_share(INPUT_BUDGET, Duration::from_micros(500)), 16);
-        // A later share fits what the earlier ones left.
-        assert_eq!(
-            input_share(Duration::from_millis(3), Duration::from_micros(500)),
-            6
-        );
-        // An event dearer than the whole budget still goes on, one at a time.
-        assert_eq!(input_share(INPUT_BUDGET, Duration::from_millis(40)), 1);
-        assert_eq!(input_share(Duration::ZERO, Duration::from_millis(1)), 1);
-        assert_eq!(input_share(INPUT_BUDGET, Duration::ZERO), 8_000);
-    }
-
-    #[test]
-    fn a_share_aims_input_where_its_own_events_left_the_pointer() {
-        use crate::core::{Event, Point, keyboard, mouse};
-        let at = |x| Event::Mouse(mouse::Event::CursorMoved { position: Point::new(x, 0.0) });
-        let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
-        let before = mouse::Cursor::Available(Point::new(1.0, 0.0));
-        assert_eq!(pointer_after(&[press.clone()], before), before);
-        assert_eq!(
-            pointer_after(&[at(2.0), press.clone(), at(3.0)], before),
-            mouse::Cursor::Available(Point::new(3.0, 0.0))
-        );
-        assert_eq!(
-            pointer_after(&[at(2.0), Event::Mouse(mouse::Event::CursorLeft)], before),
-            mouse::Cursor::Unavailable
-        );
-        let key = Event::Keyboard(keyboard::Event::ModifiersChanged(
-            keyboard::Modifiers::empty(),
-        ));
-        assert_eq!(pointer_after(&[key], before), before);
-    }
-
-    #[test]
-    fn a_backlog_keeps_the_last_of_each_run_of_motion() {
-        use crate::core::{Event, Point, mouse};
-        let at = |x| Event::Mouse(mouse::Event::CursorMoved { position: Point::new(x, 0.0) });
-        let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
-        let mut backlog = vec![at(1.0), at(2.0), press.clone(), at(3.0), at(4.0), at(5.0)];
-        coalesce_pointer_motion(&mut backlog);
-        assert_eq!(backlog, vec![at(2.0), press, at(5.0)]);
-    }
-
-    #[test]
-    fn the_input_cost_follows_recent_batches() {
-        let cost = Duration::from_millis(1);
-        assert_eq!(
-            blended_input_cost(cost, Duration::from_millis(20), 4),
-            Duration::from_micros(2000)
-        );
-        assert_eq!(blended_input_cost(cost, Duration::from_millis(9), 0), cost);
-    }
 
     #[test]
     fn an_elapsed_deadline_yields_to_a_later_one() {
