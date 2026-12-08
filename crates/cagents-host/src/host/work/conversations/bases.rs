@@ -3,10 +3,12 @@
 //! local branch named for the rework, say. The branch's name says nothing
 //! about the pull request then, but its commits do. Of the open pull requests
 //! of the project's own repository the conversation named, the worktree
-//! builds on one whose head is among its commits and adds commits beyond the
-//! default branch, so the Work section lists that pull request with the
-//! worktree as where the conversation worked on it, rather than a bare branch
-//! that suggests there is no pull request.
+//! builds on one whose commits beyond the default branch it shares, so the
+//! Work section lists that pull request with the worktree as where the
+//! conversation worked on it, rather than a bare branch that suggests there
+//! is no pull request. Sharing commits, rather than holding the head, keeps
+//! the pull request listed when its author pushes again after the branch was
+//! made, and when the rework is pushed to it.
 
 use super::{
     BranchLookup, Edit, Facts, Newest, Observed, ProjectFacts, Resolved, Watched, bare_elsewhere,
@@ -41,12 +43,12 @@ impl Containment {
         matches!(self, Self::Unanswered(at) if now.duration_since(*at) >= UNANSWERED_FOR)
     }
 
-    /// The worktree's own commits beyond the pull request's head, when it
-    /// has all of the head's.
-    fn builds_ahead(self) -> Option<u32> {
+    /// The worktree's commits the pull request's head lacks, once Git
+    /// answered.
+    fn ahead(self) -> Option<u32> {
         match self {
-            Self::Answered { ahead, behind: 0 } => Some(ahead),
-            _ => None,
+            Self::Answered { ahead, .. } => Some(ahead),
+            Self::Unanswered(_) => None,
         }
     }
 }
@@ -101,7 +103,8 @@ impl Candidate<'_> {
 
 /// Every pairing of a worktree `watched` edited whose branch heads no pull
 /// request of its own with an open pull request of the project's repository
-/// it named.
+/// it named that no other edited worktree's branch heads: a branch stacked on
+/// the conversation's own pull request is not that pull request's work.
 pub(super) fn candidates<'a>(
     watched: &'a Watched,
     facts: &'a Facts,
@@ -136,12 +139,20 @@ pub(super) fn candidates<'a>(
     if named.is_empty() {
         return Vec::new();
     }
-    edited(watched, project)
+    let edited: Vec<_> = edited(watched, project)
         .into_iter()
-        .filter(|(worktree, _)| {
-            own_pull_request(worktree, facts, project, observed, branches).is_none()
+        .map(|(worktree, edit)| {
+            let own = own_pull_request(worktree, facts, project, observed, branches);
+            (worktree, edit, own)
         })
-        .filter_map(|(worktree, edit)| {
+        .collect();
+    for own in edited.iter().filter_map(|(_, _, own)| own.as_ref()) {
+        named.remove(own);
+    }
+    edited
+        .into_iter()
+        .filter(|(_, _, own)| own.is_none())
+        .filter_map(|(worktree, edit, _)| {
             let head = worktree.head.as_ref()?.oid.as_str();
             let ahead_of_base = worktree.comparison.as_ref()?.ahead;
             // A worktree with nothing beyond the default branch builds on
@@ -151,7 +162,6 @@ pub(super) fn candidates<'a>(
         .flat_map(|(path, head, ahead_of_base, edit)| {
             named
                 .iter()
-                .filter(move |(_, (pull_request_head, _))| *pull_request_head != head)
                 .map(move |(key, (pull_request_head, named))| Candidate {
                     path,
                     head,
@@ -166,8 +176,8 @@ pub(super) fn candidates<'a>(
 }
 
 /// The pull request each worktree builds on, by its path: of those whose
-/// head its commit has and which add commits of their own beyond the default
-/// branch, the nearest, then the one the conversation named last.
+/// commits beyond the default branch it shares, the nearest, then the one the
+/// conversation named last.
 pub(super) fn built_on(
     candidates: &[Candidate<'_>],
     contained: &BTreeMap<(String, String), Containment>,
@@ -175,15 +185,19 @@ pub(super) fn built_on(
     let mut nearest: BTreeMap<&Path, ((u32, std::cmp::Reverse<u64>), &Candidate<'_>)> =
         BTreeMap::new();
     for candidate in candidates {
-        let Some(ahead) = contained
-            .get(&candidate.pair())
-            .and_then(|answer| answer.builds_ahead())
-        else {
+        let ahead = if candidate.head == candidate.pull_request_head {
+            Some(0)
+        } else {
+            contained
+                .get(&candidate.pair())
+                .and_then(|answer| answer.ahead())
+        };
+        let Some(ahead) = ahead else {
             continue;
         };
-        // Fewer commits beyond the pull request's head than beyond the
-        // default branch: its head adds some of its own, rather than being
-        // on the default branch already.
+        // Fewer of the worktree's commits beyond the pull request's head
+        // than beyond the default branch: the two share commits of their
+        // own, not only the default branch's.
         if ahead >= candidate.ahead_of_base {
             continue;
         }

@@ -3060,10 +3060,28 @@ fn a_branch_made_from_a_named_pull_request_lists_that_pull_request_with_its_work
     // The four are not on #3 yet.
     let row = list.pull_requests[0].pull_request.as_ref().unwrap();
     assert!(!row.contains_local_head);
-    // Pushed, #3's head is the worktree's commit.
+    // #3's author pushed again since: it lacks the new commits, but the
+    // two still share #3's.
+    let list = rework_list(
+        &reworked,
+        &contains(bases::Containment::Answered {
+            ahead: 4,
+            behind: 2,
+        }),
+    );
+    assert_eq!(
+        rework_rows(&list),
+        (vec![(3, Relation::Edited)], vec![Some(3)])
+    );
+    // Pushed to #3, whose head is the worktree's commit then, it is still
+    // #3's work, with nothing left to push and nothing for Git to answer.
     let mut pushed = rework("OPEN", 6);
     pushed.2 = BTreeMap::from([(key("me", 3), read_at(3, "mine", "OPEN"))]);
     let list = rework_list(&pushed, &BTreeMap::new());
+    assert_eq!(
+        rework_rows(&list),
+        (vec![(3, Relation::Edited)], vec![Some(3)])
+    );
     let row = list.pull_requests[0].pull_request.as_ref().unwrap();
     assert!(row.contains_local_head);
 }
@@ -3135,11 +3153,11 @@ fn a_pull_request_listed_with_its_worktree_says_whether_its_head_holds_the_workt
 #[test]
 fn a_branch_is_not_another_pull_request_s_work_without_that_pull_request_s_own_commits() {
     let alone = (vec![(3, Relation::Mentioned)], vec![None]);
-    // It lacks some of #3's commits.
+    // None of its commits beyond the default branch are #3's.
     let list = rework_list(
         &rework("OPEN", 6),
         &contains(bases::Containment::Answered {
-            ahead: 3,
+            ahead: 6,
             behind: 2,
         }),
     );
@@ -3191,14 +3209,13 @@ fn a_branch_heading_its_own_pull_request_is_not_asked_about_another() {
         behind: 0,
     });
     project.local = Some(Arc::new(local));
-    let paths = bases::candidates(&watched, &facts, &observed, &BTreeMap::new())
+    // Nor is a branch stacked on `feat` #1's work: only #3 is asked about,
+    // and only for the rework.
+    let asked = bases::candidates(&watched, &facts, &observed, &BTreeMap::new())
         .iter()
-        .map(|candidate| candidate.path.to_owned())
-        .collect::<BTreeSet<_>>();
-    assert_eq!(
-        paths,
-        BTreeSet::from([PathBuf::from("/w/app/.worktrees/rework")])
-    );
+        .map(|candidate| (candidate.path.to_owned(), candidate.key.number))
+        .collect::<Vec<_>>();
+    assert_eq!(asked, vec![(PathBuf::from("/w/app/.worktrees/rework"), 3)]);
 }
 
 #[test]

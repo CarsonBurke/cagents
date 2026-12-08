@@ -1072,11 +1072,16 @@ fn row_parts<'a>(
                 Some(state) => format!("{name}, {}, {number}", state.label().to_lowercase()),
                 None => format!("{name}, state unknown"),
             };
-            // The folder is said on hover of the name, and the pull
-            // request's size and staleness on hover of its number; a row
-            // without a number says them all on its name. Tooltips open
-            // below the row, so neither covers the other's text.
-            let folder = worktree.map(|worktree| folder(&worktree.path));
+            // The branch and folder are said on hover of the name, and the
+            // pull request's size and staleness on hover of its number; a
+            // row without a number says them all on its name. Tooltips open
+            // below the row, so neither covers the other's text. The branch
+            // need not be the pull request's: a rework of someone else's is
+            // on a branch of its own.
+            let folder = worktree.map(|worktree| match &worktree.branch {
+                Some(branch) => format!("Branch {branch}\n{}", folder(&worktree.path)),
+                None => folder(&worktree.path),
+            });
             let mut number_detail = pull_request_detail(list, row);
             if unpushed(row, worktree) {
                 number_detail.insert(0, crate::ui_controls::UNPUSHED_LABEL.to_owned());
@@ -2731,9 +2736,12 @@ mod tests {
         };
         let parts = row_parts(list, work, &|_| true);
         assert_eq!(parts.faint.as_deref(), Some("#9"), "after the title");
-        // The folder is on the title's hover, the pull request's size on
-        // its number's.
-        assert_eq!(parts.label_tip.as_deref(), Some("/repo/fix-cache"));
+        // The branch and folder are on the title's hover, the pull
+        // request's size on its number's.
+        assert_eq!(
+            parts.label_tip.as_deref(),
+            Some("Branch repo/fix-cache\n/repo/fix-cache")
+        );
         assert_eq!(
             parts.faint_tip.as_deref(),
             Some("+120 −30 in the pull request")

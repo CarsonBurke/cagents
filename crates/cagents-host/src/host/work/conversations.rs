@@ -1604,10 +1604,12 @@ impl Handle {
                     .map(|candidate| (candidate.path, candidate.pair()));
                 let own = bases::own_questions(watched, facts, &state.observed, &state.branches);
                 for (path, pair) in built_on.chain(own) {
-                    if state
-                        .contained
-                        .get(&pair)
-                        .is_none_or(|known| known.due(now))
+                    // The same commit holds itself; Git need not say so.
+                    if pair.0 != pair.1
+                        && state
+                            .contained
+                            .get(&pair)
+                            .is_none_or(|known| known.due(now))
                     {
                         wanted.entry(pair).or_insert_with(|| path.to_path_buf());
                     }
