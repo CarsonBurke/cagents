@@ -1610,9 +1610,21 @@ impl Handle {
                     .push(key.number);
             }
         }
-        let (worked_on, single): (Vec<_>, Vec<_>) = single
-            .into_iter()
-            .partition(|(relation, _)| relation.worked_on());
+        // A failure ends the pass, so what failed before goes after the
+        // batches, as `due_lookups` ranks it after what has not.
+        let (worked_on, single): (Vec<_>, Vec<_>) = {
+            let state = self.conversations();
+            single.into_iter().partition(|(relation, lookup)| {
+                relation.worked_on()
+                    && match lookup {
+                        Lookup::PullRequest(key) => state
+                            .observed
+                            .get(key)
+                            .is_none_or(|read| read.failures == 0),
+                        Lookup::Branch { .. } => true,
+                    }
+            })
+        };
         let kept_for_batches = usize::from(!batches.is_empty());
         for (relation, lookup) in worked_on {
             if self.run_single(gh, &mut pass, relation, lookup, kept_for_batches) {
@@ -1665,6 +1677,19 @@ impl Handle {
             let found = match answer {
                 crate::github::NumberedPullRequest::Found(found) => Some((**found).clone()),
                 crate::github::NumberedPullRequest::Missing => None,
+                // Nothing was asked, so it says nothing of GitHub's health.
+                crate::github::NumberedPullRequest::Unaskable => {
+                    record(
+                        &mut state,
+                        key(number),
+                        None,
+                        &reading,
+                        None,
+                        false,
+                        &mut pass.next,
+                    );
+                    continue;
+                }
                 crate::github::NumberedPullRequest::Unanswered => {
                     // GitHub answered the batch but not this one, as when
                     // its answer can't be read; it waits as a failed read

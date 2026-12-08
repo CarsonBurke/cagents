@@ -904,19 +904,83 @@ fn mentions_in_many_repositories_leave_reads_for_what_was_worked_on() {
     let lookups = ["a", "b", "c", "d", "e"]
         .map(|owner| (Relation::Mentioned, Lookup::PullRequest(key(owner, 20))))
         .into_iter()
-        .chain([7, 8].map(|number| (Relation::Pushed, Lookup::PullRequest(key("me", number)))));
+        .chain(
+            [7, 8, 9, 10, 11]
+                .map(|number| (Relation::Pushed, Lookup::PullRequest(key("me", number)))),
+        );
     polling::with_scope("conversation-crowded-mentions-test", || {
         work.run_lookups(&gh, lookups)
     });
     let commands = forge.0.lock().unwrap();
     assert_eq!(commands.len(), LOOKUPS_PER_PASS, "{commands:#?}");
-    assert!(commands[0].starts_with("pr view 7 "));
-    assert!(commands[1].starts_with("pr view 8 "));
-    assert!(
-        commands[2..]
-            .iter()
-            .all(|command| command.contains("query CagentsPullRequestsByNumber("))
+    for (command, number) in commands.iter().zip(7..) {
+        if command.contains("query CagentsPullRequestsByNumber(") {
+            break;
+        }
+        assert!(
+            command.starts_with(&format!("pr view {number} ")),
+            "{command}"
+        );
+    }
+    // More worked on than a pass reads still leaves the last read for the
+    // mentions.
+    assert!(commands[LOOKUPS_PER_PASS - 1].contains("query CagentsPullRequestsByNumber("));
+}
+
+/// A worked-on read that failed before goes after the mentions, so one that
+/// keeps failing doesn't end every pass before they are asked.
+#[test]
+fn a_worked_on_read_that_failed_before_waits_behind_the_mentions() {
+    let forge = Arc::new(BatchForge::default());
+    let gh = GitHubService::new("gh", forge.clone());
+    let work = Handle::idle(Weak::new());
+    work.conversations().observed.insert(
+        key("me", 7),
+        Observed {
+            checked: Some(Instant::now() - Duration::from_secs(3600)),
+            failures: 2,
+            ..Observed::default()
+        },
     );
+    let lookups = [
+        (Relation::Pushed, Lookup::PullRequest(key("me", 7))),
+        (Relation::Pushed, Lookup::PullRequest(key("me", 8))),
+        (Relation::Mentioned, Lookup::PullRequest(key("me", 20))),
+    ];
+    polling::with_scope("conversation-failed-worked-on-test", || {
+        work.run_lookups(&gh, lookups)
+    });
+    let commands = forge.0.lock().unwrap();
+    assert_eq!(commands.len(), 3, "{commands:#?}");
+    assert!(commands[0].starts_with("pr view 8 "));
+    assert!(commands[1].contains("query CagentsPullRequestsByNumber("));
+    assert!(commands[2].starts_with("pr view 7 "));
+}
+
+/// A number too large to ask about names no pull request, but asks
+/// nothing, so it says nothing of whether GitHub has recovered.
+#[test]
+fn an_unaskable_number_does_not_end_an_outage() {
+    let forge = Arc::new(BatchForge::default());
+    let gh = GitHubService::new("gh", forge.clone());
+    let work = Handle::idle(Weak::new());
+    let failed_at = Instant::now();
+    {
+        let mut state = work.conversations();
+        state.failures = 3;
+        state.failed = Some(failed_at);
+    }
+    let too_large = key("me", u64::from(u32::MAX));
+    polling::with_scope("conversation-unaskable-test", || {
+        work.run_lookups(
+            &gh,
+            [(Relation::Mentioned, Lookup::PullRequest(too_large.clone()))],
+        )
+    });
+    assert!(forge.0.lock().unwrap().is_empty());
+    let state = work.conversations();
+    assert!(state.observed[&too_large].missing);
+    assert_eq!((state.failures, state.failed), (3, Some(failed_at)));
 }
 
 #[test]

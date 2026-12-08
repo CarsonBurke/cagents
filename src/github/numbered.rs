@@ -19,6 +19,9 @@ pub enum NumberedPullRequest {
     /// GitHub answered that the number names no pull request it shows: an
     /// issue, or nothing at all.
     Missing,
+    /// Too large for GraphQL's 32-bit `Int` to ask about, so it names no
+    /// pull request; GitHub wasn't asked.
+    Unaskable,
     /// GitHub didn't answer; ask again later.
     Unanswered,
 }
@@ -43,7 +46,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 if askable(number) {
                     NumberedPullRequest::Unanswered
                 } else {
-                    NumberedPullRequest::Missing
+                    NumberedPullRequest::Unaskable
                 }
             })
             .collect::<Vec<_>>();
@@ -374,7 +377,7 @@ mod tests {
     /// GraphQL's `Int` is 32 bits: a larger number would fail its whole
     /// batch, every time it is asked again.
     #[test]
-    fn a_number_graphql_cannot_carry_is_missing_unasked() {
+    fn a_number_graphql_cannot_carry_is_left_unasked() {
         let forge = forge(vec![pull_request(7, "OPEN")], false);
         let service = GitHubService::new("gh", forge.clone());
         let too_large = i32::MAX as u64 + 1;
@@ -385,9 +388,9 @@ mod tests {
             &CancellationToken::new(),
         );
         assert!(failure.is_none(), "{failure:?}");
-        assert_eq!(answers[0], NumberedPullRequest::Missing);
+        assert_eq!(answers[0], NumberedPullRequest::Unaskable);
         assert_eq!(number(&answers[1]), Some(7));
-        assert_eq!(answers[2], NumberedPullRequest::Missing);
+        assert_eq!(answers[2], NumberedPullRequest::Unaskable);
         let queries = forge.queries.lock().unwrap();
         assert_eq!(queries.len(), 1);
         assert_eq!(queries[0].matches(":pullRequest(").count(), 1);
