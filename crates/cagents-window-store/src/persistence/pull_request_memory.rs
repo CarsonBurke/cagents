@@ -43,8 +43,8 @@ pub struct RememberedList {
     pub list: String,
 }
 
-/// The shared record. A separate lock covers each connection's lifetime so
-/// recovery can replace the database and its sidecars between requests.
+/// The shared record. A separate lock covers each connection's lifetime and
+/// serializes recovery across windows.
 pub struct PullRequestMemoryStore {
     path: PathBuf,
 }
@@ -148,22 +148,27 @@ impl PullRequestMemoryStore {
                 Err(error) => return Err(io::Error::from(error).into()),
             }
         }
-        let run = || work(&mut open(path)?);
-        match run() {
+        let recovered = sqlite_sidecar_path(path, ".recovered");
+        let using_recovered = recovered.try_exists()?;
+        let run = |path: &Path| work(&mut open(path)?);
+        match run(if using_recovered { &recovered } else { path }) {
             Err(error) if corrupt(&error) => {
                 tracing::warn!(%error, "Recreating corrupt pull request memory store");
-                // Remove the database last so an interrupted cleanup can be
-                // retried while the corrupt file is still present.
-                for path in
-                    ["-wal", "-shm", "-journal", ""].map(|suffix| sqlite_sidecar_path(path, suffix))
-                {
-                    match fs::remove_file(path) {
-                        Ok(()) => {}
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                        Err(error) => return Err(error.into()),
+                // Older windows can hold SQLite connections to the original
+                // files without taking our lock. The recovered path is only
+                // used under this lock, so only its files can be replaced.
+                if using_recovered {
+                    // Remove the database last so an interrupted cleanup can
+                    // be retried while the corrupt file is still present.
+                    for suffix in ["-wal", "-shm", "-journal", ""] {
+                        match fs::remove_file(sqlite_sidecar_path(&recovered, suffix)) {
+                            Ok(()) => {}
+                            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                            Err(error) => return Err(error.into()),
+                        }
                     }
                 }
-                run()
+                run(&recovered)
             }
             result => result,
         }
@@ -312,6 +317,54 @@ mod tests {
             PullRequestMemoryStore::at(&path).load().unwrap(),
             [remembered]
         );
+        assert_eq!(fs::read(&path).unwrap(), b"not an SQLite database");
+    }
+
+    #[test]
+    fn recovery_leaves_the_files_of_an_unlocked_wal_connection_in_place() {
+        use std::{cell::Cell, os::unix::fs::MetadataExt};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("memory.sqlite3");
+        let legacy = open(&path).unwrap();
+        let conversation = TerminalId::new();
+        legacy
+            .execute(
+                "INSERT INTO lists VALUES (?1, 1, '{}')",
+                [conversation.to_string()],
+            )
+            .unwrap();
+        let paths = ["", "-wal", "-shm"].map(|suffix| sqlite_sidecar_path(&path, suffix));
+        let inodes = || {
+            paths
+                .each_ref()
+                .map(|path| fs::metadata(path).unwrap().ino())
+        };
+        let before = inodes();
+
+        let store = PullRequestMemoryStore::at(&path);
+        let first_attempt = Cell::new(true);
+        let count: u64 = store
+            .with(|connection| {
+                if first_attempt.replace(false) {
+                    return Err(rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+                        None,
+                    )
+                    .into());
+                }
+                Ok(connection.query_row("SELECT count(*) FROM lists", [], |row| row.get(0))?)
+            })
+            .unwrap();
+        assert_eq!(count, 0);
+        assert_eq!(inodes(), before);
+        assert_eq!(
+            legacy
+                .execute("UPDATE lists SET listed_at = 2", [])
+                .unwrap(),
+            1
+        );
+        assert!(store.load().unwrap().is_empty());
     }
 
     #[test]
