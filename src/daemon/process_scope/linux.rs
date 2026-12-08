@@ -143,6 +143,49 @@ impl ManagerNamespace {
             procfs,
         })
     }
+
+    fn enroll(&self, pid: u32, divide: bool) -> io::Result<Enrolled> {
+        #[cfg(any(test, feature = "test-support"))]
+        let _fixture_admission = {
+            let admission = fixture_enrollment_admission(
+                &manager_runtime().join("cagents-test-scope-enrollment.lock"),
+                Duration::from_secs(20),
+            )?;
+            if !peer_alive(&self.peer) {
+                return Err(io::Error::other(
+                    "user manager proof failed: manager peer is no longer live",
+                ));
+            }
+            admission
+        };
+        enroll_proven_process(pid, divide, || self.procfs.cgroup(pid))
+    }
+}
+
+/// Fixture holders and daemons share one OS manager across their private
+/// homes. Admit one enrollment at a time, including any withdrawal, and keep
+/// the manager's request deadline independent of time waiting for admission.
+#[cfg(any(test, feature = "test-support"))]
+fn fixture_enrollment_admission(
+    path: &Path,
+    timeout: Duration,
+) -> io::Result<crate::instance::OwnedLock> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match crate::instance::owned_lock(path, libc::LOCK_EX | libc::LOCK_NB) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "waiting for fixture scope enrollment admission timed out",
+                    ));
+                }
+                thread::sleep(POLL.min(remaining));
+            }
+            result => return result,
+        }
+    }
 }
 
 /// One procfs instance that every namespace report is read from. Only the
@@ -346,9 +389,7 @@ impl HostedScope {
     }
 
     fn enroll(self, pid: u32, divide: bool) -> io::Result<Enrolled> {
-        with_verified_manager(Ok(self.0), |manager| {
-            enroll_proven_process(pid, divide, || manager.procfs.cgroup(pid))
-        })
+        with_verified_manager(Ok(self.0), |manager| manager.enroll(pid, divide))
     }
 
     /// Enroll a holder or the trusted stage of a direct provider. Splitting
@@ -398,7 +439,7 @@ pub fn enroll_current_process() -> io::Result<()> {
     }
     let pid = std::process::id();
     with_verified_manager(ManagerNamespace::connect(), |manager| {
-        enroll_proven_process(pid, false, || manager.procfs.cgroup(pid)).map(drop)
+        manager.enroll(pid, false).map(drop)
     })
 }
 
@@ -846,6 +887,21 @@ mod tests {
     /// Each scope this thread requests, for tests that check what became of it.
     pub(super) fn requested(unit: &str) {
         REQUESTED.with(|requested| requested.borrow_mut().push(unit.to_owned()));
+    }
+
+    #[test]
+    fn fixture_scope_requests_have_exclusive_admission() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("enrollment.lock");
+        let admission = fixture_enrollment_admission(&path, Duration::ZERO).unwrap();
+        assert_eq!(
+            fixture_enrollment_admission(&path, Duration::ZERO)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        drop(admission);
+        assert!(fixture_enrollment_admission(&path, Duration::ZERO).is_ok());
     }
 
     /// Many requests at once, for processes that exit while theirs may still
