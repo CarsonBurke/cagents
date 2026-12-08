@@ -358,6 +358,65 @@ fn a_reader_at_the_end_follows_growth_whose_estimate_is_corrected_by_measurement
 }
 
 #[test]
+fn following_a_long_answer_remembers_only_the_rows_near_the_reader() {
+    // Each layout measures where the reader is by every row it remembers,
+    // so a reader who followed a long answer to its end must not remember
+    // every block the answer ever mounted (#7231).
+    let target = Target {
+        card: CardId::new(),
+        generation: 0,
+    };
+    let memory = Memory::default();
+    let transcript = |rows: u64| -> Element<'static, Message> {
+        let draws = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let clicks = Rc::new(Cell::new(0));
+        let column = virtualized::column(
+            (0..rows)
+                .map(|key| {
+                    let draws = draws.clone();
+                    let clicks = clicks.clone();
+                    let mut row = virtualized::Row::new(key, 0, 100.0, None, move || {
+                        presentation_probe("block", 60.0, &draws, &clicks)
+                    });
+                    row.anchor = true;
+                    row
+                })
+                .collect(),
+            Default::default(),
+        );
+        Observed {
+            memory: memory.clone(),
+            ..Observed::new(target)
+        }
+        .view(column)
+    };
+    let renderer = crate::app::tests::headless_renderer();
+    let limits = layout::Limits::new(Size::ZERO, Size::new(720.0, 400.0));
+    let mut element = transcript(20);
+    let mut tree = Tree::new(&element);
+    let mut remembered = Vec::new();
+    for rows in (20..=400).step_by(20) {
+        let mut grown = transcript(rows);
+        tree.diff(&mut grown);
+        let node = grown.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        let top = operated(&mut grown, &mut tree, &node, &renderer, ReadTop::default());
+        let travel = node.children()[0].size().height - node.size().height;
+        assert!(
+            (travel - top.0.expect("a transcript scrollable")).abs() <= 0.5,
+            "growing to {rows} rows left the reader above the end"
+        );
+        remembered.push(memory.retained_rows());
+        element = grown;
+    }
+    let most = remembered.iter().copied().max().unwrap();
+    assert!(
+        most < 80,
+        "a reader of 400 blocks remembers {most} of them: {remembered:?}"
+    );
+    drop(element);
+}
+
+#[test]
 fn cold_reader_draw_waits_for_more_than_four_actual_virtual_viewport_passes() {
     fn nested(
         depth: u64,

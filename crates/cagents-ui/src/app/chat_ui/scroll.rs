@@ -2114,10 +2114,15 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                         .map(|child| (*id, child.bounds()))
                 })
                 .collect();
+            // Only a row the reader saw can anchor their place (see
+            // `Context::position`), so only those are asked for when they
+            // are no longer mounted. Asking for every remembered row kept
+            // each one remembered, and a long answer the reader followed
+            // grew the set, and this pass, by every block it ever mounted.
             let wanted = anchor
                 .active
                 .into_iter()
-                .flat_map(|index| anchor.contexts[index].rows.iter())
+                .flat_map(|index| anchor.contexts[index].shown_rows())
                 .filter_map(|row| {
                     row.id
                         .strip_prefix("virtual-chunk-")
