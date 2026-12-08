@@ -1643,7 +1643,7 @@ impl Gallery {
                     ..
                 }
             )
-            .then(|| action(Action::CloseImage(host)))
+            .then_some(action(Action::EscapeImageDialog))
         })
     }
     /// The toolbar, the image's label, the canvas and the gesture hint, each
@@ -1881,6 +1881,10 @@ impl Cagents {
                     ViewerHost::Dialog => return Some(self.close_device_image()),
                 }
                 Some(Task::none())
+            }
+            Action::EscapeImageDialog => {
+                self.escape_answered = true;
+                Some(self.close_device_image())
             }
             Action::ImageNext(host, forward) => {
                 let read = self

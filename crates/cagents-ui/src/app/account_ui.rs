@@ -152,9 +152,6 @@ pub(super) struct State {
     /// function of the state and a test can state the time.
     now_ms: Millis,
     popover: Option<AccountId>,
-    /// Whether the open popover or menu has just answered an Escape on its
-    /// own surface, so the key reaching the window after is spent.
-    pub(super) escape_answered: bool,
     cache: Option<Cache>,
     logins: Vec<Login>,
     /// A dismissed preparation may still return a newly created pending home.
@@ -388,7 +385,6 @@ impl State {
             remote_system_homes: BTreeMap::new(),
             now_ms: now_ms(),
             popover: None,
-            escape_answered: false,
             cache,
             logins: Vec::new(),
             cancelled_code_preparations: BTreeSet::new(),
@@ -4675,7 +4671,7 @@ impl Cagents {
                 stored.chain(self.refresh_forecasts())
             }
             Action::Escape(opener) => {
-                self.account_ui.escape_answered = true;
+                self.escape_answered = true;
                 self.escape_account_popup(opener)
             }
             Action::Dismiss(opener) => {

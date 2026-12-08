@@ -3337,13 +3337,13 @@ impl Cagents {
         if self.daemon_health_ui.confirmation {
             return self.focus_daemon_health_after_cover();
         }
-        match self
-            .workspace
-            .focused()
-            .filter(|card| self.card_holds_keyboard(*card))
-        {
-            Some(card) => self.focus_pane_keyboard(card),
-            None => Task::none(),
+        // A pane another layer still covers keeps the keyboard where it is;
+        // with no pane at all, the toolbar takes it.
+        match self.workspace.focused() {
+            Some(card) if self.card_holds_keyboard(card) => self.focus_pane_keyboard(card),
+            Some(_) => Task::none(),
+            None => iced::widget::operation::focus(widget::Id::new(TOOLBAR_FOCUS_ID))
+                .map(cosmic::Action::App),
         }
     }
 
@@ -3976,7 +3976,7 @@ impl Cagents {
                 );
                 // A long name is elided in the list; its whole name is a
                 // hover away, and a linked file says why it can't be read.
-                if entry.symlink && !entry.directory {
+                let row = if entry.symlink && !entry.directory {
                     crate::interaction::disabled_tooltip(
                         row,
                         format!(
@@ -4004,10 +4004,7 @@ impl Cagents {
                             widget::menu::items(&std::collections::HashMap::new(), vec![item])
                         },
                     )
-                }
-            })
-            .zip(&state.entries)
-            .map(|(row, entry)| {
+                };
                 widget::container(row)
                     .id(entry_row_id(&entry.name))
                     .width(Length::Fill)
@@ -6290,9 +6287,37 @@ mod tests {
         }));
         assert!(!app.device_ui.open && app.chat_ui.image_dialog.is_some());
 
-        let task = app.update(Message::ChatUi(chat_ui::Action::CloseImage(
-            chat_ui::images::ViewerHost::Dialog,
-        )));
+        // Escape as the window delivers it: the dialog answers it first,
+        // then the same key reaches the window, which must leave the Files
+        // dialog it closed back to open.
+        let escape = crate::app::dialog_ui::tests::key_press(iced::keyboard::key::Named::Escape);
+        let messages = {
+            use iced::advanced::clipboard;
+            use iced::runtime::{UserInterface, user_interface::Cache};
+            let mut renderer = super::super::tests::headless_renderer();
+            let element = app.chat_ui.image_dialog.as_ref().unwrap().dialog_view();
+            let mut ui = UserInterface::build(
+                element,
+                iced::Size::new(1200.0, 800.0),
+                Cache::new(),
+                &mut renderer,
+            );
+            let mut messages = Vec::new();
+            let _ = ui.update(
+                &[iced::Event::Keyboard(escape.clone())],
+                iced::mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            messages
+        };
+        assert!(!messages.is_empty(), "the dialog answers its Escape");
+        let task = iced::Task::batch(messages.into_iter().map(|message| app.update(message)));
+        drop(app.update(Message::KeyEvent {
+            event: escape,
+            captured: true,
+        }));
         assert!(app.chat_ui.image_dialog.is_none() && app.device_ui.open);
         assert_eq!(
             super::super::tests::task_focuses(task, &entry_id("chart.png")),
