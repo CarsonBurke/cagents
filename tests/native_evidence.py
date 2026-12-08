@@ -339,15 +339,25 @@ class FixtureScopes(unittest.TestCase):
         self.unanswered: set[str] = set()
         self.busy: set[str] = set()
         self.survives_stop: set[str] = set()
+        self.unrunnable: set[str] = set()
+        self.slow_stop: set[str] = set()
+        self.timeouts: list[float] = []
 
-        def systemctl(*arguments):
+        def systemctl(*arguments, timeout=20):
             self.calls.append(arguments)
+            self.timeouts.append(timeout)
             unit = arguments[-1]
             if arguments[0] == "show":
+                if unit in self.unrunnable:
+                    raise OSError("systemctl could not run")
                 if unit in self.unanswered:
-                    raise subprocess.TimeoutExpired(["systemctl", *arguments], 20)
+                    # A query that gets no answer waits out its timeout.
+                    Clock.now += timeout
+                    raise subprocess.TimeoutExpired(["systemctl", *arguments], timeout)
                 state = "loaded" if unit in self.loaded else "not-found"
                 return subprocess.CompletedProcess(arguments, 0, f"{state}\n", "")
+            if arguments[0] == "stop" and unit in self.slow_stop:
+                raise subprocess.TimeoutExpired(["systemctl", *arguments], timeout)
             if arguments[0] == "stop" and unit not in self.survives_stop:
                 self.loaded.discard(unit)
                 self.unanswered.discard(unit)
@@ -456,6 +466,30 @@ class FixtureScopes(unittest.TestCase):
             (nested / "cgroup.procs").write_text("4242\n")
             self.assertTrue(occupied(scope))
             self.assertFalse(occupied(str(Path(scope, "absent"))))
+
+    def test_a_stop_that_times_out_is_reported(self) -> None:
+        self.loaded.update({"run-slow.scope", "run-empty.scope"})
+        self.slow_stop.add("run-slow.scope")
+        with self.assertRaisesRegex(RuntimeError, "run-slow.scope stop timed out") as raised:
+            self.settle("run-slow.scope", "run-empty.scope")
+        self.assertNotIn("run-empty.scope", str(raised.exception))
+        self.assertEqual(self.commands("stop"), ["run-empty.scope", "run-slow.scope"])
+
+    def test_a_query_systemctl_cannot_run_counts_as_loaded(self) -> None:
+        self.unrunnable.add("run-unasked.scope")
+        self.assertTrue(self.helper["loaded"]("run-unasked.scope"))
+        with self.assertRaisesRegex(RuntimeError, "run-unasked.scope survived stop"):
+            self.settle("run-unasked.scope")
+
+    def test_the_wait_for_collection_ends_at_its_deadline(self) -> None:
+        self.unanswered.update({"run-a.scope", "run-b.scope"})
+        self.survives_stop.update({"run-a.scope", "run-b.scope"})
+        with self.assertRaises(RuntimeError):
+            self.settle("run-a.scope", "run-b.scope")
+        # Neither scope answers, and each query waits out its timeout: the
+        # wait still ends five seconds in, before either is stopped.
+        first_stop = next(i for i, call in enumerate(self.calls) if call[0] == "stop")
+        self.assertLessEqual(sum(self.timeouts[:first_stop]), 5)
 
     def test_an_unanswered_query_counts_as_loaded(self) -> None:
         self.unanswered.add("run-silent.scope")

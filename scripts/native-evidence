@@ -1059,26 +1059,25 @@ def occupied(directory):
         return False
 
 
-def systemctl(*arguments):
+def systemctl(*arguments, timeout=20):
     return subprocess.run(
         ["systemctl", "--user", *arguments],
         env={"PATH": "/usr/bin:/bin", "XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}"},
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
-        timeout=20,
+        timeout=timeout,
     )
 
 
-def loaded(unit):
-    """Whether the user manager still knows `unit`. An unanswered query
-    counts as loaded, so a scope is never reported gone without an answer."""
+def loaded(unit, timeout=20):
+    """Whether the user manager still knows `unit`. A query that gets no
+    answer, because it timed out or systemctl couldn't run, counts as loaded,
+    so a scope is never reported gone without an answer."""
     try:
-        state = systemctl("show", "--property=LoadState", "--value", unit)
-    except subprocess.TimeoutExpired:
+        state = systemctl("show", "--property=LoadState", "--value", unit, timeout=timeout)
+    except (subprocess.TimeoutExpired, OSError, ValueError):
         return True
-    except (OSError, ValueError):
-        return False
     return state.returncode == 0 and state.stdout.strip() not in ("", "not-found")
 
 
@@ -1093,22 +1092,32 @@ def settle_scopes(scopes, foreign):
     # The scope this check or its caller runs in, such as an agent's own
     # session, holds a fixture process only because it started one.
     left = sorted(scope for scope in scopes if scope not in foreign)
+    # Each query waits at most until the deadline, so a slow manager can't
+    # stretch the wait past it.
     deadline = time.monotonic() + 5
     while left and time.monotonic() < deadline:
-        left = [(unit, path) for unit, path in left if loaded(unit)]
+        still = []
+        for unit, path in left:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or loaded(unit, timeout=remaining):
+                still.append((unit, path))
+        left = still
         if left:
-            time.sleep(0.2)
+            time.sleep(min(0.2, max(0, deadline - time.monotonic())))
     busy = [unit for unit, path in left if occupied(path)]
+    problems = [f"{unit} still runs processes" for unit in busy]
     for unit, path in left:
         if unit in busy:
             continue
         print("removing leftover fixture scope:", unit, flush=True)
-        systemctl("stop", unit)
-        systemctl("reset-failed", unit)
-    problems = [f"{unit} still runs processes" for unit in busy]
-    problems += [
-        f"{unit} survived stop" for unit, _ in left if unit not in busy and loaded(unit)
-    ]
+        try:
+            systemctl("stop", unit)
+            systemctl("reset-failed", unit)
+        except subprocess.TimeoutExpired:
+            problems.append(f"{unit} stop timed out")
+            continue
+        if loaded(unit):
+            problems.append(f"{unit} survived stop")
     if problems:
         raise RuntimeError(f"fixture scopes outlived cleanup: {'; '.join(problems)}")
 
