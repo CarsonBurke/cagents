@@ -59,10 +59,7 @@ fn chat_stream(intent: Intent) -> Result<ChatStream, StartFailure> {
         // or the device that hosts it is out of reach.
         connect_daemon(&socket)
             .map(ChatStream::from)
-            .map_err(|e| StartFailure {
-                message: format!("Cannot connect to the proven chat daemon: {e}"),
-                recovery: super::Recovery::Unreached,
-            })
+            .map_err(|e| unreached(format!("Cannot connect to the proven chat daemon: {e}")))
     } else {
         crate::terminal::connect_ready_daemon_for_explicit_action()
             .map(ChatStream::from)
@@ -1604,18 +1601,32 @@ fn connect_failure(error: HandshakeError, expected: bool) -> StartFailure {
 /// An attach-only restore whose connection failed before its request was
 /// written. A connection that closed or a handshake nobody answered reached
 /// no daemon to ask, which says nothing of the conversation: the daemon, or
-/// the device that hosts it, is out of reach for now.
+/// the device that hosts it, is out of reach for now, or the device has no
+/// daemon running.
 fn attach_unasked(error: HandshakeError, expected: bool) -> StartFailure {
     match error {
         HandshakeError::Unanswered(message) => StartFailure {
             message,
             recovery: super::Recovery::Unresponsive,
         },
-        HandshakeError::Transport(message) => StartFailure {
+        HandshakeError::Transport(message) => unreached(message),
+        error => connect_failure(error, expected),
+    }
+}
+/// An attach-only restore that reached no daemon. A device's no-start bridge
+/// that reached the device and found no daemon running there says so, since
+/// that isn't an outage to wait out.
+fn unreached(message: String) -> StartFailure {
+    if crate::device::existing_daemon_missing() {
+        StartFailure {
+            message: "The device is reachable, but its cagents daemon isn't running, so there was nothing to rejoin and nothing was started there.".into(),
+            recovery: super::Recovery::DaemonStopped,
+        }
+    } else {
+        StartFailure {
             message,
             recovery: super::Recovery::Unreached,
-        },
-        error => connect_failure(error, expected),
+        }
     }
 }
 /// An account switch whose connection failed before its request was

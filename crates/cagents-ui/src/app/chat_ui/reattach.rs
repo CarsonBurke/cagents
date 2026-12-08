@@ -98,6 +98,9 @@ struct Lost {
     /// Its last attempt could not reach the daemon at all: what it waits on
     /// is the outage, not anything of its own.
     away: bool,
+    /// Its last attempt reached the device and found no daemon running there.
+    /// Attaching again would find the same, so its pane offers to start it.
+    stopped: bool,
 }
 
 #[derive(Debug, Default)]
@@ -201,6 +204,7 @@ impl Cagents {
             waiting_for_workspace: None,
             attach_only: false,
             away: false,
+            stopped: false,
         });
         match lost.step {
             // The attempt that is out, or the one to come, answers this loss.
@@ -223,8 +227,8 @@ impl Cagents {
 
     /// The daemon's health changed. One that answers after it could not be
     /// reached is asked for the conversations that lost it. One that only
-    /// answered late kept its connections, and gives up on nothing: only the
-    /// conversations that were waiting for it to answer are asked now.
+    /// answered late kept its connections and gives up on nothing; what was
+    /// waiting on it keeps its time.
     pub(in crate::app) fn chat_daemon_health_changed(&mut self, now: Instant) -> Task<Message> {
         use crate::daemon_health::State;
         let reattach = &mut self.chat_ui.reattach;
@@ -242,16 +246,16 @@ impl Cagents {
                 self.daemon_reachable_again(now)
             }
             State::Responsive if std::mem::take(&mut reattach.slow) => {
-                let soon = now + DELAYS[0];
+                // Answering one check in time doesn't say the daemon will
+                // answer the next: one that keeps falling behind and catching
+                // up would otherwise be asked as often as it stalls. What
+                // waited on it keeps its minute, and its pane says the chat
+                // is reconnecting rather than waiting for the daemon, with
+                // Reconnect now for the reader who would rather not wait.
                 for lost in reattach.chats.values_mut() {
-                    if lost.away
-                        && let Step::Waiting(due) = lost.step
-                    {
-                        lost.step = Step::Waiting(due.min(soon));
-                        lost.away = false;
-                    }
+                    lost.away = false;
                 }
-                self.pump_reattach(now)
+                Task::none()
             }
             State::Responsive => Task::none(),
         };
@@ -305,10 +309,12 @@ impl Cagents {
                 waiting_for_workspace: None,
                 attach_only: false,
                 away: false,
+                stopped: false,
             });
             // Whatever it waited on answers again; its next attempt says
             // whether it still does.
             lost.away = false;
+            lost.stopped = false;
             match lost.step {
                 Step::Waiting(due) => {
                     lost.attempts = 0;
@@ -409,6 +415,7 @@ impl Cagents {
                 Step::Waiting(_) | Step::Attaching(_) => {
                     lost.step = Step::Held(now);
                     lost.away = false;
+                    lost.stopped = false;
                     reattach.reconnected.insert(card);
                     tracing::debug!(%card, automatic, "a conversation reconnected");
                 }
@@ -436,12 +443,18 @@ impl Cagents {
             // and again. The daemon answering again, or the computer waking,
             // asks again for both.
             lost.away = again && unreached && lost.attach_only;
+            lost.stopped = refused == Some(chat::Recovery::DaemonStopped);
             let away = lost.away;
             tracing::debug!(%card, ?refused, attempts = lost.attempts, away, "an automatic reconnect failed");
             if refused == Some(chat::Recovery::UpdateRecovery) {
                 // The window asks the daemon when its update restore ends,
                 // and reopens this pane then (see `update_recovery`).
                 reattach.chats.remove(&card);
+            } else if lost.stopped {
+                // Only starting the daemon brings the chat back, which is the
+                // reader's to do. Should something else start it, the daemon
+                // answering again asks once more.
+                lost.step = Step::GaveUp { again: true };
             } else if let Some(delay) = DELAYS.get(lost.attempts).filter(|_| again) {
                 lost.step = Step::Waiting(now + *delay);
             } else if again && away {
@@ -674,8 +687,12 @@ impl Cagents {
         for (card, runtime) in &mut self.cards {
             if let CardRuntime::Chat(runtime) = runtime {
                 runtime.reattaching = reattach.pending(*card);
-                runtime.out_of_reach = runtime.reattaching
-                    && (away || reattach.chats.get(card).is_some_and(|lost| lost.away));
+                let lost = reattach.chats.get(card);
+                runtime.out_of_reach =
+                    runtime.reattaching && (away || lost.is_some_and(|lost| lost.away));
+                runtime.daemon_stopped = !runtime.reattaching
+                    && runtime.disconnected
+                    && lost.is_some_and(|lost| lost.stopped);
             }
         }
     }
@@ -1159,18 +1176,21 @@ mod tests {
         assert!(runtime.stopped(false, false).primary.is_some());
     }
 
-    /// A daemon that only answered late is asked at once for what waited
-    /// on it once it answers in time, rather than a minute later; nothing
-    /// that gave up is asked again, since it never went away.
+    /// A daemon that only answered late, then in time again, is not asked
+    /// any sooner for what waited on it: one that keeps stalling and
+    /// catching up would otherwise be asked at every stall.
     #[test]
-    fn a_slow_daemon_answering_in_time_asks_at_once_for_what_waited_on_it() {
+    fn a_slow_daemon_answering_in_time_keeps_what_waited_on_it_to_its_minute() {
         let mut app = test_app();
         let card = live_chat(&mut app, Some("thread"));
         attach_only(&mut app, card);
-        drop(app.update(Message::DaemonHealth(Health::Unresponsive {
-            since: std::time::SystemTime::now(),
-            timeout: Duration::from_secs(5),
-        })));
+        let unresponsive = || {
+            Message::DaemonHealth(Health::Unresponsive {
+                since: std::time::SystemTime::now(),
+                timeout: Duration::from_secs(5),
+            })
+        };
+        drop(app.update(unresponsive()));
         lose(&mut app, card, Instant::now());
         for _ in 0..=DELAYS.len() {
             make_attempt(&mut app, card);
@@ -1183,9 +1203,54 @@ mod tests {
             .expect("it waits on the daemon");
         assert!(later > Instant::now() + WHILE_AWAY / 2);
         assert!(chat_runtime(&app, card).out_of_reach);
+        // A daemon that keeps stalling and catching up is asked no more
+        // often for it.
+        for _ in 0..3 {
+            drop(app.update(Message::DaemonHealth(Health::Responsive)));
+            assert_eq!(app.chat_ui.reattach.due(card), Some(later));
+            drop(app.update(unresponsive()));
+        }
         drop(app.update(Message::DaemonHealth(Health::Responsive)));
-        let due = app.chat_ui.reattach.due(card).expect("asked again");
-        assert!(due <= Instant::now() + DELAYS[0]);
+        assert_eq!(app.chat_ui.reattach.due(card), Some(later));
+        // The pane no longer waits on the daemon, which answers: it says the
+        // chat is reconnecting and offers not to wait.
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.reattaching && !runtime.out_of_reach);
+        assert_eq!(
+            runtime.stopped(false, false).primary,
+            Some(("Reconnect now", stopped::Press::Reconnect, true))
+        );
+    }
+
+    /// The device came back without its daemon, as after a restart or an
+    /// update overnight. Attaching again would only find it missing, so the
+    /// window stops at once and the pane offers to start it, rather than
+    /// waiting for a device that is already back.
+    #[test]
+    fn a_device_back_without_its_daemon_offers_to_start_it() {
+        let mut app = test_app();
+        let card = live_chat(&mut app, Some("thread"));
+        attach_only(&mut app, card);
+        lose(&mut app, card, Instant::now());
+        make_attempt(&mut app, card);
+        refuse(&mut app, card, chat::Recovery::DaemonStopped);
+        assert!(app.chat_ui.reattach.gave_up(card));
+        assert_eq!(app.chat_ui.reattach.due(card), None);
+        let runtime = chat_runtime(&app, card);
+        assert!(!runtime.reattaching && !runtime.out_of_reach);
+        let card_state = runtime.stopped(false, false);
+        assert!(card_state.guidance.contains("cagents isn't running there"));
+        assert_eq!(
+            card_state.primary,
+            Some(("Reconnect", stopped::Press::Reconnect, true))
+        );
+        // Should something else start it, the daemon answering again asks.
+        drop(app.update(Message::DaemonHealth(Health::Unreachable {
+            since: std::time::SystemTime::now(),
+        })));
+        drop(app.update(Message::DaemonHealth(Health::Responsive)));
+        assert!(app.chat_ui.reattach.due(card).is_some());
+        assert!(!chat_runtime(&app, card).daemon_stopped);
     }
 
     /// The window never saw the daemon go: its attempts failed on a link

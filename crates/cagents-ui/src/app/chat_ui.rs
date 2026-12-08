@@ -4513,6 +4513,9 @@ pub(super) struct Runtime {
     /// the device that hosts it, and says so once for every pane; the pane
     /// only says it waits.
     out_of_reach: bool,
+    /// The window stopped reconnecting it because its device has no cagents
+    /// daemon running, which only the reader's Reconnect starts.
+    daemon_stopped: bool,
     /// A fingerprint of the models this conversation last listed to the
     /// catalog, which takes each list once rather than on every change.
     listed_models: u64,
@@ -6173,6 +6176,7 @@ impl Runtime {
             disconnected: false,
             reattaching: false,
             out_of_reach: false,
+            daemon_stopped: false,
             listed_models: 0,
             visible: AtomicBool::new(visible),
             warm: None,

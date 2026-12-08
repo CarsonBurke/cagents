@@ -253,6 +253,20 @@ impl Runtime {
                     primary_labels: &[],
                 };
             }
+            if self.daemon_stopped {
+                // Attaching again would find no daemon either; Reconnect is
+                // the reader's go-ahead to start one there.
+                let device = crate::device::selected()
+                    .map_or_else(|| "The device".to_owned(), |device| device.name.clone());
+                return Stopped {
+                    guidance: format!(
+                        "{device} is back, but cagents isn't running there, so this chat couldn't rejoin. Reconnect starts cagents on {device} and opens this chat again; your draft is kept."
+                    ),
+                    primary: Some(("Reconnect", Press::Reconnect, enabled)),
+                    secondary: None,
+                    primary_labels: &["Reconnect", "Reconnect now"],
+                };
+            }
             return Stopped {
                 guidance: if reattaching {
                     format!(

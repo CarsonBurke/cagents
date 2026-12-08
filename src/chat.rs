@@ -1400,6 +1400,11 @@ pub enum Recovery {
     /// An attach-only restore that reached no daemon says so too: what it
     /// waits on is the daemon, or the device that hosts it.
     Unreached,
+    /// An attach-only restore reached the device, but no cagents daemon runs
+    /// there, as after the device restarted or was updated. Nothing was
+    /// started, and attaching again can only find the same: the daemon has
+    /// to be started, which only the reader's own Reconnect does.
+    DaemonStopped,
     /// The daemon refused an account switch, or the client gave it up before
     /// asking, for the reason the message gives, before anything changed
     /// ([`crate::terminal_ipc::ProtocolErrorCode::NotAdmitted`]). As with

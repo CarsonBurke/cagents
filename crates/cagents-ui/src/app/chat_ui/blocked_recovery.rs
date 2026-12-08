@@ -119,6 +119,7 @@ impl Reopen {
             | chat::Recovery::Busy
             | chat::Recovery::Unresponsive
             | chat::Recovery::Unreached
+            | chat::Recovery::DaemonStopped
             | chat::Recovery::NotAdmitted
             | chat::Recovery::AccountSwitchSourceClosed
             | chat::Recovery::TerminalHandoffSourceClosed
