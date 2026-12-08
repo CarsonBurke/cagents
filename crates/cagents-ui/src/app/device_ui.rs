@@ -2842,7 +2842,8 @@ impl Cagents {
                             {
                                 self.device_ui.linked_file = None;
                                 self.device_ui.linked_fragment = None;
-                                return Task::none();
+                                self.device_ui.file_list.reset_view();
+                                return scroll_file_list(0.0);
                             }
                             return Task::batch([
                                 scroll_file_list(self.device_ui.file_list.offset),
@@ -4954,7 +4955,57 @@ mod tests {
         ModelProject,
         delta::{EditEffects, EditReceipt},
     };
+    use iced::advanced::widget::{Operation as WidgetOperation, operation};
+    use iced::runtime::{UserInterface, user_interface::Cache};
     use workspace_model_sync::{ModelRequest, ModelUpdate, test_server};
+
+    #[derive(Default)]
+    struct MountedFileList {
+        offset: Option<f32>,
+        bounds: Option<iced::Rectangle>,
+        focus: Option<widget::Id>,
+    }
+
+    impl WidgetOperation for MountedFileList {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn WidgetOperation)) {
+            visit(self);
+        }
+
+        fn scrollable(
+            &mut self,
+            id: Option<&widget::Id>,
+            bounds: iced::Rectangle,
+            _content: iced::Rectangle,
+            translation: iced::Vector,
+            _state: &mut dyn operation::Scrollable,
+        ) {
+            if id == Some(&widget::Id::new(FILE_LIST_SCROLL)) {
+                self.offset = Some(translation.y);
+                self.bounds = Some(bounds);
+            }
+        }
+
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            _bounds: iced::Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            if state.is_focused() {
+                self.focus = id.cloned();
+            }
+        }
+    }
+
+    fn file_list_entries() -> Vec<crate::device_service::Entry> {
+        (0..1_000)
+            .map(|index| crate::device_service::Entry {
+                name: format!("file-{index}.txt"),
+                directory: false,
+                symlink: false,
+            })
+            .collect()
+    }
 
     #[test]
     fn device_file_window_projects_only_nearby_rows_and_clamps_after_reload() {
@@ -4984,54 +5035,101 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_rows_keep_the_focused_row_its_neighbors_and_the_end_stops() {
+        let list = FileList {
+            focus_stops: vec![1, 4, 8, 12, 15],
+            ..FileList::default()
+        };
+        assert_eq!(list.keyboard_rows(false).collect::<Vec<_>>(), [1, 15]);
+        list.focused.set(Some(8));
+        assert_eq!(
+            list.keyboard_rows(false).collect::<Vec<_>>(),
+            [1, 15, 4, 8, 12]
+        );
+        assert_eq!(list.keyboard_rows(true).collect::<Vec<_>>(), [8]);
+        // Reload can leave focus on a row that is no longer a Tab stop.
+        list.focused.set(Some(9));
+        assert_eq!(
+            list.keyboard_rows(false).collect::<Vec<_>>(),
+            [1, 15, 8, 9, 12]
+        );
+    }
+
+    #[test]
+    fn tab_from_a_wheel_scrolled_file_focuses_the_next_file_in_directory_order() {
+        use iced::{Event, advanced::clipboard, mouse};
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        app.device_ui
+            .replace_file_entries("/remote/docs".into(), file_list_entries());
+        let size = iced::Size::new(1200.0, 850.0);
+        let mut renderer = super::super::tests::headless_renderer();
+        let mut ui = UserInterface::build(
+            app.device_file_list(false),
+            size,
+            Cache::new(),
+            &mut renderer,
+        );
+        let original = entry_id("file-3.txt");
+        ui.operate(
+            &renderer,
+            &mut operation::focusable::focus(original.clone()),
+        );
+        let mut mounted = MountedFileList::default();
+        ui.operate(&renderer, &mut mounted);
+        assert_eq!(mounted.focus, Some(original.clone()));
+        let mut messages = Vec::new();
+        ui.update(
+            &[Event::Mouse(mouse::Event::WheelScrolled {
+                delta: mouse::ScrollDelta::Pixels {
+                    x: 0.0,
+                    y: -FILE_ROWS.top(300),
+                },
+            })],
+            mouse::Cursor::Available(mounted.bounds.unwrap().center()),
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        let cache = ui.into_cache();
+        let [Message::Device(Action::FilesScrolled { offset, height })] = messages.as_slice()
+        else {
+            panic!("wheel scroll must report the list viewport");
+        };
+        drop(app.update_device(Action::FilesScrolled {
+            offset: *offset,
+            height: *height,
+        }));
+        assert!(
+            !app.device_ui
+                .file_list
+                .built(app.device_ui.entries.len())
+                .contains(&3)
+        );
+        let mut ui = UserInterface::build(app.device_file_list(false), size, cache, &mut renderer);
+        let mut after_wheel = MountedFileList::default();
+        ui.operate(&renderer, &mut after_wheel);
+        assert_eq!(after_wheel.focus, Some(original));
+        assert_eq!(after_wheel.offset, Some(*offset));
+
+        // This is the operation COSMIC runs for Tab, including its second pass.
+        let mut tab: Box<dyn WidgetOperation> = Box::new(operation::focusable::focus_next());
+        loop {
+            ui.operate(&renderer, tab.as_mut());
+            match tab.finish() {
+                operation::Outcome::Chain(next) => tab = next,
+                _ => break,
+            }
+        }
+        let mut after_tab = MountedFileList::default();
+        ui.operate(&renderer, &mut after_tab);
+        assert_eq!(after_tab.focus, Some(entry_id("file-4.txt")));
+    }
+
+    #[test]
     fn directory_reload_keeps_the_mounted_scroll_position_and_focus() {
-        use iced::advanced::widget::{Operation, operation};
-        use iced::runtime::{UserInterface, user_interface::Cache};
-
-        #[derive(Default)]
-        struct ListState {
-            offset: Option<f32>,
-            focus: Option<widget::Id>,
-        }
-        impl Operation for ListState {
-            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-                visit(self);
-            }
-
-            fn scrollable(
-                &mut self,
-                id: Option<&widget::Id>,
-                _bounds: iced::Rectangle,
-                _content: iced::Rectangle,
-                translation: iced::Vector,
-                _state: &mut dyn operation::Scrollable,
-            ) {
-                if id == Some(&widget::Id::new(FILE_LIST_SCROLL)) {
-                    self.offset = Some(translation.y);
-                }
-            }
-
-            fn focusable(
-                &mut self,
-                id: Option<&widget::Id>,
-                _bounds: iced::Rectangle,
-                state: &mut dyn operation::Focusable,
-            ) {
-                if state.is_focused() {
-                    self.focus = id.cloned();
-                }
-            }
-        }
-
         let mut app = super::super::tests::context_inspector_test_app(false);
         let path = "/remote/docs";
-        let entries = (0..1_000)
-            .map(|index| crate::device_service::Entry {
-                name: format!("file-{index}.txt"),
-                directory: false,
-                symlink: false,
-            })
-            .collect::<Vec<_>>();
+        let entries = file_list_entries();
         app.device_ui.open = true;
         app.device_ui.path = path.into();
         app.device_ui
@@ -5068,7 +5166,7 @@ mod tests {
         assert!(app.device_ui.busy);
         let mut ui =
             UserInterface::build(app.device_dialog_layout(size), size, cache, &mut renderer);
-        let mut during = ListState::default();
+        let mut during = MountedFileList::default();
         ui.operate(&renderer, &mut during);
         assert_eq!(during.offset, Some(offset));
         assert_eq!(during.focus.as_ref(), Some(&focus));
@@ -5084,7 +5182,7 @@ mod tests {
         assert!(!app.device_ui.busy);
         let mut ui =
             UserInterface::build(app.device_dialog_layout(size), size, cache, &mut renderer);
-        let mut after = ListState::default();
+        let mut after = MountedFileList::default();
         ui.operate(&renderer, &mut after);
         assert_eq!(after.offset, Some(offset));
         assert_eq!(after.focus, Some(focus));
@@ -6524,6 +6622,75 @@ mod tests {
         assert!(app.device_ui.linked_file.is_none());
         assert!(app.device_ui.linked_fragment.is_none());
         assert!(!app.device_ui.dirty());
+    }
+
+    #[test]
+    fn a_refused_link_read_scrolls_the_new_directory_to_the_top() {
+        use iced::futures::{FutureExt, StreamExt};
+        use iced::runtime::{Action as RuntimeAction, task};
+
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        app.device_ui.open = true;
+        let entries = file_list_entries();
+        app.device_ui
+            .replace_file_entries("/remote/old".into(), entries.clone());
+        let offset = FILE_ROWS.top(300);
+        drop(app.update_device(Action::FilesScrolled {
+            offset,
+            height: 680.0,
+        }));
+        drop(app.update_device(Action::OpenFile {
+            path: "/remote/deleting/file-0.txt".into(),
+            fragment: Some("L2".into()),
+        }));
+        app.project_ui.begin_deleting("/remote/deleting".into());
+
+        let mut renderer = super::super::tests::headless_renderer();
+        let size = iced::Size::new(1200.0, 850.0);
+        let mut ui = UserInterface::build(
+            app.device_file_list(false),
+            size,
+            Cache::new(),
+            &mut renderer,
+        );
+        ui.operate(
+            &renderer,
+            &mut operation::scrollable::scroll_to(
+                widget::Id::new(FILE_LIST_SCROLL),
+                iced::widget::scrollable::AbsoluteOffset {
+                    x: None,
+                    y: Some(offset),
+                },
+            ),
+        );
+        let cache = ui.into_cache();
+        let effect = app.update_device(Action::Loaded {
+            generation: app.device_ui.generation,
+            result: Ok(Reply::Directory {
+                path: "/remote/deleting".into(),
+                entries,
+            }),
+        });
+        assert_eq!(app.device_ui.directory, Path::new("/remote/deleting"));
+        assert!(app.device_ui.pending.is_none());
+        assert!(app.device_ui.linked_file.is_none());
+        assert!(app.device_ui.linked_fragment.is_none());
+        assert!(app.status.is_some());
+        assert_eq!(app.device_ui.file_list.offset, 0.0);
+
+        let mut ui = UserInterface::build(app.device_file_list(false), size, cache, &mut renderer);
+        let mut before = MountedFileList::default();
+        ui.operate(&renderer, &mut before);
+        assert_eq!(before.offset, Some(offset));
+        let mut effects = task::into_stream(effect).expect("reset the mounted scrollable");
+        let Some(RuntimeAction::Widget(mut scroll)) = effects.next().now_or_never().flatten()
+        else {
+            panic!("the directory reply must emit a scroll operation");
+        };
+        ui.operate(&renderer, scroll.as_mut());
+        let mut after = MountedFileList::default();
+        ui.operate(&renderer, &mut after);
+        assert_eq!(after.offset, Some(0.0));
     }
 
     #[test]
