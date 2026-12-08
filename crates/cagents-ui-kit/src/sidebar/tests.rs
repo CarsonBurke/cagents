@@ -3886,6 +3886,200 @@ fn row_selection_is_explicit_and_delete_targets_the_focused_row_unless_selected(
     );
 }
 
+#[test]
+fn a_row_without_focus_pointer_or_menu_leaves_keys_alone() {
+    use cosmic::iced::{
+        Event, Point, Rectangle,
+        advanced::{Shell, clipboard, widget::operation},
+        keyboard, mouse,
+    };
+    let renderer = headless_renderer();
+    let row = SelectionRow::Project(project_id(1));
+    let state = SidebarState::default();
+    let mut element = RowInteraction::selectable(
+        button::custom(design::body("Project"))
+            .id(selection_row_focus_id(row))
+            .name("Project")
+            .width(120)
+            .height(32)
+            .on_press(SidebarAction::OpenRepositoryPicker)
+            .into(),
+        row,
+        &state,
+        true,
+    );
+    let mut tree = Tree::new(&element);
+    let viewport = Rectangle::with_size(Size::new(120.0, 32.0));
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, viewport.size()),
+    );
+    let press = |key: keyboard::Key, code: keyboard::key::Code| {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            modified_key: key.clone(),
+            key,
+            physical_key: keyboard::key::Physical::Code(code),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        })
+    };
+    let delete = || {
+        press(
+            keyboard::Key::Named(keyboard::key::Named::Delete),
+            keyboard::key::Code::Delete,
+        )
+    };
+    let typed = || {
+        press(
+            keyboard::Key::Character("a".into()),
+            keyboard::key::Code::KeyA,
+        )
+    };
+    let dispatch = |element: &mut Element<'_, SidebarAction>,
+                    tree: &mut Tree,
+                    event: Event,
+                    cursor: mouse::Cursor| {
+        let mut messages = Vec::new();
+        element.as_widget_mut().update(
+            tree,
+            &event,
+            Layout::new(&node),
+            cursor,
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut messages),
+            &viewport,
+        );
+        messages
+    };
+    let away = mouse::Cursor::Unavailable;
+    let walks = || super::row_interaction::FOCUS_WALKS.with(std::cell::Cell::get);
+
+    // Typing elsewhere, such as into a composer, neither walks the row's
+    // controls nor reaches them, in view or not, rebuilt or not.
+    dispatch(&mut element, &mut tree, typed(), away);
+    let before = walks();
+    for _ in 0..3 {
+        element.as_widget_mut().diff(&mut tree);
+        assert!(dispatch(&mut element, &mut tree, typed(), away).is_empty());
+        assert!(dispatch(&mut element, &mut tree, delete(), away).is_empty());
+    }
+    assert_eq!(walks(), before, "an idle row walked its controls for a key");
+
+    // A key that moves focus still reaches its controls: the tooltip of the
+    // one it moves focus to watches for it, to open for a key's focus.
+    let down = press(
+        keyboard::Key::Named(keyboard::key::Named::ArrowDown),
+        keyboard::key::Code::ArrowDown,
+    );
+    dispatch(&mut element, &mut tree, down, away);
+    assert!(walks() > before, "a focus-moving key skipped an idle row");
+
+    // A modifier change still reaches it, for the click it modifies.
+    dispatch(
+        &mut element,
+        &mut tree,
+        Event::Keyboard(keyboard::Event::ModifiersChanged(keyboard::Modifiers::CTRL)),
+        away,
+    );
+    let target = mouse::Cursor::Available(Point::new(30.0, 16.0));
+    assert_eq!(
+        dispatch(
+            &mut element,
+            &mut tree,
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            target,
+        ),
+        vec![SidebarAction::SelectRows {
+            row,
+            intent: SelectionIntent::Toggle
+        }],
+        "a Ctrl held while the pointer was elsewhere modifies the click"
+    );
+    dispatch(
+        &mut element,
+        &mut tree,
+        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        target,
+    );
+    dispatch(
+        &mut element,
+        &mut tree,
+        Event::Keyboard(keyboard::Event::ModifiersChanged(
+            keyboard::Modifiers::empty(),
+        )),
+        away,
+    );
+
+    // Focus moved in by an operation, as keyboard navigation moves it, keeps
+    // the row's keys with the pointer away and after a rebuild.
+    element.as_widget_mut().operate(
+        &mut tree,
+        Layout::new(&node),
+        &renderer,
+        &mut operation::focusable::focus::<()>(selection_row_focus_id(row)),
+    );
+    element.as_widget_mut().diff(&mut tree);
+    assert_eq!(
+        dispatch(&mut element, &mut tree, delete(), away),
+        vec![SidebarAction::DeleteRow(row)],
+        "a focused row hears its keys wherever the pointer is"
+    );
+
+    // A group doesn't track focus itself and passes keys on to its members,
+    // so its focused row still hears them.
+    let member = RowInteraction::selectable(
+        button::custom(design::body("Project"))
+            .id(selection_row_focus_id(row))
+            .name("Project")
+            .width(120)
+            .height(32)
+            .on_press(SidebarAction::OpenRepositoryPicker)
+            .into(),
+        row,
+        &state,
+        true,
+    );
+    let mut group = RowInteraction::group(
+        design::body("Header").into(),
+        member,
+        super::row_interaction::StickyViewport::default(),
+    );
+    let mut group_tree = Tree::new(&group);
+    let group_viewport = Rectangle::with_size(Size::new(120.0, 64.0));
+    let group_node = group.as_widget_mut().layout(
+        &mut group_tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, group_viewport.size()),
+    );
+    group.as_widget_mut().operate(
+        &mut group_tree,
+        Layout::new(&group_node),
+        &renderer,
+        &mut operation::focusable::focus::<()>(selection_row_focus_id(row)),
+    );
+    group.as_widget_mut().diff(&mut group_tree);
+    let mut messages = Vec::new();
+    group.as_widget_mut().update(
+        &mut group_tree,
+        &delete(),
+        Layout::new(&group_node),
+        away,
+        &renderer,
+        &mut clipboard::Null,
+        &mut Shell::new(&mut messages),
+        &group_viewport,
+    );
+    assert_eq!(
+        messages,
+        vec![SidebarAction::DeleteRow(row)],
+        "a group kept a key from its focused row"
+    );
+}
+
 /// Unvisited history candidates follow sidebar order, worktrees before
 /// channels, and are not narrowed by a transient filter.
 #[test]

@@ -14,7 +14,7 @@ use crate::core::mouse;
 use crate::core::renderer;
 use crate::core::text;
 use crate::core::theme::{self, Base};
-use crate::core::time::Instant;
+use crate::core::time::{Duration, Instant};
 use crate::core::{
     Color, Element, InputMethod, Padding, Point, Rectangle, Size, Text, Vector,
 };
@@ -105,6 +105,9 @@ where
                 viewport_version: 0,
                 redraw_requested: false,
                 resize_enabled: false,
+                input_held_since: None,
+                input_event_cost: Duration::from_micros(500),
+                input_cursor: None,
                 on_resize_border: false,
                 cursor_stale: false,
             },
@@ -239,6 +242,15 @@ where
     ime_state: Option<(Rectangle, input_method::Purpose)>,
     pub(crate) redraw_requested: bool,
     pub resize_enabled: bool,
+    /// Since when the rest of a backlog of input has waited for the frame
+    /// that shows what the input handled before it did, if it is waiting.
+    pub(crate) input_held_since: Option<Instant>,
+    /// A running estimate of what one input event costs the widgets, which
+    /// sizes the share of a backlog handled before a frame.
+    pub(crate) input_event_cost: Duration,
+    /// Where the pointer was as of the last input the widgets handled, which
+    /// trails the live position while a backlog waits.
+    pub(crate) input_cursor: Option<mouse::Cursor>,
 }
 
 impl<P, C> Window<P, C>

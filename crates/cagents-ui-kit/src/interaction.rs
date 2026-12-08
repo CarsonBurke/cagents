@@ -275,6 +275,26 @@ impl Operation for ListFocus {
     }
 }
 
+/// Keys that move focus between controls. A tooltip that follows focus
+/// watches for them while it has none, to tell a key's focus from a click's.
+pub(crate) fn moves_focus(key: &cosmic::iced::keyboard::Key) -> bool {
+    use cosmic::iced::keyboard::{Key, key::Named};
+    matches!(
+        key,
+        Key::Named(
+            Named::Tab
+                | Named::ArrowUp
+                | Named::ArrowDown
+                | Named::ArrowLeft
+                | Named::ArrowRight
+                | Named::Home
+                | Named::End
+                | Named::PageUp
+                | Named::PageDown
+        )
+    )
+}
+
 struct MoveListFocus {
     target: usize,
     index: usize,
@@ -3042,25 +3062,6 @@ impl Default for FocusTracker {
 }
 
 impl FocusTracker {
-    /// Keys that move focus between controls.
-    fn navigates(key: &cosmic::iced::keyboard::Key) -> bool {
-        use cosmic::iced::keyboard::{Key, key::Named};
-        matches!(
-            key,
-            Key::Named(
-                Named::Tab
-                    | Named::ArrowUp
-                    | Named::ArrowDown
-                    | Named::ArrowLeft
-                    | Named::ArrowRight
-                    | Named::Home
-                    | Named::End
-                    | Named::PageUp
-                    | Named::PageDown
-            )
-        )
-    }
-
     fn settling(&self, now: Instant) -> bool {
         self.key_at
             .is_some_and(|key| now.saturating_duration_since(key) < FOCUS_SETTLE)
@@ -3075,7 +3076,7 @@ impl FocusTracker {
             Event::Keyboard(
                 cosmic::iced::keyboard::Event::KeyPressed { key, .. }
                 | cosmic::iced::keyboard::Event::KeyReleased { key, .. },
-            ) => self.focused || Self::navigates(key),
+            ) => self.focused || moves_focus(key),
             Event::Window(window::Event::RedrawRequested(at)) => {
                 self.settling(*at) || matches!(self.tip, FocusTip::Since(_))
             }
@@ -3106,7 +3107,7 @@ impl FocusTracker {
         match event {
             Event::Keyboard(
                 Keyboard::KeyPressed { key, .. } | Keyboard::KeyReleased { key, .. },
-            ) if Self::navigates(key) => {
+            ) if moves_focus(key) => {
                 self.key_at = Some(now);
             }
             Event::Keyboard(Keyboard::KeyPressed { key, .. }) => {
