@@ -13,6 +13,8 @@ static NEXT_READ: AtomicU64 = AtomicU64::new(1);
 /// About what the comparison's two-line explanation takes, which its
 /// scrolled region leaves it.
 const EXPLANATION_HEIGHT: f32 = 48.0;
+/// The focus identity of the control that leaves the comparison.
+const LEAVE_ID: &str = "device-dialog.comparison.leave";
 
 /// A copy in conflict, compared with the device's version in the device
 /// dialog, in place of its tools.
@@ -60,7 +62,10 @@ impl Cagents {
             view: diff::opened_view(),
             opened_dialog,
         });
-        self.refresh_device_copy_comparison(id)
+        // The control the keyboard was on went with the banner.
+        let focused =
+            iced::widget::operation::focus(widget::Id::new(LEAVE_ID)).map(cosmic::Action::App);
+        Task::batch([self.refresh_device_copy_comparison(id), focused])
     }
 
     /// Reads the copy `id`'s versions again for its comparison, if it is
@@ -128,8 +133,13 @@ impl Cagents {
     }
 
     /// Leaves the copy's comparison, if the dialog shows it, for what the
-    /// dialog showed before; a dialog the comparison opened closes.
-    pub(super) fn leave_device_copy_comparison(&mut self, id: uuid::Uuid) -> Task<Message> {
+    /// dialog showed before; a dialog the comparison opened closes once the
+    /// person `chose`. One that ended by itself stays, to say so.
+    pub(super) fn leave_device_copy_comparison(
+        &mut self,
+        id: uuid::Uuid,
+        chose: bool,
+    ) -> Task<Message> {
         if !self
             .device_ui
             .comparison
@@ -139,6 +149,15 @@ impl Cagents {
             return Task::none();
         }
         let comparison = self.device_ui.comparison.take().expect("just found");
+        if !chose {
+            if let Some(copy) = self.device_copies.get(&id) {
+                self.device_ui.notice = Some(format!(
+                    "{} now holds {}'s version, so there's nothing to choose.",
+                    copy.name, copy.record.device
+                ));
+            }
+            return Task::none();
+        }
         if comparison.opened_dialog {
             return self.update_device(device_ui::Action::Close);
         }
@@ -156,7 +175,7 @@ impl Cagents {
         else {
             return Task::none();
         };
-        let left = self.leave_device_copy_comparison(id);
+        let left = self.leave_device_copy_comparison(id, true);
         if self.device_ui.open {
             return Task::batch([left, self.focus_device_copy_choice(id, "compare")]);
         }
@@ -225,6 +244,7 @@ impl Cagents {
         };
         let mut actions: Vec<Element<'_, Message>> = vec![
             crate::ui_controls::button::secondary(leave)
+                .id(widget::Id::new(LEAVE_ID))
                 .on_press(Message::DeviceCopy(Event::CloseComparison))
                 .into(),
             widget::Space::new().width(Length::Fill).into(),
@@ -420,7 +440,11 @@ mod tests {
         app.device_ui.open = true;
         app.device_ui.notice = Some("Opened notes.txt".into());
         let (id, _test) = in_conflict(&mut app, "one\nmine\n", "one\ntheirs\n");
-        assert_eq!(app.device_ui.notice, None, "the banner says it");
+        assert_eq!(
+            app.device_ui.notice.as_deref(),
+            Some("Opened notes.txt"),
+            "the banner says it, beside what else the dialog said"
+        );
         assert_eq!(app.device_copy_banners().len(), 1);
         assert!(
             app.status

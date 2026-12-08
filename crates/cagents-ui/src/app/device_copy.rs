@@ -38,6 +38,9 @@ pub(super) struct EditedCopy {
     /// Opened from the device dialog's Files, whose notices it reports to
     /// while the dialog is open.
     in_dialog: bool,
+    /// What it last said in the device dialog, which a notice with a choice
+    /// takes the place of while the dialog still says it.
+    dialog_said: Option<String>,
     /// What the copy held when it last settled.
     local: Change,
     /// `local` is the text the person discarded for the device's version,
@@ -477,6 +480,7 @@ impl Cagents {
                 copy,
                 name,
                 in_dialog,
+                dialog_said: None,
                 local: Change::Text(writable.record.base.text.clone()),
                 local_discarded: false,
                 record: writable.record,
@@ -507,18 +511,23 @@ impl Cagents {
     /// closes; while Device is open, its banner shows the notice with its
     /// choices.
     fn report_device_copy(&mut self, id: uuid::Uuid, notice: TransientNotice, choice: bool) {
-        let Some(copy) = self.device_copies.get(&id) else {
+        let Some(copy) = self.device_copies.get_mut(&id) else {
             return;
         };
         let notice = notice.with_key(NoticeKey::DeviceCopy(id));
         if copy.in_dialog && self.device_ui.open {
             if !choice {
+                copy.dialog_said = Some(notice.message.clone());
                 self.device_ui.notice = Some(notice.message);
                 return;
             }
-            // The banner says what the copy waits on, which whatever the
-            // dialog last said about it no longer is.
-            self.device_ui.notice = None;
+            // The banner says what the copy waits on, which what the dialog
+            // last said about it no longer is.
+            if let Some(said) = copy.dialog_said.take()
+                && self.device_ui.notice.as_ref() == Some(&said)
+            {
+                self.device_ui.notice = None;
+            }
         }
         self.status = Some(notice);
     }
@@ -624,7 +633,7 @@ impl Cagents {
             Event::KeepDevice(id) => {
                 self.chose_in_device_dialog(id);
                 let kept = self.keep_device_version(id);
-                Task::batch([kept, self.leave_device_copy_comparison(id)])
+                Task::batch([kept, self.leave_device_copy_comparison(id, true)])
             }
             Event::Replaced(id, replaced) => self.device_version_kept(id, replaced),
             Event::KeepLocal(id) => {
@@ -645,8 +654,11 @@ impl Cagents {
                 copy.resends = 0;
                 copy.state = State::Idle;
                 self.resolve_notice(NoticeKey::DeviceCopy(id));
+                // Recorded, so a later window doesn't ask about edits the
+                // person chose to keep should this read come to nothing.
+                let recorded = self.record_device_copy(id);
                 let read = self.read_device_copy(id, true);
-                Task::batch([read, self.leave_device_copy_comparison(id)])
+                Task::batch([recorded, read, self.leave_device_copy_comparison(id, true)])
             }
             Event::Compare(id) => self.compare_device_copy(id),
             Event::Compared { id, read, prepared } => {
@@ -861,7 +873,20 @@ impl Cagents {
                 copy.state = State::Idle;
                 self.resolve_notice(NoticeKey::DeviceCopy(id));
                 let recorded = self.record_device_copy(id);
-                Task::batch([recorded, self.leave_device_copy_comparison(id)])
+                Task::batch([recorded, self.leave_device_copy_comparison(id, false)])
+            }
+            // Asked about the edits the person discarded, which aren't what
+            // it holds now: the device didn't change, so this goes as any
+            // other save does.
+            (State::Conflict(device), Change::Text(text))
+                if !copy.local_discarded
+                    && copy.record.set_aside.is_some()
+                    && device == copy.record.base =>
+            {
+                copy.state = State::Idle;
+                self.resolve_notice(NoticeKey::DeviceCopy(id));
+                let left = self.leave_device_copy_comparison(id, false);
+                Task::batch([self.send_device_copy(id, text), left])
             }
             // Asked again with what the copy now holds, or when its notice
             // was dismissed or expired.
@@ -1926,17 +1951,29 @@ pub(super) mod tests {
         assert_eq!(copy.state, State::Sending);
         assert_eq!(copy.record.set_aside, None);
 
-        // Anything else saved goes too, and lets them go after it.
-        let test = writable("/remote/project", "second", "original");
-        let id = app.watch_device_copy(test.copy.clone(), test.writable.clone(), false);
-        changed(&mut app, id, "mine");
-        sent(&mut app, id, "mine", Sent::Conflict(theirs.clone()));
-        std::fs::write(&test.copy, "mine").unwrap();
-        round(&mut app, Message::DeviceCopy(Event::KeepDevice(id))).await;
-        changed(&mut app, id, "mine, rewritten");
-        let copy = &app.device_copies[&id];
-        assert_eq!(copy.state, State::Sending);
-        assert_eq!(copy.record.set_aside, None);
+        // Anything else saved goes too, and lets them go after it, whether
+        // or not they asked again first: the device didn't change.
+        for asked in [false, true] {
+            let test = writable("/remote/project", "second", "original");
+            let id = app.watch_device_copy(test.copy.clone(), test.writable.clone(), false);
+            changed(&mut app, id, "mine");
+            sent(&mut app, id, "mine", Sent::Conflict(theirs.clone()));
+            std::fs::write(&test.copy, "mine").unwrap();
+            round(&mut app, Message::DeviceCopy(Event::KeepDevice(id))).await;
+            if asked {
+                changed(&mut app, id, "mine");
+                assert!(matches!(state(&app, id), State::Conflict(_)));
+            }
+            changed(&mut app, id, "mine, rewritten");
+            let copy = &app.device_copies[&id];
+            assert_eq!(copy.state, State::Sending, "asked first: {asked}");
+            assert_eq!(copy.record.set_aside, None);
+            assert!(
+                !in_window(&app, id)
+                    .is_some_and(|notice| notice.message.starts_with("This computer's app saved")),
+                "no longer asked"
+            );
+        }
     }
 
     #[tokio::test]
