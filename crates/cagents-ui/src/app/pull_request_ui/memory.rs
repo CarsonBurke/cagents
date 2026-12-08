@@ -10,11 +10,10 @@
 
 use super::*;
 use crate::persistence::{PullRequestMemoryStore, RememberedList, StoreError};
-use crate::ui_controls::WorktreePullRequestState;
-use crate::work::{
-    Check, CheckState, ConversationPullRequest, ConversationPullRequests, TranscriptCoverage,
+use crate::work::{ConversationPullRequest, ConversationPullRequests, Read, TranscriptCoverage};
+use cagents_ui_transcript::chat_ui::pull_request_links::{
+    conversation_read_at, named_failing_check, same_conversation_link,
 };
-
 use std::{cell::RefCell, sync::Weak};
 
 /// How long after a list changes it is saved: the daemon lists a
@@ -135,7 +134,13 @@ struct PendingList {
 impl Save {
     fn run(&self) -> Option<StoreFailure> {
         self.failure
-            .get_or_init(|| write_lists(&self.store, &self.lists))
+            .get_or_init(|| {
+                self.store
+                    .save(&encoded(&self.lists))
+                    .err()
+                    .as_ref()
+                    .map(StoreFailure::of)
+            })
             .clone()
     }
 }
@@ -149,6 +154,8 @@ pub(in crate::app) struct Memory {
     revision: u64,
     /// Conversations whose list changed since the last save.
     unsaved: HashSet<TerminalId>,
+    /// The listing time each deferred refresh began from.
+    unflushed: HashMap<TerminalId, u64>,
     save_scheduled: bool,
     saving: Option<Arc<Save>>,
     /// Requests the store failed in a row, each waiting longer to ask again.
@@ -231,6 +238,7 @@ impl Memory {
                 }
                 _ => {
                     self.hold(conversation, stored);
+                    self.unflushed.remove(&conversation);
                 }
             }
         }
@@ -286,22 +294,38 @@ impl Memory {
         if !names_pull_requests(list) {
             return false;
         }
-        let mut held = self.lists.get_mut(&conversation);
-        if let Some(held) = held.as_deref_mut()
-            && held.list.repository == list.repository
-            && same_rows(&held.list.pull_requests, &list.pull_requests)
-        {
-            if held.listed_at <= list.generated_at_unix_ms {
-                held.listed_at = list.generated_at_unix_ms;
-                held.with_unread = Default::default();
+        let held = self.lists.get_mut(&conversation);
+        if let Some(held) = held {
+            if held.listed_at > list.generated_at_unix_ms {
+                return false;
             }
-            return false;
+            if held.list.repository == list.repository
+                && let Some(refreshes) =
+                    unchanged_rows(&held.list.pull_requests, &list.pull_requests)
+            {
+                let refreshed = !refreshes.is_empty();
+                if refreshed {
+                    let remembered = Arc::make_mut(&mut held.list);
+                    remembered.generated_at_unix_ms = list.generated_at_unix_ms;
+                    for refresh in refreshes {
+                        refresh.apply(&mut remembered.pull_requests);
+                    }
+                    self.revision += 1;
+                    held.revision = self.revision;
+                }
+                if refreshed || held.listed_at < list.generated_at_unix_ms {
+                    held.with_unread.get_mut().clear();
+                    self.unflushed.entry(conversation).or_insert(held.listed_at);
+                }
+                held.listed_at = list.generated_at_unix_ms;
+                return false;
+            }
         }
         let mut list = kept(list);
         if list.pull_requests.is_empty() {
             return false;
         }
-        if let Some(held) = held {
+        if let Some(held) = self.lists.get(&conversation) {
             fill_unread(&mut list, &[Some(&held.list)]);
         }
         self.hold(conversation, Arc::new(list));
@@ -393,10 +417,17 @@ impl Memory {
         }
         if let Some(store) = self.store.clone() {
             let lists = self.take_unsaved();
-            if !lists.is_empty()
-                && let Some(failure) = write_lists(&store, &lists)
+            let refreshes = std::mem::take(&mut self.unflushed)
+                .into_iter()
+                .filter_map(|(conversation, previous)| {
+                    let pending = self.pending(conversation)?;
+                    Some((encode(&pending)?, previous))
+                })
+                .collect::<Vec<_>>();
+            if (!lists.is_empty() || !refreshes.is_empty())
+                && let Err(error) = store.save_with_refreshes(&encoded(&lists), &refreshes)
             {
-                self.give_up_on(&failure);
+                self.give_up_on(&StoreFailure::of(&error));
             }
         }
     }
@@ -415,6 +446,7 @@ impl Memory {
         if failure.unusable {
             self.store = None;
             self.unsaved.clear();
+            self.unflushed.clear();
         } else {
             self.failures = self.failures.saturating_add(1);
         }
@@ -434,21 +466,30 @@ impl Memory {
         std::mem::take(&mut self.unsaved)
             .into_iter()
             .filter_map(|conversation| {
-                self.lists.get(&conversation).map(|held| PendingList {
-                    conversation,
-                    listed_at: held.listed_at,
-                    list: held.list.clone(),
-                })
+                self.unflushed.remove(&conversation);
+                self.pending(conversation)
             })
             .collect()
     }
+
+    fn pending(&self, conversation: TerminalId) -> Option<PendingList> {
+        self.lists.get(&conversation).map(|held| PendingList {
+            conversation,
+            listed_at: held.listed_at,
+            list: held.list.clone(),
+        })
+    }
 }
 
-/// Compares the rows that would be kept, borrowing their displayed fields.
+/// Compares the retained rows and collects any newer confirmations of their facts.
 /// A row with the exact identity of a kept row has already been validated.
-fn same_rows(held: &[ConversationPullRequest], incoming: &[ConversationPullRequest]) -> bool {
+fn unchanged_rows(
+    held: &[ConversationPullRequest],
+    incoming: &[ConversationPullRequest],
+) -> Option<Vec<RowRefresh>> {
+    let mut refreshes = Vec::new();
     let mut incoming = incoming.iter();
-    for held in held {
+    for (index, held) in held.iter().enumerate() {
         let same_identity = |row: &ConversationPullRequest| {
             row.repository == held.repository
                 && row.number == held.number
@@ -458,38 +499,45 @@ fn same_rows(held: &[ConversationPullRequest], incoming: &[ConversationPullReque
                         .is_some_and(|known| pr.number == known.number && pr.url == known.url)
                 })
         };
-        let Some(row) = incoming.find(|row| same_identity(row) || consistent(row)) else {
-            return false;
-        };
-        if !same_identity(row)
-            || row.relation.worked_on() != held.relation.worked_on()
-            || row.pull_request.as_ref().is_some_and(|pr| {
-                let known = held.pull_request.as_ref().expect("same identity");
-                pr.title != known.title
-                    || WorktreePullRequestState::from_work(pr)
-                        != WorktreePullRequestState::from_work(known)
-                    || named_failure(row) != named_failure(held)
-            })
-        {
-            return false;
+        let row = incoming.find(|row| same_identity(row) || consistent(row))?;
+        if !same_identity(row) || !same_conversation_link(held, row) {
+            return None;
+        }
+        if let (Some(incoming), Some(known)) = (&row.pull_request, &held.pull_request) {
+            let read = incoming
+                .read
+                .filter(|read| Some(read.at_unix_ms) > known.read.map(|known| known.at_unix_ms));
+            let observed_at = row
+                .observed_at_unix_ms
+                .filter(|at| Some(*at) > held.observed_at_unix_ms);
+            if read.is_some() || observed_at.is_some() {
+                refreshes.push(RowRefresh {
+                    index,
+                    read,
+                    observed_at,
+                });
+            }
         }
     }
-    held.len() == KEPT_ROWS || !incoming.any(consistent)
+    (held.len() == KEPT_ROWS || !incoming.any(consistent)).then_some(refreshes)
 }
 
-fn failing_check(row: &ConversationPullRequest) -> Option<&Check> {
-    row.checks
-        .iter()
-        .find(|check| check.state == CheckState::Failed)
+struct RowRefresh {
+    index: usize,
+    read: Option<Read>,
+    observed_at: Option<u64>,
 }
 
-fn named_failure(row: &ConversationPullRequest) -> Option<(&str, &str)> {
-    let counts = row.pull_request.as_ref()?.checks?;
-    if counts.failed != 1 {
-        return None;
+impl RowRefresh {
+    fn apply(self, rows: &mut [ConversationPullRequest]) {
+        let row = &mut rows[self.index];
+        if let Some(read) = self.read {
+            row.pull_request.as_mut().expect("confirmed row").read = Some(read);
+        }
+        if let Some(at) = self.observed_at {
+            row.observed_at_unix_ms = Some(at);
+        }
     }
-    let check = failing_check(row)?;
-    Some((&check.name, &check.url))
 }
 
 /// The stored lists this build can read, as they are kept.
@@ -505,30 +553,21 @@ fn decoded(lists: &[RememberedList]) -> Loaded {
         .collect()
 }
 
-fn write_lists(store: &PullRequestMemoryStore, lists: &[PendingList]) -> Option<StoreFailure> {
-    store
-        .save(&encoded(lists))
-        .err()
-        .as_ref()
-        .map(StoreFailure::of)
+fn encoded(lists: &[PendingList]) -> Vec<RememberedList> {
+    lists.iter().filter_map(encode).collect()
 }
 
-fn encoded(lists: &[PendingList]) -> Vec<RememberedList> {
-    lists
-        .iter()
-        .filter_map(|pending| {
-            let encoded = serde_json::to_string(pending.list.as_ref())
-                .inspect_err(|error| {
-                    tracing::warn!(%error, "A pull request list couldn't be remembered");
-                })
-                .ok()?;
-            Some(RememberedList {
-                conversation: pending.conversation,
-                listed_at_unix_ms: pending.listed_at,
-                list: encoded,
-            })
+fn encode(pending: &PendingList) -> Option<RememberedList> {
+    let list = serde_json::to_string(pending.list.as_ref())
+        .inspect_err(|error| {
+            tracing::warn!(%error, "A pull request list couldn't be remembered");
         })
-        .collect()
+        .ok()?;
+    Some(RememberedList {
+        conversation: pending.conversation,
+        listed_at_unix_ms: pending.listed_at,
+        list,
+    })
 }
 
 /// Fills unread rows from the newest earlier read of each pull request.
@@ -553,18 +592,12 @@ fn fill_unread(
                         && consistent(earlier)
                 })
             })
-            .max_by_key(|row| {
-                row.observed_at_unix_ms.max(
-                    row.pull_request
-                        .as_ref()
-                        .and_then(|pr| pr.read)
-                        .map(|read| read.at_unix_ms),
-                )
-            })
+            .max_by_key(|row| conversation_read_at(row))
         {
             row.pull_request = earlier.pull_request.clone();
             row.observed_at_unix_ms = earlier.observed_at_unix_ms;
             row.checks = earlier.checks.clone();
+            row.diff = row.diff.or(earlier.diff);
             filled = true;
         }
     }
@@ -585,11 +618,11 @@ fn kept(list: &ConversationPullRequests) -> ConversationPullRequests {
             .take(KEPT_ROWS)
             .map(|row| {
                 // A link's card names the failing check when it is the only
-                // one; see `card::Details::of_conversation`.
+                // one.
                 ConversationPullRequest {
                     repository: row.repository.clone(),
                     pull_request: row.pull_request.clone(),
-                    checks: failing_check(row).cloned().into_iter().collect(),
+                    checks: named_failing_check(row).cloned().into_iter().collect(),
                     ..*row
                 }
             })
@@ -616,9 +649,11 @@ fn consistent(row: &ConversationPullRequest) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::work::{Check, ConversationPullRequest, PullRequest, PullRequestState, Relation};
-
-    use cagents_ui_transcript::chat_ui::pull_request_links::Inspected;
+    use crate::ui_controls::WorktreePullRequestState;
+    use crate::work::{
+        Check, CheckOutcome, CheckState, DiffStat, PullRequest, PullRequestState, Relation, Review,
+    };
+    use cagents_ui_transcript::chat_ui::pull_request_links::{Board, Inspected, Tooled};
 
     fn repository() -> GitHubRepoKey {
         GitHubRepoKey::new("github.com", None, "owner", "repo").unwrap()
@@ -716,7 +751,85 @@ mod tests {
     }
 
     #[test]
-    fn a_reread_reuses_the_snapshot_and_saves_nothing_until_labels_change() {
+    fn a_reread_refreshes_glyphs_without_a_background_save() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(PullRequestMemoryStore::at(
+            directory.path().join("memory.sqlite3"),
+        ));
+        let mut memory = Memory {
+            store: Some(store.clone()),
+            ..Memory::default()
+        };
+        let conversation = TerminalId::new();
+        let address = "https://github.com/owner/repo/pull/7";
+        let key = crate::github::PullRequestKey::from_url(address).unwrap();
+        let mut listed = list(1, vec![row(7, address)]);
+        let pr = listed.pull_requests[0].pull_request.as_mut().unwrap();
+        pr.state = PullRequestState::Open;
+        pr.draft = true;
+        pr.read = Some(Read {
+            at_unix_ms: 1,
+            reader: 2,
+        });
+        assert!(memory.remember(conversation, &listed));
+        memory.flush();
+        let written = store.load().unwrap();
+        let snapshot = memory.list(conversation, 1).unwrap().list.clone();
+        let revision = memory.revision(conversation);
+
+        let refreshed_at = 15 * 60 * 1000;
+        listed.generated_at_unix_ms = refreshed_at;
+        let reread = &mut listed.pull_requests[0];
+        reread.observed_at_unix_ms = Some(refreshed_at);
+        reread
+            .pull_request
+            .as_mut()
+            .unwrap()
+            .read
+            .as_mut()
+            .unwrap()
+            .at_unix_ms = refreshed_at - 1;
+        reread.checks[0].state = CheckState::Pending;
+        assert!(!memory.remember(conversation, &listed));
+        let now = 1 + 20 * 60 * 1000;
+        let held = memory.list(conversation, now).unwrap();
+        assert_eq!(held.listed_at, refreshed_at);
+        assert_eq!(
+            held.list.pull_requests[0]
+                .pull_request
+                .as_ref()
+                .unwrap()
+                .read
+                .unwrap()
+                .at_unix_ms,
+            refreshed_at - 1
+        );
+        assert!(memory.revision(conversation) > revision);
+        let mut inspected = Inspected::default();
+        let glyph = |inspected: &Inspected| {
+            Board::default()
+                .labels(None, inspected, &Tooled::default(), true)
+                .label(&key)
+                .glyph
+        };
+        inspected.accept(conversation, &snapshot, now);
+        assert_eq!(glyph(&inspected), None);
+        inspected.accept(conversation, &held.list, now);
+        assert_eq!(glyph(&inspected), Some(WorktreePullRequestState::Draft));
+        assert_eq!(inspected.lapses_at(), Some(refreshed_at + 20 * 60 * 1000));
+        assert!(memory.unsaved.is_empty());
+        drop(memory.save());
+        assert_eq!(store.load().unwrap(), written);
+        memory.flush();
+        let saved = decoded(&store.load().unwrap());
+        assert_eq!(
+            conversation_read_at(&saved[0].1.pull_requests[0]),
+            Some(refreshed_at)
+        );
+    }
+
+    #[test]
+    fn quitting_saves_a_new_listing_time_even_when_the_payload_is_unchanged() {
         let directory = tempfile::tempdir().unwrap();
         let store = Arc::new(PullRequestMemoryStore::at(
             directory.path().join("memory.sqlite3"),
@@ -727,10 +840,6 @@ mod tests {
         };
         let conversation = TerminalId::new();
         let mut listed = list(1, vec![row(7, "https://github.com/owner/repo/pull/7")]);
-        listed.pull_requests[0].pull_request.as_mut().unwrap().read = Some(crate::work::Read {
-            at_unix_ms: 1,
-            reader: 2,
-        });
         assert!(memory.remember(conversation, &listed));
         memory.flush();
         let written = store.load().unwrap();
@@ -738,37 +847,150 @@ mod tests {
         let revision = memory.revision(conversation);
 
         listed.generated_at_unix_ms = 2;
-        let reread = &mut listed.pull_requests[0];
-        reread.observed_at_unix_ms = Some(2);
-        reread
+        assert!(!memory.remember(conversation, &listed));
+        let held = memory.list(conversation, 1 + KEPT_FOR_MS).unwrap();
+        assert!(Arc::ptr_eq(&held.list, &snapshot));
+        assert_eq!(memory.revision(conversation), revision);
+        drop(memory.save());
+        assert_eq!(store.load().unwrap(), written);
+
+        memory.flush();
+        let saved = store.load().unwrap();
+        assert_eq!(saved[0].list, written[0].list);
+        let mut restarted = Memory::default();
+        drop(restarted.loaded(decoded(&saved)));
+        assert!(restarted.list(conversation, 1 + KEPT_FOR_MS).is_some());
+        assert!(restarted.list(conversation, 2 + KEPT_FOR_MS).is_none());
+    }
+
+    #[test]
+    fn quitting_with_a_timestamp_only_refresh_keeps_another_windows_newer_facts() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(PullRequestMemoryStore::at(
+            directory.path().join("memory.sqlite3"),
+        ));
+        let mut first = Memory {
+            store: Some(store.clone()),
+            ..Memory::default()
+        };
+        let mut second = Memory {
+            store: Some(store.clone()),
+            ..Memory::default()
+        };
+        let conversation = TerminalId::new();
+        let mut listed = list(1, vec![row(7, "https://github.com/owner/repo/pull/7")]);
+        assert!(first.remember(conversation, &listed));
+        first.flush();
+        drop(second.loaded(decoded(&store.load().unwrap())));
+
+        listed.generated_at_unix_ms = 2;
+        listed.pull_requests[0]
             .pull_request
             .as_mut()
             .unwrap()
-            .read
-            .as_mut()
-            .unwrap()
-            .at_unix_ms = 2;
-        reread.checks[0].state = CheckState::Pending;
-        assert!(!memory.remember(conversation, &listed));
-        let held = memory.list(conversation, 1 + KEPT_FOR_MS).unwrap();
-        assert_eq!(held.listed_at, 2);
-        assert!(Arc::ptr_eq(&held.list, &snapshot));
-        assert_eq!(memory.revision(conversation), revision);
-        assert!(memory.unsaved.is_empty());
-        memory.flush();
-        assert_eq!(store.load().unwrap(), written);
+            .review = Some(Review::Approved);
+        assert!(second.remember(conversation, &listed));
+        second.flush();
 
-        // The failing check's link and the rendered state can each change.
-        listed.generated_at_unix_ms = 3;
-        listed.pull_requests[0].checks[1].url =
-            "https://github.com/owner/repo/actions/runs/1".into();
+        assert!(!first.remember(conversation, &list(3, vec![unread(7)])));
+        assert_eq!(first.list(conversation, 3).unwrap().listed_at, 3);
+        first.flush();
+
+        let kept = decoded(&store.load().unwrap());
+        assert_eq!(kept[0].1.generated_at_unix_ms, 2);
+        assert_eq!(
+            kept[0].1.pull_requests[0]
+                .pull_request
+                .as_ref()
+                .unwrap()
+                .review,
+            Some(Review::Approved)
+        );
+    }
+
+    #[test]
+    fn each_hover_card_change_is_saved_and_shown_after_reopening() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(PullRequestMemoryStore::at(
+            directory.path().join("memory.sqlite3"),
+        ));
+        let mut memory = Memory {
+            store: Some(store.clone()),
+            ..Memory::default()
+        };
+        let conversation = TerminalId::new();
+        let address = "https://github.com/owner/repo/pull/7";
+        let key = crate::github::PullRequestKey::from_url(address).unwrap();
+        let mut listed = list(1, vec![row(7, address)]);
+        let initial = &mut listed.pull_requests[0];
+        initial.pull_request.as_mut().unwrap().state = PullRequestState::Open;
+        initial.relation = Relation::Created;
         assert!(memory.remember(conversation, &listed));
-        listed.generated_at_unix_ms = 4;
-        listed.pull_requests[0].pull_request.as_mut().unwrap().state = PullRequestState::Open;
-        assert!(memory.remember(conversation, &listed));
-        listed.generated_at_unix_ms = 5;
-        listed.pull_requests[0].pull_request.as_mut().unwrap().draft = true;
-        assert!(memory.remember(conversation, &listed));
+        memory.flush();
+
+        let check_link = "https://github.com/owner/repo/actions/runs/1";
+        let changes: [fn(&mut ConversationPullRequest); 8] = [
+            |row| row.checks[1].url = "https://github.com/owner/repo/actions/runs/1".into(),
+            |row| {
+                row.pull_request
+                    .as_mut()
+                    .unwrap()
+                    .checks
+                    .as_mut()
+                    .unwrap()
+                    .passed = 2
+            },
+            |row| {
+                row.pull_request.as_mut().unwrap().checks = Some(crate::work::Checks {
+                    pending: 1,
+                    ..Default::default()
+                })
+            },
+            |row| {
+                row.pull_request.as_mut().unwrap().checks = Some(crate::work::Checks {
+                    passed: 1,
+                    ..Default::default()
+                })
+            },
+            |row| row.pull_request.as_mut().unwrap().review = Some(Review::Approved),
+            |row| row.pull_request.as_mut().unwrap().updated_at = "2026-12-02T00:00:00Z".into(),
+            |row| {
+                row.diff = Some(DiffStat {
+                    additions: 6,
+                    deletions: 2,
+                })
+            },
+            |row| row.relation = Relation::Updated,
+        ];
+        for (index, change) in changes.into_iter().enumerate() {
+            listed.generated_at_unix_ms += 1;
+            change(&mut listed.pull_requests[0]);
+            assert!(memory.remember(conversation, &listed), "change {index}");
+            assert_eq!(memory.unsaved.len(), 1);
+            memory.flush();
+            let restored = decoded(&store.load().unwrap());
+            let mut inspected = Inspected::default();
+            inspected.accept(conversation, &restored[0].1, listed.generated_at_unix_ms);
+            let card = Board::default()
+                .labels(None, &inspected, &Tooled::default(), true)
+                .card(&key);
+            let checks = card.status.checks.unwrap();
+            match index {
+                0 => assert!(
+                    matches!(checks, cagents_ui_transcript::chat_ui::pull_request_links::Checks::Counted { failing: Some(check), .. } if check.url.as_deref() == Some(check_link))
+                ),
+                1 => assert!(
+                    matches!(checks, cagents_ui_transcript::chat_ui::pull_request_links::Checks::Counted { counts, .. } if counts.passed == 2)
+                ),
+                2 => assert_eq!(checks.outcome(), Some(CheckOutcome::Pending)),
+                3 => assert_eq!(checks.outcome(), Some(CheckOutcome::Passing)),
+                4 => assert_eq!(card.status.review, Some(Review::Approved)),
+                5 => assert_eq!(card.updated_at, Some(1_796_169_600_000)),
+                6 => assert_eq!(card.size.unwrap().additions, 6),
+                7 => assert_eq!(card.relation, Some(Relation::Updated)),
+                _ => unreachable!(),
+            }
+        }
     }
 
     #[test]
@@ -975,15 +1197,20 @@ mod tests {
 
         listed.generated_at_unix_ms = 2;
         listed.pull_requests[1].observed_at_unix_ms = Some(2);
+        listed.pull_requests[1].diff = Some(DiffStat {
+            additions: 3,
+            deletions: 1,
+        });
         let listed = Arc::new(listed);
-        assert!(!memory.remember(conversation, &listed));
+        assert!(memory.remember(conversation, &listed));
+        drop(memory.take_unsaved());
         taken.accept(conversation, &listed, 2);
 
         let mut fresh = row(7, "https://github.com/owner/repo/pull/7");
         fresh.observed_at_unix_ms = Some(3);
         fresh.pull_request.as_mut().unwrap().review = Some(crate::work::Review::Approved);
         let mixed = Arc::new(list(3, vec![fresh, unread(9)]));
-        assert!(!memory.remember(conversation, &mixed));
+        assert!(memory.remember(conversation, &mixed));
         let labelled = labelling_list(
             Some(&mixed),
             &taken,
@@ -1009,7 +1236,8 @@ mod tests {
                 .title,
             "Change 9"
         );
-        assert!(memory.unsaved.is_empty());
+        assert_eq!(labelled.pull_requests[1].diff, listed.pull_requests[1].diff);
+        assert!(memory.unsaved.contains(&conversation));
 
         let mut changed = (*mixed).clone();
         changed.generated_at_unix_ms = 4;

@@ -5,9 +5,7 @@
 //! Every window reads and writes one store, apart from their own window
 //! databases, because one conversation can show in several windows and
 //! each window's chats label from what any of them last saw. The store
-//! keeps one value per conversation, written only when that conversation's
-//! list changes; what it holds is a cache, so whatever it cannot read is
-//! left out rather than refused.
+//! keeps one cached list and its last listing time per conversation.
 
 use std::{
     fs, io,
@@ -96,6 +94,16 @@ impl PullRequestMemoryStore {
     /// older than the one kept for its conversation, as another window may
     /// have written since, leaves the newer one.
     pub fn save(&self, lists: &[RememberedList]) -> Result<()> {
+        self.save_with_refreshes(lists, &[])
+    }
+
+    /// Also keeps timing-only refreshes, provided another window hasn't
+    /// saved a newer list than the one each refresh began from.
+    pub fn save_with_refreshes(
+        &self,
+        lists: &[RememberedList],
+        refreshes: &[(RememberedList, u64)],
+    ) -> Result<()> {
         self.with(|connection| {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -104,9 +112,16 @@ impl PullRequestMemoryStore {
                     "INSERT INTO lists (conversation, listed_at, list) VALUES (?1, ?2, ?3)
                      ON CONFLICT(conversation) DO UPDATE
                      SET listed_at = excluded.listed_at, list = excluded.list
-                     WHERE excluded.listed_at >= listed_at AND list IS NOT excluded.list",
+                     WHERE excluded.listed_at >= listed_at
+                       AND (?4 IS NULL OR listed_at <= ?4)
+                       AND (listed_at IS NOT excluded.listed_at OR list IS NOT excluded.list)",
                 )?;
-                for remembered in lists {
+                let writes = lists.iter().map(|list| (list, None)).chain(
+                    refreshes
+                        .iter()
+                        .map(|(list, previous)| (list, Some(*previous))),
+                );
+                for (remembered, previous) in writes {
                     if remembered.list.len() > MAX_LIST_BYTES {
                         continue;
                     }
@@ -114,6 +129,7 @@ impl PullRequestMemoryStore {
                         remembered.conversation.to_string(),
                         i64::try_from(remembered.listed_at_unix_ms).unwrap_or(i64::MAX),
                         remembered.list,
+                        previous.map(|at| i64::try_from(at).unwrap_or(i64::MAX)),
                     ])?;
                 }
             }
@@ -255,6 +271,17 @@ mod tests {
             two.load().unwrap(),
             [list(a, 30, "a at 30"), list(b, 20, "b at 20")]
         );
+    }
+
+    #[test]
+    fn a_newer_listing_time_is_kept_when_the_list_is_identical() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = PullRequestMemoryStore::at(directory.path().join("memory.sqlite3"));
+        let conversation = TerminalId::new();
+        store.save(&[list(conversation, 10, "{}")]).unwrap();
+        let relisted = list(conversation, 20, "{}");
+        store.save(std::slice::from_ref(&relisted)).unwrap();
+        assert_eq!(store.load().unwrap(), [relisted]);
     }
 
     #[test]

@@ -88,15 +88,10 @@ pub(super) fn labelling_list(
                     .iter()
                     .any(|row| row.pull_request.is_none())
         });
-        return Some(filled.map_or_else(
-            || listed.clone(),
-            |held| held.with_unread(listed, taken),
-        ));
+        return Some(filled.map_or_else(|| listed.clone(), |held| held.with_unread(listed, taken)));
     }
     match (taken, remembered) {
-        (Some(taken), Some(remembered))
-            if remembered.list.generated_at_unix_ms > taken.generated_at_unix_ms =>
-        {
+        (Some(taken), Some(remembered)) if remembered.listed_at > taken.generated_at_unix_ms => {
             Some(remembered.list.clone())
         }
         (Some(taken), _) => Some(taken.clone()),
