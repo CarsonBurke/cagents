@@ -265,7 +265,31 @@ enum Fill {
     Unanswered,
 }
 
+struct CacheDirectory {
+    path: PathBuf,
+    _lease: crate::instance::OwnedLock,
+}
+
+impl CacheDirectory {
+    fn create(root: &std::path::Path) -> Result<Self, String> {
+        let (path, lease) = crate::transcript_cache::create(root)
+            .map_err(|error| format!("Cannot create private chat cache: {error}"))?;
+        Ok(Self {
+            path,
+            _lease: lease,
+        })
+    }
+}
+
+impl Drop for CacheDirectory {
+    fn drop(&mut self) {
+        // A retained journal stays until its owner proves it was drained.
+        let _ = crate::transcript_cache::remove_if_reclaimable(&self.path);
+    }
+}
+
 pub struct Store {
+    // Close SQLite before removing its directory and releasing the lease.
     db: Connection,
     reader: CacheReader,
     pub(super) diagnostics: super::child_diagnostics::Backing,
@@ -282,8 +306,8 @@ pub struct Store {
     applied_files: usize,
     pub(super) file_cwd: Option<PathBuf>,
     pub(super) presented_file_changes: Option<(u64, crate::chat::FileChangesCoverage)>,
-    directory: PathBuf,
-    _lease: crate::instance::OwnedLock,
+    directory: CacheDirectory,
+    retained_directory: Option<CacheDirectory>,
     end: Option<Cursor>,
     first: Option<Cursor>,
     newest: Option<Cursor>,
@@ -502,8 +526,23 @@ impl Store {
         self.reader.clone()
     }
 
+    #[cfg(test)]
     pub(super) fn directory(&self) -> &std::path::Path {
-        &self.directory
+        &self.directory.path
+    }
+
+    pub(super) fn retained_directory(&mut self) -> Result<&std::path::Path, String> {
+        self.retained_directory_at(&Self::runtime_root()?)
+    }
+
+    fn retained_directory_at(
+        &mut self,
+        root: &std::path::Path,
+    ) -> Result<&std::path::Path, String> {
+        if self.retained_directory.is_none() {
+            self.retained_directory = Some(CacheDirectory::create(root)?);
+        }
+        Ok(&self.retained_directory.as_ref().unwrap().path)
     }
     pub(super) fn diagnostic_source(
         &self,
@@ -543,7 +582,10 @@ impl Store {
             _ => return Err("Unsupported inline image format".into()),
         };
         let digest = Sha256::digest(url.as_bytes());
-        let path = self.directory.join(format!("image-{digest:x}.{extension}"));
+        let path = self
+            .directory
+            .path
+            .join(format!("image-{digest:x}.{extension}"));
         if !path.exists() {
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(encoded)
@@ -653,34 +695,56 @@ impl Store {
     pub(super) fn diagnostic_backing() -> Result<Self, String> {
         Self::with_budget(true)
     }
-    fn with_budget(diagnostic: bool) -> Result<Self, String> {
+    fn runtime_root() -> Result<PathBuf, String> {
         // Tests, including the daemon crate's, keep their stores out of the
         // person's runtime directory.
-        let root = if crate::test_binary::is_test_binary() {
-            std::env::temp_dir()
+        if crate::test_binary::is_test_binary() {
+            Ok(std::env::temp_dir())
         } else {
             crate::daemon::RuntimePaths::discover()
-                .map_err(|e| e.to_string())?
-                .directory
-        };
-        Self::at_with_budget(root, diagnostic)
+                .map(|paths| paths.directory)
+                .map_err(|e| e.to_string())
+        }
+    }
+    fn with_budget(diagnostic: bool) -> Result<Self, String> {
+        if !diagnostic && !crate::test_binary::is_test_binary() {
+            match Self::on_disk() {
+                Ok(store) => return Ok(store),
+                Err(error) => {
+                    tracing::warn!(%error, "using the runtime directory for the live transcript cache")
+                }
+            }
+        }
+        Self::at_with_budget(Self::runtime_root()?, diagnostic)
+    }
+
+    fn on_disk() -> Result<Self, String> {
+        let root =
+            crate::transcript_cache::disk_root().ok_or("No per-user transcript cache directory")?;
+        let root = crate::transcript_cache::prepare_disk_root(&root)
+            .map_err(|error| format!("Cannot prepare private transcript cache: {error}"))?;
+        Self::at_with_budget(root, false)
     }
     #[cfg(test)]
     fn at(root: PathBuf) -> Result<Self, String> {
         Self::at_with_budget(root, false)
     }
     fn at_with_budget(root: PathBuf, diagnostic: bool) -> Result<Self, String> {
-        let (directory, lease) = crate::transcript_cache::create(&root)
-            .map_err(|error| format!("Cannot create private transcript cache: {error}"))?;
-        let path = directory.join("transcript.sqlite");
-        let result = (|| {
+        let directory = CacheDirectory::create(&root)?;
+        let path = directory.path.join("transcript.sqlite");
+        {
             fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
                 .open(&path)
                 .map_err(|e| e.to_string())?;
-            let db = Connection::open(&path).map_err(|e| e.to_string())?;
+            let db = Connection::open_with_flags(
+                &path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(|e| e.to_string())?;
             if diagnostic {
                 // One private backing per actor, not one connection per child.
                 // Limit the database before schema or payload writes. DELETE
@@ -715,7 +779,25 @@ impl Store {
                     }
                 }
             } else {
-                db.execute_batch(&format!("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-{}; PRAGMA wal_autocheckpoint=256; PRAGMA journal_size_limit=1048576; PRAGMA busy_timeout=0; PRAGMA foreign_keys=ON;", PAGE_CACHE_BYTES / 1024)).map_err(|error| error.to_string())?;
+                // Only the creating process uses this cache, including when a
+                // retained helper serves a successor daemon. An OS crash ends
+                // that process, so syncing cannot protect a future reader.
+                db.pragma_update(None, "synchronous", "OFF")
+                    .map_err(|error| error.to_string())?;
+                let mode: String = db
+                    .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+                    .map_err(|error| error.to_string())?;
+                if mode != "wal" {
+                    return Err("Transcript cache requires SQLite WAL mode".into());
+                }
+                db.execute_batch(&format!("PRAGMA cache_size=-{}; PRAGMA wal_autocheckpoint=256; PRAGMA journal_size_limit=1048576; PRAGMA busy_timeout=0; PRAGMA foreign_keys=ON;", PAGE_CACHE_BYTES / 1024)).map_err(|error| error.to_string())?;
+                // A drop discards the files, so there is no reason to copy the
+                // last WAL pages into the soon-to-be-deleted database.
+                db.set_db_config(
+                    rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                    true,
+                )
+                .map_err(|error| error.to_string())?;
             }
             db.execute_batch("CREATE TABLE items(id TEXT PRIMARY KEY, ordinal INTEGER UNIQUE NOT NULL, metadata BLOB NOT NULL, len0 INTEGER NOT NULL, len1 INTEGER NOT NULL, len2 INTEGER NOT NULL, spans BLOB NOT NULL);
                 CREATE TABLE chunks(id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE, field INTEGER NOT NULL, position INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY(id,field,position));").map_err(|e| e.to_string())?;
@@ -751,8 +833,8 @@ impl Store {
                     #[cfg(test)]
                     receipt_reads: Arc::default(),
                 },
-                directory: directory.clone(),
-                _lease: lease,
+                directory,
+                retained_directory: None,
                 end: None,
                 first: None,
                 newest: None,
@@ -791,11 +873,7 @@ impl Store {
                 #[cfg(test)]
                 after_history_item_commit: None,
             })
-        })();
-        if result.is_err() {
-            let _ = fs::remove_dir_all(&directory);
         }
-        result
     }
     /// A single large transaction can grow the WAL past the autocheckpoint
     /// size; truncate it now rather than at the next write. Best-effort: the
@@ -803,7 +881,7 @@ impl Store {
     /// checkpoint blocked by a reader returns at once and the next write
     /// retries it.
     fn trim_wal(&self) {
-        if fs::metadata(self.directory.join("transcript.sqlite-wal"))
+        if fs::metadata(self.directory.path.join("transcript.sqlite-wal"))
             .is_ok_and(|wal| wal.len() > WAL_LIMIT)
         {
             let _ = self.db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
@@ -813,7 +891,8 @@ impl Store {
     /// a reader holding a snapshot makes it return at once, and the next
     /// trim or settled turn retries.
     fn release_wal(&self) {
-        if fs::metadata(self.directory.join("transcript.sqlite-wal")).is_ok_and(|wal| wal.len() > 0)
+        if fs::metadata(self.directory.path.join("transcript.sqlite-wal"))
+            .is_ok_and(|wal| wal.len() > 0)
         {
             let _ = self.db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
         }
@@ -3095,14 +3174,6 @@ impl Store {
         })
     }
 }
-impl Drop for Store {
-    fn drop(&mut self) {
-        // This store owns the cache lease. Retained semantic evidence must outlive
-        // the reducer until its journal owner publishes a checked disposal permit.
-        let _ = self.db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
-        let _ = crate::transcript_cache::remove_if_reclaimable(&self.directory);
-    }
-}
 /// Bounds the identity fields a provider can make arbitrarily large so an
 /// oversized item is shortened rather than lost. What lives in a vector
 /// shares one budget and the vector is cut where that budget runs out: a
@@ -3480,10 +3551,78 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     fn wal_bytes(store: &Store) -> u64 {
-        match fs::metadata(store.directory.join("transcript.sqlite-wal")) {
+        match fs::metadata(store.directory().join("transcript.sqlite-wal")) {
             Ok(metadata) => metadata.len(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
             Err(error) => panic!("WAL observation failed: {error}"),
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "I/O measurement; run individually with a disk-backed /var/tmp"]
+    fn measure_disk_writes_per_streamed_turn() {
+        fn io_bytes() -> (u64, u64) {
+            let contents = fs::read_to_string("/proc/thread-self/io").unwrap();
+            let value = |key| {
+                contents
+                    .lines()
+                    .find_map(|line| line.strip_prefix(key))
+                    .unwrap()
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap()
+            };
+            (value("wchar:"), value("write_bytes:"))
+        }
+
+        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        let delta = "A streamed fragment of an answer";
+        for visible in [false, true] {
+            let mut store = Store::at(root.path().to_owned()).unwrap();
+            let synchronous: u32 = store
+                .db
+                .pragma_query_value(None, "synchronous", |row| row.get(0))
+                .unwrap();
+            assert_eq!(synchronous, 0);
+            store.settle();
+            let before = io_bytes();
+            // Eight provider deltas per 50 ms presentation tick, 128 ticks.
+            // A hidden window does not request intermediate presentations.
+            for _ in 0..128 {
+                for _ in 0..8 {
+                    store
+                        .apply(Event::TextDelta {
+                            id: "answer".into(),
+                            role: Role::Assistant,
+                            thinking: false,
+                            delta: delta.into(),
+                        })
+                        .unwrap();
+                }
+                if visible {
+                    store.window().unwrap();
+                }
+            }
+            store
+                .apply(Event::TurnFinished {
+                    key: None,
+                    outcome: crate::notifications::Kind::Succeeded,
+                })
+                .unwrap();
+            let after = io_bytes();
+            assert_eq!(wal_bytes(&store), 0);
+            let expected = delta.repeat(1024);
+            assert_eq!(
+                store.field("answer", 0, 0, expected.len()).unwrap(),
+                expected.as_bytes()
+            );
+            eprintln!(
+                "visible={visible}: {} transcript bytes, {} write syscall bytes, {} write_bytes",
+                delta.len() * 1024,
+                after.0 - before.0,
+                after.1 - before.1,
+            );
         }
     }
 
@@ -3521,7 +3660,7 @@ mod tests {
             assert_copy(&store, "same", &body);
         }
         for (pragma, expected) in [
-            ("synchronous", 1),
+            ("synchronous", 0),
             ("cache_size", -PAGE_CACHE_BYTES / 1024),
             ("wal_autocheckpoint", 256),
             ("journal_size_limit", WAL_LIMIT as i64),
@@ -3564,7 +3703,7 @@ mod tests {
             outcome: crate::notifications::Kind::Succeeded,
         };
         // A reader's snapshot keeps the WAL; finishing the turn still succeeds.
-        let reader = Connection::open(store.directory.join("transcript.sqlite")).unwrap();
+        let reader = Connection::open(&store.reader.path).unwrap();
         reader.execute_batch("BEGIN").unwrap();
         reader
             .query_row("SELECT count(*) FROM chunks", [], |row| {
@@ -3603,7 +3742,7 @@ mod tests {
             .unwrap();
         assert!(wal_bytes(&store) <= WAL_LIMIT);
         // A reader snapshot keeps the checkpoint from resetting the WAL.
-        let reader = Connection::open(store.directory.join("transcript.sqlite")).unwrap();
+        let reader = Connection::open(&store.reader.path).unwrap();
         reader.execute_batch("BEGIN").unwrap();
         reader
             .query_row("SELECT count(*) FROM chunks", [], |row| {
@@ -3701,8 +3840,8 @@ mod tests {
                 .unwrap();
             assert_eq!(actual, expected, "{pragma}");
         }
-        assert!(!store.directory.join("transcript.sqlite-wal").exists());
-        assert!(!store.directory.join("transcript.sqlite-shm").exists());
+        assert!(!store.directory().join("transcript.sqlite-wal").exists());
+        assert!(!store.directory().join("transcript.sqlite-shm").exists());
     }
 
     #[test]
@@ -3715,8 +3854,21 @@ mod tests {
         drop(ordinary);
         assert!(!ordinary_directory.exists());
 
-        let retained = Store::at(root.path().to_owned()).unwrap();
-        let retained_directory = retained.directory().to_owned();
+        let runtime = tempfile::tempdir().unwrap();
+        let mut retained = Store::at(root.path().to_owned()).unwrap();
+        let transcript_directory = retained.directory().to_owned();
+        let retained_directory = retained
+            .retained_directory_at(runtime.path())
+            .unwrap()
+            .to_owned();
+        assert!(transcript_directory.join("transcript.sqlite").is_file());
+        assert!(!retained_directory.join("transcript.sqlite").exists());
+        for directory in [&transcript_directory, &retained_directory] {
+            assert_eq!(
+                directory.metadata().unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
         let mut journal = OpenOptions::new()
             .read(true)
             .write(true)
@@ -3734,15 +3886,23 @@ mod tests {
         drop(journal);
         // An unrelated fork duplicates the lease description until exec. It
         // cannot extend Store ownership after the reducer has been dropped.
-        let unrelated_fork = retained._lease.try_clone().unwrap();
+        let unrelated_fork = retained
+            .retained_directory
+            .as_ref()
+            .unwrap()
+            ._lease
+            .try_clone()
+            .unwrap();
         drop(retained);
-        assert!(retained_directory.join("transcript.sqlite").exists());
+        assert!(!transcript_directory.exists());
         assert_eq!(
             fs::read(retained_directory.join("actor-journal.sqlite")).unwrap(),
             b"accepted input and unacknowledged outcome"
         );
         assert_eq!(
-            crate::transcript_cache::sweep(root.path()).unwrap().count,
+            crate::transcript_cache::sweep(runtime.path())
+                .unwrap()
+                .count,
             0
         );
 
@@ -3750,7 +3910,9 @@ mod tests {
         // releases the lease, so its exact permit allows a later sweep.
         retention.allow_removal().unwrap();
         assert_eq!(
-            crate::transcript_cache::sweep(root.path()).unwrap().count,
+            crate::transcript_cache::sweep(runtime.path())
+                .unwrap()
+                .count,
             1
         );
         assert!(!retained_directory.exists());
@@ -3760,8 +3922,8 @@ mod tests {
     #[test]
     fn dropping_a_store_reclaims_an_exactly_retired_actor_journal() {
         let root = tempfile::tempdir().unwrap();
-        let store = Store::at(root.path().to_owned()).unwrap();
-        let directory = store.directory().to_owned();
+        let mut store = Store::at(root.path().to_owned()).unwrap();
+        let directory = store.retained_directory_at(root.path()).unwrap().to_owned();
         let journal = fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -5468,7 +5630,7 @@ mod tests {
             ItemContent::Image {
                 path, description, ..
             } => {
-                assert!(path.starts_with(store.directory.to_str().unwrap()));
+                assert!(path.starts_with(store.directory().to_str().unwrap()));
                 assert!(crate::chat::is_cached_inline_image(std::path::Path::new(
                     path
                 )));

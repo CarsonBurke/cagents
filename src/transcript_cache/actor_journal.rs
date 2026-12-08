@@ -288,7 +288,7 @@ mod tests {
         assert_eq!(
             crate::transcript_cache::sweep_at(
                 root.path(),
-                Path::new("/proc"),
+                Some(Path::new("/proc")),
                 later(retention / 2)
             )
             .unwrap()
@@ -299,7 +299,7 @@ mod tests {
         assert!(orphan.join(JOURNAL).exists());
         let swept = crate::transcript_cache::sweep_at(
             root.path(),
-            Path::new("/proc"),
+            Some(Path::new("/proc")),
             later(retention + std::time::Duration::from_secs(60)),
         )
         .unwrap();

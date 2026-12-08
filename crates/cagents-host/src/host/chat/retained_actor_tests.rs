@@ -252,6 +252,25 @@ fn retained_upgrade_tail(fail_final_save: bool) {
     let identity = handle
         .actor_identity()
         .expect("real execed retained Claude actor");
+    let transcript_root = root
+        .join("cache")
+        .join(crate::instance::storage_name())
+        .join("transcript-caches");
+    let mut caches = fs::read_dir(&transcript_root).unwrap();
+    let transcript = caches
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+        .join("transcript.sqlite");
+    assert!(caches.next().is_none());
+    assert!(transcript.is_file());
+    let runtime_chat = fs::read_dir(&paths.directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|directory| directory.join("actor-journal.sqlite").is_file())
+        .expect("the helper's journal stays in its runtime directory");
+    assert!(!runtime_chat.join("transcript.sqlite").exists());
     let active_proof = Arc::new(std::sync::Mutex::new(first.clone()));
     struct Cleanup {
         owner: Option<crate::daemon::holder_registry::Record>,
@@ -398,6 +417,12 @@ fn retained_upgrade_tail(fail_final_save: bool) {
         "old daemon/proxy did not detach",
     );
     drop(lease.take());
+    assert_eq!(
+        crate::transcript_cache::sweep(&transcript_root)
+            .unwrap()
+            .count,
+        0
+    );
     let next = proof("successor");
     lease = Some(crate::daemon::HostLease::acquire(&paths, &next).unwrap());
     *active_proof.lock().unwrap() = next.clone();
@@ -423,6 +448,10 @@ fn retained_upgrade_tail(fail_final_save: bool) {
         assert!(store.load().unwrap().is_none());
     }
     let handle = successor.lock().unwrap().chats[&id].handle.clone();
+    assert!(
+        transcript.is_file(),
+        "the original helper still owns the cache"
+    );
     assert_eq!(handle.actor_identity(), Some(identity.clone()));
     assert_eq!(
         handle.confirmed_session_id().as_deref(),

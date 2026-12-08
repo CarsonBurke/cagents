@@ -1232,17 +1232,29 @@ fn event_label(value: &Event) -> String {
 /// connects to runtime sockets. Missing evidence does not prove a clean shutdown.
 pub fn inspect() -> io::Result<Report> {
     let runtime = crate::daemon::RuntimePaths::discover().ok();
-    let mut report = inspect_at_with_runtime(
+    let disk = crate::transcript_cache::disk_root();
+    let mut report = inspect_at_with_caches(
         state_path()?,
         runtime.as_ref().map(|paths| paths.directory.as_path()),
+        disk.as_deref(),
     )?;
     (report.holders_readable, report.holders) = observe_holders();
     Ok(report)
 }
-fn inspect_at_with_runtime(path: PathBuf, runtime_root: Option<&Path>) -> io::Result<Report> {
+fn inspect_at_with_caches(
+    path: PathBuf,
+    runtime_root: Option<&Path>,
+    disk_root: Option<&Path>,
+) -> io::Result<Report> {
     let mut report = inspect_at(path)?;
-    report.transcript_caches =
-        runtime_root.and_then(|root| crate::transcript_cache::usage(root).ok());
+    report.transcript_caches = runtime_root.zip(disk_root).and_then(|(runtime, disk)| {
+        let runtime = crate::transcript_cache::usage(runtime).ok()?;
+        let disk = crate::transcript_cache::disk_usage(disk).ok()?;
+        Some(crate::transcript_cache::Usage {
+            count: runtime.count.saturating_add(disk.count),
+            bytes: runtime.bytes.saturating_add(disk.bytes),
+        })
+    });
     Ok(report)
 }
 
@@ -1452,16 +1464,20 @@ mod tests {
     fn transcript_cache_usage_reports_counts_zero_when_missing_and_null_on_failure() {
         let (root, path) = fixture();
         let runtime = root.path().join("runtime");
-        let missing = inspect_at_with_runtime(path.clone(), Some(&runtime)).unwrap();
+        let disk = root.path().join("cache");
+        let missing = inspect_at_with_caches(path.clone(), Some(&runtime), Some(&disk)).unwrap();
         assert!(missing.human().contains("Transcript caches: 0 (0 bytes)"));
         assert!(!runtime.exists());
+        assert!(!disk.exists());
 
-        let cache = runtime.join(format!("chat-{}", Uuid::from_u128(1)));
+        std::fs::create_dir(&disk).unwrap();
+        std::fs::set_permissions(&disk, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let cache = disk.join(format!("chat-{}", Uuid::from_u128(1)));
         std::fs::create_dir_all(&cache).unwrap();
-        std::fs::create_dir(runtime.join(format!("chat-{}", Uuid::from_u128(2)))).unwrap();
+        std::fs::create_dir_all(runtime.join(format!("chat-{}", Uuid::from_u128(2)))).unwrap();
         std::fs::write(cache.join("transcript.sqlite"), b"private-payload").unwrap();
         std::fs::write(cache.join("transcript.sqlite-wal"), [1, 2, 3]).unwrap();
-        let report = inspect_at_with_runtime(path.clone(), Some(&runtime)).unwrap();
+        let report = inspect_at_with_caches(path.clone(), Some(&runtime), Some(&disk)).unwrap();
         assert!(report.human().contains("Transcript caches: 2 (18 bytes)"));
         let json = serde_json::to_string(&report).unwrap();
         assert!(json.contains(r#""transcript_caches":{"count":2,"bytes":18}"#));
@@ -1470,8 +1486,9 @@ mod tests {
         let not_directory = root.path().join("not-a-directory");
         std::fs::write(&not_directory, b"").unwrap();
         for failed in [
-            inspect_at_with_runtime(path.clone(), None).unwrap(),
-            inspect_at_with_runtime(path.clone(), Some(&not_directory)).unwrap(),
+            inspect_at_with_caches(path.clone(), None, Some(&disk)).unwrap(),
+            inspect_at_with_caches(path.clone(), Some(&not_directory), Some(&disk)).unwrap(),
+            inspect_at_with_caches(path.clone(), Some(&runtime), Some(&not_directory)).unwrap(),
         ] {
             assert!(serde_json::to_value(&failed).unwrap()["transcript_caches"].is_null());
             assert!(failed.human().contains("Transcript caches: unavailable"));
