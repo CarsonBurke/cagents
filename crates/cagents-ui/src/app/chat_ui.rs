@@ -2795,6 +2795,10 @@ struct CachedItem {
     /// streamed update does not build every block again, but a kept block
     /// never outlives the handles it was built with.
     presentation: u64,
+    /// Changes when a full-context layout one of its paragraphs or fences
+    /// waited for arrives. A kept Markdown block lays out from the layout it
+    /// was built with, so it is built again to take up the new one.
+    flow_revision: u64,
     diagnostic: bool,
     report_expanded: Option<bool>,
     /// The body as the Markdown parser is given it, resumed on each append.
@@ -3175,6 +3179,7 @@ impl CachedItem {
         let presentation = previous
             .as_ref()
             .map_or_else(Self::next_revision, |cached| cached.presentation);
+        let flow_revision = previous.as_ref().map_or(0, |cached| cached.flow_revision);
         let flow_cache = previous
             .as_ref()
             .map(|cached| cached.flow_cache.clone())
@@ -3337,6 +3342,7 @@ impl CachedItem {
             item,
             revision: Self::next_revision(),
             presentation,
+            flow_revision,
             source: markdown_source::Source::default(),
             prose_start: logical_prose::ProseStart::Markdown,
             reference_rows: None,
@@ -18519,6 +18525,7 @@ impl Cagents {
                                 .any(|tool| tool.flow_cache.find(request.id).is_some());
                         if owns {
                             cached.revision = CachedItem::next_revision();
+                            cached.flow_revision = cached.revision;
                         }
                     }
                 }
