@@ -785,7 +785,8 @@ pin_pair_before() {
             complete=true
             while IFS= read -r arguments; do
                 executable=${arguments##* }
-                if [[ ! $executable =~ ^[a-zA-Z0-9_-]+$ ]] || [ ! -x "$directory/$executable" ]; then
+                if [[ ! $executable =~ ^[a-zA-Z0-9_-]+$ ]] ||
+                    [ ! -f "$directory/$executable" ] || [ ! -x "$directory/$executable" ]; then
                     complete=false
                     break
                 fi
