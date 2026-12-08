@@ -341,7 +341,6 @@ async fn run_reading(
             inventory_observed_at: Some(snapshot.observed_at),
         };
         let catalog = catalog.clone();
-        let provider = account.provider;
         // Publish off the runtime thread, then release admission before the
         // caller receives Answered. Returning earlier lets an immediate
         // post-consume refresh collide with this probe's unfinished write.
@@ -369,7 +368,7 @@ async fn run_reading(
                                 .unwrap_or_default(),
                         })
                     });
-                cache.store_probe(&key, entry, fingerprint, provider, catalog, quota);
+                cache.store_probe(&key, entry, fingerprint, &account, catalog, quota);
             }
             drop(lock);
             retained_error
@@ -1168,7 +1167,8 @@ async fn run_provider_command_with_output(
     }
 
     let admission = signing_out.map_or(AccountAdmission::Launch, AccountAdmission::SignOut);
-    let mut group = Group::spawn_inner(command, false, admission).await?;
+    let kind = signing_out.map(|_| super::login_activity::ProcessKind::SignOut);
+    let mut group = Group::spawn_inner(command, false, admission, kind).await?;
     let read = tokio::time::timeout(timeout, async {
         let mut stdout = group
             .child
@@ -1204,11 +1204,7 @@ async fn run_provider_command_with_output(
     })
     .await;
     group.kill();
-    let status = group
-        .child
-        .wait()
-        .await
-        .map_err(|error| error.to_string())?;
+    let status = group.wait().await.map_err(|error| error.to_string())?;
     read.map_err(|_| {
         format!(
             "The CLI did not finish within {} seconds",
@@ -1226,6 +1222,7 @@ struct Group {
     /// The group's id - the child's pid - until the group has been killed.
     id: Option<i32>,
     temp_dir: Option<crate::daemon::codex_temp::PrivateDir>,
+    activity: Option<super::login_activity::Activity>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1243,13 +1240,14 @@ impl Group {
     /// another thread is forking - is busy rather than missing, so it is
     /// tried again a few times before the start counts as failed.
     async fn spawn(command: Command) -> Result<Self, String> {
-        Self::spawn_inner(command, false, AccountAdmission::Launch).await
+        Self::spawn_inner(command, false, AccountAdmission::Launch, None).await
     }
 
     async fn spawn_inner(
         mut command: Command,
         codex_temp: bool,
         admission: AccountAdmission,
+        kind: Option<super::login_activity::ProcessKind>,
     ) -> Result<Self, String> {
         use crate::daemon::codex_temp::{PrivateDir, TEMP_ENV_KEYS};
 
@@ -1270,7 +1268,7 @@ impl Group {
                         super::registry::try_authorize_command(command.as_std())
                     }
                 };
-                let _account = match authorized {
+                let account_lease = match authorized {
                     Ok(lease) => lease,
                     Err(error) => {
                         let error = error.into_io();
@@ -1300,15 +1298,22 @@ impl Group {
                 } else {
                     None
                 };
-                let spawned = command.spawn().map(|child| {
+                let launch = kind.and_then(|kind| {
+                    super::login_activity::Launch::for_inheriting_command(command.as_std(), kind)
+                });
+                let spawned = command.spawn();
+                drop(account_lease);
+                let spawned = spawned.map(|child| {
                     if let Some(directory) = &mut temp_dir {
                         directory.launched();
                     }
                     let id = child.id().and_then(|id| i32::try_from(id).ok());
+                    let activity = launch.and_then(|launch| launch.started(child.id()?));
                     Self {
                         child,
                         id,
                         temp_dir,
+                        activity,
                     }
                 });
                 Ok::<_, String>((command, Some(spawned)))
@@ -1352,12 +1357,20 @@ impl Group {
             tokio::time::sleep(EXIT_POLL).await;
         }
         self.kill();
-        let _ = self.child.wait().await;
+        let _ = self.wait().await;
         if let Some(cleanup) = self.temp_dir.take().and_then(|temp| temp.defer_cleanup())
             && let Ok(Err(error)) = cleanup.await
         {
             tracing::warn!(%error, "Codex probe temporary directory could not be cleaned up");
         }
+    }
+
+    async fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
+        let status = self.child.wait().await?;
+        if let (Some(activity), Some(now)) = (self.activity.take(), crate::chat::now_ms()) {
+            let _ = tokio::task::spawn_blocking(move || activity.reaped_at(now)).await;
+        }
+        Ok(status)
     }
 
     /// Whether the leader has exited, without reaping it: until it is
@@ -1430,13 +1443,21 @@ impl Session {
 
     async fn spawn_inner(mut command: Command, codex_temp: bool) -> Result<Self, String> {
         command.stdin(Stdio::piped());
-        Self::from_group(Group::spawn_inner(command, codex_temp, AccountAdmission::Launch).await?)
+        Self::from_group(
+            Group::spawn_inner(
+                command,
+                codex_temp,
+                AccountAdmission::Launch,
+                Some(super::login_activity::ProcessKind::UsageProbe),
+            )
+            .await?,
+        )
     }
 
     /// Used only under the enclosing Antigravity probe deadline.
     async fn spawn_waiting_for_account(mut command: Command) -> Result<Self, String> {
         command.stdin(Stdio::piped());
-        let group = Group::spawn_inner(command, false, AccountAdmission::Probe).await?;
+        let group = Group::spawn_inner(command, false, AccountAdmission::Probe, None).await?;
         Self::from_group(group)
     }
 
@@ -1507,7 +1528,13 @@ fn spawn_failure(error: &io::Error) -> String {
 
 /// Runs a CLI that prints one JSON document and exits.
 async fn run_json(command: Command) -> Result<Observed<Value>, String> {
-    let mut group = Group::spawn(command).await?;
+    let mut group = Group::spawn_inner(
+        command,
+        false,
+        AccountAdmission::Launch,
+        Some(super::login_activity::ProcessKind::LoginStatus),
+    )
+    .await?;
     let mut output = Vec::new();
     // The output is dropped once read, so a CLI that writes past the limit
     // meets a closed pipe rather than blocking until the timeout.
@@ -2538,6 +2565,77 @@ mod tests {
             .await
             .unwrap();
         assert!(output.status.success(), "{:?}", output.status);
+    }
+
+    #[test]
+    fn login_history_connects_a_provider_to_its_signed_out_observation() {
+        use super::super::{
+            login_activity::{FIXTURE_ENV, ProcessKind},
+            login_history,
+        };
+        let Some(root) = std::env::var_os(FIXTURE_ENV).map(PathBuf::from) else {
+            let fixture = tempfile::tempdir().unwrap();
+            let root = fixture.path();
+            let bin = root.join("bin");
+            std::fs::create_dir(&bin).unwrap();
+            let program = bin.join("claude");
+            std::fs::write(
+                &program,
+                "#!/bin/sh\nif [ \"$1\" = auth ]; then echo '{\"loggedIn\":false}'; fi\nexit 1\n",
+            )
+            .unwrap();
+            make_executable(&program);
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "account::probe::tests::login_history_connects_a_provider_to_its_signed_out_observation",
+                ])
+                .env_clear()
+                .env(FIXTURE_ENV, root)
+                .env("HOME", root)
+                .env("XDG_DATA_HOME", root.join("data"))
+                .env("XDG_CACHE_HOME", root.join("cache"))
+                .env("XDG_CONFIG_HOME", root.join("config"))
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        };
+
+        SHELL_PATH
+            .set(Some(root.join("bin").into_os_string()))
+            .unwrap();
+        let cache = Cache::installation().unwrap();
+        // A fixture home outside the installation's managed namespace.
+        let path = root.join("provider");
+        std::fs::create_dir(&path).unwrap();
+        let account = Account::linked(Provider::Claude, uuid::Uuid::new_v4(), path);
+        cache
+            .store_account(
+                &account,
+                Entry {
+                    identity: None,
+                    snapshot: UsageSnapshot::state(UsageStatus::Ok, "", 1),
+                    inventory_observed_at: None,
+                },
+            )
+            .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let outcome = runtime.block_on(run(account.clone(), Some(cache), true));
+        assert!(matches!(outcome, Outcome::Answered { snapshot, .. }
+            if snapshot.status == UsageStatus::NeedsLogin));
+        let history = login_history::read_installation(Some(&account.id())).unwrap();
+        let event = &history[0].events[0];
+        assert_eq!(event.change, login_history::Change::LoginLost);
+        assert!(
+            event
+                .processes
+                .iter()
+                .any(|process| { process.kind == ProcessKind::LoginStatus && process.pid > 0 })
+        );
     }
 
     #[test]

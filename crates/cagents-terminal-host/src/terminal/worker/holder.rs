@@ -1504,6 +1504,7 @@ struct PtyRoot {
     pin: PinnedChild,
     exit: Option<libc::c_int>,
     private_tmp: Option<crate::daemon::codex_temp::PrivateDir>,
+    activity: Option<crate::account::login_activity::Activity>,
     /// The terminal's orphans, which this holder reaps.
     orphans: Option<Orphans>,
 }
@@ -1521,6 +1522,9 @@ impl PtyRoot {
     fn reap(&mut self) -> Option<libc::c_int> {
         let status = reap(self.pid)?;
         self.exit = Some(status);
+        if let Some(activity) = self.activity.take() {
+            activity.reaped();
+        }
         drop(self.private_tmp.take());
         // An exited root waiting to be reaped can hide exited orphans.
         self.reap_orphans();
@@ -1676,6 +1680,15 @@ fn serve(control: UnixStream) -> i32 {
     } else {
         None
     };
+    let activity = command.get_argv().first().and_then(|program| {
+        crate::account::login_activity::Launch::for_program(
+            program,
+            command.get_argv().get(1).map(std::ffi::OsString::as_os_str),
+            command.get_cwd().map(Path::new),
+            |key| command.get_env(key).map(std::ffi::OsStr::to_owned),
+            crate::account::login_activity::ProcessKind::Terminal,
+        )
+    });
     let child = match pair.slave.spawn_command(command) {
         Ok(child) => child,
         Err(error) => return fail(format!("spawn {program}: {error:#}")),
@@ -1728,6 +1741,7 @@ fn serve(control: UnixStream) -> i32 {
         root_started: RootPin::started(pin.process()),
         adopts_orphans: orphans.as_ref().is_some_and(Orphans::adopted),
     };
+    let activity = activity.and_then(|activity| activity.started(pid as u32));
     // SAFETY: pair.master owns this exact live descriptor through the send.
     let master_fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(master) };
     let mut rights = vec![master_fd];
@@ -1750,6 +1764,7 @@ fn serve(control: UnixStream) -> i32 {
         pin,
         exit: None,
         private_tmp,
+        activity,
         orphans,
     };
     let mut cached_screen = None;
@@ -2608,6 +2623,7 @@ mod tests {
             pin: reaped_child_pin(),
             exit: Some(0),
             private_tmp: None,
+            activity: None,
             orphans: None,
         };
         let result = attend(&holder, &mut root, &mut None, &mut replay);
